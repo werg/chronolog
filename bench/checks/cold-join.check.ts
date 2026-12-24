@@ -53,7 +53,7 @@ async function join(page: Page, trust?: 'none') {
   return {
     app, ms: Math.round(ms),
     reduces: c['vm.reduce'] ?? 0,
-    factVerifies: c['mldsa65.verify:chronolog/fact/v1'] ?? 0,
+    factVerifies: c['mldsa65.verify:chronolog/entries/v2'] ?? 0,
     claimVerifies: c['mldsa65.verify:chronolog/log-checkpoint/v1'] ?? 0,
     checkpointBytes: app.peers.list().reduce((n, p) => n + p.facts.checkpointBytesReceived, 0),
     authorityFacts: app.session.authority?.size ?? 0,

@@ -529,8 +529,8 @@ const FIRST_READ_AHEAD_BYTES = 256 * 1024
  * A run starts again for what it faulted on, so one that reads many small files one after another
  * would do all its work again for each. After the first few stops, each stop also loads what the
  * run may read next, twice as much as the stop before: the drive's index and entries, and the
- * content of the files that follow the one it faulted on (in path order, then from the start), or
- * the rest of the package or tree that holds it. The number of stops grows with the logarithm of
+ * content of the files that follow the one it faulted on (in path order, then from the start), the
+ * other libraries on its search path, or the rest of the package or tree that holds it. The number of stops grows with the logarithm of
  * what a run reads. Like every load, it changes when a run ends, never what it answers.
  */
 export class FaultReadAhead {
@@ -565,6 +565,13 @@ export class FaultReadAhead {
     }
     const drive = from(this.#driveContents())
     if (drive.length > 0) return drive
+    // A search path is looked through one library after another (Python's, for a module or a
+    // distribution's metadata): those the run has listed, whose index is held
+    const libraries = from(Object.values(this.packages).flatMap(ref => {
+      const node = this.cas.getSyncView(parseCasRef(ref), this.partition), lib = node === null ? undefined : packageNodeOf(node)?.tool?.libRoot
+      return lib !== undefined && this.cas.getSyncView(parseCasRef(lib), this.partition) !== null ? [parseCasRef(lib)] : []
+    }))
+    if (libraries.length > 0) return libraries
     // Packages, their libraries, and trees read by reference link what they hold
     for (const holder of [...Object.values(this.packages).map(ref => parseCasRef(ref)), ...this.#faulted]) {
       const links = from(this.cas.getSyncView(holder, this.partition)?.links ?? [])
@@ -636,6 +643,8 @@ const inLibTree = (idx: PkgFileIndex, rel: string): boolean => idx.lib !== undef
  * directory (a compiler's headers) restarts once per directory, not once per file.
  */
 export const PACKAGE_LOOKUP_FAULT_NODES = 64
+/** Most file roots one fault loads for the sizes of every file below a directory (`filesBelow`). */
+const PACKAGE_LIST_FAULT_NODES = 4096
 
 export type PackageMountNode =
   | { readonly kind: 'dir'; readonly ino: number }
@@ -811,12 +820,11 @@ export class PackageMounts {
     const idx = this.#index(parts[0]!, rel === '/' || inLib(rel))
     if (idx === null || !idx.dirs.has(rel)) return null
     const prefix = rel === '/' ? '/' : `${rel}/`
-    const out: { path: string; hash: string; size: number }[] = []
-    for (const [file, hash] of idx.files) {
-      if (!file.startsWith(prefix)) continue
-      const size = this.#open(idx, file, hash, file).byteLength
-      out.push({ path: file.slice(prefix.length), hash, size })
-    }
+    const below = [...idx.files].filter(([file]) => file.startsWith(prefix))
+    // Every size is asked for, so one fault loads the files' roots of all the directories below
+    const unheld = below.map(([, hash]) => hash).filter(hash => this.#cas.getSyncView(hash, this.#partition) === null)
+    if (unheld.length > 0) throw new MissingContentNodesError(unheld[0]!, unheld.slice(0, PACKAGE_LIST_FAULT_NODES))
+    const out = below.map(([file, hash]) => ({ path: file.slice(prefix.length), hash, size: this.#open(idx, file, hash, file).byteLength }))
     return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   }
 

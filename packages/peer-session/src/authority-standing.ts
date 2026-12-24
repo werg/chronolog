@@ -34,6 +34,8 @@ export interface LogStanding {
   readonly guards: StandingGuard | null
   /** As a key that changes who signs for the log (`signers.ts` of `@chronolog/authority`): who does now, and the changes asked for. */
   readonly signing: { readonly signers: Signers; readonly asks: ReadonlyMap<string, SignersAsk> } | null
+  /** As in `PullAfterResponse`: this device may be one that the copy given back doesn't know yet. */
+  readonly restored?: string
 }
 
 export interface StandingRecovery {

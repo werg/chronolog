@@ -1,15 +1,15 @@
 # Post-quantum signing at scale
 
-Chronolog signs every fact, every relayed frame and every anchor statement with ML-DSA-65
+Chronolog signs every entry (votes included) and every relayed frame with ML-DSA-65
 ([post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md)). A signature is 3,309 bytes and a
 public key 1,952 bytes. This page measures what that costs, says where the signatures are made, and
 describes what keeps pages of tens of members cheap: one fast module, no check made twice, link
-keys, key ids, presence hash chains and batch-signed facts.
+keys, key ids, presence hash chains and entries signed together.
 
 Rules:
 
 - Anything stored, or relayed to a third party who must check its author later, keeps a
-  transferable ML-DSA-65 signature (directly or through a signed batch root).
+  transferable ML-DSA-65 signature (directly or through a signed root).
 - Nothing falls back to a classical signature. Symmetric primitives (SHA-256, HMAC-SHA256,
   AES-256-GCM) are used only where their keys come from ML-KEM-768 exchanges that ML-DSA-65
   signatures authenticate; Grover's algorithm leaves them at 128-bit strength.
@@ -84,23 +84,19 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
 - **Duplicates before signatures.** `LogSignals` decodes a frame and drops its own echo, a replay,
   an expired frame and one for another device before checking its signature, and remembers a frame
   as seen only after the signature holds (a forged copy cannot shadow the genuine frame).
-  `ingestPeerFacts`, entries from the service and `ingestPeerEnvelopes` skip the check for a fact
-  already held (its id hashes the fact with its signature); `AnchorBook.add` answers `known` for a
-  byte-identical copy and verifies before anything changes.
+  `ingestPeerEntries`, entries from the service and votes skip the check for a copy already held
+  (`take` in `entry-log.ts`).
 - **The own store is not verified again.** The store holds only what the device verified before
-  writing it. On `LogSession.open` and `syncFromStore` the integrity check is structural: entries
-  are well formed and their bodies hash to their ids, a fact record's `computeFactId` equals its
-  key (a torn or misfiled record is dropped and comes back from the service or a peer), and anchor
-  statements are well formed. The authority view folds the facts it took as verified without
-  re-checking them on every refold. Threat model: whoever can write the store can already replace
-  its keys, cursors and facts, so a signature check there protects nothing this check does not.
-- **The service checks an authority fact once.** `submitAuthorityFact` (and `restoreRecords`)
-  verify a fact when it arrives; the folds over the stored authority facts (after each new fact,
-  for `#registersBefore` and checkpoint claims) take them bound to their storage ids, under the same
-  rule, so an authority fact costs one check however long the authority history is.
-- **Facts that decide the fold are checked before folding.** A device that does not read a domain
-  need not fetch it; one that forwards facts verifies them first, because a peer that receives an
-  invalid fact closes the link.
+  writing it. On `LogSession.open` and `syncFromStore` what is stored is read, not checked for its
+  signatures. The authority view folds the entries it took as verified without re-checking them on
+  every refold. Threat model: whoever can write the store can already replace its keys, cursors and
+  entries, so a signature check there protects nothing this check does not.
+- **The service checks an authority entry once.** `submitAuthorityEntry` (and `restoreRecords`)
+  verify an entry when it arrives; the folds over the stored authority entries don't check it again,
+  so it costs one check however long the authority history is.
+- **Entries that decide the fold are checked before folding.** A device that does not read a domain
+  need not fetch it; one that forwards entries verifies them first, because a peer that receives an
+  invalid one closes the link.
 
 ## Link keys
 
@@ -115,7 +111,7 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
 - Signals and presence a device sends to members it links directly are **link frames**
   (`[2, 'chronolog/log-signal-link/v1', session, seq, …]`, no author key, no signature): the link
   authenticates them, they are never forwarded or re-shared, and a frame some recipient needs
-  through a forwarder or the relay is signed once. Facts and anchor statements keep their
+  through a forwarder or the relay is signed once. Entries and votes keep their
   signatures. What goes through the relay is signed.
 - **Security.** Link frames are not transferable evidence: a peer can't show a third party a presence
   frame as proof of what the author said. Nothing in Chronolog uses them that way; they expire within
@@ -171,42 +167,34 @@ beside it only where the other side lacks it. Whoever lacks one asks by id, and 
   - the snapshot;
   - the relay's checks.
 
-## Batch-signed facts
+## Entries signed together
 
-- A fact's `signature` field holds either a plain ML-DSA-65 signature or a batch proof
-  (`kernel/src/fact-batch.ts`), canonical kernel CBOR: `[1, count, index, path, rootSignature]`.
-  - Leaves: `H(0x00 ‖ 'chronolog/fact/v1' ‖ payload)`. Nodes: `H(0x01 ‖ l ‖ r)`, RFC 6962 tree
-    hashing.
-  - The root signature covers `'chronolog/fact-batch/v1' ‖ u32be(count) ‖ root`.
-  - A batch holds 2 to 1,024 facts of one author.
-  - The id is `SHA-256(payload ‖ signature field)`. Every fact travels, verifies, imports and is
-    re-shared alone, with no header to fetch.
-- `verifySignedFact` rebuilds the root from the path and checks the root signature. Every fact of a
-  batch carries the same root signature, so the process-wide verification memo answers all but the
-  first fact: the memo keys on (author, root message, signature). Checkpoints and warm restores
-  skip verified facts.
-- **When an author batches.** `log-session-authoring.ts` (`signAuthored`) signs the writes already
-  queued when the current microtasks have run: one batch per session and label. There are no
-  timers and no waiting for more writes, and a lone write gets a plain signature. Writes that
-  `await` one another are signed one by one. Offline queues and envelopes are not batched.
+- An entry's seal holds either a plain ML-DSA-65 signature or one signature over several entries of
+  one author, with the entry's count, index and path ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §3). What
+  is signed is `'chronolog/entries/v2' ‖ u32(count) ‖ root`; a single entry is the case
+  `count = 1`, so there is one check. Up to 1,024 entries go under one signature, in the tree of
+  RFC 6962. Every entry travels, verifies and is re-shared alone, with no header to fetch.
+- The signature is not part of an entry's id.
+- Every entry signed together carries the same signature, so the process-wide verification memo
+  answers all but the first: the memo keys on (key, message, signature).
+- **When an author signs together.** `log-session-authoring.ts` (`signAuthored`) signs the writes
+  already queued when the current microtasks have run: one signature per session and label. There are
+  no timers and no waiting for more writes, and a lone write gets a plain signature. Writes that
+  `await` one another are signed one by one.
+- A later signed entry of the same author can also stand for earlier ones that it names by `after`
+  (ENTRY_FORMAT.md §3). A voter's votes are checked that way (`vote-book.ts`).
 - Threat model:
-  - ML-DSA-65 over the root, SHA-256 for the tree, both post-quantum.
-  - The count is signed, and with the index fixes the path's shape, so a fact cannot move within
-    a batch or into another one.
-  - Leaves and nodes are domain-separated.
-  - Proof bytes are canonical, so one fact has one id.
-  - A batch reveals its size and its siblings' leaf hashes to a fact's readers. That is why it
-    never mixes labels: each payload's random nonce keeps those hashes from being guessed.
+  - ML-DSA-65 over the root, BLAKE3 for the tree.
+  - The count is signed, and with the index fixes the path's shape, so an entry cannot move within
+    what was signed together or into another signature.
+  - A signature over several entries reveals their number and its siblings' hashes to an entry's
+    readers. That is why it never mixes labels: each entry's random seed keeps those hashes from
+    being guessed.
 - N writes in one turn, uploaded, and received by a reader (`op-costs` `writeBurst{1,8,64}`) cost
-  2 request signatures besides one for the facts: 3 signs and 4 verifications for any N, and 53,658,
-  193,886 and 1,346,902 bytes sent and received for 1, 8 and 64 writes. A proof costs about 30 bytes
-  plus 34 per tree level, on each fact's way up and down.
-- Tests:
-  - `fact-batch.test.ts`: RFC 6962 paths; one sign and one verification for 8 facts, each alone;
-    every changed field refused; the canonical shape.
-  - `log-batching.test.ts`: one turn's writes share a signature; lone and awaited writes are plain;
-    a cold reader and a reopened store fold alike.
-  - The page core's `a_signed_batch_is_one_signature_check_and_each_fact_holds_alone`.
+  the same signatures and verifications for any N (`bench/checks/budgets.ts`). A path costs about 34
+  bytes per tree level, on each entry's way up and down.
+- Tests: `log-batching.test.ts`: one turn's writes share a signature; lone and awaited writes are
+  plain; a cold reader and a reopened store fold alike.
 
 ## What a page signs
 
@@ -214,19 +202,19 @@ beside it only where the other side lacks it. Whoever lacks one asks by id, and 
 current counts. The census ran a page of N members,
 each with the peer mesh on the in-memory WebRTC network and the service's pushed stream, and counts
 ML-DSA-65 operations per page operation with `perfCounters()` (by protocol purpose and signal topic:
-`mldsa65.sign:chronolog/fact/v1`, `signal.sign:rtc`, and CPU time `.ms`).
+`mldsa65.sign:chronolog/entries/v2`, `signal.sign:rtc`, and CPU time `.ms`).
 
 Per device (D = distinct signed objects reaching a device):
 
 | Operation | Signs | Verifications per device |
 | --- | --- | --- |
-| A write (public fact) | 1 per turn and label (author) | 1 per member and 1 at the service |
-| An anchor statement | 1 (signer) | 1 per member |
+| A write (public) | 1 per turn and label (author) | 1 per member and 1 at the service |
+| A vote | 1 (signer) | 1 per member |
 | Presence refresh | 0 (a tick) | 0 (a hash) |
 | Presence change (state, topics, links), or a chain's end | 1 | 1 per member not linked to the author |
 | A group signal | 0 over links, 1 when a recipient is not linked | 1 per member not linked to the author |
 | A link (rendezvous) | 4 per side | 4 per side, 8 at the service |
-| Cold load | 2 (boot auth, host request) | every fact after the checkpoint, every statement |
+| Cold load | 2 (boot auth, host request) | every entry after the checkpoint, every vote |
 | Reopen from the device's own store | 2 | 0 |
 
 ## Hash-based signatures: not adopted
@@ -237,8 +225,8 @@ Per device (D = distinct signed objects reaching a device):
   not per-operation authentication.
 - **LMS/XMSS (SP 800-208)** have ~1.5–2.5 KB signatures and fast hash-only verification, but are
   stateful: signing twice with one leaf index lets anyone forge. The only candidate is a host
-  notary signing anchor statements, which signs at most once a minute per domain, so the gain is a
-  few hundred microseconds per statement verified. The risk is a Durable Object restored from a
+  notary signing votes, which signs at most once a minute per domain, so the gain is a
+  few hundred microseconds per vote verified. The risk is a Durable Object restored from a
   backup, a replica, or a retried write reusing an index. NIST restricts them to settings with
   robust state management. Not worth it here.
 

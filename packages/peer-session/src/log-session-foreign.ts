@@ -5,11 +5,11 @@ import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import type { GivenEntry, SubmitEntryResult, DomainRecord, DomainLogGenesis, PublishedExportView } from './log-session-types.js'
 import { bytesToHex, hexToBytes, KEY_SCHEME, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { decodeEntry, encodeEntry, readEntry, signDrafts, type CommandOutcomeRecord, type LogEntry } from '@chronolog/kernel'
-import { entryHolds, signerKeys, type EntryLogs } from './entry-log.js'
+import { entryHolds, type EntryLogs } from './entry-log.js'
 import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
 import { admitAs, delegationViewEntries, importSigners, viewSigners, type DelegationGrant, type DelegationViewChanges, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
-import { authorityGenesisOf, defaultDomainOf, familyRootOf } from './log-session-genesis.js'
+import { authorityGenesisOf, defaultDomainOf, familyListing, familyRootOf } from './log-session-genesis.js'
 import { DEFAULT_DELEGATION_VIEW, LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES, isGrantList } from './log-session-wire-limits.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
 import type { ExportedViewBody, LogServiceApi } from './log-service-runtime.js'
@@ -205,18 +205,6 @@ export async function importExportedView(session: LogSessionForeignAccess, param
 
 /** An entry of the family as a log offers it to the others: whole, with the keys of those who signed it. */
 export interface FamilyEntry extends GivenEntry { readonly authorTimeMs: number; readonly factId: string; readonly said: LogEntry }
-
-/**
- * How an entry of this log is offered to its family (`familyFacts`): one written here for the family, at
- * its time; one taken over as the entry it carries, at the time of the taking over (its
- * place here); anything else not at all.
- */
-export function familyListing(entry: LogEntry, bytes: Uint8Array, keyOf: KeyOf): FamilyEntry | null {
-  const { takes } = entry, said = takes?.entry ?? (entry.family === null ? null : entry)
-  if (said === null) return null
-  const given = takes === null ? bytes : encodeEntry(takes.signed)
-  return { authorTimeMs: entry.head.at!, factId: said.id, said, entry: given, keys: signerKeys([given], keyOf) }
-}
 
 /**
  * `familyFacts`, reaching before the domain's checkpoint when the session started from one: the

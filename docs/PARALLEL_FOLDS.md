@@ -6,7 +6,7 @@ A domain fold runs independent facts at the same time. Every replica still ends 
 
 `fold(rows)` takes facts in any number and from any number of calls, and keeps the unfinished ones in log order. Programs declare nothing about what they touch: the engine notes each key a run reads, with what it read there (a topic's state and program, a topic's or an author's last write, or a whole table where a program lists one), and the keys it writes. Topic states are compared as the objects they are, so noting and comparing never goes through one.
 
-- **Start.** A fact runs as soon as nothing before it that is unfinished is expected to change the topics it writes or assumes. Up to 32 facts run at once, among the oldest 128. It runs on a view of its own: the committed state plus every finished fact before it that stands.
+- **Start.** A fact runs as soon as nothing before it that is unfinished is expected to change the topics it writes or expects something of. Up to 32 facts run at once, among the oldest 128. It runs on a view of its own: the committed state plus every finished fact before it that stands.
 - **Commit.** Facts commit strictly in log order. A run stands only if every key still reads as it did; otherwise it runs again. Where a run made anew comes to the same state of a topic, the engine keeps the earlier object, so what read that still stands. So state, outcomes, fuel and receipts are those of folding one by one.
 - **Barriers.** An upgrade or an import runs alone, and nothing after it starts before it commits. A program that is not `parallel` waits until it is the oldest.
 - **Late facts.** A fact that sorts before unfinished ones takes its place among them, and those that read what it changed run again.
@@ -33,7 +33,7 @@ A binding's name may stand for many topics: every part after the first is `*` (`
 
 ## Batch programs
 
-A batch program ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md)) says from a command's bytes alone which topics it reads, writes or adds to, and is called with many commands at once. A fact has one such command and nothing beside it. The fold gives neighbours to the program together, in the log's order, also when they use the same topics; only what a fact assumes about a last write, or another program's unfinished fact on one of its topics, makes it wait for the next call.
+A batch program ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md)) says from a command's bytes alone which topics it reads, writes or adds to, and is called with many commands at once. A fact has one such command and nothing beside it. The fold gives neighbours to the program together, in the log's order, also when they use the same topics; only what a fact expects of a last write, or another program's unfinished fact on one of its topics, makes it wait for the next call.
 
 - **What a command read** are the states of the topics it reads and writes. Where those are the same after an older fact arrived, its result is taken over like any other. What it only adds to is not among them.
 - **Adds are kept beside the state** (`TopicTree`), and merged when a later command reads the topic, or when a root is made. A payment never waits because its payee was just paid by somebody else, and an account that every payment adds to is merged once for many.

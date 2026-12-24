@@ -2039,6 +2039,22 @@ export function capable(
 }
 
 /**
+ * Whether this device may give a service back the log it lost: one that governs the page. Or the one
+ * that made it, unless it was removed, for as long as no device of anybody else who governs was ever
+ * let in: a page made for an owner who never opened it is held by nobody but its maker. A newer copy
+ * that an owner's device comes with still adds to the log what this one lacks.
+ */
+export function mayRestore(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: PrincipalId, at: number = regs.timeMs): boolean {
+  const state = authorityStateOf(genesis, regs), governs = (subject: string): boolean => canOn(state, subject, 'govern', PAGE, at)
+  if (governs(deviceSubjectOf(principalHex))) return true
+  if (principalHex !== genesis.creator || regs.revoked.has(principalHex) || actsAs(state, deviceSubjectOf(principalHex)) === null) return false
+  return [...regs.devices].every(device => {
+    const account = regs.accounts.get(device)
+    return device === principalHex || regs.keyringScopes.has(device) || !(governs(deviceSubjectOf(device)) || (account !== undefined && governs(accountSubject(account))))
+  })
+}
+
+/**
  * The role a principal holds on the page, for display: the first of the page's roles (the standard
  * ones from owner down, then defined ones by name) whose every capability it holds there. Null: none.
  */
@@ -4299,6 +4315,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           break
         }
         case 'circle': {
+          // Its name is used up with its keys: whoever started it would be back at them, or be handed them as a member
+          if (!next.circles.has(a.circle) && regs.groups.has(a.circle)) return reject('AUTHORITY_MALFORMED', `circle ${a.circle} ended: a new one has a new name`)
           const person = (id: PrincipalId): string | undefined => approvedAccount(next, id) ?? next.keyringOwners.get(id)?.accountId
           const mine = person(author)
           const circles = changeCircle(next.circles, author, a, id => mine !== undefined && person(id) === mine)

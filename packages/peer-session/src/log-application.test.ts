@@ -1169,7 +1169,7 @@ describe('a key epoch this device starts', () => {
         const value = Reflect.get(target, key, target) as unknown
         if (typeof value !== 'function') return value
         const fn = (value as (...args: unknown[]) => unknown).bind(target)
-        return key === 'submitAuthorityFact' ? async (...args: unknown[]) => { if (slow) { signed(); await late }; return fn(...args) } : fn
+        return key === 'submitAuthorityEntry' ? async (...args: unknown[]) => { if (slow) { signed(); await late }; return fn(...args) } : fn
       },
     }) as unknown as LogServiceApi
     return { host, hold: () => { slow = true }, signed: () => first, arrive: () => arrive() }

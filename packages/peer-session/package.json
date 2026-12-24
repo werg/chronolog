@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/peer-session",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -11,6 +11,7 @@
     "./worker": "./src/worker.ts",
     "./webrtc": "./src/webrtc.ts",
     "./link-stream": "./src/link-stream.ts",
+    "./passkey": "./src/passkey.ts",
     "./webrtc-native": "./src/webrtc-native.ts",
     "./kernel": "./src/kernel.ts",
     "./mirror": "./src/mirror.ts",

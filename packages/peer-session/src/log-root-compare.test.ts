@@ -1,12 +1,14 @@
 // A device that has a log's entries compares the roots others signed with its own (docs/FINALITY.md): a false one
 // is said loudly (`status.wrongRoots`), on a page with one signer as with several, and a true one never is.
 import { bytesToHex } from '@chronolog/canonical'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, decodeCasNode, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { lyingAbout } from './checkpoint-state-fixture.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
+import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
 
 const TALLY = 'export default { reduce(state, tx) { const s = { ...state }; s[tx.payload] = (s[tx.payload] ?? 0) + 1; return { ok: true, state: s } }, query(state) { return state } }'
@@ -28,8 +30,8 @@ async function page(sealed = false) {
   await setup.bootFromHost()
   expect((await setup.bindTopic({ domain: 'app', topic: 'tally', module: `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`, initialState: {} })).ok).toBe(true)
   await setup.close()
-  const open = async (identity: LogPrincipalIdentity) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
+  const open = async (identity: LogPrincipalIdentity, checkAfterMs = 0, store = new MemoryBytesStore()) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host, store, now, syncIntervalMs: 0, checkpoints: { publishEvery: 0, checkAfterMs } })
     if (sealed) app.session.setGroupKey(GROUP, 1, key)
     onTestFinished(() => app.close())
     await app.caughtUp()
@@ -49,7 +51,7 @@ async function page(sealed = false) {
     const through = app.session.finality(domain).finalThroughMs!
     return app.session.voteRoot(domain, { through, authority: through, root })
   }
-  return { clock, owner, voter, open, settle, sign }
+  return { clock, host, owner, voter, open, settle, sign }
 }
 const compared = (session: LogSession) => vi.waitFor(() => { expect(session.rootsCompared).toBeGreaterThan(0) }, { timeout: 10_000 })
 
@@ -99,4 +101,41 @@ for (const sealed of [false, true]) it(`says nothing of true ones, now and of th
   await voter.sync()
   await vi.waitFor(() => { expect(voter.session.rootsCompared).toBeGreaterThanOrEqual(6) }, { timeout: 20_000 })
   expect(voter.status.wrongRoots).toEqual([])
+}, 60_000)
+
+it('a new device that started from a false state on its one signature finds that out by itself, and shows what the entries say', async () => {
+  const p = await page(), owner = await p.open(p.owner)
+  for (const what of ['yes', 'no', 'no']) await owner.write('tally', 'vote', what)
+  await p.settle(owner)
+  const lie = await lyingAbout((await owner.session.exportCheckpoint('app'))!, 'tally', { yes: 9 }), bytes = encodeCheckpointBundle(lie)
+  const ref = await owner.content.put(bytes, { visibility: 'public' }) as { hash: string }
+  await owner.session.publishContent([ref.hash])
+  for (const part of lie.first) { const { bytes: of, links } = decodeCasNode(part); await owner.cas.put(of, links, 'public') }
+  await owner.session.publishState('app', lie.base.state!.hash)
+  expect(await owner.session.publishCheckpoint(lie, { roots: [ref.hash], refs: [ref] })).not.toBeNull()
+  // Shown at once: one who signs for the log said so
+  const fresh = await p.open(p.voter, 300)
+  expect(await fresh.query('tally', null)).toEqual({ yes: 9 })
+  await vi.waitFor(() => { expect(fresh.status.wrongRoots).toMatchObject([{ domain: 'app', stateRoot: lie.base.stateRoot, signedBy: [p.owner.id] }]) }, { timeout: 10_000 })
+  await fresh.caughtUp()
+  await vi.waitFor(async () => { expect(await fresh.query('tally', null)).toEqual({ yes: 1, no: 2 }) }, { timeout: 10_000 })
+}, 60_000)
+
+for (const sealed of [false, true]) it(`a true one is this device's own word once it has read the entries, and is not looked at again (${sealed ? 'private' : 'public'})`, async () => {
+  const p = await page(sealed), owner = await p.open(p.owner), store = new MemoryBytesStore()
+  for (const what of ['yes', 'no', 'no']) await owner.write('tally', 'vote', what)
+  await p.settle(owner)
+  p.clock.t++
+  await owner.publishCheckpoint(AUTHORITY_DOMAIN)
+  p.clock.t++
+  expect(await owner.publishCheckpoint('app')).toHaveLength(1)
+  const fresh = await p.open(p.voter, 300, store)
+  await fresh.sync()
+  expect(fresh.session.entriesUnchecked()).toBeGreaterThan(3)
+  await vi.waitFor(() => { expect(fresh.session.entriesUnchecked()).toBe(0) }, { timeout: 10_000 })
+  expect(fresh.status.wrongRoots).toEqual([])
+  expect(fresh.session.checkpointBaseOf('app')).toBeDefined()
+  await fresh.close()
+  const again = await p.open(p.voter, 300, store)
+  expect([again.session.checkpointBaseOf('app')?.entryCount, again.session.entriesUnchecked()]).toEqual([3, 0])
 }, 60_000)

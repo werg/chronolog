@@ -1,8 +1,5 @@
 import { rootNamed, type WrongRoot } from './signed-root.js'
-import { openLocalBranch } from './local-branch.js'
 import type { AudienceQuestion } from './authority-seats.js'
-import { BranchHistory, branchEntry, branchWrite } from './branch-history.js'
-import { BranchJournal } from './branch-journal.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import { operationError, SessionError } from './operation-error.js'
 import { domainLabel } from './domain-records.js'
@@ -26,7 +23,7 @@ import { LogSignals, logSignalDomain, type LogPresenceEntry, type LogPresenceMem
 import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
-import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry } from '@chronolog/kernel'
 import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
@@ -56,6 +53,7 @@ import { createSessionEffects, type LogSessionEffects } from './effect-release.j
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import {
   commandOfUpdate,
+  forkStateDigest,
   mapBranchOutcomes,
   type LogBranch,
   type LogBranchEntry,
@@ -67,7 +65,8 @@ import {
 import { createGuardians, recoveryMatchCode, type RecoveryGuardianSpec } from './log-recovery.js'
 import type { LogJoin } from './log-entrance.js'
 import type { LogStanding } from './authority-standing.js'
-import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, type LogEffectDeliveryPass } from './effect-delivery.js'
+import { BranchHistory, branchEntry, branchWrite } from './branch-history.js'
+import type { createEffectDeliverySupervisor, EffectSink, LogEffectDeliveryPass } from './effect-delivery.js'
 import {
   LOG_CHANGED_SIGNAL,
   NOTICE_MAX_ENTRIES,
@@ -100,7 +99,6 @@ import type { IdleHandle } from './idle-prefetch.js'
 import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { unpackCertificate } from './settled-sequence.js'
-import { forkStateDigest } from './log-session-branches.js'
 import type { AuthorityAt } from './log-authority-view.js'
 import type { GivenUp } from './contact-clock.js'
 import { DEFAULT_REBASE_ON, OwnWrites, type LogRefusal, type OwnWriteRecord, type OwnWriteState } from './log-own-writes.js'
@@ -825,6 +823,13 @@ export interface LogApplicationStatus {
    */
   readonly hostMissing: boolean
   /**
+   * The service got this log back from a device's copy after it lost it. It signs nothing in it, so what is written since isn't
+   * final. A device that holds more than that copy adds it by itself as it syncs (`LogSession.addToRestored`).
+   */
+  readonly hostRestored: boolean
+  /** While the service has a log that was given back: how many entries held here it isn't known to have. Until they are there, only this device has them. */
+  readonly onlyHere: number
+  /**
    * The service answered that the log is gone for good (`LOG_GONE`: the page it belonged to was
    * deleted). This session asks no more, on no timer and with no signal stream, until someone asks
    * it to: `sync()`, a write, `operations.retry`, `setOnline(true)` or `network.resume()`. What the
@@ -842,7 +847,7 @@ const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
   'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane',
 ])
-const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs'])
+const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
   'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
 ])
@@ -935,8 +940,11 @@ export interface OpenLogApplicationOptions {
    * While the service does not answer (a failed boot, or none within the wait), the device asks its
    * linked peers for the checkpoints they offer and installs one through the same checks; once the
    * wait is over and its linked peers were asked, it reads the domain from them whatever they offer.
+   * `checkAfterMs`, `checkEntries`: so long after it opened, a device that took states on others' signatures reads the
+   * entries under them and checks them itself (`LogSession.checkBases`, default 10 s), if they are no more than that many
+   * (default `CHECK_ENTRIES`; 0 never). What it shows doesn't wait for that; what it finds wrong is in `status.wrongRoots`.
    */
-  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly quietMs?: number; readonly minIntervalMs?: number; readonly serviceWaitMs?: number }
+  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly quietMs?: number; readonly minIntervalMs?: number; readonly serviceWaitMs?: number; readonly checkAfterMs?: number; readonly checkEntries?: number }
   /**
    * What the page asks right after it opened, in its own words and so the same on every device. A checkpoint this
    * device publishes brings the parts of the state these queries read before all others, and a picture of the answers. A wrong list costs a new device time and nothing else.
@@ -1014,6 +1022,10 @@ export const DEFAULT_CHECKPOINT_EVERY = 256
  * `minIntervalMs`: the interval bounds what checkpoints cost, never how much a reader folds.
  */
 export const CHECKPOINT_TAIL_BOUND = 8
+/** So long after it opened a device begins to check the states it took on others' signatures. */
+export const CHECK_AFTER_MS = 10_000
+/** A log with more entries under those is not read again from the start for it, unless the page says so. */
+export const CHECK_ENTRIES = 5_000
 /**
  * Votes past a domain's last checkpoint before another is published, facts or none: a
  * reader checks each of them, and a quiet domain is sealed for as long as others are written to. The
@@ -1340,7 +1352,6 @@ export class LogApplicationSession {
       },
       get: async (target, getOptions) => {
         if (target && typeof target === 'object' && !('id' in target) && (target as { visibility?: unknown }).visibility === 'private' && typeof (target as { hash?: unknown }).hash === 'string') {
-          const { readBlobDag } = await import('@chronolog/records')
           return readBlobDag(cas, (target as { hash: string }).hash, 'private')
         }
         if (getOptions?.offset !== undefined || getOptions?.length !== undefined) {
@@ -1509,7 +1520,8 @@ export class LogApplicationSession {
     // not scan it): a read that faults on one node then reads its neighbours ahead from the store
     // too, so a query over a large state restarts per batch of nodes, not per node
     if (options.cas === undefined) cas.markPartial()
-    // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
+    // Loaded on open: the package's passive entries never pull in the reducer runtime or content store.
+    // bench/checks/page-size.check.ts counts these (`ON_OPEN`)
     const [, , { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
       import('@chronolog/materializer/reducer-host-local'),
       Promise.all([preloadMLDSA65(), preloadStateTree()]),
@@ -3660,6 +3672,19 @@ export class LogApplicationSession {
     await this.letSign().catch(notOnSigners)
   }
 
+  /**
+   * A service that lost its votes asks for another key in place of its own. The first of the owner's devices that has given it
+   * back what it holds says yes unasked: only the old key can ask for that, and it hands on no more than it had.
+   */
+  async #renewVoter(): Promise<void> {
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined || this.session.owesRestored || !(this.id in regs.signers.devices)) return
+    for (const [id, { author, after, changes: [change, ...others], yes }] of regs.signersAsks) {
+      if (after !== regs.signers.step.number || others.length > 0 || change === undefined || !('service' in change) || change.service !== author || change.with === null || this.id in yes) continue
+      await this.answerSigners(id).catch(notOnSigners)
+    }
+  }
+
   /** Whether a device governs the log and is not one of those that sign. A group says itself who its devices are. */
   #shouldSign(id: PrincipalId): boolean {
     const at = this.session.authority!.latest(), regs = at.registers
@@ -4660,6 +4685,7 @@ export class LogApplicationSession {
   async #deliverKeysNow(explicitRecipient: string | null = null): Promise<void> {
     await this.#tendSeat()
     await this.#askToSign()
+    await this.#renewVoter()
     let at = this.session.authority?.latest()
     if (at === undefined || this.#groupsToDeliver(at).length === 0) return
     await this.#keysToProvisional()
@@ -4790,6 +4816,8 @@ export class LogApplicationSession {
       wrongRoots: [...this.session.wrongRoots],
 
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
+      hostRestored: this.session.hostRestored !== null,
+      onlyHere: this.session.onlyHere,
       hostGone: this.#hostGone,
       canRestoreHost: this.session.canRestoreHost,
     }
@@ -4802,12 +4830,32 @@ export class LogApplicationSession {
    */
   async restoreHost(): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
     const res = await this.session.restoreHost()
-    // Lockboxes this device delivered went with the service: deliver them again
+    this.#serviceLostKeys()
+    await this.sync()
+    return res
+  }
+
+  /** The keys this device sealed for others went with the service's store: it seals them again. */
+  #serviceLostKeys(): void {
     this.#delivered.clear()
     this.session.seatSecrets.sealAgain()
     this.#needsBoot = true
-    await this.sync()
-    return res
+  }
+
+  /** The service doesn't let this device read the log. Where that is news, and the log was given back, it syncs once more, to add what it holds. */
+  #heardOutside(known: boolean): void {
+    this.#syncError = null
+    if (!known && this.session.owesRestored) this.#syncAgain = true
+  }
+
+  /** Add what this device holds beyond a log that another copy gave back, once for each time the service lost it; whoever can't add all of it looks again after others wrote. */
+  async #addToRestored(): Promise<void> {
+    if (!this.session.owesRestored && !this.session.onlyHereMoved) return
+    const first = this.session.owesRestored
+    await this.session.addToRestored()
+    if (!first || this.session.owesRestored) return
+    this.#serviceLostKeys()
+    this.#syncAgain = true
   }
 
   onStatus(listener: (status: LogApplicationStatus) => void): () => void {
@@ -5303,6 +5351,18 @@ export class LogApplicationSession {
     }, Math.min(2_147_483_647, Math.max(delayMs, this.#retryAt - Date.now())))
   }
 
+  #checkTimer: ReturnType<typeof setTimeout> | null = null
+
+  /** Check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
+  #checkSoon(): void {
+    const { checkAfterMs = CHECK_AFTER_MS, checkEntries = CHECK_ENTRIES } = this.#openOptions.checkpoints ?? {}, entries = this.session.entriesUnchecked()
+    if (this.#checkTimer !== null || this.#closed || entries === 0 || entries > checkEntries) return
+    this.#checkTimer = setTimeout(() => {
+      void (this.#closed || !this.session.online ? Promise.resolve() : this.session.checkBases()).catch(() => undefined).finally(() => { this.#checkTimer = null; if (!this.#closed) this.#emitStatus() })
+    }, checkAfterMs)
+    ;(this.#checkTimer as { unref?: () => void }).unref?.()
+  }
+
   async #runSync(boot: boolean): Promise<void> {
     // Manual syncs, queued writes and reconnect kicks must respect the same deadline as timers.
     while (!this.#closed && this.#retryAt > Date.now()) {
@@ -5313,9 +5373,17 @@ export class LogApplicationSession {
       })
     }
     if (this.#closed || !this.session.online) return
+    const known = this.session.outside !== null
+    let adding = false
     try {
       // Known to be outside: its standing says when that is over, and costs less than a boot that is refused
-      if (this.session.outside !== null && !(await this.session.standing()).reads) { this.#syncError = null; return }
+      if (this.session.outside !== null && !(await this.session.standing()).reads) {
+        // A restored log may not know this device yet, though it governs: its entries show that
+        adding = this.session.owesRestored
+        if (adding) await this.#addToRestored()
+        adding = false
+        if (!(await this.session.standing()).reads) { this.#syncError = null; return }
+      }
       // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
       // explicit syncs and timer polls must still discover writes without a notice.
       let afterBoot: BootResponse | undefined
@@ -5326,7 +5394,7 @@ export class LogApplicationSession {
       }
       const waited = this.#waitingFor()
       let res = await this.session.syncWithHost(afterBoot)
-      if (this.session.outside !== null) { this.#syncError = null; return }
+      if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there
       const behind = this.session.prunedBehind()
@@ -5335,6 +5403,7 @@ export class LogApplicationSession {
         res = await this.session.syncWithHost(response)
       }
       this.session.settlingOnly(new Set(behind))
+      await this.#addToRestored()
       if (this.isAdministrator()) for (const { domain, ids, height } of this.session.entriesToForget()) await this.#forget(domain, ids, height)
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
@@ -5354,6 +5423,7 @@ export class LogApplicationSession {
       // neither asks for any (the join's own sync asks for what the answer did not bring)
       if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0) { this.#waitStreak = 0; this.#syncAgain = true }
       this.#lastSyncAtMs = Date.now()
+      this.#checkSoon()
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
       this.#hints?.afterSync()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : this.#historyLost()
@@ -5361,8 +5431,8 @@ export class LogApplicationSession {
       if (this.#relayWanted()) this.#startSignalLoop()
     } catch (err) {
       // Refused because it does not read the log is no fault: `status.standing` says it
-      if (this.session.outside !== null) this.#syncError = null
-      else this.#failed(err)
+      if (this.session.outside === null || adding) this.#failed(err)
+      else this.#heardOutside(known)
     } finally {
       for (const w of [...this.#settleWaiters]) w()
       this.#emitStatus()
@@ -6137,7 +6207,7 @@ export class LogApplicationSession {
    * delivery records and the sink's cursor in this session's store: run it after syncs, and again
    * after a crash, to resume.
    */
-  deliverEffects(options: {
+  async deliverEffects(options: {
     readonly sink: EffectSink
     readonly topic?: string
     readonly signal?: AbortSignal
@@ -6146,19 +6216,19 @@ export class LogApplicationSession {
     readonly now?: () => number
   }): Promise<LogEffectDeliveryPass> {
     const { topic, ...rest } = options
-    return deliverLogEffects({ ...rest, effects: this.effects(topic !== undefined ? { topic } : {}), store: this.#store })
+    return (await import('./effect-delivery.js')).deliverLogEffects({ ...rest, effects: this.effects(topic !== undefined ? { topic } : {}), store: this.#store })
   }
 
   /**
    * Built-in durable effect delivery supervisor (`createEffectDeliverySupervisor`) backed by this
    * session's local `BytesStore`.
    */
-  createEffectSupervisor(options: {
+  async createEffectSupervisor(options: {
     readonly sink: EffectSink
     readonly dispatchTimeoutMs?: number
     readonly now?: () => number
-  }): ReturnType<typeof createEffectDeliverySupervisor> {
-    return createEffectDeliverySupervisor({
+  }): Promise<ReturnType<typeof createEffectDeliverySupervisor>> {
+    return (await import('./effect-delivery.js')).createEffectDeliverySupervisor({
       store: this.#store,
       owner: { logId: this.logId, owner: 'application' },
       sink: options.sink,
@@ -6229,7 +6299,7 @@ export class LogApplicationSession {
     }
 
     const persistId = options.persist
-    const journal = persistId === undefined ? undefined : new BranchJournal(this.#store, this.logId, domain, persistId)
+    const journal = persistId === undefined ? undefined : new (await import('./branch-journal.js')).BranchJournal(this.#store, this.logId, domain, persistId)
     if (journal && options.scratchpad) throw new SessionError('BRANCH_PERSIST_CONFLICTS_SCRATCHPAD')
     if (journal && at) throw new SessionError('BRANCH_PERSIST_AT_UNSUPPORTED')
     const follow = options.follow ?? (!options.scratchpad && !journal && !at)
@@ -6240,7 +6310,7 @@ export class LogApplicationSession {
       ...(journal && { casPrefix: journal.casPrefix }),
       ...(at && { base: at.engine }),
     })
-    const branch = await openLocalBranch(engine, {
+    const branch = await (await import('./local-branch.js')).openLocalBranch(engine, {
       journal, follow, onRebase: options.onRebase,
       submit: options.scratchpad ? undefined : submission => this.submit(submission),
       domainOfTopic: topic => this.session.domainOfTopic(topic),
@@ -6257,7 +6327,7 @@ export class LogApplicationSession {
   /** List locally persisted private branches stored in this device's `BytesStore` for this log. */
   async listPersistedBranches(): Promise<readonly PersistedBranchSummary[]> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
-    return BranchJournal.list(this.#store, this.logId)
+    return (await import('./branch-journal.js')).BranchJournal.list(this.#store, this.logId)
   }
 
   /** Join an existing shared branch created by `app.branch({ shared: true })`. */
@@ -6465,6 +6535,7 @@ export class LogApplicationSession {
     if (this.#timer !== null) clearTimeout(this.#timer)
     if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
     if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
+    if (this.#checkTimer !== null) clearTimeout(this.#checkTimer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     await this.#checkpointRun
     this.#unsubscribe()

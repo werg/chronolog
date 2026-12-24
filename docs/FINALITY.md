@@ -44,7 +44,7 @@ of them, but doesn't have to be.
 Authored order is `(authorTime, factId)` for every domain, including the authority domain. A fact's
 author time is part of what its author signs. Envelopes of a private domain carry the inner fact's
 author time in clear unless the domain's privacy seals it (`privacy.authorTime: 'sealed'`). Then a
-replica learns it only by decrypting the envelope, and a blind signer doesn't learn it.
+replica learns it only by opening the entry, and a blind signer doesn't learn it.
 
 **The author's clock.** An author signs `authorTime = max(now, last own authorTime + 1, newest
 time any signer has closed there + 1, newest fact time it holds in the domain or the authority
@@ -94,6 +94,14 @@ keys of its group has two copies, and each counts by itself. A blind signer, whi
 Two votes after the same one, or one dated no later than the one it follows, prove that the signer lied. Everybody
 keeps the two as evidence, and from the date of the earlier one on nothing it says counts.
 
+**A signer lists no entry whose declared content is missing**, a program that a `bind` names included. Where the policy
+allows for signers who lie (`equivocators`, a committee `bft-qc`), each signer must hold that content itself. Elsewhere it is
+enough that it lies in one of the log's places, and only where none of them can be asked the signer has to hold it. The log's
+service is one: it takes no entry whose content it lacks and keeps that content as long as an entry declares it. Content that no
+place has, since its author reaches none, is loaded by one signer after the other from whoever has it, a minute apart, until one of
+them has given it to a place. Such a vote says that a place has the content, not that the signer has a copy: whoever wants it safe
+whatever becomes of the service keeps one on a device of their own. No verifier and no proof reads in which place it lay.
+
 **A vote speaks of nothing dated later than itself.** So no vote dated up to a cut says anything about what comes after
 it, and whoever starts at the cut needs none of them for what they list.
 
@@ -138,7 +146,7 @@ late write on a copy of the state, then its own newer writes to those topics on 
 - One would change something (a second entry of a list, a newer edit of the same record): the late
   write and the newer ones are written again now, in their old order. "Newer" is followed from write
   to write: one that writes topics `a` and `b` brings the later ones on `b`. What a write assumed of
-  another that moves (`assumes`) names the new one. Nothing limits how many move. With more than 256
+  another that moves (`expects`) names the new one. Nothing limits how many move. With more than 256
   newer ones the device doesn't try first whether the late one disturbs them: they all move.
 - One would change something and has to keep its place: it is in the log, or its date was asked for.
   Then the late write stays refused, and `refusals()` names it with what it wrote, so the page can
@@ -625,6 +633,28 @@ the two votes meet on a device, it keeps both, counts nothing that signer said f
 (`finality(domain).forks`; `onEvidence` tells when votes came). `notaryPolicy` trusts the
 service with more: its key alone decides everything.
 
+### A voter that lost its votes
+
+Two votes of a key after the same one are a lie and cost it its voice. So each voter, a device, a service or a member of a
+committee, writes down what it signs before anybody sees it, in one journal for the key and the log
+(`ProtocolStepJournal`). A journal that is gone, or older than what the log shows, can't say what else the key signed. Such a
+key is `lost`: it signs nothing new in that log, in any domain, for good. Its earlier votes stay valid.
+
+Another key takes its place by an ordinary step of the signers ([who signs](AUTHORITY_MODEL.md#211-who-signs-for-the-log)).
+A device that lost its store is let in again like any new device. A service does it without anybody noticing:
+
+1. It knows by itself. In a log that was given back, or where a vote of its own arrives that it doesn't have, it compares its
+   journal with the log. `LogServiceOptions.voteStore` puts the journal into a store that isn't lost or set back together with the
+   logs. If all it signed is back, it goes on under the same key. A vote that was written down and not stored goes out
+   first, as it was. In every other case, and wherever it isn't sure, the key counts as lost.
+2. The lost key signs one thing more: it asks for its successor (`{ service: old, with: new }`). The new key comes of the service's own and
+   of the step before, so the service keeps no list of keys.
+3. The first device of the owner that syncs gives the service what it lacks, and then says yes by itself. Nobody has to click.
+4. The new key lists what is not settled yet and closes nothing for one window (`slackMs`), so that whoever has more of the log, or
+   votes of the old key, can bring it.
+
+A vote of the old key that turns up later is one more vote in its chain. It proves no lie, since that key signed nothing beside it.
+
 ### Weighted signers
 
 A policy may weigh its keys: `committeePolicy([{ key: a, weight: 4 }, b, c, d], q)` names four
@@ -708,7 +738,11 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 - **Signer sets** come from the accepted facts before each `t` (see [Policies](#policies)).
 - **Key rotation.** A `group_epoch` fact at `t` sets `minWriteEpoch` from `t` on. A write sealed under
   an older epoch and dated after `t` is rejected by the fold. A write dated before the rotation stays
-  valid only while its window is open. Key delivery to a new member never waits for finality: a
+  valid only while its window is open. A copy under the older epoch that a link brings too late, from a
+  device that hadn't heard of the rotation, breaks no rule: it waits, shown nowhere, until a vote lists
+  it, its writer seals the entry again under the new key, or the domain is final past its date. At most
+  1,024 entries or 8 MiB of one link wait like that, and 4,096 or 32 MiB of all; the oldest go first, and
+  are asked for again when a vote lists them. Key delivery to a new member never waits for finality: a
   device that may deliver keys seals them as soon as it folds the admission and wrap key, and keeps
   a list of the keys it sealed on admissions not final yet (in its store). Once such an admission is
   final the entry is dropped. Should the log refuse the admission (late), the recipient is no member
@@ -730,7 +764,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen |
 | Persistence | Facts, votes, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | An owner or admin pushes the facts and votes it holds to an empty service, each signer's latest vote with the end (`completeRestore`), so a service that votes in the log goes on after its own last one and never gives two after the same. A device that boots hands the service the votes it lacks, which a restored service also goes on from. A device with a service votes only once it has read the votes there (a boot or a pull), so the same key on an emptied store goes on with its chain too |
+| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). What becomes of the service's votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
 | Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
 | Guest attestation clock | Author time in both. Expiry is bounded by the open window |
@@ -743,7 +777,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 
 A service is an untrusted peer with storage. It:
 
-- stores facts, envelopes, votes, content, lockboxes and checkpoints;
+- stores entries, votes, content, lockboxes and checkpoints;
 - serves them over plain HTTP: immutable `GET`s for content, cursor pages for facts and votes;
 - refuses writes it can show are unauthorized under its own provisional authority fold, to protect
   its storage, and rate-limits ingress by its own clock (a local decision);
@@ -833,8 +867,7 @@ facts the service gives while they fold to something else: it is dropped with ev
 checkpoint taken under it, and the device replays the log. Any other difference shows nothing: a
 service that lost a fact or the end of the log gives another history too, so the device goes on from
 its checkpoint and asks again. A history that does not end within 4,096 pages is an error of its own
-(`AUTHORITY_HISTORY_INCOMPLETE`). Every device checks this in the
-background, also where no domain needs the history. A kept fold's digest names the authority facts it
+(`AUTHORITY_HISTORY_INCOMPLETE`). A kept fold's digest names the authority facts it
 stands on in the same way.
 
 **A device's own writes before its base is replaced.** A rebase forgets the facts behind its cut. A
@@ -855,6 +888,27 @@ refuses while something is open there (`CHECKPOINT_OWN_WRITES_UNDECIDED`):
 
 An entry whose body the service dropped shows the time the service indexed it by. A hidden author time
 would show as 0, which a device takes for one behind its base, and it would go on without the entry.
+
+#### What a device checks itself
+
+A root that a signer votes for says: these entries come to this state. Anybody with the entries can check that, so no device
+goes by the signers' word for longer than it has to. The root at a cut `(throughMs, authorityMs)` is one thing on every
+device: the state after the last final entry dated through `throughMs`, with everything bound that the authority had bound by
+`authorityMs`, however the device came there and whatever it has folded since.
+
+- **Every root that others sign** is compared with the state that this device's own entries give at the same cut, as soon as it has
+  them all. That holds with one signer as with a committee, for the authority as for every other domain. It costs a hash where
+  the state was kept, and otherwise one fold of the past at a time, never while somebody waits.
+- **A state it started from** on others' signatures is looked at once, in idle time (`checkpoints.checkAfterMs`, 10 s after opening): a
+  session of its own reads the log from the genesis on, starts from no signed state and keeps nothing
+  (`LogSession.checkBases`). If the state comes out as it was signed, it is from then on the device's own word. In a log with more
+  than `checkpoints.checkEntries` entries (5,000) the signatures stand until the device has the entries for another reason.
+- **If another state comes out, those who signed said what the log doesn't hold.** `status.wrongRoots` names the domain, the cut, the
+  root and the signers. A device that had started there folds the log from the start and shows that.
+- **No verdict** where the service no longer has all of the entries, or this device lacks a key. Then the signatures are all there is.
+
+Nothing on the page waits for any of this. A signer alone can so mislead a new device for as long as it takes to read the
+entries, and never without leaving its signature under the lie.
 
 #### Checkpoints from peers
 
@@ -953,7 +1007,7 @@ need the hold rule, and the rest is local.
 | `refusalOf(factId)` | Why a fact was refused, including `{ code: 'late' }` |
 | `unfinalFacts(domain)`, `holdsFacts(domain)` | How many held facts are neither final nor refused; whether any is held |
 | `readEvidence(domain)` | What a read of the domain rests on now ([read evidence](#read-evidence)) |
-| `peerItems`, `peerFacts`, `peerVoteItems`, `peerVotes`, `ingestPeerVotes`, `onVotes`, `onEvidence` | What the peer fabric reconciles and pushes (facts and votes) |
+| `peerItems`, `peerEntries`, `ingestPeerEntries`, `peerVoteItems`, `peerVotes`, `ingestPeerVotes`, `onVotes`, `onEvidence` | What the peer fabric reconciles and pushes (entries and votes) |
 
 ### LogApplicationSession
 
@@ -976,7 +1030,7 @@ stands and still uses `op.finalized()`, `whenFinal` or `queryFinal` for what nee
 | Part | Values | Source |
 | --- | --- | --- |
 | `ordering` | `state`: `final` when the state folds final facts only, else `provisional`; `finalThroughMs`; counts `final` (a checkpoint's facts included), `provisional` (folded on top, not final) and `refused` | The fold's final prefix and the domain's decisions: `final` is `finality(domain).finalCount`, `refused` its `refused`, and each provisional fact is `accepted` or `provisional` in `factStatus` |
-| `computation` | `local-replay`, or `checkpoint-trusted` with the checkpoint's cut, root and fact count | Whether the domain started from a checkpoint whose claim a principal entitled to anchor it signed (`checkpoints.trust`) |
+| `computation` | `local-replay`, or `checkpoint-trusted` with the checkpoint's cut, root and fact count | Whether the domain started from a checkpoint whose root enough of the log's signers voted for (`checkpoints.trust`) |
 | `availability` | `history-complete`, `checkpoint` (nothing held at or before its cut) or `pruned` (the service dropped history this device had not read) | The checkpoint base and `prunedBehind` |
 
 The authority domain is not a domain a view shows (`undefined`); `finality('authority')` reports
@@ -989,8 +1043,8 @@ was never folded), and a live view takes a revision with new evidence as new, at
 A trusting reader and a replica of the whole history count the same final facts.
 
 A session opens without a service: `LogSession.open({ genesis, identity, store, … })` takes the
-genesis directly (`buildLogGenesis` makes one), and `host` is optional. Facts and votes come from `ingestPeerFacts`,
-`ingestPeerEnvelopes` and `ingestPeerVotes`, which is what the peer fabric calls.
+genesis directly (`buildLogGenesis` makes one), and `host` is optional. Entries and votes come from `ingestPeerEntries`
+and `ingestPeerVotes`, which is what the peer fabric calls.
 
 ## Observation coverage and votes
 
@@ -1066,13 +1120,12 @@ frontier digest.
   from it (a silent source asked alongside holds nothing up), kept and served on, and one nobody
   holds is unavailable at once while its domain's writes still fold; facts dated before the genesis
   are refused (`before_genesis`) at once on every replica and after a reopen, and a service refuses
-  to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
+  to store one. Then a notary policy with a relay that reverses entries, drops votes and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
-  `log-anchors.test.ts` unit-tests chains, votes, quorums (an accepting and a refusing quorum overlap
-  in more than `e` signers), one equivocator of four, cuts with late and hidden listings, and facts
-  before the genesis. Each decision there is checked against the same call over the verifier's state
-  (`AnchorChains`). `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
-  `log-peer-facts.test.ts` rejects forged facts and statements from a peer. The `guest limits in
+  `log-anchors.test.ts` checks the quorums of a policy (an accepting and a refusing quorum overlap
+  in more than `e` signers); `vote-book.test.ts`, `vote-decision.test.ts` and `vote-closing.test.ts`
+  check chains, decisions and closings. `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
+  `log-peer-facts.test.ts` rejects a forged fact and a forged vote from a peer. The `guest limits in
   the fold` tests in `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
   owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
   a third write is re-authored and lands in the next window, also when the device restarts between

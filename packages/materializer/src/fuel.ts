@@ -20,6 +20,9 @@ export class FuelExhaustedError extends Error {
   }
 }
 
+/** Fuel limit of an unmetered invocation: never reached; the local watchdog bounds it instead. */
+export const UNMETERED_FUEL = Number.MAX_SAFE_INTEGER
+
 /**
  * One deterministic fuel budget for a whole invocation (genesis `limits.maxFuel`), shared by
  * nested `ctx.query()` calls. Every metered resource charges it: QuickJS interrupt ticks, metered

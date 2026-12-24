@@ -90,7 +90,7 @@ async function makePage(before: number) {
     const c1 = perfCounters()
     const d = (k: string) => (c1[k] ?? 0) - (c0[k] ?? 0)
     const t = meterTotals([meter])
-    return { app: device, measured: { reduces: d('vm.reduce'), verifies: d('mldsa65.verify'), factVerifies: d('mldsa65.verify:chronolog/fact/v1'), requests: t.requests, ms: Math.round(ms), byMethod: t.byMethod } }
+    return { app: device, measured: { reduces: d('vm.reduce'), verifies: d('mldsa65.verify'), factVerifies: d('mldsa65.verify:chronolog/entries/v2'), requests: t.requests, ms: Math.round(ms), byMethod: t.byMethod } }
   }
   return { open, close: () => app.close() }
 }

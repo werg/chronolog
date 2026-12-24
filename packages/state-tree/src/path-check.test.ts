@@ -7,7 +7,8 @@ import { NO_END } from '@chronolog/authority/seats'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { Tree, WitnessError } from './index.js'
 import { A, AT, F, fill, hash, keyOf, KEYS, laptop, logSigners, madeStep, OTHER_LOG, passkey, phone, service, shown, tablet, thief, took, usual, vote as voteOf, type Person, type VoteSaid } from './path-check.fixture.js'
-import { checkPath, checkRoot, walkSteps, type PathEvidence, type PathQuestion, type ShownEntry, type ShownStep } from './path-check.js'
+import { checkPath, type PathEvidence, type PathQuestion } from './path-check.js'
+import { checkRoot, walkSteps, type ShownEntry, type ShownStep } from './signers.js'
 
 const STATE = { notes: { ann: 'hello', ben: 'there' }, account: { ada: 7 } }
 let tree: Tree, root: Uint8Array

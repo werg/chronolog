@@ -4,7 +4,7 @@
  */
 import { bytesToHex, compareBytes, type StepName } from '@chronolog/canonical'
 import { decodeEntry, readVoteRoot, showParts } from '@chronolog/kernel'
-import { type LogSigners, rootsList, type ShownEntry, type ShownStep, walkSteps } from '@chronolog/state-tree/path-check'
+import { type LogSigners, rootsList, type ShownEntry, type ShownStep, walkSteps } from '@chronolog/state-tree/signers'
 import type { OpenedEntry } from './entry-log.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { LogCheckpoint, OfferedCheckpoint, StoredLogEntry } from './log-session-types.js'

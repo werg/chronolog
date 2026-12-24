@@ -1,6 +1,6 @@
 import { invocationEffectId, type InvocationEffectIdentity } from './effect-identity.js'
 import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
-import { verifyP256Sync } from '@chronolog/crypto/standards'
+import type { verifyP256Sync } from '@chronolog/crypto/standards'
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import {
   newQuickJSWASMModuleFromVariant,
@@ -30,11 +30,14 @@ import {
   createEmptyProllyTreeSync,
   getProllyEntrySync,
   getProllyRootInfoSync,
+  missingRangeValuesSync,
   mutateProllyTreeSync,
   rangeProllyEntriesSync,
   prollyValueLinks,
   type ProllyKeyMode,
   type ProllyMutation,
+  type ProllyRangeEntry,
+  type ProllySyncRangeOptions,
 } from '@chronolog/prolly'
 import {
   casRef,
@@ -59,14 +62,11 @@ import {
   FuelExhaustedError,
   FuelMeter,
   type FuelRecording,
-  ReducerStuckError,
   UNMETERED_FUEL,
   HOST_CALL_FUEL,
   hostBytesFuel,
-  isHostStackOverflow,
-  WASM_BUILTIN_ID,
-  WasmSandbox,
-} from './wasm-sandbox.js'
+} from './fuel.js'
+import type { WasmSandbox } from './wasm-sandbox.js'
 import type { ComputePriority, CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
 import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
@@ -78,7 +78,7 @@ import { moduleBuiltins } from './builtin-need.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
-import { HostFaultError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { HostFaultError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError, isHostStackOverflow, ReducerStuckError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
@@ -190,10 +190,15 @@ function collectGarbage(runtime: QuickJSRuntime, ctx: QuickJSContext, limit: num
 }
 /** Fuel per ML-DSA-65 verification (P-256 costs twice this), on top of the per-call/byte cost. */
 export const SIGNATURE_VERIFY_FUEL = 20
-export { WASM_BUILTIN_ID }
+export const WASM_BUILTIN_ID = 'wasm@1'
 
 /** Demand-page faults on nodes already loaded once in the same invocation (cache thrash) before it gives up. */
 const MAX_REPEAT_FAULTS = 256
+/** Bytes one fault that names several nodes loads: little beside a page on a phone. The rest comes with the next run. */
+const FAULT_BYTES = 8 * 1024 * 1024
+/** A call that reads more than this device keeps in memory. The bound is the device's, so the failure is too. */
+const workingSetFault = (cas: ContentAddressedStore, cause: unknown): HostFaultError =>
+  new HostFaultError(`one call reads more content than this device keeps in memory at once (maxCacheBytes ${cas.maxCacheBytes})`, { cause })
 /** Distinct derivations one invocation may wait on (each resolved once, then answered from its host). */
 const MAX_DERIVATIONS_PER_INVOCATION = 64
 /**
@@ -322,6 +327,13 @@ export class HostReadPendingError extends Error {
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (HOST_READ_PENDING_BRAND in value || Object.prototype.isPrototypeOf.call(HostReadPendingError.prototype, value))
   }
+}
+
+/** The check of P-256 signatures, once a program has asked for one: the call that did runs again. */
+let checksP256: typeof verifyP256Sync | undefined
+function p256(): typeof verifyP256Sync {
+  if (checksP256 === undefined) throw new HostReadPendingError('verifyP256', async () => { checksP256 = (await import('@chronolog/crypto/standards')).verifyP256Sync })
+  return checksP256
 }
 
 function unknownFoldHead(kind: 'topic' | 'author', key: string): string {
@@ -914,7 +926,8 @@ export class QuickJsSandbox {
   readonly #nestedQueryMemo = new Map<string, { readonly value: JsonValue; readonly charges: FuelRecording }>()
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
-  readonly #wasmSandbox: WasmSandbox
+  /** Runs the WebAssembly of programs. Few have any, so its code comes with the first call that does. */
+  #wasmSandbox: WasmSandbox | null = null
   readonly #jetRegistry: JetRegistry | undefined
   readonly #auditMode: boolean
   /** Each running top-level invocation's machine calls, across its attempts (`MachineCallLog`). */
@@ -940,10 +953,6 @@ export class QuickJsSandbox {
     this.#nestedMemo = options.nestedQueryMemo !== false
     this.#jetRegistry = options.jetRegistry
     this.#auditMode = options.auditMode === true
-    this.#wasmSandbox = new WasmSandbox({
-      ...(options.jetRegistry !== undefined ? { jetRegistry: options.jetRegistry } : {}),
-      ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
-    })
   }
 
   readonly #vmImages: boolean
@@ -1059,8 +1068,18 @@ export class QuickJsSandbox {
     return true
   }
 
-  get wasmSandbox(): WasmSandbox {
+  /** Null until a program had some to run. */
+  get wasmSandbox(): WasmSandbox | null {
     return this.#wasmSandbox
+  }
+
+  /** Where it isn't here yet, the call waits for it and runs again, as for a module that has to be compiled. */
+  #wasm(): WasmSandbox {
+    if (this.#wasmSandbox !== null) return this.#wasmSandbox
+    throw new PendingWasmCompileError(async () => {
+      const { WasmSandbox } = await import('./wasm-sandbox.js').catch((cause: unknown) => { throw new HostFaultError('wasm: its runtime did not load', { cause }) })
+      this.#wasmSandbox ??= new WasmSandbox({ ...(this.#jetRegistry === undefined ? {} : { jetRegistry: this.#jetRegistry }), auditMode: this.#auditMode })
+    }, () => { throw new HostFaultError('wasm: its runtime is not loaded') })
   }
 
   #disposed = false
@@ -1076,7 +1095,7 @@ export class QuickJsSandbox {
     }
     this.#moduleCache.clear()
     this.#nestedQueryMemo.clear()
-    this.#wasmSandbox.clearCache()
+    this.#wasmSandbox?.clearCache()
   }
 
   /**
@@ -1168,6 +1187,8 @@ export class QuickJsSandbox {
     // Nodes faulted in stay readable until the invocation ends (`retainReads`), even when the
     // working set exceeds the LRU cache.
     const faulted = new Set<string>()
+    /** Bytes loaded that `retainReads` had no room for: only the read cache holds them. */
+    let passing = 0
     let derivations = 0
     let hostReads = 0
     let provisions = 0
@@ -1198,7 +1219,7 @@ export class QuickJsSandbox {
               const wasmFileRef = getOwn(inspected.pkg.files, inspected.pkg.wasm.entry)
               if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
               const wasmHash = parseCasRef(wasmFileRef)
-              const wasmResult = this.#wasmSandbox.invokeReducer({
+              const wasmResult = this.#wasm().invokeReducer({
                 wasmHash,
                 method: input.method,
                 logId: input.logId ?? '',
@@ -1240,10 +1261,21 @@ export class QuickJsSandbox {
             throw new MissingDependencyError(err.pageFileRoot, 'cas')
           }
           if (err instanceof MissingDependencyError && await (err instanceof MissingContentNodesError
-            ? input.cas.ensureLoadedMany(err.nodes, readPartition).then(held => held.every(Boolean))
+            ? input.cas.ensureLoadedMany([err.hash, ...err.nodes], readPartition, { maxBytes: Math.min(FAULT_BYTES, input.cas.maxCacheBytes / 4) }).then(held => held[0] === true)
             : input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent }))) {
-            if (faulted.has(err.hash)) repeats++
-            faulted.add(err.hash)
+            if (faulted.has(err.hash)) {
+              repeats++
+              // More than the cache holds has passed through it: no further run holds all of it
+              if (passing > input.cas.maxCacheBytes) throw workingSetFault(input.cas, err)
+            }
+            for (const hash of err instanceof MissingContentNodesError ? err.nodes : [err.hash]) {
+              if (faulted.has(hash)) continue
+              const node = input.cas.getSyncView(hash, readPartition)
+              if (node === null && hash !== err.hash) continue
+              faulted.add(hash)
+              // Gone right after it was loaded: larger than the cache
+              if (!input.cas.retains(hash)) passing += node === null ? Infinity : node.bytes.byteLength
+            }
             continue
           }
           if (err instanceof UnsupportedReducerRuntimeError && provisions < PROVIDED_BUILTINS.length) {
@@ -1287,7 +1319,11 @@ export class QuickJsSandbox {
       const qjs = await loadQuickJsModule(this.#wasmModule)
       const fuel = this.#meterFor(input)
       meters.push(fuel)
-      const result = this.#invokeSync(qjs, input, 0, fuel)
+      let result: ReducerInvocationResult
+      try { result = this.#invokeSync(qjs, input, 0, fuel) } catch (err) {
+        // A node that was loaded and is gone again is no missing content
+        throw err instanceof MissingDependencyError && faulted.has(err.hash) ? workingSetFault(input.cas, err) : err
+      }
       if (fuel.stuck) throw new ReducerStuckError()
       return withUsage(input, result, fuel)
     } finally {
@@ -1518,6 +1554,22 @@ export class QuickJsSandbox {
     const meterNodes: CasNodeMeter = (kind, bytes) => {
       fuel.chargeResource(kind === 'read' ? 'pageReads' : 'pageWrites', 1, hostBytesFuel(bytes))
     }
+    /**
+     * The entries of a range. Each miss runs the whole call again, so one names everything the range is
+     * going to read next: a leaf its siblings, a value the other values the store has to load. With a
+     * limit the siblings may be past the end, so a leaf is loaded without them.
+     */
+    const rangeEntries = (root: string, range: Omit<ProllySyncRangeOptions, 'onMissingCas'>): readonly ProllyRangeEntry[] =>
+      metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
+        ...range,
+        onMissingCas: (hash, parent) => {
+          const values = parent === undefined ? missingRangeValuesSync(cas, root, range) : []
+          if (!values.includes(hash)) return tripMissing(hash, 'cas', range.limit === undefined ? parent : undefined)
+          const absent = new MissingContentNodesError(hash, values)
+          interruption ??= absent
+          throw absent
+        },
+      }))
     /** Roots this invocation produced or read out of a tree: reachable from its output or state, never an input. */
     const producedRoots = new Set<string>()
     let stateRoots: ReadonlySet<string> | null = null
@@ -1999,7 +2051,7 @@ export class QuickJsSandbox {
               if (!/^(?:[0-9a-f]{66}|[0-9a-f]{130})$/u.test(pubHex) || !/^(?:[0-9a-f]{2}){8,72}$/u.test(sigHex)) return ctx.false
               fuel.chargeResource('sigVerifies', 2, 2 * SIGNATURE_VERIFY_FUEL)
               chargeBytes(msgBytes.byteLength)
-              return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
+              return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => p256()(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
             })
 
             bindFn('canonicalJson', (valH, limitsH) => {
@@ -2107,7 +2159,7 @@ export class QuickJsSandbox {
               if (!Array.isArray(args) || !args.every(n => typeof n === 'number' && Number.isFinite(n))) {
                 throw new Error('WASM_ARGS_INVALID')
               }
-              const result = this.#wasmSandbox.invokeNumeric(hash, exportName, args, {
+              const result = this.#wasm().invokeNumeric(hash, exportName, args, {
                 cas,
                 readPartition,
                 writePartition,
@@ -2126,7 +2178,7 @@ export class QuickJsSandbox {
               admitContent(hash)
               const exportName = exactString(exportH)
               const parsedInput = normalizeJsonValue(JSON.parse(exactString(inputJsonH)) as unknown)
-              const result = this.#wasmSandbox.invokeJson(hash, exportName, parsedInput, {
+              const result = this.#wasm().invokeJson(hash, exportName, parsedInput, {
                 cas,
                 readPartition,
                 writePartition,
@@ -2446,13 +2498,12 @@ export class QuickJsSandbox {
               }
               const limit = typeof opts.limit === 'number' ? opts.limit : undefined
               // Every leaf and value the scan visits is charged as it goes: an unbounded scan stops at the fuel budget.
-              const entries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
+              const entries = rangeEntries(root, {
                 partition: readPartition,
                 ...(start !== undefined ? { start } : {}),
                 ...(end !== undefined ? { end } : {}),
                 ...(limit !== undefined ? { limit } : {}),
-                onMissingCas: h => tripMissing(h, 'cas'),
-              }))
+              })
               const out = entries.map(e => {
                 noteValueRefs(e.value)
                 return { key: decodeUtf8(e.key), value: decodeUtf8(e.value), valueHash: e.valueHash }
@@ -2639,13 +2690,12 @@ export class QuickJsSandbox {
               }
 
               const rangeFrom = (start: Uint8Array, bounds: { readonly end?: Uint8Array | undefined; readonly limit?: number }) => {
-                const entries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
+                const entries = rangeEntries(root, {
                   partition: readPartition,
                   start,
                   ...(bounds.end !== undefined ? { end: bounds.end } : {}),
                   ...(bounds.limit !== undefined ? { limit: bounds.limit } : {}),
-                  onMissingCas: h => tripMissing(h, 'cas'),
-                }))
+                })
                 for (const entry of entries) noteValueRefs(entry.value)
                 return entries
               }

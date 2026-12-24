@@ -197,8 +197,8 @@ export interface DstPeerNode {
  * Multi-replica Deterministic Simulation Testing (DST) over page-log `LogSession`s: virtual clocks
  * with per-peer skew, partitions, drops, duplicates and reordering of peer fact bundles, crash and
  * cold reopen from the durable store, peers blind to private domains, and `TraceRecorder` export
- * for closed-loop TLA+ trace validation. Peers exchange facts peer to peer (`peerFacts` /
- * `ingestPeerFacts`); the service is reached only while a peer is online.
+ * for closed-loop TLA+ trace validation. Peers exchange entries peer to peer (`peerEntries` /
+ * `ingestPeerEntries`); the service is reached only while a peer is online.
  */
 export class DstCluster {
   readonly rng: DeterministicRng

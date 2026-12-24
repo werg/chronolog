@@ -58,6 +58,9 @@ export function shownFits(parts: readonly EntryPart[]): boolean {
   return shown.length <= MAX_SHOWN && shown.reduce((bytes, part) => bytes + encodeKernelCbor(part).length, 0) <= MAX_SHOWN_BYTES
 }
 
+/** Whether an entry brings something of another log: what is shown of it, or a rule for going by it. */
+export const bringsSource = ({ shown, says }: { readonly shown: readonly unknown[]; readonly says: readonly { readonly relation: string }[] }): boolean => shown.length > 0 || says.some(({ relation }) => relation === 'source')
+
 /** Whose keys one needs to check the words among these. */
 export const shownSigners = (shown: readonly ShownRows[]): Uint8Array[] => shown.flatMap(({ word }) => signersOfWord(word))
 

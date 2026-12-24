@@ -7,6 +7,7 @@ const MISSING_CONTENT_TREE_BRAND = Symbol.for('chronolog.MissingContentTreeError
 const MISSING_CONTENT_NODES_BRAND = Symbol.for('chronolog.MissingContentNodesError')
 const OP_TIMEOUT_BRAND = Symbol.for('chronolog.OperationalTimeoutError')
 const UNSUPPORTED_RUNTIME_BRAND = Symbol.for('chronolog.UnsupportedReducerRuntimeError')
+const REDUCER_STUCK_BRAND = Symbol.for('chronolog.ReducerStuckError')
 const UNSUPPORTED_SCOPE_BRAND = Symbol.for('chronolog.UnsupportedInterpretationScopeError')
 
 /** Errors a reducer invocation ends with, shared by the sandbox and the reducer host (reducer-host.ts). */
@@ -183,4 +184,25 @@ export class UnsupportedInterpretationScopeError extends Error {
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (UNSUPPORTED_SCOPE_BRAND in value || Object.prototype.isPrototypeOf.call(UnsupportedInterpretationScopeError.prototype, value))
   }
+}
+
+/**
+ * An unmetered invocation ran past the local wall-clock watchdog. Not an outcome: the kernel stops
+ * materializing before the op and reports it as `stuck` until an administrator quarantines it.
+ */
+export class ReducerStuckError extends Error {
+  readonly code = 'REDUCER_STUCK' as const
+  readonly [REDUCER_STUCK_BRAND] = true
+  constructor() {
+    super('REDUCER_STUCK')
+    this.name = 'ReducerStuckError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (REDUCER_STUCK_BRAND in value || Object.prototype.isPrototypeOf.call(ReducerStuckError.prototype, value))
+  }
+}
+
+/** True for the host engine's own native stack overflow (V8/JSC/SpiderMonkey `RangeError`/`InternalError`). */
+export function isHostStackOverflow(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'RangeError' || err.name === 'InternalError') && /call stack|too much recursion/i.test(err.message)
 }

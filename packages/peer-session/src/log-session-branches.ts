@@ -4,7 +4,7 @@ import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './relea
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
-import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, setOwn, sha256Sync } from '@chronolog/canonical'
 import {
   reconstructCleanForkDb,
   type CleanForkReconstructionResult,
@@ -25,7 +25,7 @@ import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-au
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
-import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
+import { forkBaseTailDigest, type LogBranchExportCasOptions, type LogBranchExportedCasNode, type SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 import type { ProgramBuilds } from '@chronolog/materializer'
@@ -95,6 +95,8 @@ export interface LogSessionBranchesAccess {
   provisionalFacts(domain: string): readonly LogEntry[]
   /** Every entry of the domain this device holds and can read, by id. */
   entriesOf(domain: string): ReadonlyMap<string, LogEntry>
+  /** Loads what the folds of these need (`LogSession.#readyFor`). */
+  readyFor(entries: readonly LogEntry[]): Promise<void>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }>
   readonly pseudonymSeeds: Map<string, Uint8Array>
@@ -134,6 +136,7 @@ async function foldIsolated(
   const { signal } = options, { scratch } = policy
   signal?.throwIfAborted()
   const { entry, key } = isolatedEntry(session, spec, engine, parts, options), factId = entry.id
+  await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
   if (!scratch) session.suppressPendingAttestations++
   try {
@@ -547,11 +550,6 @@ export async function simulateCommand(session: LogSessionBranchesAccess, params:
   return { outcomes: run.outcomes, topicStates }
 }
 
-/** sha256 over a fork base's tail entry ids, in authored order (`ForkBase.tailDigest`). */
-export function forkBaseTailDigest(factIds: readonly string[]): string {
-  return bytesToHex(sha256Sync(utf8(`chronolog/fork-base-tail/v1\n${factIds.join('\n')}`)))
-}
-
 /** This device's current view of a domain, named as a fork base: its final prefix, then the tail its live fold holds. */
 export function currentForkBase(session: LogSessionBranchesAccess, domain: string): { readonly base: ForkBase; readonly tail: readonly LogEntry[] } {
   const rows = session.provisionalFacts(domain).map(entry => ({ entry, id: entry.id, t: entry.head.at! })).sort(compareAuthored)
@@ -610,11 +608,6 @@ export async function foldForkBase(session: LogSessionBranchesAccess, base: Fork
   await session.foldRows(engine, domain, [...covered, ...tail].map(entry => ({ id: entry.id, entry, t: entry.head.at! })))
   await session.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
   return engine
-}
-
-/** A topic state's digest, as fork participants compare the base they replayed with the child's bindings. */
-export function forkStateDigest(state: unknown): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor(state ?? null)))
 }
 
 /** Fork a domain (§8.4): in memory, or as a log of its own (full-history / clean-fork). */

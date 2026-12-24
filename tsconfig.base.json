@@ -157,6 +157,9 @@
       "@chronolog/state-tree/path-check": [
         "./packages/state-tree/src/path-check.ts"
       ],
+      "@chronolog/state-tree/signers": [
+        "./packages/state-tree/src/signers.ts"
+      ],
       "@chronolog/authority": [
         "./packages/authority/src/index.ts"
       ],
@@ -189,6 +192,9 @@
       ],
       "@chronolog/peer-session/link-stream": [
         "./packages/peer-session/src/link-stream.ts"
+      ],
+      "@chronolog/peer-session/passkey": [
+        "./packages/peer-session/src/passkey.ts"
       ],
       "@chronolog/peer-session/webrtc-native": [
         "./packages/peer-session/src/webrtc-native.ts"

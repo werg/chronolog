@@ -24,7 +24,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
     try {
       const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
-      const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3',
+      const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v4', profile: 'wasi-proc-v3',
         program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 })
       const module = await putPackageDag(cas, { name: 'test/attestation-transaction', version: '1.0.0', runtime: 'esm-quickjs',
         files: { 'index.mjs': `
@@ -64,7 +64,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
     try {
       const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
-      const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3',
+      const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v4', profile: 'wasi-proc-v3',
         program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 })
       const module = await putPackageDag(cas, { name: 'test/domain-grant-isolation', version: '1.0.0', runtime: 'esm-quickjs',
         files: { 'index.mjs': `
@@ -105,7 +105,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
       await fc.assert(fc.asyncProperty(fc.boolean(), fc.integer({ min: 0, max: 1000 }), async (reverse, value) => {
         const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
         const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
-        const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3',
+        const descriptor = await putWasiProcV3Descriptor(cas, { format: 'chronolog-wasi-process-descriptor/v4', profile: 'wasi-proc-v3',
           program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 })
         const module = await putPackageDag(cas, { name: 'test/attestation-isolation', version: '1.0.0', runtime: 'esm-quickjs',
           files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'] }, 'public')

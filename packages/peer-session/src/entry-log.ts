@@ -17,7 +17,7 @@ import type { AuthoredEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { idOfKey, keysBeside, type KeyOf, wholeKeys, type WholeKey } from './log-keys.js'
 import type { ResultNode } from './log-result-nodes.js'
-import type { DomainRecord, GivenEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
+import type { DomainRecord, GivenEntry, JointEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
 
 const VOTES = 'votes/'
 /** The domain that holds the votes on `domain`. No domain of a genesis can have such a name. */
@@ -202,13 +202,11 @@ export interface KeptEntry extends StoredLogEntry {
 
 /** Whose whole keys go beside entries: of those whose signatures everybody can check, each once. */
 export function signersOf(entries: readonly Uint8Array[]): Uint8Array[] {
-  const found = new Map<string, Uint8Array>()
-  for (const bytes of entries) {
-    const outer = decodeAnyEntry(bytes), by = [outer.head.by]
-    if (!('sealing' in outer) && outer.parts.some(([name]) => name === 'with' || name === 'entry' || name === 'shown/0')) by.push(...signersIn(readEntry(outer)))
-    for (const id of by) found.set(bytesToHex(id), id)
-  }
-  return [...found.values()]
+  return [...new Map(entries.flatMap(bytes => outerSigners(decodeAnyEntry(bytes))).map(id => [bytesToHex(id), id])).values()]
+}
+
+function outerSigners(outer: Entry | SentEntry): Uint8Array[] {
+  return !('sealing' in outer) && outer.parts.some(([name]) => name === 'with' || name === 'entry' || name === 'shown/0') ? signersIn(readEntry(outer)) : [outer.head.by]
 }
 
 /** Those keys, as far as they are here. */
@@ -274,12 +272,16 @@ export interface EntryLogHost {
   newestKey(label: FactLabel): { readonly epoch: number; readonly key: Uint8Array } | null
   /** Dated further ahead than this device takes entries: it waits. */
   isFuture(domain: string, atMs: number): boolean
+  /** Whether the votes settle what becomes of a copy sealed under a key that is over: one lists it, or they are past its date. */
+  settled(domain: string, copy: string, atMs: number): boolean
   /** The state this device starts from has everything of this date already. */
   behind(domain: string, atMs: number): boolean
   /** These are about to be checked, new here and from somebody else. */
   coming(domain: string, rows: readonly StoredLogEntry[], checks: readonly SignatureCheck[]): Promise<void>
   /** Its signatures hold and it can be read: `leave` it because this device has or wants none of it, `refuse` it, or `later`, when this device can judge it. */
-  judge(domain: string, entry: LogEntry, epoch: number | null, source: EntrySource): Promise<'take' | 'leave' | 'refuse' | 'later'>
+  judge(domain: string, entry: LogEntry, epoch: number | null, source: EntrySource): Promise<Verdict>
+  /** Before an entry is held, wherever it came from: whatever a fold of it needs is loaded (`LogSession.#readyFor`). */
+  ready(entries: readonly LogEntry[]): Promise<void>
   /** A copy is held now. `isNew`: its entry can be read and wasn't here in any copy. */
   held(domain: string, row: KeptEntry, entry: LogEntry | null, isNew: boolean): void
   /** Somebody gave one that is here already. */
@@ -295,9 +297,11 @@ export interface EntryLogHost {
   taken(domain: string, copies: readonly string[], source: EntrySource, options: TakeOptions): Promise<void>
 }
 export type EntrySource = 'author' | 'service' | 'peer' | 'store'
+/** `too old`: sealed under a key that was over by its date, so it waits for the votes to settle it (`settled`). */
+export type Verdict = 'take' | 'leave' | 'refuse' | 'later' | 'too old'
 
-/** One that somebody gave. */
-export type IncomingEntry = Pick<KeptEntry, 'entry' | 'unchecked' | 'unsent' | 'contents'>
+/** One that somebody gave. `signed`: this device found its signatures right before. */
+export type IncomingEntry = Pick<KeptEntry, 'entry' | 'unchecked' | 'unsent' | 'contents'> & { readonly signed?: true }
 
 /** What came along with entries. */
 export interface TakeOptions {
@@ -321,10 +325,23 @@ export interface TakenEntries {
   readonly broken: number
 }
 
-/** Most entries from links that wait for their author's key or for their date. Past it they are left out, and come again with the next comparison. */
-export const MAX_WAITING_ENTRIES = 4096
+/**
+ * What waits of what links brought (`EntryLogs.#waiting`): at most so many entries and bytes, of one link and of all. The oldest go first.
+ * They come again with the link's next comparison, or when a vote lists them (`listedAgain`).
+ */
+export const MAX_WAITING = { link: { entries: 1024, bytes: 8 << 20 }, all: { entries: 4096, bytes: 32 << 20 } } as const
 
-interface Held { row: KeptEntry; entry: LogEntry | null }
+/** `tooOld`: its date, where the key it is sealed under is all that is wrong with it. `from`: the link, of one from a link. */
+interface Waiting { readonly row: KeptEntry; readonly source: EntrySource; readonly from: object | null; readonly tooOld?: number }
+
+/** `byPeer`: links alone brought it so far. */
+interface Held { row: KeptEntry; entry: LogEntry | null; byPeer?: boolean }
+
+/** Where entries go: those of one domain, each with its answer; or those of several in one request, and false if one of them was refused, which leaves none there. */
+export interface EntryTaker {
+  one(domain: string, items: readonly GivenEntry[]): Promise<readonly SubmitEntryResult[]>
+  all(entries: readonly JointEntry[]): Promise<boolean>
+}
 
 /** The entries of a session, by domain. */
 export class EntryLogs {
@@ -335,8 +352,10 @@ export class EntryLogs {
   /** What this device has and can read of the domains it folds (`start`), by domain and id: of several copies the first. */
   readonly known = new Map<string, ReadonlyMap<string, LogEntry>>()
   readonly #known = new Map<string, Map<string, LogEntry>>()
-  /** Whose author's key isn't known here, or whose time has not come. */
-  readonly #waiting = new Map<string, { readonly row: KeptEntry; readonly source: EntrySource }>()
+  /** Whose author's key isn't known here, whose time has not come, or that is sealed under a key that is over (`judge`). */
+  readonly #waiting = new Map<string, Waiting>()
+  /** Copies that waited until there was no more room, by name with their domain. */
+  readonly #letGo = new Map<string, string>()
   readonly #unsent = new Map<string, KeptEntry>()
   /** Held for others: this device lacks a key to read it, the group's or that of somebody who signed it. */
   /** `missing`: `group`, or the id of the key. */
@@ -459,9 +478,9 @@ export class EntryLogs {
       try { placed = entryRow(logId, record, one.entry!) } catch (err) { throwHostFault(err); rejected++; continue }
       const { row, outer } = placed
       const here = held.get(row.copy)
-      if (here !== undefined) { accepted.push(row.copy); if (here.entry !== null && (source === 'service' || source === 'peer')) this.#host.again(domain, here.entry, source); continue }
+      if (here !== undefined) { if (source === 'service') here.byPeer = false; accepted.push(row.copy); if (here.entry !== null && (source === 'service' || source === 'peer')) this.#host.again(domain, here.entry, source); continue }
       if (source !== 'store' && row.at > 0 && this.#host.behind(domain, row.at)) { accepted.push(row.copy); continue }
-      coming.push({ one, row, outer, checks: source === 'store' && one.unchecked !== true ? 'stored' : outerChecks(outer, keyOf) })
+      coming.push({ one, row, outer, checks: source === 'store' && one.unchecked !== true ? 'stored' : one.signed === true ? [] : outerChecks(outer, keyOf) })
     }
     if (coming.length > 0 && (source === 'service' || source === 'peer')) {
       await this.#host.coming(domain, coming.map(({ row }) => row), coming.flatMap(({ checks }) => checks === null || checks === 'stored' || 'missing' in checks ? [] : checks))
@@ -473,7 +492,7 @@ export class EntryLogs {
         if (!stored) {
           const keyMissing = checks !== null && 'missing' in checks
           if (!keyMissing && !hold(checks)) { refuse(); continue }
-          if (keyMissing || this.#host.isFuture(domain, row.at)) { this.#wait({ ...row, ...unsent, unchecked: true }, source); continue }
+          if (keyMissing || this.#host.isFuture(domain, row.at)) { this.#wait({ ...row, ...unsent, unchecked: true }, source, options.from); continue }
         }
         const opened = await openEntry(outer, groupKey, keyOf, one.contents)
         if (typeof opened === 'string') { this.#host.unreadable(row, opened); broken++; refuse(); continue }
@@ -482,9 +501,10 @@ export class EntryLogs {
         if (!stored && entry !== null) {
           const verdict = this.#host.isFuture(domain, entry.head.at!) ? 'later' : await this.#host.judge(domain, entry, 'sealing' in outer.entry ? outer.entry.sealing.epoch : null, source)
           if (verdict === 'refuse') { refuse(); continue }
-          if (verdict === 'later') { this.#wait({ ...row, ...unsent, ...contents, unchecked: true }, source); continue }
+          if (verdict === 'later' || verdict === 'too old') { this.#wait({ ...row, ...unsent, ...contents, unchecked: true }, source, options.from, verdict === 'too old' ? entry.head.at! : undefined); continue }
           if (verdict === 'leave') { if (waited) this.#leave(row); accepted.push(copy); continue }
         }
+        if (entry !== null) await this.#host.ready([entry])
         this.#waiting.delete(copy)
         accepted.push(copy)
         // It may have come twice while it was opened
@@ -493,8 +513,9 @@ export class EntryLogs {
         // Those of a private domain's words the service has never heard of
         const inside = 'entry' in opened ? new Set(opened.keys?.map(idOfKey)) : new Set(), known = (id: Uint8Array): boolean => inside.has(bytesToHex(id))
         if ('entry' in opened && opened.keys !== undefined) this.#host.learn(opened.keys.map(key => hexToBytes(idOfKey(key)!)), keysBeside(opened.keys), false)
-        this.#host.learn([...signersOf([one.entry!]), ...entry === null ? [] : signersIn(entry).filter(id => !known(id))], keyOf, source === 'service' || (stored && one.unsent !== true))
+        this.#host.learn([...outerSigners(outer.entry), ...entry === null ? [] : signersIn(entry).filter(id => !known(id))], keyOf, source === 'service' || (stored && one.unsent !== true))
         this.hold(domain, kept, entry)
+        if (source === 'peer') held.get(copy)!.byPeer = true
         if (!('entry' in opened)) this.#unread.set(copy, { domain, missing: missingIn(opened) })
         if (one.unsent === true) this.#unsent.set(copy, kept)
         // What waited stood somewhere else
@@ -534,16 +555,51 @@ export class EntryLogs {
     if (accepted.length === 0) { if (this.#waiting.has(row.copy)) this.#leave(row); throw new Error('ENTRY_NOT_TAKEN: its signature is wrong, its author is unknown here, or it is dated too far ahead') }
   }
 
-  /** The authority went on, a key came, or time did: looks again at what waits. `ask`: the service too, for the groups' keys missing. Returns the domains that have more to show. */
-  async lookAgain(ask = false): Promise<Set<string>> {
+  /** What links alone brought of `domain` and `over` says of the key it is sealed under waits from now on, like one that comes now. */
+  setAside(domain: string, over: (copy: string, epoch: number, atMs: number) => boolean): void {
+    for (const [copy, { row, entry, byPeer }] of [...this.#held.get(domain) ?? []]) {
+      if (byPeer !== true || entry === null || row.entry === undefined) continue
+      const sent = decodeAnyEntry(row.entry)
+      if (!('sealing' in sent) || !over(copy, sent.sealing.epoch, entry.head.at!)) continue
+      this.#remove(domain, copy)
+      this.#leave(row, entry)
+      this.#wait({ ...row, unchecked: true }, 'peer', undefined, entry.head.at!)
+    }
+  }
+
+  /**
+   * Judges again what waits, of `only` or of every domain. What is sealed under a key that is over: once the votes settle it, or where
+   * `rights` say that the authority went on. Returns the domains that have more to show.
+   */
+  async takeWaiting(only?: string, rights = false): Promise<Set<string>> {
     const more = new Set<string>()
-    if (this.#waiting.size === 0 && this.#unread.size === 0) return more
+    if (this.#waiting.size === 0) return more
     for (const by of ['service', 'peer'] as const) {
-      const again = new Map<string, KeptEntry[]>()
+      const again = new Map<string, IncomingEntry[]>()
       // Who gave one of the store isn't known any more: it is judged as from anybody
-      for (const { row, source } of this.#waiting.values()) if ((source === 'service') === (by === 'service')) again.set(row.domain, [...again.get(row.domain) ?? [], row])
+      for (const { row, source, tooOld } of this.#waiting.values()) {
+        if ((source === 'service') !== (by === 'service') || (only !== undefined && row.domain !== only)) continue
+        if (tooOld !== undefined && !rights && !this.#host.settled(row.domain, row.copy, tooOld)) continue
+        const of = again.get(row.domain) ?? []
+        again.set(row.domain, of)
+        of.push(tooOld === undefined ? row : { ...row, signed: true })
+      }
       for (const [domain, rows] of again) if ((await this.take(domain, rows, by)).added.length > 0) more.add(domain)
     }
+    return more
+  }
+
+  /** Copies of `domain` that waited until there was no more room, and that a vote lists since: a link is asked for them again, once. */
+  listedAgain(domain: string): string[] {
+    const again = [...this.#letGo].flatMap(([copy, of]) => (of === domain && this.#host.settled(domain, copy, Number.POSITIVE_INFINITY) ? [copy] : []))
+    for (const copy of again) this.#letGo.delete(copy)
+    return again
+  }
+
+  /** The authority went on, a key came, or time did: looks again at what waits. `ask`: the service too, for the groups' keys missing. Returns the domains that have more to show. */
+  async lookAgain(ask = false): Promise<Set<string>> {
+    const more = await this.takeWaiting()
+    if (this.#unread.size === 0) return more
     for (const domain of new Set([...this.#unread.values()].map(({ domain }) => domain))) {
       const readable: LogEntry[] = [], record = this.#host.record(domain), groupKey = this.#keysOf(record, ask), held = this.#of(domain)
       for (const [copy, of] of [...this.#unread]) {
@@ -556,8 +612,9 @@ export class EntryLogs {
         this.#unread.delete(copy)
         if (typeof opened === 'string') { this.#host.unreadable(one.row, opened); held.delete(copy); this.#leave(one.row); continue }
         const verdict = await this.#host.judge(domain, opened.entry, 'sealing' in outer.entry ? outer.entry.sealing.epoch : null, 'service')
-        if (verdict === 'later') { this.#unread.set(copy, of); continue }
+        if (verdict === 'later' || verdict === 'too old') { this.#unread.set(copy, of); continue }
         if (verdict !== 'take') { held.delete(copy); this.#leave(one.row); continue }
+        await this.#host.ready([opened.entry])
         if (opened.keys !== undefined) this.#host.learn(opened.keys.map(key => hexToBytes(idOfKey(key)!)), keysBeside(opened.keys), false)
         const row = { ...one.row, ...opened.contents === undefined ? {} : { contents: opened.contents } }
         this.hold(domain, row, opened.entry)
@@ -578,28 +635,38 @@ export class EntryLogs {
   }
 
   /** Gives the service what it has not got yet. What it refuses for now stays for the next time; what was sealed for an epoch that is over is sealed again. */
-  send(submit: (domain: string, items: readonly GivenEntry[]) => Promise<readonly SubmitEntryResult[]>): Promise<void> {
-    const run = this.#sending.then(() => this.#send(submit))
+  send(to: EntryTaker): Promise<void> {
+    const run = this.#sending.then(() => this.#send(to))
     this.#sending = run.catch(() => undefined)
     return run
   }
 
-  async #send(submit: (domain: string, items: readonly GivenEntry[]) => Promise<readonly SubmitEntryResult[]>): Promise<void> {
+  async #send(to: EntryTaker): Promise<void> {
     const byDomain = new Map<string, { row: KeptEntry; keys: readonly WholeKey[] }[]>()
     for (const row of this.#unsent.values()) {
       const key = this.#host.keyOf(decodeAnyEntry(row.entry!).head.by)
       if (key !== null) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], { row, keys: signerKeys([row.entry!], this.#host.keyOf) }])
     }
+    const all = [...byDomain].flatMap(([domain, items]) => items.map(({ row, keys }) => ({ row, given: { domain, entry: row.entry!, keys } })))
+    if (byDomain.size > 1 && all.length <= SENT_TOGETHER && await to.all(all.map(e => e.given))) {
+      for (const { row } of all) this.#sent(row)
+      return
+    }
     for (const [domain, items] of byDomain) {
       for (let from = 0; from < items.length; from += SENT_TOGETHER) {
-        const some = items.slice(from, from + SENT_TOGETHER), results = await submit(domain, some.map(({ row, keys }) => ({ entry: row.entry!, keys })))
+        const some = items.slice(from, from + SENT_TOGETHER), results = await to.one(domain, some.map(({ row, keys }) => ({ entry: row.entry!, keys })))
         for (const [i, { row }] of some.entries()) {
           const result = results[i]
-          if (result?.ok === true) { const { unsent: _, ...sent } = row; this.#unsent.delete(row.copy); this.#host.keep(sent, this.#held.get(domain)?.get(row.copy)?.entry ?? null) }
+          if (result?.ok === true) this.#sent(row)
           else if (result?.code === 'EPOCH_ROTATION_REQUIRED' || result?.code === 'EPOCH_EXPIRED') await this.#sealAgain(row)
         }
       }
     }
+  }
+
+  #sent({ unsent: _, ...row }: KeptEntry): void {
+    this.#unsent.delete(row.copy)
+    this.#host.keep(row, this.#held.get(row.domain)?.get(row.copy)?.entry ?? null)
   }
 
   /** The same entry for the readers of now: its id stays, its copy is another. */
@@ -623,12 +690,31 @@ export class EntryLogs {
     }
   }
 
-  #wait(row: KeptEntry, source: EntrySource): void {
+  #wait(row: KeptEntry, source: EntrySource, from: object | null = null, tooOld?: number): void {
+    const there = this.#waiting.get(row.copy)
     // A copy's digest leaves its signature out, so one from a link may stand there with a false one: the service has checked its own
-    if (source === 'peer' && (this.#waiting.has(row.copy) || this.#waiting.size >= MAX_WAITING_ENTRIES)) return
-    const there = this.#waiting.get(row.copy)?.row
-    this.#waiting.set(row.copy, { row, source })
-    if (source !== 'store' && (there === undefined || there.contents !== row.contents)) this.#host.keep(row, null)
+    if (source === 'peer' && there !== undefined && (there.source === 'service' || there.tooOld !== undefined || tooOld === undefined)) return
+    this.#waiting.set(row.copy, { row, source, from: from ?? there?.from ?? null, ...tooOld === undefined ? {} : { tooOld } })
+    this.#letGo.delete(row.copy)
+    if (source !== 'store' && (there === undefined || there.row.contents !== row.contents)) this.#host.keep(row, null)
+    if (source !== 'service') this.#makeRoom(from)
+  }
+
+  /** Lets go the oldest of what links brought: of `from` where that link has too much waiting, and of all. */
+  #makeRoom(from: object | null): void {
+    const inAll = [...this.#waiting.values()].filter(({ source, row }) => source !== 'service' && row.unsent !== true)
+    for (const [some, most] of [[from === null ? [] : inAll.filter(w => w.from === from), MAX_WAITING.link], [inAll, MAX_WAITING.all]] as const) {
+      let { length: entries } = some, bytes = some.reduce((n, { row }) => n + sizeOf(row), 0)
+      for (const { row } of some) {
+        if (entries <= most.entries && bytes <= most.bytes) break
+        if (!this.#waiting.has(row.copy)) continue
+        entries--
+        bytes -= sizeOf(row)
+        this.#leave(row)
+        this.#letGo.set(row.copy, row.domain)
+      }
+    }
+    for (const copy of this.#letGo.keys()) { if (this.#letGo.size <= MAX_WAITING.all.entries) break; this.#letGo.delete(copy) }
   }
 
   #leave(row: StoredLogEntry, entry: LogEntry | null = null): void {
@@ -643,6 +729,8 @@ export class EntryLogs {
     for (const listener of this.#listeners) { try { listener(domain, entries) } catch { /* its own trouble */ } }
   }
 }
+
+const sizeOf = ({ entry, contents }: KeptEntry): number => (entry?.length ?? 0) + (contents?.length ?? 0)
 
 const missingIn = ({ missing }: { readonly missing: 'group' | Uint8Array }): string => missing === 'group' ? missing : bytesToHex(missing)
 

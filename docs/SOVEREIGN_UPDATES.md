@@ -451,11 +451,11 @@ export interface ExportedViewCut {
   * Standard `chronolog-page-observation/v1` only proves correctness over *a covered set of facts*
     and excludes derivations/foreign imports (`PAGE_OBSERVATIONS.md`).
   * Define a dedicated **`chronolog-release-observation/v1`** profile committing to:
-    `{ sourceLogId, domain: 'release', viewName, authorityCutThroughMs, domainCutThroughMs, anchorChain, projectionProgramRef, coverage, viewRoot }`,
+    `{ sourceLogId, domain: 'release', viewName, authorityCutThroughMs, domainCutThroughMs, finalityCertRef, projectionProgramRef, acceptedFactsRoot, viewRoot }`,
     verified by `release-replay/v1`: replaying the pure `releases` projection over the
     covered finalized facts, which uses no `chronolog:derive` or foreign imports.
-  * `anchorChain` carries the source settlement signers’ anchor statement chain proving that
-    `coverage` equals the **complete accepted prefix** of `domain: 'release'` through
+  * `finalityCertRef` is a finality certificate built from the source signers’ votes, proving that
+    the coverage equals the **complete accepted prefix** of `domain: 'release'` through
     `domainCutThroughMs` under the source’s finality verifier at `authorityCutThroughMs`.
   * **Explicit trust boundary:** `chronolog-release-observation/v1` eliminates trust in the
     exporter’s *computation* (even a compromised quorum cannot certify a fraudulent `viewRoot`
@@ -527,7 +527,7 @@ Update `PAGE_OUTBOX_PROGRAM` (`page-outbox-program.ts`), `PageOutbox.send`, and 
 
 ### 5.4 Shared durable `ChannelFollowerPool` (public + encrypted org channels)
 
-Add `ChannelFollowerPool` (`@chronolog/peer-session`) replacing ephemeral `MemoryBytesStore`
+Add `ChannelFollowerPool` (`@chronolog/peer-session/proofs`) replacing ephemeral `MemoryBytesStore`
 `PageFollower` instances and Tendriller’s duplicated watchers (`upstream.mjs`, `agent.mjs`,
 `runtime/src/broadcasts.ts`):
 
@@ -576,9 +576,9 @@ Extend the page-log peer fabric (`log-peer-facts.ts`, `PAGE_PEERS.md`):
   hashed with `cut.viewRoot` (rank 0 relays at ~250 ms, rank 1 at ~2 s, higher ranks at 5–15 s with
   jitter) and cancels immediately if the cut arrives via `$log` or WebRTC first.
 * **Host ingress coalescing (respecting partial chunks):**
-  * For **complete (non-partial)** relay facts: if the log already holds `(alias, cutTimeMs, viewRoot)`
-    as its active completed cut, `LogService.submitAuthorityFact` returns `{ ok: true, deduplicated: true }`
-    without appending a duplicate fact.
+  * For **complete (non-partial)** relay entries: if the log already holds `(alias, cutTimeMs, viewRoot)`
+    as its active completed cut, `LogService.submitAuthorityEntry` returns `{ ok: true, deduplicated: true }`
+    without appending a duplicate entry.
   * For **chunked (`partial: true`)** relay facts: deduplication keys on
     `(author, alias, cutTimeMs, viewRoot, chunkIndex, chunkDigest)` so chunks `1 .. chunkCount - 1`
     are never discarded as duplicates of chunk `0`.

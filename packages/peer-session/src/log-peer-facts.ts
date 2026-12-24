@@ -1226,6 +1226,8 @@ export class PeerFactLink {
         this.#noteKeys(message.keys)
         const result = await session.ingestPeerVotes(message.d, message.votes, { from: this, ...(message.keys === undefined ? {} : { keys: message.keys }) })
         for (const copy of result.accepted) this.#peerHas.add(`v:${copy}`)
+        const again = session.peerListedAgain(message.d)
+        if (again.length > 0) this.#send({ t: 'want', d: message.d, s: 'f', ids: again })
         this.#reject(result.rejected)
         return
       }
@@ -1486,9 +1488,12 @@ export async function reconcilePeerSessions(a: LogSession, b: LogSession, option
     return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null)
   }
   const shows = (from: LogSession, to: LogSession) => (domain: string) => reads(to)(domain) && (domain !== AUTHORITY_DOMAIN || from.showsRightsTo(to.identity.id))
+  // A link that one of them cut brought only a part
+  let broken: Error | null = null
+  const onViolation = (error: Error) => { broken ??= error }
   const aLower = a.identity.id < b.identity.id
-  const la = new PeerFactLink({ session: a, lane: left, peerMayRead: shows(a, b), selfReads: reads(a), initiator: aLower, signal, peer: b.identity.id })
-  const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: shows(b, a), selfReads: reads(b), initiator: !aLower, signal, peer: a.identity.id })
+  const la = new PeerFactLink({ session: a, lane: left, peerMayRead: shows(a, b), selfReads: reads(a), initiator: aLower, signal, onViolation, peer: b.identity.id })
+  const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: shows(b, a), selfReads: reads(b), initiator: !aLower, signal, onViolation, peer: a.identity.id })
   la.start()
   lb.start()
   try {
@@ -1496,6 +1501,7 @@ export async function reconcilePeerSessions(a: LogSession, b: LogSession, option
     for (;;) {
       await Promise.all([la.settled(), lb.settled()])
       await new Promise(resolve => setTimeout(resolve, 0))
+      if (broken !== null) throw broken as Error
       if (!la.busy && !lb.busy && left.queued() + right.queued() === 0) break
     }
     return { a: la.stats, b: lb.stats }

@@ -21,7 +21,7 @@ import type { DerivationJob, DerivationJobEnv, DerivationJobResult } from './der
 import { programOf, programStart, type ProgramStart } from './program-start.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { MissingContentNodesError, MissingContentTreeError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
-import { ReducerStuckError } from './wasm-sandbox.js'
+import { ReducerStuckError } from './sandbox-errors.js'
 
 /** One kernel's reducer sandbox (`QuickJsSandbox` in process, or its proxy on a reducer worker). */
 export interface ReducerSandbox {
@@ -247,8 +247,8 @@ export type FromWorker =
  *   lists the topics (`chronolog_topics` in SQL).
  * - `topicQuery`: a WASI derivation job's `chronolog_proc.log_query`, answered by the job's
  *   `queryTopic(topic, query)` (the asking reducer's view, through the topic's program).
- * - `programBuild`: a WASI derivation job's one-shot builds (`WasiProgramBuilds`): with `key` (and
- *   the build the run's packages pin for it, `pinned`), the session's `find(key, pinned)`; with `programRef` too, `built(key, programRef)`. The build's bytes
+ * - `programBuild`: a WASI derivation job's builds (`WasiProgramBuilds`): with `key` (and
+ *   the build the run's packages pin for it, `pinned`), the session's `find(key, pinned)`; with `programRef` and its `format` too, `built(key, programRef, format)`. The build's bytes
  *   are among the job's durable writes, stored when it answers; a build whose bytes never arrived
  *   cannot be read, so it is not taken but built again.
  * - `builtin`: the worker loads `chronolog:machine` through the session's runtime
@@ -264,7 +264,7 @@ export interface HostReadPayloads {
   readonly topicState: { readonly name: string }
   readonly topicList: Record<string, never>
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
-  readonly programBuild: { readonly key: string; readonly pinned?: string; readonly programRef?: string }
+  readonly programBuild: { readonly key: string; readonly pinned?: string } | { readonly key: string; readonly programRef: string; readonly format: string }
   readonly zkVerifier: Record<string, never>
   readonly builtin: { readonly builtin: 'chronolog:machine' | 'chronolog:sqlite' }
 }
@@ -362,11 +362,11 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
   },
   programBuild: {
     offered: (context: HostReadContext): boolean => context.job?.programBuilds !== undefined,
-    async serve({ job }: HostReadContext, { key, pinned, programRef }: HostReadPayloads['programBuild']): Promise<unknown> {
+    async serve({ job }: HostReadContext, payload: HostReadPayloads['programBuild']): Promise<unknown> {
       const builds = job?.programBuilds
       if (builds === undefined) return undefined
-      if (programRef === undefined) return (await builds.find(key, pinned)) ?? null
-      await builds.built(key, programRef)
+      if (!('programRef' in payload)) return (await builds.find(payload.key, payload.pinned)) ?? null
+      await builds.built(payload.key, payload.programRef, payload.format)
       return null
     },
   },

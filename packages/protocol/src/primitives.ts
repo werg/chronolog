@@ -155,7 +155,7 @@ function signedPurpose(message: Uint8Array): string {
   }
   return 'other'
 }
-/** Count an ML-DSA-65 operation and its time, in total and by purpose (`mldsa65.sign`, `mldsa65.sign:chronolog/fact/v1`, `.ms`). */
+/** Count an ML-DSA-65 operation and its time, in total and by purpose (`mldsa65.sign`, `mldsa65.sign:chronolog/entries/v2`, `.ms`). */
 function countMLDSA65(op: 'sign' | 'verify' | 'memo', message: Uint8Array, start: number): void {
   const name = `mldsa65.${op}`
   const purpose = `${name}:${signedPurpose(message)}`

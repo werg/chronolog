@@ -5,7 +5,7 @@ import { decodeKernelCbor, encodeKernelCbor, shownPart, type EntryPart, type Sho
 import { dice } from '../../authority/src/signers-chains.fixture.js'
 import { Tree } from './index.js'
 import { A, AT, F, fill, KEYS, laptop, madeStep, passkey, phone, service, shown as signed, tablet, thief, took, vote, type Person } from './path-check.fixture.js'
-import type { LogSigners, ShownStep } from './path-check.js'
+import type { LogSigners, ShownStep } from './signers.js'
 import { after, AGAIN, KINDS, RULE, src, SWAP } from './shown.fixture.js'
 import { checkShown, firstRecord, pathsOf, ShownError, shownValues, wordValues, type SourceRecord, type SourceRule, type WordStart } from './shown.js'
 

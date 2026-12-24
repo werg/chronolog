@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
+import { admitAs } from './datalog-authority.js'
+import { encodeLogValue } from './log-wire.js'
 import {
   LogService,
   LogSession,
@@ -200,6 +202,44 @@ export default {
 };`
 
 describe('a run of a descriptor that names an image', () => {
+  it('a device that votes opens the page with the requests and the bytes of one that does not', async () => {
+    const { img, source } = await sharedImage()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: source }), owner = createLogIdentity(), reader = createLogIdentity(), voter = createLogIdentity(), seen = traffic()
+    const finality = { signers: { roles: ['owner'] }, slackMs: 600_000, intervalMs: 0 } as const
+    const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['os'], finality }] })
+    const { session, cas } = await device(host, genesis, owner, seen)
+    await bindOs(session, cas, img.root)
+    for (const [who, role] of [[reader, 'writer'], [voter, 'owner']] as const) expect((await session.submitAuthority(admitAs(who.publicKeyHex, role))).ok).toBe(true)
+    await session.syncWithHost()
+    const open = async (who: LogPrincipalIdentity) => {
+      const calls: { readonly name: string; readonly bytes: number }[] = []
+      const counted = new Proxy(host, { get(target, name) {
+        const value = Reflect.get(target, name, target) as unknown
+        if (typeof value !== 'function') return value
+        return async (...args: unknown[]) => {
+          const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
+          // Its votes are what a voter gives beside
+          if (name !== 'submitEntries') calls.push({ name: String(name), bytes: answer === undefined ? 0 : encodeLogValue(answer).length })
+          return answer
+        }
+      } })
+      const opened = await LogSession.open({ logId: genesis.logId, identity: who, host: counted, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
+      await opened.bootFromHost()
+      await opened.syncWithHost()
+      await opened.publishVotes()
+      expect(await opened.query('os', 'os', null)).toBe(0)
+      // Whatever it began meanwhile
+      await new Promise(resolve => setTimeout(resolve, 300))
+      const votes = opened.votesOn('authority').filter(v => v.by === who.id).length
+      await opened.close()
+      return { votes, names: calls.map(c => c.name).sort(), bytes: calls.reduce((n, c) => n + c.bytes, 0) }
+    }
+    const without = await open(reader), votes = await open(voter)
+    expect([votes.votes > 0, without.votes]).toEqual([true, 0])
+    expect(votes.names).toEqual(without.names)
+    expect(Math.abs(votes.bytes - without.bytes)).toBeLessThan(without.bytes / 20)
+  }, 60_000)
+
   it('fetches the descriptor, its program, the image node and the one package it reads: of another package its root alone', async () => {
     clearPureWasiProcV3Memo()
     // The host shares an image of two packages: `data`, which the run reads, and `unused`

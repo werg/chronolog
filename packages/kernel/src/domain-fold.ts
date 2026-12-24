@@ -7,7 +7,7 @@ import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import type { FactLabel } from './codec.js'
 import type { EntryRequest } from './entry.js'
-import type { Given, ShownRows, TakenRow } from './shown.js'
+import { bringsSource, type Given, type ShownRows, type TakenRow } from './shown.js'
 import { writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
 import type { DurableContinuation } from './contracts.js'
 import {
@@ -1675,7 +1675,7 @@ export class DomainFoldEngine {
           stagedState.set(topic, record)
         }
         const ownOutcome = (index: number, topic: string): void => { stagedOutcomes.push({ factId, index, topic, status: 'accepted', usage: ZERO_USAGE, totalFuel: 0 }) }
-        if (writing.shown.length > 0 || writing.says.some(s => s.relation === 'source')) {
+        if (bringsSource(writing)) {
           if (this.#shown === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
           for (const [i, { relation, value }] of writing.says.entries()) {
             if (relation !== 'source') continue

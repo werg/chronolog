@@ -6,8 +6,13 @@
 import type binaryen from 'binaryen'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { assertWasmEngineLimits } from './wasm-engine-limits.js'
-import { WASI_EXT_IMPORT_MODULE } from './wasm-instrumentation.js'
-import { instrumentWasmModule, lowerWasmExceptions, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import { WASI_EXT_IMPORT_MODULE, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
+import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import {
+  WASM_CONTINUATION_ARGUMENTS, WASM_CONTINUATION_CALL, WASM_CONTINUATION_CHUNK_DEPTH, WASM_CONTINUATION_FRAME_MEMORY_BYTES, WASM_CONTINUATION_LEAF_DEPTH,
+  WASM_CONTINUATION_NEST_NAME, WASM_CONTINUATION_RESULTS,
+} from './wasm-continuation-frames.js'
+import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { DYNAMIC_LINK_FUNCTIONS, isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
 import {
   WASM_CONTINUATION_COMPILER, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, WASM_CONTINUATION_MEMORY,
@@ -21,9 +26,9 @@ type Binaryen = typeof binaryen
 export interface WasmContinuationCompileOptions {
   readonly maxMemoryBytes: number
   /**
-   * The Asyncify stack: the frames of every function between the entry and the stop. A stop
-   * deeper than this fails the quantum with `WASM_CONTINUATION_STACK_EXHAUSTED`. Every checkpoint
-   * stores the whole stack. Default 256 KiB.
+   * The most memory for the frames of calls nested deeper than the engine's stack holds, which a
+   * checkpoint keeps as far as it is used. A program whose calls need more ends with
+   * `WASM_CONTINUATION_DEPTH_EXHAUSTED`. Default 16 MiB.
    */
   readonly stackMemoryBytes?: number
   readonly maxCounterBytes?: number
@@ -62,15 +67,18 @@ export interface WasmContinuationCompileOptions {
 }
 
 const PAGE = 65_536
-const DEFAULT_STACK_BYTES = 4 * PAGE
+const DEFAULT_STACK_BYTES = 256 * PAGE
 const reject = (feature: string): never => { throw new Error(`WASM_CONTINUATION_UNSUPPORTED:${feature}`) }
 const hash = (bytes: Uint8Array): string => bytesToHex(sha256Sync(bytes))
 const POLL = `${WASM_CONTINUATION_PREFIX}poll`
+const NEST = `${WASM_CONTINUATION_PREFIX}nest`
 const MISS = `${WASM_CONTINUATION_PREFIX}miss`
 const RESIDENT_RANGE = `${WASM_CONTINUATION_PREFIX}resident_range`
 /** The residency map's internal name in a side module, which imports it. */
 const SIDE_RESIDENT = `${WASM_CONTINUATION_PREFIX}resident`
 const RESIDENT_SHIFT = 12
+/** Calls one function of `WASM_CONTINUATION_CALL`'s tells apart: a power of two. */
+const NESTING_GROUP = 1024
 
 function leb(bytes: Uint8Array, at: number): [number, number] {
   let value = 0, shift = 0, byte: number
@@ -385,7 +393,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       return reject('counter_import')
     }
     const fuelName = side ? importedGlobal(WASM_FUEL_GLOBAL_EXPORT) : binaryen.getExportInfo(module.getExport(WASM_FUEL_GLOBAL_EXPORT)).value
+    const depthName = side ? importedGlobal(WASM_DEPTH_GLOBAL_EXPORT) : binaryen.getExportInfo(module.getExport(WASM_DEPTH_GLOBAL_EXPORT)).value
     module.addFunctionImport(POLL, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, binaryen.none, binaryen.none)
+    module.addFunctionImport(NEST, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_NEST_NAME, binaryen.createType([binaryen.i32, binaryen.i32]), binaryen.none)
     const poll = (): binaryen.ExpressionRef => module.call(POLL, [], binaryen.none)
 
     /**
@@ -597,7 +607,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
      * may stop. The fuel guards are left as they are: every replica charges the same fuel, and only
      * where a pause may come changes.
      */
-    let current = { slicing: false, calls: false }
+    let current: { readonly slicing: boolean; calls: boolean; weight: number; depthGuard: binaryen.ExpressionRef } = { slicing: false, calls: false, weight: 0, depthGuard: 0 }
 
     const debit = { max: 0, checks: 0, bulk: false }
     /**
@@ -635,6 +645,8 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
               debit.checks++
               if (polls === 'fuel') return module.block(null, [expression, poll()])
             }
+            if (current.depthGuard === 0 && comparison.op === binaryen.GtUInt32 && left.id === binaryen.GlobalGetId &&
+                (left as binaryen.GlobalGetInfo).name === depthName && zero === WASM_MAX_CALL_DEPTH) current.depthGuard = expression
           }
           break
         }
@@ -666,6 +678,10 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
         case binaryen.LocalSetId: child('LocalSetSetValue', (info as binaryen.LocalSetInfo).value); break
         case binaryen.GlobalSetId: {
           const global = info as binaryen.GlobalSetInfo
+          if (global.name === depthName && current.weight === 0) {
+            const right = binaryen.getExpressionInfo((binaryen.getExpressionInfo(global.value) as binaryen.BinaryInfo).right)
+            current.weight = (right as binaryen.ConstInfo).value as number
+          }
           if (global.name === fuelName) {
             const value = binaryen.getExpressionInfo(global.value)
             if (value.id === binaryen.BinaryId) {
@@ -728,6 +744,37 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       }
       return expression
     }
+    /**
+     * Calls nested deeply (`ContinuationFrames`). A function that calls into the program can recurse.
+     * Where the metering ends the program at the counted depth, it instead compares with what a chunk
+     * holds, and past that the call goes on in another chunk: `nest` runs it, by its number in
+     * `nesting`, with the arguments and results in the frame memory. So a call that finds room costs
+     * what it did. A single frame over the whole limit still ends the program.
+     */
+    const nesting: string[] = []
+    /** What moves a call's values to the frame memory and from there, by their types: imports for Asyncify, which adds that memory. */
+    const moves = new Map<string, { readonly type: binaryen.Type; readonly kind: 'arguments' | 'results' | 'take' }>()
+    const mover = (type: binaryen.Type, kind: 'arguments' | 'results' | 'take'): string => {
+      const name = `${WASM_CONTINUATION_PREFIX}${kind}_${binaryen.expandType(type).join('_')}`
+      if (!moves.has(name)) {
+        moves.set(name, { type, kind })
+        module.addFunctionImport(name, WASM_CONTINUATION_PREFIX, name, kind === 'take' ? binaryen.none : type, kind === 'take' ? type : binaryen.none)
+      }
+      return name
+    }
+    const nestWhenFull = (name: string, params: binaryen.Type, results: binaryen.Type): void => {
+      const { depthGuard, weight } = current
+      const depth = (): binaryen.ExpressionRef => module.global.get(depthName, binaryen.i32)
+      const types = binaryen.expandType(params)
+      api('IfSetCondition', depthGuard, module.i32.gt_u(depth(), module.i32.const(Math.max(weight, WASM_CONTINUATION_CHUNK_DEPTH))))
+      api('IfSetIfTrue', depthGuard, module.block(null, [
+        module.global.set(depthName, module.i32.sub(depth(), module.i32.const(weight))),
+        ...(types.length > 0 ? [module.call(mover(params, 'arguments'), types.map((type, i) => module.local.get(i, type)), binaryen.none)] : []),
+        module.call(NEST, [module.i32.const(nesting.length), module.i32.const(weight)], binaryen.none),
+        results === binaryen.none ? module.return() : module.return(module.call(mover(results, 'take'), [], results)),
+      ]))
+      nesting.push(name)
+    }
     // Under `polls: 'io'`, the signal helper reads and restores the word at address 0: it is checked too.
     const signalsFunction = resident !== null && stopSignals !== null && !side ? module.getFunction(stopSignals) : null
     const bodies = [...functions, ...(signalsFunction !== null ? [signalsFunction] : [])]
@@ -735,21 +782,80 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       const info = binaryen.getFunctionInfo(fn)
       if (imported(info) || info.body === 0) continue
       // The program's own functions stop at slices; the signal helper, which is ours, does not
-      current = { slicing: sliced && fn !== signalsFunction, calls: false }
+      current = { slicing: sliced && fn !== signalsFunction, calls: false, weight: 0, depthGuard: 0 }
       residentScope = { fn, locals: new Map() }
       const body = instrument(info.body)
+      if ((current.calls || current.weight > WASM_CONTINUATION_LEAF_DEPTH) && current.depthGuard !== 0 && current.weight <= WASM_MAX_CALL_DEPTH) nestWhenFull(info.name, info.params, info.results)
       api('FunctionSetBody', fn, current.slicing && current.calls ? module.block(null, [sliceStop(), body], binaryen.auto) : body)
     }
     residentScope = null
+    /** Adds `WASM_CONTINUATION_CALL` and the functions in `moves`. After Asyncify: a frame never lies in them. */
+    const nestedCalls = (): void => {
+      const memory = 'asyncify_memory'
+      const loads = (types: readonly binaryen.Type[], from: number): binaryen.ExpressionRef[] => types.map((type, i) => {
+        const at = module.i32.const(from + 8 * i)
+        return type === binaryen.i32 ? module.i32.load(0, 4, at, memory) : type === binaryen.i64 ? module.i64.load(0, 8, at, memory)
+          : type === binaryen.f32 ? module.f32.load(0, 4, at, memory) : module.f64.load(0, 8, at, memory)
+      })
+      const stores = (types: readonly binaryen.Type[], to: number): binaryen.ExpressionRef[] => types.map((type, i) => {
+        const at = module.i32.const(to + 8 * i), value = module.local.get(i, type)
+        return type === binaryen.i32 ? module.i32.store(0, 4, at, value, memory) : type === binaryen.i64 ? module.i64.store(0, 8, at, value, memory)
+          : type === binaryen.f32 ? module.f32.store(0, 4, at, value, memory) : module.f64.store(0, 8, at, value, memory)
+      })
+      /** Calls `name` with the arguments in the frame memory and leaves its results there; `vars` gains the locals this takes. */
+      const call = (name: string, vars: binaryen.Type[]): binaryen.ExpressionRef => {
+        const { params, results } = binaryen.getFunctionInfo(module.getFunction(name)), types = binaryen.expandType(results)
+        const called = module.call(name, loads(binaryen.expandType(params), WASM_CONTINUATION_ARGUMENTS), results)
+        if (types.length === 0) return called
+        if (types.length === 1) return module.call(mover(results, 'results'), [called], binaryen.none)
+        if (!vars.includes(results)) vars.push(results)
+        const tuple = 1 + vars.indexOf(results)
+        return module.block(null, [module.local.set(tuple, called), module.call(mover(results, 'results'),
+          types.map((_, i) => module.tuple.extract(module.local.get(tuple, results), i)), binaryen.none)])
+      }
+      /** A function that calls the `index`-th of `bodies`. */
+      const choose = (name: string, index: binaryen.ExpressionRef, bodies: readonly binaryen.ExpressionRef[], vars: binaryen.Type[]): void => {
+        const label = (i: number): string => `case${i}`
+        let body = module.block(null, [module.if(module.i32.ge_u(index, module.i32.const(bodies.length)), module.unreachable()),
+          module.switch(bodies.map((_, i) => label(i)), label(0), module.copyExpression(index))])
+        bodies.forEach((expression, i) => { body = module.block(null, [module.block(label(i), [body]), expression, module.return()]) })
+        module.addFunction(name, binaryen.i32, binaryen.none, vars, body)
+      }
+      const local = (): binaryen.ExpressionRef => module.local.get(0, binaryen.i32)
+      // In groups, so that no function is large
+      const groups: binaryen.ExpressionRef[] = []
+      for (let first = 0; first < nesting.length; first += NESTING_GROUP) {
+        const name = `${WASM_CONTINUATION_PREFIX}call_${groups.length}`, vars: binaryen.Type[] = []
+        const bodies = nesting.slice(first, first + NESTING_GROUP).map(fn => call(fn, vars))
+        choose(name, module.i32.and(local(), module.i32.const(NESTING_GROUP - 1)), bodies, vars)
+        groups.push(module.call(name, [local()], binaryen.none))
+      }
+      if (groups.length > 0) choose(WASM_CONTINUATION_CALL, module.i32.div_u(local(), module.i32.const(NESTING_GROUP)), groups, [])
+      else module.addFunction(WASM_CONTINUATION_CALL, binaryen.i32, binaryen.none, [], module.unreachable())
+      module.addFunctionExport(WASM_CONTINUATION_CALL, WASM_CONTINUATION_CALL)
+      for (const [name, { type, kind }] of moves) {
+        const types = binaryen.expandType(type)
+        module.removeFunction(name)
+        if (kind !== 'take') module.addFunction(name, type, binaryen.none, [], module.block(null, stores(types, kind === 'results' ? WASM_CONTINUATION_RESULTS : WASM_CONTINUATION_ARGUMENTS)))
+        else {
+          const values = loads(types, WASM_CONTINUATION_RESULTS)
+          module.addFunction(name, binaryen.none, type, [], values.length === 1 ? values[0]! : module.tuple.make(values))
+        }
+      }
+    }
     if (polls === 'fuel' && debit.checks === 0 && functions.length > 0) throw new Error('WASM_CONTINUATION_NO_CHECKPOINT_SITES')
+    const ownGlobals = module.getNumGlobals()
     const saved = PASS_KEYS.map(key => [key, binaryen.getPassArgument(key)] as const)
     try {
       for (const key of PASS_KEYS) binaryen.setPassArgument(key, null)
       // A side module's calls into the other modules may stop, like its polls. A residency miss
       // never stops: it ends the attempt, so the check adds no stop sites for Asyncify to unwind.
-      binaryen.setPassArgument('asyncify-imports', `${WASM_CONTINUATION_IMPORT_MODULE}.${WASM_CONTINUATION_IMPORT_NAME}${side ? ',env.*' : ''}`)
+      binaryen.setPassArgument('asyncify-imports', [
+        `${WASM_CONTINUATION_IMPORT_MODULE}.${WASM_CONTINUATION_IMPORT_NAME}`, `${WASM_CONTINUATION_IMPORT_MODULE}.${WASM_CONTINUATION_NEST_NAME}`,
+        ...(side ? ['env.*'] : []),
+      ].join())
       binaryen.setPassArgument('asyncify-in-secondary-memory', '1')
-      binaryen.setPassArgument('asyncify-secondary-memory-size', String(stackMemoryBytes / PAGE))
+      binaryen.setPassArgument('asyncify-secondary-memory-size', String(WASM_CONTINUATION_FRAME_MEMORY_BYTES / PAGE))
       if (side) binaryen.setPassArgument('asyncify-relocatable', '1')
       // Above level 0, Asyncify merges each function's temporaries before it adds the code that
       // saves every local, which is what keeps frames small.
@@ -769,9 +875,10 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
         const fn = module.getFunctionByIndex(i)
         if (!imported(binaryen.getFunctionInfo(fn))) module.runPassesOnFunction(fn, passes)
       }
+      nestedCalls()
       if (optimize === 'size') module.runPasses(['duplicate-function-elimination', 'merge-similar-functions'])
       pin(0)
-    }
+    } else nestedCalls()
     if (side) {
       // One Asyncify stack for the process: the main's.
       module.addMemoryImport('asyncify_memory', 'env', WASM_CONTINUATION_STACK)
@@ -786,8 +893,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       const global = binaryen.getGlobalInfo(module.getGlobalByIndex(i))
       const type = numeric(global.type)
       // An imported global belongs to the main or the host, which restore it. The slice mark is set
-      // by the host each quantum.
-      if (!global.mutable || (global.module !== '' && global.module !== null) || global.name === WASM_CONTINUATION_SLICE) continue
+      // by the host each quantum, and what Asyncify adds by each resume: left over from a stop, it
+      // would tell where quanta ended.
+      if (i >= ownGlobals || !global.mutable || (global.module !== '' && global.module !== null) || global.name === WASM_CONTINUATION_SLICE) continue
       const exportName = `${WASM_CONTINUATION_PREFIX}global_${i}`
       module.addGlobalExport(global.name, exportName)
       if (type === 'f32' || type === 'f64') {

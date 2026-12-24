@@ -227,18 +227,19 @@ grant's or membership's `until` marks every key group that reader held as needin
 same on every replica. A quiet log needs no such fact. Each group records when its current epoch
 started (`startedMs`). Content authored at `t` under that epoch is `EPOCH_EXPIRED` once a device
 that could read the keys at the start has lost read through an `until` before `t`
-(`epochReaderExpired`). The service refuses such an envelope when it can see the author time.
+(`epochReaderExpired`). The service refuses such an entry when it can see the author time.
 Peers refuse it after they open it. Before it seals, a writer starts the next epoch, and any writer
 may (`group_epoch`'s healing rule). A queued write is wrapped again under the new key, so nothing
 stalls and the expired reader receives nothing written after its `until`.
 Two devices may start the same epoch at once. The entry signed first starts it. The other entry's key
 is none, and the rest of that entry holds: a removal stays a removal, and marks the group for its next
-epoch, since the removed device may hold the key that counts.
+epoch, since the removed device may hold the key that counts. Nobody starts a circle under the name
+of one that ended, whatever the epoch: they would come back to its keys.
 Peers also check `minWriteEpoch`, as the service does, but at the fact's author time. They refuse an
-envelope under an epoch that a rotation closed before the fact was written. History written before
-the rotation still passes from peer to peer. The writer seals its unsettled write again under the
-current epoch when it next sends it (`peerFacts`), so a revoked reader receives nothing new from a
-stale client, whether through the service or through peers.
+entry under an epoch that a rotation closed before the fact was written. History written before
+the rotation still passes from peer to peer. The writer seals its unsent write again under the newest
+key it has before it sends it (`sealForNow`), and when the service refuses it for its epoch: the
+entry keeps its id and is another copy (ENTRY_FORMAT.md §5).
 
 ### 2.6 Deriving `can`
 
@@ -370,6 +371,10 @@ device of the account the genesis names removes it, and so does the Home keyring
 the page approved for that account does. Other owners do not, and nobody else admits the key again. The account
 keeps its owner grant and is never banned. While the key is in, only it changes that grant; once it is out, the
 account's devices that hold `govern` do. A removed key neither opens nor drops a restore of the page.
+
+**Who gives a service back a log it lost:** any device that governs the page. As long as no device of anybody else who governs was ever let
+in, the one that made the page does too, for an owner who never opened it is not there to do it. What an owner's device holds beyond that
+copy it adds later.
 
 **What a quorum gates besides capabilities.** `gated` may also name people nobody lists: `@anyone`,
 `@signed-in`, one organization (`org:<kind>:<id>`), every one of them (`org:*`), and `@invite`, whoever
@@ -1115,17 +1120,13 @@ two causes:
   table is gone.
 - **Cold reads** are checkpoint-first: the authority checkpoint holds the index, so a cold open
   loads it instead of refolding.
-- **What an authority checkpoint is trusted for.** A device takes a page-log authority checkpoint
-  (`installCheckpoints`, the `authority` domain's registers at its cut) at once, as a checked trust
-  shortcut. It is refused unless its signer anchors the page (owner or admin) in the registers it
-  signs and in any later authority the device already holds; a `trustedClaimers` list narrows the
-  signers further. In the background the device still reads the authority history through the cut
-  and folds it, signatures checked (`LogSession.authorityCheckpointChecked`). Registers that the
-  history does not fold to (a forged snapshot, a removed key readmitting itself) drop the
-  checkpoint and every domain checkpoint taken under it, and the device replays them from the
-  history (`LogSession.authorityCheckpointWarnings` names why). Until that check ends, the device
-  trusts the signer's snapshot, and only for the time from its cut on: a domain it holds from
-  before the cut waits for the history ([statements from a checkpoint](FINALITY.md#statements-from-a-checkpoint)).
+- **What an authority checkpoint is trusted for.** A device takes one at once (`installCheckpoints`, the
+  `authority` domain's registers at its cut) when enough of the log's signers signed its root. Who
+  they are it learns from the genesis on, step by step, never from the checkpoint. Later it checks the
+  registers by the entries, as it does with every state it took on signatures
+  ([what a device checks itself](FINALITY.md#what-a-device-checks-itself)). Until then it goes by the
+  signers' word, and only for the time from the cut on: a domain it holds from before the cut waits
+  for the history ([votes from a checkpoint](FINALITY.md#votes-from-a-checkpoint)).
 
 **Counters, asserted exactly in tests** at 1k and 10k members:
 
@@ -1151,7 +1152,7 @@ differential tests and the benchmarks.
 ## 11. Privacy: who reads the rights
 
 The rights of a log are its authority domain: its genesis, members, accounts, roles, grants, groups, invitations,
-helpers and names, and the signers' statements on all of that.
+helpers and names, and the signers' votes on all of that.
 
 ### 11.1 The rule
 

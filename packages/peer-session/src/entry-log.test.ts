@@ -145,7 +145,8 @@ describe('votes as entries in a page log', () => {
     const results = await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [
       given(forged, l.a), given(good.bytes, l.b), given((await l.vote(l.b, 'app', 'no signer')).bytes, l.b), given(good.bytes, l.a), given(good.bytes, l.a),
     ] })
-    expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['INVALID_SIGNATURE', 'INVALID_SIGNATURE', 'UNAUTHORIZED', 'ok', 'ok'])
+    // A key beside it that isn't its author's is no help and no harm: the service has the right one
+    expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['INVALID_SIGNATURE', 'ok', 'UNAUTHORIZED', 'ok', 'ok'])
     expect(await l.atService()).toHaveLength(1)
   })
 
@@ -178,6 +179,31 @@ describe('votes as entries in a page log', () => {
     onTestFinished(() => again.close())
     await again.syncWithHost()
     expect(await l.atService()).toHaveLength(1)
+  })
+
+  it('sends votes of several domains in one request, and by domain where one of them is refused', async () => {
+    const l = await log(), a = await l.open(l.a, { store: new MemoryBytesStore() }), next = generateEpochKey()
+    const sent = async (give: () => Promise<void>) => {
+      a.setOnline(false)
+      await give()
+      a.setOnline(true)
+      l.calls.length = 0
+      await a.syncWithHost()
+      return l.calls.filter(c => c.startsWith('submit'))
+    }
+    expect(await sent(async () => {
+      for (const domain of ['app', AUTHORITY_DOMAIN]) await a.giveVote(domain, (await l.vote(l.a, domain, `on ${domain}`)).bytes)
+      await a.giveVote('team', (await l.vote(l.a, 'team', 'one', { epoch: 1, key: l.key })).bytes)
+    })).toEqual(['submitTogether'])
+    expect([await l.atService(), await l.atService(AUTHORITY_DOMAIN)].map(v => v.length)).toEqual([1, 1])
+    l.clock.t += 5
+    expect((await a.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(GROUP, next, 2) }])).ok).toBe(true)
+    a.setGroupKey(GROUP, 2, next)
+    expect(await sent(async () => {
+      await a.giveVote('team', (await l.vote(l.a, 'team', 'late', { epoch: 1, key: l.key })).bytes)
+      await a.giveVote('app', (await l.vote(l.a, 'app', 'two')).bytes)
+    })).toEqual(['submitTogether', 'submitEntries', 'submitEntries'])
+    expect(await l.atService()).toHaveLength(2)
   })
 
   it('seals a vote again when its epoch is over: another copy of the same vote', async () => {

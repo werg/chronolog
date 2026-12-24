@@ -7,7 +7,7 @@ import type { SeatSecrets } from './seat-secrets.js'
 import type { LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import { loadAfter, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredQuotaRefusal } from './log-session-store.js'
+import { loadAfter, type AddedToRestored, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredQuotaRefusal } from './log-session-store.js'
 import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
@@ -21,6 +21,7 @@ export interface LogSessionPersistenceAccess {
   readonly ownBuilds: Map<string, string>
   readonly serviceCursors: Map<string, string>
   readonly voteCursors: Map<string, string>
+  addedToRestored(added: AddedToRestored | null): void
   /** Take the votes on `domain` that this device's store kept. */
   takeStoredVotes(domain: string, votes: readonly KeptEntry[]): Promise<void>
   readonly checkpointBases: Map<string, LogBase>
@@ -60,6 +61,8 @@ export interface LogSessionPersistenceAccess {
   readonly keys: LogKeys
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
+  /** Loads what the folds of these need (`LogSession.#readyFor`). */
+  readyFor(entries: readonly LogEntry[]): Promise<void>
   readonly pendingOutbox: PendingOutboxItem[]
   /** Take over a sibling's unsent writes once it is gone (`OutboxWriters.watch`). */
   watchWriter(writer: string): void
@@ -91,14 +94,13 @@ function storedEntry(row: KeptEntry): LogEntry | null {
 }
 
 /** Hold what the store kept of `domain`: how many entries were new here. */
-function holdStored(session: LogSessionPersistenceAccess, domain: string, rows: readonly KeptEntry[]): number {
-  let added = 0
-  for (const row of rows) {
-    if (session.entries.row(domain, row.copy) !== undefined) continue
-    const entry = storedEntry(row)
-    if (entry !== null && session.entries.hold(domain, row, entry)) added++
-  }
-  return added
+async function holdStored(session: LogSessionPersistenceAccess, domain: string, rows: readonly KeptEntry[]): Promise<number> {
+  const more = rows.flatMap(row => {
+    const entry = session.entries.row(domain, row.copy) === undefined ? storedEntry(row) : null
+    return entry === null ? [] : [{ row, entry }]
+  })
+  if (more.length > 0) await session.readyFor(more.map(({ entry }) => entry))
+  return more.filter(({ row, entry }) => session.entries.row(domain, row.copy) === undefined && session.entries.hold(domain, row, entry)).length
 }
 
 /** Take up what a session over this store couldn't check or read yet. */
@@ -135,6 +137,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   session.keys.restore(loaded.keys)
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
+  session.addedToRestored(loaded.addedToRestored)
   for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.voteCursors.set(d, c.votes) }
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
@@ -181,7 +184,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     for (const [domain, { votes }] of loaded.domains) await session.takeStoredVotes(domain, votes)
   for (const [domain, { entries, origins }] of loaded.domains) {
     if (!session.domainSpecs.has(domain)) continue
-    holdStored(session, domain, entries)
+    await holdStored(session, domain, entries)
     const known = session.entries.known.get(domain)
     for (const [id, origin] of origins) { const entry = known?.get(id); if (entry !== undefined) session.restoreOwnWrite(domain, entry, origin) }
   }
@@ -255,7 +258,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     const moved = new Set<string>()
     for (const q of loaded.quotaRefusals) if (q.movedTo !== undefined && session.takeMoved(q, loaded)) moved.add(q.domain)
     for (const domain of session.domainSpecs.keys()) {
-      const added = holdStored(session, domain, loaded.domains.get(domain)?.entries ?? [])
+      const added = await holdStored(session, domain, loaded.domains.get(domain)?.entries ?? [])
       if (advance(domain) || added || authority || authorityAdvanced || decided.has(domain) || disproved.has(domain) || moved.has(domain)) {
         if (disproved.has(domain)) { await session.holdEarlier(domain); session.dropFolds(domain) }
         await session.rebuildDomainEngine(domain)

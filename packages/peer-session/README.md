@@ -90,7 +90,7 @@ verification policy independently determines which results the device accepts.
 
 A read view is the device's current fold. Ordinary views render it at once.
 `view.evidenceForDomain(domain)` says what a domain's state rests on as of the read: how many
-of its facts are final through the anchor cut, how many show provisionally on top and how many
+of its facts are final through the final cut, how many show provisionally on top and how many
 were refused (`ordering`), whether this device folded them all or started from a trusted
 checkpoint (`computation`), and how much of the history it holds (`availability`). It reports
 the decisions `op.finalized()`, `LogSession.whenFinal`, `queryFinal` and `factStatus` make; use
@@ -99,7 +99,7 @@ those for decisions that require finality.
 A page that needs only live views imports them from `@chronolog/peer-session/live-view`, a tenth of
 `./browser`. `createLiveView(session, derive, { pictures: openPictures({ profileId, logId, account }) })` draws
 from the device's last state while the first read is pending, with `stale: true`. A write made from
-it takes `snapshot.picture.assumes` along. A change of evidence
+it takes `snapshot.picture.expects` along. A change of evidence
 (`revision.evidence`: a fact turned final or refused, a cut moved) triggers a fresh render even
 at an unchanged state root. Snapshots preserve bigints
 and byte arrays. Use `createViewStore` for local drafts. Browser storage persistence
@@ -191,6 +191,36 @@ them, since people relied on them. If the device has held them for longer than t
 `ordererToFollow()` has the question, `followOrderer()` is the yes. See "Going back" in
 [SOVEREIGN_DOMAINS.md](../../docs/SOVEREIGN_DOMAINS.md).
 
+## Passkeys
+
+`@chronolog/peer-session/passkey` is one small file that imports nothing. It is for every place where a page or a window of
+its own asks its person for a passkey:
+
+```js
+import { askPasskey, createPasskey, passkeysHere } from '@chronolog/peer-session/passkey'
+
+button.onclick = async () => {
+  try {
+    const { secret } = await askPasskey({}, { secret: true })
+    const sealed = await secret.lock(['recovery', logId], code)
+    // later, with the same passkey
+    const again = await secret.unlock(['recovery', logId], sealed)
+  } catch (error) {
+    if (error.code === 'unsupported') offerThePhone()
+  }
+}
+```
+
+- `askPasskey(request)` and `createPasskey(request)` take what a service wrote (WebAuthn's JSON) and return `answer` for it to check.
+  Without a service, a request only names what counts. Call them in the click itself.
+- With `{ secret: true }` they also return a `secret`. `derive(purpose)` gives 32 bytes, `lock` and `unlock` seal bytes. A
+  purpose is a list of words, such as `['payment', ledgerId]`. Two purposes never get the same secret, and the passkey's own output
+  is never shown.
+- A refusal is a `PasskeyError` with one of four codes: `unsupported` (this browser or passkey can't do it, so offer another way),
+  `declined`, `exists`, `failed`. `passkeysHere()` says beforehand what the browser claims to do.
+- A passkey belongs to an origin. A window that holds it can hand a page of another origin what `derive` gives for that origin, and the page
+  goes on with `passkeySecret(bytes)`.
+
 ## Entrypoints
 
 | Subpath | Purpose |
@@ -205,6 +235,7 @@ them, since people relied on them. If the device has held them for longer than t
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
 | `/webrtc`, `/webrtc-native` | Browser and Node transports |
 | `/link-stream` | A link to another member over a byte stream, such as TCP between two services |
+| `/passkey` | Ask for or make a passkey, and derive, lock and unlock with it for a named purpose |
 | `/effects` | Bind the closed effects program and deliver verified releases |
 | `/testing` | Create log session fixtures with `createLogSessionTest`; connect two sessions in one process with `memoryFrameLanePair` and a `PeerFactLink` on each end |
 | `/reducer-worker`, `/reducer-types`, `/reducer-env` | Worker entry, reducer types and ambient module declarations |

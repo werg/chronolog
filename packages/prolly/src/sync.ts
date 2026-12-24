@@ -47,7 +47,8 @@ export interface ProllySyncWriteOptions extends ProllyWriteOptions {
 }
 
 export interface ProllySyncRangeOptions extends ProllyRangeOptions {
-  readonly onMissingCas?: (hash: string) => never
+  /** A missing leaf or branch names the branch that links it: a range reads its siblings next. */
+  readonly onMissingCas?: (hash: string, parent?: string) => never
 }
 
 function findChildIndex(children: readonly ProllyBranchChild[], targetKey: Uint8Array): number {
@@ -139,9 +140,10 @@ function loadLeafOrBranchSync(
   store: ContentAddressedStore,
   hash: string,
   partition: CasPartition | 'any',
-  onMissingCas?: (hash: string) => never,
+  onMissingCas?: (hash: string, parent?: string) => never,
+  parent?: string,
 ): ProllyLeafNode | ProllyBranchNode {
-  const casNode = getCasSync(store, hash, partition, onMissingCas)
+  const casNode = getCasSync(store, hash, partition, onMissingCas, 'node', parent)
   const decoded = decodeProllyNodeCached(store, hash, casNode)
   if (decoded.kind === 'root') throw new CasContentInvalidError(`PROLLY_UNEXPECTED_ROOT_NODE: ${hash}`)
   return decoded
@@ -213,6 +215,7 @@ function buildFromSortedEntriesSync(
 }
 
 interface SyncCursorFrame {
+  readonly hash: string
   readonly node: ProllyBranchNode
   index: number
 }
@@ -222,7 +225,7 @@ class OldLevelCursorSync {
   readonly #header: ProllyRootHeader
   readonly #targetLevel: number
   readonly #partition: CasPartition | 'any'
-  readonly #onMissingCas: ((hash: string) => never) | undefined
+  readonly #onMissingCas: ((hash: string, parent?: string) => never) | undefined
   readonly #stack: SyncCursorFrame[] = []
   #currentNode: ProllyLeafNode | ProllyBranchNode | null = null
 
@@ -231,7 +234,7 @@ class OldLevelCursorSync {
     header: ProllyRootHeader,
     targetLevel: number,
     partition: CasPartition | 'any',
-    onMissingCas?: (hash: string) => never,
+    onMissingCas?: (hash: string, parent?: string) => never,
   ) {
     this.#store = store
     this.#header = header
@@ -243,6 +246,10 @@ class OldLevelCursorSync {
   get currentNode(): ProllyLeafNode | ProllyBranchNode {
     if (this.#currentNode === null) throw new Error('PROLLY_CURSOR_UNPOSITIONED')
     return this.#currentNode
+  }
+
+  #load(hash: string): ProllyLeafNode | ProllyBranchNode {
+    return loadLeafOrBranchSync(this.#store, hash, this.#partition, this.#onMissingCas, this.#stack[this.#stack.length - 1]?.hash)
   }
 
   maxKeyOfCurrent(): Uint8Array {
@@ -264,16 +271,16 @@ class OldLevelCursorSync {
     let currentHash = this.#header.nodeCasHash
     let level = this.#header.height
     while (level > this.#targetLevel) {
-      const node = loadLeafOrBranchSync(this.#store, currentHash, this.#partition, this.#onMissingCas)
+      const node = this.#load(currentHash)
       if (node.kind !== 'branch' || node.level !== level) {
         throw new CasContentInvalidError(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
       }
       const idx = findChildIndex(node.children, targetKey)
-      this.#stack.push({ node, index: idx })
+      this.#stack.push({ hash: currentHash, node, index: idx })
       currentHash = node.children[idx]!.casHash
       level -= 1
     }
-    const target = loadLeafOrBranchSync(this.#store, currentHash, this.#partition, this.#onMissingCas)
+    const target = this.#load(currentHash)
     if (this.#targetLevel === 0 && target.kind !== 'leaf') {
       throw new CasContentInvalidError('PROLLY_CORRUPT_LEVEL: expected leaf at 0')
     }
@@ -301,15 +308,15 @@ class OldLevelCursorSync {
     let level = frame.node.level - 1
 
     while (level > this.#targetLevel) {
-      const node = loadLeafOrBranchSync(this.#store, currentHash, this.#partition, this.#onMissingCas)
+      const node = this.#load(currentHash)
       if (node.kind !== 'branch' || node.level !== level) {
         throw new CasContentInvalidError(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
       }
-      this.#stack.push({ node, index: 0 })
+      this.#stack.push({ hash: currentHash, node, index: 0 })
       currentHash = node.children[0]!.casHash
       level -= 1
     }
-    this.#currentNode = loadLeafOrBranchSync(this.#store, currentHash, this.#partition, this.#onMissingCas)
+    this.#currentNode = this.#load(currentHash)
     return true
   }
 }
@@ -629,6 +636,22 @@ export function rangeProllyEntriesSync(
     return { key, value: node.bytes, valueHash }
   })
 }
+
+/**
+ * The values of a range that memory lacks, in its order and at most `MISSING_VALUES`, as far as memory
+ * has the leaves that name them: what a range read that missed one of them is going to read. A hint,
+ * so it never throws: what is broken further on is for the read to meet, in its turn, as on a device that has every value.
+ */
+export function missingRangeValuesSync(store: ContentAddressedStore, root: string, options: Omit<ProllySyncRangeOptions, 'onMissingCas'> = {}): readonly string[] {
+  const missing: string[] = []
+  try {
+    mapRangeSync(store, root, options, (_, valueHash) => {
+      if (missing.length < MISSING_VALUES && store.getSyncView(valueHash, options.partition ?? 'any') === null) missing.push(valueHash)
+    })
+  } catch { /* This far */ }
+  return missing
+}
+const MISSING_VALUES = 4096
 
 /** Read the ordered keys in a range without loading the value nodes. */
 export function rangeProllyKeysSync(

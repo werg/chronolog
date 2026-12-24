@@ -187,7 +187,8 @@ evidence like claims.
 - **Cost bound.** A proof is checked only when its derivation is demanded or selected, at most a
   few per derivation (spam costs the spammer nothing else), and only the nodes the check reads are
   fetched. The verifier Wasm loads on the first check, from a loader the application supplies.
-- **Binding.** Adoption checks each executable from its package node alone. Once DX20's statement
+- **Binding.** Adoption reads each program the run started, not its libraries or data: the module a proof
+  names must be the one this runtime runs for that program ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)). Once DX20's statement
   carries the program limits (fuel, memory), adoption also checks them against the descriptor.
 
 ### Builds are derivations too
@@ -206,12 +207,8 @@ small picture of the window without folding its domain, running its program or f
 state. This fits the model as an observation, with no new machinery:
 
 - The actor attaches a preview to a point it writes: a content reference to at most 16 KiB (a
-  thumbnail), as an observation part of the fact, signed like the rest of it. A write for the
-  fork family (`writeTarget: 'family'`) carries no assertion, so its preview goes in a companion
-  fact for the log that names the write by its intent id. The two are signed in one batch and
-  delivered together, and a reader lists the preview under the write when it holds a write of the
-  same author, at the same author time, with that intent id and a command on the previewed topic.
-- Folding the fact checks its signature, as for any fact; listing its previews checks the form
+  thumbnail), as a note (`note/n`) of the entry, signed like the rest of it.
+- Folding the entry checks its signature, as for any entry; listing its previews checks the form
   and the size bound. Neither fetches anything.
 - A visible summary reads the preview (`app.previews.read`), not the window's topic: one bounded
   node, fetched alone. A read is the observation itself, so it needs no lease: a summary scrolled

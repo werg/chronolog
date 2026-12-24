@@ -8,18 +8,20 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
 } from '@chronolog/peer-session'
+import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
-import { afterAll, describe, expect, it } from 'vitest'
-import { give as giveTo, held, sealed as sealedBy } from '../../peer-session/src/entries.fixture.js'
+import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { BatchModules } from '../../peer-session/src/batch-binding.js'
+import { give as giveTo, held, sealed as sealedBy, written } from '../../peer-session/src/entries.fixture.js'
+import { MAX_WAITING, outerEntry } from '../../peer-session/src/entry-log.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
-import { giveVotes } from '../../peer-session/src/votes.fixture.js'
 
 const DOMAIN = 'bank', AUTHORITY = 'authority', SLACK = 200, TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1'
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
 afterAll(() => { sandbox.dispose() })
-const owner = createLogIdentity(), writer = createLogIdentity()
+const owner = createLogIdentity(), writer = createLogIdentity(), reader = createLogIdentity(), other = createLogIdentity()
 
 const amountOf = (bytes: Uint8Array): number => bytes.length === 0 ? 0 : Number(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true))
 const amount = (n: number): Uint8Array => { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n), true); return out }
@@ -59,7 +61,7 @@ async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?
   const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
     domains: [domainOf(sealed)], ...groupsOf(sealed),
-    initialAuthority: [...admitAs(writer.publicKeyHex, 'writer')],
+    initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...[reader, other].flatMap(r => admitAs(r.publicKeyHex, 'reader'))],
   })
   const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
   const open = (identity: LogPrincipalIdentity, store?: MemoryBytesStore, log: DomainLogGenesis = genesis) =>
@@ -102,14 +104,14 @@ async function bindAnyway(s: LogSession, nowMs: number, { topic: topics, ...rest
 /** Gives these facts to `to` as its peers do: in a private domain sealed, by their writers and under the last key. */
 async function hand(entries: readonly AuthoredEntry[], to: LogSession, epoch = 1): Promise<void> {
   if (to.peerDomain(DOMAIN)!.privacy.content === 'public') { await giveTo(to, DOMAIN, entries); return }
-  await giveTo(to, DOMAIN, await Promise.all(entries.map(e => sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, epoch, key: KEYS[epoch - 1]! }))))
+  await giveTo(to, DOMAIN, await Promise.all(entries.map(async e => 'sealing' in decodeAnyEntry(e.entry) ? e : sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, epoch, key: KEYS[epoch - 1]! }))))
 }
 /** A device that has just heard of all that `s` holds. */
 async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) => LogSession, epochs = 1): Promise<LogSession> {
-  const cold = giveKeys(open(createLogIdentity()), epochs)
-  await giveTo(cold, AUTHORITY, s.heldEntries(AUTHORITY)!)
-  await giveVotes(s, cold, [AUTHORITY, DOMAIN])
-  await hand(s.heldEntries(DOMAIN)!, cold, epochs)
+  const cold = giveKeys(open(other), epochs)
+  // The same copies, since votes are on those
+  await reconcilePeerSessions(s, cold)
+  await cold.foldsHeld()
   return cold
 }
 
@@ -325,6 +327,29 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     await a.close()
   })
 
+  it('asks another module only where the author agreed to the command', async () => {
+    // The program of the tests, but one that wants to have its commands approved
+    const load = Reflect.get(BatchModules.prototype, 'load'), spy = vi.spyOn(BatchModules.prototype, 'load').mockImplementation(async function (this: BatchModules, ...args) {
+      const program = await load.apply(this, args)
+      if (program !== null) Object.assign(program, { about: { ...program.about, approves: true } })
+      return program
+    })
+    onTestFinished(() => { spy.mockRestore() })
+    const { a, clock, module, open } = await setUp(sealed), hash = module.slice('cas:sha256-'.length)
+    const topic = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: owner.publicKey }
+    const input = judged(hexToBytes(hash), judgeMessage(hash, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) }), 'p1')
+    const ask = (approved: boolean) => {
+      clock.t += 10
+      return a.authorCommand({ domain: DOMAIN, topic, command: 'entry', content: [hash], input, approved })
+    }
+    await expect(ask(false)).rejects.toThrow('ENTRY_NEEDS_APPROVAL:')
+    await ask(true)
+    expect(a.provisionalCommands(DOMAIN).map(c => c.parts[0]!.outcome)).toEqual(['accepted'])
+    const cold = await coldCopy(a, open)
+    expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
+    for (const s of [a, cold]) await s.close()
+  })
+
   it('gives a fact that waited its verdict and its outcome, although its log has gone on to another program meanwhile', async () => {
     const { a, clock, open, module } = await setUp(sealed), hash = module.slice('cas:sha256-'.length), w = open(writer)
     await reconcilePeerSessions(a, w)
@@ -398,7 +423,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     const clock = { t: 1_000_000 }, crowd = Array.from({ length: 200 }, (_, i) => `p${i}`), own = config({ split: 2n ** 63n + 60n })
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
-      domains: [{ ...domainOf(sealed), topics: ['row/*'] }], ...groupsOf(sealed), initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
+      domains: [{ ...domainOf(sealed), topics: ['row/*'] }], ...groupsOf(sealed), initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(other.publicKeyHex, 'reader')],
     })
     const open = (identity: LogPrincipalIdentity) => giveKeys(new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t }))
     const a = open(owner), module = `cas:sha256-${await cas.put(WASM, [], 'public')}`, bound = (next: string) => ({ ...program(next, own), topic: 'row/*' })
@@ -531,11 +556,88 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     for (const s of [a, cold]) await s.close()
   })
 
+  it.runIf(sealed)('one sealed before a rotation that its writer had not heard of: no link breaks, it counts nowhere, and it counts once its writer sealed it again', async () => {
+    const { a, clock, open } = await setUp(true), w = open(writer), r = open(reader), all = [a, w, r]
+    for (const s of [w, r]) await reconcilePeerSessions(a, s)
+    clock.t += 10
+    await rotate(a, 2)
+    clock.t += 10
+    await send(w, pay('p1', 'p2', 30))
+    await reconcilePeerSessions(w, r)
+    expect(await balance(r, 'p1')).toBe(970)
+    await send(a, give('p3', 'p4', 5))
+    // Each has something the other needs: the rotation, and a write under the key before it
+    await reconcilePeerSessions(r, a)
+    giveKeys(r, 2)
+    for (const s of [a, r]) await vi.waitFor(async () => { expect([await balance(s, 'p1'), await balance(s, 'p4')]).toEqual([1_000, 1_005]) })
+    await reconcilePeerSessions(a, w)
+    giveKeys(w, 2)
+    const epochs = (s: LogSession) => s.heldEntries(DOMAIN)!.map(e => { const sent = decodeAnyEntry(e.entry); return 'sealing' in sent ? sent.sealing.epoch : null })
+    await vi.waitFor(() => { expect(epochs(w)).toEqual([2, 2]) })
+    for (const s of [a, r]) { await reconcilePeerSessions(w, s); expect(epochs(s)).toEqual([2, 2]) }
+    const cold = await coldCopy(r, open, 2)
+    for (const s of [...all, cold]) await vi.waitFor(async () => { expect(await balance(s, 'p1')).toBe(970) })
+    for (const s of [...all, cold]) expect([await balance(s, 'p1'), stateRootOf(s.getEngine(DOMAIN))]).toEqual([970, stateRootOf(a.getEngine(DOMAIN))])
+    for (const s of [...all, cold]) await s.close()
+  })
+
+  it.runIf(sealed)('one sealed before a rotation that its signer had not heard of when it listed it counts for everybody', async () => {
+    const { a, clock, open } = await setUp(true), w = open(writer)
+    await reconcilePeerSessions(a, w)
+    clock.t += 10
+    const before = clock.t
+    clock.t += 10
+    await send(w, pay('p1', 'p2', 30))
+    await reconcilePeerSessions(w, a)
+    expect((await a.publishVotes()).map(v => v.domain)).toContain(DOMAIN)
+    // Dated before that write, and here only now
+    await giveTo(a, AUTHORITY, [createAuthorityEntry({ logId: a.logId, author: owner, authorTimeMs: before, assertions: [{ relation: 'group_epoch', ...groupEpoch(GROUP, KEYS[1]!, 2) }] })])
+    giveKeys(a, 2)
+    // A device that only links reach hears of the entry first, and then of the vote
+    const cold = await coldCopy(a, open, 2)
+    for (const s of [a, cold]) await vi.waitFor(async () => { expect(await balance(s, 'p1')).toBe(970) })
+    clock.t += SLACK + 1
+    await a.publishVotes()
+    await reconcilePeerSessions(a, cold)
+    for (const s of [a, cold]) expect(s.finalCommands(DOMAIN, { limit: 10 })).toHaveLength(1)
+    for (const s of [a, w, cold]) await s.close()
+  })
+
+  it.runIf(sealed)('a link cannot fill a device with copies sealed under a key that is over: the oldest go, and one that a vote lists is asked for again', async () => {
+    const { a, clock, open } = await setUp(true), w = open(writer), most = MAX_WAITING.link.entries, link = {}
+    await reconcilePeerSessions(a, w)
+    clock.t += 10
+    const before = clock.t
+    clock.t += 10
+    const { factId } = await send(w, pay('p1', 'p2', 30)), first = w.heldEntries(DOMAIN)![0]!
+    const others = await Promise.all(Array.from({ length: most }, async (_, i) =>
+      sealedBy(written(writer, { logId: a.logId, domain: DOMAIN, at: clock.t, commands: first.said.commands, request: { id: `other ${i}` } }), writer, { group: GROUP, epoch: 1, key: KEYS[0]! })))
+    // The signer lists the first one before the rotation dated before it reaches anybody else
+    const signer = open(owner)
+    await reconcilePeerSessions(a, signer)
+    await giveTo(signer, DOMAIN, [first])
+    await signer.publishVotes()
+    const rotation = createAuthorityEntry({ logId: a.logId, author: owner, authorTimeMs: before, assertions: [{ relation: 'group_epoch', ...groupEpoch(GROUP, KEYS[1]!, 2) }] })
+    const r = open(reader)
+    await reconcilePeerSessions(a, r)
+    for (const s of [r, signer]) { await giveTo(s, AUTHORITY, [rotation]); giveKeys(s, 2) }
+    const taken = await r.ingestPeerEntries(DOMAIN, [first, ...others].map(e => e.entry), { from: link, keys: first.keys })
+    expect(taken).toMatchObject({ accepted: [], added: [], rejected: 0 })
+    expect(await balance(r, 'p1')).toBe(1_000)
+    // Another link's share is its own
+    await r.ingestPeerEntries(DOMAIN, [others[0]!.entry], { from: {}, keys: first.keys })
+    // With the vote the one that went first comes again, and none of the others
+    await reconcilePeerSessions(signer, r)
+    expect(r.heldEntries(DOMAIN)!.map(e => bytesToHex(outerEntry(e.entry).id))).toEqual([factId])
+    expect(await balance(r, 'p1')).toBe(970)
+    for (const s of [a, w, r, signer]) await s.close()
+  }, 120_000)
+
   it('has the state of one that folds from the start, whatever came late, in however many folds', async () => {
     const did = { rotated: 0, late: 0, refused: 0, final: 0, changed: 0, checkpoints: 0, rebound: 0, left: 0 }
     for (let seed = 1; seed <= 6; seed++) {
       const random = generator(seed), pick = <T>(of: readonly T[]): T => of[random(of.length)]!
-      const { a, clock, open, module } = await setUp(sealed), versions = [module], w = open(writer), r = open(createLogIdentity()), all = [a, w, r]
+      const { a, clock, open, module } = await setUp(sealed), versions = [module], w = open(writer), r = open(reader), all = [a, w, r]
       let epoch = 1
       const gossip = async (...sessions: LogSession[]) => {
         for (let i = 0; i < sessions.length; i++) for (let j = i + 1; j < sessions.length; j++) await reconcilePeerSessions(sessions[i]!, sessions[j]!)
@@ -599,6 +701,8 @@ const generator = (seed: number) => (below: number): number => {
 }
 const sorted = (rows: ReadonlyMap<string, string>) => [...rows].sort(([a], [b]) => a < b ? -1 : 1)
 async function follow(s: LogSession, kept: { readonly rows: Map<string, string>; at: LogSessionSnapshot | null }): Promise<void> {
+  // A key that came just before still folds
+  await s.foldsHeld()
   const to = s.captureSnapshot()
   const take = (topic: string, part: BatchChanges): void => {
     for (const table of part.emptied) for (const name of [...kept.rows.keys()]) if (name.startsWith(`${topic} ${table} `)) kept.rows.delete(name)

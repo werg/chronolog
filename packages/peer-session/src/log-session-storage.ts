@@ -47,6 +47,8 @@ export const LogStoreKeys = {
   viewNodes: (logId: string) => `log/${logId}/x/`,
   /** A log being restored from a replica's history (`beginRestore`), until `completeRestore`. */
   restoring: (logId: string) => `log/${logId}/restoring`,
+  /** The authority entries that one device adds to a restored log, until they show that it governs it (`restoreRecords`). */
+  adding: (logId: string, by: string) => `log/${logId}/adding/${by}/`,
   seq: 'service/seq',
 } as const
 
@@ -99,4 +101,10 @@ export interface StoredLogMeta extends StoredGenesis {
   /** Names this store of the log, drawn as it was opened or restored. Its cursors say it: one given out by an earlier store means nothing here. */
   readonly store: string
   readonly deleted: boolean
+  /**
+   * The log was given back by a device, or this service met a vote of its own that it doesn't know: more of it can
+   * be elsewhere. A device that governs adds what its copy has beyond this one (`beginRestore`), and a key of this
+   * service that has no journal may have voted here before, so it does no more.
+   */
+  readonly restored?: true
 }

@@ -6,8 +6,6 @@ import { MemoryBytesStore } from '@chronolog/records'
 import {
   admitPrincipal,
   buildLogGenesis,
-  certifyDomain,
-  collectReleaseEvidence,
   computeImportChunkDigest,
   createAuthorityEntry,
   createLog,
@@ -16,18 +14,16 @@ import {
   evaluateTrackedEntryActivation,
   LogApplicationSession,
   LogService,
-  putReleaseObservationCertificate,
-  RELEASE_OBSERVATION_FORMAT,
   signExportedViewCut,
   signExportedViewCutQuorum,
   signHostRequest,
   signQuorumRotationCert,
   verifyExportedViewCutQuorum,
   verifyPrivateChannelTrackPayload,
-  verifyReleaseObservation,
   type ImportProofBundle,
   type ReleaseChannelEntry,
 } from './index.js'
+import { certifyDomain, collectReleaseEvidence, putReleaseObservationCertificate, RELEASE_OBSERVATION_FORMAT, verifyReleaseObservation } from './proofs.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { putWasiProcV3Descriptor } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, parseCasRef, putBlobDag } from '@chronolog/records'
@@ -51,7 +47,7 @@ async function putCommandMigration(cas: ContentAddressedStore): Promise<string> 
       (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 25))
       (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
   return parseCasRef(await putWasiProcV3Descriptor(cas, {
-    format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3', program: casRef((await putBlobDag(cas, program, 'public')).hash),
+    format: 'chronolog-wasi-process-descriptor/v4', profile: 'wasi-proc-v3', program: casRef((await putBlobDag(cas, program, 'public')).hash),
     maxMemoryBytes: 65_536, maxFuel: 1_000_000,
   }))
 }

@@ -3,7 +3,7 @@
 The hashes, ids, seals and bytes below are in `packages/kernel/src/entry.ts` (votes in `vote.ts`, what a program's domain reads of an entry in
 `log-entry.ts`), with vectors in `packages/kernel/vectors/entry-v2.json`. `entry-seals-v2.json` beside it has what a proof of one step is shown of an entry:
 some parts with their way to the root, head, seal and key, right ones and wrong ones. It replaces
-every signed form a log holds today: the fact, the batch proof, the envelope with its outer signature, and later the anchor statement and the checkpoint
+the signed forms a log held before: the fact, the batch proof, the envelope with its outer signature, the anchor statement and the checkpoint
 claim. There is one entry, one way to sign it and one id.
 
 ## 1. An entry
@@ -35,12 +35,12 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `say/0` … | relation and its values, as CBOR and no longer as hex text | the authority; elsewhere only `source` (section 12) |
 | `shown/0` … | rows of another log's state, whose word that is, and their proof ([Going by another log](SHOWN.md)). At most 16, and 384 KiB together | domains with programs |
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
-| `expects` | topic and last write, for each topic whose state the author relies on | as today `assumes` |
-| `content` | ids of the content its programs may read | as today |
+| `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
+| `content` | ids of the content its programs may read | everywhere |
 | `approved` | the leaf (section 2) of each `do/n`, in their order: the author was shown these commands and agreed to them | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
-| `family` | the family's root log: the entry may be taken over into its other logs | as today the target `family` |
+| `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
 | `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `place/0` …, `agree/0` … | section 11 | votes |
 
@@ -118,11 +118,11 @@ a small implementation of our own.
 
 **An author signs** `chronolog/entries/v2 ‖ count (u32) ‖ root over what is signed together`. For each entry that is its id, and in a private domain
 `K(sent)` over its id ‖ `BLAKE3(CBOR([group, epoch, nonce, BLAKE3(ciphertext)]))` (section 5). For a single entry `count` is 1, the root is the digest
-itself, and there is no path. So there is one check and no second form for batches. Up to 1,024 entries can be signed together, as today, in the tree
+itself, and there is no path. So there is one check and no second form for batches. Up to 1,024 entries can be signed together, in the tree
 of RFC 6962 (the larger left half is a power of two) with pairs under `K(together)`. All of them have the same author.
 
 **The id covers neither the signature nor the sealing.** So one entry keeps one id if it is signed again with the same content and `seed`, or sealed
-again after a change of the group's key. Today both give a second id.
+again after a change of the group's key.
 
 **The id says what counts, the copy says which bytes.** In a public domain both are the same. In a private one a copy's digest is the `K(sent)` above:
 it fixes every byte of the ciphertext.
@@ -290,7 +290,7 @@ content = [ part, salt, place, way ]                            as any shown par
 - **The ciphertext** holds `[seed, parts, keys]` without `content`, the only open part. It is always the first one, so everybody counts the others alike.
   `keys` are the whole keys of whoever signed what the entry shows of other logs, exactly those, ascending by their bytes, and mostly none. The service
   can't see whose they are, so it could never ask for one that is missing. A copy with a key too many or too few is none. It is
-  encrypted as today (`epoch.ts`), with the entry's id as the associated data, so it opens for no other entry.
+  encrypted with the group key (`epoch.ts`), with the entry's id as the associated data, so it opens for no other entry.
 - **The author's signature covers the id, the group, the epoch and the hash of the ciphertext.** So the service can check everything it acts on, and
   learns nothing about the other parts, not even whether a guess is right.
 - **Sealed again** under a newer epoch it is another copy of the same entry, with a new signature by the author. Those who sign along aren't needed.
@@ -304,7 +304,7 @@ content = [ part, salt, place, way ]                            as any shown par
   service, which can't see that they belong together.
 
 **If what is inside doesn't give the root in clear,** the author has signed something wrong, and the service can't notice. Every member finds the same
-once they have the key, and this copy is none. A member who doesn't have the key yet waits for it, as today.
+once they have the key, and this copy is none. A member who doesn't have the key yet waits for it.
 
 ## 6. Chained domains
 
@@ -373,7 +373,7 @@ The program's function gives the topics from the signed bytes, and what an autho
 be a second list that can contradict the first.
 
 - **Batch programs** (the ledger) name everything beforehand. Using a topic that isn't named refuses the entry: `topic:not_named`.
-- **Page programs** read what they want. The fold notes it while they run, as today.
+- **Page programs** read what they want. The fold notes it while they run.
 - **Both end in one record for each run:** topics with read, write or add. What has to run again after a late entry follows from this record alone.
 - **Adds to one topic are applied in the order of the log,** never reordered or combined, and after a late entry again from the last settled state.
   For a balance the order makes no difference, for a list that grows at its end it does. An add to a topic without a state may create nothing.
@@ -383,10 +383,10 @@ be a second list that can contradict the first.
 
 ## 9. What it costs
 
-Bytes for each entry, stored or sent. Today: measured with 6b74d1a0. Afterwards: the form above, filled with made-up values and encoded. The key, 1,952
+Bytes for each entry, stored or sent. Before: the old forms, measured with 6b74d1a0. Now: the form above, filled with made-up values and encoded. The key, 1,952
 bytes, comes on top once for each author and reader (§4).
 
-| | Today, 1 part | Afterwards | Today, 10 parts | Afterwards |
+| | Before, 1 part | Now | Before, 10 parts | Now |
 |---|---:|---:|---:|---:|
 | Public, no input | 5,495 | 3,485 | 5,900 | 3,638 |
 | Public, 80 characters in each part | 5,582 | 3,572 | 6,770 | 4,508 |

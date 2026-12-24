@@ -16,15 +16,18 @@ import {
   readWasiProcV3Descriptor,
   validateWasiProcV3Reads,
   validateWasiProcV3Descriptor,
-  WASI_PROC_V3_EXCEPTIONS_V1,
+  wasiProcV3Needs,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
+  WASI_PROC_V3_PROCESSES_V1,
   WASI_PROC_V3_PROFILE,
+  type WasiProcV3Descriptor,
   type WasiProcV3JetInput,
   type WasiProcV3Output,
 } from './wasi-proc-v3.js'
 import { DerivationTable } from './derivation-table.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { instrumentWasmModule, WasmModuleRejectedError } from './wasm-instrumentation.js'
+import { wat } from './wasi-proc-v3-test-fixture.js'
 
 // Tiny hand-assembled WASM binary helpers (no external compiler needed for unit tests)
 function uleb(n: number): number[] {
@@ -380,12 +383,10 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       program: mainRef,
       packages: { child: childRef, data: pkgTreeRef },
       queriesLog: true,
-      exceptions: WASI_PROC_V3_EXCEPTIONS_V1,
       maxMemoryBytes: 4 * 1024 * 1024,
       maxFuel: 10_000_000,
     })
     const desc = await readWasiProcV3Descriptor(cas, descRef)
-    expect(desc.exceptions).toBe(WASI_PROC_V3_EXCEPTIONS_V1)
 
     const drive1 = await seedVfsTree(cas, { '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v1' })
     let metaValue = 42
@@ -419,13 +420,6 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect(res.reads.pure).toBe(false)
     expect(Object.keys(res.reads.entries)).toContain('/hello.txt')
     expect(res.reads.log).toHaveLength(1)
-
-    // The exact same program and limits must fail admission without the opt-in,
-    // including after both EH modules have entered the compiled module cache.
-    const { exceptions: omitted, ...defaultDescriptor } = desc
-    expect(omitted).toBe(WASI_PROC_V3_EXCEPTIONS_V1)
-    const defaultRun = await executeWasiProcV3({ cas, descriptor: defaultDescriptor, inputs: {}, context: {}, partition: 'public' })
-    expect(defaultRun.output).toEqual({ rejected: 'wasi:module_rejected' })
 
     const childTrap = buildEhWasi([0x08, 0])
     expectValidEhWasm(childTrap)
@@ -530,6 +524,31 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     const forged = casRef(await source.put(utf8(JSON.stringify({ format: 'chronolog-wasi-image/v1', packages: { child } })), [], 'public'))
     await expect(readWasiImage(source, forged)).rejects.toThrow('WASI_IMAGE_LINKS_INVALID')
     expect(() => validateWasiProcV3Descriptor({ ...base, image: 'not-a-ref' })).toThrow('WASI_PROC_V3_DESCRIPTOR_IMAGE_INVALID')
+  })
+
+  it('says all the content a program needs: what its descriptor links, and what it only names', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const blob = async (text: string) => casRef(await cas.put(utf8(text), [], 'public'))
+    const [program, own, tool] = [await blob('program'), await blob('a package of its own'), await blob('a package of the image')]
+    const image = await putWasiImage(cas, { tool })
+    // Every field: a new one has to be added here, and what it holds is then asked for below
+    const descriptor: Required<WasiProcV3Descriptor> = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: { own, again: program }, image,
+      queriesLog: true, processes: WASI_PROC_V3_PROCESSES_V1, maxMemoryBytes: 65_536, maxFuel: 1,
+    }
+    const needs = wasiProcV3Needs(descriptor)
+    expect(needs).toEqual({ linked: [program, own].map(parseCasRef).sort(), named: [parseCasRef(image)] })
+    const written = new Set(JSON.stringify(descriptor).match(/(?<=cas:sha256-)[0-9a-f]{64}/gu))
+    expect(new Set([...needs.linked, ...needs.named])).toEqual(written)
+
+    const ref = parseCasRef(await putWasiProcV3Descriptor(cas, descriptor))
+    expect((await cas.get(ref, 'public'))?.links).toEqual(needs.linked)
+    // Along the links alone the image and its packages are missing
+    expect(await cas.reachable([ref])).not.toContain(parseCasRef(tool))
+    expect(await cas.reachable([ref, ...needs.named])).toContain(parseCasRef(tool))
+    // Without an image nothing is only named
+    const { image: _image, ...bare } = descriptor
+    expect(wasiProcV3Needs(bare)).toEqual({ linked: needs.linked, named: [] })
   })
 
   it('runs a step once: a drive changed only where the run did not read reuses its answer, a changed read runs it again', async () => {
@@ -685,11 +704,15 @@ function buildEhWasi(code: number[], { recursive = false, importName }: {
 
 async function runEhWasi(source: Uint8Array<ArrayBuffer>, maxFuel: number) {
   expectValidEhWasm(source)
+  return runWasi(source, maxFuel)
+}
+
+async function runWasi(source: Uint8Array, maxFuel: number) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const descriptor = validateWasiProcV3Descriptor({
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: casRef(await cas.put(source, [], 'public')),
-    exceptions: WASI_PROC_V3_EXCEPTIONS_V1, maxMemoryBytes: 65_536, maxFuel,
+    maxMemoryBytes: 65_536, maxFuel,
   })
   return executeWasiProcV3({ cas, descriptor, inputs: {}, context: {}, partition: 'public' })
 }
@@ -705,6 +728,14 @@ describe('wasi-proc-v3 exception isolation', () => {
     expect(await runEhWasi(source, fuel)).toEqual({
       output: { rejected: `wasi:${reason}` }, reads: { entries: {}, dirs: {}, log: [], pure: true },
     })
+  })
+
+  it('calls a trap with exactly no fuel left fuel_exhausted, whether or not the program has exceptions', async () => {
+    const plain = wat('(module (memory (export "memory") 1 1) (func (export "_start") (unreachable)))')
+    for (const [program, cost] of [[plain, 2], [buildEhWasi([...catchAll, 0x00, 0x0b]), 5]] as const) {
+      const rejected = async (fuel: number) => ((await runWasi(program, fuel)).output as { rejected?: string }).rejected
+      expect([await rejected(cost - 1), await rejected(cost), await rejected(cost + 1)]).toEqual(['wasi:fuel_exhausted', 'wasi:fuel_exhausted', 'wasi:trapped'])
+    }
   })
 
   it('keeps proc_exit outside guest exception handling', async () => {

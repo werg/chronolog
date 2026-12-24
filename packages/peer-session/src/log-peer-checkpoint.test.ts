@@ -1,4 +1,5 @@
-import { concatBytes, perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { decodeAnyEntry } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
@@ -12,6 +13,7 @@ import { closePagesAfterEach, meshPage, query, type Page } from './log-peer-mesh
 import { NO_LOG_ROWS } from './log-rows.js'
 import { baseOf, decodeCheckpointBundle, encodeCheckpointBundle, type LogCheckpointBundle } from './log-session-checkpoint-format.js'
 import { createLogIdentity } from './log-session-identity.js'
+import { LogSession } from './log-session.js'
 
 /**
  * Checkpoints from peers (docs/FINALITY.md): a device that cannot reach the service starts each
@@ -71,6 +73,7 @@ describe('checkpoints from peers', () => {
     await finalAt(owner, 'secret', 15)
     const roots = { feed: stateRootOf(owner.session.getEngine('feed')), secret: stateRootOf(owner.session.getEngine('secret')) }
 
+    const votes = vi.spyOn(LogSession.prototype, 'ingestPeerVotes')
     const joiner = await coldJoin(page)
     // Its boot was refused: whatever it holds came over the link
     expect(page.gates[1]!.refused).toBeGreaterThan(0)
@@ -86,10 +89,17 @@ describe('checkpoints from peers', () => {
     expect(joiner.peers.list()[0]!.facts.checkpointBytesReceived).toBeGreaterThan(0)
     // The tail's work, not the history's (55 facts from the genesis): the ten tail facts fold
     // provisionally as the link brings them and once more as the votes on them follow (a link
-    // carries the two sets apart), the signed roots are checked, and no entry behind the cuts
+    // carries the two sets apart), the signed roots are checked, each vote that came, and no entry behind the cuts
     expect(reduces()).toBeGreaterThanOrEqual(10)
     expect(reduces()).toBeLessThanOrEqual(2 * 10 + 3)
-    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5)
+    const came = votes.mock.calls.flatMap(([, those], i) => votes.mock.contexts[i] === joiner.session ? those : [])
+    votes.mockRestore()
+    expect(came.length).toBeGreaterThan(0)
+    // Each came once
+    expect(new Set(came.map(bytesToHex)).size).toBe(came.length)
+    // The votes that show a checkpoint's root come with it, and then needn't come again by themselves
+    const shown = (await Promise.all(['authority', 'feed', 'secret'].map(domain => joiner.session.peerCheckpoint(domain, 1 << 30)))).flatMap(offered => offered?.checkpoint.votes ?? [])
+    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + new Set([...came.map(decodeAnyEntry), ...shown].map(({ seal }) => bytesToHex(seal.signatures[0]!))).size)
     // What it started from, it offers its own peers
     expect((await joiner.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(joiner.session.checkpointBaseOf('feed')!.throughMs)
 

@@ -29,6 +29,7 @@ export {
   readWasiProcV3Descriptor,
   putWasiImage,
   readWasiImage,
+  wasiProcV3Needs,
   wasiProcV3Packages,
   WASI_IMAGE_FORMAT,
   putWasmContinuationProgram,

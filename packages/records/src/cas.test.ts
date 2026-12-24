@@ -333,7 +333,7 @@ describe('ContentAddressedStore.hydrateTree retained bound', () => {
       } finally { release() }
       return reads - before
     }
-    return { reader, leaves, run }
+    return { reader, leaves, run, store }
   }
 
   it('a second run of a program finds the tree the first one read in memory, within the cache bound', async () => {
@@ -343,11 +343,20 @@ describe('ContentAddressedStore.hydrateTree retained bound', () => {
     expect(reader.cacheBytes).toBeLessThanOrEqual(64 * MiB)
   })
 
-  it('a tree larger than the cache is read again, and leaves what the cache held', async () => {
-    const { reader, leaves, run } = await stored(40, MiB, { maxCacheBytes: 8 * MiB })
-    await reader.getMany(leaves.slice(0, 3), 'public')
-    expect(await run()).toBe(38)
-    expect(await run()).toBe(38)
+  it('of a tree larger than the cache, the smallest nodes stay in memory, and half of what the cache held', async () => {
+    const { reader, run, store } = await stored(40, MiB, { maxCacheBytes: 8 * MiB })
+    const writer = new ContentAddressedStore({ store })
+    const put = async (count: number, size: number, fill: number) => Promise.all(Array.from({ length: count }, (_, i) => writer.put(new Uint8Array(size).fill(fill + i), [], 'public')))
+    const small = await put(20, 1024, 100), before = await put(3, MiB, 200)
+    await reader.getMany(before, 'public')
+    const release = reader.retainReads({ wholeTrees: true })
+    await run()
+    await reader.ensureLoadedMany(small, 'public')
+    release()
+    expect(small.every(hash => reader.hasLoadedSync(hash, 'public'))).toBe(true)
+    expect(before.every(hash => reader.hasLoadedSync(hash, 'public'))).toBe(true)
+    // The root and three of the forty large leaves are in memory: the rest is read again
+    expect(await run()).toBe(37)
     expect(reader.cacheBytes).toBeLessThanOrEqual(8 * MiB)
   })
 

@@ -285,7 +285,7 @@ export class IdlePrefetcher {
       if (signal.aborted) throw signal.reason
       if (yielded.aborted) throw yielded.reason
     }
-    const fetch: IdleFetch = async (hashes, options = {}) => {
+    const get: IdleFetch = async (hashes, options = {}) => {
       goOn()
       // Before each request: the session is still idle for this priority (limits stop a job as its bytes come)
       if (!this.#allowed(job)) { controller.abort(new IdleStop('limit')); throw signal.reason }
@@ -307,6 +307,13 @@ export class IdlePrefetcher {
       going.add(request)
       try { await request } finally { going.delete(request) }
       goOn()
+    }
+    // A job may start a request and read its store before it waits for it. A stop in between is no
+    // unhandled rejection: the job still gets it where it waits
+    const fetch: IdleFetch = (hashes, options) => {
+      const got = get(hashes, options)
+      got.catch(() => {})
+      return got
     }
     try {
       if (job.held !== undefined && !this.#ownSpent.has(job.key)) {

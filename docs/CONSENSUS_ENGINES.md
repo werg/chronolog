@@ -178,17 +178,16 @@ Nobody begins a height before the last batch's time, so a batch dated ahead hold
   `ProtocolStepJournal.open({ store, logId, signer, owner })` (from `@chronolog/peer-session`) opens it and shuts out whoever had it open. The session takes it as `signing`.
 - A sequencer signs one batch at a height under each step of the log's signers (`SigningPlace`). When a step names the same key again,
   the heights begin where that step goes on from, which can be below the last one it signed. Under a step that it signed anything after, it signs no more.
-- With no journal in the store it refuses to open (`CONSENSUS_SAFETY_STATE_MISSING`), before any seat is taken. Say then which it is:
-  `create: true` for a key that has **never signed** in this log, such as a new device's, or `create: 'lost'` for one that has. A new key needs nobody else to be online.
-  Give either for one start, never as a setting.
+- With no journal in the store it refuses to open (`CONSENSUS_SAFETY_STATE_MISSING`), before any seat is taken. For a key that has **never signed**
+  in this log, such as a new device's, say `create: true`, for that one start and never as a setting. A new key needs nobody else to be online.
 - **Keep the journal's store out of every backup.** An older copy looks like a valid journal, and nothing in it shows that it is old.
-- A key whose journal was lost signs in none of its committees, also where it never sat before. A `bft-qc` member comes back by itself where
-  the host can write its entry (`ownEntry`). A session can't yet. Otherwise it comes back under a new key. A seat in a `crash-quorum` committee is
-  refused (`CONSENSUS_SAFETY_STATE_MISSING`), and as a sequencer it signs no batch (`CONSENSUS_JOURNAL_LOST`) unless it is opened with `fromLog`.
+- **A key that signed something its journal doesn't know signs nothing new any more**, in any domain and after every start (`ProtocolStepJournal.lost`,
+  `CONSENSUS_JOURNAL_LOST`). Nobody can say what else it signed. It is noticed by a settled batch with its vote, by its own messages that the
+  others show it, and by its votes and batches in the log. Its holder follows the log as before, and votes again under a new key, which a step
+  of the signers names. What the old key signed before that step stays valid.
 - After a write whose outcome is unknown, everything that uses the journal stands still, and each member's `status().error` says so
   (`CONSENSUS_JOURNAL_RECOVERY_REQUIRED`). Open the journal and the session again.
-- `status().waiting` says what a silent member waits for: `asking` with the members that haven't answered yet, `journal-lost` until the
-  next batch with its entry (`next-batch`) or for good (`new-key`), or `needs-step` with the members whose journals are lost, when those left can't settle the batch.
+- `status().waiting` says what a silent member waits for: `asking` with the members that haven't answered yet, or `journal-lost`, a new key.
 
 Reads come from the log. Neither core serves reads: Raft has no ReadIndex, and Malachite has no
 ordered-read barrier. A reader folds the domain's settled sequence like any other domain, and the
@@ -221,9 +220,8 @@ writes those of one key. It uses the same journal:
   journal doesn't know, or two after the same one, and it signs nothing any more: the key is in use
   elsewhere, or the journal is an old copy. A copy that hears of nobody can't notice that, so the
   host lets it wait (`ready`) until the others were heard.
-- **A lost journal is refused.** Somebody can vouch for one start that nothing was signed beyond
-  what the log shows (`fromLog`). It then goes on from the last vote held, but not while that chain
-  has a gap.
+- **A journal that is gone ends its key**, as soon as one vote of that key turns up. Nothing is taken over
+  from the log: a vote that nobody has shown yet could contradict the next one.
 - **A vote is dated by the clock and never ahead of it.** After a clock was set back it waits.
 - **What is said in the same moment shares one vote** and its signature. What belongs to another step of the log goes into a vote of its own, and one
   that names no step is given under the last one.
