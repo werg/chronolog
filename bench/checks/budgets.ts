@@ -102,5 +102,5 @@ export const BUDGET = {
    * session is open. Set 2026-12-24 from the measured size plus 3%. Room for something new comes from
    * loading it when it is used, not from a higher limit.
    */
-  pageSize: { tab: 39_700, worker: 679_500, open: 740_600 },
+  pageSize: { tab: 39_700, worker: 672_000, open: 731_000 },
 } as const

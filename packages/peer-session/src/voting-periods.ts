@@ -10,12 +10,6 @@ import { segmentWeight, type ResolvedSettlement, type SignerSegment } from './lo
 import { groupsOf, oneGroup, type Groups } from './member-groups.js'
 import { votersFixedMs, type PeriodTimes } from './periods.js'
 
-/** A closing every `everyMs`. Voters name what is dated before one until `waitMs` after it. */
-export interface PlaceTimes { readonly everyMs: number; readonly waitMs: number }
-/** The first closing of the calendar at `ms` or later, and the last one up to it. */
-export const closingFrom = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.ceil((ms + 1) / everyMs) * everyMs - 1
-export const closingUpTo = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.floor((ms + 1) / everyMs) * everyMs - 1
-
 export interface VotersThen {
   readonly policy: ResolvedSettlement
   readonly voters: Omit<SignerSegment<string>, 'from'>

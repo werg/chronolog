@@ -85,7 +85,7 @@ import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookA
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
-import { afterOpening, type Draws } from './member-groups.js'
+import { afterOpening, type Draws } from './member-draw.js'
 import { afterChange, ANSWER_MS, presentSegment, type Enrolled, type PresenceChange, type PresentVoters } from './member-presence.js'
 import { nextCall, VOTING_PERIODS } from './periods.js'
 import { EVERY_ORG, gatedCaps, INVITED, isGatedSubject } from './authority-values.js'

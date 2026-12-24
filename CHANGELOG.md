@@ -119,6 +119,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 ### Outer shell
 
+- **A page loads what only voting members need when its log asks for it.** Closings, histories by topic, presence and groups are a file of their own (`log-session-members.ts`), and a worker starts with 7.7 kB (gzip) less.
 - **The rights of a page change without its service, too.** Breaking. A change of the authority (a removal, a role, a device let in, a program bound, a keyring) is kept on the device like any write, takes effect there and on the devices linked to it at once, and goes to the service when that answers. Until now it was refused while the service gave no answer.
   - *Nobody is told that a removal holds before it does.* The calls answer with `sent`, `ownChanges()` lists each change with its state (`here`, `sent`, `late`, `refused`), and `status.ownChanges` counts them. A change that came too late is written again with a new date, a removal with a new key. If somebody changed the same thing since, the newer change stays and the old one is listed as `refused` until `dismissChange(id)`.
   - *An invitation is shown once the service has it:* `createInvite` waits for that and takes a `signal` to give up.

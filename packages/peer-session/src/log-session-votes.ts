@@ -6,7 +6,7 @@ import { bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canon
 import { entryId, type AgreementStep, type EntrySealing, type LogEntry } from '@chronolog/kernel'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import type { CommitteeClock } from './agreement.js'
+import type { CommitteeClock } from './clock.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 import { OwnVotes, type OwnVote, type OwnVotesHost, type SayVote } from './own-votes.js'
 import type { AgreeingVote } from './vote-agreements.js'

@@ -86,6 +86,11 @@ const later = [
     inputs: /^(?:packages\/peer-session\/src\/(?:browser-capabilities|content)\.ts|packages\/materializer\/src\/(?:quickjs-sandbox|machine-bridge|machine-derivation|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u,
   },
   {
+    // What only members who vote and may lie need (log-session-members.ts)
+    entries: ['index', 'browser', 'worker', 'log-service'],
+    inputs: /^packages\/peer-session\/src\/(?:log-session-(?:member-code|closings|places|presence)|vote-closings?|place-(?:histories|voter)|topic-histories|voting-periods|member-(?:groups|call)|agreement|vote-agreements)\.ts$/u,
+  },
+  {
     // A page's tab takes no part in the log by itself
     entries: ['browser'],
     inputs: /^packages\/peer-session\/src\/(?:browser-device|log-service-runtime|log-application)\.ts$/u,

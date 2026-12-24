@@ -25,11 +25,11 @@ import { bytesToHex, compareBytes, hexToBytes, NO_STEP } from '@chronolog/canoni
 import { closingDigest, HISTORY_START, historyAfter, historyClosed, NEXT_CLOSING, type CameIn, type ClosingSpan, type Settles, type VoteQuestion } from '@chronolog/kernel'
 import { sameStretch, voteWeight, type Stretch } from './log-anchors.js'
 import type { Groups } from './member-groups.js'
-import { CLOSES, comesNext, inHistories, namedByMost, placeWeight, type TopicEntry } from './topic-histories.js'
+import { comesNext, inHistories, namedByMost, placeWeight, type TopicEntry } from './topic-histories.js'
 import { agreedBy, type AgreeingVote } from './vote-agreements.js'
-import { placeKey, type CameWord, type Vote, type VoteBook } from './vote-book.js'
+import { CLOSES, placeKey, type CameWord, type Vote, type VoteBook } from './vote-book.js'
 import { mayLie, reachedBy } from './vote-decision.js'
-import { closingFrom, closingUpTo, type PlaceTimes } from './voting-periods.js'
+import { closingFrom, closingUpTo, type PlaceTimes } from './periods.js'
 
 
 export const closingAt = (topic: string, atMs: number): TopicEntry => ({ id: CLOSES, atMs, writes: [topic], closes: true })

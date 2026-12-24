@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { groupCount } from './group-size.js'
-import { AGED, afterOpening, before, CHAIN, DRAW_MS, drawGroups, FIRST_OPENERS, groupOfTopic, mayDraw, nextSeed, OPENERS, openersAt, opens, ownNumber, seedOf, type Draws } from './member-groups.js'
+import { AGED, afterOpening, before, CHAIN, FIRST_OPENERS, mayDraw, nextSeed, OPENERS, openersAt, opens, seedOf, type Draws } from './member-draw.js'
+import { DRAW_MS } from './periods.js'
+import { drawGroups, groupOfTopic, ownNumber } from './member-groups.js'
 import { VOTING_PERIODS } from './periods.js'
 import { placeWeight } from './topic-histories.js'
 

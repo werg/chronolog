@@ -19,3 +19,11 @@ export function nextCall({ periodMs, noticeMs }: PeriodTimes, ms: number): { rea
   const from = Math.ceil((ms + noticeMs) / periodMs) * periodMs
   return { from, callMs: from - noticeMs - CALL_MS, fixedMs: from - noticeMs }
 }
+/** How long after the voters of a period are fixed the openers say their numbers. */
+export const DRAW_MS = 60_000
+
+/** A closing every `everyMs`. Voters name what is dated before one until `waitMs` after it. */
+export interface PlaceTimes { readonly everyMs: number; readonly waitMs: number }
+/** The first closing of the calendar at `ms` or later, and the last one up to it. */
+export const closingFrom = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.ceil((ms + 1) / everyMs) * everyMs - 1
+export const closingUpTo = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.floor((ms + 1) / everyMs) * everyMs - 1

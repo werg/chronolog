@@ -11,7 +11,7 @@ import { bytesToHex, compareBytes, hexToBytes, NO_STEP } from '@chronolog/canoni
 import { HISTORY_START, type AgreementStep, type ClosingSpan, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { CommitteeClock } from './agreement.js'
+import type { CommitteeClock } from './clock.js'
 import { closesAt, segmentWeight, type Stretch } from './log-anchors.js'
 import { agreedBy, VoteAgreements, type AgreeingVote } from './vote-agreements.js'
 import type { VoteBook } from './vote-book.js'

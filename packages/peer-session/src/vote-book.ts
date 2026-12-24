@@ -20,13 +20,14 @@
  */
 import { bytesToHex, compareBytes, NO_STEP, perfCount, sameStep, type StepName } from '@chronolog/canonical'
 import { NEXT_CLOSING, readVote, readVoteRoot, type CameIn, type ClosingSpan, type EntryHead, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
-import { CLOSES } from './topic-histories.js'
 import type { AgreeingVote } from './vote-agreements.js'
 import { collectListed, counting, firstFrom, noteListed, says, vetoes, type Listing, type Said, type VoteEvidence, type Votes } from './vote-decision.js'
 
 /** A domain's root as a voter signed it, by the date `through` and under the authority as of `authority`. With `through` null it is an early one, over what its chain lists up to there: that takes the chain, so it stays with the vote. */
 export interface VotedRoot { readonly through: number | null; readonly authority: number | null; readonly root: string }
 
+/** Stands for the closing that comes next in a place, where else an entry's id does. In the order it comes behind every entry of its date. */
+export const CLOSES = '~'
 /** A voter's word on what comes next in a topic: an entry's id, or `CLOSES`. */
 export interface PlaceWord { readonly key: string; readonly topic: string; readonly entry: string }
 /** A voter's word on what came in among the topics of a group (`CameIn`), and the name of that question in a book. */
