@@ -39,6 +39,11 @@ const MAX_ALIGN_LOG2 = 16
 export const MAX_DYNAMIC_TABLE_SLOTS = 1 << 20
 /** The most side modules one process loads. */
 export const MAX_LOADED_MODULES = 1024
+/**
+ * The libraries each cache of builds or compiled modules holds. A program loads its libraries one after
+ * the other, so a cache smaller than its set never hits: SciPy alone has over a hundred.
+ */
+export const MAX_CACHED_LIBRARIES = 256
 const ERROR_BUFFER_BYTES = 256
 
 /** A refusal `dlopen` reports through `dlerror`: a deterministic result of the file view. */
@@ -559,7 +564,7 @@ export interface DynamicLinkHost {
   /** The runnable form of a loaded module, by content hash, when a process resumes. */
   readonly compiled: (hash: string) => WebAssembly.Module
   /** Imports the host adds to every side module (a resident process's poll). */
-  readonly extraImports?: WebAssembly.Imports
+  readonly extraImports?: (side: number) => WebAssembly.Imports
   /** Run guest code from inside a host call: allocation, relocations, constructors. */
   readonly callGuest: <T>(call: () => T) => T
   /**
@@ -765,8 +770,12 @@ export class DynamicLinker {
     if (first + plan.length > MAX_LOADED_MODULES) throw new DynamicLinkError(`${root.path}: too many loaded libraries`)
 
     // Resolve every import of every planned module before anything changes.
-    const exportsOf = (index: number): readonly SideExport[] => index < first
-      ? exportList(this.#instances[index]!) : plan[index - first]!.side.exports
+    const planned = plan.map(p => new Set(p.side.exports.map(e => `${e.kind}:${e.name}`)))
+    const offers = (index: number, name: string, want: 'function' | 'global'): boolean => {
+      if (index >= first) return planned[index - first]!.has(`${want}:${name}`)
+      const value = this.#instances[index]!.exports[name]
+      return want === 'function' ? isFunction(value) : value instanceof WebAssembly.Global
+    }
     const providers = (index: number): number[] => {
       const scope = [-1]
       this.state.modules.forEach((m, i) => { if (m.global) scope.push(i) })
@@ -790,7 +799,7 @@ export class DynamicLinker {
         const want = imp.module === 'GOT.func' || imp.kind === 'function' ? 'function' : 'global'
         const provider = scope.find(i => i === -1
           ? this.#mainExport(imp.name, want)
-          : exportsOf(i).some(e => e.name === imp.name && e.kind === want))
+          : offers(i, imp.name, want))
         // A function import must come from a module already instantiated when this one is.
         if (provider === undefined || (imp.module === 'env' && provider >= index)) {
           throw new DynamicLinkError(`${p.path}: symbol not found: ${imp.name}`)
@@ -897,7 +906,7 @@ export class DynamicLinker {
         ;(imp.module === 'GOT.mem' ? gotMem : gotFunc)[imp.name] = g
       }
     }
-    const imports: WebAssembly.Imports = { ...(this.#host.extraImports ?? {}), env: env as WebAssembly.ModuleImports }
+    const imports: WebAssembly.Imports = { ...this.#host.extraImports?.(this.#instances.length), env: env as WebAssembly.ModuleImports }
     if (Object.keys(gotMem).length > 0) imports['GOT.mem'] = gotMem
     if (Object.keys(gotFunc).length > 0) imports['GOT.func'] = gotFunc
     // Asked of the module, never of the engine: what traps below is this device's
@@ -1035,12 +1044,6 @@ export class DynamicLinker {
     memory[this.state.errorBuffer + encoded.length] = 0
     return this.state.errorBuffer
   }
-}
-
-function exportList(instance: WebAssembly.Instance): SideExport[] {
-  return Object.entries(instance.exports).map(([name, value]) => ({
-    name, kind: typeof value === 'function' ? 'function' : value instanceof WebAssembly.Global ? 'global' : 'other',
-  }))
 }
 
 function normalPath(path: string): string | null {

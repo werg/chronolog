@@ -1,6 +1,6 @@
 import { domainLabel } from './domain-records.js'
 import { perfTimeAsync } from '@chronolog/canonical'
-import { checkRoot, type RootAnswer } from '@chronolog/state-tree/path-check'
+import { checkRoot, type RootAnswer } from '@chronolog/state-tree/signers'
 import { laterSigners, type LogSigners, rootNamed, type ShownStep, signersOf, walkSteps } from './signed-root.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { PictureQuestion } from './picture.js'

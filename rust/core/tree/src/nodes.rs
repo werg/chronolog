@@ -299,7 +299,7 @@ impl Nodes {
             need(!single, "an entry that is alone in its part is not written as one")?;
             need(!part.linked, "a node has nothing but a link")?;
             cut = part.cut;
-            Ok(part_ok(part.id)?)
+            part_ok(part.id)
         })?;
         let known = found.links.iter().all(|(link, cut)| cut.is_none() || self.parts.get(link).is_none_or(|known| Some(*known) == *cut));
         let right = if store.digest(made) != *digest {
@@ -898,7 +898,7 @@ impl Writer<'_> {
                     to.0 -= 1;
                     continue;
                 };
-                if !part.linked && !(fits && part.cut.level == cut.level) {
+                if !(part.linked || fits && part.cut.level == cut.level) {
                     let kind = match of { Of::Map => MAP_PART, Of::List(0) => TOP, Of::List(_) => LIST_PART };
                     self.near = begin;
                     self.cut_off(kind, self.store.digest(id), part, to)?;

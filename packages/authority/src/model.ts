@@ -28,6 +28,9 @@ export function capabilityProblem(cap: unknown): string | null {
   return `unknown capability ${cap}: runtime names are ${RUNTIME_CAPABILITIES.join(', ')}; program names are <ns>.<name>`
 }
 
+/** What nobody lends to a key or a job that works for them: a say over who is in, over the rules, and over what is final. */
+export const OWN_CAPABILITIES: ReadonlySet<string> = new Set(['admit', 'courier', 'bind', 'govern', 'seal', 'anchor'])
+
 /** Expiry never reached: a grant or membership without `until`. */
 export const NEVER = Number.MAX_SAFE_INTEGER
 
@@ -103,6 +106,13 @@ export function directGrant(cohort: string): { readonly role: string; readonly t
 export const listCohort = (role: string, alias: string): string => `list:${role}@${alias}`
 /** Whether people are in `cohort` by a grant of their own or a list's (`directCohort`, `listCohort`), not in a set that facts name. */
 export const isOwnCohort = (cohort: string): boolean => /^(?:direct|list):/u.test(cohort)
+/**
+ * The one cohort of a job, whose account this is. Until when it leads somewhere is worked out from what the job was granted and from what the
+ * person who answers for it may do (`cohortUntil`), so whoever asks needs to know nothing about jobs.
+ */
+export const jobCohort = (accountId: string): string => `job:${accountId}`
+/** The account of the job whose cohort this is, or null. */
+export const jobOf = (cohort: string): string | null => (cohort.startsWith('job:') ? cohort.slice(4) : null)
 /** Whether grants to `subject` are to somebody, and not to a set of people: a device's key, or an account. */
 export function isSomebody(subject: string): boolean {
   const kind = subjectKind(subject)

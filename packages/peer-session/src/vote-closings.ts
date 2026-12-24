@@ -174,13 +174,11 @@ export interface ClosingVoterHost {
   journal(): Promise<ProtocolStepJournal>
   /** Rejects where this device has none: then it lists and closes, and leaves the agreeing to others. */
   engine(): Promise<ProtocolEngineFactory>
-  /** Give these in a vote. Null where another session votes for this key by now. */
+  /** Give these in a vote. Null where this key can't vote now. */
   vote(agreements: readonly AgreementStep[]): Promise<string | null>
   /** One of these votes is stored, and may be the last that a closing needs. */
   given(): void
 }
-
-const LOST = 'closings/lost/'
 
 /** This device's part in agreeing on what comes next. */
 export class ClosingVoter {
@@ -237,9 +235,9 @@ export class ClosingVoter {
     }
     if (driver === null && votes.length === 0 && clock.now() < turn.dueMs) return
     if (driver === null) {
-      const journal = await this.#host.journal(), lostMs = await this.#lostMs(journal)
+      const journal = await this.#host.journal()
       if (this.#closed) return
-      driver = this.#driver = { from: at.from, votes: this.#open(at, journal, lostMs), question: null }
+      driver = this.#driver = { from: at.from, votes: this.#open(at, journal), question: null }
     }
     if (driver.question === null) {
       if (votes.length === 0 && clock.now() < turn.dueMs) return
@@ -253,17 +251,7 @@ export class ClosingVoter {
     driver.votes.poke()
   }
 
-  /** When this key's journal was lost, by its own clock; null if it never was. */
-  async #lostMs(journal: ProtocolStepJournal): Promise<number | null> {
-    if (journal.lost === null) return null
-    const noted = await journal.get<number>(LOST + journal.lost)
-    if (noted !== null) return noted
-    const now = this.#host.clock.now()
-    await journal.write([{ key: LOST + journal.lost, value: now }])
-    return now
-  }
-
-  #open(at: Stretch, journal: ProtocolStepJournal, lostMs: number | null): VoteAgreements {
+  #open(at: Stretch, journal: ProtocolStepJournal): VoteAgreements {
     const { closings, self } = this.#host
     /** The question as it stands now, or null once it is another one. */
     const now = (): ClosingQuestion | null => {
@@ -282,14 +270,12 @@ export class ClosingVoter {
         judge: (_, proposal) => { const question = now(); return question === null ? 'wait' : judgeClosing(question, proposal).verdict },
         vote: async ({ agreements }) => {
           const id = await this.#host.vote(agreements)
-          if (id === null) { this.#leave(); throw new Error('CLOSING_LEFT: another session votes for this key') }
+          if (id === null) { this.#leave(); throw new Error('CLOSING_LEFT: this key votes no more, or not now') }
           this.#host.given()
           return [{ id: hexToBytes(id), by: hexToBytes(self), places: [], agreements }]
         },
         // The session votes only once it has read what this key gave (`LogSession.publishVotes`)
         askOwn: heard => { for (const by of at.voters.signers) if (by !== self) heard(hexToBytes(by)) },
-        // What comes after a closing that goes past the loss was asked after it
-        after: () => lostMs === null || at.from > lostMs || (now()?.afterMs ?? 0) >= lostMs,
         // Every vote goes on to the service and over all links as it comes
         handOn: () => undefined,
         agreed: () => undefined,

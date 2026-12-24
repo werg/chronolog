@@ -107,9 +107,7 @@ export {
   // Topics bound on-log to pinned modules, and the authority a participant folds itself
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   // Giving a service that lost a log its history back
-  restoreLog,
   RESTORE_PAGE_ENTRIES,
-  type LogHistorySource,
   type RestorePage,
   type RestoreProgress,
   type RestoreStep,
@@ -122,6 +120,7 @@ export {
   type TransferredCasNode,
   type SettledCommand,
 } from './log-session.js'
+export { restoreLog, type LogHistorySource } from './log-restore.js'
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, startPrograms, type ModuleProgram, type NamedProgram } from './log-programs.js'
 export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
@@ -1397,7 +1396,6 @@ export const LOG_SIGNAL_PROTOCOL = 'chronolog-log-signals.v1'
 export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type ConnectLogApplicationOptions, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogBranch, type RemoteLogOperation } from './log-owner.js'
 // What a page's Worker or a native owner needs to open a log application session
 export { preloadProcesses } from './log-session-derivations.js'
-export { QuickJsSandbox } from '@chronolog/materializer/quickjs-sandbox'
 export { seedStandardModules, STANDARD_MODULE_IMPORTS, standardModulesIn, standardProgramStanding, type StandardProgramHost, type StandardProgramStanding } from '@chronolog/materializer/std-modules'
 export { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 export { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'

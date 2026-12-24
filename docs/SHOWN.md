@@ -1,0 +1,146 @@
+# Going by another log
+
+A log can go by what stands in another one: a page by the roles in an organisation's log, a shop by a payment in a ledger, a page by a price that another
+page keeps. There is one way for all of them. **An entry shows rows of the other log, whose word their root is, and one proof for all of them.** It is
+checked before any program runs, and everybody who has the entry comes to the same answer. Nobody asks the other log's service.
+
+Code: `packages/kernel/src/shown.ts` (the part's form), `packages/state-tree/src/shown.ts` (the check), `packages/peer-session/src/show-rows.ts` (making one).
+
+## 1. The part of an entry
+
+`["shown/<n>", of, root, word, rows, proof]`
+
+| | |
+|---|---|
+| `of` | The name of a source of this domain; or `[log, domain]` for a log that introduces itself; or `null`: nobody's word |
+| `root` | 32 bytes, the root of the other domain's state ([STATE_TREE.md](STATE_TREE.md)) |
+| `word` | Whose word that is (§2), or `null` if the source's record holds this root |
+| `rows` | `[[path, taker or null], …]`. A path begins at the top of the other domain. `taker`: see §4. Without rows the entry only brings a newer root |
+| `proof` | One witness for all the paths, also that nothing stands there |
+
+- **At most** 16 parts, 64 rows in each, and 384 KiB together. An entry with more is refused before anybody checks a signature.
+- **If one part is wrong the whole entry is refused** with a code (§5), and changes nothing.
+- **Only a root with a cut counts.** An early root ([FINALITY.md](FINALITY.md)) may be shown to people as not closed yet. No log acts on one.
+- **The signers' whole keys travel beside the entry,** each once, as for whoever signed the entry itself. In a private domain they are sealed in it
+  ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §5). So a device never has to judge an entry without them.
+
+**With `of: null`** the root is nobody's word. A program that holds a root of its own compares it, for example a closed vault with the last root of the log it
+belonged to.
+
+## 2. The word
+
+`[start, steps, votes]`
+
+| | |
+|---|---|
+| `start` | `["genesis", now, lists, part]`, with the genesis part `start` shown against the log's id; or `["step", now, lists, number, before, changes]`, a step the reader has seen, by what its hash is made of |
+| `now` | Who changes who signs, whole or as its hash |
+| `lists` | `[[purpose, list or its hash], …]`, all of them |
+| `steps` | The steps since, each with the entries that made it |
+| `votes` | `["votes", entry, …]`: the votes for the root, each with nothing but the step it stands under and the root |
+
+- **The reader takes no list from what it is shown.** All the hashes in `start` have to make the hash of a step it has seen, or the genesis' own.
+- **A list's hash** is SHA-256 over CBOR `["chronolog/signer-list/v1", { rules, settings, need, least, liars, total, count, root }]`. `root` is that of a tree
+  over the signers in the order of their ids. So a word shows only those who signed. Where steps are walked it shows the lists whole, since the rule by
+  which one follows from another looks at everybody ([SIGNER_REMOVAL.md](SIGNER_REMOVAL.md)).
+- **Steps follow one another.** Each is checked by the log's own rule.
+- **The list that counts** is `roots:<domain>` where the log has one, else `roots`.
+- **A kind that a version doesn't know** (the first word of `start` or `votes`) is refused with `shown:kind`.
+
+A device checks the signatures of a word once and remembers it, whoever brings it.
+
+## 3. A source and its record
+
+A domain says once by whom it goes, and from then on entries name that source. Whoever may `bind` there says `["say/0", "source", rule]`:
+
+| | |
+|---|---|
+| `name` | 1 to 64 letters, digits, `.`, `_` and `-` |
+| `of` | `[log, domain]` |
+| `at` | Where the paths that count begin |
+| `need` | `null`: as many as the other log's own list asks for. Or `[n, d]`: also more than n/d of all it counts |
+| `who` | `null`. Or ids: more than n/d of *these* have to be among those who signed, one of them where `need` is `null` |
+| `sample` | `null` |
+| `old` | How much older than the newest root seen an answer may be, in ms, or `null` |
+| `age` | How old the newest root may be against the entry's date, in ms, or `null` |
+| `stronger` | `"follow"` or `"stop"`: what happens when the other log goes over to a stronger step |
+| `from` | `null`: the genesis. Or the step to go on from; nothing takes the place of that one here |
+
+It never asks for less than the other log's own list does. The record is the topic `source/<name>` of the domain. No program changes it, and it stands in
+the state with a proof like any other topic:
+
+| | |
+|---|---|
+| `rule` | As it was said. Said anew, the record begins anew |
+| `steps` | The last 16 steps seen, with the keys behind each, its time, and how long a stronger one can take its place |
+| `roots` | The newest roots, with their times, step and weight: those at most `old` before the newest, never more than 16. `weight` means that at least so much is shown to have signed |
+| `ended` | `null`, or why the source counts for nothing until its rule is said anew |
+
+- **A root that comes with its word counts whenever it is within `old` of the newest,** whether the record still holds it or not. Being held only saves
+  sending the word again.
+- **An entry with `word: null` stands or falls with the entry that brought the root.** If that one is withdrawn, so that the record no longer holds the root,
+  this one is refused. Send the word along unless the entry that brought it is final.
+- **A stronger step** is one that takes the place of a step seen here, by the other log's own rule: with more keys behind it, and within the days that rule
+  gives. With `follow` the roots under the step that fell go. With `stop` the source ends. An entry is judged by the record at its place in this
+  domain's order. So what was taken under the weaker step before stays, with both settings, and nothing after it counts under that step.
+- **Nobody can tell from a word that it leaves out a stronger step.** Whoever knows of one shows it (an entry that brings only a root is enough). Until then
+  `age` stops old words: those who went over to the stronger step sign nothing new under the weaker one. Against thieves who go on signing under it only
+  `need` or `who` helps: ask for more signers, or for some, than a thief is likely to have.
+- **Two roots by enough signers for the same times under the same step** end the source: its signers lie, or lost their keys.
+- **Only an entry that brings nothing else ends a source.** One that also has commands is refused with `shown:ended` and changes nothing, or a program would act
+  on a source that ends with that very entry.
+- **An entry that brings only a root** needs the right to write `source/<name>`.
+- Entries that only read a record don't wait for each other. Those that bring a root to it stand in one order.
+
+## 4. A row that is taken once
+
+A deposit or a message may count once. The bringer names a `taker`: the path in the reading domain where the state of whoever takes it lies, for example
+`["topic", "payments"]`. The domain then keeps a mark ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §3) and refuses every later entry that takes the same row for the
+same taker, with `shown:taken`.
+
+- The program sees `taken` beside the row. **One that must not count a row twice asks for it,** and that `taken` is where its own state lies.
+- The mark goes by the row's place and not by what stands there. So whoever offers rows to be taken keeps each in a map, under a key that nobody can guess,
+  and writes it once.
+- If the row has a member `ends`, in ms, an entry with a later date can't take it, and the mark goes some time after. The proof covers that member too, or that
+  there is none (`pathsOf`). In a private domain the second shows the places of the row's other members, so write `ends: null` there.
+
+## 5. Refusals
+
+| Code | |
+|---|---|
+| `shown:form` | The bytes are no such part, or there is a proof of no row |
+| `shown:kind` | This version doesn't know that kind of word |
+| `shown:word` | The word doesn't hold: a signature, a list, a step, too few by the other log's own list, or another root |
+| `shown:few` | Enough for the other log, and not for this domain's rule |
+| `shown:step` | It leads to no step that could follow those seen here |
+| `shown:root` | The record doesn't hold this root |
+| `shown:old` | Too old by the rule, or a row that could only be taken earlier |
+| `shown:ended` | The source counts for nothing until its rule is said anew |
+| `shown:source` | The domain has no such source |
+| `shown:path` | The source doesn't count for that path, or nothing stands where something is to be taken |
+| `shown:proof` | The proof doesn't lead from the root to these rows |
+| `shown:taken` | The row was taken before |
+
+## 6. In a program
+
+A command finds what its entry shows in `ctx.shown`, one for each part, and a program that takes JSON finds it in `tx.shown`, with bytes as lowercase hex:
+
+```
+{ of, root, by: { throughMs, authorityMs, step, weight } or null, rows: [{ path, found, value, taken }] }
+```
+
+`throughMs` says up to when the other state has everything. `found` is `false` where nothing stands. A map, a list or a long text gives its count: show the
+rows in it. **A program has to look at `of` and `path`,** since whoever writes the entry chose them. Batch programs don't take such parts yet
+(`SHOWN_NOT_READ:<topic>`).
+
+## 7. In a session
+
+```ts
+// In the log that is shown: rows under a checkpoint that enough of its signers signed
+const shown = await session.showRows(checkpoint, hints, [{ path: ['topic', 'prices', 'tea'], taker: null }], { as: 'shop' })
+// In the log that goes by it
+await session.authorSource('app', { rule: sourceValue('shop', rule) })
+await app.submit({ updates: [{ topic: 'payments', command: 'pay', input }], shown })
+```
+
+Bytes that came another way are checked with `checkShown(bytes, record)`, where the bytes are CBOR `[part, keys]`.

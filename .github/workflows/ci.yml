@@ -60,6 +60,7 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
       - run: node tools/protocol-cargo.mjs clippy --locked --manifest-path protocols/Cargo.toml --all-targets -- -D warnings
       - run: node tools/protocol-cargo.mjs clippy --locked --manifest-path rust/core/Cargo.toml --all-targets -- -D warnings
+      - run: npx tsx tools/compare-rust.ts signers 1000 && npx tsx tools/compare-rust.ts shown 600
       - run: pnpm test:protocols
 
   # Performance budgets (`pnpm bench:check`, bench/checks/budgets.ts) in a job of their own: a

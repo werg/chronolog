@@ -15,14 +15,17 @@ import {
   ANYONE,
   MAX_GROUP_DEPTH,
   NEVER,
+  OWN_CAPABILITIES,
   PAGE,
   SIGNED_IN,
   UNNAMED,
   accountSubject,
   directGrant,
+  domainTarget,
   isOwnCohort,
   isSomebody,
   isUnboundedSubject,
+  jobOf,
   keyringSubject,
   subjectKind,
   targetKind,
@@ -53,6 +56,13 @@ export interface AuthorityFacts {
   accountOf(device: string): string | undefined
   /** The device subjects acting for an account. */
   devicesOf(accountId: string): readonly string[]
+  /**
+   * The account of the person that a limited key (its device subject) or a job (its account's) works for; null while a job has nobody, undefined
+   * for everybody else. What works for somebody may do what it was granted itself and never more than they may (`lentUntil`).
+   */
+  worksFor(subject: string): string | null | undefined
+  /** The domains whose content is encrypted to a key group. */
+  domainsOf(group: string): readonly string[]
   /** The scope a device subject is a keyring for (`admit` with `keyringScope`), if it is one. */
   keyringScopeOf(device: string): string | undefined
   /** The device subjects that are keyrings for `scope`. */
@@ -119,6 +129,8 @@ export function cohortsOf(state: AuthorityFacts, subject: string): readonly Unti
   if (who === null) return []
   const kind = subjectKind(who)
   const out: Until[] = [[who, NEVER]]
+  // What works for somebody has what it was given itself, and nothing for being signed in or on a list
+  if (state.worksFor(who) !== undefined) return [...out, ...state.directOf(who).filter(([c]) => directGrant(c) !== null), ...state.memberOf(who), [ANYONE, NEVER]]
   if (kind === 'account') out.push([SIGNED_IN, NEVER], ...state.attestedGroupsOf(who.slice(5)))
   if (who === SIGNED_IN || (kind === 'account' && !namedOnPage(state, who))) out.push([UNNAMED, NEVER])
   // A keyring acts for no account, only as the page's keyrings of its scope
@@ -223,6 +235,16 @@ export function can(state: AuthorityState, principal: string, cap: string, targe
 }
 
 /**
+ * Whether `principal` holds `cap` on `domain`, or on something in it; without `domain`, on the page or anything of it. For whoever cannot see
+ * which topic an entry is for: the fold, which can, asks for that topic.
+ */
+export function holdsWithin(state: AuthorityState, principal: string, cap: string, at: number, domain?: string): boolean {
+  return can(state, principal, cap, domain === undefined ? PAGE : domainTarget(domain), at) ||
+    subjectsOf(state, principal, at).some(s => state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s).some(([c, target, until]) =>
+      c === cap && at <= until && (domain === undefined || domainOf(state, target) === domain) && can(state, principal, cap, target, at)))
+}
+
+/**
  * Whether what somebody holds on the page reaches down to `target`: `read`, and every other capability. Whoever governs the page is stopped by
  * no cut.
  */
@@ -236,16 +258,40 @@ const CIRCLE_CAPS = ['courier', 'read', 'write']
 /** The circle whose key `keys:<circle>` names, or null. `targetKind` knows no such target: nothing is granted, cut off or sealed there. */
 const circleAt = (target: string): string | null => (target.startsWith('keys:') && isCircle(targetName(target)) ? targetName(target) : null)
 
+/** Whom a principal that works for somebody works for (`worksFor`), after `actsAs`; undefined for everybody else. */
+const lender = (state: AuthorityState, who: string | null): string | null | undefined => (who === null || !isSomebody(who) ? undefined : state.worksFor(who))
+
+/**
+ * Until when `who`, a limited key or a job, holds every one of `caps` on `target`: for each the earlier end of what it was granted and of what
+ * its person holds. This is the one place that says so. Of a private domain's key it has as much as of the domains: all of them, or no key.
+ */
+function lentUntil(state: AuthorityState, who: string, caps: readonly string[], target: string): number {
+  const person = lender(state, actsAs(state, who))
+  if (person === null || person === undefined || caps.some(cap => OWN_CAPABILITIES.has(cap))) return NOT_HELD
+  const best = (subject: string, cap: string): number => latest(cohortsOf(state, subject).map(([c, end]) => Math.min(end, cohortUntil(state, c, [cap], target))))
+  const theirs = caps.reduce((until, cap) => Math.min(until, best(accountSubject(person), cap)), NEVER)
+  if (targetKind(target) === 'keys') {
+    const domains = state.domainsOf(targetName(target))
+    if (domains.length > 0) return caps.join() !== 'read' ? NOT_HELD : domains.reduce((until, d) => Math.min(until, lentUntil(state, who, caps, domainTarget(d))), theirs)
+  }
+  return caps.reduce((until, cap) => Math.min(until, best(who, cap)), theirs)
+}
+
 function explainPath(state: AuthorityState, principal: string, cap: string, target: string, at: number): { readonly subject: string; readonly target: string } | null {
+  const who = actsAs(state, principal), person = lender(state, who)
   // Nothing but its own list counts for a circle, and `read` on the page: whoever governs the page is not in it by that
   const circle = circleAt(target)
   if (circle !== null) {
-    const inIt = CIRCLE_CAPS.includes(cap) && state.circleOf(circle)?.includes(principal) === true
+    const members = state.circleOf(circle) ?? []
+    const inIt = CIRCLE_CAPS.includes(cap) && members.includes(principal) && (person === undefined || members.some(m => person !== null && actsAs(state, m) === accountSubject(person)))
     return inIt && can(state, principal, 'read', PAGE, at) ? { subject: principal, target } : null
   }
   if (targetKind(target) === null) return null
+  if (person !== undefined && lentUntil(state, who!, [cap], target) < at) return null
   const subjects = subjectsOf(state, principal, at)
   if (subjects.length === 0) return null
+  // Of a key it was given only the domains
+  if (person !== undefined && targetKind(target) === 'keys') return { subject: who!, target }
   for (const step of ancestry(state, target)) {
     const subject = subjects.find(s => heldAt(state, s, cap, step) >= at)
     if (subject !== undefined) return { subject, target: step[0] }
@@ -260,6 +306,8 @@ function explainPath(state: AuthorityState, principal: string, cap: string, targ
  */
 export function cohortUntil(state: AuthorityState, cohort: string, caps: readonly string[], target: string): number {
   if (targetKind(target) === null || caps.length === 0) return NOT_HELD
+  const job = jobOf(cohort)
+  if (job !== null) return lentUntil(state, accountSubject(job), caps, target)
   const steps = ancestry(state, target)
   const ways = reach(state, cohort)
   return caps.reduce((until, cap) => Math.min(until, latest(ways.flatMap(([s, end]) =>
@@ -270,6 +318,8 @@ export function cohortUntil(state: AuthorityState, cohort: string, caps: readonl
 export function capsOf(state: AuthorityState, principal: string, target: string, at: number): readonly string[] {
   if (circleAt(target) !== null) return CIRCLE_CAPS.filter(cap => can(state, principal, cap, target, at))
   if (targetKind(target) === null) return []
+  const who = actsAs(state, principal), worker = lender(state, who) !== undefined
+  if (worker && targetKind(target) === 'keys') return can(state, principal, 'read', target, at) ? ['read'] : []
   const subjects = subjectsOf(state, principal, at)
   if (subjects.length === 0) return []
   const caps = new Set<string>()
@@ -287,7 +337,7 @@ export function capsOf(state: AuthorityState, principal: string, target: string,
       }
     }
   }
-  return [...caps].sort()
+  return [...caps].filter(cap => !worker || lentUntil(state, who!, [cap], target) >= at).sort()
 }
 
 export interface Explanation {
@@ -364,7 +414,8 @@ export function holders(state: AuthorityState, cap: string, target: string, at: 
   }
   const circle = circleAt(target)
   if (circle !== null) for (const d of state.circleOf(circle) ?? []) candidates.add(d)
-  else for (const [t] of ancestry(state, target)) {
+  // Whoever works for somebody has a key by its domains (`lentUntil`)
+  else for (const [t] of [...ancestry(state, target), ...(targetKind(target) === 'keys' ? state.domainsOf(targetName(target)).map(d => [domainTarget(d)] as const) : [])]) {
     for (const [s, until] of state.holdersOf(cap, t)) if (at <= until) expand(s, 0)
   }
   const principals = [...candidates].filter(d => can(state, d, cap, target, at)).sort()
@@ -407,13 +458,14 @@ export function checkGrant(
   author: string,
   grant: { readonly subject: string; readonly role: string; readonly target: string },
   at: number,
-  options: { readonly revoke?: boolean } = {},
+  options: { readonly revoke?: boolean; readonly lent?: boolean } = {},
 ): GrantVerdict {
   if (subjectKind(grant.subject) === null) return { ok: false, code: 'AUTHORITY_MALFORMED', reason: `not a subject: ${grant.subject}` }
   if (targetKind(grant.target) === null) return { ok: false, code: 'AUTHORITY_MALFORMED', reason: `not a target: ${grant.target}` }
   const caps = state.roleCaps(grant.role)
   if (caps === undefined) return { ok: false, code: 'AUTHORITY_ROLE_UNKNOWN', reason: `no role ${grant.role}` }
-  if (!can(state, author, 'admit', grant.target, at)) {
+  // To what works for them somebody gives what they have themselves (`lent`)
+  if (options.lent !== true && !can(state, author, 'admit', grant.target, at)) {
     return { ok: false, code: 'AUTHORITY_UNAUTHORIZED', reason: `granting on ${grant.target} needs admit there` }
   }
   for (const cap of caps) {
@@ -443,7 +495,7 @@ export function checkGrant(
  */
 export function undominated(state: AuthorityState, author: string, subject: string, at: number): { readonly cap: string; readonly target: string } | null {
   const held = new Map<string, Set<string>>()
-  const subjects = subjectsOf(state, subject, at)
+  const subjects = subjectsOf(state, subject, at), worker = lender(state, actsAs(state, subject)) !== undefined
   for (const s of subjects) {
     authorityCounters.lookups += 1
     for (const [cap, target, until] of state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s)) {
@@ -455,7 +507,7 @@ export function undominated(state: AuthorityState, author: string, subject: stri
   }
   for (const target of [...held.keys()].sort()) {
     for (const cap of [...held.get(target)!].sort()) {
-      if (!can(state, author, cap, target, at)) return { cap, target }
+      if (!can(state, author, cap, target, at) && (!worker || can(state, subject, cap, target, at))) return { cap, target }
     }
   }
   return null
@@ -470,6 +522,7 @@ export function undominated(state: AuthorityState, author: string, subject: stri
 export function governable(state: AuthorityState): boolean {
   const alive = (subject: string, depth: number): boolean => {
     const kind = subjectKind(subject)
+    if (lender(state, subject) !== undefined) return false
     if (kind === 'device') return !state.isRevoked(subject) && !state.isBanned(subject)
     if (kind === 'account') return !state.isRevoked(subject) && !state.isBanned(subject)
     // Only an admitter adds keyrings: a scope none is left in governs nothing

@@ -71,6 +71,7 @@ export interface LogSessionSyncAccess {
   readonly outside: LogStanding | null
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
+  mayWriteIn(domain?: string): boolean
   rewrappedTotal: number
   rebuildDomainEngine(domain: string): Promise<void>
 }
@@ -186,7 +187,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
                 authorityRefreshed = true
                 await session.refreshAuthority()
               }
-              if (session.outside?.removed === true || session.authorityView !== null && !session.authorityAllowsMe('write')) {
+              if (session.outside?.removed === true || session.authorityView !== null && !session.mayWriteIn(domain)) {
                 for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {
                 for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${domainLabel(spec)}@${epoch}` })

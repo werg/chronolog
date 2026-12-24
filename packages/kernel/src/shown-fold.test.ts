@@ -1,0 +1,114 @@
+import { bytesToHex } from '@chronolog/canonical'
+import { describe, expect, it } from 'vitest'
+import { type AuthorityOracle, type DomainProgram, DomainFoldEngine, FoldInterruptedError, type FoldRow, ProgramRejectedError, type ShownCheck } from './domain-fold.js'
+import { entryBy } from './entry.fixture.js'
+import type { EntryDraft, LogEntry } from './log-entry.js'
+import type { ShownRows } from './shown.js'
+
+/** What a fold does with rows of another log, whatever checks them. Here a word is good if it is the root itself. */
+const LOG = 'b'.repeat(64), PROG = '2'.repeat(64), ann = new Uint8Array(32).fill(33), ben = new Uint8Array(32).fill(34)
+const root = (n: number) => new Uint8Array(32).fill(n), hex = (n: number) => bytesToHex(root(n))
+interface Held { readonly rule: number; readonly roots: readonly string[]; readonly ended: boolean }
+const check: ShownCheck = {
+  source: value => (typeof value === 'object' && value !== null && 'name' in value ? { name: value.name as string, record: { rule: (value as unknown as { rule: number }).rule, roots: [], ended: false } } : null),
+  take: ({ of, root, word, rows }, record) => {
+    const held = record as Held | undefined, name = bytesToHex(root), given = { of, root, by: null, rows: rows.map(r => ({ path: r.path, found: false as const, value: null, taken: r.taker })) }
+    if (held === undefined) return { refused: 'shown:source' }
+    if (held.ended) return { refused: 'shown:ended' }
+    const takes = rows.flatMap(r => (r.taker === null ? [] : [{ place: 'other/app', mark: new Uint8Array(32).fill(String(r.path[0]).length), ends: null }]))
+    if (word === null) return held.roots.includes(name) ? { given, record, takes, ended: false } : { refused: 'shown:root' }
+    if (name === hex(99)) return { given, record: { ...held, ended: true }, takes: [], ended: true }
+    return { given, record: held.roots.includes(name) ? record : { ...held, roots: [name, ...held.roots].slice(0, 2) }, takes, ended: false }
+  },
+}
+const show = (n: number, word: boolean, more: Partial<ShownRows> = {}): ShownRows => ({ of: 'shop', root: root(n), word: word ? [] : null, rows: [], proof: new Uint8Array(), ...more })
+const rule = (rule = 1) => ({ relation: 'source', value: { name: 'shop', rule } })
+
+const oracle = (may: (action: string, resource: string, who: string) => boolean = () => true): AuthorityOracle =>
+  ({ can: (who, action, resource) => may(action, resource, who), isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }) })
+function engine(parallel = true) {
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG, shown: check })
+  const program: DomainProgram = { hash: PROG, parallel, reduce: async (state, command, _input, ctx) => {
+    await new Promise(resolve => setTimeout(resolve, command === 'slow' ? 3 : 0))
+    if (command === 'bad') throw new ProgramRejectedError('no')
+    return { state: [...state as unknown[], [command, ...ctx.shown.map(s => bytesToHex(s.root).slice(0, 2))]] }
+  } }
+  e.registerProgram(program)
+  for (const t of ['a', 'b']) e.bindInitial(t, PROG, [])
+  return e
+}
+let clock = 1000
+const fact = (draft: EntryDraft, by = ann): LogEntry => entryBy(by, ++clock, { log: LOG, ...draft })
+const does = (topic: string, command: string, shown: readonly ShownRows[] = []): LogEntry => fact({ commands: [{ topic, command, input: {} }], shown })
+const rows = (facts: readonly LogEntry[], authority = oracle()): FoldRow[] => facts.map(entry => ({ entry, authority, authorityPosition: 0 }))
+const said = (outcomes: readonly { readonly topic: string; readonly status: string; readonly reason?: string }[]) => outcomes.map(o => o.reason ?? o.status)
+
+describe('what an entry shows of another log', () => {
+  it('goes to its commands, and its root stays in the record for later ones', async () => {
+    const e = engine()
+    const out = await e.fold(rows([does('a', 'early', [show(1, true)]), fact({ commands: [], says: [rule()] }), does('a', 'first', [show(1, true)]), does('b', 'held', [show(1, false)]), does('b', 'other', [show(2, false)])]))
+    expect(said(out)).toEqual(['shown:source', 'accepted', 'accepted', 'accepted', 'shown:root'])
+    expect([e.getTopicState('a'), e.getTopicState('b')]).toEqual([[['first', '01']], [['held', '01']]])
+    expect(e.getTopicState('source/shop')).toEqual({ rule: 1, roots: [hex(1)], ended: false })
+  })
+
+  it('is refused as a whole, and leaves nothing behind', async () => {
+    const e = engine(), start = fact({ commands: [], says: [rule()] })
+    await e.fold(rows([start]))
+    const before = e.exportState()
+    const out = await e.fold(rows([
+      fact({ commands: [{ topic: 'a', command: 'x', input: {} }, { topic: 'b', command: 'y', input: {} }], shown: [show(1, true), show(2, false)] }),
+      does('a', 'bad', [show(1, true)]), does('none', 'x', [show(1, true)]),
+      fact({ commands: [{ topic: 'a', command: 'bad', input: {} }], says: [rule(2)] }),
+    ]))
+    expect(said(out).slice(0, 2)).toEqual(['shown:root', 'shown:root'])
+    expect(out.every(o => o.status === 'rejected')).toBe(true)
+    expect(e.exportState().topics).toEqual(before.topics)
+  })
+
+  it('that ends a source brings nothing else', async () => {
+    const e = engine()
+    const out = await e.fold(rows([fact({ commands: [], says: [rule()] }), does('a', 'x', [show(99, true)]), fact({ commands: [], shown: [show(99, true)] }), does('a', 'y', [show(1, true)]), fact({ commands: [], says: [rule(2)] }), does('a', 'z', [show(1, true)])]))
+    expect(said(out)).toEqual(['accepted', 'shown:ended', 'accepted', 'shown:ended', 'accepted', 'accepted'])
+    expect(e.getTopicState('a')).toEqual([['z', '01']])
+  })
+
+  it('says whom the domain goes by only where its author may bind, and brings a root alone where they may write', async () => {
+    const e = engine(), id = (seed: Uint8Array) => entryBy(seed, 1, { commands: [] }).by
+    const only = oracle((action, resource, who) => who === id(ann) || (action === 'write' && resource === 'a'))
+    const out = await e.fold(rows([fact({ commands: [], says: [rule()] }, ben), fact({ commands: [], says: [rule()] }), fact({ commands: [], shown: [show(1, true)] }, ben), fact({ commands: [{ topic: 'a', command: 'x', input: {} }], shown: [show(1, true)] }, ben), fact({ commands: [], says: [{ relation: 'source', value: 5 }] })], only))
+    expect(said(out)).toEqual(['UNAUTHORIZED_SOURCE:shop', 'accepted', 'UNAUTHORIZED_WRITE:source/shop', 'accepted', 'SOURCE_RULE_INVALID'])
+    expect((e.getTopicState('source/shop') as Held).roots).toEqual([hex(1)])
+  })
+
+  it('no command writes a record', async () => {
+    const e = engine()
+    const out = await e.fold(rows([fact({ commands: [], says: [rule()] }), does('source/shop', 'x')]))
+    expect(said(out)[1]).toBe('SOURCE_RECORD')
+    expect(e.getTopicState('source/shop')).toEqual({ rule: 1, roots: [], ended: false })
+  })
+
+  it('a row that is taken stops the fold where nothing keeps marks: nobody decides anything about it', async () => {
+    const e = engine(), taking = (...paths: string[]) => does('a', 'take', [show(1, true, { rows: paths.map(p => ({ path: [p], taker: ['topic', 'a'] })) })])
+    await e.fold(rows([fact({ commands: [], says: [rule()] })]))
+    expect(said(await e.fold(rows([taking('one', 'two'), does('a', 'x')])))).toEqual(['shown:taken', 'accepted'])
+    await expect(e.fold(rows([does('a', 'y'), taking('one'), does('a', 'z')]))).rejects.toThrow(FoldInterruptedError)
+    expect(e.getTopicState('a')).toEqual([['x'], ['y']])
+  })
+
+  it('comes to the same however many facts run at once', async () => {
+    let seed = 7
+    const next = (n: number) => { seed = Math.imul(seed ^ (seed >>> 15), 2654435761) + 1 >>> 0; return seed % n }
+    for (let round = 0; round < 40; round++) {
+      const facts = [fact({ commands: [], says: [rule()] }), ...Array.from({ length: 14 }, () => {
+        const parts = Array.from({ length: next(3) }, () => show(1 + next(4), next(2) === 0)), commands = Array.from({ length: next(3) }, () => ({ topic: next(2) === 0 ? 'a' : 'b', command: ['slow', 'x', 'bad'][next(3)]!, input: {} }))
+        return fact({ commands, shown: parts, ...(next(8) === 0 ? { says: [rule(next(9))] } : {}) })
+      })]
+      const all = await Promise.all([true, false].map(async parallel => { const e = engine(parallel); return [await e.fold(rows(facts)), e.exportState()] }))
+      const single = engine(), one: unknown[] = []
+      for (const f of facts) one.push(...await single.fold(rows([f])))
+      expect(all[0]).toEqual(all[1])
+      expect(all[0]).toEqual([one, single.exportState()])
+    }
+  })
+})

@@ -32,7 +32,8 @@ In particular it doesn't say how often the log has changed who decides or orders
 |---|---|---|
 | `request` | The request's id, 1 to 128 characters, and its end if it may count only once (section 3). **In every entry an author signs.** Whoever signs a request again keeps it | everywhere |
 | `do/0`, `do/1` … | topic, command, input, and a fuel limit if there is one | domains with programs |
-| `say/0` … | relation and its values, as CBOR and no longer as hex text | the authority |
+| `say/0` … | relation and its values, as CBOR and no longer as hex text | the authority; elsewhere only `source` (section 12) |
+| `shown/0` … | rows of another log's state, whose word that is, and their proof ([Going by another log](SHOWN.md)). At most 16, and 384 KiB together | domains with programs |
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
 | `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
 | `content` | ids of the content its programs may read | everywhere |
@@ -94,6 +95,7 @@ others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, 
 | `rules`, `roles` | The hashes of the rules and of the roles it starts with |
 | `grants` | What it grants from its start |
 | `signers` | Whose keys change who signs, and who counts the days |
+| `start` | The hash of the lists of signers that follow from the genesis, so that whoever is shown one of them elsewhere needs this part alone ([Going by another log](SHOWN.md)) |
 | `finality` | What makes the authority final |
 | `signals` | The domain whose readers get the live signals |
 | `issuers` | The keys whose word on an account it takes |
@@ -209,10 +211,13 @@ counts. All others are refused with `operation:counted` and the id of that one, 
 - **The person** is the account that the key belongs to at the entry's date, or the key itself where it has none.
 - **Refused by its date:** an end earlier than the entry's date (`operation:over`), or more than 32 days after it (`operation:too_far`).
 - **Signed anew,** a late entry keeps id and end. If the new date is past the end, it isn't written again, and the person is told that it has ended.
-- **The mark** is `K(once)` over `BLAKE3(CBOR([person, id, ends])) ‖ zeros`, with the id of the entry that counts beside it. It stands under the domain's
-  root, or two devices could judge the next entry differently. In a private domain the state tree salts it like every other row, so whoever is shown
-  another row learns nothing about it. It goes once nothing dated up to the end can come in any more.
-- **In a domain that settles its topics singly** the mark is one more topic which the entry writes, called `once/` and the mark in hex: it has a place there,
+- **The mark** is that of a row which can be taken once: `K(once)` over `BLAKE3(CBOR([taker, [log, domain], map])) ‖ place`. `map` is the path of the map
+  that the row stands in, `place` where the state tree keeps the row's own key (`STATE_TREE.md` §1). For a request `taker` is the person, log and domain
+  are its own, `map` is `["request", ends]` and the key is the request's id. For a row of another log ([Going by another log](SHOWN.md)) `taker` is where
+  the state of whoever takes it lies. What stands in the row isn't in the mark, since a private state is written anew under each new key of its group.
+- The mark has the id of the entry that counts beside it. It stands under the domain's root, or two devices could judge the next entry differently. It
+  goes once nothing dated up to the end can come in any more.
+- **In a domain that settles its topics singly** the mark is one more topic which the entry writes, called `once/<log>/<domain>/<mark>`: it has a place there,
   and an entry with the same mark comes after it. Otherwise nobody could say which of two entries on different topics was first.
 
 **Withdrawn.** If the entry that counted is withdrawn, its mark has to stay, or a second try that everybody saw refused would come to life. But a new
@@ -246,6 +251,8 @@ command's place in the entry (`do/n`), `slot` the name its program gives it.
 
 `by = SHA-256("chronolog/principal/v2" ‖ CBOR([scheme, key]))`, with the scheme's name, today `ml-dsa-65`. So one id can never stand for two kinds of
 signature.
+
+Every signature is ML-DSA-65 (FIPS 204) over the message itself, with the context `chronolog/ML-DSA-65/v1`.
 
 **Whatever is signed names its signer by this id:** entries, votes and the roots in them, live signals, the authority's statements, and the genesis with
 its settlement policies. Whole keys stand in three places only: the genesis's `issuers`, who are not on the log and could not be asked for theirs, the
@@ -281,8 +288,10 @@ content = [ part, salt, place, way ]                            as any shown par
 ```
 
 - **The ciphertext** holds `[seed, parts, keys]` without `content`, the only open part. It is always the first one, so everybody counts the others alike.
-  `keys` are whole keys of those who signed inside, as far as the log may lack them, ascending by their bytes and mostly none: the service can't see
-  whose they are, so it could never ask for one. A copy with any other key in it is none. They are no part of the entry and don't change its id. It is
+  `keys` are the whole keys of everybody who signed inside: who signed `with` the author, who wrote an entry that it takes over or hides, and whose word it
+  shows of other logs. They are exactly those, ascending by their bytes, and mostly none. The service can't see whose they are, so it could never ask for
+  one that is missing, and voters who can't read the entry would order one that all others wait for in vain. Hence a copy with a key too many or too few
+  is none. The keys are no part of the entry and don't change its id. It is
   encrypted with the group key (`epoch.ts`), with the entry's id as the associated data, so it opens for no other entry.
 - **The author's signature covers the id, the group, the epoch and the hash of the ciphertext.** So the service can check everything it acts on, and
   learns nothing about the other parts, not even whether a guess is right.
@@ -615,6 +624,7 @@ enters it in the authority first.
 | `delegate` | `alias`, `delegation?` (*none*: it goes) |
 | `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?` |
 | `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` } |
+| `source` | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, always ([Going by another log](SHOWN.md)). In the domain itself and not in the authority |
 | `seal` | `action`, `resource` |
 | `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |
 | `release` | `branch`, `tree`, `entry`, `files` |
