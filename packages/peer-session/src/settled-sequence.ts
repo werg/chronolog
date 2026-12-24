@@ -28,7 +28,7 @@ export const SEQUENCE_KINDS: readonly SequenceKind[] = Object.freeze(['sequencer
 export interface SequencePolicy {
   /** How a batch is certified: its verifier's kind. */
   readonly kind: SequenceKind
-  /** One sequencer, or the committee: public keys (hex), each weighing 1 or `{ key, weight }`. */
+  /** One sequencer, or the committee: whole public keys (hex), each weighing 1 or `{ key, weight }`. Not ids: every reader needs them all, and nobody could be asked for the key of who isn't on the log. */
   readonly members: readonly SettlementKey[]
   /** How long before a batch's time a fact it settles may be dated; an older undecided one is refused (`late`). */
   readonly windowMs: number

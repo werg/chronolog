@@ -136,8 +136,8 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   otherwise. One orderer who keeps quiet about a removal finds no votes, and the next one names it. A member stops asking for
   that once more than two thirds were for a batch in one round: some of them hold to it then, and the height
   could not end otherwise. The members of a `crash-quorum` don't lie, so only its leader looks at this, when it proposes.
-- **An entry whose author is not let in yet** as far as `authorityMs` stays out of the batch and stays open, as long as the change that lets them in is
-  on its way. It holds nobody up, and it is late like any other once its window has passed.
+- **An entry whose author is not let in yet,** or whose topic runs no program yet, as far as `authorityMs`, stays out of the batch and stays open, as long as
+  the change that it needs is on its way. It holds nobody up, and it is late like any other once its window has passed.
 - **One authority for a whole batch.** A program changes between two batches and never
   inside one. `programs` names what ran: the root of the domain's topics with the program each is
   bound to at that cut. A member that finds another root there refuses the batch.

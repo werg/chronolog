@@ -256,7 +256,8 @@ Every signature is ML-DSA-65 (FIPS 204) over the message itself, with the contex
 
 **Whatever is signed names its signer by this id:** entries, votes and the roots in them, live signals, the authority's statements, and the genesis with
 its settlement policies. Whole keys stand in three places only: the genesis's `issuers`, who are not on the log and could not be asked for theirs, the
-members of an ordering policy (a pure verifier checks their batches, whose certificates name them by their place there), and an invitation, whose key signs
+members of an ordering policy (every reader needs all of them to check a batch, whose certificate names them by their place there, and whoever orders
+need not be a device of the log, so nobody could be asked for theirs; ids would save nothing), and an invitation, whose key signs
 once and belongs to nobody.
 
 **Keys travel beside, each once.** Whoever sends something signed adds a list of whole keys, `[scheme, key]`: those the other side lacks as far as the
