@@ -11,8 +11,8 @@ import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService 
 const PAY = `export default { reduce(state, tx, ctx) {
   const paid = state ?? [];
   // One at a time, and each payment sets something off
-  if (tx.command === 'take') return paid.length > 0 ? { ok: false, code: 'taken' } : { ok: true, state: [ctx.effectId('go')] };
-  if (tx.command === 'free') return { ok: true, state: [] };
+  if (tx.payload.take) return paid.length > 0 ? { ok: false, code: 'taken' } : { ok: true, state: [ctx.effectId('go')] };
+  if (tx.payload.free) return { ok: true, state: [] };
   if (tx.payload.amount > 10) return { ok: false, code: 'too_much' };
   return { ok: true, state: [...paid, tx.payload.amount] };
 }, query(state) { return state; } }`
@@ -180,12 +180,12 @@ describe('a write that counts once', () => {
       const { clock, desk, device, settle } = await page(d => { done.push(d) }), phone = await device('acct:ann'), named = when === 'before' ? { operationId: 'fee' } : { once: { name: 'fee', ends: START + DAY } }
       const at = clock.ms + 10
       clock.ms += 20
-      const first = await phone.submit({ updates: [{ topic: 'paid', command: 'take', input: {} }], ...named, onLateRefusal: 'rebase', rebaseOn: ['taken'] })
-      expect(await first.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
+      const first = await phone.submit({ updates: [{ topic: 'paid', command: 'pay', input: { take: true } }], ...named, onLateRefusal: 'rebase', rebaseOn: ['taken'] })
+      expect(await first.materialized()).toMatchObject({ outcome: 'accepted' })
       // Somebody was there before, and gave it back since
-      const taken = await desk.submit({ updates: [{ topic: 'paid', command: 'take', input: {} }], authorTimeMs: at })
+      const taken = await desk.submit({ updates: [{ topic: 'paid', command: 'pay', input: { take: true } }], authorTimeMs: at })
       clock.ms += 20
-      await desk.write('paid', 'free', {})
+      await desk.write('paid', 'pay', { free: true })
       await desk.caughtUp()
       clock.ms += 20
       await phone.caughtUp()

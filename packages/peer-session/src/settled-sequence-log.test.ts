@@ -412,6 +412,44 @@ describe('batches and the authority', () => {
     for (const s of [a, m, q]) expect(accepted(s)).toEqual(['first'])
   }, 120_000)
 
+  it.each(['heard of the batch', 'was refused by the service before there was a batch'])('takes nothing back that has its place in the order: the service judged its author removed at its date, and that device %s', async how => {
+    const clock = { t: 1_000_000 }, [owner, writer, sequencer] = [0, 1, 2].map(() => createLogIdentity()) as [Identity, Identity, Identity]
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
+    const genesis = await createLog(host, {
+      creator: owner, creatorAccountId: 'owner', finality: POLICY, signers: withPasskey(owner),
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, TIMING) }],
+      initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
+    })
+    const [a, w, q] = [owner, writer, sequencer].map(who => open(genesis, who, clock, { host })) as [LogSession, LogSession, LogSession]
+    for (let i = 0; i < 3; i++) { clock.t += SLACK + 10; for (const s of [a, w, q]) await s.syncWithHost() }
+    expect(await a.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    clock.t += 5
+    // Whoever orders hasn't heard of the removal yet
+    const id = await write(w, 'x')
+    await gossip(w, q)
+    const refusal = async () => (await w.syncWithHost()).rejected.map(r => [r.factId, r.code])
+    if (how !== 'heard of the batch') {
+      expect(await refusal()).toEqual([[id, 'UNAUTHORIZED']])
+      expect(w.factStatus('notes', id)).toBe('unknown')
+    }
+    clock.t += 1
+    expect(await q.publishBatches()).toHaveLength(1)
+    if (how === 'heard of the batch') {
+      await gossip(w, q)
+      expect(accepted(w)).toEqual(['x'])
+      expect(await refusal()).toEqual([])
+      expect([accepted(w), w.pendingCount]).toEqual([['x'], 0])
+    }
+    await q.syncWithHost()
+    // From the service alone, and it owes nobody anything more
+    const fresh = open(genesis, createLogIdentity(), clock, { host })
+    for (const s of [a, fresh]) {
+      await s.syncWithHost()
+      expect(accepted(s)).toEqual(['x'])
+    }
+    expect((await host.certificatesAfter(genesis.logId, 'notes', 0)).wants).toEqual([])
+  }, 120_000)
+
   it('makes no batch for a removal alone where one with entries goes by it already', async () => {
     const { clock, writer, a, m, w, q } = await governedLog(), { height } = q.finality('notes').sequence!
     expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })

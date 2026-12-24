@@ -85,6 +85,23 @@ const write = async (s: LogSession, domain: string, text: string, authorTimeMs?:
 const live = (s: LogSession, domain: string): unknown => s.getEngine(domain).getTopicState(s.peerDomain(domain)!.topics[0]!)
 const finalTexts = (s: LogSession, domain: string): unknown[] => s.finalCommands(domain, { limit: 1000 }).map(c => (c.parts[0] as { input: unknown }).input)
 
+/** Makes the session that is first asked for a batch while `lies` the one that lies: it proposes what `bend` makes of its batches. The others stay as they are. */
+function oneLiar(lies: () => boolean, bend: (batch: SequenceBatch, by: LogSession) => SequenceBatch): (s: LogSession) => LogSession {
+  let liar: LogSession | null = null
+  return s => new Proxy(s, { get(target, name) {
+    if (name !== 'sequenceHost') { const value = Reflect.get(target, name, target) as unknown; return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value }
+    return (domain: string): ReturnType<LogSession['sequenceHost']> => {
+      const side = target.sequenceHost(domain)
+      return { ...side, propose: (chain, agreed) => {
+        const batch = side.propose(chain, agreed)
+        if (!lies() || batch === null || batch === 'app-state' || (liar !== null && liar !== target)) return batch
+        liar = target
+        return bend(batch, target)
+      } }
+    }
+  } })
+}
+
 /** Sessions with a standing link between each pair, as the peer mesh keeps them: news goes on as it comes. */
 class Mesh {
   readonly links: { readonly a: LogSession; readonly b: LogSession; readonly ends: readonly PeerFactLink[]; readonly queued: () => number; readonly stop: AbortController }[] = []
@@ -271,22 +288,12 @@ describe('a bft-qc domain in a log session', () => {
     const { sessions, mesh, clock } = await committeeLog(5, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys.slice(0, 4), TIMING) }])
     const members = sessions.slice(0, 4), removed = sessions[4]!, [owner] = sessions, proposed: number[] = []
     mesh.all(...members)
-    let lies = false, liar: LogSession | null = null
-    for (const s of members) await mesh.seat(new Proxy(s, { get(target, name) {
-      if (name !== 'sequenceHost') { const value = Reflect.get(target, name, target) as unknown; return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value }
-      return (domain: string): ReturnType<LogSession['sequenceHost']> => {
-        const side = target.sequenceHost(domain)
-        return { ...side, propose: (chain, agreed) => {
-          const batch = side.propose(chain, agreed)
-          if (!lies || batch === null || batch === 'app-state' || (liar !== null && liar !== target)) return batch
-          // Whoever is asked first is the one who lies
-          liar = target
-          const old = { ...batch, authorityMs: before, programs: programsRoot(target.authority!.registersAt(before).bindings, 'pay') }
-          proposed.push(old.authorityMs)
-          return old
-        } }
-      }
-    } }), 'pay')
+    let lies = false
+    const lie = oneLiar(() => lies, (batch, target) => {
+      proposed.push(before)
+      return { ...batch, authorityMs: before, programs: programsRoot(target.authority!.registersAt(before).bindings, 'pay') }
+    })
+    for (const s of members) await mesh.seat(lie(s), 'pay')
     await write(owner!, 'pay', 'one')
     await mesh.exchange()
     await mesh.settle()
@@ -309,6 +316,26 @@ describe('a bft-qc domain in a log session', () => {
     for (const s of members) {
       expect(at(s).authorityMs).toBeGreaterThan(before)
       expect(s.finalCommands('pay', { limit: 10 }).map(c => c.parts[0]!.outcome)).toEqual(['accepted', 'rejected'])
+    }
+    await mesh.close()
+  }, 120_000)
+
+  it('one orderer who names an entry that nobody can get finds no votes, and the others go on without it', async () => {
+    const { sessions, mesh } = await committeeLog(5, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys.slice(0, 4), TIMING) }])
+    const members = sessions.slice(0, 4), [owner] = sessions
+    mesh.all(...members)
+    // Its author stays away for good, and whoever got it from there keeps it to itself
+    const kept = await write(sessions[4]!, 'pay', 'kept')
+    let lied = 0
+    const lie = oneLiar(() => true, batch => { lied++; return { ...batch, ids: [...batch.ids, kept] } })
+    for (const s of members) await mesh.seat(lie(s), 'pay')
+    await write(owner!, 'pay', 'one')
+    await mesh.exchange()
+    for (let i = 0; i < 3; i++) await mesh.settle()
+    expect(lied).toBeGreaterThan(0)
+    for (const s of members) {
+      expect(finalTexts(s, 'pay')).toEqual(['one'])
+      expect(s.sequenceCertificates('pay').some(c => c.batch.ids.includes(kept))).toBe(false)
     }
     await mesh.close()
   }, 120_000)
