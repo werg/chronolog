@@ -41,6 +41,8 @@ export class DomainStates {
   /** By domain and by the epoch of the key. A private state is written anew under each key: its root says nothing of the keys before. */
   readonly #trees = new Map<string, Map<number, DomainTree>>()
   readonly #memory = new Map<string, KeptParts>()
+  /** Each domain's last two states made for others (`saveWithContent`): who asked for one gives it out in a moment, and nobody else names it yet. */
+  readonly #forOthers = new Map<string, readonly string[]>()
   readonly #topics = new Map<string, TopicNodes>()
   readonly #keys = new Map<string, { readonly of: Uint8Array; readonly key: StateKey }>()
   readonly #topicKeys = new Map<string, { readonly all: readonly StateKey[]; readonly keys: TopicKeys; readonly tree: Tree }>()
@@ -191,7 +193,11 @@ export class DomainStates {
   /** Like `save`, and seals before that what new content a private state names. */
   async saveWithContent(domain: string, rows: DomainRows, atMs: number, log: LogRows | null): Promise<StateRef> {
     for (;;) {
-      try { return this.save(domain, rows, atMs, log) } catch (error) { if (!(error instanceof ContentPlaceMissing)) throw error }
+      try {
+        const state = this.save(domain, rows, atMs, log)
+        this.#forOthers.set(domain, [state.hash, ...(this.#forOthers.get(domain) ?? []).filter(hash => hash !== state.hash).slice(0, 1)])
+        return state
+      } catch (error) { if (!(error instanceof ContentPlaceMissing)) throw error }
       await this.placeContent(domain)
     }
   }
@@ -228,7 +234,7 @@ export class DomainStates {
     if ([...trees?.values() ?? []].some(tree => tree.owes)) return
     if (trees?.has(epoch) === true) for (const old of [...trees.keys()]) if (old < epoch) { trees.get(old)!.close(); trees.delete(old) }
     const stayed = [this.#for(domain, final, atMs).onlyKept(final), this.topics(domain).onlyKept()]
-    parts.keep(tops, async () => [...await more(), ...this.topics(domain).needed()], kept => { for (const told of stayed) told(kept) })
+    parts.keep([...tops, ...this.#forOthers.get(domain) ?? []], async () => [...await more(), ...this.topics(domain).needed()], kept => { for (const told of stayed) told(kept) })
   }
 
   forget(domain: string): void {

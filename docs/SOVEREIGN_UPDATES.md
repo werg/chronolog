@@ -813,7 +813,7 @@ environments):
   * Authenticated `authorityFinalThroughMs` soak & `track_activate` liveness;
   * Historical verifier preservation on verifier rotation + zero `authority_rules` escalation.
 * **Guard tests:** a test that fails without each guard: single-signer cut against
-  M-of-N quorum, skipped/broken rotation chain, invalid threshold, forged observation anchor chain,
+  M-of-N quorum, skipped/broken rotation chain, invalid threshold, forged observation finality certificate,
   omitted key in range proof, `bind` attempting to redirect a tracked alias, conflicting chunk
   digest, deduplication dropping chunk 2 of a partial import, folding a post-cut fact with missing
   CAS, private channel entry leaking into public authority, private→public without `declassify`,

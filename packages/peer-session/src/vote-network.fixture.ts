@@ -1,6 +1,6 @@
 import { principalIdSync, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
+import { byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type ClosingSpan, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -37,9 +37,6 @@ export interface Voter {
   readonly lacks: Set<number>
   readonly cannotJudge: Set<number>
   readonly asked: { readonly of: number; readonly missing: PlaceMissing }[]
-  /** The number of its own entry after its journal was lost, and the topics whose places come after that. */
-  number: string | null
-  readonly afterLoss: Set<string>
   /** How often it asked for the engine. */
   engines: number
 }
@@ -70,7 +67,7 @@ export class VoteNetwork {
   /** How far a voter's clock is ahead. */
   readonly ahead = new Map<number, number>()
   /** The one closing everybody finds right, for the domain's own history. */
-  closing: { readonly answer: Uint8Array; readonly throughMs: number } | null = null
+  closing: { readonly answer: Uint8Array; readonly span: ClosingSpan } | null = null
   readonly #votes = new WeakMap<Uint8Array, ReturnType<VoteNetwork['read']>>()
   /** How long each message to or from a voter takes, in ms. */
   readonly slow = new Map<number, number>()
@@ -80,7 +77,7 @@ export class VoteNetwork {
       const seed = new Uint8Array(32).fill(index + 1)
       new DataView(seed.buffer).setUint32(0, index)
       const key = mldsa65PublicKeyFromSeedSync(seed)
-      return { index, seed, key, id: principalIdSync(key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], number: null, afterLoss: new Set(), engines: 0 }
+      return { index, seed, key, id: principalIdSync(key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], engines: 0 }
     })
   }
   /** These voters from `START` on, of whom fewer than a third may lie. */
@@ -174,7 +171,7 @@ export class VoteNetwork {
       },
       judge: (q, proposal, by) => {
         fails('judge')
-        if (q.topic === null) return this.closing !== null && proposal.throughMs === this.closing.throughMs && bytesToHex(proposal.answer) === bytesToHex(this.closing.answer) ? 'valid' : 'invalid'
+        if (q.topic === null) return this.closing !== null && proposal.span?.throughMs === this.closing.span.throughMs && bytesToHex(proposal.answer) === bytesToHex(this.closing.answer) ? 'valid' : 'invalid'
         const judged = judgeForPlace(this.#asking(voter, q), proposal, id => voter.log.has(id) ? this.#first(voter, q).find(v => v.id === id) ?? null : undefined)
         if (judged.verdict === 'wait') voter.asked.push({ of: this.voters.findIndex(v => bytesToHex(v.id) === bytesToHex(by)), missing: judged.missing })
         return judged.verdict
@@ -187,7 +184,6 @@ export class VoteNetwork {
         this.send(voter, bytes)
         return Promise.resolve([vote])
       },
-      after: (number, q) => { voter.number = number; return q.topic !== null && voter.afterLoss.has(q.topic) },
       handOn: votes => { fails('handOn'); if (this.handsOn) for (const id of votes) this.send(voter, voter.log.get(bytesToHex(id))!.bytes) },
       askOwn: heard => {
         // Whoever runs or has said something answers, and is asked again until it does
@@ -209,7 +205,7 @@ export class VoteNetwork {
   }
 
   /** With `create` it has no journal yet. It takes part from the first question on. */
-  async start(index: number, options: { readonly create?: true | 'lost' } = { create: true }): Promise<void> {
+  async start(index: number, options: { readonly create?: true } = { create: true }): Promise<void> {
     const voter = this.voters[index]!, identity = { store: voter.store, logId: bytesToHex(LOG_ID), signer: bytesToHex(voter.key) }
     voter.crash = null
     // What a crash kept from going out goes out now, as it was
@@ -230,8 +226,8 @@ export class VoteNetwork {
   }
   /** The closing by which `voters` end, up to where the next ones begin. Enough of them agree on it. */
   close(voters: SignerSegment<string>, until: number, question: VoteQuestion = { under: NO_STEP, topic: null, after: HISTORY_START, from: voters.from }): SegmentShown {
-    const closing = { throughMs: until - 1, count: 0, root: HISTORY_START }
-    const agreements: AgreementStep[] = [{ ...question, try: 0, step: 'precommit', answer: overClosing(closing.throughMs, closing.count, closing.root) }]
+    const closing = { span: { afterMs: START - 1, throughMs: until - 1 }, count: 0, root: HISTORY_START }
+    const agreements: AgreementStep[] = [{ ...question, try: 0, step: 'precommit', answer: overClosing(closing.span, closing.count, closing.root) }]
     const votes = this.voters.filter(v => voters.signers.includes(bytesToHex(v.id))).map(v => this.read(this.sign(v, { agreements }))!)
     return { voters, question, closing, votes }
   }

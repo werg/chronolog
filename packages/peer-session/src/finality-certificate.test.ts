@@ -27,7 +27,7 @@ const LIST: DomainProgram = {
 }
 const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'] }
 const SLACK = 1_000
-const POLICY = { signers: { roles: ['owner', 'admin'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { roles: ['owner', 'admin'] }, slackMs: SLACK, intervalMs: 0, roundMs: 1 } as const satisfies SettlementPolicy
 
 function open(genesis: DomainLogGenesis, identity: ReturnType<typeof createLogIdentity>, clock: { t: number }): LogSession {
   return new LogSession({
@@ -156,14 +156,14 @@ describe('finality certificates (chronolog-finality-certificate/v3)', () => {
   }, 120_000)
 
   it('binds what a role holder weighs, and decides by it', async () => {
-    const service = createLogIdentity().id, policy = sharedPolicy(service, { slackMs: SLACK, intervalMs: 0 })
+    const service = createLogIdentity().id, policy = sharedPolicy(service, { slackMs: SLACK, intervalMs: 0, roundMs: 1 })
     const { genesis, replica, written } = await finalLog(policy)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const { notes: { certificate: c } } = await certify(genesis, replica, cas)
     const verify = async (changed: FinalityCertificate) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
     expect(c.segments[0]!.binding).toMatchObject({ policy: { roles: ['owner', 'admin'], roleWeight: 2, keys: [principalOf(service)] } })
     expect([...(await verify(c)).decided.accepted].sort()).toEqual([...written].sort())
-    const binding = anchorQuorumBinding(resolveSettlement({ slackMs: SLACK, intervalMs: 0, signers: { roles: ['owner', 'admin'], keys: [service] } })!)
+    const binding = anchorQuorumBinding(resolveSettlement({ slackMs: SLACK, intervalMs: 0, roundMs: 1, signers: { roles: ['owner', 'admin'], keys: [service] } })!)
     await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
   }, 120_000)
 })

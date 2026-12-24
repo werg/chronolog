@@ -4,7 +4,7 @@
  */
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import type { RootAnswer } from '@chronolog/state-tree/path-check'
+import type { RootAnswer } from '@chronolog/state-tree/signers'
 import { type BlobReference, contentRootOf } from './content-bytes.js'
 import { PICTURE_FORMAT, PICTURE_MAX_BYTES, type Picture } from './picture.js'
 

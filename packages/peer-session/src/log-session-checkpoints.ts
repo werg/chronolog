@@ -1,6 +1,6 @@
 import { domainLabel } from './domain-records.js'
 import { perfTimeAsync } from '@chronolog/canonical'
-import { checkRoot, type RootAnswer } from '@chronolog/state-tree/path-check'
+import { checkRoot, type RootAnswer } from '@chronolog/state-tree/signers'
 import { laterSigners, type LogSigners, rootNamed, type ShownStep, signersOf, walkSteps } from './signed-root.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { PictureQuestion } from './picture.js'
@@ -17,7 +17,7 @@ import { authorityGenesisOf } from './log-session-genesis.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import { loadAfter, type LogSessionStore } from './log-session-store.js'
-import type { BootCheckpoint, DomainRecord, DomainLogGenesis } from './log-session-types.js'
+import type { BootCheckpoint, DomainRecord, DomainLogGenesis, SettledCommandRecord } from './log-session-types.js'
 import {
   baseOf, checkpointBaseRecord, type CheckpointHints, type EarlierVotes, decodeCheckpointBundle, type FirstReads, FIRST_PARTS_BYTES, type LogBase, type LogCheckpointBase, type LogCheckpointBundle, PROGRAMS_BYTES,
 } from './log-session-checkpoint-format.js'
@@ -31,7 +31,7 @@ export interface LogSessionCheckpointsAccess {
   readonly keys: LogKeys
   readonly checkpointBases: Map<string, LogBase>
   readonly serviceCursors: Map<string, string>
-  readonly settledHistory: Map<string, readonly { readonly factId: string }[]>
+  readonly settledHistory: Map<string, readonly SettledCommandRecord[]>
   finality: LogSession['finality']
   /** Decide a domain's facts against the votes held (the authority's first). */
   decide(domain: string): DomainDecisions | null
@@ -98,7 +98,7 @@ export function standingAt(view: LogAuthorityView, domain: string, throughMs: nu
   return { positionMs, cut: { throughMs: chain?.throughMs == null ? throughMs : chain.atMs, authorityMs: withdrawn === 0 ? positionMs : Math.max(positionMs, view.lastWithdrawalMs(domain)) } }
 }
 
-/** Export the final fold at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
+/** Export the final fold at the domain's final cut, or at `atMostMs` when that is earlier: null for a domain that has final entries after it. */
 export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY, firstQueries: readonly PictureQuestion[] = []): Promise<LogCheckpointBundle | null> {
   if (domain === AUTHORITY_DOMAIN) {
     const view = session.authorityView
@@ -151,11 +151,12 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     if (!await session.verifyForRelease(domain, 'checkpoint')) return null
     const base = session.settledEngines.get(domain)
       const spec = session.domainSpecs.get(domain)!
-      const { finalThroughMs: throughMs, sequence: ordered } = session.finality(domain)
+      const { finalThroughMs, sequence: ordered } = session.finality(domain)
+      const throughMs = finalThroughMs === null ? null : Math.min(finalThroughMs, atMostMs)
       // Before an ordered domain's first batch there is nothing to start from that the authority does not say
       if (throughMs === null || ordered?.height === 0 || !base || session.staleCheckpoints.has(domain)) return null
       const rows = session.settledHistory.get(domain) ?? []
-      if (rows.length !== base.applied) return null
+      if (rows.length !== base.applied || (throughMs !== finalThroughMs && (ordered !== undefined || (rows.at(-1)?.entry.head.at ?? 0) > throughMs))) return null
       const previous = session.publishedBase(domain)
       if (previous !== undefined && previous.throughMs >= throughMs) return null
       const log = session.logRows(domain, rows.length), { cut, positionMs } = standingAt(session.authorityView!, domain, throughMs, log), isPublic = domainLabel(spec) === 'public'

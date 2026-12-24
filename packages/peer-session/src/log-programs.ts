@@ -6,7 +6,7 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type DomainProgram, type LogEntry, type UsageCounterKind } from '@chronolog/kernel'
+import { decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
@@ -329,6 +329,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           operationId: ctx.request.id,
           intent: command,
           visibility: ctx.label === 'public' ? 'public' : 'encrypted',
+          // What it shows of other logs, checked
+          ...(ctx.shown.length > 0 ? { shown: ctx.shown.map(givenJson) } : {}),
           // The entry's commands and this one's place among them
           updates: ctx.updates.map(u => ({ topic: u.topic, input: (u.input ?? null) as JsonValue })),
           updateIndex: ctx.updateIndex,
@@ -397,6 +399,15 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       if (!res.ok) throw new ProgramRejectedError(res.code, res.detail)
       return res.value
     },
+  }
+}
+
+/** What a write shows of another log, for a program that takes JSON: bytes as lowercase hex, and a whole number beyond what JSON holds as text. */
+function givenJson({ of, root, by, rows }: Given): JsonValue {
+  const plain = (v: unknown): JsonValue => v instanceof Uint8Array ? bytesToHex(v) : typeof v === 'bigint' ? String(v) : Array.isArray(v) ? v.map(plain) : (v ?? null) as JsonValue
+  return {
+    of: plain(of), root: bytesToHex(root), by: by === null ? null : { throughMs: by.throughMs, authorityMs: by.authorityMs, step: { number: by.step.number, hash: by.step.hash }, weight: by.weight },
+    rows: rows.map(({ path, found, value, taken }) => ({ path: plain(path), found, value: plain(value), taken: plain(taken) })),
   }
 }
 

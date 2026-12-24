@@ -207,7 +207,7 @@ describe('the processes profile', () => {
         (call $num (call $spawn (i32.const 128) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
         (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
         (call $num (i32.load (i32.const 36)))))`)
-    const descriptor = { ...await descriptorOf(cas, parent, { packages: { bad: child.ref } }), exceptions: 'wasm-eh-v1' as const }
+    const descriptor = await descriptorOf(cas, parent, { packages: { bad: child.ref } })
     // Found, r-x for its owner (5); ENOENT; started; ended by SIGILL (4)
     expect((await run(cas, descriptor)).stdout).toBe('00 05 44 00 04 ')
     const { processes: _, ...plain } = descriptor

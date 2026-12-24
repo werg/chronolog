@@ -5,7 +5,7 @@ import { epochKeyCommitment, KEY_BOX_SUITE_MLKEM } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  LogService, LogSession, buildLogGenesis, genesisLogId, createLog, createLogIdentity, openGroupLockbox, sealGroupLockbox,
+  LogService, LogSession, buildLogGenesis, createLog, createLogIdentity, genesisLogId, openGroupLockbox, sealGroupLockbox,
   type GroupLockbox,
 } from '@chronolog/peer-session'
 
@@ -63,9 +63,9 @@ describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () =
     await expect(createLog(host, { creator: classical, domains })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
     // A genesis built by hand around the check is refused by the service that would open it
     const built = buildLogGenesis({ creator: real, domains })
-    const { logId: _logId, ...body } = { ...built.genesis, creator: real.publicKeyHex as string as PrincipalId }
-    const forged = { ...body, logId: genesisLogId(body) }
-    await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_CREATOR_INVALID')
+    const forged = { ...built.genesis, creator: real.publicKeyHex as string as PrincipalId }
+    expect(() => genesisLogId(forged)).toThrow('the creator is named by the id of their key')
+    await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_INVALID')
     // The nearest accepted case: a post-quantum creator creates and boots its log
     const genesis = await createLog(host, { creator: real, domains })
     const sandbox = new QuickJsSandbox()

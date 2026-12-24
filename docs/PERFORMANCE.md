@@ -226,8 +226,9 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 39 KB of Chronolog and its worker with 700 KB (gzip). `page-size.check.ts` holds
-both to a limit and fails when something meant for later is in them:
+A page's tab starts with 39 KB of Chronolog and its worker with 660 KB (gzip). The interpreter of programs and
+the content store come beside each other as a session opens, 719 KB with the start. `page-size.check.ts` holds
+all three to a limit and fails when something meant for later is in the first two:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
   the log's content, by hash. Only a page that binds one itself loads its text
@@ -237,7 +238,8 @@ both to a limit and fails when something meant for later is in them:
   process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
 - **The server's side of a log** is no part of a page.
 - **What few pages do**: the check of P-256 signatures in a program, page observations, release checks, direct
-  connections, branches and simulations, and the delivery of effects. The first program call that checks such a signature runs again once the check has loaded.
+  connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, and the
+  runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.
 
 Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
 for use offline. When a part arrives never changes a result.
@@ -496,10 +498,10 @@ The finality runtime (docs/SOVEREIGN_DOMAINS.md §3) counts `finality.verifierCa
 | Workload | verifier calls | evaluations | jet hits | program loads |
 |---|---|---|---|---|
 | 1,000 local writes | 0 | 0 | 0 | 0 |
-| 20 anchor statements | 20 | ≤ 20 | 20 | 0 |
-| 10 writes and statements in a domain bound to `'none'` | 0 | 0 | 0 | 0 |
+| 20 votes | 20 | ≤ 20 | 20 | 0 |
+| 10 writes and votes in a domain bound to `'none'` | 0 | 0 | 0 | 0 |
 
-A write dated above every quiet bound costs no call, because no statement can list it yet. The
+A write dated above every quiet bound costs no call, because no vote can list it yet. The
 anchor-quorum program compiles once per process in the background (`WebAssembly.compile`), from
 the first binding on. Meanwhile its jet answers. A session's open costs that one load, and later
 work costs none.
@@ -507,7 +509,7 @@ work costs none.
 **The authority-cut latency.** An application domain's cut never passes the authority domain's
 final cut (§7), and its signer sets and bindings are known only that far. A fact a committee
 domain's quorum lists in time is therefore accepted only once the authority domain is final past
-it. That takes the authority signers' first statement at least a slack after the fact. The added
+it. That takes the authority signers' first vote at least a slack after the fact. The added
 latency is the authority policy's `slackMs` plus at most one authority `intervalMs`.
 
 - **Measured.** In `log-finality.test.ts` ("finalizes with a committee quorum"), slack is 1,000 ms
@@ -563,9 +565,9 @@ Measured on branch `perf-harness` (base `2207779f`) on the shared development ma
 
 `pnpm bench:check` now runs `tools/check-bench-regression.ts` and then `bench/checks/*.check.ts` with `vitest.bench.config.ts`. Their ceilings are in `bench/checks/budgets.ts`. A counter above its ceiling fails the check.
 
-- **Signature trace.** `vitest.bench.config.ts` instruments `@chronolog/protocol/primitives` for these runs only; the source is unchanged. Both signing paths and every verification request are reported to `bench/checks/sig-trace.ts`, which attributes each to a call site and an actor (service or member). It reports arithmetic verifications, memo hits, the verifications a deployment does (one per actor and signature) and same-actor repeats. The `perfCounters()` key `mldsa65.sign` counts only `signMLDSA65` with a key handle. It misses `signMLDSA65Sync`, which signs every fact, anchor, signal frame and signed request. Use the trace for sign counts.
+- **Signature trace.** `vitest.bench.config.ts` instruments `@chronolog/protocol/primitives` for these runs only; the source is unchanged. Both signing paths and every verification request are reported to `bench/checks/sig-trace.ts`, which attributes each to a call site and an actor (service or member). It reports arithmetic verifications, memo hits, the verifications a deployment does (one per actor and signature) and same-actor repeats. The `perfCounters()` key `mldsa65.sign` counts only `signMLDSA65` with a key handle. It misses `signMLDSA65Sync`, which signs every fact, vote, signal frame and signed request. Use the trace for sign counts.
 - **`op-costs.check.ts`.** Per operation, it counts signatures, signed bytes, verifications, service requests, HTTP-wire bytes, pushed bytes, link frames and bytes, device and service store writes and reads, SHA-256 bytes and QuickJS calls. It runs on a three-member page with a public and a private domain. The operations are: author a public or private fact, upload it, receive it through the service, a presence update, a signal frame, an admission at 5 and at 50 members, and receiving a fact over a peer link, with and without the receiver's pulls. Set `BENCH_TABLES=1` for call-site tables and `BENCH_JSON=<file>` for the numbers.
-- **`server-load.check.ts`.** It measures 2, 6 and 12 members (`BENCH_LOAD_SIZES`; add 30 for a large page) with the peer mesh on and one pushed stream per member. Each phase runs five simulated minutes (`BENCH_LOAD_MINUTES`). The idle phase has no writes, and starts once the setup window has closed: the owner's closing statement, due `slackMs` (600 s) after the setup facts, and each member's one sync after it. That window's cost is reported apart as `setup` (requests per member, service store reads and writes), not gated. Above nine members the mesh counts as formed once every member is reached, since some wanted ring pairs never link. The active phase has one write a minute and one signal per member a minute. Per member-minute it reports requests, wire bytes, pushes, service store reads and writes, link frames and bytes, held sockets and held plain calls. It also reports mesh connection time and link count, the simulated time until a write is visible everywhere, and Track R's Cloudflare cost model.
+- **`server-load.check.ts`.** It measures 2, 6 and 12 members (`BENCH_LOAD_SIZES`; add 30 for a large page) with the peer mesh on and one pushed stream per member. Each phase runs five simulated minutes (`BENCH_LOAD_MINUTES`). The idle phase has no writes, and starts once the setup window has closed: the owner's closing vote, due `slackMs` (600 s) after the setup facts, and each member's one sync after it. That window's cost is reported apart as `setup` (requests per member, service store reads and writes), not gated. Above nine members the mesh counts as formed once every member is reached, since some wanted ring pairs never link. The active phase has one write a minute and one signal per member a minute. Per member-minute it reports requests, wire bytes, pushes, service store reads and writes, link frames and bytes, held sockets and held plain calls. It also reports mesh connection time and link count, the simulated time until a write is visible everywhere, and Track R's Cloudflare cost model.
 - **`no-finality-wait.check.ts`.** The settlement policy names one signer key that nobody holds, so the log never becomes final. These flows must finish within a time bound with zero `whenFinal` calls: author to own view, upload, receipt over a link, receipt through the service, a private write reaching a key holder, presence, the operation handle, and reopen. Flows that still wait are listed in `KNOWN_FINALITY_WAITS`. The check fails when a new flow starts waiting and when a listed flow stops waiting.
 - **`page-log.check.ts`** (added 2026-12-14, see "Cold boot: checked shortcuts" below). A reader's new device opens a page whose owner published a checkpoint after 24 or 48 facts, with 6 final facts after it. Gated: on a cold join, reducer calls per fact after the checkpoint (1), fact and signature verifications and service requests, the same at both sizes; the cold read's wall time to its first answer (a coarse ceiling); on a warm open of the unchanged log, reducer calls, verifications and requests (all 0) and the reopen time (a coarse ceiling). CI runs `pnpm bench:check` in its own job (`Performance budgets`).
 - `tools/check-bench-regression.ts`'s key-delivery check counts the sync that delivers the keys: 6 requests at 1,000 members, 4 at 100, and 3 lockbox uploads either way. `bench/pagelog.bench.ts` uses the host notary with a 120 s window, and its writer waits for finality before the cold readers start, since checkpoints are published only from the final prefix.
@@ -609,7 +611,7 @@ Idle pages make no service requests at all, because presence goes over the links
 4a. **When no link can open, every pair ping-ponged rendezvous hellos through the relay.** Fixed (found by Tendriller's mesh bench with `--no-links`). An answer to a hello is itself a dial, and its hello is answered in turn. `LogPeerMesh#heardDial` (`log-peer-mesh.ts`) answered every hello without checking `#holds`, so a pair whose links always fail exchanged hellos as fast as the relay carried them. In-process, 3 members on an unlinkable page sent 1,200–1,300 rendezvous signals in 20 s, about 1,300 per member-minute. In the browser bench, 6 members with `RTCPeerConnection` removed made 260 signed `sendSignal` POSTs per member-minute while idle; the page object was awake 100 % of the time (an estimated $35.50 per idle page-month, against $0.05 with links); and a write took 7.8 s to reach the others. A peer held after a failure is now answered once per hold window. The first answer stays immediate, since both ends must dial, and the redial backoff bounds the rest: 54 signals in 20 s. Test: `log-peer-mesh-unlinkable.test.ts` (new fixture option `meshPage(n, { unlinkable })`). Proposal on top: a page that has no WebRTC at all should neither send nor answer hellos (Tendriller's tab knows whether it has `RTCPeerConnection`).
 4b. **A device never kept its own fold across a reopen.** Fixed on `perf-fold`. In Tendriller's bench a fresh device opened a 2,000-operation notes page, then reopened it. The reopen ran `worker:log-open` for 24.8 s, against 2.8 s to ready on the cold visit. It made 2,000 reducer calls with 1,999 QuickJS image restores, 6,020 ML-DSA verifications (3 per fact, all inside the fold) and hashed 202 MB, against 18 verifications cold. The only fold base a store persisted was an installed published checkpoint (`cb` keys), and `#settledEngines` is in memory only. A page has no fresh published checkpoint when its owner has not published one yet or nothing is final, so every reopen folded again from the genesis. Combined with the tab's 30 s worker boot timeout and Tendriller's retry on `BOOT_TIMEOUT`, a reopen past 30 s looped forever (8 boots in 300 s on the candidate build). Now each rebuild of a domain captures its settled engine and, when it holds provisional facts, its live engine (state, outcomes, effects). The capture is written about 1 s later, or on `flush()`/close, under `fs/<domain>` (`log-session-fold-snapshot.ts`). The record carries a digest of exactly what went into the fold: the ordered fact ids, how many were final, the authority facts dated up to the last of them, the latest withdrawals and the published base. A capture made under an authority that has since changed is not written. On reopen the first fold of the domain restores the kept engines when the facts held begin with exactly those facts, then folds only the facts after them. Any other difference (a missing or earlier fact, an authority fact inside the range, a newly final fact under a live fold, a damaged state) discards the record, and the domain folds from the start as before. Since the live fold goes on from itself (finding 5), a write saves the fold too, so a reopen after authored writes folds nothing either. In process, a 2,000-fact counter page reopens in 474 to 735 ms with 0 reducer calls, against 2,600 ms and 2,000 calls when folded again. `log-fold-snapshot.test.ts` checks that state, outcomes, effects and history equal a refold of the same store. The minimum is 1 fact (first set to 32 facts, which left every page shorter than that refolding on each warm reload). Tendriller's side, a boot deadline that the Worker's heartbeat extends, is on Tendriller `boot-liveness`.
 5. **A sync that brings nothing new folds every provisional fact again.** Fixed on `perf-batch5`. `#pullDomain` (`log-session.ts`) called `#rebuildDomainEngine` after every pull, and `#rebuildDomainEngineNow` kept only the settled prefix (`#settledEngines`). It folded the whole provisional suffix again from a clone, one reducer call per fact, on every change notice, timer sync and reconnect. On a Tendriller page with the host's debounced notary, everything written in the last 5 minutes (the slack) is provisional, and while a page is being seeded that is the whole history. Tendriller's large-page bench measured 711.6 ms per write on N2. Now the session keeps its live fold per domain (`#liveFolds`): the engine, the facts it folded in authored order, the authority it folded them under, and a copy of the engine every 64 facts (the last 8 copies; since 3c626e60 every 8 facts, so the copies span the last 64, and since e67cf6a7 also one every 128 facts over the last 512, so a fact dated up to 512 back folds again from a copy at most 128 before it). A fact authored after the fold's tip folds onto it directly (`#appendLive`), the way a rebuild would fold it there: authority and bindings as of its author time, not the latest. A rebuild goes on from the furthest engine that folded exactly the start of what is now held (`#resumeLive`): the live engine itself when all of it stands, else the kept copy before the first fact that changed. A fact can change by an insertion, a refusal or an authority fact added at or before it. A change in the latest withdrawals, an authority checker, a derivation overturn or an exclusion keeps nothing. A fact folded live stays folded when it turns final: no program sees `settled`, so the settled engine only takes the final facts once each. The fold snapshot (finding 4b) is now saved from the kept live fold and the settled engine at save time, never while a fold is part way. In process (counter page, slack 300 s, nothing final, a sync every 10 writes): on a 2,000-fact page a write costs 4.1 ms median and 1 reducer call, and a sync 19 ms. On a 10-fact page those are 4.6 ms, 1 call and 13 ms. Before, the 2,000-fact page took 1,653 ms per sync, about 204 reducer calls per write. `log-live-fold.test.ts` checks that the incremental, refolded and restored folds are the same (state, outcomes, effects, history), provisional and final. It covers an out-of-order fact authored here and one arriving from another member (folded again from a kept copy at most 64 facts back), a role change dated inside the fold, and a topic first bound after a write behind its binding.
-6. **Key delivery waits for finality** (`log-application.ts` `#recipients`: `authority.atTime(finalThroughMs)`). This is a known finality wait. A newly admitted member gets no epoch keys until its admission is final: one closing vote at least `slackMs` after the admission. The default `slackMs` is 600 s. A member therefore cannot read private domains for about 10 minutes after `admitMember` or `approveJoin`, unless the admin calls `enrollKeyring`, which delivers to an explicit recipient. This wait is deliberate, so that a provisional role never discloses a key. Proposals: deliver at once to recipients admitted by an owner or admin fact. Such a fact cannot be refused as late unless a quorum of signers withholds it, and a later rotation re-keys anyway. Or deliver provisionally and rotate the epoch if the admission is refused. The second option costs one rotation in the rare refusal case and removes a 10-minute wait from every join.
+6. **Key delivery waited for finality.** Fixed: keys now go out on provisional admissions, and a refused admission starts a new epoch ([the authority domain](FINALITY.md#the-authority-domain)).
 7. **`history()` lists final commands only** (`log-application.ts` `history` → `session.finalCommands`). This is a known finality wait. A page's history view does not show the user's own write, or anyone else's, until it is final. `withdrawBy` scans only final commands too. Proposal: list provisional commands after the final ones, marked as provisional.
 8. **Every signed service request costs one ML-DSA signature and adds about 5.3 KB.** This is for Track P, because it is signing code. `LogSession#request` (`log-session.ts:1783`) and `signHostRequest` (`datalog-authority.ts:3780`) sign each private-domain pull, lockbox fetch, lockbox presence check, signal poll, content put and lockbox store. The service verifies each one (`log-service-runtime.ts:609 #checkRequest`). Signed requests are 25–60% of all signatures in the operation table. When a link delivers a fact, the receiver still makes 2 signed pulls for it. Proposal: one signed session handshake per connection, then a MAC'd token or short-lived capability. Estimated gain: 1–2 signatures, 1–2 service verifications and about 5 KB per sync.
 9. **A member that receives a write over a link still pulls it from the service.** The change notice for each commit makes every member pull. That is 23.6 `pullAfter` per minute at 6 members and 45 at 12, about 75% of active requests. Track R's branch addresses this. Proposal: skip the pull when the notice names facts already held. It needs a fact id or digest in the notice.
@@ -667,7 +669,7 @@ the nearest named frame.
 
 | Phase | Ready | Busy CPU | Network | ML-DSA verify | Reduces | Notes |
 | --- | ---: | ---: | --- | ---: | ---: | --- |
-| cold, checkpoints (admins) | 3.4 s | 0.9 s | 13 calls, 7.6 MB, 0.26 s outstanding | 402 / 176 ms (391 anchor statements) | 0 | install 51 ms, lockbox 19 ms |
+| cold, checkpoints (admins) | 3.4 s | 0.9 s | 13 calls, 7.6 MB, 0.26 s outstanding | 402 / 176 ms (391 anchor statements, before votes) | 0 | install 51 ms, lockbox 19 ms |
 | warm reopen | 0.34-0.42 s | | 5 calls, 3.6 MB | 0 | 0 | authority refold 22-24 ms |
 | cold replay (trust none) | 49.3 s | 25.7 s | 15 calls, 24.1 MB, 2.7 s outstanding | 3,400 / 2.2 s | 2,401 | see below |
 | catch-up, 300 new facts | 9.1 s | 4.8 s | 9 calls, 6.4 MB, 1.2 s outstanding | 418 / 311 ms | 300 | |
@@ -685,10 +687,10 @@ CPU by kind of work (ms, profile samples):
 What the numbers say:
 
 - **A checkpointed cold open does almost no compute.** 0.9 s of the 3.4 s is CPU, and 391 of the
-  402 signature checks are the service's anchor statements. The rest of the time is waiting for
+  402 signature checks are the service's anchor statements (what a signer gave before votes). The rest of the time is waiting for
   the host and the device's storage worker (`NativeBytesStore` answers each request in a
   `postMessage` round trip; the profile shows ~100 ms gaps after `request@native.ts`). A pool
-  can't speed this path up. Fewer round trips, and verifying the anchor statements off the main
+  can't speed this path up. Fewer round trips, and verifying those signatures off the main
   thread, can.
 - **Replay is reducer-bound.** Of 25.7 s busy, QuickJS takes 10.1 s and the fold's own JS 5.9 s.
   4.7 s of the 16.4 s inside `reduce` is `LogAuthorityView.grants(cut)`. Its cache is keyed by
@@ -762,8 +764,8 @@ same work earlier while the caller waits. A pool without workers runs the same p
 `reducer-pool-scheduling.test.ts` checks that a reader's peer ingest of the authority, 12 notes with
 one forged fact, and the votes with one forged vote comes out identical in four setups: no
 pool, in process, one worker and two workers. The comparison covers accepted, added and rejected
-facts, state, final commands and statuses. With workers, the session thread checks exactly the
-two forgeries (`mldsa65.verify` 2). Without workers, it checks every signature once.
+facts, state, final commands and statuses. With workers, the session thread checks only the
+two forgeries and the batches too small for a worker. Without workers, it checks every signature once.
 
 Not yet on the pool:
 - **Per-domain folds and pinned programs** as compute tasks (`chain` gives per-domain order).
@@ -872,7 +874,7 @@ times are noise; compare counts).
 | Same, warm open after the catch-up: ready | 1,006 / 1,357 ms | 658 / 731 ms |
 | Same, cold open: ready | 1,475 / 2,055 ms | 2,928 / 1,874 ms |
 
-Two runs each. Each run seeds its own page: the after runs held 77-83 anchor statements against 49-67, so
+Two runs each. Each run seeds its own page: the after runs held 77-83 anchor statements (before votes) against 49-67, so
 their cold opens verified and downloaded more. In the bench's cold open, the private `team` domain's program is
 still fetched by the session and the builtin hints at once. That double fetch predates this change and remains.
 
@@ -886,7 +888,7 @@ part. See [parallel folds](PARALLEL_FOLDS.md).
 A live service notice can carry a complete group of public facts from one
 domain, up to 48 KiB of encoded facts. A reader without mesh links checks them
 via the same path as public peer delivery. This is provisional. No cursor or
-settlement advances from the hint. Missing tags, anchors, reconnect and
+settlement advances from the hint. Missing tags, votes, reconnect and
 oversized groups use ordinary synchronization. Authority and private entries
 never ride along. Count socket traffic separately from HTTP body sizes.
 
@@ -1016,7 +1018,7 @@ are no separate checkpoints.
 | bytes | 2.5 MB | 0.1 MB |
 
 - The window is 10 minutes, a signer signs once a minute, and today's last checkpoint was made just before the next one was due (256 entries, or 64
-  statements). 140 entries are the window, 2 to 3 minutes until it is closed, and one more until the root is signed.
+  votes). 140 entries are the window, 2 to 3 minutes until it is closed, and one more until the root is signed.
 - **How long closing takes depends on the rounds.** With L voters that may lie, a window closes 2 (L + 1) rounds after its end, and each voter votes in each round. So for ten
   voters it is entries against votes:
 
@@ -1038,7 +1040,7 @@ are no separate checkpoints.
   Everything but the window itself is 0.5 to 4.5 minutes. A page that sets a shorter window gets its entries final that much sooner.
 
 - Sizes: an entry 218 bytes without its signature (public, one part, no input), a vote 270 and 51 for each listing, a signature 3,309, a key 1,952. Today an
-  entry has 5,495 and an empty statement 7,421 (m).
+  entry has 5,495 and an empty anchor statement, which a vote replaces, had 7,421 (m).
 - Folding costs more than checking: 4 to 16 ms an entry, 0.45 ms a signature (m). So the state at the root is shown first, and the entries are folded beside that.
 
 **The state itself**, notes page of Tendriller, a new device in CI (`bench-036-production`):

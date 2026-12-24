@@ -64,6 +64,7 @@ const refused = [
 const noLog = [
   { name: 'a key as text', bytes: bytes(changed('creator', ordinary.creator)) },
   { name: 'rules that are no hash', bytes: bytes(changed('rules', 'standard')) },
+  { name: 'a start that does not follow from its signers', bytes: bytes(changed('start', fill(7))) },
 ]
 const shownFrom = ({ seed, parts }: GenesisParts, name: string, id: string, as: string, holds: boolean, why: string) => {
   const { part, salt, place, way } = showGenesisPart({ seed, parts }, name)!
@@ -72,6 +73,7 @@ const shownFrom = ({ seed, parts }: GenesisParts, name: string, id: string, as: 
 const homeParts = decodeGenesis(hexToBytes(good[1]!.bytes))
 const shown = [
   shownFrom(homeParts, 'signers', home.logId, 'signers', true, 'who signs for the Home'),
+  shownFrom({ seed, parts }, 'start', ordinary.logId, 'start', true, 'the hash of its first lists'),
   shownFrom({ seed, parts }, 'domain/diary', ordinary.logId, 'domain/diary', true, 'one domain'),
   shownFrom({ seed, parts }, 'domain/diary', ordinary.logId, 'domain/notes', false, 'one domain as another'),
   shownFrom({ seed, parts }, 'signers', home.logId, 'signers', false, 'another log\'s signers'),

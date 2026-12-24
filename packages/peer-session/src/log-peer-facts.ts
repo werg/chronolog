@@ -20,13 +20,13 @@
  * anything uses them, and a wrong body is a violation.
  *
  * Checkpoints (docs/FINALITY.md, "Checkpoints from peers"): a device that holds nothing of a domain
- * asks a linked peer for the checkpoint it offers (`ckpt-want`); the peer answers with the signed
- * claim and where its bundle is (`ckpt`), then every content node the bundle's parts reach, in
+ * asks a linked peer for the checkpoint it offers (`ckpt-want`); the peer answers with the claim, the
+ * signers' votes for its root and where its bundle is (`ckpt`), then every content node the bundle's parts reach, in
  * slices (`ckpt-nodes`: a private domain's bundle as the ciphertext the service holds), or that it
  * offers none (`ckpt-none`). The asker stores each node only if it hashes to its name, reads the
  * bundle from its own store and installs it through the same checks as one from the service
- * (`LogSession.installCheckpoints`): the claim's signature, its cut inside the authority's final
- * prefix, the claimer an owner or admin there, and the bundle hashing to the claimed root. A peer
+ * (`LogSession.installCheckpoints`): votes for its root by enough of
+ * those who sign the log's states, and the bundle hashing to it. A peer
  * is asked only for a domain both may read, and serves only a checkpoint it installed or published.
  *
  * Entries of a public domain can come with cached nodes they declare and immediate children. The receiver checks the
@@ -42,7 +42,7 @@
  * Nothing from a peer is trusted: entries need their author's signature, those of private domains travel
  * only sealed and are opened with the group's key, votes need their
  * voter's signature and chain. A member sends a domain only to a peer the log lets read it (a
- * private domain only to holders of its key group). Finality comes from the votes of the
+ * private domain only to holders of its key group), or that votes on it: a voter without the key lists the sealed copies. Finality comes from the votes of the
  * domain's signers (docs/FINALITY.md), wherever they travel.
  *
  * Wire: each message is CBOR binary (`encodeKernelCbor`), `{ t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
@@ -406,9 +406,9 @@ export interface PeerFactStats {
 export interface PeerFactLinkOptions {
   readonly session: LogSession
   readonly lane: Pick<PeerFrameLane, 'send' | 'frames'>
-  /** Whether the peer may be sent this domain (a private domain only to holders of its key group). */
+  /** Whether the peer may be sent this domain: a private one only if it holds the group's key, or votes on what it can't open. */
   readonly peerMayRead: (domain: string) => boolean
-  /** Whether this device reads the domain (a private one: it holds the group's key). */
+  /** Whether this device takes the domain: it reads it (a private one: it holds the group's key), or votes on it. */
   readonly selfReads: (domain: string) => boolean
   /** The lower key of the pair starts each reconciliation. */
   readonly initiator: boolean
@@ -1494,7 +1494,7 @@ export async function reconcilePeerSessions(a: LogSession, b: LogSession, option
   const signal = options.signal === undefined ? stop.signal : AbortSignal.any([stop.signal, options.signal])
   const reads = (session: LogSession) => (domain: string) => {
     const spec = session.peerDomain(domain)
-    return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null)
+    return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null || session.votesOnDomain(domain))
   }
   const shows = (from: LogSession, to: LogSession) => (domain: string) => reads(to)(domain) && (domain !== AUTHORITY_DOMAIN || from.showsRightsTo(to.identity.id))
   // A link that one of them cut brought only a part

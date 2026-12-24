@@ -2,9 +2,9 @@
  * A log's genesis as a session works with it (`DomainLogGenesis`) and as the parts its id is made of (`genesisId`,
  * docs/ENTRY_FORMAT.md, section 2). The parts are its one form in a store, a fact or a proof (`genesisBytes`).
  */
-import { bytesToHex, compareBytes, hexToBytes, utf8 } from '@chronolog/canonical'
-import { decodeGenesis, encodeGenesis, genesisId, GENESIS_PARTS, GenesisError, type GenesisParts } from '@chronolog/kernel'
-import type { GenesisSigners } from './authority-signers.js'
+import { bytesToHex, compareBytes, hexToBytes, isPrincipalId, utf8 } from '@chronolog/canonical'
+import { decodeGenesis, encodeGenesis, genesisId, GENESIS_PARTS, GenesisError, showGenesisPart, type GenesisParts, type ShownPart } from '@chronolog/kernel'
+import { startHash, type GenesisSigners } from './authority-signers.js'
 import type { AnchorBinding, DomainLogGenesis, DomainRecord, ForkOriginMetadata } from './log-session-types.js'
 
 const HEX = /^(?:[0-9a-f]{2}){32,}$/u, REF = 'cas:sha256-'
@@ -35,7 +35,18 @@ const refBytes = (ref: string): Uint8Array => {
   return hash
 }
 
+/** `startHash` of a genesis: asked for with every id and every copy of it, which share their records. */
+const starts = new WeakMap<GenesisSigners, { readonly creator: string; readonly finality: unknown; readonly domains: unknown; readonly hash: string }>()
+function startOf({ creator, signers, authorityFinality: finality, domains }: Omit<DomainLogGenesis, 'logId'>): string {
+  const known = starts.get(signers)
+  if (known !== undefined && known.creator === creator && known.finality === finality && known.domains === domains) return known.hash
+  const hash = startHash({ creator, signers, domains: [{ domain: 'authority', finality }, ...domains] })
+  starts.set(signers, { creator, finality, domains, hash })
+  return hash
+}
+
 function partsOf(genesis: Omit<DomainLogGenesis, 'logId'>): GenesisParts {
+  if (!isPrincipalId(genesis.creator)) throw new GenesisError('the creator is named by the id of their key')
   const { proofs, helpers, ...signers } = genesis.signers
   const values: Record<typeof GENESIS_PARTS[number], unknown> = {
     creator: genesis.creator,
@@ -45,6 +56,7 @@ function partsOf(genesis: Omit<DomainLogGenesis, 'logId'>): GenesisParts {
     roles: refBytes(genesis.roles),
     grants: genesis.grants,
     signers: { ...signers, proofs: pairs(proofs), helpers: helpers === null ? null : { ...helpers, weights: pairs(helpers.weights) } },
+    start: startOf(genesis),
     finality: genesis.authorityFinality,
     signals: genesis.signals,
     issuers: genesis.trustedIssuers,
@@ -75,6 +87,9 @@ export function isGenesisOf(genesis: DomainLogGenesis, logId: string): boolean {
     return false
   }
 }
+
+/** One part of it, for somebody who gets no others. */
+export const showGenesis = (genesis: Omit<DomainLogGenesis, 'logId'>, name: string): ShownPart => showGenesisPart(partsOf(genesis), name)!
 
 /** The genesis as it is stored and sent. */
 export const genesisBytes = (genesis: Omit<DomainLogGenesis, 'logId'>): Uint8Array => encodeGenesis(partsOf(genesis))

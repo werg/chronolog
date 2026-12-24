@@ -96,7 +96,8 @@ export class LogEntrance {
       { relation: 'wrap_key' as const, wrapKeyHex: bytesToHex(identity.wrapPublicKey) },
       // then a secret for its seat, which counts where its person has none yet, so that they can show
       // rights without a name from their first minute, and, last, the name its person confirmed, so the others know it by name from its first fact
-      { relation: 'seat_secret' as const, ...await seat.make() },
+      // A key that only works for its person has no seat, and gives them no secret
+      ...('attestation' in how && how.attestation?.limit !== undefined ? [] : [{ relation: 'seat_secret' as const, ...await seat.make() }]),
       ...(how.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: how.displayName }] : []),
     ]
     let entry!: GivenEntry

@@ -119,71 +119,41 @@ describe('what a key signs, place by place', () => {
     for (const n of [5, 6]) await expect(next.sign(batch(n, 'main', a), never)).rejects.toThrow('CONSENSUS_PLACE_PASSED')
     // What the log shows of the old step is compared all the same
     await next.settled(batch(5, 'main', a), ref(12))
-    await expect(next.settled(batch(5, 'main', a), ref(99))).rejects.toThrow('CONSENSUS_SIGNED_ELSEWHERE')
-    await expect(next.settled(batch(6, 'main', a), ref(14))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
-    await expect(next.settled(batch(1, 'main', c), ref(15))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
     // The log went over to another step in the place of the first, and so back in number
     await next.sign(batch(3, 'main', c), () => signed(16))
     await expect(next.sign(batch(5, 'main', b), never)).rejects.toThrow('CONSENSUS_PLACE_PASSED')
     expect(await next.last('main', 'batch')).toMatchObject({ step: c, n: 3 })
+    await expect(next.settled(batch(5, 'main', a), ref(99))).rejects.toThrow('CONSENSUS_SIGNED_ELSEWHERE')
+    await expect(next.settled(batch(6, 'main', a), ref(14))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
+    await expect(next.settled(batch(1, 'main', { number: 3, hash: ref(94) }), ref(15))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
   })
 
-  it('goes past what it knows only for whoever opened it with that, and only that time', async () => {
-    const store = new MemoryBytesStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(6), signer, owner: 'a' }
-    const journal = await ProtocolStepJournal.open({ ...options, create: true, fromLog: true })
-    await journal.settled(batch(7), ref(31))
-    expect(await journal.last('main', 'batch')).toEqual({ step: NO_STEP, n: 7, id: ref(31), bytes: null, settled: true })
-    // What another process sent there is not here to be sent again, nor signed anew
-    await expect(journal.sign(batch(7), never)).rejects.toThrow('CONSENSUS_PLACE_PASSED')
-    expect(journal.takesFromLog('main', 'batch')).toBe(true)
-    await journal.sign(batch(8), () => signed(32))
-    // Nor under another step that the log shows
-    const [first, second] = [{ number: 1, hash: ref(91) }, { number: 2, hash: ref(92) }]
-    for (const [step, n] of [[first, 4], [second, 2], [first, 5]] as const) await journal.settled(batch(n, 'third', step), ref(40 + n))
-    expect([await journal.lastUnder('third', first), await journal.lastUnder('third', second)]).toMatchObject([{ n: 5, id: ref(45) }, { n: 2, id: ref(42) }])
-    // From here on it knows itself, so more than that comes from a copy that is running elsewhere
-    expect([journal.takesFromLog('main', 'batch'), journal.takesFromLog('other', 'batch')]).toEqual([false, true])
-    await expect(journal.settled(batch(9), ref(33))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
-    const next = await ProtocolStepJournal.open({ ...options })
-    await next.settled(batch(8), ref(32))
-    await expect(next.settled(batch(9), ref(33))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
-  })
-
-  it('says that it was lost to whoever asks, and then signs no batch unless the log is said to hold all', async () => {
+  it('signs nothing new once the log shows more than it knows, in any domain and after every start', async () => {
     const store = new MemoryBytesStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(9), signer, owner: 'a' }
-    const journal = await ProtocolStepJournal.open({ ...options, create: 'lost' }), number = journal.lost
-    expect(number).toMatch(/^[0-9a-f]{64}$/u)
-    await expect(journal.sign(batch(1), never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
-    // An entry may go out: it is what shows the others where the loss was
-    expect(await journal.sign({ domain: 'main', kind: 'entry', n: 0 }, () => signed(81))).toEqual(signed(81))
-    const next = await ProtocolStepJournal.open({ ...options, fromLog: true })
-    expect(next.lost).toBe(number)
-    await next.sign(batch(1), () => signed(82))
-    await next.settled(batch(1), ref(82))
-    // Found to be an old copy afterwards, it stops: what it was told at the start was wrong
-    await next.lose()
-    await expect(next.sign(batch(2), never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
-    const third = await ProtocolStepJournal.open({ ...options, fromLog: true })
-    expect(await third.sign(batch(2), () => signed(83))).toEqual(signed(83))
-    await third.settled(batch(2), ref(83))
-    // From there on it knows what it signed there, but not in another domain
-    const last = await ProtocolStepJournal.open(options)
-    expect(await last.sign(batch(3), () => signed(84))).toEqual(signed(84))
-    await expect(last.sign(batch(1, 'other'), never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
-    // What is written goes out again after a loss, and nothing after it
-    await last.lose()
-    expect(last.lost).not.toBe(number)
-    expect(await last.sign(batch(3), never)).toEqual(signed(84))
-    await last.settled(batch(3), ref(84))
-    await expect(last.sign(batch(4), never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
+    const journal = await ProtocolStepJournal.open({ ...options, create: true })
+    await journal.sign(batch(1), () => signed(82))
+    await journal.settled(batch(1), ref(82))
+    await journal.sign(batch(2), () => signed(83))
+    expect(journal.lost).toBe(false)
+    // The key signed there before, and that journal is gone
+    await expect(journal.settled(batch(7, 'other'), ref(31))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
+    for (const open of [() => Promise.resolve(journal), () => ProtocolStepJournal.open(options)]) {
+      const opened = await open()
+      expect(opened.lost).toBe(true)
+      for (const place of [batch(8, 'other'), batch(1, 'third'), { domain: 'main', kind: 'entry', n: 0 } as const]) await expect(opened.sign(place, never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
+      // What is written may go out again
+      expect(await opened.sign(batch(2), never)).toEqual(signed(83))
+      await opened.settled(batch(2), ref(83))
+      await expect(opened.sign(batch(3), never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
+    }
   })
 
   it('is the journal of one key in one log', async () => {
     const [mine, other] = (await testSigningKeys(2)).map(k => bytesToHex(k.publicKey())), options = { store: new MemoryBytesStore(), logId: ref(10), signer: mine!, owner: 'a' }
     const journal = await ProtocolStepJournal.open({ ...options, create: true })
     expect([journal.isOf(ref(10), mine!), journal.isOf(ref(11), mine!), journal.isOf(ref(10), other!)]).toEqual([true, false, false])
-    expect(journal.lost).toBeNull()
-    await expect(ProtocolStepJournal.open({ ...options, create: 'lost' })).rejects.toThrow('CONSENSUS_SAFETY_STATE_EXISTS')
+    expect(journal.lost).toBe(false)
+    await expect(ProtocolStepJournal.open({ ...options, create: true })).rejects.toThrow('CONSENSUS_SAFETY_STATE_EXISTS')
   })
 
   it('keeps domains and kinds apart, and asks at one place only once at a time', async () => {

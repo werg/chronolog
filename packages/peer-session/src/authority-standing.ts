@@ -5,9 +5,10 @@
  */
 import { accountSubject, ANYONE, PAGE, SIGNED_IN, subjectsOf, type Signers, type SignersAsk } from '@chronolog/authority'
 import type { PrincipalId } from '@chronolog/canonical'
+import { workerOf } from './authority-members.js'
 import {
   approvalByProposal, authorityStateOf, capable, deviceSubjectOf, groupAdmits, isBannedSigner, recoveryShareCount,
-  type AuthorityGenesis, type AuthorityRegisters, type GrantRegister, type SealedRecoveryShare,
+  type AuthorityGenesis, type AuthorityRegisters, type GrantRegister, type SealedRecoveryShare, type WorksFor,
 } from './datalog-authority.js'
 
 export interface LogStanding {
@@ -19,6 +20,8 @@ export interface LogStanding {
   readonly banned: boolean
   /** The account the log has for it. */
   readonly accountId: string | null
+  /** The person it works for, and the page it is for, if it is no device of anybody's: it never has more than they do. */
+  readonly worksFor: Pick<WorksFor, 'person' | 'page'> | null
   /** What was granted to it, its account or a group it is in. */
   readonly grants: readonly Pick<GrantRegister, 'role' | 'target' | 'untilMs'>[]
   /** The current epoch of each key group it holds. */
@@ -77,13 +80,14 @@ export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, 
   mine.delete(ANYONE)
   mine.delete(SIGNED_IN)
   const approval = approvalByProposal(genesis, regs, who), g = regs.guardians, guard = g?.guardians.find(x => x.principalHex === who)
-  const accountId = regs.accountOf(who) ?? waits?.accountId ?? null
+  const accountId = regs.accountOf(who) ?? waits?.accountId ?? null, worker = workerOf(regs, who)
   return {
     reads: capable(genesis, regs, who, 'read', PAGE, nowMs),
     waits: waits !== undefined,
     removed: regs.revoked.has(who),
     banned: isBannedSigner(regs, who) || (accountId !== null && regs.banned.has(accountSubject(accountId))),
     accountId,
+    worksFor: worker === undefined ? null : { ...(worker.person !== undefined ? { person: worker.person } : {}), ...(worker.page !== undefined ? { page: worker.page } : {}) },
     grants: [...regs.grants.values()].filter(x => mine.has(x.subject)).map(({ role, target, untilMs }) => ({ role, target, ...(untilMs !== undefined ? { untilMs } : {}) })),
     epochs: Object.fromEntries([...regs.groups].filter(([group]) => groupAdmits(genesis, regs, group, who, nowMs))
       .map(([group, { currentEpoch }]) => [group, currentEpoch])),

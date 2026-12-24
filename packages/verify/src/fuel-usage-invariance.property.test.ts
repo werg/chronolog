@@ -239,7 +239,7 @@ describe('fuel usage is a function of the call alone', () => {
           authorityGrants: () => undefined, declaredCapabilities: () => undefined,
           foldHeads: () => undefined,
           factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: `cmd${i}` },
-          effectiveTimeMs: 1_000 + i, updates: [{ topic: 'w', command: 'w', input: payload }], updateIndex: 0, content: [],
+          effectiveTimeMs: 1_000 + i, updates: [{ topic: 'w', command: 'w', input: payload }], updateIndex: 0, content: [], shown: [],
         } as unknown as FoldContext
         let outcome: unknown
         try {

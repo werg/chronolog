@@ -1,0 +1,411 @@
+/**
+ * What an entry shows of another log (docs/SHOWN.md): whose word its root is, what a domain keeps of a source it goes by, and what stands at the rows.
+ *
+ *     the source's last step the reader has seen  →  the steps since  →  votes under the last one  →  the root  →  the rows
+ *
+ * All of it follows from the entry and the source's record, and from nothing that only this device has: everybody comes to the same.
+ */
+import { firstListsHash, goesOver, isListSettings, isSignerKey, isSignerList, isSignersNow, listHeadHash, MAX_WEIGHT, memberDigest, membersRoot, signerListHash, signersNowHash, stepHash, type OwnerKeys, type Signer, type SignerList, type SignersNow } from '@chronolog/authority/signers'
+import { bytesToHex, equalBytes, hexToBytes, HostFaultError, NO_STEP, sameStep, type Path, type StepName } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, keysBeside, onceMark, readHeadAndSeal, readShown, sealValues, shownGenesisValue, type EntryPart, type Given, type HeldRoot, type KeyOf, type ShownPart, type ShownRows, type SourceOf, type TakenRow, type WholeKey } from '@chronolog/kernel'
+import { checkAll, type Answer } from './check.js'
+import { checkRoot, PathError, rootsList, walkSteps, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
+
+// What a domain keeps of a source
+
+/** What a domain says of a source it goes by, by whoever may bind there. */
+export interface SourceRule {
+  readonly of: readonly [log: string, domain: string]
+  /** Where the paths that count begin. */
+  readonly at: readonly Path[]
+  /** Beside what the source's own list takes: more than this part of all it counts, or with `who` more than this part of those. */
+  readonly need: readonly [n: number, d: number] | null
+  /** Null; or the ids of those who have to be among the signers: one of them, or as many as `need` says. */
+  readonly who: readonly string[] | null
+  /** How much weight a sample of the votes may be wrong about; null: every vote that counts is shown. There are no samples yet. */
+  readonly sample: null
+  /** How much older than the newest root an answer may be (ms). */
+  readonly old: number | null
+  /** How old the newest root may be against an entry's date (ms). */
+  readonly age: number | null
+  /** What happens when a stronger step takes the place of one that was seen here. */
+  readonly stronger: 'follow' | 'stop'
+  /** The step to go on from; null: the source's genesis. */
+  readonly from: StepName | null
+}
+/** Why a source counts for nothing until its rule is said anew: two roots for one time, or a step that took the place of one that was seen. */
+export type SourceEnd = { readonly split: readonly [string, string] } | { readonly step: StepName }
+/** A step of a source as it was seen here. */
+export interface SeenStep extends StepName {
+  /** The keys behind it, when it was made, and how long one with more behind it can take its place: 0 if none can. Null where the record begins: nobody goes back over that. */
+  readonly made: { readonly keys: OwnerKeys; readonly at: number; readonly waitMs: number } | null
+}
+export interface SourceRecord {
+  readonly rule: SourceRule
+  /** The steps it went through here, the last one last. */
+  readonly steps: readonly SeenStep[]
+  /** The newest first. */
+  readonly roots: readonly HeldRoot[]
+  readonly ended: SourceEnd | null
+}
+export const MAX_HELD_ROOTS = 16
+/** A record keeps so many steps, so that a word under one of them still counts while the source goes on. */
+export const MAX_HELD_STEPS = 16
+
+export const firstRecord = (rule: SourceRule): SourceRecord => ({ rule, steps: [{ ...rule.from ?? NO_STEP, made: null }], roots: [], ended: null })
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v) && !(v instanceof Uint8Array)
+const isMs = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0
+
+/** What an entry says of a source, `["say/n", "source", value]`: its name and its rule, with every hash as bytes. */
+export const sourceValue = (name: string, { of: [log, domain], who, from, ...rule }: SourceRule): Readonly<Record<string, unknown>> =>
+  ({ name, ...rule, of: [hexToBytes(log), domain], who: who === null ? null : who.map(hexToBytes), from: from === null ? null : { number: from.number, hash: hexToBytes(from.hash) } })
+
+/** The same read back, if it can be a rule. */
+export function readSourceRule(v: unknown): { readonly name: string; readonly rule: SourceRule } | null {
+  if (!isRecord(v) || Object.keys(v).sort().join() !== 'age,at,from,name,need,of,old,sample,stronger,who') return null
+  const { name, of, at, who, need, sample, old, age, stronger, from } = v
+  if (typeof name !== 'string' || !SOURCE_NAME.test(name) || !Array.isArray(of) || of.length !== 2 || !isHash(of[0]) || typeof of[1] !== 'string' || of[1].length === 0) return null
+  if (!Array.isArray(at) || at.length === 0 || at.length > 64 || !at.every(isPath)) return null
+  if (who !== null && !(Array.isArray(who) && who.length > 0 && who.length <= 256 && who.every(isHash))) return null
+  if (need !== null && !(Array.isArray(need) && need.length === 2 && need.every(n => isMs(n) && n < 2 ** 20) && need[0] < need[1])) return null
+  if (from !== null && !(isRecord(from) && Object.keys(from).length === 2 && isMs(from['number']) && isHash(from['hash']))) return null
+  if (sample !== null || ![old, age].every(ms => ms === null || isMs(ms)) || (stronger !== 'follow' && stronger !== 'stop')) return null
+  const ids = who === null ? null : (who as readonly Uint8Array[]).map(bytesToHex), step = from as { number: number; hash: Uint8Array } | null
+  if (ids !== null && new Set(ids).size !== ids.length) return null
+  return { name, rule: { of: [bytesToHex(of[0]), of[1]], at, need: need as SourceRule['need'], who: ids, sample, old: old as number | null, age: age as number | null, stronger, from: step === null ? null : { number: step.number, hash: bytesToHex(step.hash) } } }
+}
+const isHash = (v: unknown): v is Uint8Array => v instanceof Uint8Array && v.length === 32
+/** Part of a topic's name. */
+const SOURCE_NAME = /^[A-Za-z0-9._-]{1,64}$/u
+
+// Whose word a root is
+
+export type ShownErrorCode = 'shown:form' | 'shown:kind' | 'shown:word' | 'shown:proof' | 'shown:source' | 'shown:path' | 'shown:step' | 'shown:few' | 'shown:old' | 'shown:ended' | 'shown:root' | 'shown:taken'
+/** Why an entry that shows this is refused. */
+export class ShownError extends Error {
+  constructor(readonly code: ShownErrorCode, readonly reason: string) { super(`${code}: ${reason}`); this.name = 'ShownError' }
+}
+/** A key that isn't here: nobody can judge the entry yet, and nobody refuses it. */
+export class ShownKeyMissing extends Error {
+  constructor(readonly by: Uint8Array) { super(`SHOWN_KEY_MISSING: ${bytesToHex(by)}`) }
+}
+
+/** A word that was checked, apart from any record. */
+export interface Word {
+  /** The step it starts from and all after it, one by one. Begins with `NO_STEP` only if that is the genesis of this log. */
+  readonly through: readonly SeenStep[]
+  readonly root: string
+  readonly throughMs: number
+  readonly authorityMs: number
+  /** Who signed. */
+  readonly by: readonly string[]
+  /** So much is shown at least to have signed, by those `by`; what the list takes; and what all on it count for. */
+  readonly weight: number
+  readonly need: number
+  readonly total: number
+}
+
+/** An entry shown in parts, as it stands in a word. */
+export const shownValues = ({ head, parts, seal, sealing }: ShownEntry): readonly unknown[] =>
+  [headValues(head), parts.map(p => [p.part, p.salt, p.place, p.way]), sealValues({ ...seal, signatures: seal.signatures.slice(0, 1) }), sealing ?? null]
+const stepValues = ({ ask, words, kinds }: ShownStep): readonly unknown[] => [shownValues(ask), words.map(shownValues), Object.keys(kinds).sort().map(key => [key, kinds[key]])]
+
+/** Where a word starts: after a step, by what its hash was made of, or at the genesis, by its part `start`. */
+export type WordStart = { readonly number: number; readonly before: string; readonly changes: string } | { readonly genesis: ShownPart }
+
+/** A list with those of its signers that `ids` names, all of them if it is null, and the digests that lead from them to its root. */
+export function listValues(list: SignerList, ids: ReadonlySet<string> | null): readonly unknown[] {
+  const { rules, settings, need, least, liars, total } = list, all = Object.entries(list.signers).sort(([a], [b]) => (a < b ? -1 : 1))
+  const shown = all.flatMap(([id, signer], i) => ids === null || ids.has(id) ? [{ i, id, signer }] : []), beside: Uint8Array[] = []
+  const digest = (from: number, to: number): Uint8Array => membersRoot(from, to, (a, b) => b - a === 1 ? memberDigest(...all[a]!) : null)
+  if (all.length > 0) membersRoot(0, all.length, (from, to) => {
+    if (shown.some(({ i }) => i >= from && i < to)) return to - from === 1 ? NONE : null
+    beside.push(digest(from, to))
+    return NONE
+  })
+  return [rules, settings, need, least, liars, total, all.length, shown.map(({ i, id, signer: { weight, until, since } }) => [i, hexToBytes(id), weight, until, since]), beside]
+}
+const NONE = new Uint8Array(32)
+
+/** The word for a root. With `steps` it shows whole lists, since the rule by which one follows from another looks at everybody; else those who signed, on the list that counts. */
+export function wordValues(start: WordStart, { signers, lists }: Pick<LogSigners, 'signers' | 'lists'>, domain: string, steps: readonly ShownStep[], votes: readonly ShownEntry[]): readonly unknown[] {
+  const { step: _step, former: _former, ...now } = signers, counts = rootsList(lists, domain), whole = steps.length > 0, by = new Set(votes.map(v => bytesToHex(v.head.by)))
+  const from = [whole ? now : signersNowHash(now), [...lists].sort(([a], [b]) => (a < b ? -1 : 1)).map(([purpose, list]) => [purpose, whole ? listValues(list, null) : purpose === counts ? listValues(list, by) : signerListHash(list)])]
+  return [
+    'genesis' in start ? ['genesis', ...from, [start.genesis.part, start.genesis.salt, start.genesis.place, start.genesis.way]] : ['step', ...from, start.number, start.before, start.changes],
+    steps.map(stepValues), ['votes', ...votes.map(shownValues)],
+  ]
+}
+
+const no = (reason: string) => new ShownError('shown:word', reason)
+const listOf = (v: unknown, size: number, what: string): readonly unknown[] => { if (!Array.isArray(v) || v.length !== size) throw no(what); return v as unknown[] }
+const bytesOf = (v: unknown, size: number): v is Uint8Array => v instanceof Uint8Array && v.length === size
+
+function partOf(v: unknown): ShownPart {
+  const [part, salt, place, way] = listOf(v, 4, 'a shown part has its salt, its place and its way')
+  if (!Array.isArray(part) || typeof part[0] !== 'string' || !bytesOf(salt, 32) || !isMs(place) || !Array.isArray(way) || !way.every(d => bytesOf(d, 32))) throw no('a shown part is wrong')
+  return { part: part as unknown as EntryPart, salt, place, way }
+}
+function shownOf(v: unknown): ShownEntry {
+  const [head, parts, seal, sealing] = listOf(v, 4, 'an entry in parts has its head, the parts, its seal and its sealing')
+  if (!Array.isArray(parts) || parts.length === 0 || parts.length > 4 || !(sealing === null || bytesOf(sealing, 32))) throw no('an entry in parts is wrong')
+  let read: ReturnType<typeof readHeadAndSeal>
+  try { read = readHeadAndSeal(head, seal) } catch { throw no('its head or its seal is wrong') }
+  // Only its author's word is asked for
+  if (read.seal.signatures.length !== 1) throw no('an entry in parts has its author\'s signature alone')
+  return { ...read, parts: parts.map(partOf), ...(sealing === null ? {} : { sealing }) }
+}
+/** A vote shows the step it stands under and its root, and nothing else that would have to be judged. */
+function voteOf(v: unknown): ShownEntry {
+  const vote = shownOf(v)
+  if (vote.parts.length !== 2 || !['under', 'root'].every(name => vote.parts.some(p => p.part[0] === name))) throw no('a vote shows its step and its root')
+  return vote
+}
+function stepOf(v: unknown): ShownStep {
+  const [ask, words, kinds] = listOf(v, 3, 'a step has who asked, the words and the kinds')
+  if (!Array.isArray(words) || !Array.isArray(kinds) || kinds.length > 256) throw no('a step is wrong')
+  const known: [string, 'device' | 'keyring'][] = kinds.map(kind => {
+    const [key, as] = listOf(kind, 2, 'a kind has its key')
+    if (!isSignerKey(key) || (as !== 'device' && as !== 'keyring')) throw no('a kind is wrong')
+    return [key, as]
+  })
+  return { ask: shownOf(ask), words: words.map(shownOf), kinds: Object.fromEntries(known) }
+}
+
+/** A list as it is shown, with only those signers that are, and its hash. */
+function listOfValues(v: unknown): { readonly list: SignerList; readonly hash: string; readonly whole: boolean } {
+  const [rules, settings, need, least, liars, total, count, members, beside] = listOf(v, 9, 'a list has its settings, what they come to, and signers')
+  if (typeof rules !== 'string' || !isListSettings(settings) || ![need, least, liars, total, count].every(isMs) || !Array.isArray(members) || !Array.isArray(beside) || members.length > 256) throw no('a list is wrong')
+  const head = { rules, settings, need: need as number, least: least as number, liars: liars as number, total: total as number, count: count as number }
+  const shown = new Map<number, [string, Signer]>(), signers: Record<string, Signer> = {}
+  let last = -1, id = ''
+  for (const member of members as unknown[]) {
+    const [i, key, weight, until, since] = listOf(member, 5, 'a signer has its place, its id, weight, end and step')
+    if (!isMs(i) || i <= last || i >= head.count || !bytesOf(key, 32) || ![weight, until, since].every(isMs) || (weight as number) > MAX_WEIGHT || bytesToHex(key) <= id) throw no('a signer is wrong')
+    last = i
+    id = bytesToHex(key)
+    signers[id] = { weight: weight as number, until: until as number, since: since as number }
+    shown.set(i, [id, signers[id]!])
+  }
+  let at = 0
+  const root = head.count === 0 ? NONE : membersRoot(0, head.count, (from, to) => {
+    if ([...shown.keys()].some(i => i >= from && i < to)) return to - from === 1 ? memberDigest(...shown.get(from)!) : null
+    const digest: unknown = beside[at++]
+    if (!bytesOf(digest, 32)) throw no('the way to a list\'s root is not shown')
+    return digest
+  })
+  if (at !== beside.length) throw no('digests that lead nowhere')
+  const { count: _, ...rest } = head
+  return { list: { ...rest, signers }, hash: listHeadHash(head, root), whole: shown.size === head.count }
+}
+
+/** Who signs at the step that a word starts from. */
+function startOf([log, domain]: SourceOf, v: unknown, walks: boolean): LogSigners {
+  if (!Array.isArray(v) || v.length < 4) throw no('it starts from a step or the genesis')
+  const [kind, now, lists, ...link] = v as unknown[]
+  if (!Array.isArray(lists) || lists.length > 1024) throw no('its start is wrong')
+  const shown = new Map<string, SignerList>(), hashes: Record<string, string> = {}
+  if (isSignerKey(now) ? walks : !isSignersNow(now)) throw no('who signs there is wrong')
+  hashes[''] = isSignerKey(now) ? now : signersNowHash(now as SignersNow)
+  for (const item of lists as unknown[]) {
+    const [purpose, value] = listOf(item, 2, 'a list has its purpose')
+    if (typeof purpose !== 'string' || purpose === '' || Object.hasOwn(hashes, purpose)) throw no('a list has its purpose')
+    if (isSignerKey(value)) {
+      if (walks) throw no('a step takes the whole lists before it')
+      hashes[purpose] = value
+      continue
+    }
+    const { list, hash, whole } = listOfValues(value)
+    if (walks && !(whole && isSignerList(list))) throw no('a step takes the whole lists before it')
+    hashes[purpose] = hash
+    shown.set(purpose, list)
+  }
+  const counts = rootsList({ has: purpose => Object.hasOwn(hashes, purpose) }, domain)
+  if (!shown.has(counts)) throw no(`it does not show the list ${counts}`)
+  let step: StepName
+  if (kind === 'genesis') {
+    // The log's id covers it, so nobody else could have begun this log
+    const begun = shownGenesisValue(log, partOf(listOf(link, 1, 'the genesis is shown by one part')[0]), 'start')
+    if (!bytesOf(begun, 32) || bytesToHex(begun) !== firstListsHash(hashes)) throw no('the log did not begin with these signers')
+    step = NO_STEP
+  } else if (kind === 'step') {
+    const [number, before, changes] = listOf(link, 3, 'a step goes by its number, the one before it and its changes')
+    if (!isMs(number) || number === 0 || !isSignerKey(before) || !isSignerKey(changes)) throw no('a step goes by its number, the one before it and its changes')
+    step = { number, hash: stepHash(bytesToHex(log), number, before, { changes, lists: hashes }) }
+  } else throw new ShownError('shown:kind', 'this version knows no such start')
+  const all: SignersNow = isSignerKey(now) ? NOBODY : now as SignersNow
+  return { log: bytesToHex(log), signers: { step: { ...step, keys: { passkey: false, code: false, half: false } }, former: [], ...all }, lists: shown, before: new Map() }
+}
+const NOBODY: SignersNow = { devices: {}, proofs: {}, helpers: null, by: [], waitMs: 0, need: null }
+
+/** Whose word `root` is, from the entry alone: what a device found out about these bytes once, holds for good. */
+export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknown, keyOf: KeyOf): Word {
+  const [start, steps, votes] = listOf(word, 3, 'it has where it starts, the steps and the votes')
+  if (!Array.isArray(steps) || !Array.isArray(votes)) throw no('it has where it starts, the steps and the votes')
+  if (votes[0] !== 'votes') throw new ShownError('shown:kind', 'this version reads votes shown one by one')
+  const from = startOf([log, domain], start, steps.length > 0), key: KeyOf = by => { const known = keyOf(by); if (known === null) throw new ShownKeyMissing(by as Uint8Array); return known }
+  const through: SeenStep[] = [{ ...plainStep(from.signers.step), made: null }]
+  try {
+    let last = from
+    for (const step of steps as unknown[]) {
+      const read = stepOf(step), { signers: before } = last
+      last = walkSteps(last, [read], key)
+      const { signers: { step: { number, hash, keys } } } = last
+      if (number !== before.step.number + 1) throw no('its steps do not follow one another')
+      through.push({ number, hash, made: { keys, at: (read.words.at(-1) ?? read.ask).head.at!, waitMs: before.need !== null || (keys.passkey && keys.code) ? 0 : before.waitMs } })
+    }
+    const { root: signed, signedBy, asOf } = checkRoot(last, domain, votes.slice(1).map(voteOf), key)
+    if (!equalBytes(signed, root)) throw no('its votes are for another root')
+    return { through, root: bytesToHex(root), ...asOf, by: Object.keys(signedBy.keys), weight: signedBy.weight, need: signedBy.need, total: signedBy.all }
+  } catch (error) {
+    if (error instanceof PathError) throw no(error.message)
+    throw error
+  }
+}
+const plainStep = ({ number, hash }: StepName): StepName => ({ number, hash })
+
+/** Whether a word is enough for a rule. That it is enough for the source's own list, `checkRoot` has seen. */
+function assertEnough({ by, weight, total }: Word, { who, need }: Pick<SourceRule, 'who' | 'need'>): void {
+  const [signed, of] = who === null ? [weight, total] : [who.filter(id => by.includes(id)).length, who.length], [n, d] = need ?? [0, 1]
+  if (BigInt(signed) * BigInt(d) <= BigInt(n) * BigInt(of)) throw new ShownError('shown:few', `${signed} of ${of} signed, and it takes more than ${n}/${d}`)
+}
+
+/**
+ * The steps a record has after a word that goes through these, and those that fell away: a step after one that is held takes the place of what came after that one here,
+ * where the source's own rule lets it. So nobody has to show the one that fell. Null: the word leads to no step that could follow those here.
+ */
+function goOn(held: readonly SeenStep[], through: readonly SeenStep[]): { readonly steps: readonly SeenStep[]; readonly fell: readonly SeenStep[] } | null {
+  const met = through.findLastIndex(step => held.some(h => sameStep(h, step))), at = held.findIndex(h => met >= 0 && sameStep(h, through[met]!))
+  if (at < 0) return null
+  const [next, over] = [through[met + 1], held[at + 1]]
+  if (next === undefined) return { steps: held, fell: [] }
+  if (over !== undefined) {
+    if (over.made === null || next.made === null || next.made.at < over.made.at || !goesOver(over.made.keys, next.made.at - over.made.at, next.made.keys, over.made)) return null
+  }
+  return { steps: [...held.slice(0, at + 1), ...through.slice(met + 1)].slice(-MAX_HELD_STEPS), fell: held.slice(at + 1) }
+}
+
+/** What a word makes of a record, and the root it was brought for. The record is the same object if nothing changed. */
+export function takeWord(record: SourceRecord, word: Word): { readonly record: SourceRecord; readonly held: HeldRoot } {
+  const { rule, ended } = record
+  if (ended !== null) throw new ShownError('shown:ended', 'this source counts for nothing until its rule is said anew')
+  assertEnough(word, rule)
+  const on = goOn(record.steps, word.through), step = plainStep(word.through.at(-1)!)
+  if (on === null) throw new ShownError('shown:step', 'it leads to no step that could follow those seen here')
+  const { root, throughMs, authorityMs, weight } = word, held: HeldRoot = { root, throughMs, authorityMs, step, weight }
+  if (on.fell.length > 0 && rule.stronger === 'stop') return { record: { ...record, ended: { step } }, held }
+  const roots = record.roots.filter(r => !on.fell.some(gone => sameStep(gone, r.step)))
+  const other = roots.find(r => r.throughMs === throughMs && r.authorityMs === authorityMs && sameStep(r.step, step) && r.root !== root)
+  if (other !== undefined) return { record: { ...record, ended: { split: [other.root, root] } }, held }
+  const newest = Math.max(throughMs, ...roots.map(r => r.throughMs)), stands = (r: HeldRoot) => rule.old === null || r.throughMs >= newest - rule.old
+  if (!stands(held)) throw new ShownError('shown:old', 'a newer root was seen here')
+  const has = roots.some(r => r.root === root && r.throughMs === throughMs && r.authorityMs === authorityMs)
+  if (has && on.steps === record.steps) return { record, held }
+  const next = (has ? roots : [...roots, held]).filter(stands).sort((a, b) => b.throughMs - a.throughMs || b.authorityMs - a.authorityMs || (a.root < b.root ? -1 : 1)).slice(0, MAX_HELD_ROOTS)
+  return { record: { ...record, steps: on.steps, roots: next }, held }
+}
+
+/** The root that a record holds, or why it doesn't. */
+export function heldRoot({ roots, ended }: SourceRecord, root: Uint8Array): HeldRoot {
+  if (ended !== null) throw new ShownError('shown:ended', 'this source counts for nothing until its rule is said anew')
+  const hex = bytesToHex(root), held = roots.find(r => r.root === hex)
+  if (held === undefined) throw new ShownError('shown:root', 'the source\'s record does not hold this root')
+  return held
+}
+
+const begins = (path: Path, start: Path): boolean => path.length >= start.length && start.every((step, i) => step instanceof Uint8Array ? path[i] instanceof Uint8Array && equalBytes(path[i], step) : path[i] === step)
+
+/** The paths that a proof of these rows is for. Of a row that is taken it also says until when it can be: at its member `ends`, or that it has none. */
+export const pathsOf = (rows: ShownRows['rows']): Path[] => rows.flatMap(({ path, taker }) => (taker === null ? [path] : [path, [...path, 'ends']]))
+
+/** What stands at the rows under their root, and until when those that are taken can be. */
+export function readRows({ of, root, rows, proof }: ShownRows, held: HeldRoot | null): { readonly given: Given; readonly ends: readonly unknown[] } {
+  let answers: readonly Answer[] = []
+  try { if (rows.length > 0) answers = checkAll(root, pathsOf(rows), proof) } catch (error) {
+    if (error instanceof HostFaultError) throw error
+    throw new ShownError('shown:proof', error instanceof Error ? error.message : 'it is no proof')
+  }
+  if (rows.length === 0 && proof.length > 0) throw new ShownError('shown:form', 'a proof of nothing')
+  const at = answers.values(), ends: unknown[] = []
+  const given: Given = {
+    of, root, by: held === null ? null : { throughMs: held.throughMs, authorityMs: held.authorityMs, step: held.step, weight: held.weight },
+    rows: rows.map(({ path, taker }) => {
+      const answer = at.next().value!, until = taker === null ? null : at.next().value!
+      if (taker !== null && answer.found === false) throw new ShownError('shown:path', 'nothing stands where something is to be taken')
+      if (until !== null) ends.push(until.found === 'value' ? until.value : until.found === false ? null : undefined)
+      return { path, found: answer.found, value: answer.found === false ? null : answer.found === 'value' ? answer.value : answer.found === 'record' ? answer.bytes : answer.count, taken: taker }
+    }),
+  }
+  return { given, ends }
+}
+
+/** Whether a source's rule lets an entry dated `at` go by these rows. */
+export function fitsRule({ rule, roots }: SourceRecord, rows: ShownRows['rows'], at: number | null): void {
+  if (!rows.every(({ path }) => rule.at.some(start => begins(path, start)))) throw new ShownError('shown:path', 'this source does not count for that path')
+  if (rule.age !== null && at !== null && at - (roots[0]?.throughMs ?? 0) > rule.age) throw new ShownError('shown:old', 'the newest root of this source is too old')
+}
+
+export interface ShownTaken {
+  readonly given: Given
+  /** What the source's record is after it; null where there is none. */
+  readonly record: SourceRecord | null
+  /** The rows it takes. Whether somebody took one before, the reader's own state says. */
+  readonly takes: readonly TakenRow[]
+}
+
+/** The marks of the rows that are taken. `at`: the entry's date; a row that says until when it can be taken can't be later. */
+function takenRows([log, domain]: SourceOf, { given: { rows }, ends: said }: ReturnType<typeof readRows>, at: number | null): TakenRow[] {
+  return rows.filter(r => r.taken !== null).map(({ path, taken }, i) => {
+    const ends = said[i]
+    if (ends !== null && !isMs(ends)) throw new ShownError('shown:path', 'this row does not say until when it can be taken')
+    if (ends !== null && at !== null && at > ends) throw new ShownError('shown:old', 'this row could only be taken earlier')
+    return { place: `${bytesToHex(log)}/${domain}`, mark: onceMark(taken!, { log, domain, map: path.slice(0, -1), key: path.at(-1)! }), ends }
+  })
+}
+
+/**
+ * One shown part, checked against the record of its source (null: it names none). `word`: how a device looks up what it found out before (`readWord`).
+ * Throws a `ShownError` if the entry is to be refused. A record that has `ended` by it is to be kept, and nothing else goes by the entry.
+ */
+export function takeShown(shown: ShownRows, record: SourceRecord | null, at: number | null, word: (of: SourceOf, root: Uint8Array, word: unknown) => Word): ShownTaken {
+  const { of, root } = shown
+  if (of === null) {
+    // Without a source nobody could tell whether it was taken before
+    if (shown.rows.some(r => r.taker !== null)) throw new ShownError('shown:source', 'only a row of a named log can be taken')
+    return { given: readRows(shown, null).given, record: null, takes: [] }
+  }
+  if (typeof of !== 'string') {
+    const said = word(of, root, shown.word)
+    if (said.through[0]!.number !== 0) throw new ShownError('shown:step', 'a log that introduces itself starts at its genesis')
+    const { throughMs, authorityMs, weight } = said
+    const read = readRows(shown, { root: said.root, throughMs, authorityMs, step: plainStep(said.through.at(-1)!), weight })
+    return { given: read.given, record: null, takes: takenRows(of, read, at) }
+  }
+  if (record === null) throw new ShownError('shown:source', `this domain has no source ${of}`)
+  const { rule } = record
+  const source: SourceOf = [hexToBytes(rule.of[0]), rule.of[1]]
+  const { record: next, held } = shown.word === null ? { record, held: heldRoot(record, root) } : takeWord(record, word(source, root, shown.word))
+  if (next.ended === null) fitsRule(next, shown.rows, at)
+  const read = readRows(shown, held)
+  return { given: read.given, record: next, takes: next.ended === null ? takenRows(source, read, at) : [] }
+}
+
+/**
+ * The same check for a program that was handed `bytes`: CBOR of the part and the whole keys it needs, so that it depends on nothing a device happens to have.
+ * `at`: the date to go by, or null. `rust/core/shown` has it for programs in Rust.
+ */
+export function checkShown(bytes: Uint8Array, record: SourceRecord | null, at: number | null = null): ShownTaken {
+  let value: unknown
+  // A map's numbered keys read like text, so bytes that read well can still be others than those that were signed
+  try { value = decodeKernelCbor(bytes); if (!equalBytes(encodeKernelCbor(value), bytes)) throw new Error('not in canonical form') } catch { throw new ShownError('shown:form', 'no canonical bytes') }
+  if (!Array.isArray(value) || value.length !== 2 || !Array.isArray(value[0]) || !Array.isArray(value[1])) throw new ShownError('shown:form', 'a part and its keys')
+  const shown = readShown(value[0] as unknown as EntryPart), keyOf = keysBeside(value[1] as WholeKey[])
+  if (shown === null) throw new ShownError('shown:form', 'this is no shown part')
+  try {
+    return takeShown(shown, record, at, (of, root, word) => readWord(of, root, word, keyOf))
+  } catch (error) {
+    if (error instanceof ShownKeyMissing) throw no('a key is missing')
+    throw error
+  }
+}

@@ -287,23 +287,38 @@ export class DomainTree {
    * at `tree`). It loads the parts on the way there and no others, also in the program's own tree. `witness` is null without a `path`.
    */
   async proveTopics(ref: StateRef, path: Path | null, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly witness: Uint8Array | null }> {
-    this.#tops.set(ref.root, ref)
-    const tree = this.#parts.open(hexToBytes(ref.root))
-    const until = async <T extends object | null>(look: () => T | NotShown, load = (digest: Uint8Array) => this.#fetch([digest])): Promise<T> => {
-      for (;;) {
-        const answer = look()
-        if (answer === null || !('found' in answer)) return answer
-        await load((answer).digest)
-      }
-    }
-    return this.#reading(tree, async () => {
+    return this.#proving(ref, async (tree, until) => {
       const root = await until(() => this.#parts.digest(tree, ['tree']))
       if (root === null) throw damaged('it has no topics of batch programs')
       if (path === null) return { root, witness: null }
       const topic = path.length === 0 ? null : await until(() => this.#parts.digest(tree, ['tree', path[0]!]))
       const witness = await until(() => this.#parts.proof(tree, 1, ['tree', ...path], options), topic === null ? undefined : digest => this.#loadTopic(String(path[0]), digest))
       return { root, witness }
-    }).finally(() => { this.#drop(tree) })
+    })
+  }
+
+  /** One witness for what the state `ref` has at each of these paths, which begin at its top: it leads to its root. It loads what it needs, as `proveTopics` does. */
+  async prove(ref: StateRef, paths: readonly Path[], options?: { readonly neighbours?: boolean }): Promise<Uint8Array> {
+    return this.#proving(ref, async (tree, until) => {
+      for (const path of paths) {
+        // In the tree of a batch program its own nodes lie
+        const topic = path[0] !== 'tree' || path.length < 3 ? null : await until(() => this.#parts.digest(tree, path.slice(0, 2)))
+        await until(() => this.#parts.proof(tree, 0, path, options), topic === null ? undefined : digest => this.#loadTopic(String(path[1]), digest))
+      }
+      return until(() => this.#parts.proofOf(tree, paths, options))
+    })
+  }
+
+  #proving<T>(ref: StateRef, run: (tree: PartsTree, until: <A extends object | null>(look: () => A | NotShown, load?: (digest: Uint8Array) => Promise<void>) => Promise<A>) => Promise<T>): Promise<T> {
+    this.#tops.set(ref.root, ref)
+    const tree = this.#parts.open(hexToBytes(ref.root))
+    return this.#reading(tree, () => run(tree, async (look, load = digest => this.#fetch([digest])) => {
+      for (;;) {
+        const answer = look()
+        if (answer === null || !('found' in answer)) return answer
+        await load(answer.digest)
+      }
+    })).finally(() => { this.#drop(tree) })
   }
 
   /**

@@ -9,7 +9,7 @@ import type { GuestStanding, LogEntry } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
-import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
+import { can as canOn, capsOf, holdsWithin, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
 import { domainFactKey, factsNamedIn,
   AuthorityRegisters,
   applyAuthorityEntry,
@@ -102,7 +102,7 @@ export class LogAuthorityView {
   #pastSnapshots: ReadonlyMap<number, AuthorityRegisters> | null = null
   /** Every authority entry this replica holds, by entry id. */
   readonly #entries = new Map<string, LogEntry>()
-  /** Facts refused as late (`decideDomain`): never folded. */
+  /** Facts refused as late (`decideVotes`): never folded. */
   #excluded: ReadonlySet<string> = new Set()
   #timeline: ReturnType<typeof foldLogAuthority> | undefined
   #fold: AuthorityFoldSession | undefined
@@ -245,6 +245,9 @@ export class LogAuthorityView {
     this.#version++
     return true
   }
+
+  /** The entries left out as refused. */
+  get excluded(): ReadonlySet<string> { return this.#excluded }
 
   /** Leave out entries refused as late; returns whether the fold changed. */
   exclude(refused: ReadonlySet<string>): boolean {
@@ -435,6 +438,12 @@ export class LogAuthorityView {
   can(principalHex: string, cap: string, resource: string, cutTimeMs: number): boolean {
     const at = this.atTime(cutTimeMs)
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
+  }
+
+  /** Whether `principalHex` writes anything now, in `domain` or on the whole page (`holdsWithin`). */
+  writes(principalHex: string, domain?: string): boolean {
+    const at = this.latest()
+    return holdsWithin(at.state, deviceSubjectOf(principalHex), 'write', at.timeMs, domain)
   }
 
   readonly #declared = new WeakMap<AuthorityRegisters, readonly string[]>()

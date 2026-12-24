@@ -37,7 +37,7 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/accounts', release: 3, file: 'accounts.mjs', builtins: [] },
   { name: 'chronolog/workflow', release: 2, file: 'workflow.mjs', builtins: [] },
   { name: 'chronolog/vfs', release: 4, file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:crypto', 'chronolog:blob'] },
-  { name: 'chronolog/proc-tree', release: 4, file: 'proc-tree.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
+  { name: 'chronolog/proc-tree', release: 5, file: 'proc-tree.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
   { name: 'chronolog/source', release: 4, file: 'source.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/builders', release: 5, file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/registry', release: 1, file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },

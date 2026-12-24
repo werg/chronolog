@@ -10,7 +10,7 @@ import { encodeCanonicalCbor } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putTreeDag, readBlobDag } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { assertWasmEngineLimits, WASM_ENGINE_LIMITS, WASM_TABLE_ENTRIES } from './wasm-engine-limits.js'
 
 const limits = { maxMemoryBytes: 4 << 20, stackMemoryBytes: 64 * 1024 }
@@ -63,30 +63,29 @@ const POSIX_SPAWN = wat(`(module (import "wasi_ext" "posix_spawn" (func $spawn (
 
 interface Outcome { readonly rejected?: string; readonly exitCode?: number; readonly stdout?: string; readonly stderr?: string; readonly stdoutRef?: string; readonly stdoutDeltaRef?: string; readonly stderrRef?: string }
 
-async function execute(root: Uint8Array, way: { readonly exceptions?: boolean; readonly resident?: boolean } = {}, child: Uint8Array = root) {
+async function execute(root: Uint8Array, way: { readonly resident?: boolean } = {}, child: Uint8Array = root) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
   const descriptor = {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 100_000_000,
-    packages: { p: await put(child) }, ...(way.exceptions === true ? { exceptions: WASI_PROC_V3_EXCEPTIONS_V1 } : {}),
+    packages: { p: await put(child) },
     program: way.resident === true ? await putWasmContinuationProgram(cas, await compileWasmContinuation(root, { ...limits, allowWasi: true }), 'public') : await put(root),
   } as const
   const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: way.resident === true ? { quantum: { entry: '_start' } } : {} })
   return { output: output as Outcome, cas }
 }
 
-/** What `bytes` records as the root and as a child of a one-shot run, each with and without exceptions, and as a resident process's child. */
+/** What `bytes` records as the root and as a child of a one-shot run, and as a resident process's child. */
 async function everyWay(bytes: Uint8Array) {
   const record = async (...args: Parameters<typeof execute>) => (await execute(...args)).output.rejected
   return {
-    root: await record(bytes), rootWithExceptions: await record(bytes, { exceptions: true }),
-    child: await record(SPAWN, {}, bytes), childWithExceptions: await record(SPAWN, { exceptions: true }, bytes),
+    root: await record(bytes), child: await record(SPAWN, {}, bytes),
     residentChild: await record(POSIX_SPAWN, { resident: true }, bytes),
   }
 }
-const alike = (rejected: string | undefined) => ({ root: rejected, rootWithExceptions: rejected, child: rejected, childWithExceptions: rejected })
+const alike = (rejected: string | undefined) => ({ root: rejected, child: rejected })
 
-it('records a crash as wasi:trapped, with and without exceptions', async () => {
+it('records a crash as wasi:trapped', async () => {
   const body = '(unreachable)'
   expect(await everyWay(run(body))).toEqual({ ...alike('wasi:trapped'), residentChild: 'wasi:wasm_continuation_guest_trap' })
   expect((await execute(run(body), { resident: true })).output).toMatchObject({ rejected: 'wasi:wasm_continuation_guest_trap' })

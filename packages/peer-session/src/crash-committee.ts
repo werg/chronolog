@@ -36,7 +36,7 @@ import { ProtocolStepController } from '@chronolog/materializer/protocol-step-co
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { ByteReader, ByteWriter } from './finality-call.js'
 import {
-  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, DEFAULT_COMMITTEE_TIMING, enterHeight, journalError, otherAppState, readBatch, readHeight, systemClock, writeBatch,
+  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, checkVotes, DEFAULT_COMMITTEE_TIMING, enterHeight, journalError, otherAppState, readBatch, readHeight, systemClock, writeBatch,
   type AppStateMismatch, type CommitteeClock, type CommitteeTiming, type SequenceCommitteeHost, type SequenceCommitteeOptions, type SequenceCommitteeStatus,
 } from './sequence-committee.js'
 import {
@@ -123,9 +123,9 @@ interface Deciding {
   certificate: SequenceCertificate | null
 }
 
-/** Raft can't tell what it said before a loss, and nobody tells it: a member of another domain may have seen that this journal is an old copy. */
+/** Raft doesn't ask the others what it said before: the key may have learned in another domain that its journal doesn't know all. */
 function assertWhole(journal: ProtocolStepJournal): void {
-  if (journal.lost !== null) throw new Error('CONSENSUS_SAFETY_STATE_MISSING')
+  if (journal.lost) throw new Error('CONSENSUS_JOURNAL_LOST')
 }
 
 /** One member of a `crash-quorum` committee, for one domain under one binding. A new binding takes a new driver. */
@@ -286,6 +286,8 @@ export class CrashCommittee {
 
   async #join(chain: SequenceChain): Promise<void> {
     const height = chain.height + 1, journalKey = `${this.#committee}/${height}`
+    await checkVotes(this.#journal, this.#host, await this.#journal.get<number>(`${this.#committee}/height`) ?? 0)
+    assertWhole(this.#journal)
     this.#floor = await enterHeight(this.#journal, this.#committee, height, this.#floor)
     const core = await this.#journal.initializeCore(journalKey, EMPTY_CORE) as EngineCore
     const d: Deciding = {

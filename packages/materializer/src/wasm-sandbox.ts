@@ -28,34 +28,13 @@ import {
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { HostFaultError, isHostAllocationFailure, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
+import { HostFaultError, isHostAllocationFailure, isHostStackOverflow, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 
 import { FuelExhaustedError, hostBytesFuel, type FuelMeter } from './fuel.js'
-export { FuelExhaustedError, FuelMeter, HOST_BYTES_PER_FUEL, HOST_CALL_FUEL, hostBytesFuel, type FuelRecording } from './fuel.js'
+export { FuelExhaustedError, FuelMeter, HOST_BYTES_PER_FUEL, HOST_CALL_FUEL, hostBytesFuel, type FuelRecording, UNMETERED_FUEL } from './fuel.js'
+export { isHostStackOverflow, ReducerStuckError } from './sandbox-errors.js'
 
-export const WASM_BUILTIN_ID = 'wasm@1'
-
-const REDUCER_STUCK_BRAND = Symbol.for('chronolog.ReducerStuckError')
 const WASM_STACK_EXHAUSTED_BRAND = Symbol.for('chronolog.WasmStackExhaustedError')
-
-/** Fuel limit of an unmetered invocation: never reached; the local watchdog bounds it instead. */
-export const UNMETERED_FUEL = Number.MAX_SAFE_INTEGER
-
-/**
- * An unmetered invocation ran past the local wall-clock watchdog. Not an outcome: the kernel stops
- * materializing before the op and reports it as `stuck` until an administrator quarantines it.
- */
-export class ReducerStuckError extends Error {
-  readonly code = 'REDUCER_STUCK' as const
-  readonly [REDUCER_STUCK_BRAND] = true
-  constructor() {
-    super('REDUCER_STUCK')
-    this.name = 'ReducerStuckError'
-  }
-  static override [Symbol.hasInstance](value: unknown): boolean {
-    return typeof value === 'object' && value !== null && (REDUCER_STUCK_BRAND in value || Object.prototype.isPrototypeOf.call(ReducerStuckError.prototype, value))
-  }
-}
 
 const WASM_MEMORY_LIMIT_BRAND = Symbol.for('chronolog.wasm-memory-limit')
 /** A module declaring more memory than the invocation may use: `vm:limit`, on every engine. */
@@ -85,11 +64,6 @@ export class WasmStackExhaustedError extends Error {
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (WASM_STACK_EXHAUSTED_BRAND in value || Object.prototype.isPrototypeOf.call(WasmStackExhaustedError.prototype, value))
   }
-}
-
-/** True for the host engine's own native stack overflow (V8/JSC/SpiderMonkey `RangeError`/`InternalError`). */
-export function isHostStackOverflow(err: unknown): boolean {
-  return err instanceof Error && (err.name === 'RangeError' || err.name === 'InternalError') && /call stack|too much recursion/i.test(err.message)
 }
 
 /** Metered WASM instructions per fuel unit: the kernel's constant, shared with the fold's meter. */

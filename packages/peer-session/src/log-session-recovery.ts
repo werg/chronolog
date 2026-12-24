@@ -7,18 +7,18 @@ import { evaluateLogAuthority } from './log-entries.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis } from './log-session-types.js'
-import {signHostRequest, type HostRequestAction, type SignedHostRequest} from './datalog-authority.js'
-import {RESTORE_PAGE_ENTRIES, SUBMIT_BATCH_ENTRIES} from './log-session-wire-limits.js'
+import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
+import {SUBMIT_BATCH_ENTRIES} from './log-session-wire-limits.js'
 import { lackedByHost } from './log-session-reconcile.js'
 import { entryRow, votesDomain, votesRecord } from './entry-log.js'
 import { genesisRecordOf } from './log-session-genesis.js'
-import type {LogServiceApi} from './log-service-runtime.js'
-import type {GivenEntry,RestoreStep,StoredLogEntry} from './log-session-types.js'
+import type {GivenEntry,StoredLogEntry} from './log-session-types.js'
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
+import { restoreLog, sendRecords, type LogHistorySource, type RestoreRequest } from './log-restore.js'
 import { asSent, shownOpenly, signerKeys, type EntryLogs, type KeptEntry } from './entry-log.js'
-import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
+import type { KeyOf } from './log-keys.js'
 
 export interface LogSessionRecoveryAccess {
   readonly store: LogSessionStore | null
@@ -103,33 +103,6 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
   const domains = new Set(entries.map(e=>e.domain))
   const votes = [...new Set([AUTHORITY_DOMAIN, ...domains])].flatMap(d => loaded.votes.get(d) ?? [])
   return {format:LOG_HISTORY_FORMAT,genesis,facts,keys:signerKeys([...entries.map(e => e.entry!), ...facts.map(f => f.entry), ...votes], session.keyOf),runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain).map(asSent)})),...(votes.length > 0 ? {votes} : {})}
-}
-
-export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly entries: readonly StoredLogEntry[]; /** The votes on each domain, the earliest first. */ readonly votes?: ReadonlyMap<string, readonly Uint8Array[]>; /** The whole keys of who signed all of these. */ readonly keys: readonly WholeKey[] }
-type RestoreRequest = (step: RestoreStep) => Promise<SignedHostRequest<{ readonly step: RestoreStep }>>
-
-/** Entries of a domain and votes on it, a page at a time, each page with the whole keys of who signed it. */
-async function sendRecords(service: LogServiceApi, logId: string, domain: string, rows: { readonly entries?: readonly StoredLogEntry[]; readonly votes?: readonly Uint8Array[] }, keyOf: KeyOf, req: RestoreRequest): Promise<void> {
-  const { entries = [], votes = [] } = rows
-  for (let i = 0; i < entries.length; i += RESTORE_PAGE_ENTRIES) {
-    const page = entries.slice(i, i + RESTORE_PAGE_ENTRIES)
-    await service.restoreRecords(logId, { domain, entries: page, keys: signerKeys(page.flatMap(e => e.entry ?? []), keyOf) }, await req('records'))
-  }
-  for (let i = 0; i < votes.length; i += RESTORE_PAGE_ENTRIES) {
-    const page = votes.slice(i, i + RESTORE_PAGE_ENTRIES)
-    await service.restoreRecords(logId, { domain, votes: page, keys: signerKeys(page, keyOf) }, await req('records'))
-  }
-}
-
-export async function restoreLog(params:{service:LogServiceApi; history:LogHistorySource; signer:LogSession['identity']; now?:()=>number}) {
-  const {service,history,signer} = params
-  const {logId} = history.genesis, keyOf = keysBeside(history.keys)
-  const req = async(step:RestoreStep) => signHostRequest({logId,to:service.address,action:'restore_log',body:{step},signer,issuedAtMs:params.now?.() ?? (await service.info()).nowMs})
-  await service.beginRestore({genesis:history.genesis,request:await req('begin')})
-  for (const domain of new Set(history.entries.map(e=>e.domain))) await sendRecords(service, logId, domain, { entries: history.entries.filter(e=>e.domain===domain) }, keyOf, req)
-  for (const [domain, votes] of history.votes ?? []) await sendRecords(service, logId, domain, { votes }, keyOf, req)
-  await service.completeRestore(logId, await req('complete'))
-  return {entries:history.entries.length}
 }
 
 /** Only signed declarations authorize republication. A cached root alone does not mean this replica has its public DAG. */

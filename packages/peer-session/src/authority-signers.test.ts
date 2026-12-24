@@ -114,7 +114,7 @@ describe('who signs for a log', () => {
   it('a stolen device takes neither passkey nor code away, and with both the owner removes it', async () => {
     const [phone, passkey, code, admin] = Array.from({ length: 4 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const p = await log(phone, { signers: passkeys(passkey, code) })
-    for (const [key, keyringScope] of [[passkey, 'passkey'], [code, 'recovery']] as const) expect(await p.submit(phone, [{ relation: 'admit', principalHex: key.id, keyringScope }])).toBe('ok')
+    for (const [key, keyringScope] of [[passkey, 'passkey'], [code, 'recovery']] as const) expect(await p.submit(phone, [{ relation: 'admit', principalHex: key.id, keyringScope, hostHeld: false }])).toBe('ok')
     expect(await p.submit(phone, [{ relation: 'admit', principalHex: admin.id }, { relation: 'grant', subject: deviceSubjectOf(admin.id), role: 'owner', target: 'page' }])).toBe('ok')
     for (const thief of [phone, admin]) for (const { publicKeyHex: principalHex } of [passkey, code]) for (const take of [
       { relation: 'revoke_keyring', principalHex, keeps: [] }, { relation: 'revoke_device', principalHex }, { relation: 'ban', subject: principalHex, banned: true },

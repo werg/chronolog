@@ -8,7 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { createSourceReducerHost } from './test-reducer-host.js'
 
 /** Keeps what it is given; a write that names a topic also counts what that topic holds. */
@@ -29,12 +29,12 @@ export default {
 const SLACK = 1_000, LARGE = 10
 
 async function page(onTestFinished: (done: () => unknown) => void) {
-  const service = createLogIdentity(), owner = createLogIdentity()
+  const service = createLogIdentity(), owner = createLogIdentity(), second = createLogIdentity()
   const clock = { ms: 1_700_000_000_000 }
   const now = () => clock.ms
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
-    creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    creator: owner, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes', 'large', 'small'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -42,11 +42,12 @@ async function page(onTestFinished: (done: () => unknown) => void) {
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NOTES), [], 'public')}`
   for (const topic of ['notes', 'large', 'small']) expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: { items: [] } })).ok).toBe(true)
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.id, role: 'writer' })
   const reducerHost = createSourceReducerHost({ maxWorkers: 1 })
   onTestFinished(() => reducerHost.close())
-  const open = async (store = new MemoryBytesStore()) => {
+  const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({
-      genesis, identity: owner, host, store, reducerHost, syncIntervalMs: 200, prefetch: false, checkpoints: { publishEvery: 0 },
+      genesis, identity, host, store, reducerHost, syncIntervalMs: 200, prefetch: false, checkpoints: { publishEvery: 0 },
       residentTopics: [], topicAffinity: { mode: 'focused', always: ['notes', 'small'] }, now,
     })
     onTestFinished(() => app.close())
@@ -60,14 +61,14 @@ async function page(onTestFinished: (done: () => unknown) => void) {
     await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
-  return { host, open, settle }
+  return { host, owner, second, open, settle }
 }
 
 interface Notes { readonly items: readonly { readonly text: string; readonly counted: number | string | null }[] }
 
 describe('a topic that is loaded when a program first reads it', () => {
   for (const careful of [false, true]) it(`a write that needs it waits for the connection, the rest of the page goes on, and every device ends alike (${careful ? 'the program catches' : 'the program does not catch'})`, async context => {
-    const { host, open, settle } = await page(done => { context.onTestFinished(async () => { await done() }) })
+    const { host, owner, second, open, settle } = await page(done => { context.onTestFinished(async () => { await done() }) })
     const add = async (app: LogApplicationSession, topic: string, input: Record<string, unknown>) => app.submit({ updates: [{ topic, command: 'add', input }] })
     const texts = async (app: LogApplicationSession, topic: string) => (await app.query<Notes>(topic, null)).items.map(i => i.text.slice(0, 20))
     const root = async (app: LogApplicationSession) => {
@@ -76,7 +77,7 @@ describe('a topic that is loaded when a program first reads it', () => {
       return stateRootOf({ rows: () => rows })
     }
 
-    const desk = await open()
+    const desk = await open(owner)
     // More than comes along with a checkpoint, and no piece of a text like another
     for (let i = 0; i < LARGE; i++) await (await add(desk, 'large', { text: `${i} ${Array.from({ length: 2_500 }, (_, n) => String(i * 10_000 + n).padStart(8)).join('')}` })).materialized()
     await (await add(desk, 'notes', { text: 'first' })).materialized()
@@ -101,19 +102,21 @@ describe('a topic that is loaded when a program first reads it', () => {
     })
     context.onTestFinished(() => spy.mockRestore())
     const store = new MemoryBytesStore()
-    const phone = await open(store)
+    const phone = await open(second, store)
     expect(phone.session.checkpointBaseOf('app')).toBeDefined()
 
     const write = await add(phone, 'notes', { text: 'second', count: 'large', careful })
     let outcome: string | undefined
     const written = write.materialized().then(o => { outcome = o.outcome })
-    await vi.waitFor(() => { expect(phone.session.interruptedFolds.get('app')?.reason).toBe('host-fault') }, { timeout: 10_000 })
+    await vi.waitFor(() => { expect(phone.session.interruptedFolds.get('app')).toMatchObject({ reason: 'missing-content', missing: [expect.any(String)] }) }, { timeout: 10_000 })
     // What is there can be read and written, and the waiting write is no refusal
     await add(phone, 'small', { text: 'a small one' })
     await vi.waitFor(async () => { expect(await texts(phone, 'small')).toEqual(['a small one']) }, { timeout: 10_000 })
     expect(await texts(phone, 'notes')).toEqual(['first'])
     expect(outcome).toBeUndefined()
-    // It signs nothing while it lacks what the state rests on
+    // Both are in, and final from the next votes on. It signs nothing while it lacks what the state rests on
+    await phone.sync()
+    expect(phone.session.pendingCount).toBe(0)
     await settle(desk)
     await phone.sync()
     expect(await phone.publishCheckpoint('app')).toEqual([])
@@ -129,10 +132,10 @@ describe('a topic that is loaded when a program first reads it', () => {
 
     // And what it keeps and signs is what the others have
     await phone.close()
-    const reopened = await open(store)
+    const reopened = await open(second, store)
     expect(await root(reopened)).toBe(await root(desk))
     const [published] = await reopened.publishCheckpoint('app')
-    const fresh = await open()
+    const fresh = await open(owner)
     expect(fresh.session.checkpointBaseOf('app')?.throughMs).toBe(published!.throughMs)
     expect(await root(fresh)).toBe(await root(desk))
   }, 60_000)

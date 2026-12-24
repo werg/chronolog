@@ -81,7 +81,8 @@ export interface CasOptions {
    * misses, so past the bound (with the LRU cache) it faults per node and can run out of attempts
    * (`WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED`, as `%pip install numpy` did at 128 MiB). Other readers
    * keep at most `maxCacheBytes`. When the last reader releases, the nodes go to the read cache, for
-   * the next run of the same program; more than that cache may hold (`maxCacheBytes`) are dropped.
+   * the next run of the same program; of more than that cache may hold
+   * (`maxCacheBytes`), the smallest, up to half of it.
    */
   readonly maxRetainedBytes?: number
   readonly maxChunkBytes?: number
@@ -718,6 +719,8 @@ export class ContentAddressedStore {
 
   /** Bytes currently held by the in-memory read cache. */
   get cacheBytes(): number { return this.#cacheBytes }
+  /** The bound on the read cache, and on what `retainReads()` keeps beside it (`CasOptions.maxCacheBytes`). */
+  get maxCacheBytes(): number { return this.#maxCacheBytes }
 
   /** Record written hashes from now on, for `collectGarbage({ spareRecent: true })`. Idempotent. */
   trackRecentWrites(): void { this.#recent ??= new Set() }
@@ -733,6 +736,33 @@ export class ContentAddressedStore {
     const hashes = new Set<string>()
     this.#writeRecords.add(hashes)
     return { hashes, stop: () => { this.#writeRecords.delete(hashes) } }
+  }
+
+  /** Who waits for a node to be written (`whenWritten`), by its hash. */
+  readonly #awaited = new Map<string, Set<() => void>>()
+
+  /**
+   * Call `came` once one of `hashes` is written through this instance, whoever writes it, and can be
+   * read. Once at most; the returned function ends the wait. Writes look here only while somebody waits.
+   */
+  whenWritten(hashes: Iterable<string>, came: () => void): () => void {
+    const awaited = new Set(hashes)
+    const stop = () => {
+      for (const hash of awaited) {
+        const waiting = this.#awaited.get(hash)
+        if (waiting?.delete(told) === true && waiting.size === 0) this.#awaited.delete(hash)
+      }
+      awaited.clear()
+    }
+    const told = () => { stop(); came() }
+    for (const hash of awaited) this.#awaited.set(hash, (this.#awaited.get(hash) ?? new Set()).add(told))
+    return stop
+  }
+
+  #tellWritten(nodes: readonly WriteNode[]): void {
+    const told = new Set<() => void>()
+    for (const { hash } of nodes) for (const tell of this.#awaited.get(hash) ?? []) told.add(tell)
+    for (const tell of told) try { tell() } catch { /* Its failure is its own: the nodes are written */ }
   }
 
   /** Encoded bytes this instance has written to its store (a monotonic counter; GC never lowers it). */
@@ -905,7 +935,11 @@ export class ContentAddressedStore {
     for (const hashes of this.#writeRecords) for (const node of input) hashes.add(node.hash)
     const task = this.#writeTail.then(() => this.#persistNodesInLane(input, publication))
     this.#writeTail = task.then(() => {}, () => {})
-    try { return await task } finally {
+    try {
+      const written = await task
+      if (this.#awaited.size > 0) this.#tellWritten(input)
+      return written
+    } finally {
       if (this.#reading.size) for (const item of input) this.#reading.delete(this.#key(item.partition, item.hash))
       if (publication !== undefined) publication.pending--
     }
@@ -1399,8 +1433,12 @@ export class ContentAddressedStore {
     return true
   }
 
-  /** Batched `ensureLoaded(..., { prefetch: false })`: faults all missing hashes via one store `getMany` per 128 keys. */
-  async ensureLoadedMany(hashes: readonly string[], allowedPartition: CasPartition | 'any' = 'any'): Promise<boolean[]> {
+  /**
+   * Batched `ensureLoaded(..., { prefetch: false })`: faults all missing hashes via one store `getMany` per 128 keys.
+   * With `maxBytes` the missing ones are read in order, in slices sized by the largest node so far, and
+   * none after that many bytes: the rest answers false, and the first is always read.
+   */
+  async ensureLoadedMany(hashes: readonly string[], allowedPartition: CasPartition | 'any' = 'any', options: { readonly maxBytes?: number } = {}): Promise<boolean[]> {
     const out = new Array<boolean>(hashes.length).fill(false)
     const missingHashes: string[] = []
     const missingPositions = new Map<string, number[]>()
@@ -1422,17 +1460,28 @@ export class ContentAddressedStore {
       positions.push(i)
     }
     if (missingHashes.length === 0) return out
-    perfCount('cas.fault', missingHashes.length)
-    const loaded = await this.getMany(missingHashes, allowedPartition, { view: true })
-    for (let i = 0; i < missingHashes.length; i++) {
-      const node = loaded[i]
-      if (node === null || node === undefined) continue
-      const hash = missingHashes[i]!
-      this.#retain(hash, node, this.#partitionOf(hash, allowedPartition))
-      for (const pos of missingPositions.get(hash)!) out[pos] = true
+    const maxBytes = options.maxBytes ?? Infinity
+    let bytes = 0, largest = 1
+    for (let at = 0, count = maxBytes === Infinity ? missingHashes.length : 1; at < missingHashes.length && (at === 0 || bytes < maxBytes);) {
+      const slice = missingHashes.slice(at, at + count)
+      perfCount('cas.fault', slice.length)
+      const loaded = await this.getMany(slice, allowedPartition, { view: true })
+      for (const [i, node] of loaded.entries()) {
+        if (node === null) continue
+        const hash = slice[i]!
+        bytes += node.bytes.byteLength
+        largest = Math.max(largest, node.bytes.byteLength)
+        this.#retain(hash, node, this.#partitionOf(hash, allowedPartition))
+        for (const pos of missingPositions.get(hash)!) out[pos] = true
+      }
+      at += slice.length
+      count = Math.max(1, Math.min(count * 4, CAS_GET_MANY_CHUNK, Math.floor((maxBytes - bytes) / largest)))
     }
     return out
   }
+
+  /** Whether the current readers keep `hash` until they are done, whatever else is read. */
+  retains(hash: string): boolean { return this.#retained.has(hash) }
 
   /** The partition a node read under `allowedPartition` is held in. */
   #partitionOf(hash: string, allowedPartition: CasPartition | 'any'): CasPartition {
@@ -1610,11 +1659,19 @@ export class ContentAddressedStore {
   /**
    * Hold the retained nodes no longer. They are what was read last, so the read cache takes them as
    * its newest entries: a program run again finds its packages checked and in memory, not stored
-   * and deflated. More than the cache may hold would only push each other out, and everything else.
+   * and deflated. When they are more than the cache may hold, it takes the smallest, up to half its
+   * bound, and keeps as much of what it held: a reader starts again for each node it misses, whatever
+   * its size, so the many files of a library are worth more than the chunks of one large program.
    */
   #letGo(): void {
-    if (this.#retainedBytes <= this.#maxCacheBytes && this.#retainedEpoch === this.#sweepEpoch) {
-      for (const [hash, { node, partitions }] of this.#retained) {
+    if (this.#retainedEpoch === this.#sweepEpoch) {
+      let kept = [...this.#retained]
+      if (this.#retainedBytes > this.#maxCacheBytes) {
+        let bytes = 0
+        kept = kept.sort(([, a], [, b]) => a.node.bytes.byteLength - b.node.bytes.byteLength)
+          .filter(([, { node }]) => (bytes += node.bytes.byteLength) <= this.#maxCacheBytes / 2)
+      }
+      for (const [hash, { node, partitions }] of kept) {
         const encoded = this.#cache.get(hash)?.encoded ?? encodeCasNode(node.bytes, node.links)
         for (const partition of partitions) this.#touchCache(hash, encoded, partition)
       }

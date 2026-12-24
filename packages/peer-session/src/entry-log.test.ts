@@ -2,7 +2,7 @@ import { principalIdSync, bytesToHex, hexToBytes, KEY_SCHEME } from '@chronolog/
 import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { sealFor, votedOn, votesDomain } from './entry-log.js'
+import { entryRow, sealFor, votedOn, votesDomain, votesRecord } from './entry-log.js'
 import type { GivenEntry } from './log-session-types.js'
 import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, reconcilePeerSessions, type LogPrincipalIdentity, type LogServiceApi } from './index.js'
@@ -132,22 +132,36 @@ describe('votes as entries in a page log', () => {
     expect(l.texts(b, 'team')).toEqual(['secret'])
   })
 
-  it('takes nothing with a wrong signature or from another log or domain; whoever cannot read a private one votes openly there', async () => {
+  it('takes nothing with a wrong signature, or from another log or domain', async () => {
     const l = await log(), a = await l.open(l.a)
     const good = await l.vote(l.a, 'app', 'good'), forged = good.bytes.slice()
     forged[forged.length - 10]! ^= 1
     const wrong = [forged, new Uint8Array([1, 2, 3]), (await l.vote(l.a, 'team', 'elsewhere', l.key)).bytes]
     expect(await a.ingestPeerVotes('app', [...wrong, good.bytes])).toMatchObject({ rejected: 3, added: [expect.any(String)] })
-    expect(await a.ingestPeerVotes('team', [(await l.vote(l.a, 'team', 'in the open')).bytes])).toMatchObject({ rejected: 0, added: [expect.any(String)] })
     const own = (await l.vote(l.a, 'app', 'never signed')).bytes
     own[own.length - 10]! ^= 1
     await expect(a.giveVote('app', own)).rejects.toThrow('ENTRY_NOT_TAKEN')
     const results = await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [
       given(forged, l.a), given(good.bytes, l.b), given((await l.vote(l.b, 'app', 'no signer')).bytes, l.b), given(good.bytes, l.a), given(good.bytes, l.a),
     ] })
-    // The key of somebody who didn't sign it does no harm: the service has the one it needs
+    // A key beside it that isn't its author's is no help and no harm: the service has the right one
     expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['INVALID_SIGNATURE', 'ok', 'UNAUTHORIZED', 'ok', 'ok'])
     expect(await l.atService()).toHaveLength(1)
+  })
+
+  it('takes an open vote on a private domain, for a voter who cannot read it, and nothing else open there', async () => {
+    const l = await log(), a = await l.open(l.a), [team] = l.genesis.domains.filter(d => d.domain === 'team'), { logId } = l.genesis
+    const open = (domain: string) => {
+      const head: EntryHead = { log: hexToBytes(logId), domain, by: principalIdSync(l.a.publicKey), at: l.clock.t }, seed = crypto.getRandomValues(new Uint8Array(32)), parts = said('in the open')
+      const [seal] = sealEntries([entryCopy(entryId(head, entryRoot(seed, parts)), null)], l.a.signingSeed)
+      return encodeEntry({ head, seed, parts, seal: seal! })
+    }
+    expect(await a.ingestPeerVotes('team', [open(votesDomain('team'))])).toMatchObject({ rejected: 0, added: [expect.any(String)] })
+    // It is the domain of votes that allows it, not the missing seal
+    expect(await a.ingestPeerVotes('team', [open('team')])).toMatchObject({ rejected: 1, added: [] })
+    expect(() => entryRow(logId, team!, open('team'))).toThrow('ENTRY_GROUP')
+    expect(() => entryRow(logId, votesRecord(team!), open(votesDomain('team')))).not.toThrow()
+    expect(await l.host.submitEntries(logId, { domain: 'team', items: [given(open('team'), l.a)] }).then(all => all.some(one => one.ok), () => false)).toBe(false)
   })
 
   it('waits for the author to be known, also after a start, and counts then', async () => {

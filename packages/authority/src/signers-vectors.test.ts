@@ -1,15 +1,16 @@
 import { readFileSync, writeFileSync } from 'node:fs'
-import { bytesToHex, type CborValue, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
+import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, hexToBytes, type CborValue, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import { NO_END } from './seats.js'
 import {
   areSignerChanges, askSigners, firstSigners, saySigners, signerChangesHash, signerList, signerListHash, stepHash, USUAL_LIST, USUAL_WAIT_MS,
   type SignerChange, type SignerList, type Signers, type SignersState,
 } from './signers.js'
+import { type Chain, chainFile, randomChain } from './signers-chains.fixture.js'
 
 /**
  * A chain of steps with all that a step's hash covers, for readers in other languages: `bytes` is what is hashed, the canonical CBOR of
- * [use, value], and `hash` its SHA-256. `SIGNERS_VECTORS=write` writes the file anew.
+ * [use, value], and `hash` its SHA-256. A list's bytes have the root over its signers in their place. `SIGNERS_VECTORS=write` writes the file anew.
  */
 const FILE = new URL('../vectors/signers-v1.json', import.meta.url)
 
@@ -25,6 +26,8 @@ interface Vectors {
     /** `lists` has the hash of each list by its purpose, and under '' that of `signers`. */
     readonly step: Hashed<{ readonly log: string; readonly number: number; readonly before: string; readonly changes: string; readonly lists: Readonly<Record<string, string>> }>
   }[]
+  /** Longer lists, for the shape of the tree over their signers. */
+  readonly lists: readonly (Hashed<SignerList> & { readonly root: string })[]
 }
 
 const plain = (v: unknown): CborValue => typeof v === 'number' ? BigInt(v) : Array.isArray(v) ? v.map(plain)
@@ -32,6 +35,17 @@ const plain = (v: unknown): CborValue => typeof v === 'number' ? BigInt(v) : Arr
 function hashed<T>(use: string, value: T): Hashed<T> {
   const bytes = encodeCanonicalCbor([`chronolog/${use}/v1`, plain(value)])
   return { value, bytes: bytesToHex(bytes), hash: bytesToHex(sha256Sync(bytes)) }
+}
+
+/** A list, its root worked out here a second time: from below, and what is left over goes up as it is. */
+function hashedList(value: SignerList): Hashed<SignerList> & { readonly root: string } {
+  const keyed = (use: string, ...bytes: Uint8Array[]) => blake3Keyed(blake3Key(blake3Sync(new TextEncoder().encode(`chronolog/signer-list/v1/${use}`))), Uint8Array.from(bytes.flatMap(b => [...b])))
+  const u64 = (n: number) => new Uint8Array(BigUint64Array.of(BigInt(n)).buffer)
+  let row = Object.keys(value.signers).sort().map(key => { const { weight, until, since } = value.signers[key]!; return keyed('member', hexToBytes(key), u64(weight), u64(until), u64(since), u64(0)) })
+  const count = row.length
+  while (row.length > 1) row = Array.from({ length: Math.ceil(row.length / 2) }, (_, i) => row[2 * i + 1] === undefined ? row[2 * i]! : keyed('inner', row[2 * i]!, row[2 * i + 1]!))
+  const { signers: _, ...rest } = value, root = bytesToHex(row[0] ?? new Uint8Array(32))
+  return { ...hashed('signer-list', { ...rest, count, root }), value, root }
 }
 
 const id = (name: string): string => bytesToHex(new TextEncoder().encode(name.padEnd(32, '.')))
@@ -56,7 +70,7 @@ function make(): Vectors {
     [['roots', list(phone, laptop, service)], ['closings', list(phone, laptop)], ['closings:später', list(laptop)]], state)
   const now = () => {
     const { step: _step, former: _former, ...signers } = state.signers
-    return { signers: hashed('signers', signers), lists: Object.fromEntries([...state.lists].map(([purpose, l]) => [purpose, hashed('signer-list', l)])) }
+    return { signers: hashed('signers', signers), lists: Object.fromEntries([...state.lists].map(([purpose, l]) => [purpose, hashedList(l)])) }
   }
   const start = now()
   const steps = CHAIN.map(({ by: [first, ...others], changes }, i) => {
@@ -70,7 +84,9 @@ function make(): Vectors {
     expect(step.step.hash).toBe(out.step.hash)
     return step
   })
-  return { log: LOG, start, steps }
+  const long = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 256].map(n => hashedList(signerList('rules', { ...USUAL_LIST, quorum: 'all' },
+    Object.fromEntries(Array.from({ length: n }, (_, i) => [bytesToHex(blake3Sync(Uint8Array.of(i))), { weight: 1 + i, until: NO_END, since: i }]))) as SignerList))
+  return { log: LOG, start, steps, lists: long }
 }
 
 describe('the vectors of a chain of steps', () => {
@@ -94,9 +110,32 @@ describe('the vectors of a chain of steps', () => {
     }
   })
 
+  it('has the root of a list of any length', () => {
+    for (const l of vectors.lists) expect(signerListHash(l.value)).toBe(l.hash)
+    expect(vectors.lists.map(l => Object.keys(l.value.signers).length)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 256])
+  })
+
   it('has another hash for another log, number, step before, change or list', () => {
     const { value, hash } = vectors.steps[1]!.step
     const others = [{ ...value, log: id('other') }, { ...value, number: 3 }, { ...value, before: value.changes }, { ...value, changes: value.before }, { ...value, lists: { ...value.lists, roots: value.before } }]
     expect(new Set([hash, ...others.map(v => stepHash(v.log, v.number, v.before, v))]).size).toBe(6)
+  })
+})
+
+/** Random chains with what the log refused, for the same readers. */
+const CHAINS = new URL('../vectors/signer-chains-v1.json', import.meta.url)
+
+describe('the vectors of random chains', () => {
+  const said = (chain: Chain): string[] => chain.facts.map(({ out }) => typeof out === 'string' ? out : 'refused' in out ? out.refused : 'step')
+  const usual = chainFile(1, 24, 40), rare = Array.from({ length: 5000 }, (_, i) => 1000 + i).find(seed => said(randomChain(seed, 40)).includes('SIGNERS_FULL'))!
+  const made = { ...usual, chains: [...usual.chains, randomChain(rare, 40)] }
+  if (process.env['SIGNERS_VECTORS'] === 'write') writeFileSync(CHAINS, `${JSON.stringify(made)}\n`)
+
+  it('are what the log makes of them, with every way a fact can go', () => {
+    expect(JSON.parse(readFileSync(CHAINS, 'utf8'))).toEqual(made)
+    const ways = new Set(made.chains.flatMap(said))
+    expect([...ways].sort()).toEqual(['SIGNERS_ASK_UNKNOWN', 'SIGNERS_FULL', 'SIGNERS_INVALID', 'SIGNERS_STEP_TAKEN', 'SIGNERS_UNAUTHORIZED', 'SIGNERS_WAITS', 'step', 'stopped', 'waits'])
+    // Some of the steps took the place of another one
+    expect(made.chains.flatMap(({ facts }) => facts.filter((f, i) => typeof f.out === 'object' && 'step' in f.out && i > 0 && f.under.hash !== facts[i - 1]!.has.step)).length).toBeGreaterThan(0)
   })
 })

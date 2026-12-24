@@ -8,7 +8,7 @@ import {
   decodeAnyEntry, decodeEntry, decodeKernelCbor, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
   MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, showPart,
   type AuthorityOracle, type CommandOutcomeRecord, type DomainFoldEngine, type Entry, type EntryCommand, type EntryDraft, type EntryExpectation, type EntryPart, type EntryRequest,
-  type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldRow, type LogEntry, type PendingStep, type SentEntry,
+  type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldInterruption, type FoldRow, type KeyOf, type LogEntry, type PendingStep, type SentEntry,
 } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
@@ -18,13 +18,14 @@ import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.
 import type { ActUntil, AttestedFold, OwnDraft, PreparedFold } from './log-session-derivations.js'
 import { claimNote } from '@chronolog/derivations'
 import { claimContext, commandTopics } from './log-session-derivations.js'
-import type { FoldedCut, PendingOutboxItem } from './log-session-types.js'
+import type { FoldedCut, PendingOutboxItem, ShownWithKeys } from './log-session-types.js'
 import type { DomainRecord } from './log-session-types.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionAuthoringAccess {
+  readonly keyOf: KeyOf
   /** The author time for a new fact of `domain`: the clock, kept above the newest anchor and the last write. */
   authorNow(domain: string): number
   /** Throws `AUTHOR_TIME_BEFORE_GENESIS` for an explicit author time before the log's genesis. */
@@ -37,7 +38,7 @@ export interface LogSessionAuthoringAccess {
   /** Whether the log takes a write of `atMs` under this epoch of a group. */
   readonly sealsAt: (group: string, epoch: string, atMs: number) => boolean
   readonly authorityView: LogAuthorityView | null
-  authorityAllowsMe(action: string): boolean
+  mayWriteIn(domain?: string): boolean
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
@@ -65,6 +66,7 @@ export interface LogSessionAuthoringAccess {
   foldMoves(domain: string): number
   /** The steps each stopped fold waits for. */
   readonly pendingSteps: ReadonlyMap<string, readonly PendingStep[]>
+  readonly interruptedFolds: ReadonlyMap<string, FoldInterruption>
   readonly deferredAttestFacts: Set<string>
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
@@ -135,6 +137,8 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    * content references its parts carry by itself (`declarations`).
    */
   readonly content?: readonly string[]
+  /** What it shows of other logs, and the keys behind the words in it. */
+  readonly shown?: ShownWithKeys
   /** The person was shown these commands and agreed to them: only an app that asked them itself says so (`LogEntry.approved`). */
   readonly approved?: boolean
   /**
@@ -173,7 +177,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
 
   // A device that holds no write here writes as a guest where the page opens writes (`opensWrites`):
   // to this log only, with its sign-in credential when it has one (`writeAsGuest`)
-  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
+  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.mayWriteIn(spec.domain) &&
     opensWrites(session.authorityView.latest().registers)
   const previews = (params.previews ?? []).map(p => {
     // Preview content is public: a private domain's would show what its readers alone may see
@@ -189,6 +193,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.request !== undefined ? { request: params.request } : {}),
     ...(params.expects !== undefined ? { expects: params.expects } : {}),
     ...(params.content !== undefined ? { content: params.content } : {}),
+    ...(params.shown !== undefined ? { shown: params.shown.rows } : {}),
     ...(params.approved === true ? { approved: true } : {}),
   }, {
     ...(params.authorTimeMs !== undefined && params.datedByClock !== true ? { backdated: true } : {}),
@@ -205,6 +210,8 @@ export interface AuthoredWrite {
   readonly provisionalOutcome: CommandOutcomeRecord | undefined
   /** Every command's outcome, in order. */
   readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
+  /** Why it has no outcome yet: what the fold here stopped at before it (`interruptedFolds`). Null for one that has, or that is folded in a moment. */
+  readonly pending: FoldInterruption | null
 }
 
 /** An entry of this device before anybody signed it. `seal`: a hidden author's own, made already. */
@@ -275,7 +282,7 @@ const idOf = (open: Omit<Entry, 'seal'>): Uint8Array => entryId(open.head, entry
  * Entries of this device, of domains with one label, as everybody gets them: signed, and in a private
  * domain sealed for its readers. Without a key of the group they stay here (`unsealed`) until it comes.
  */
-export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'identity' | 'getGroupKey' | 'privacyAt' | 'pseudonymFor'>, own: readonly OwnEntry[]): Promise<KeptEntry[]> {
+export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'identity' | 'getGroupKey' | 'privacyAt' | 'pseudonymFor' | 'keyOf'>, own: readonly OwnEntry[]): Promise<KeptEntry[]> {
   const labelOf = (domain: string) => domainLabel(session.domainSpecs.get(domain))!, { signingSeed } = session.identity
   if (own.length === 0) return []
   const label = labelOf(own[0]!.domain), ids = own.map(({ open }) => idOf(open))
@@ -303,7 +310,7 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
       seed = as.seed
       open = hiddenAround({ ...open, seal }, as.by)
     }
-    const id = idOf(open), contents = entryContents(open.seed, open.parts), sealing = await sealFor(label, key, contents, id), copy = entryCopy(id, sealing)
+    const id = idOf(open), contents = entryContents(open.seed, open.parts, session.keyOf), sealing = await sealFor(label, key, contents, id), copy = entryCopy(id, sealing)
     const sent = { head: open.head, root: entryRoot(open.seed, open.parts), content: open.parts[0]![0] === 'content' ? showPart(open.seed, open.parts, 0) : null, sealing }
     bySigner.set(seed, [...bySigner.get(seed) ?? [], { i, at: open.head.at ?? 0, id, copy, sent, contents }])
   }
@@ -326,7 +333,7 @@ export function ownEntryOf(row: KeptEntry): OwnEntry {
   const entry = decodeAnyEntry(row.entry!)
   if (!('sealing' in entry)) { const { seal, ...open } = entry; return { domain: row.domain, open, seal } }
   const inside = readContents(entry, row.contents!)!
-  if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, ...inside } }
+  if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, seed: inside.seed, parts: inside.parts } }
   const { seal, ...open } = entryFromPart(inside.parts.at(-1)!)
   return { domain: row.domain, open, seal }
 }
@@ -393,8 +400,8 @@ export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' |
 
 /** What `entry` says, for one that says it again. */
 export function draftOf(entry: LogEntry): EntryDraft {
-  const { request, commands, says, notes, expects, content, approved, along, family, takes } = entry
-  return { request: request!, commands, says, notes, expects, content, approved, along, family, ...(takes === null ? {} : { takes: takes.signed }) }
+  const { request, commands, says, notes, expects, content, shown, approved, along, family, takes } = entry
+  return { request: request!, commands, says, notes, expects, content, shown, approved, along, family, ...(takes === null ? {} : { takes: takes.signed }) }
 }
 
 async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, asked: OwnDraft, options: Parameters<typeof commitAuthored>[3] & { origin: number | null }, group: PendingOutboxItem[]): Promise<AuthoredWrite> {
@@ -517,7 +524,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       await stageAuthored(session, domain, claims, { origin: options.origin, attest: false, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}) }, group)
     }
   }
-  return { entry, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
+  return { entry, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes, pending: outcomes.length < topics.length ? session.interruptedFolds.get(domain) ?? null : null }
 }
 
 /** A write of this device said again at another time (`LogSession.#writeAgain`): the same request, a new entry. */

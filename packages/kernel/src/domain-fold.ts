@@ -7,6 +7,7 @@ import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import type { FactLabel } from './codec.js'
 import type { EntryRequest } from './entry.js'
+import { bringsSource, type Given, type ShownRows, type TakenRow } from './shown.js'
 import { writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
 import type { DurableContinuation } from './contracts.js'
 import {
@@ -375,6 +376,8 @@ export interface DomainFoldContext {
   resultOf(updateIndex: number): unknown
   /** Content the entry names beside what its commands do (`LogEntry.content`). */
   readonly content: readonly string[]
+  /** What the entry shows of other logs, checked (`tx.shown`). */
+  readonly shown: readonly Given[]
   readonly effectiveTimeMs: number
   /** The domain the command folds in, and its label. */
   readonly domain: string
@@ -411,6 +414,23 @@ export interface DomainFoldContext {
   beforeWork(doubted?: boolean): void
 }
 
+/**
+ * How a domain goes by other logs (docs/SHOWN.md). It decides from the entry and the source's record alone; what a signature check said once may be remembered.
+ * A key that isn't here is a fault of this device: it throws a `FoldInterruptedError`.
+ */
+export interface ShownCheck {
+  /** One shown part against the record of its source, undefined where the domain has none. `ended`: by this very part the source stopped counting, and only that is kept. */
+  readonly take: (shown: ShownRows, record: unknown, atMs: number) => { readonly refused: string } | { readonly given: Given; readonly record: unknown; readonly takes: readonly TakenRow[]; readonly ended: boolean }
+  /** What `["say/n", "source", value]` makes: a source with a new record. Null where it says none. */
+  readonly source: (value: unknown) => { readonly name: string; readonly record: unknown } | null
+}
+/** The record of the source `name` is this topic of the domain. Nothing binds such a name. */
+export const SOURCE_TOPICS = 'source/'
+/** Runs those topics: no command changes one. SHA-256 of `chronolog/source/v1`. */
+const SOURCE_PROGRAM: DomainProgram = { hash: '0190dbb10361c099085b5295dfda3b614b79b14bd766e8919cdaa341f082192c', parallel: true, reduce: () => { throw new ProgramRejectedError('SOURCE_RECORD') } }
+/** What a fact that brings a word or a rule claims of a record, beside its commands. */
+const BRINGS = '\0brings'
+
 /** One fact to fold, and where it is judged: the authority as of its place in the log. */
 export interface FoldRow {
   readonly entry: LogEntry
@@ -423,7 +443,7 @@ export interface FoldRow {
    * finished behind one the last fold stopped at is not run again when it comes back with the same.
    */
   readonly basis?: number
-  /** Called whenever its programs are about to run: again when a run ahead of its turn went stale. */
+  /** Called whenever its programs are about to run: again when a run ahead of its turn went stale. What it throws counts as their fault, and they don't run. */
   readonly begin?: () => void
   /** Called when it is folded in order: the engine holds exactly the facts up to it. */
   readonly committed?: (folded: FoldedFact) => void
@@ -523,7 +543,7 @@ function resultBytes(result: unknown, topic: string): number {
  *   names it); the fold goes on once the node is fetched.
  * - `host-fault`: anything else that depends on this device rather than on the log (a sandbox or
  *   runtime crash, a failed fetch, a local inconsistency, an unexpected exception); the fold is
- *   tried again on the next sync or open.
+ *   tried again by itself once that is over.
  * - `derivation-pending`: the fact's program asked for a derivation (`derivation` names it) that
  *   nobody has claimed yet and that this replica leaves unexecuted until a claim arrives or its
  *   user needs it; the fold goes on from this fact when either happens.
@@ -558,6 +578,8 @@ export interface FoldInterruption {
   readonly derivation?: string
   /** The epoch key the fold waits for (`key-missing`), when the reader could name it. */
   readonly key?: FoldInterruptionKey
+  /** After several tries the device lets it rest: it tries again after a long while, once something changed, or when asked (`LogSession.retryFold`). */
+  readonly resting?: true
   /** What went wrong, for people: never part of any state or outcome. */
   readonly message: string
 }
@@ -572,7 +594,7 @@ export interface FoldedPrefix {
 /**
  * The fold stopped before a fact on a fault of this device, not of the log: nothing of that fact
  * (and nothing after it in the batch) is committed, so the fact stays pending and is folded when
- * a retry gets past the fault (after fetching `missing`, on the next sync, or on the next open).
+ * a retry gets past the fault (after fetching `missing`, a while later, or on the next open).
  * Every replica that does get past it decides it alike; no replica decides it differently because
  * it lacked something.
  *
@@ -825,6 +847,7 @@ export class DomainFoldEngine {
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${index}` -> outcome
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
   readonly #costSchedule: CostSchedule
+  readonly #shown: ShownCheck | undefined
 
   constructor(options: {
     readonly domain: string
@@ -833,6 +856,8 @@ export class DomainFoldEngine {
     readonly logId: string
     readonly familyRootLogId?: string
     readonly costSchedule?: CostSchedule
+    /** Without it an entry that shows something stops the fold: this host cannot judge it. */
+    readonly shown?: ShownCheck
   }) {
     this.domain = options.domain
     this.label = options.label
@@ -840,6 +865,8 @@ export class DomainFoldEngine {
     this.logId = options.logId
     this.familyRootLogId = options.familyRootLogId
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
+    this.#shown = options.shown
+    this.#programs.set(SOURCE_PROGRAM.hash, SOURCE_PROGRAM)
   }
 
   /** The topics whose programs run once for each command (`batchTopics` has the others). */
@@ -1317,10 +1344,11 @@ export class DomainFoldEngine {
     const { entry } = row, assumed = this.#failedExpectation(entry.expects, note)
     if (assumed !== null) return assumed
     if (batch.refused !== undefined) return batch.refused
+    if (entry.shown.length > 0) return `SHOWN_NOT_READ:${batch.topic}`
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
     const { by: authorHex } = entry, since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic) ?? '')
     if (since !== undefined && timeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${batch.topic}`
-    if (row.authority.guest?.(entry, batch.topic, row.authorityPosition, timeOf(row)) === undefined && !row.authority.can(authorHex, 'write', batch.topic, row.authorityPosition)) return `UNAUTHORIZED_WRITE:${batch.topic}`
+    // Who may do what is the program's to say, so nobody can freeze through the page what somebody has in it
     const budget = row.authority.fuelBudget(authorHex, batch.topic, row.authorityPosition)
     return batch.bound.fuel > Math.min(budget.mode === 'unmetered' ? Infinity : budget.max, this.#costSchedule.perPartMaxFuel) ? 'FACT_FUEL_EXCEEDED' : null
   }
@@ -1336,8 +1364,16 @@ export class DomainFoldEngine {
       const states = new Map<string, TreeState | null>(), waiting = new Map<string, readonly Uint8Array[]>()
       for (const [topic, tree] of group.topics) { states.set(topic, await this.#merged(topic, tree)); waiting.set(topic, tree.waiting) }
       const commands = group.jobs.map(({ row, plan }) => ({ entry: row.entry, input: plan!.batch!.input, placeMs: row.placeMs ?? timeOf(row) }))
-      for (const job of group.jobs) job.row.begin?.()
-      await group.program.run(commands, states, group.sinceMs, result => {
+      // One that may not run ends the run before it
+      let held: { readonly error: unknown } | null = null
+      for (const [i, { row }] of group.jobs.entries()) {
+        try { row.begin?.() } catch (error) {
+          commands.length = i
+          held = { error }
+          break
+        }
+      }
+      if (commands.length > 0) await group.program.run(commands, states, group.sinceMs, result => {
         const job = group.jobs[done]!, { id: factId, by } = job.row.entry, { index, topic, bound: { uses } } = job.plan!.batch!, run = job.run!
         const accepted = result.code === 'accepted', next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
         for (const u of uses) if (u.how !== 'add') run.reads.set(u.name, now.get(u.name)!)
@@ -1357,7 +1393,8 @@ export class DomainFoldEngine {
         job.state = 'done'
         done++
       })
-      if (done < group.jobs.length) throw new Error('BATCH_RUN_INCOMPLETE')
+      if (done < commands.length) throw new Error('BATCH_RUN_INCOMPLETE')
+      if (held !== null) throw held.error
     })().catch((error: unknown) => {
       // It stopped at one of them; those after it did not run
       for (const [i, job] of group.jobs.slice(done).entries()) { job.state = i === 0 ? 'failed' : 'waiting'; if (i === 0) job.error = error }
@@ -1541,6 +1578,14 @@ export class DomainFoldEngine {
       own.push({ topic, command: `${program.hash}\0${command}` })
     }
     for (const e of entry.expects) needs.add(headKey(e.topic))
+    // Who goes by a root that a record holds waits for those that bring one, and for no other reader
+    for (const { of, word } of entry.shown) if (typeof of === 'string') { if (word === null) needs.add(SOURCE_TOPICS + of); else own.push({ topic: SOURCE_TOPICS + of, command: BRINGS }) }
+    for (const { relation, value } of entry.says) {
+      const said = relation === 'source' ? this.#shown?.source(value) : undefined
+      if (said !== undefined && said !== null) own.push({ topic: SOURCE_TOPICS + said.name, command: BRINGS })
+    }
+    if (entry.says.length > 0) for (const k of [NAMES, PROGRAMS]) claims.add(k)
+    for (const { topic, command } of own) if (command === BRINGS) claims.add(headKey(topic))
     return { alone, needs: [...needs], claims: [...claims], own }
   }
 
@@ -1629,6 +1674,51 @@ export class DomainFoldEngine {
           const next = res.keep === true ? before : keptOutput(prog, res.state, topic)
           return { res, commit: () => { if (res.keep === true) kept.add(topic); else stagedState.set(topic, next) } }
         }
+
+        /** The records of other logs that this fact changes, and what it shows, before any command runs. */
+        const given: Given[] = [], marks = new Set<string>()
+        const refuseShown = (index: number, topic: string, reason: string): void => {
+          for (const [i, c] of (writing.commands.length > 0 ? writing.commands.map((c, i) => [i, c.topic] as const) : [[index, topic] as const])) outcomes.push({ factId, index: i, topic: c, status: 'rejected', reason, usage: ZERO_USAGE, totalFuel: 0 })
+        }
+        const keepRecord = (name: string, record: unknown): void => {
+          const topic = SOURCE_TOPICS + name
+          if (!this.hasTopic(topic)) { stagedDynamicTopics.add(topic); stagedBindings.set(topic, SOURCE_PROGRAM.hash) }
+          stagedState.set(topic, record)
+        }
+        const ownOutcome = (index: number, topic: string): void => { stagedOutcomes.push({ factId, index, topic, status: 'accepted', usage: ZERO_USAGE, totalFuel: 0 }) }
+        if (bringsSource(writing)) {
+          if (this.#shown === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
+          for (const [i, { relation, value }] of writing.says.entries()) {
+            if (relation !== 'source') continue
+            const said = this.#shown.source(value), topic = SOURCE_TOPICS + (said?.name ?? '')
+            const refused = said === null ? 'SOURCE_RULE_INVALID' : row.authority.can(authorHex, 'bind', topic, row.authorityPosition) ? null : `UNAUTHORIZED_SOURCE:${said.name}`
+            if (refused !== null) { refuseShown(i, topic, refused); return }
+            note(topic)
+            keepRecord(said!.name, said!.record)
+            if (writing.commands.length === 0) ownOutcome(i, topic)
+          }
+          for (const [i, shown] of writing.shown.entries()) {
+            const topic = typeof shown.of === 'string' ? SOURCE_TOPICS + shown.of : null
+            if (topic !== null) note(topic)
+            const before = topic === null ? undefined : getStagedState(topic), taken = this.#shown.take(shown, before, effectiveTimeMs)
+            const refused = 'refused' in taken ? taken.refused : taken.ended && writing.commands.length > 0 ? 'shown:ended' : null
+            // Without a command nothing else asks whether its author may write here
+            const mayNot = writing.commands.length > 0 || topic === null || row.authority.can(authorHex, 'write', topic, row.authorityPosition) ? null : `UNAUTHORIZED_WRITE:${topic}`
+            if (refused !== null || mayNot !== null) { refuseShown(writing.says.length + i, topic ?? '', refused ?? mayNot!); return }
+            if ('refused' in taken) return
+            for (const { place, mark } of taken.takes) {
+              const name = `${place}/${bytesToHex(mark)}`
+              if (marks.has(name)) { refuseShown(writing.says.length + i, topic ?? '', 'shown:taken'); return }
+              marks.add(name)
+            }
+            if (topic !== null && taken.record !== before) keepRecord(shown.of as string, taken.record)
+            given.push(taken.given)
+            if (writing.commands.length === 0) ownOutcome(writing.says.length + i, topic ?? '')
+          }
+        }
+
+        // Nothing keeps marks yet, so whether a row was taken before can't be told
+        if (marks.size > 0) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_MARKS_MISSING' })
 
         const there = (topic: string): boolean => this.hasTopic(topic) || stagedDynamicTopics.has(topic)
         /** Why `command` can't write `topic`, or null. Its first use makes a topic of a template, empty, which stays only if the fact is accepted. */
@@ -1734,6 +1824,7 @@ export class DomainFoldEngine {
             expects: writing.expects.map(e => e.topic),
             resultOf: i => stagedOutcomes.find(o => o.index === i)?.result,
             content: writing.content,
+            shown: given,
             effectiveTimeMs,
             domain: this.domain,
             label: this.label,
@@ -1835,6 +1926,7 @@ export class DomainFoldEngine {
                 expects: ctx.expects,
                 resultOf: i => i === ctx.updateIndex ? res.result : ctx.resultOf(i),
                 content: ctx.content,
+                shown: ctx.shown,
                 effectiveTimeMs: ctx.effectiveTimeMs,
                 domain: ctx.domain,
                 label: ctx.label,
@@ -1964,6 +2056,7 @@ export class DomainFoldEngine {
       logId: this.logId,
       ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,
+      ...(this.#shown !== undefined ? { shown: this.#shown } : {}),
     })
     for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)
     for (const [hash, prog] of this.#batches) copy.#batches.set(hash, prog)
