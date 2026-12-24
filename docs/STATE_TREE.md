@@ -276,8 +276,11 @@ await app.session.bindTopic({ domain, topic, module: casRef(await app.cas.put(so
 - **The copies go out with the write.** They are stored first. So a device that is closed before it sent them sends both when it is opened again, and until then nobody else sees anything of it.
 - **Each device that folds the write loads and opens all of the copy** before a program reads it. Then a copy that is broken somewhere says the same everywhere: it is content that the write didn't
   declare. A device that starts from a checkpoint loads what it needs.
-- **What is refused at once:** private content in a write or a binding of a public domain (`CONTENT_UNAVAILABLE`), and in an `initialState`, which stands in the clear; a root that isn't on this
-  device, or lacks something below it (`CONTENT_MISSING`). Nothing is recorded then.
+- **What is refused at once:** private content in a write or a binding of a public domain (`CONTENT_UNAVAILABLE`), and in an `initialState`, which stands in the clear; public content that has something
+  private below it, in any domain (`CONTENT_UNAVAILABLE`, with the name of the private one); a `bind` handed to `submitAuthority` with the plain name of private content (`CONTENT_PRIVATE`:
+  `bindTopic` puts in the name of the sealed copy); a root that isn't on this device, or lacks something below it (`CONTENT_MISSING`). Nothing is recorded then.
+- **It takes the group's key.** Until a new device has it, a write or a binding that names private content fails there, and nothing waits for the key.
+- **Members store such content twice,** the sealed copy and what they opened.
 - **The service sees** how many copies there are, how large each is and which one leads to which, that this write or binding brought them, and from the epoch's name which key sealed them.
 - **A checkpoint names a private program by its copies,** as the binding does. So a new device gets them with the service's first answer, like a program in the clear.
 - `session.bindings()` gives a program back under its own hash, once the device has opened it. Its `programHash` is made from the names that stand in the log.

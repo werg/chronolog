@@ -194,7 +194,7 @@ import { encodeLogWire } from './log-wire.js'
 import type { NamedContent } from './named-content.js'
 import type { BlobAsked, ProcessPrefetch } from './process-prefetch.js'
 import { publicNames, type PublicName } from './public-name.js'
-import { contentToPublish, type ContentToSend, namedMissing, PUBLICATION_READS, walkContent } from './log-content-probe.js'
+import { contentToPublish, type ContentToSend, MAX_INLINE_NODES, namedMissing, privateBelow, PUBLICATION_READS, walkContent } from './log-content-probe.js'
 import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
 import {
@@ -2926,7 +2926,7 @@ export class LogSession {
     if (pending.length > 1) {
       const missing = new Set<string>()
       for (const binding of pending) for (const hash of await programs.missing(binding)) missing.add(hash)
-      if (missing.size > 0) await this.fetchContent([...missing], undefined, { isPublic: !pending.some(b => this.#isOpened(b)) }).catch(() => undefined)
+      if (missing.size > 0) await this.#fetchBound([...missing]).catch(() => undefined)
     }
     for (const b of pending) {
       const program = await this.#programFor(b, programs)
@@ -3022,7 +3022,7 @@ export class LogSession {
     if (bindingDerivations(b) !== null) await this.#ensureDerivations()
     const missing = await programs.missing(b)
     if (missing.length > 0) {
-      try { await this.fetchContent(missing, undefined, { isPublic: !this.#isOpened(b) }) }
+      try { await this.#fetchBound(missing) }
       catch (cause) {
         if (b.takes === undefined) throw cause
         throw new FoldInterruptedError({ reason: 'missing-content', missing, detail: 'BIND_CONTENT_MISSING:' + b.topics[0]!, cause })
@@ -3606,6 +3606,7 @@ export class LogSession {
       cas: () => this.#modulePrograms!.options.cas,
       fetchContent: hashes => this.fetchContent(hashes),
       fetchOpen: (...asked) => this.#fetchOpen(...asked),
+      refusePrivate: hashes => refusePrivate(this.#claimed, hashes),
       declaredAfter: (domain, atMs) => [...this.#entries.known.get(domain)?.values() ?? []].flatMap(entry => entry.head.at! > atMs ? entry.content : []).slice(0, 256),
     }))
     this.#ownContentLoaded.catch(() => { this.#ownContentLoaded = null })
@@ -3619,17 +3620,26 @@ export class LogSession {
     const own = this.#opened.get(`${b.domain} ${b.programHash}`)
     return own !== undefined ? { ...b, ...own } : (domainLabel(this.#domainSpecs.get(b.domain)) ?? 'public') === 'public' ? b : undefined
   }
-  /** Then what it runs goes by its own hash, which the service may not hear. */
-  #isOpened(b: BindRegister): boolean { return this.#opened.has(`${b.domain} ${b.programHash}`) }
+  /** What such a binding runs, and names by a sealed copy only. */
+  readonly #behindCopies = new Set<string>()
   async #opens(b: BindRegister): Promise<BindRegister> {
-    if (this.#runOf(b) === undefined) this.#opened.set(`${b.domain} ${b.programHash}`, await (await this.#ownContent()).runs(b))
+    if (this.#runOf(b) === undefined) {
+      const own = await (await this.#ownContent()).runs(b), names = (of: Pick<BindRegister, 'module' | 'imports' | 'config'>) => contentResourceHashes([of.module, of.imports, of.config ?? null]), said = new Set(names(b))
+      for (const hash of names(own)) if (!said.has(hash)) this.#behindCopies.add(hash)
+      this.#opened.set(`${b.domain} ${b.programHash}`, own)
+    }
     return this.#runOf(b)!
+  }
+  /** Fetches what bindings run. What they name themselves anybody may hear, and the rest is asked for by its copy. */
+  async #fetchBound(hashes: readonly string[]): Promise<void> {
+    const open = hashes.filter(hash => !this.#behindCopies.has(hash)), others = hashes.filter(hash => this.#behindCopies.has(hash))
+    await Promise.all([open.length > 0 && this.fetchContent(open, undefined, { isPublic: true }), others.length > 0 && this.fetchContent(others)])
   }
 
   /** `program` as a binding of `domain` may name it to anybody (`OwnContent.bound`). It throws where it names private content that would have to go out openly. */
   async #nameable<T extends Omit<BindTopicParams, 'domain' | 'topic'>>(domain: string, program: T): Promise<T> {
     const sealed = this.#modulePrograms !== null && this.#states.epochs(domain) !== null
-    await refusePrivate(this.#authoringAccess, sealed ? contentResourceHashes([program.initialState ?? null]) : bindContent(program))
+    await refusePrivate(this.#claimed, sealed ? contentResourceHashes([program.initialState ?? null]) : bindContent(program))
     return sealed ? (await this.#ownContent()).bound(domain, program) : program
   }
 
@@ -4913,7 +4923,6 @@ export class LogSession {
 
   async #inlineContent(cas: ContentToSend, roots: readonly string[], results: NonNullable<PutContentBody['results']>):
     Promise<{ readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }> {
-    const MAX_INLINE_NODES = 512
     const MAX_INLINE_BYTES = results.length > 0 ? 64 * 1024 : 512 * 1024
     let walked: Awaited<ReturnType<typeof walkContent>>
     try { walked = await walkContent(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#at.holds, MAX_INLINE_NODES) } catch { return { kind: 'separate' } }
@@ -5185,9 +5194,25 @@ export class LogSession {
     return createApprovedAuthorityEntry({ logId: this.logId, creator, approver: withDevice(approver, this.authority?.latest().registers, this.identity), now: () => this.#authorNow(AUTHORITY_DOMAIN), assertions })
   }
 
+  /** Throws where `assertions` name content by its own hash that this device knows as private alone. Anybody may read them. */
+  #refusePrivateNames(assertions: readonly AuthorityAssertion[]): Promise<void> | undefined {
+    const names = contentResourceHashes([assertions])
+    // Nobody waits where nothing is named
+    return names.length === 0 ? undefined : this.#refusePrivateIn(names)
+  }
+
+  async #refusePrivateIn(names: readonly string[]): Promise<void> {
+    const hash = await privateBelow(this.#claimed, names, true)
+    if (hash !== undefined) {
+      throw Object.assign(new Error(`CONTENT_PRIVATE:${hash}: this device knows it as private content alone, and anybody may read the authority. \`bindTopic\` binds a program of a private domain by the name of its sealed copy`), { code: 'CONTENT_PRIVATE' })
+    }
+  }
+
   /** Settle authority assertions signed by another principal: one whose keys this device holds (a keyring publishing its wrap key), or an approver. */
   async submitAuthorityAs(author: LogPrincipalIdentity | Approver, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
     this.#assertOpen()
+    const names = this.#refusePrivateNames(assertions)
+    if (names !== undefined) await names
     return this.#change('ask' in author ? await this.#approvedChange(author, assertions) : createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions }))
   }
 
@@ -5305,6 +5330,8 @@ export class LogSession {
    */
   async submitAuthority(assertions: readonly AuthorityAssertion[], options?: SubmitAuthorityOptions): Promise<AuthorityFactResult | BatchBindRefused> {
     this.#assertOpen()
+    const names = this.#refusePrivateNames(assertions)
+    if (names !== undefined) await names
     // A batch program is tried before it is bound, whatever else the fact says (`bindTopic`)
     for (const a of assertions) {
       if (a.relation !== 'bind' && a.relation !== 'rebind') continue
@@ -13308,6 +13335,8 @@ export class LogSession {
 
   // These private views give each operation only the state and callbacks it needs.
   // Mutable references (such as the current service after handover) stay live across awaits.
+  readonly #claimed = ((session): LogSessionDerivationsAccess['claimed'] => ({ cas: () => session.#modulePrograms?.options.cas, states: session.#states, get hostHolds() { return session.#at.holds } }))(this)
+
   #branchesAccessView?: LogSessionBranchesAccess
 
   get #branchesAccess(): LogSessionBranchesAccess {
@@ -13348,7 +13377,7 @@ export class LogSession {
       initialBindings: this.#initialBindings,
       settledHistory: this.#settledHistory,
       baseEngine: domain => this.#baseEngine(domain),
-      get hostHolds() { return session.#at.holds },
+      claimed: this.#claimed,
       triedContent: async (...asked) => (await this.#ownContent()).tried(...asked),
       startsAfter: domain => this.startsAfter(domain),
       holdEarlier: domain => this.holdEarlier(domain),
@@ -13385,7 +13414,7 @@ export class LogSession {
       engines: this.#engines,
       syncBindings: (...args) => this.#syncBindings(...args),
       derivationUses: this.#derivationUses,
-      claimed: { cas: () => this.#modulePrograms?.options.cas, states: this.#states, get hostHolds() { return session.#at.holds } },
+      claimed: this.#claimed,
       claimAnySize: this.#deriveOptions?.claimAnySize === true,
       foldedCount: domain => this.#runs.has(domain) ? null : this.#liveFolds.get(domain)?.items.length ?? null,
       abortable: this.#abortable,
@@ -13722,7 +13751,7 @@ export class LogSession {
       ownWrite: (domain, factId, origin) => this.#noteOwnWrite(domain, factId, origin),
       learnKey: publicKey => { this.keys.add(publicKey) },
       canIAttest: (...args) => this.#canIAttest(...args),
-      claimed: { cas: () => this.#modulePrograms?.options.cas, states: this.#states, get hostHolds() { return session.#at.holds } },
+      claimed: this.#claimed,
       claimAnySize: this.#deriveOptions?.claimAnySize === true,
       attestDerivations: (...args) => this.#attestDerivations(...args),
       rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
