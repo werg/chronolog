@@ -173,7 +173,7 @@ it('a run in a private domain that waits for a drive file never asks the service
   await p.settle(p.a)
   await p.a.publishCheckpoint('os')
   const vfs = p.a.session.getEngine('os').getTopicState('vfs') as { readonly treeRoot?: string } | undefined
-  const driveNodes = vfs?.treeRoot ? [...await p.a.cas.reachable([vfs.treeRoot.slice('cas:sha256-'.length)], 'private')] : []
+  const driveNodes = vfs?.treeRoot ? [...await p.a.cas.reachable([vfs.treeRoot.slice('cas:sha256-'.length)])] : []
   expect(driveNodes.length).toBeGreaterThan(0)
   // Second run executes on a cold replica that starts from the checkpoint and lacks the private drive file
   await p.run(p.a, { program: 1 })
