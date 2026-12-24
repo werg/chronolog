@@ -4,6 +4,7 @@
 // Chrome 137, Firefox 153, Safari 27, Node 24); where it cannot, the step starts again instead.
 
 import { compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { HostFaultError } from './sandbox-errors.js'
 
 /**
  * The calls that may pause, with their parameters as in `wasm-call-types.ts`. Made again, each must do
@@ -24,14 +25,21 @@ type Entry = (...args: (number | bigint)[]) => number | bigint | (number | bigin
 interface StackSwitching {
   readonly Suspending?: new (call: () => Promise<void>) => WebAssembly.ImportValue
   readonly promising?: (entry: Entry) => (...args: Parameters<Entry>) => Promise<ReturnType<Entry>>
+  readonly SuspendError?: new (message: string) => Error
 }
 const engine = WebAssembly as unknown as StackSwitching
 
 /** Whether this engine can pause a program in a call. */
 export const canPause = (): boolean => engine.Suspending !== undefined && engine.promising !== undefined
 
-/** `entry`, which may pause while it runs. */
-export const pausable: NonNullable<StackSwitching['promising']> = entry => engine.promising!(entry)
+/** `entry`, which may pause while it runs. An engine that then does not keep the stack is the device's failure: a program cannot cause it. */
+export const pausable: NonNullable<StackSwitching['promising']> = entry => {
+  const run = engine.promising!(entry)
+  return (...args) => run(...args).catch((error: unknown) => {
+    if (engine.SuspendError === undefined || !(error instanceof engine.SuspendError)) throw error
+    throw new HostFaultError('wasm continuation: the engine could not pause a program', { cause: error })
+  })
+}
 
 export interface PausedReads {
   /** After a call failed with `error`: whether the program can wait here for what it lacks. The loading then has begun. */
@@ -48,7 +56,7 @@ export function pausingImports(imports: WebAssembly.Imports, reads: PausedReads)
     Object.entries(names).map(([name, params]) => ({ module, name, params, call: imports[module]?.[name] as Call | undefined })))
   // Only the engine's own calls may lie between the program and where it pauses, so what asks for
   // the pause is Wasm: a loop around the host's call, which is an ordinary one until it lacks something.
-  const { exports } = instantiateWasm(pauseModule ??= compilePauseModule(calls.map(({ params }) => params)), {
+  const { exports } = instantiatePauses(calls.map(({ params }) => params), {
     host: Object.fromEntries(calls.map(({ call }, i) => [`${i}`, (...args: unknown[]) => {
       const counter = reads.fuel(), before = counter.value as bigint
       try { return call!(...args) } catch (error) {
@@ -65,6 +73,13 @@ export function pausingImports(imports: WebAssembly.Imports, reads: PausedReads)
 }
 
 let pauseModule: WebAssembly.Module | undefined
+
+/** The module is ours and always the same, so what fails here is the device, never the program. */
+function instantiatePauses(signatures: readonly string[], imports: WebAssembly.Imports): WebAssembly.Instance {
+  try { return instantiateWasm(pauseModule ??= compilePauseModule(signatures), imports) } catch (error) {
+    throw new HostFaultError('wasm continuation: the engine could not instantiate the calls that pause', { cause: error })
+  }
+}
 
 /** For each signature a function that makes `host.<i>` until it answers something else than `AGAIN`, with `pause.loaded` between. */
 function compilePauseModule(signatures: readonly string[]): WebAssembly.Module {
