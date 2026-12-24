@@ -280,9 +280,9 @@ sent = [ head, root, content or null, [ group, epoch, nonce, ciphertext ], seal 
 content = [ part, salt, place, way ]                            as any shown part
 ```
 
-- **The ciphertext** holds `[seed, parts]` without `content`, the only open part, or `[seed, parts, keys]`. `keys` are whole keys of those who signed
-  inside, as far as the log may not have them: the service can't see whose they are, so it can't say that it lacks one. They are no part of the entry
-  and don't change its id. It is always the first one, so everybody counts the others alike. It is
+- **The ciphertext** holds `[seed, parts, keys]` without `content`, the only open part. It is always the first one, so everybody counts the others alike.
+  `keys` are whole keys of those who signed inside, as far as the log may lack them, ascending by their bytes and mostly none: the service can't see
+  whose they are, so it could never ask for one. A copy with any other key in it is none. They are no part of the entry and don't change its id. It is
   encrypted with the group key (`epoch.ts`), with the entry's id as the associated data, so it opens for no other entry.
 - **The author's signature covers the id, the group, the epoch and the hash of the ciphertext.** So the service can check everything it acts on, and
   learns nothing about the other parts, not even whether a guess is right.

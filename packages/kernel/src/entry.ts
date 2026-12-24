@@ -6,7 +6,7 @@
 import { blake3Key, blake3Keyed, blake3Sync, type Blake3Key, bytesToHex, compareBytes, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
-import { idOfKey, type WholeKey } from './keys.js'
+import { idOfKey, type KeyOf, wholeKeys, type WholeKey } from './keys.js'
 
 export const ENTRY_FORMAT = 2
 /** Entries signed together at most, and so the parts' and their way's bound too. */
@@ -397,21 +397,34 @@ export interface SentEntry {
   readonly seal: EntrySeal
 }
 
-/** What gets sealed: the seed and all parts but `content`. */
-export function entryContents(seed: Uint8Array, parts: readonly EntryPart[], keys: readonly WholeKey[] = []): Uint8Array {
+/** Who signed something inside an entry besides whoever seals it: whom it names `with` it, and those of an entry it takes over or that a hidden author signed. */
+const signersInside = (parts: readonly EntryPart[]): Uint8Array[] => parts.flatMap(part => {
+  if (part[0] === 'with') return Array.isArray(part[1]) ? (part[1] as unknown[]).filter(isDigest) : []
+  if (part[0] !== 'entry') return []
+  const by = Array.isArray(part[1]) ? (part[1] as unknown[])[3] : null, inner = part[3]
+  return [...isDigest(by) ? [by] : [], ...Array.isArray(inner) && inner.every(Array.isArray) ? signersInside(inner as unknown as EntryPart[]) : []]
+})
+
+/**
+ * What gets sealed: the seed, all parts but `content`, and whole keys of those who signed inside, as far as they are here and the log may lack them (`inLog`).
+ * Those can't go beside it as elsewhere: the service would learn who they are, and nobody but the group could tell that one is missing.
+ */
+export function entryContents(seed: Uint8Array, parts: readonly EntryPart[], keyOf: KeyOf = () => null, inLog: (id: string) => boolean = () => false): Uint8Array {
   assertNames(parts)
-  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts, ...keys.length === 0 ? [] : [keys]])
+  const keys = wholeKeys(signersInside(parts).filter(id => !inLog(bytesToHex(id))), keyOf).sort((a, b) => compareBytes(a[1], b[1]))
+  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts, keys])
 }
 
 /** What was sealed in `sent`, or null if it doesn't give the root in clear: then this copy is none, for every member alike. */
 export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents: Uint8Array): { readonly seed: Uint8Array; readonly parts: readonly EntryPart[]; readonly keys: readonly WholeKey[] } | null {
   try {
     const value = decodeKernelCbor(contents)
-    if (!Array.isArray(value) || value.length < 2 || value.length > 3) return null
-    const [seed, sealed, keys = []] = value as [Uint8Array, EntryPart[], WholeKey[]?]
-    if (value.length === 3 && (!Array.isArray(keys) || keys.length === 0 || keys.some(key => idOfKey(key) === null))) return null
-    if (!Array.isArray(sealed) || !sealed.every(Array.isArray) || sealed.some(([name]) => name === 'content')) return null
-    const parts = sent.content === null ? sealed : [sent.content.part, ...sealed]
+    if (!Array.isArray(value) || value.length !== 3) return null
+    const [seed, sealed, keys] = value as [Uint8Array, EntryPart[], WholeKey[]]
+    if (!Array.isArray(keys) || !Array.isArray(sealed) || !sealed.every(Array.isArray) || sealed.some(([name]) => name === 'content')) return null
+    const parts = sent.content === null ? sealed : [sent.content.part, ...sealed], inside = new Set(signersInside(parts).map(bytesToHex))
+    // Keys of those who signed in it, each once, and nothing else
+    if (keys.some((key, i) => { const id = idOfKey(key); return id === null || !inside.has(id) || (i > 0 && compareBytes(keys[i - 1]![1], key[1]) >= 0) })) return null
     return compareBytes(entryRoot(seed, parts), sent.root) === 0 ? { seed, parts, keys } : null
   } catch { return null }
 }

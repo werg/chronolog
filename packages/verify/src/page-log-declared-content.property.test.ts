@@ -9,8 +9,9 @@ import {
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, stateRootOf } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, type LogServiceApi, stateRootOf } from '@chronolog/peer-session'
 import { claimNote } from '@chronolog/derivations'
+import { signHostRequest } from '@chronolog/peer-session/log-service'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -105,18 +106,26 @@ describe('page-log content reads: declared, held before settlement, never waited
         const module = `cas:sha256-${await setupCas.put(utf8(READER), [], 'public')}`
         expect((await setup.bindTopic({ domain: 'app', topic: 'doc', module, initialState: null })).ok).toBe(true)
 
-        const open = async () => {
-          const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+        const open = async (from: LogServiceApi = host) => {
+          const app = await LogApplicationSession.open({ genesis, identity: owner, host: from, store: new MemoryBytesStore(), syncIntervalMs: 0 })
           if (visibility === 'private') app.session.setGroupKey(group, 1, key)
           await app.sync()
           return app
         }
         // The writer holds both contents; only one is on the log. It hides the other from the step
-        // that would put it, as a writer that never puts what it names would
-        const writer = await open()
+        // that would put it, and lets it out by no request, also when the service asks for it, as a
+        // writer that never puts what it names would
+        let hidden: string | null = null
+        const writer = await open(new Proxy(host, { get(target, name) {
+          const value = Reflect.get(target, name, target) as unknown
+          if (name === 'putContent') return async (request: Parameters<LogServiceApi['putContent']>[0]) => {
+            if (request.body.nodes.some(node => node.hash === hidden)) throw new Error('CONTENT_HIDDEN')
+            return target.putContent(request)
+          }
+          return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+        } }))
         const cas = writer.cas
         const publish = writer.session.publishContent.bind(writer.session)
-        let hidden: string | null = null
         let holdingBack = false
         writer.session.publishContent = (roots: readonly string[]) => (holdingBack ? Promise.resolve(0) : publish(roots.filter(r => r !== hidden)))
         const put = async (text: string, hide: boolean): Promise<{ ref: JsonValue; id: string }> => {
@@ -183,6 +192,48 @@ describe('page-log content reads: declared, held before settlement, never waited
       }),
       { numRuns: 20 },
     )
+  }, 600_000)
+
+  /**
+   * A declared tree lies in parts: in the log, in shared content (which vouches for what lies there whole, or for nothing while it is
+   * filling), at the device, or nowhere. A write is kept exactly if no node of it is nowhere, whatever the device was served before,
+   * and then every node can be read at the service.
+   */
+  it('a write is kept exactly if each node of what it declares is somewhere', async () => {
+    const PLACES = ['log', 'shared', 'device', 'both'] as const
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.record({ place: fc.constantFrom(...PLACES), nowhere: fc.integer({ min: 0, max: 11 }).map(n => n === 0), above: fc.nat() }), { minLength: 1, maxLength: 12 }),
+      fc.boolean(), fc.boolean(), async (spec, vouches, looked) => {
+        const all = new ContentAddressedStore({ store: new MemoryBytesStore() }), sharedStore = new MemoryBytesStore(), shared = new ContentAddressedStore({ store: sharedStore })
+        // Node 0 is the root; each other one hangs under one before it
+        const under = spec.map((_, i) => spec.flatMap(({ above }, j) => j > 0 && above % j === i ? [j] : []))
+        const ids: string[] = []
+        for (let i = spec.length - 1; i >= 0; i--) ids[i] = await all.put(utf8(`node ${i}`), under[i]!.map(j => ids[j]!), 'public')
+        const node = async (i: number) => (await all.get(ids[i]!, 'public'))!
+        const at = (...places: readonly string[]) => spec.flatMap(({ place, nowhere }, i) => !nowhere && places.includes(place) ? [i] : [])
+        const inShared = new Set(at('shared', 'both'))
+        for (const i of inShared) { const { bytes, links } = await node(i); await shared.put(bytes, links, 'public') }
+        const wholeThere = (i: number): boolean => inShared.has(i) && under[i]!.every(wholeThere)
+        const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(),
+          sharedContent: { store: sharedStore, holdsWhole: async hash => vouches && ids.includes(hash) && wholeThere(ids.indexOf(hash)) } })
+        const owner = createLogIdentity(), genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['doc'] }] })
+        const logged = await Promise.all(at('log').map(async i => ({ hash: ids[i]!, encoded: (await all.getRaw(ids[i]!, 'public'))!, partition: 'public' as const })))
+        if (logged.length > 0) await host.putContent(signHostRequest({ to: host.address, action: 'put_content', logId: genesis.logId, signer: owner, issuedAtMs: Date.now(), body: { nodes: logged, roots: [] } }))
+        const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+        try {
+          await app.sync()
+          const module = 'cas:sha256-' + await app.cas.put(utf8(READER), [], 'public')
+          expect((await app.session.bindTopic({ domain: 'app', topic: 'doc', module, initialState: null })).ok).toBe(true)
+          if (looked) await app.session.fetchContent(at('log', 'shared', 'both').map(i => ids[i]!), undefined, { links: false })
+          for (const i of at('device', 'both')) { const { bytes, links } = await node(i); await app.cas.put(bytes, links, 'public') }
+          const op = await app.submit({ operationId: 'one', updates: [{ topic: 'doc', input: { n: 1 } }], content: [ids[0]!] })
+          await app.sync()
+          const nowhere = spec.flatMap((s, i) => s.nowhere ? [ids[i]!] : [])
+          expect((await op.materialized()).outcome).toBe(nowhere.length === 0 ? 'accepted' : 'rejected')
+          if (nowhere.length === 0) expect((await host.getContent(genesis.logId, ids)).absent).toEqual([])
+          else expect(app.session.refusalOf(op.id)).toMatchObject({ code: 'CONTENT_UNAVAILABLE', reason: expect.stringMatching(new RegExp(`lacks (?:${nowhere.join('|')}) too`, 'u')) })
+        } finally { await app.close() }
+      }), { numRuns: 60 })
   }, 600_000)
 
   /**

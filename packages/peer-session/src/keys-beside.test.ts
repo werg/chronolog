@@ -1,10 +1,9 @@
 /** A signature names its signer by the key's id. The key itself goes along only to somebody who may lack it, and whoever lacks it after all asks. */
-import { KEY_SCHEME, bytesToHex, principalIdHexSync, principalIdSync, type PrincipalId } from '@chronolog/canonical'
-import { keysBeside } from '@chronolog/kernel'
+import { KEY_SCHEME, bytesToHex, compareBytes, principalIdHexSync, principalIdSync, type PrincipalId } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor, entryContents, entryPart, entryRoot, keysBeside, readContents, type EntryPart } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { admitAs, AUTHORITY_DOMAIN } from './datalog-authority.js'
-import { keysInside } from './entry-log.js'
 import { give, sealed, written } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { addGroupPseudonyms, buildLogGenesis, createLog, createLogIdentity, createPseudonym, groupEpoch, LogSession, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
@@ -228,13 +227,24 @@ it('of who signed inside a sealed entry the key lies under the seal: a reader ne
   expect([carrier.session.keyOf(member.id), carrier.told]).toEqual([member.publicKey, []])
 })
 
-it('an entry takes under its seal the keys that the log may lack, and no others', () => {
-  const [author, known, unknown, absent] = Array.from({ length: 4 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
-  const entry = { ...written(author, { logId: '11'.repeat(32), domain: 'notes', at: 1, commands: [{ topic: 'a', command: 'add', input: 1 }] }).said, along: [known, unknown, absent].map(({ publicKey }) => principalIdSync(publicKey)) }
-  const keyOf = keysBeside([author, known, unknown].map(({ publicKey }) => [KEY_SCHEME, publicKey] as const))
-  expect(keysInside(entry, entry.head.by, keyOf, id => id === known.id)).toEqual([[KEY_SCHEME, unknown.publicKey]])
+it('an entry takes under its seal the keys that the log may lack, of those who signed in it, and no others', () => {
+  const [author, known, unknown, absent, stranger] = Array.from({ length: 5 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+  const wholeOf = ({ publicKey }: LogPrincipalIdentity) => [KEY_SCHEME, publicKey] as const, inOrder = (keys: readonly LogPrincipalIdentity[]) => keys.map(wholeOf).sort((a, b) => compareBytes(a[1], b[1]))
+  const keyOf = keysBeside([author, known, unknown, stranger].map(wholeOf)), seed = new Uint8Array(32).fill(3)
+  const inner: EntryPart[] = [['request', 'a', null], ['do/0', 'a', 'add', 1], ['with', [known, unknown, absent].map(({ publicKey }) => principalIdSync(publicKey)).sort(compareBytes)]]
+  const head = { log: new Uint8Array(32).fill(1), domain: 'notes', by: principalIdSync(author.publicKey), at: 1 }
+  const around: EntryPart[] = [entryPart({ head, seed, parts: inner, seal: { signatures: [] } })]
+  const read = (parts: readonly EntryPart[], contents: Uint8Array) => readContents({ root: entryRoot(seed, parts), content: null }, contents)
+  expect(read(inner, entryContents(seed, inner, keyOf, id => id === known.id))?.keys).toEqual([wholeOf(unknown)])
   // Around a hidden author's stands a pseudonym
-  expect(keysInside(entry, principalIdSync(known.publicKey), keyOf, () => false)).toEqual([[KEY_SCHEME, author.publicKey], [KEY_SCHEME, unknown.publicKey]])
+  const all = entryContents(seed, around, keyOf)
+  expect(read(around, all)?.keys).toEqual(inOrder([author, known, unknown]))
+
+  // A copy with anything else in it is none
+  const [, parts] = decodeKernelCbor(all) as [Uint8Array, EntryPart[]], with_ = (keys: unknown) => read(around, encodeKernelCbor([seed, parts, keys]))
+  expect(with_([])?.keys).toEqual([])
+  for (const keys of [inOrder([author, stranger]), inOrder([author, known]).reverse(), [wholeOf(author), wholeOf(author)], [[KEY_SCHEME, new Uint8Array(3)]], null]) expect(with_(keys)).toBeNull()
+  expect(read(around, encodeKernelCbor([seed, parts]))).toBeNull()
 })
 
 it('the key of a pseudonym is stored like any other, and with nothing of the member behind it', async () => {

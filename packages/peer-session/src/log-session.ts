@@ -170,7 +170,7 @@ import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type Previe
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
-import { contentToPublish, type ContentToSend, PUBLICATION_READS } from './log-content-probe.js'
+import { contentToPublish, type ContentToSend, NamedContent, namedMissing, PUBLICATION_READS, walkContent } from './log-content-probe.js'
 import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
 import {
@@ -3592,7 +3592,6 @@ export class LogSession {
           for (let i = 0; i < batch.length; i++) {
             const node = batch[i]!
             this.#hostHolds.add(node.hash)
-            for (const link of node.links) this.#hostHolds.add(link)
             if (existing[i] !== null) continue
             fresh.push({ hash: node.hash, bytes: node.encoded, partition: 'public' })
             freshBytes += node.encoded.byteLength
@@ -3877,10 +3876,7 @@ export class LogSession {
           const cachedNode = cachedNodes.get(at)
           if (cachedNode !== undefined) {
             this.#hostHolds.add(n.hash)
-            for (const link of cachedNode.links) {
-              this.#hostHolds.add(link)
-              if (closure) allowed.add(link)
-            }
+            if (closure) for (const link of cachedNode.links) allowed.add(link)
             answered.add(n.hash)
             seen.add(n.hash)
             if (progress?.links !== false) for (const link of cachedNode.links) if (!seen.has(link)) want.push(link)
@@ -3896,10 +3892,7 @@ export class LogSession {
           // Named by its hash just above, and the store decodes it in full: here only its links are read
           const nodeLinks = trustedCasNodeLinks(bytes)
           this.#hostHolds.add(n.hash)
-          for (const link of nodeLinks) {
-            this.#hostHolds.add(link)
-            if (closure) allowed.add(link)
-          }
+          if (closure) for (const link of nodeLinks) allowed.add(link)
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
           seen.add(n.hash)
@@ -4312,17 +4305,8 @@ export class LogSession {
         })
       },
     }
-    const asked = new Set<string>()
-    const send = (): Promise<number> => this.#requested(() => this.#publishContentChecked(source, host, [top]))
-    for (;;) {
-      try { return await send() } catch (error) {
-        // Content that this device never read: whoever has it gives it
-        const lacking = /^CONTENT_NOT_PUBLIC:([0-9a-f]{64})/u.exec(error instanceof Error ? error.message : '')?.[1]
-        if (lacking === undefined || asked.has(lacking)) throw error
-        asked.add(lacking)
-        await this.fetchContent([lacking])
-      }
-    }
+    // Content that this device never read and the service lacks: whoever has it gives it (`NamedContent`)
+    return this.#requested(() => this.#publishContentChecked(source, host, [top]))
   }
 
   /** Where the readers of a private domain find `hashes`. What the service gives anyone who asks stays as it is; the rest is sealed for them (log-sealed-content.ts). */
@@ -4355,36 +4339,69 @@ export class LogSession {
     return rest
   }
 
-  /**
-   * `#publishContentNow`, sent again once when the host refuses a root for a node it lacks
-   * (`CONTENT_UNAVAILABLE:<hash>`): the walk skipped that node on a `#hostHolds` hint the host does
-   * not bear out (the links of a node it served, which it may hold only in part). The hints go, and
-   * the second walk asks the host what it holds whole instead.
-   */
+  /** Only what the host does not hold yet goes out, and what it then names as missing (`NamedContent`). */
   async #publishContentChecked(cas: ContentToSend, host: LogServiceApi, roots: readonly string[]): Promise<number> {
-    try {
-      return await this.#publishContentNow(cas, host, roots)
-    } catch (err) {
-      if (!(err instanceof Error && err.message.includes('CONTENT_UNAVAILABLE:'))) throw err
-      this.#hostHolds.clear()
-      return this.#publishContentNow(cas, host, roots)
+    // A machine's next state shares all but a few pages with the one the host already took, so the walk stops at every
+    // subtree it took before. A large new graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
+    const { here, elsewhere } = await contentToPublish(cas, roots, this.#hostHolds, this.#contentProbe(host))
+    let sent = 0
+    for (let named: NamedContent | null = null, next = here; ;) {
+      try {
+        // What came with roots that were refused stays there, so it isn't sent again
+        sent += next.length
+        await this.#putNodes(cas, host, next, roots)
+        // Closed under links: the host found all that lies under the roots
+        for (const hash of [...here, ...elsewhere]) this.#hostHolds.add(hash)
+        return sent
+      } catch (err) {
+        const missing = namedMissing(err)
+        if (missing === null) throw err
+        named ??= this.#named(cas, roots)
+        const more = await named.take(missing, this.#contentProbe(host))
+        if ('why' in more) throw new Error(`${errorMessage(err)}; ${more.why}`, { cause: err })
+        this.#hostHolds.clear()
+        next = more
+      }
     }
   }
 
-  async #publishContentNow(cas: ContentToSend, host: LogServiceApi, roots: readonly string[]): Promise<number> {
-    // Only what the host does not hold yet: a machine's next state shares all but a few pages
-    // with the one it already took, so the walk stops at every subtree it took before. A large new
-    // graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
-    const hashes = await contentToPublish(cas, roots, this.#hostHolds, async asked => (await host.holdsContent(this.logId, asked)).held)
+  readonly #contentProbe = (host: LogServiceApi) => async (asked: readonly string[]): Promise<readonly string[]> => (await host.holdsContent(this.logId, asked)).held
+
+  /** What a host names of what lies under `roots`. A node that isn't here is fetched by itself from whoever within reach has it. */
+  #named(cas: ContentToSend, roots: readonly string[]): NamedContent {
+    return new NamedContent(cas, roots, async hashes => {
+      const own = this.#modulePrograms?.options.cas
+      if (own !== undefined) await this.#fetchNodesInto(own, this.host, hashes, null, { links: false, bestEffort: true })
+    })
+  }
+
+  /** Give the host `hashes`, which it named as missing from what an entry declares. Why not, when this device can do nothing more about them. */
+  async #giveNamed(named: NamedContent, hashes: readonly string[]): Promise<string | null> {
+    const host = this.host
+    if (host === null) return 'there is no service'
+    const more = await named.take(hashes, this.#contentProbe(host))
+    if ('why' in more) return more.why
+    this.#hostHolds.clear()
+    try {
+      await this.#requested(() => this.#putNodes(named.cas, host, more, []))
+      return null
+    } catch (err) {
+      // It takes no content from this device: then the entry stays refused
+      if (errorMessage(err).startsWith('CONTENT_')) return `it does not take them from this device: ${errorMessage(err)}`
+      throw err
+    }
+  }
+
+  /** Put these nodes on the host. `roots`: what they make whole, or none. */
+  async #putNodes(cas: ContentToSend, host: LogServiceApi, hashes: readonly string[], roots: readonly string[]): Promise<void> {
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0
-    let sent = 0
     const guestCred = !this.#authorityAllowsMe('write') && this.#guestCredential !== null
       ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
       : undefined
     // Independent immutable uploads overlap. Only the last request names roots,
     // after all prior batches have succeeded. Drain started work even on a CAS fault.
-    const pending: Promise<void>[] = []
+    const pending: Promise<unknown>[] = []
     const drain = async () => {
       const results = await Promise.allSettled(pending.splice(0))
       for (const r of results) if (r.status === 'rejected') throw r.reason
@@ -4397,7 +4414,7 @@ export class LogSession {
       const sentBatch = this.#withHostClock(() => host.putContent(this.#request('put_content', this.logId, {
         nodes, roots: last ? [...roots] : [],
         ...(guestCred !== undefined ? { credential: guestCred } : {}),
-      }))).then(() => { sent += nodes.length })
+      })))
       if (last) await sentBatch
       else {
         void sentBatch.catch(() => {}) // observed by drain, even if a read is slow
@@ -4423,16 +4440,13 @@ export class LogSession {
       }
       await flush(true)
     } finally { await Promise.allSettled(pending) }
-    // Closed under links: each node sent links only to nodes sent with it or held before
-    for (const hash of hashes) this.#hostHolds.add(hash)
-    return sent
   }
 
   /**
    * Prepare a small fresh public CAS diff (`<= 64` nodes, `<= 256 KiB` compressed) to ride inline
    * on `submitEntries` in 1 RTT (skipping both `holdsContent` and a separate `putContent` call).
    * Returns `{ kind: 'none' }` when all roots are already held, `{ kind: 'inline', ... }` when
-   * small enough to piggyback, or `{ kind: 'separate' }` when large/incomplete (fall back to `putContent`).
+   * small enough to piggyback, or `{ kind: 'separate' }` when large (fall back to `putContent`).
    */
   async #prepareInlineDeclaredContent(
     domain: string,
@@ -4445,25 +4459,10 @@ export class LogSession {
     if (roots.length === 0) return { kind: 'none' }
     const MAX_INLINE_NODES = 512
     const MAX_INLINE_BYTES = 512 * 1024
-    const order: string[] = []
-    const seen = new Set<string>()
-    for (const r of roots) if (!this.#hostHolds.has(r) && !seen.has(r)) { seen.add(r); order.push(r) }
-    for (let at = 0; at < order.length; ) {
-      if (order.length > MAX_INLINE_NODES) return { kind: 'separate' }
-      const frontier = order.slice(at, at + PUBLICATION_READS)
-      const results = await Promise.allSettled(frontier.map(hash => cas.get(hash, 'public', { cache: false })))
-      for (const res of results) {
-        if (res.status === 'rejected' || res.value === null) return { kind: 'separate' }
-        at++
-        for (const link of res.value.links) {
-          if (!this.#hostHolds.has(link) && !seen.has(link)) {
-            seen.add(link)
-            order.push(link)
-            if (order.length > MAX_INLINE_NODES) return { kind: 'separate' }
-          }
-        }
-      }
-    }
+    let walked: Awaited<ReturnType<typeof walkContent>>
+    try { walked = await walkContent(cas, roots, this.#hostHolds, MAX_INLINE_NODES, 'public') } catch { return { kind: 'separate' } }
+    if (walked.capped) return { kind: 'separate' }
+    const order = walked.here
     const nodes: TransferredCasNode[] = []
     let bytes = 0
     let plainBytes = 0
@@ -4488,7 +4487,7 @@ export class LogSession {
       roots,
       ...(guestCred !== undefined ? { credential: guestCred } : {}),
     })
-    return { kind: 'inline', request, hashes: order }
+    return { kind: 'inline', request, hashes: [...order, ...walked.elsewhere] }
   }
 
   /**
@@ -5231,10 +5230,7 @@ export class LogSession {
           }, 'tree', {
             closure: true,
             onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => {
-              if (fetched) {
-                this.#hostHolds.add(h)
-                for (const link of links) this.#hostHolds.add(link)
-              }
+              if (fetched) this.#hostHolds.add(h)
               shown?.node(h, bytes, links, fetched)
             },
             ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
@@ -6060,12 +6056,13 @@ export class LogSession {
   }
 
   /**
-   * Content taken as held whole by the host: what this session put there (`publishContent`) or the
-   * host said it holds whole (`holdsContent`), and, as a hint, the nodes the host served and their
-   * links (a demand-faulted machine tree fetches a few branches and publishes its next state without
-   * its untouched siblings). Later publications send only what lies outside it. A hint the host does
-   * not bear out costs one refusal (`CONTENT_UNAVAILABLE`, `putContent` or `submitEntries`): the set
-   * is cleared and the content sent again (`#publishContentChecked`, the sync's retry).
+   * Content the host has: what this session put there (`publishContent`), what the
+   * host said it holds whole (`holdsContent`), and the nodes it served. Later publications send only what
+   * lies outside it. That it served a node says nothing of what the node links: the host may still be filling
+   * that graph. What this device lacks itself it doesn't send and doesn't ask about (a demand-faulted machine
+   * tree fetches a few branches and publishes its next state without its untouched siblings). Where any of
+   * this is wrong, the host names the missing nodes when it refuses (`CONTENT_UNAVAILABLE`, `putContent` or
+   * `submitEntries`): the set is cleared and they are sent (`NamedContent`).
    */
   readonly #hostHolds = new Set<string>()
 
@@ -6621,14 +6618,29 @@ export class LogSession {
   /**
    * Give the service what was signed, each key only where it isn't there yet as far as this device knows. Of an entry whose signers' keys
    * it lacks after all, after a restore from an older copy for example, it says so, and that one goes again with them.
+   * The same for content that an entry declares: what the service names as missing is sent, and the entry again.
    */
-  async #giveSigned<R extends { readonly ok: boolean; readonly code?: unknown }>(items: readonly GivenEntry[], send: (items: readonly GivenEntry[], again: boolean) => Promise<readonly R[]>): Promise<readonly R[]> {
+  async #giveSigned<R extends { readonly ok: boolean; readonly code?: unknown; readonly missing?: readonly string[]; readonly reason?: string }>(items: readonly GivenEntry[], send: (items: readonly GivenEntry[], again: boolean) => Promise<readonly R[]>): Promise<readonly R[]> {
     const given = items.map(item => this.#withoutKnown(item)), results = [...await send(given, false)]
     const again = [...results.keys()].filter(i => { const res = results[i]!; return !res.ok && res.code === 'KEY_NEEDED' && given[i]!.keys.length < items[i]!.keys.length })
     if (again.length > 0) {
       for (const i of again) for (const key of items[i]!.keys) this.#keysThere.delete(idOfKey(key)!)
       for (const [j, res] of (await send(again.map(i => items[i]!), true)).entries()) results[again[j]!] = res
     }
+    const giveContent = async (of: readonly number[]): Promise<void> => {
+      const cas = this.#modulePrograms?.options.cas
+      for (let named: NamedContent | null = null; ;) {
+        const refused = of.filter(i => { const res = results[i]!; return !res.ok && res.code === 'CONTENT_UNAVAILABLE' })
+        if (refused.length === 0) return
+        named ??= cas === undefined ? null : this.#named(cas, refused.flatMap(i => contentOf({ label: 'public', entry: given[i]!.entry })))
+        const why = named === null ? 'this device keeps no content' : await this.#giveNamed(named, [...new Set(refused.flatMap(i => results[i]!.missing ?? []))])
+        // One that can't be helped takes no other with it
+        if (why !== null && refused.length > 1) { for (const i of refused) await giveContent([i]); return }
+        if (why !== null) { const i = refused[0]!, res = results[i]!; results[i] = { ...res, reason: `${res.reason ?? ''}; ${why}` }; return }
+        for (const [j, res] of (await send(refused.map(i => given[i]!), true)).entries()) results[refused[j]!] = res
+      }
+    }
+    await giveContent([...results.keys()])
     for (const [i, res] of results.entries()) if (res.ok) this.#noteThere(items[i]!)
     return results
   }

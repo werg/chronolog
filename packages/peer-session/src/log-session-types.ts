@@ -360,6 +360,14 @@ export interface ExportedViewRangeBundle extends PublishedExportView { readonly 
 /** What the service says of an entry it holds: enough to know it by. Whoever handed it in has the rest. */
 export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'>
 
+/** The entry declares content of which these nodes are nowhere on the service: whoever has them sends them (`putContent`), and the entry again. */
+export interface ContentUnavailable {
+  readonly ok: false
+  readonly code: 'CONTENT_UNAVAILABLE'
+  readonly missing: readonly string[]
+  readonly reason: string
+}
+
 export type SubmitEntryResult =
   | { readonly ok: true; readonly entry: EntryReceipt }
   | {
@@ -378,10 +386,11 @@ export type SubmitEntryResult =
   | {
       readonly ok: false
       /** `KEY_NEEDED`: it came without the key of somebody who signed it, and doesn't hold with what the service has. It is to come again with the keys. */
-      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'
+      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'BEFORE_GENESIS'
         | FamilyRefusal
       readonly reason: string
     }
+  | ContentUnavailable
   /**
    * Dated further ahead of the service's clock than the domain allows. Nothing is wrong with the
    * entry: replicas hold it until due, and the author's session keeps it queued and sends it again.
@@ -505,7 +514,8 @@ export interface StartingEpochKey {
 export type AuthorityFactResult =
   /** `standing`: how the author stands now, where it has no right to read the log (`LogService.standing`). */
   | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean; readonly standing?: LogStanding }
-  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'PRINCIPAL_SUSPENDED' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
+  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'PRINCIPAL_SUSPENDED' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'BEFORE_GENESIS'; readonly reason: string }
+  | ContentUnavailable
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
   /** By a key that is not on the page, whose clock is behind: it dates the fact by `nowMs` and sends it again. */
   | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }

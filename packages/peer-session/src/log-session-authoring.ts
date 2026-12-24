@@ -1,6 +1,6 @@
 import { opensWrites, type GuestEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
-import { keysInside, sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
+import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
 import type { FoldScratch } from './log-session-types.js'
 import { hexToBytes, bytesToHex } from '@chronolog/canonical'
@@ -305,8 +305,8 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
       seed = as.seed
       open = hiddenAround({ ...open, seal }, as.by)
     }
-    const id = idOf(open), said = readEntry(own[i]!.open, { id: ids[i]!, copy: ids[i]! })
-    const contents = entryContents(open.seed, open.parts, keysInside(said, open.head.by, session.keyOf, session.keyInLog)), sealing = await sealFor(label, epoch, key, contents, id), copy = entryCopy(id, sealing)
+    const id = idOf(open), by = bytesToHex(open.head.by)
+    const contents = entryContents(open.seed, open.parts, session.keyOf, who => who === by || session.keyInLog(who)), sealing = await sealFor(label, epoch, key, contents, id), copy = entryCopy(id, sealing)
     const sent = { head: open.head, root: entryRoot(open.seed, open.parts), content: open.parts[0]![0] === 'content' ? showPart(open.seed, open.parts, 0) : null, sealing }
     bySigner.set(seed, [...bySigner.get(seed) ?? [], { i, at: open.head.at ?? 0, id, copy, sent, contents }])
   }
