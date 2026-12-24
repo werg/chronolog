@@ -271,7 +271,7 @@ export class PastReads {
     for (const [domain, { own }] of [...this.#at.startedOwn]) if (t === undefined || t <= own.base.positionMs) await this.#at.session.holdEarlier(domain)
     if ('factId' in target) await this.#at.coverAuthority()
     // An invalid time, or one before the log, is refused by `#momentOf`
-    else if (Number.isSafeInteger(target.atMs) && target.atMs >= (this.#at.at.createdAtMs() ?? 0)) await this.#at.coverAuthority(undefined, target.atMs)
+    else if (Number.isSafeInteger(target.atMs) && target.atMs >= (this.#at.createdAtMs() ?? 0)) await this.#at.coverAuthority(undefined, target.atMs)
   }
 
   /**
@@ -296,7 +296,7 @@ export class PastReads {
       if (authorityFact !== undefined) return { t: authorityFact.head.at!, id }
       throw timeTravelError('TIME_TRAVEL_UNKNOWN_FACT', `this device holds no entry ${id}`)
     })()
-    const createdAtMs = this.#at.at.createdAtMs()
+    const createdAtMs = this.#at.createdAtMs()
     if (createdAtMs !== undefined && cut.t < createdAtMs) {
       throw timeTravelError('TIME_TRAVEL_BEFORE_HISTORY', `${new Date(cut.t).toISOString()} is before the log began (${new Date(createdAtMs).toISOString()})`)
     }

@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, type CommandOutcomeRecord } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, type CommandOutcomeRecord, type LogEntry } from '@chronolog/kernel'
 import { prepareCasNode, type CasNode } from '@chronolog/records'
 import type { StateNode, StateRef } from './domain-tree.js'
 import type { KeptSize } from './kept-parts.js'

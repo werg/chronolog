@@ -6,7 +6,7 @@ import { bytesToHex, hexToBytes, type PrincipalId, sameStep } from '@chronolog/c
 import { MAX_OUT, readVoteRoot, voteParts, type RootVote, type VoteOut } from '@chronolog/kernel'
 import { personOf } from './authority-members.js'
 import type { AuthorityRoots } from './authority-roots.js'
-import { AUTHORITY_DOMAIN, type AuthorityAssertion, type AuthorityRegisters, deviceSubjectOf } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, type AuthorityAssertion, type AuthorityRegisters, type AuthoredEntry, deviceSubjectOf } from './datalog-authority.js'
 import { type EntryLogs, votesDomain } from './entry-log.js'
 import type { Approver } from './log-approver.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -126,7 +126,7 @@ export interface RemovalDesk {
   readonly approver: Approver
   readonly creator: PrincipalId
   readonly votes: boolean
-  change(made: (atMs: number) => Promise<AuthoredEntry>): Promise<AuthorityFactResult>
+  readonly change: (made: (atMs: number) => Promise<AuthoredEntry>) => Promise<AuthorityFactResult>
 }
 
 /** `LogSession.askForRemoval`. */
