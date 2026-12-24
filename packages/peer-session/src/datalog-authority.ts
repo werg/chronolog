@@ -79,7 +79,7 @@ import {
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import type { GivenEntry } from './log-session-types.js'
-import { decodeKernelCbor, encodeEntry, encodeKernelCbor, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits } from '@chronolog/kernel'
+import { copyBySealing, type EntrySealing, decodeKernelCbor, encodeEntry, encodeKernelCbor, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits } from '@chronolog/kernel'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
   GENESIS_POSITION,
@@ -286,11 +286,23 @@ export function historyRetentionOf(regs: Pick<AuthorityRegisters, 'historyRetent
   return { ...DEFAULT_HISTORY_RETENTION, ...(regs.historyRetention ?? {}) }
 }
 
+/**
+ * The sealings that the withdrawer knows a private entry by (`sealingDigest`, hex). Votes list its copies, and a device that never gets
+ * the entry can't tell by itself whose they are: it would wait for them, and see nothing final.
+ */
+export interface WithdrawnSealings { readonly factId: string; readonly digests: readonly string[] }
+
+/**
+ * The request of a withdrawn entry that counted once (`showRequest`), so that no second try counts: sealed for the domain's group
+ * where the domain is private, or anybody could test guesses at its name.
+ */
+export interface WithdrawnRequest { readonly factId: string; readonly shown: Uint8Array | EntrySealing }
+
 /** A fact as `AuthorityRegisters.withdrawn` and `hidden` name it: a fact is withdrawn or hidden in the domain it is in. */
 export function domainFactKey(domain: string, factId: string): string { return `${domain}/${factId}` }
 
 /** The ids of `domain` that `domainFactKey`s name. */
-export function factsNamedIn(named: ReadonlyMap<string, unknown>, domain: string): ReadonlySet<string> {
+export function factsNamedIn(named: { keys(): Iterable<string> }, domain: string): ReadonlySet<string> {
   const out = new Set<string>()
   for (const key of named.keys()) if (key.length === domain.length + 65 && key.startsWith(domain)) out.add(key.slice(-64))
   return out
@@ -398,6 +410,10 @@ function guestCredential(
   if (timeMs + GUEST_ATTESTATION_CLOCK_SKEW_MS < c.issuedAtMs || timeMs > c.expiresAtMs) return null
   return credentialVerifies(genesis, authorHex, c) ? c.accountId : null
 }
+
+/** The account that the author of `entry` signed in as with the entry itself, or null. */
+export const signedInAs = (genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>, entry: GuestEntry, timeMs: number): string | null =>
+  guestCredential(genesis, entry.by, credentialOf(entry), timeMs)
 
 /** A guest's sign-in as one of its accepted guest facts carried it (`guestStanding` gave an account). */
 export interface SignedInGuest {
@@ -760,7 +776,7 @@ export type AuthorityAssertion =
    * (`rebase`). Refused in a domain that is, or was, on the `settled-sequence` lane: nobody takes a
    * final write back out of an order others built on (`hide` takes its content away).
    */
-  | { readonly relation: 'withdraw'; readonly domain: string; readonly factIds: readonly string[] }
+  | { readonly relation: 'withdraw'; readonly domain: string; readonly factIds: readonly string[]; readonly sealings?: readonly WithdrawnSealings[]; readonly requests?: readonly WithdrawnRequest[] }
   /**
    * Hide the content of facts of a domain on the `settled-sequence` lane (needs `moderate`): their
    * ids, their places and what they did to the state stay, and their bodies go: the service hands out
@@ -1847,6 +1863,10 @@ export interface AuthorityRegistersRecord {
   readonly banned: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
   readonly withdrawn: ReadonlyMap<string, number>
+  /** The sealed copies of those that votes may list (`WithdrawnSealings`), by `domainFactKey`. */
+  readonly withdrawnCopies: ReadonlySet<string>
+  /** The requests that still count of those (`WithdrawnRequest.shown`), by `domainFactKey`. */
+  readonly withdrawnRequests: ReadonlyMap<string, WithdrawnRequest['shown']>
   /** The height that settled each fact whose content is hidden (`hide`), by `domainFactKey`. */
   readonly hidden: ReadonlyMap<string, number>
   /** Members' display names, by `displayNameKey`. */
@@ -2514,6 +2534,10 @@ export class AuthorityRegisters {
   readonly banned: Set<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
   readonly withdrawn: Map<string, number>
+  /** The sealed copies of those that votes may list (`WithdrawnSealings`), by `domainFactKey`. */
+  readonly withdrawnCopies: Set<string>
+  /** The requests that still count of those (`WithdrawnRequest.shown`), by `domainFactKey`. */
+  readonly withdrawnRequests: Map<string, WithdrawnRequest['shown']>
   /** The height that settled each fact whose content is hidden (`hide`), by `domainFactKey`. */
   readonly hidden: Map<string, number>
   /** Members' display names (`display_name`), by `displayNameKey`. */
@@ -2578,6 +2602,8 @@ export class AuthorityRegisters {
       this.recoveryRequests = new LayeredMap()
       this.banned = new LayeredSet()
       this.withdrawn = new LayeredMap()
+      this.withdrawnCopies = new LayeredSet()
+      this.withdrawnRequests = new LayeredMap()
       this.hidden = new LayeredMap()
       this.displayNames = new LayeredMap()
       this.domainFinality = new LayeredMap()
@@ -2663,6 +2689,8 @@ export class AuthorityRegisters {
     this.draw = src.draw
     this.banned = cloneSet(src.banned)
     this.withdrawn = cloneMap(src.withdrawn)
+    this.withdrawnCopies = cloneSet(src.withdrawnCopies)
+    this.withdrawnRequests = cloneMap(src.withdrawnRequests)
     this.hidden = cloneMap(src.hidden)
     this.displayNames = cloneMap(src.displayNames)
     this.domainFinality = cloneMap(src.domainFinality)
@@ -2805,6 +2833,8 @@ export class AuthorityRegisters {
       draw: this.draw,
       banned: this.banned,
       withdrawn: this.withdrawn,
+      withdrawnCopies: this.withdrawnCopies,
+      withdrawnRequests: this.withdrawnRequests,
       hidden: this.hidden,
       displayNames: this.displayNames,
       domainFinality: this.domainFinality,
@@ -2885,6 +2915,8 @@ export class AuthorityRegisters {
     r.draw = record.draw
     for (const v of record.banned) r.banned.add(v)
     for (const [k, v] of record.withdrawn) r.withdrawn.set(k, v)
+    for (const v of record.withdrawnCopies) r.withdrawnCopies.add(v)
+    for (const [k, v] of record.withdrawnRequests) r.withdrawnRequests.set(k, v)
     for (const [k, v] of record.hidden) r.hidden.set(k, v)
     for (const [k, v] of record.displayNames) r.displayNames.set(k, v)
     for (const [k, v] of record.domainFinality) r.domainFinality.set(k, v)
@@ -4914,10 +4946,19 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const ordered = hasOrder(next.domainFinality.get(a.domain))
           if (ordered && a.relation === 'withdraw') return reject('AUTHORITY_WITHDRAW_ORDERED', `${a.domain} has an order, and nobody takes a final fact out of it: hide its content, and undo its effect with a new fact`)
           if (!ordered && a.relation === 'hide') return reject('AUTHORITY_HIDE_UNORDERED', `${a.domain} has no order of its own: withdraw the fact`)
+          const shown = new Map(a.relation === 'withdraw' ? a.requests?.map(r => [r.factId, r.shown]) : [])
+          const sealed = (domainPrivacyAt(next, a.domain, nowMs)?.content ?? 'public') !== 'public'
+          for (const request of shown.values()) if (sealed === (request instanceof Uint8Array)) return reject('AUTHORITY_MALFORMED', 'a withdrawn request is shown sealed in a private domain, and only there')
           for (const id of a.factIds) {
             const key = domainFactKey(a.domain, id)
-            if (a.relation === 'withdraw') { if (!next.withdrawn.has(key)) next.withdrawn.set(key, nowMs) }
-            else next.hidden.set(key, a.height)
+            if (a.relation === 'hide') { next.hidden.set(key, a.height); continue }
+            if (next.withdrawn.has(key)) continue
+            next.withdrawn.set(key, nowMs)
+            const request = shown.get(id)
+            if (request !== undefined) next.withdrawnRequests.set(key, request)
+          }
+          for (const { factId, digests } of a.relation === 'withdraw' ? a.sealings ?? [] : []) for (const digest of digests) {
+            next.withdrawnCopies.add(domainFactKey(a.domain, bytesToHex(copyBySealing(hexToBytes(factId), hexToBytes(digest)))))
           }
           break
         }

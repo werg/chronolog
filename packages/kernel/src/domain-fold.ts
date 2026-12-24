@@ -149,7 +149,8 @@ interface FoldJob {
 interface FoldCall {
   readonly outcomes: CommandOutcomeRecord[]
   facts: number
-  readonly total: number
+  /** Rows still to fold. */
+  left: number
   readonly recover: ((interruption: FoldInterruptedError) => Promise<boolean>) | undefined
   resolve(outcomes: readonly CommandOutcomeRecord[]): void
   reject(error: unknown): void
@@ -173,10 +174,10 @@ const NOTHING: ReadonlySet<string> = new Set()
 /** Never a value: a run that read one key before and after a change of it stands nowhere. */
 const TORN = Symbol('torn')
 /** The mark by which the request of `writing` counts once, where it has an end and asks for something. */
-function requestMarks({ entry, authority, authorityPosition: at }: FoldRow, writing: LogEntry): readonly string[] {
-  const { by, head, request, commands: [first] } = writing
-  if (request?.ends === undefined || first === undefined) return []
-  const { id, ends } = request, person = authority.account?.(by, at) ?? authority.guest?.(writing, first.topic, at, entry.head.at!)?.account ?? hexToBytes(by)
+function requestMarks({ entry, authority, authorityPosition: at, withdrawn }: FoldRow, writing: LogEntry): readonly string[] {
+  const { by, head, request, commands } = writing
+  if (request?.ends === undefined || (commands.length === 0 && withdrawn !== true)) return []
+  const { id, ends } = request, person = authority.account?.(by, at) ?? authority.signedIn?.(writing, entry.head.at!) ?? hexToBytes(by)
   return [markName({ place: `${bytesToHex(head.log)}/${head.domain}`, mark: requestMark(person, head, { id, ends }), ends })]
 }
 
@@ -487,6 +488,8 @@ export interface FoldRow {
   readonly entry: LogEntry
   readonly authority: AuthorityOracle
   readonly authorityPosition: number
+  /** It was withdrawn with its request shown (`readShownRequest`): it leaves its mark, where no earlier entry has it, and nothing else. No fact is counted for it. */
+  readonly withdrawn?: true
   /** Its place in the log, where that isn't the time that counts (`BatchCommand.placeMs`). */
   readonly placeMs?: number
   /** Up to when every date is decided once it is folded, where the order isn't that of the dates: no entry dated up to then comes after it. */
@@ -528,6 +531,8 @@ export interface AuthorityOracle {
    * `undefined`: neither, and always for a joined device.
    */
   guest?(entry: LogEntry, topic: string, position: number, timeMs: number): GuestStanding | undefined
+  /** The account the author signed in as with the entry itself, as guests do; null: none, or it doesn't hold. */
+  signedIn?(entry: LogEntry, timeMs: number): string | null
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
   account?(principalHex: string, position: number): string | undefined
 }
@@ -1264,7 +1269,7 @@ export class DomainFoldEngine {
         this.#left.clear()
         if (left.size === 0) this.#ahead = null
       }
-      const call: FoldCall = { outcomes: [], facts: 0, total: rows.length, recover, resolve, reject }
+      const call: FoldCall = { outcomes: [], facts: 0, left: rows.length, recover, resolve, reject }
       const held = this.#jobs.length
       let at = 0
       for (const row of rows) {
@@ -1543,7 +1548,8 @@ export class DomainFoldEngine {
       jobs.shift()
       row.committed?.(head.taken === true ? row.folded! : { reads: run!.reads, outcomes: run!.outcomes, ...(run!.change !== undefined ? { change: run!.change } : {}) })
       if (!head.told) row.shown?.(run!.outcomes)
-      if (++call.facts === call.total) call.resolve(call.outcomes)
+      if (row.withdrawn !== true) call.facts++
+      if (--call.left === 0) call.resolve(call.outcomes)
     }
     let ahead: DomainFoldEngine | null = null
     const blocked = new Set<string>()
@@ -1776,6 +1782,13 @@ export class DomainFoldEngine {
       // lack something from replicas that do not.
       try {
         const { by: authorHex } = writing, effectiveTimeMs = timeOf(row)
+        if (row.withdrawn === true) {
+          const marks = requestMarks(row, entry)
+          for (const mark of marks) { note(onceKey(mark)); if (this.#at.once.get(mark) !== null) return }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks }
+          run.writes = keysOf(run.change)
+          return
+        }
         const refusal = entry.wrong !== null ? `ENTRY_VALUE_WRONG:${entry.wrong}` : (taken === null ? null : this.#refusedTaking(row, taken, note)) ?? this.#refusedRequest(row, writing, note) ?? this.#failedExpectation(writing.expects, note)
         if (refusal !== null) {
           for (const [index, { topic }] of (entry.wrong !== null ? [{ topic: '' }] : writing.commands).entries()) outcomes.push({ factId, index, topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 })

@@ -7,14 +7,14 @@
  */
 import { areSignerChanges, capabilityProblem, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind} from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, isBindName, principalOf, setOwn, type PrincipalId, type StepName, KEY_SCHEME, utf8 } from '@chronolog/canonical'
-import { encodeKernelCbor, type GuestLimits } from '@chronolog/kernel'
+import { encodeKernelCbor, readSealing, readShownRequest, sealingValues, type GuestLimits } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
 import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import {
   canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
-import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit } from './datalog-authority.js'
+import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
 import { genesisBytes, readGenesis } from './genesis-parts.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
 import type { ExportedViewCut, ExportedViewCutObservationAuth, ExportedViewCutQuorumAuth, KeyedSignature, QuorumRotationCert } from './log-signatures.js'
@@ -33,6 +33,8 @@ const MAX_PROFILE = 256
 const MAX_VIEW_SIGNERS = 128
 /** Most entries one `withdraw` or `hide` names. */
 export const MAX_WITHDRAW_FACTS = 256
+/** Sealings of one withdrawn entry. */
+export const MAX_WITHDRAWN_SEALINGS = 16
 /** Seats one `refresh` writes anew, and capabilities one audience asks for together. */
 export const MAX_REFRESH = 256
 /** How many can come, and how many go, in one `present`. */
@@ -145,6 +147,24 @@ const list = <T>(kind: Kind<T>, least: number, most: number): Kind<readonly T[]>
     return out.every(x => x !== undefined) ? out : undefined
   },
 })
+const sealingDigests = set(hash, MAX_WITHDRAWN_SEALINGS, 1)
+/** By entry, in the order of their ids. */
+const withdrawnSealings: Kind<readonly WithdrawnSealings[]> = list({
+  write: ({ factId, digests }) => [hexToBytes(factId), sealingDigests.write(digests)],
+  read: v => {
+    if (!Array.isArray(v) || v.length !== 2) return undefined
+    const factId = hash.read(v[0]), digests = sealingDigests.read(v[1])
+    return factId === undefined || digests === undefined ? undefined : { factId, digests }
+  },
+}, 1, MAX_WITHDRAW_FACTS)
+const withdrawnRequests: Kind<readonly WithdrawnRequest[]> = list({
+  write: ({ factId, shown }) => [hexToBytes(factId), shown instanceof Uint8Array ? shown : sealingValues(shown)],
+  read: v => {
+    if (!Array.isArray(v) || v.length !== 2) return undefined
+    const factId = hash.read(v[0]), shown: unknown = v[1], request = shown instanceof Uint8Array ? shown : readSealing(shown)
+    return factId === undefined || request === null ? undefined : { factId, shown: request }
+  },
+}, 1, MAX_WITHDRAW_FACTS)
 /** Any plain value, null too. */
 const any: Kind<NonNullable<unknown>> = { write: v => v, read: v => v as NonNullable<unknown> | undefined }
 
@@ -296,7 +316,8 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   opens: record({ from: must('from', time), number: must('number', hash) }),
   seat_secret: record({ changingHex: must('changing', hash), lastingHex: orNull('lasting', hash) }),
   new_seat: record({ person: must('who', subject(isSomebody)) }),
-  withdraw: record({ domain: must('domain', domainOf), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)) }),
+  withdraw: record({ domain: must('domain', domainOf), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)), sealings: may('sealings', withdrawnSealings), requests: may('requests', withdrawnRequests) },
+    ({ factIds, sealings = [], requests = [] }) => sealings.every(({ factId }, i) => factIds.includes(factId) && (i === 0 || sealings[i - 1]!.factId < factId)) && requests.every(({ factId, shown }, i) => factIds.includes(factId) && (i === 0 || requests[i - 1]!.factId < factId) && (!(shown instanceof Uint8Array) || readShownRequest(hexToBytes(factId), shown) !== null))),
   hide: record({ domain: must('domain', domainOf), height: must('height', count()), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)) }),
   invite: record({ publicKeyHex: must('key', bytes(1952)), role: must('role', role), maxUses: must('uses', count(1)), expiresAtMs: must('until', time), accountDigest: may('account', hash) }),
   revoke_invite: record({ inviteId: must('invite', hash) }),

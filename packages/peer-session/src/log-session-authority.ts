@@ -4,7 +4,7 @@ import type { DomainFoldEngine } from '@chronolog/kernel'
 import { genesisRecordOf } from './log-session-genesis.js'
 import { entryRow, type EntryLogs, type TakenEntries } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
+import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogEntrance, LogJoin } from './log-entrance.js'
 import type { GroupLockbox } from './log-session-identity.js'
@@ -39,7 +39,7 @@ export interface LogSessionAuthorityAccess {
   holdEarlier(domain: string): Promise<void>
   /** Whether what the log withdrew since `domain`'s base was made is all held here, so none of it is in the base. */
   withdrawnSince(domain: string): boolean
-  readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number }>
+  readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number; readonly withdrawn: ReadonlySet<string> }>
   rebuildDomainEngine(domain: string): Promise<void>
   readonly now: () => number
   readonly identity: LogSession['identity']
@@ -82,11 +82,13 @@ export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initi
  */
 export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): Promise<void> {
   for (const domain of session.domainSpecs.keys()) {
-    const withdrawn = factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain)
+    const { registers } = session.authorityView!.latest(), withdrawn = factsNamedIn(registers.withdrawn, domain)
     if (withdrawn.size === 0) continue
     const settled = session.settledHistory.get(domain) ?? []
     const known = session.entries.known.get(domain)
-    const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
+    // An entry that this device never had leaves its mark all the same, where its request is shown
+    const folded = session.settledEngines.get(domain), marked = folded !== undefined && [...withdrawn].some(id => !folded.withdrawn.has(id) && registers.withdrawnRequests.has(domainFactKey(domain, id)))
+    const touched = marked || settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
     // A base of this device's own that holds one of them makes way for the history
     if (!session.withdrawnSince(domain)) await session.holdEarlier(domain)
     const base = session.checkpointBases.get(domain)

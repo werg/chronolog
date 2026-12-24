@@ -64,7 +64,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   refresh: [{ people: ['acct:ann', `pid:${ben}`] }],
   seat_secret: [{ changingHex: hash('a'), lastingHex: hash('b') }, { changingHex: hash('a'), lastingHex: null }],
   new_seat: [{ person: 'acct:ann' }],
-  withdraw: [{ domain: 'app', factIds: [entry] }],
+  withdraw: [{ domain: 'app', factIds: [entry] }, { domain: 'app', factIds: [entry], sealings: [{ factId: entry, digests: [hash('sealing 1'), hash('sealing 2')].sort() }], requests: [{ factId: entry, shown: { group: new Uint8Array(32), epoch: new Uint8Array(32).fill(2), nonce: new Uint8Array(24).fill(3), ciphertext: new Uint8Array(40).fill(4) } }] }],
   hide: [{ domain: 'app', height: 7, factIds: [entry] }],
   invite: [{ publicKeyHex: whole, role: 'writer', maxUses: 1, expiresAtMs: T0 }, { publicKeyHex: whole, role: 'writer', maxUses: 1, expiresAtMs: T0, accountDigest: hash('ann') }],
   revoke_invite: [{ inviteId: hash('invite') }],

@@ -548,7 +548,9 @@ order. A withdrawn fact never happened: every device folds without it, it is in 
 it does not fold when delivered again, and the service never sequences it. A device that holds one
 reads it as refused, with the code `withdrawn`. Once the withdrawal is final, the signers' votes on the
 fact hold nothing up any more, whatever they were: finality goes past it, on devices that hold it and
-on those that never got it.
+on those that never got it. Votes list the sealed copies of a private fact, so the withdrawal names those too.
+What a withdrawn fact asked for `once` stays asked for: a second try is refused as before
+([entry format](ENTRY_FORMAT.md) §3).
 
 **Hiding** (`app.hide(factIds)`, needs `moderate`) is for a domain with an order
 ([`settled-sequence`](SOVEREIGN_DOMAINS.md)). Nobody takes a settled fact out of an order, neither the

@@ -11,7 +11,7 @@ import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, holdsWithin, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
-import { domainFactKey, factsNamedIn,
+import { domainFactKey, factsNamedIn, signedInAs,
   AuthorityRegisters,
   applyAuthorityEntry,
   bindingProgramHash,
@@ -556,6 +556,9 @@ export class LogAuthorityView {
     const at = this.atTime(cutTimeMs)
     return canDecideDerivation(authorityGenesisOf(this.#genesis), at.registers, signerHex, opts)
   }
+
+  /** The account that the author of `entry` signed in as with the entry itself, or null. */
+  signedIn(entry: GuestEntry, timeMs: number): string | null { return signedInAs(authorityGenesisOf(this.#genesis), entry, timeMs) }
 
   /** The account member device `deviceHex` signed in as at `cutTimeMs`, if any. */
   account(deviceHex: string, cutTimeMs: number): string | undefined {

@@ -3675,6 +3675,7 @@ export class LogApplicationSession {
    * without them, an administrator's device publishes a checkpoint without them at its next sync, and
    * the service hands out neither their bodies nor content only they declared, and never sequences
    * them again. Copies devices took before stay with them (docs/FINALITY.md#bans-and-withdrawal).
+   * What was asked for `once` stays asked for: who tries again is told that it counted. That needs the entry on this device.
    * `domain` names the one of facts this device does not hold (default: the log's only domain).
    * Refused in a domain with an order (`AUTHORITY_WITHDRAW_ORDERED`): `hide` is for those.
    * A write of this device that nobody was given yet is taken back at once, and needs no right.
@@ -3722,7 +3723,8 @@ export class LogApplicationSession {
     const sorted = [...ids].sort()
     for (let i = 0; i < sorted.length; i += MAX_WITHDRAW_FACTS) {
       const some = sorted.slice(i, i + MAX_WITHDRAW_FACTS)
-      await this.#authority([height === undefined ? { relation: 'withdraw', domain, factIds: some } : { relation: 'hide', domain, height, factIds: some }])
+      const sealings = height === undefined ? this.session.withdrawnSealings(domain, some) : [], requests = height === undefined ? await this.session.withdrawnRequests(domain, some) : []
+      await this.#authority([height === undefined ? { relation: 'withdraw', domain, factIds: some, ...(sealings.length > 0 ? { sealings } : {}), ...(requests.length > 0 ? { requests } : {}) } : { relation: 'hide', domain, height, factIds: some }])
     }
   }
 

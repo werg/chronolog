@@ -11,7 +11,7 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
-import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type MadeHere, type TakenEntries, type TakeOptions, type Verdict, type SealedCopy, namedIn } from './entry-log.js'
+import { openSealing, readOpened, requestOf, checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type MadeHere, type TakenEntries, type TakeOptions, type Verdict, type SealedCopy, namedIn } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import type { LogReadViewQueryResult } from './log-application.js'
@@ -75,11 +75,11 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { bringsSource, commandIdOf, prewarmSignatures, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { bringsSource, commandIdOf, prewarmSignatures, readShownRequest, sealingDigest, showRequest, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { AuthorityRegisters, assertionOf, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, epochsByNumber, sealsAt, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, isJoined, guestContentStanding, pageOpensTo, capable, enrolledIn, votersFrom } from './datalog-authority.js'
+import { type WithdrawnRequest, type WithdrawnSealings, AuthorityRegisters, assertionOf, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, epochsByNumber, sealsAt, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, isJoined, guestContentStanding, pageOpensTo, capable, enrolledIn, votersFrom } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
@@ -201,6 +201,7 @@ import {
   sampled,
   type DerivationModule, requestHash, commandsOf, commandTopics } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
+import { MAX_WITHDRAWN_SEALINGS } from './authority-relations.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
 import type { LogSessionRecoveryAccess } from './log-session-recovery.js'
 import type { FamilyEntry, FamilyImportResult, LogSessionForeignAccess } from './log-session-foreign.js'
@@ -333,12 +334,16 @@ interface LogRow extends FoldItem { readonly entry: LogEntry }
 /** A row without its entry. */
 const itemOf = ({ id, t, rank, at }: FoldItem): FoldItem => ({ id, t, ...(rank !== undefined ? { rank } : {}), ...(at !== undefined ? { at } : {}) })
 
+const rowOf = (entry: LogEntry): LogRow => ({ id: entry.id, entry, t: entry.head.at! })
+
 /** How `#foldRows` folds. */
 interface FoldRowsOptions {
   /** The fold of the domain's own state: what each entry used is recorded, and what it came to before is taken over where it still stands (`FoldedTail`). */
   readonly live?: boolean
   readonly programs?: ModulePrograms | null
   readonly tried?: Set<string>
+  /** The last entry the engine has; none: it is where the domain starts. */
+  readonly after?: FoldItem | undefined
   /** An entry is folded in order: the engine holds exactly the rows up to it. */
   readonly committed?: (row: LogRow, folded: FoldedFact) => void
   /** An entry has its outcomes, in order or ahead of it (`DomainFoldEngine.ahead`). */
@@ -2105,7 +2110,7 @@ export class LogSession {
       if (base.applied < (this.#settledHistory.get(domain)?.length ?? 0)) return { kind: 'pending', reason: 'not-folded' } as const
       const cut: FinalCut = { throughMs, ...(lane !== undefined && (lane.chain.height > 0 || start !== null) ? { sequence: { height: lane.chain.height, head: lane.chain.head } } : {}) }
       let engine: DomainFoldEngine
-      try { engine = await this.#caughtUp(base.engine, domain, position) } catch (error) {
+      try { engine = await this.#caughtUp(base.engine, domain, throughMs, position) } catch (error) {
         if (error instanceof FoldInterruptedError) return { kind: 'pending', reason: 'not-folded' } as const
         throw error
       }
@@ -2681,6 +2686,35 @@ export class LogSession {
     return undefined
   }
 
+  /** The sealings of those of `ids` that this device holds, for a withdrawal to name (`WithdrawnSealings`); none in a public domain. */
+  withdrawnSealings(domain: string, ids: readonly string[]): readonly WithdrawnSealings[] {
+    const found = new Map<string, Set<string>>(), asked = new Set(ids)
+    for (const known of this.#entries.known.get(domain)?.keys() ?? []) for (const { id, entry } of this.#entries.rows(domain, known)) {
+      const sent = entry === undefined || !asked.has(id) ? null : decodeAnyEntry(entry)
+      if (sent !== null && 'sealing' in sent) found.set(id, (found.get(id) ?? new Set()).add(bytesToHex(sealingDigest(sent.sealing))))
+    }
+    return [...found].map(([factId, digests]) => ({ factId, digests: [...digests].sort().slice(0, MAX_WITHDRAWN_SEALINGS) })).sort((a, b) => a.factId < b.factId ? -1 : 1)
+  }
+
+  /**
+   * What a withdrawal shows of those of `ids` that this device holds and that counted once (`WithdrawnRequest`), so that no second try counts.
+   * One that is known to be refused counted for nothing.
+   */
+  async withdrawnRequests(domain: string, ids: readonly string[]): Promise<readonly WithdrawnRequest[]> {
+    const label = domainLabel(this.#specOf(domain)), engine = this.#engines.get(domain)?.ahead, out: WithdrawnRequest[] = []
+    const asked = ids.filter(id => this.#entries.known.get(domain)?.get(id)?.request?.ends !== undefined && engine?.getOutcome(id, 0)?.status !== 'rejected')
+    if (asked.length === 0) return out
+    const newest = label === undefined || label === 'public' ? null : this.getGroupKey(label), shown = new Set<string>()
+    for (const opened of await this.#entries.opened(domain, new Set(asked))) {
+      const { entry, id } = readOpened(this.logId, domain, opened), hex = bytesToHex(id), request = showRequest(entry, 'credential')
+      if (shown.has(hex) || !asked.includes(hex) || readShownRequest(id, request) === null) continue
+      if (label !== 'public' && newest === null) throw new Error(`KEY_MISSING: no key to seal the request of ${hex} for ${domain}`)
+      shown.add(hex)
+      out.push({ factId: hex, shown: newest === null ? request : await sealFor(label!, newest.key, request, requestOf(id)) })
+    }
+    return out.sort((a, b) => a.factId < b.factId ? -1 : 1)
+  }
+
   /** Where `domain`'s order settled the entry known by `ids`: its batch's height, 0 before the order began; undefined: not settled, or behind this device's checkpoint. */
   settledHeight(domain: string, ids: readonly string[]): number | undefined {
     if (this.#settledFactIds.get(domain)?.has(ids[0]!) !== true) return undefined
@@ -2794,11 +2828,66 @@ export class LogSession {
    * `engine`, or a copy that runs what was bound by `atMs`. A state that is written down or read for `atMs` is the one there, whoever folded it and
    * whenever: each device comes to the same root, and who starts from there takes every change until then for tried (`#startFrom`).
    */
-  async #caughtUp(engine: DomainFoldEngine, domain: string, atMs: number): Promise<DomainFoldEngine> {
-    if (!this.#lagsBehind(engine, domain, atMs)) return engine
+  async #caughtUp(engine: DomainFoldEngine, domain: string, throughMs: number, atMs: number): Promise<DomainFoldEngine> {
+    const last = this.#settledHistory.get(domain)?.findLast(r => r.entry.head.at! <= throughMs)
+    const marks = (await this.#marksAfter(domain, last && rowOf(last.entry))).filter(row => row.authorityPosition <= throughMs)
+    if (marks.length === 0 && !this.#lagsBehind(engine, domain, atMs)) return engine
     const copy = engine.clone()
+    if (marks.length > 0) await copy.fold(marks)
     await this.#syncBindings(copy, domain, atMs)
     return copy
+  }
+
+  /** What the withdrawals of a domain show, as entries. None goes, so their count says whether there are more now; so do the keys that this device has. */
+  readonly #withdrawnRequests = new Map<string, { readonly count: number; readonly keys: number; readonly rows: readonly LogEntry[] }>()
+
+  /**
+   * The entries that counted once and were withdrawn with their request shown: they leave their mark at their own place, whoever has them or not
+   * (docs/ENTRY_FORMAT.md §3). In a private domain the request is sealed: what is wrong inside counts for nobody. The fold waits for a key that
+   * this device is still to get.
+   */
+  async #requestsKept(domain: string): Promise<readonly LogEntry[]> {
+    const from = this.#authorityView?.latest().registers.withdrawnRequests
+    if (from === undefined || from.size === 0) return []
+    const label = domainLabel(this.#domainSpecs.get(domain)), keys = label === undefined || label === 'public' ? 0 : this.#groupKeys.get(label)?.size ?? 0
+    const known = this.#withdrawnRequests.get(domain)
+    if (known?.count === from.size && known.keys === keys) return known.rows
+    const rows: LogEntry[] = []
+    for (const id of factsNamedIn(from, domain)) {
+      const shown = from.get(domainFactKey(domain, id))!
+      let open = shown instanceof Uint8Array ? shown : null
+      if (!(shown instanceof Uint8Array)) {
+        const epoch = bytesToHex(shown.epoch), key = label === undefined ? null : this.getGroupKey(label, epoch)
+        if (key === null) {
+          // Somebody who may not read the domain any more keeps what they have
+          const at = this.#authorityView!.latest()
+          if (label === undefined || !groupAdmits(authorityGenesisOf(this.#genesis!), at.registers, label, this.identity.id, Math.max(this.nowMs(), at.timeMs + 1))) continue
+          throw new FoldInterruptedError({ reason: 'key-missing', key: { group: label, epoch }, detail: `a withdrawn request of ${domain}` })
+        }
+        open = await openSealing({ sealing: shown }, requestOf(hexToBytes(id)), key.key)
+      }
+      const entry = open === null ? null : readShownRequest(hexToBytes(id), open)
+      if (entry !== null && bytesToHex(entry.head.log) === this.logId && entry.head.domain === domain) rows.push(entry)
+    }
+    rows.sort((a, b) => compareAuthored(rowOf(a), rowOf(b)))
+    this.#withdrawnRequests.set(domain, { count: from.size, keys, rows })
+    return rows
+  }
+
+  /** Those of them that stand after `after`, the last entry that a fold has, or after what the domain starts from where it has none. */
+  async #marksAfter(domain: string, after: FoldItem | undefined): Promise<FoldRow[]> {
+    const kept = await this.#requestsKept(domain)
+    if (kept.length === 0) return []
+    const authority = this.#makeAuthorityOracle(), from = this.#checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY
+    return kept.filter(entry => after === undefined ? entry.head.at! > from : compareAuthored(rowOf(entry), after) > 0)
+      .map((entry): FoldRow => ({ entry, authority, authorityPosition: entry.head.at!, withdrawn: true }))
+  }
+
+  /** Whether one of them stands after `after` and no later than `through`, or that isn't known yet. */
+  #marksBetween(domain: string, after: FoldItem | undefined, through: { readonly t: number; readonly id: string }): boolean {
+    const count = this.#authorityView?.latest().registers.withdrawnRequests.size ?? 0, known = this.#withdrawnRequests.get(domain)
+    if (count === 0) return false
+    return known?.count !== count || known.rows.some(entry => (after === undefined || compareAuthored(rowOf(entry), after) > 0) && compareAuthored(rowOf(entry), through) <= 0)
   }
 
   async #programFor(b: BindRegister, programs = this.#modulePrograms!): Promise<LogProgram> {
@@ -5445,7 +5534,7 @@ export class LogSession {
    * fetched for in this pass) is not asked for again. `live`: the domain whose own fold it is.
    */
   #fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried = new Set<string>(), scratch?: FoldScratch, live?: string): Promise<readonly CommandOutcomeRecord[]> {
-    this.#costs.add('foldedFacts', rows.filter(r => r.folded === undefined).length)
+    this.#costs.add('foldedFacts', rows.filter(r => r.folded === undefined && r.withdrawn !== true).length)
     if (engine.label === 'public' && scratch === undefined) this.#idleRecent(rows.map(r => r.entry))
     // A scratchpad reads its parent's content, but every fill (read-ahead included) goes into its
     // own disposable overlay; closing it cancels the requests still out.
@@ -6127,6 +6216,7 @@ export class LogSession {
           if (standing?.account != null) this.#noteSignedInGuest(entry)
           return standing
         },
+        signedIn: (entry: LogEntry, timeMs: number) => this.#authorityView!.signedIn(entry, timeMs),
         account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position),
       } : {}),
       // The per-entry budget the topic's domain declares (`DomainRecord.factFuel`)
@@ -7421,7 +7511,8 @@ export class LogSession {
     const facts: HeldFact[] = [], gone: HeldFact[] = []
     const base = this.#checkpointBases.get(domain)
     // Only where the withdrawal is final: one that may still be refused moves no cut
-    const elsewhere = new Set(view === null || view.latest().registers.withdrawn.size === 0 ? [] : factsNamedIn(view.atTime(authorityFinal).registers.withdrawn, domain))
+    const taken = view === null || view.latest().registers.withdrawn.size === 0 ? null : view.atTime(authorityFinal).registers
+    const elsewhere = new Set(taken === null ? [] : [...factsNamedIn(taken.withdrawn, domain), ...factsNamedIn(taken.withdrawnCopies, domain)])
     for (const [id, entry] of this.#entries.known.get(domain) ?? []) {
       const t = entry.head.at!
       if (base && t <= base.throughMs) continue
@@ -10307,7 +10398,7 @@ export class LogSession {
       if (!now && chain !== null) return never
       const positionMs = Math.max(throughMs, chain?.authorityMs ?? throughMs), at = now ? null : await this.#foldAt(domain, { t: throughMs, id: 'g' }, past)
       if (at !== null && at.pending !== null) return { root: null, folded: true }
-      const engine = await this.#caughtUp(at?.engine ?? settled.engine, domain, positionMs)
+      const engine = await this.#caughtUp(at?.engine ?? settled.engine, domain, throughMs, positionMs)
       await engine.mergeAdds()
       const root = engine.whole === engine ? this.#states.signedRoot(domain, engine.rows(), positionMs, this.#logRows(domain, count)) : null
       return root === null && now ? 'later' : { root: root === null ? null : bytesToHex(root), folded: !now }
@@ -10722,7 +10813,7 @@ export class LogSession {
     if (throughMs === null || this.#entries.unread(domain) !== undefined || this.#prunedBehind.has(domain) || this.#rereading.has(domain) || this.#checkpointStale.has(domain) || this.#lacksHistory(domain) !== null || this.hasOwnUndecided(domain, throughMs)) return null
     const log = this.#logRows(domain, count), { cut, positionMs } = standingAt(this.#authorityView!, domain, throughMs, log)
     if (cut.authorityMs > (this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
-    if (this.#lagsBehind(engine, domain, positionMs)) return null
+    if (this.#lagsBehind(engine, domain, positionMs) || this.#marksBetween(domain, facts.at(-1), { t: throughMs, id: 'g' })) return null
     const state = this.#states.save(domain, engine.rows(), positionMs, log), base = baseOf(this.logId, domain, { stateRoot: state.root, cut }, { log, state, before: this.#votesBefore(domain, throughMs) })
     const earlier = earlierParts(facts.map(r => r.id), engine.listOutcomes(), ids => this.#keepSteps(ids.map(id => ({ id, t: 0 }))), before?.earlier)
     this.#states.parts(domain).put(earlier)
@@ -10917,14 +11008,19 @@ export class LogSession {
     // What another tab deleted since: the reducers' workers must not count on it (`casId`). Once for
     // all rows, and not for none: each read waits behind the store's writes
     if (rows.length > 0) await programs?.options.cas.observeSweeps()
+    let left: FoldRow[] | null = null
     for (let at = 0; at < rows.length;) {
       let next = at + 1
       while (next < rows.length && this.#sameBindings(domain, positionOf(rows[at]!), positionOf(rows[next]!))) next++
       const batch = rows.slice(at, next)
       try {
+        // What withdrawn entries leave goes to their own places among them
+        left ??= await this.#marksAfter(domain, options.after)
         await this.#syncBindings(engine, domain, positionOf(rows[at]!), programs)
         if (next === rows.length) options.last?.(positionOf(rows[at]!))
-        outcomes.push(...await this.#fold(engine, this.#placed(domain, batch, options), tried, undefined, options.live === true ? domain : undefined))
+        const last = batch.at(-1)!, marks = left.splice(0, left.findLastIndex(({ entry }) => compareAuthored(rowOf(entry), last) < 0) + 1)
+        const placed = this.#placed(domain, batch, options), folding = marks.length === 0 ? placed : [...placed, ...marks].sort((a, b) => compareAuthored(rowOf(a.entry), rowOf(b.entry)))
+        outcomes.push(...await this.#fold(engine, folding, tried, undefined, options.live === true ? domain : undefined))
       } catch (err) {
         if (!(err instanceof FoldInterruptedError)) throw err
         const folded = err.folded ?? { facts: 0, outcomes: [] }
@@ -11105,7 +11201,7 @@ export class LogSession {
     const work = async () => {
       let stopped: FoldInterruptedError | null = null
       try {
-        run.joined.add(this.#foldRows(run.engine, domain, todo, { ...this.#runOptions(domain, run), last: t => { run.boundAt = t } }))
+        run.joined.add(this.#foldRows(run.engine, domain, todo, { ...this.#runOptions(domain, run), after: from.items.at(-1), last: t => { run.boundAt = t } }))
         // An entry may join while the last of the others end
         while (run.joined.size > 0) {
           const [next] = run.joined
@@ -11220,6 +11316,8 @@ export class LogSession {
     if (run.boundAt === null || !run.engine.folding || run.drops !== this.#foldDrops(domain) || this.#liveStanding(domain, run) !== run.items.length) return false
     const last = run.items[run.committed - 1]
     if (rows.some(r => (last !== undefined && compareFolded(r, last) < 0) || !this.#sameBindings(domain, run.boundAt!, positionOf(r)))) return false
+    // What a withdrawn entry leaves before one of them, and after all that this fold was given, is still to come
+    if (rows.some(r => this.#marksBetween(domain, run.items.at(-1), r))) return false
     // The engine places an entry that joins by author time among those it has not folded: settled entries are not in that order
     if (rows.some(r => r.rank !== undefined) || run.items.slice(run.committed).some(r => r.rank !== undefined)) return false
     for (const row of rows) {
@@ -11511,7 +11609,7 @@ export class LogSession {
         const todo = final.slice(from.applied), again = todo.filter(r => !tail.has(r.id))
         await prefetch(again)
         if (again.length > 0) perfCount('session.live-fold.again', again.length)
-        try { await this.#foldRows(from.engine, domain, todo, { live: true, tried, committed: () => { from.applied++ } }) }
+        try { await this.#foldRows(from.engine, domain, todo, { live: true, tried, after: final[from.applied - 1], committed: () => { from.applied++ } }) }
         catch (err) {
           if (!(err instanceof FoldInterruptedError)) throw err
           interruption = err
@@ -11716,7 +11814,7 @@ export class LogSession {
     // Only the last PAST_KEPT_COPIES copies stay (`#keepPast`), each O(entries folded): copy only where one can
     const keepAfter = rows.length - PAST_KEPT_COPIES * LIVE_KEEP_EVERY
     try {
-      await this.#foldRows(engine, domain, rows.slice(from.count), { programs: past, committed: () => {
+      await this.#foldRows(engine, domain, rows.slice(from.count), { programs: past, after: rows[from.count - 1], committed: () => {
         count++
         if (count % LIVE_KEEP_EVERY === 0 && count > keepAfter) this.#keepPast(domain, rows.slice(0, count).map(itemOf), version, engine.clone())
       } })

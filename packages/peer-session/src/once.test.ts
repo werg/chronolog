@@ -4,7 +4,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
 
 const PAY = `export default { reduce(state, tx) {
   const paid = state ?? [];
@@ -13,16 +13,26 @@ const PAY = `export default { reduce(state, tx) {
 }, query(state) { return state; } }`
 const SLACK = 1_000, DAY = 86_400_000, START = 20_000 * DAY
 
-async function page(onTestFinished: (done: () => unknown) => void) {
+async function page(onTestFinished: (done: () => unknown) => void, isPrivate = false) {
+  const group = 'b2'.repeat(32), key = generateEpochKey()
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { ms: START }, now = () => clock.ms
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.ms, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), trustedIssuers: [service.publicKeyHex],
-    grants: [{ subject: SIGNED_IN, role: 'writer', target: 'page' }], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['paid'] }],
+    grants: [{ subject: SIGNED_IN, role: 'writer', target: 'page' }], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['paid'], ...(isPrivate ? { privacy: { content: { group } } } : {}) }],
+    ...(isPrivate ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
+  /** Whose entries don't get out: what they write stays with them. */
+  const away = new Set<LogApplicationSession>()
   const open = async (identity = createLogIdentity(), store = new MemoryBytesStore()) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, checkpoints: { publishEvery: 0 }, now })
+    const way = new Proxy(host, { get(target, name) {
+      const value: unknown = Reflect.get(target, name, target)
+      if (typeof value !== 'function') return value
+      return (...given: unknown[]): unknown => String(name).startsWith('submit') && away.has(app) ? Promise.reject(new Error('OFFLINE')) : (value as (...given: unknown[]) => unknown).apply(target, given)
+    } })
+    const app: LogApplicationSession = await LogApplicationSession.open({ genesis, identity, host: way, store, syncIntervalMs: 0, checkpoints: { publishEvery: 0 }, now })
     onTestFinished(() => app.close())
+    if (isPrivate) app.session.setGroupKey(group, key)
     await app.caughtUp()
     return app
   }
@@ -42,7 +52,13 @@ async function page(onTestFinished: (done: () => unknown) => void) {
     await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
-  return { clock, desk, device, open, settle }
+  /** Somebody who signed in without a place on the page. */
+  const guest = async (accountId: string) => {
+    const identity = createLogIdentity(), app = await open(identity)
+    app.writeAsGuest({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: identity.publicKeyHex, accountId, issuedAtMs: clock.ms }) })
+    return app
+  }
+  return { clock, desk, device, guest, open, settle, away }
 }
 const COUNTED = /^operation:counted:[0-9a-f]{64}$/u
 
@@ -102,5 +118,77 @@ describe('a write that counts once', () => {
     expect(await (await phone.write('paid', 'pay', { amount: 3 }, { once: { name: 'other', ends } })).materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'operation:over' })
     expect(await (await phone.write('paid', 'pay', { amount: 3 }, { once: { name: 'other', ends: ends + 40 * DAY } })).materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'operation:too_far' })
     await expect(phone.submit({ updates: [{ topic: 'paid', command: 'pay', input: { amount: 3 } }], operationId: 'mine', once })).rejects.toThrow('ONCE_INVALID')
+  }, 60_000)
+
+  it.each([['page anybody can read', false], ['private page', true]])('stays counted when it is withdrawn, on a %s, also for who never had it', async (_, isPrivate) => {
+    const done: (() => unknown)[] = []
+    try {
+      const { clock, desk, device, open, settle } = await page(d => { done.push(d) }, isPrivate)
+      const phone = await device('acct:ann'), laptop = await device('acct:ann'), once = { name: 'fee', ends: START + DAY }
+      clock.ms += 100
+      const first = await phone.write('paid', 'pay', { amount: 1 }, { once })
+      clock.ms++
+      const second = await laptop.write('paid', 'pay', { amount: 2 }, { once })
+      await settle(phone, laptop, desk)
+      await settle(desk)
+      expect(await desk.query('paid', null)).toEqual([1])
+      await desk.withdraw([first.id, second.id])
+      const { registers } = desk.session.authority!.latest()
+      // What was refused counted for nothing, and nobody reads of a private page what was asked for
+      expect([...registers.withdrawnRequests.keys()]).toEqual([expect.stringContaining(first.id)])
+      expect([...registers.withdrawnRequests.values()][0] instanceof Uint8Array).toBe(!isPrivate)
+      await settle(phone, laptop, desk)
+      const late = await device('acct:ann'), again = await late.write('paid', 'pay', { amount: 3 }, { once })
+      expect(await again.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: `operation:counted:${first.id}` })
+      const other = await late.write('paid', 'pay', { amount: 4 }, { once: { ...once, name: 'other' } })
+      await settle(late, phone, laptop, desk)
+      await settle(desk)
+      expect(await desk.publishCheckpoint('app')).toHaveLength(1)
+      // It starts from the signed state, and folds the log itself to compare
+      const checks = await open(isPrivate ? (await device('acct:ben')).session.identity : undefined)
+      expect(checks.session.checkpointBaseOf('app')).toBeDefined()
+      await checks.session.checkBases()
+      expect([checks.session.entriesUnchecked(), checks.session.wrongRoots]).toEqual([0, []])
+      for (const app of [phone, laptop, desk, late, checks]) { await app.caughtUp(); expect(await app.query('paid', null)).toEqual([4]) }
+      expect(await other.finalized()).toMatchObject({ outcome: 'accepted' })
+    } finally { for (const d of done.reverse()) await d() }
+  }, 60_000)
+
+  it('stays counted for a guest by the account they signed in with', async context => {
+    const { desk, guest, open, settle } = await page(done => { context.onTestFinished(async () => { await done() }) })
+    const phone = await guest('acct:cam'), once = { name: 'fee', ends: START + DAY }
+    const first = await phone.write('paid', 'pay', { amount: 1 }, { once })
+    await settle(phone, desk)
+    expect(await desk.query('paid', null)).toEqual([1])
+    await desk.withdraw([first.id])
+    await settle(phone, desk)
+    const laptop = await guest('acct:cam'), dan = await guest('acct:dan')
+    expect(await (await laptop.write('paid', 'pay', { amount: 2 }, { once })).materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: `operation:counted:${first.id}` })
+    expect(await (await dan.write('paid', 'pay', { amount: 3 }, { once })).materialized()).toMatchObject({ outcome: 'accepted' })
+    await settle(laptop, dan, desk)
+    for (const app of [phone, desk, await open()]) { await app.caughtUp(); expect(await app.query('paid', null)).toEqual([3]) }
+  }, 60_000)
+
+  it('leaves the count to an earlier try that turns up after the withdrawal', async context => {
+    const { clock, desk, device, settle, away } = await page(done => { context.onTestFinished(async () => { await done() }) })
+    const phone = await device('acct:ann'), laptop = await device('acct:ann'), once = { name: 'fee', ends: START + DAY }
+    clock.ms += 100
+    away.add(phone)
+    const early = await phone.write('paid', 'pay', { amount: 1 }, { once })
+    clock.ms++
+    const taken = await laptop.write('paid', 'pay', { amount: 2 }, { once })
+    await laptop.caughtUp()
+    await desk.caughtUp()
+    expect(await desk.query('paid', null)).toEqual([2])
+    await desk.withdraw([taken.id])
+    await desk.caughtUp()
+    expect(await desk.query('paid', null)).toBeNull()
+    away.delete(phone)
+    await settle(phone, laptop, desk)
+    await settle(phone, laptop, desk)
+    expect(await early.finalized()).toMatchObject({ outcome: 'accepted' })
+    const late = await device('acct:ann')
+    for (const app of [phone, laptop, desk, late]) expect(await app.query('paid', null)).toEqual([1])
+    expect(await (await late.write('paid', 'pay', { amount: 3 }, { once })).materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: `operation:counted:${early.id}` })
   }, 60_000)
 })
