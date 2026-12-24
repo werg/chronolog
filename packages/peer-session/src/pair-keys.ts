@@ -85,6 +85,16 @@ export class PairKeys {
 
   /** Whether the two can tag what they send each other. */
   has(other: PrincipalId): boolean { return this.#ready.has(other) }
+  /** The tag on `what` for `other` under a named use, or null while the two have no key. */
+  tagFor(other: PrincipalId, use: 'confirm', what: Uint8Array): Uint8Array | null {
+    const key = this.#ready.get(other)
+    return key === undefined ? null : tagOf(key, use, what)
+  }
+  /** Whether `other` tagged `what` under `use` for this device. */
+  holdsFor(other: PrincipalId, use: 'confirm', what: Uint8Array, tag: Uint8Array): boolean {
+    const own = this.tagFor(other, use, what)
+    return own !== null && tag.length === TAG_BYTES && equalBytes(own, tag)
+  }
   /** The tag on an entry's copy for `other`, or null while the two have no key. */
   tag(other: PrincipalId, copy: Uint8Array): Uint8Array | null {
     const key = this.#ready.get(other)
@@ -143,6 +153,6 @@ export class PairKeys {
   }
 }
 
-const tagOf = (key: Uint8Array, use: 'vote' | 'pair', what: Uint8Array): Uint8Array => hmacSha256Sync(key, concatBytes(utf8(`chronolog/tag/${use}/v1`), what)).subarray(0, TAG_BYTES)
+const tagOf = (key: Uint8Array, use: 'vote' | 'pair' | 'confirm', what: Uint8Array): Uint8Array => hmacSha256Sync(key, concatBytes(utf8(`chronolog/tag/${use}/v1`), what)).subarray(0, TAG_BYTES)
 /** Shows that `by` has the key. */
 const shows = (by: PrincipalId, { key }: Shared): Uint8Array => tagOf(key, 'pair', hexToBytes(by))

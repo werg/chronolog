@@ -39,7 +39,7 @@ import { endsPeriod, holdsFromMs, settlingTimes, votersFixedMs, VOTING_PERIODS }
 import type { Bare, OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
 import { DEFAULT_SETTLEMENT, reckonsWithLiars, staticSignerSegments, type FactDecision, type NamedEnd, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment, type Stretch, settlementOf, stretchesOf, voteWeight } from './log-anchors.js'
-import { voteWeights } from './vote-decision.js'
+import { mayLie, voteWeights } from './vote-decision.js'
 import { ANCHOR_QUORUM_PROGRAM } from './finality-anchor-quorum.js'
 import { type OwnStanding, type OwnWrite, LATE_HOLD_MS, latestOut, writesFollowing } from './log-late-writes.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, type Rush, rushed, voteDueAt } from './vote-due.js'
@@ -1659,6 +1659,10 @@ export class LogSession {
         // Whoever can't open a domain couldn't check whose a vote is
         groups: domain => (domain === AUTHORITY_DOMAIN ? this.#authorityTagGroups() : domainLabel(this.#domainSpecs.get(domain)) === 'public' ? this.#members.on?.places.tagGroups(domain) ?? null : null),
         voters: () => this.#tagVoters(),
+        member: id => this.#authorityView?.latest().registers.wrapKeys.has(id) === true,
+        groupFor: (domain, factId) => this.#confirmGroup(domain, factId),
+        statusOf: (domain, factId) => { const s = this.factStatus(domain, factId, true); return s === 'final' || s === 'accepted' || s === 'refused' ? s : null },
+        onConfirm: domain => { this.#notifyChange([domain]) },
         last: domain => { const tip = this.#votes.isBare(domain) ? this.#votes.held(domain)?.tip(this.identity.id) : undefined; return tip === undefined ? null : bytesToHex(entryCopy(hexToBytes(tip.id), null)) },
         show: async domain => { await this.#votes.show(domain); voting.given() },
         named: (domain, copy, by) => this.#withPeerVotes(domain, () => this.#entries.named(votesDomain(domain), copy, by)),
@@ -9177,7 +9181,7 @@ export class LogSession {
   }
 
   /** An entry's standing here: final, accepted (inclusion certain), provisional, refused (`refusalOf` says why) or unknown. */
-  factStatus(domain: string, factId: string): FactStatus {
+  factStatus(domain: string, factId: string, votesOnly = false): FactStatus {
     if (this.#settledFactIds.get(domain)?.has(factId) === true) return 'final'
     if (this.withdrawal(domain, factId) === 'final') return 'refused'
     const known = domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(factId) === true : this.#entries.known.get(domain)?.has(factId) === true
@@ -9190,8 +9194,9 @@ export class LogSession {
       if (decision === 'accepted' && through !== null && entry.head.at! <= through) return 'final'
     }
     // Voted for, but the fold here stopped before it: its outcome isn't known, and nothing shows it
-    if (decision === 'accepted' && this.#interrupted.has(domain) && this.#engines.get(domain)?.ahead.getOutcome(factId, 0) === undefined) return 'provisional'
-    return decision === 'accepted' ? 'accepted' : 'provisional'
+    const base: FactStatus = decision === 'accepted' && !(this.#interrupted.has(domain) && this.#engines.get(domain)?.ahead.getOutcome(factId, 0) === undefined) ? 'accepted' : 'provisional'
+    const tag = votesOnly ? undefined : this.#members.on?.tags.confirmed(domain, factId)
+    return tag === 'final' || tag === 'refused' ? tag : tag === 'accepted' && base === 'provisional' ? 'accepted' : base
   }
 
   /**
@@ -9968,6 +9973,8 @@ export class LogSession {
     // Somebody may have asked for a closing, or answered
     void this.#members.on?.closings.look().catch(() => undefined)
     void this.#members.on?.places.look().catch(() => undefined)
+    for (const d of set) this.#members.on?.tags.notifyConfirm(d)
+    if (set.has(AUTHORITY_DOMAIN)) for (const d of domains) this.#members.on?.tags.notifyConfirm(d)
   }
 
   readonly #evidenceListeners = new Set<(domains: readonly string[], from?: object) => void>()
@@ -10365,6 +10372,20 @@ export class LogSession {
     }
     next = Math.min(next, this.#nextBatchDueAt() ?? Number.POSITIVE_INFINITY, this.#presence()?.dueAt() ?? Number.POSITIVE_INFINITY)
     return Number.isFinite(next) ? next : null
+  }
+
+  #confirmGroup(domain: string, factId: string) {
+    const entry = domain === AUTHORITY_DOMAIN ? this.#authorityView?.entries().get(factId) : this.#entries.known.get(domain)?.get(factId)
+    if (entry === undefined) return null
+    const at = entry.head.at!
+    if (domain !== AUTHORITY_DOMAIN) return this.#byTopic(domain) ? this.#members.on?.places.groupFor(domain, commandTopics(entry)[0]!, at) ?? null : null
+    const policy = this.#settlement(AUTHORITY_DOMAIN), seg = policy === null ? undefined : this.#authorityView?.signerSegments(policy, at).findLast(s => s.from <= at)
+    return policy === null || seg === undefined ? null : { voters: seg, liars: mayLie(policy, seg) }
+  }
+
+  /** Ask `L + 1` members of the group deciding `factId` to confirm its standing by tag instead of triggering signed votes. */
+  askConfirm(domain: string, factId: string): boolean {
+    return this.factStatus(domain, factId) === 'final' || this.#members.for(domain)?.tags.askConfirm(domain, factId) === true
   }
 
   /**

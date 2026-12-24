@@ -182,6 +182,8 @@ describe('a judge that one module asks for', () => {
     expect(readJudge(HEX, conversion)).toEqual({ config: PUBLIC.config, place: PUBLIC.place, topics: step.topics, fact: null })
     const message = judgeMessage(HEX, PUBLIC, step)
     expect(readJudge(HEX, message)).toEqual({ config: PUBLIC.config, place: PUBLIC.place, topics: step.topics, fact: { payload: B, seal: Uint8Array.of(3) } })
+    const shownJudge = judgeMessage(HEX, PUBLIC, { ...step, fact: { ...step.fact, shown: [{ of: 'bank', root: H, by: null, rows: [{ path: ['tree', 't', B], found: 'value', value: B, taken: null }] }] } })
+    expect(readJudge(HEX, shownJudge)).toEqual({ config: PUBLIC.config, place: PUBLIC.place, topics: step.topics, fact: { payload: B, seal: Uint8Array.of(3) } })
     expect(readJudge('cd'.repeat(32), message)).toBeNull()
     expect(readJudge(HEX, message.subarray(1))).toBeNull()
     expect(readJudge(HEX, say(whole.ready))).toBeNull()

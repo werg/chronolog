@@ -1,4 +1,4 @@
-import { bytesToHex, concatBytes, hexToBytes, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes, utf8, type PrincipalId } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
@@ -8,7 +8,7 @@ import { committeePolicy } from './log-anchors.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import type { RelayedSignal } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
-import { isTagMail, ONE_TAG, openTagMail, sortTagMail, TagMailer, type TagMail } from './tag-mail.js'
+import { isTagMail, ONE_TAG, openTagMail, packTagMail, sortTagMail, TagMailer, type TagMail } from './tag-mail.js'
 
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
@@ -61,6 +61,13 @@ it('sorts what one frame holds by recipient', () => {
   const [a, b] = ['aa'.repeat(8), 'bb'.repeat(8)], tags = concatBytes(hexToBytes(a), new Uint8Array(16), hexToBytes(b), new Uint8Array(16).fill(1)), entry = utf8('v')
   const sorted = sortTagMail([{ domain: 'd', entry, tags }, { domain: 'd', entry, tags: tags.subarray(ONE_TAG) }])
   expect([...sorted].map(([place, mail]) => [place, mail.length])).toEqual([[a, 1], [b, 2]])
+  const from = '11'.repeat(32) as PrincipalId, to = '22'.repeat(32) as PrincipalId, fact = new Uint8Array(32).fill(7), tag = new Uint8Array(16).fill(9)
+  const ask: TagMail = { domain: 'notes', from, to, fact, reply: null }
+  const reply: TagMail = { domain: 'notes', from: to, to: from, fact, reply: { status: 'final', tag } }
+  const packed = openTagMail(packTagMail([ask, reply]))
+  expect(packed).toEqual([ask, reply])
+  expect(packTagMail([ask]).byteLength).toBeLessThan(120)
+  expect(packTagMail([reply]).byteLength).toBeLessThan(140)
 })
 
 it('settles by tag among voters whom only the service connects', async () => {

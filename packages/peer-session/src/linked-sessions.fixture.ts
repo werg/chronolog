@@ -22,11 +22,15 @@ export interface Device { readonly identity: Identity; readonly store: MemoryByt
 export async function linkedSessions(n: number, others = 0, linked: (a: number, b: number) => boolean = () => true, options: Pick<LogSessionOptions, 'validates' | 'tagsFrom'> & { readonly roots?: boolean } = {}, topics: readonly string[] = ['one', 'two']) {
   const { roots = false, ...sessionOptions } = options
   const clock = { t: START }, owner = createLogIdentity(), k = Array.from({ length: n }, () => createLogIdentity()).sort((a, b) => (a.id < b.id ? -1 : 1)), ids = k.map(x => x.publicKeyHex)
+  const extra = Array.from({ length: others }, () => createLogIdentity())
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t,
     ...(roots ? { signers: { roots: { keys: k.map(x => x.id), quorum: 'majority' } } } : {}),
     domains: [{ domain: 'notes', isDefaultDomain: true, topics, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
-    initialAuthority: k.flatMap((x, i) => [...admitAs(x.publicKeyHex, 'writer', `voter-${i}`), { relation: 'member_wrap_key' as const, principalHex: x.publicKeyHex, wrapKeyHex: bytesToHex(x.wrapPublicKey) }]),
+    initialAuthority: [
+      ...k.flatMap((x, i) => [...admitAs(x.publicKeyHex, 'writer', `voter-${i}`), { relation: 'member_wrap_key' as const, principalHex: x.publicKeyHex, wrapKeyHex: bytesToHex(x.wrapPublicKey) }]),
+      ...extra.flatMap((x, i) => [...admitAs(x.publicKeyHex, 'reader', `reader-${i}`), { relation: 'member_wrap_key' as const, principalHex: x.publicKeyHex, wrapKeyHex: bytesToHex(x.wrapPublicKey) }]),
+    ],
     finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 0 }),
   })
   const sent: { readonly from: Identity; readonly to: Identity; readonly message: PeerFactMessage; readonly bytes: number }[] = []
@@ -37,7 +41,7 @@ export async function linkedSessions(n: number, others = 0, linked: (a: number, 
     })
     return { identity, store, session, stops: new Map() }
   }
-  const devices = await Promise.all([...k, ...Array.from({ length: others }, () => createLogIdentity())].map(identity => open(identity)))
+  const devices = await Promise.all([...k, ...extra].map(identity => open(identity)))
   for (const d of devices) await give(d.session, AUTHORITY_DOMAIN, entries)
   const links: { readonly facts: PeerFactLink; readonly lane: { queued(): number }; readonly over: AbortSignal }[] = []
   let wrong: Error | null = null

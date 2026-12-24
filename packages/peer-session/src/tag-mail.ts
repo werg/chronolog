@@ -7,7 +7,7 @@
  */
 import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, isPrincipalId, type CborValue, type PrincipalId } from '@chronolog/canonical'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
-import type { HereMail, LastVote, PairHalf, TaggedVote } from './log-session-tags.js'
+import type { ConfirmStatus, ConfirmVote, HereMail, LastVote, PairHalf, TaggedVote } from './log-session-tags.js'
 import { createSignalChain, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, MAX_CHAIN_STEPS, signLogSignalFrame } from './log-signal-frame.js'
 import { LOG_VOTES_TOPIC } from './log-signals.js'
 
@@ -19,7 +19,8 @@ export const PLACE_BYTES = 8
 export const placeOf = (id: string): string => id.slice(0, 2 * PLACE_BYTES)
 /** One recipient's part of a vote: its place, and the tag. */
 export const ONE_TAG = PLACE_BYTES + TAG_BYTES
-export type TagMail = TaggedVote | PairHalf | LastVote | HereMail
+export type TagMail = TaggedVote | PairHalf | LastVote | HereMail | ConfirmVote
+const CONFIRM_STATUS: readonly ConfirmStatus[] = ['accepted', 'final', 'refused']
 const DOMAIN = 'chronolog/log-tag-mail/v1'
 const LIMITS = { maxBytes: LOG_SIGNAL_MAX_FRAME_BYTES, maxDepth: 4, maxArrayItems: 1024, maxMapItems: 0, maxTextBytes: 1024, maxBlobBytes: LOG_SIGNAL_MAX_FRAME_BYTES }
 /** What one piece takes besides its bytes, at most. */
@@ -28,6 +29,7 @@ const PIECE_BYTES = 256
 const pieceOf = (mail: TagMail): CborValue => 'tags' in mail ? [0n, mail.domain, mail.entry, mail.tags]
   : 'said' in mail ? [3n, hexToBytes(mail.to), BigInt(mail.from), mail.said]
   : 'box' in mail ? [1n, hexToBytes(mail.from), hexToBytes(mail.to), mail.box, mail.confirms, mail.waits]
+  : 'fact' in mail ? [4n, hexToBytes(mail.from), hexToBytes(mail.to), mail.domain, mail.fact, mail.reply === null ? null : [BigInt(CONFIRM_STATUS.indexOf(mail.reply.status)), mail.reply.tag]]
   : [2n, hexToBytes(mail.from), hexToBytes(mail.to), mail.domain, mail.last === null ? null : [mail.last.copy, mail.last.tag], mail.waits]
 function mailOf(piece: CborValue): TagMail {
   const bytes = (x: CborValue | undefined): Uint8Array => { if (!(x instanceof Uint8Array)) throw new Error('TAG_MAIL_INVALID'); return x }
@@ -39,6 +41,14 @@ function mailOf(piece: CborValue): TagMail {
     if (kind === 1n && piece.length === 6 && typeof e === 'boolean') return { from: id(a), to: id(b), box: bytes(c), confirms: d === null ? null : bytes(d), waits: e }
     if (kind === 2n && piece.length === 6 && typeof c === 'string' && (d === null || (Array.isArray(d) && d.length === 2)) && typeof e === 'boolean') {
       return { from: id(a), to: id(b), domain: c, last: d === null ? null : { copy: bytes((d as readonly CborValue[])[0]), tag: bytes((d as readonly CborValue[])[1]) }, waits: e }
+    }
+    if (kind === 4n && piece.length === 6 && typeof c === 'string' && bytes(d).length === 32) {
+      if (e === null) return { from: id(a), to: id(b), domain: c, fact: d as Uint8Array, reply: null }
+      if (Array.isArray(e) && e.length === 2) {
+        const [st, tag] = e as readonly CborValue[]
+        const status = typeof st === 'bigint' ? CONFIRM_STATUS[Number(st)] : undefined
+        if (status !== undefined && bytes(tag).length === TAG_BYTES) return { from: id(a), to: id(b), domain: c, fact: d as Uint8Array, reply: { status, tag: tag as Uint8Array } }
+      }
     }
   }
   throw new Error('TAG_MAIL_INVALID')

@@ -65,7 +65,7 @@ import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry, NegentropyReconcile
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
 import { outerEntry } from './entry-log.js'
-import type { PairHalf, TagLink } from './log-session-tags.js'
+import type { ConfirmStatus, ConfirmVote, PairHalf, TagLink } from './log-session-tags.js'
 import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import { reportFault } from './report-fault.js'
@@ -171,6 +171,8 @@ export type PeerFactMessage =
   /** The last vote on `d` of `from` that only tags show, for `to` (`LastVote`). */
   | { readonly t: 'here'; readonly from: number; readonly said: Uint8Array }
   | { readonly t: 'last'; readonly d: string; readonly from: PrincipalId; readonly to: PrincipalId; readonly last: { readonly copy: Uint8Array; readonly tag: Uint8Array } | null; readonly waits: boolean }
+  /** Cheap non-voter confirmation ask or tagged voter reply (`ConfirmVote`). */
+  | { readonly t: 'confirm'; readonly d: string; readonly from: PrincipalId; readonly to: PrincipalId; readonly fact: Uint8Array; readonly reply: ConfirmVote['reply'] }
   /** Half of the key that two voters tag their votes with, on its way from one to the other (`PairHalf`). */
   | ({ readonly t: 'pair' } & PairHalf)
   | { readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
@@ -293,6 +295,12 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
       const d = domain(), { from, to, last, waits } = value
       if (!isPrincipalId(from) || !isPrincipalId(to) || typeof waits !== 'boolean' || !(last === null || (isRecord(last) && last.copy instanceof Uint8Array && last.copy.length === 32 && last.tag instanceof Uint8Array))) fail('PEER_FACT_LAST_INVALID')
       return { t: 'last', d, from, to, last: last as { readonly copy: Uint8Array; readonly tag: Uint8Array } | null, waits }
+    }
+    case 'confirm': {
+      const d = domain(), { from, to, fact, reply } = value
+      const okReply = reply === null || (isRecord(reply) && (reply.status === 'accepted' || reply.status === 'final' || reply.status === 'refused') && reply.tag instanceof Uint8Array)
+      if (!isPrincipalId(from) || !isPrincipalId(to) || !(fact instanceof Uint8Array) || fact.length !== 32 || !okReply) fail('PEER_FACT_LAST_INVALID')
+      return { t: 'confirm', d, from, to, fact, reply: reply as { readonly status: ConfirmStatus; readonly tag: Uint8Array } | null }
     }
     case 'seats': {
       const domains = list('domains', MAX_SEATS)
@@ -803,6 +811,7 @@ export class PeerFactLink {
       peer, sendTagged: ({ domain, entry, tags }) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'tagged', d: domain, entry, tags }) },
       sendPair: half => { if (!this.#closed) this.#send({ t: 'pair', ...half }) },
       sendLast: ({ domain, ...said }) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'last', d: domain, ...said }) },
+      sendConfirm: ({ domain, ...msg }) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'confirm', d: domain, ...msg }) },
       sendHere: here => { if (!this.#closed) this.#send({ t: 'here', ...here }) },
       want: (domain, copies) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'want', d: domain, s: 'v', ids: [...copies] }) },
     }
@@ -1456,6 +1465,9 @@ export class PeerFactLink {
         return
       case 'last':
         if (this.#tags !== null && this.#accepts(message.d)) await session.tags?.receiveLast(this.#tags, { domain: message.d, from: message.from, to: message.to, last: message.last, waits: message.waits })
+        return
+      case 'confirm':
+        if (this.#tags !== null && this.#accepts(message.d)) await session.tags?.receiveConfirm(this.#tags, { domain: message.d, from: message.from, to: message.to, fact: message.fact, reply: message.reply })
         return
       case 'committee':
         if (this.#accepts(message.d)) session.receiveCommitteeFrame(message.d, message.frame, this)

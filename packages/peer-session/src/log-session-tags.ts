@@ -2,8 +2,8 @@
  * Votes by tag, in a session (docs/FINALITY.md, "Votes by tag"): the keys this device shares with the other voters, whom its votes go to with a tag
  * for each, and what it passes on for others.
  */
-import { bytesToHex, concatBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
-import { decodeAnyEntry, entryCopy, entryId, entryRoot, type LogEntry } from '@chronolog/kernel'
+import { bytesToHex, concatBytes, hexToBytes, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
+import { decodeAnyEntry, encodeKernelCbor, entryCopy, entryId, entryRoot, type LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { idBefore } from './entry-log.js'
 import { voteWeight, type SignerSegment } from './log-anchors.js'
@@ -21,6 +21,22 @@ export interface LastVote { readonly domain: string; readonly from: PrincipalId;
 export interface SaidHere { readonly from: number; readonly said: Uint8Array }
 /** The same for one voter, over the relay. */
 export interface HereMail extends SaidHere { readonly to: PrincipalId }
+/** What a voter tells a non-voting device (such as a phone) about one entry, by a tag instead of a signature. */
+export type ConfirmStatus = 'accepted' | 'final' | 'refused'
+/**
+ * Cheap confirmation for a non-voter: `reply === null` asks `to` about `fact` in `domain`;
+ * `reply !== null` answers with `from`'s tag over its PairKey with `to`. Once more than `liars`
+ * weight of the deciding group agrees, at least one honest voter vouches for the outcome.
+ */
+export interface ConfirmVote {
+  readonly domain: string
+  readonly from: PrincipalId
+  readonly to: PrincipalId
+  readonly fact: Uint8Array
+  readonly reply: { readonly status: ConfirmStatus; readonly tag: Uint8Array } | null
+}
+/** The group that decides a fact, and how much weight among them may lie. */
+export interface ConfirmGroup { readonly voters: SignerSegment<string>; readonly liars: number }
 /** Some who decide together, and what the votes among them have to weigh for that. */
 export interface TagGroup { readonly voters: SignerSegment<string>; readonly enough: number }
 /** The groups of a domain that this device votes in: those it may still say something in, and all it knows, those of the next period too. */
@@ -32,6 +48,7 @@ export interface TagLink {
   sendPair(half: PairHalf): void
   sendLast(last: LastVote): void
   sendHere(here: SaidHere): void
+  sendConfirm?(confirm: ConfirmVote): void
   /** Ask the device there for votes by their copies. */
   want(domain: string, copies: readonly string[]): void
 }
@@ -56,6 +73,53 @@ const ASKED_MS = 2_000
 const PREPARE_MS = 1_000
 /** So many missing votes a device remembers to have asked for. */
 const MAX_WANTED = 4_096
+/** Bounded state for non-voter tag confirmations. */
+const MAX_CONFIRMING = 512, MAX_CONFIRMED = 4_096, CONFIRM_WAIT_MS = 60_000
+const STATUS_RANK: Record<ConfirmStatus, number> = { accepted: 1, final: 2, refused: 2 }
+
+interface ConfirmTracker {
+  readonly domain: string
+  readonly factHex: string
+  readonly fact: Uint8Array
+  readonly group: ConfirmGroup
+  readonly chosen: readonly PrincipalId[]
+  readonly sent: Set<PrincipalId>
+  /** By voter: its confirmed status, or `'conflict'` if it sent contradictory statuses. */
+  readonly got: Map<PrincipalId, ConfirmStatus | 'conflict'>
+  confirmed: ConfirmStatus | null
+}
+interface ConfirmWaiter {
+  readonly domain: string
+  readonly factHex: string
+  readonly fact: Uint8Array
+  readonly to: PrincipalId
+  readonly atMs: number
+  sent: ConfirmStatus | null
+}
+
+const confirmInput = (logId: string, from: PrincipalId, to: PrincipalId, domain: string, fact: Uint8Array, status: ConfirmStatus): Uint8Array =>
+  encodeKernelCbor([hexToBytes(logId), hexToBytes(from), hexToBytes(to), domain, fact, status])
+
+/** Pick distinct voters of `group` (excluding `ownId`) whose total weight exceeds `group.liars`, preferring reachable ones and spreading load across phones. */
+function pickConfirmVoters(ownId: PrincipalId, domain: string, group: ConfirmGroup, reachable: ReadonlySet<PrincipalId>): PrincipalId[] {
+  const { voters, liars } = group, list: { readonly id: PrincipalId; readonly weight: number; readonly online: boolean }[] = []
+  for (let i = 0; i < voters.signers.length; i++) {
+    const id = voters.signers[i]! as PrincipalId, weight = voteWeight(voters, i)
+    if (id !== ownId && weight > 0) list.push({ id, weight, online: reachable.has(id) })
+  }
+  if (list.length === 0) return []
+  const h = sha256Sync(utf8(`${ownId}/${domain}`)), start = ((h[0]! << 8) | h[1]!) % list.length
+  const rotated = [...list.slice(start), ...list.slice(0, start)]
+  const ordered = [...rotated.filter(x => x.online), ...rotated.filter(x => !x.online)]
+  const picked: PrincipalId[] = []
+  let weight = 0
+  for (const x of ordered) {
+    picked.push(x.id)
+    weight += x.weight
+    if (weight > liars) break
+  }
+  return weight > liars ? picked : []
+}
 
 export interface SessionTagsHost extends Omit<PairKeysHost, 'wrapKeyOf'> {
   now(): number
@@ -68,6 +132,14 @@ export interface SessionTagsHost extends Omit<PairKeysHost, 'wrapKeyOf'> {
   here(from: object, said: SaidHere): void
   /** Everybody who votes on something in this log, now or soon: nothing is passed on for others. */
   voters(): ReadonlySet<PrincipalId>
+  /** Whether `id` is a member device of this log that may exchange pair keys and ask voters for tag confirmation. */
+  member?(id: PrincipalId): boolean
+  /** The group deciding `factId` in `domain` (for non-voters asking `L + 1` members to confirm by tag). */
+  groupFor?(domain: string, factId: string): ConfirmGroup | null
+  /** This voter's own vote-based standing of `factId` in `domain` (never from tag confirmations). */
+  statusOf?(domain: string, factId: string): ConfirmStatus | null
+  /** Called on a non-voter once more than `liars` weight of the deciding group confirmed `factId` by tag. */
+  onConfirm?(domain: string, factId: string, status: ConfirmStatus): void
   /** The domains there may be something to decide in. */
   domains(): Iterable<string>
   /** The copy of this device's last vote on `domain`, if only tags show it. */
@@ -97,14 +169,20 @@ export class SessionTags {
   readonly #asked = new Map<PrincipalId, number>()
   /** Tags this device has passed on, by vote: in a mesh the same one may come by two links. Somebody's false tag keeps no right one back. */
   readonly #passed = new Map<string, Set<string>>()
+  /** Active non-voter tag-confirmation requests by `${domain}/${factHex}`. */
+  readonly #confirming = new Map<string, ConfirmTracker>()
+  /** Tag-confirmed fact statuses by `${domain}/${factHex}` (local to this non-voter, never transferable). */
+  readonly #confirmed = new Map<string, ConfirmStatus>()
+  /** Voter-side pending non-voter confirmation asks by `${domain}/${factHex}/${to}`. */
+  readonly #confirmWaiters = new Map<string, ConfirmWaiter>()
 
   constructor(host: SessionTagsHost) {
     this.#host = host
     this.#keys = new PairKeys(host)
   }
 
-  /** Have keys with these, as soon as they can be reached. The one with the lower id begins. If it doesn't, it may believe that the two still have one. */
-  async prepare(others: Iterable<PrincipalId>): Promise<void> {
+  /** Have keys with these, as soon as they can be reached. The one with the lower id begins unless `initiate` is set (such as a non-voter asking a voter). */
+  async prepare(others: Iterable<PrincipalId>, initiate = false): Promise<void> {
     const { identity } = this.#host, now = this.#host.now(), all = [...others].filter(id => id !== identity.id)
     // The others can begin only once they see that this device is there
     if (all.length > 0) this.#host.relay()?.online()
@@ -112,8 +190,8 @@ export class SessionTags {
     for (const other of all) {
       if (this.#keys.has(other)) continue
       const asked = this.#asked.get(other)
-      if (asked === undefined && identity.id > other) this.#asked.set(other, now)
-      if (asked === undefined ? identity.id > other : asked + ASK_AGAIN_MS > now) continue
+      if (!initiate && asked === undefined && identity.id > other) this.#asked.set(other, now)
+      if (asked === undefined ? !initiate && identity.id > other : asked + ASK_AGAIN_MS > now) continue
       const half = await this.#keys.hello(other)
       if (half !== null && this.#sendHalf({ ...half, from: identity.id, to: other })) this.#asked.set(other, now)
     }
@@ -136,7 +214,7 @@ export class SessionTags {
 
   /** What the relay brought, all of it for this device. */
   async receiveMail(from: TagRelay, mail: readonly TagMail[]): Promise<void> {
-    for (const one of mail) if ('said' in one) this.#host.here(from, one); else if ('tags' in one) this.receive(from, one); else if ('box' in one) await this.receiveHalf(from, one); else await this.receiveLast(from, one)
+    for (const one of mail) if ('said' in one) this.#host.here(from, one); else if ('tags' in one) this.receive(from, one); else if ('box' in one) await this.receiveHalf(from, one); else if ('fact' in one) await this.receiveConfirm(from, one); else await this.receiveLast(from, one)
   }
 
   /** A vote a link brought: for this device, for others, or both. */
@@ -157,10 +235,98 @@ export class SessionTags {
   /** Half of a key, for this device or for somebody further on. */
   async receiveHalf(from: TagLink | TagRelay, half: PairHalf): Promise<void> {
     const voters = this.#host.voters(), { id } = this.#host.identity
-    if (!this.#within(from, 'halves', HALVES_EACH) || !voters.has(half.from) || !voters.has(half.to) || half.from === id) return
+    if (!this.#within(from, 'halves', HALVES_EACH) || !this.#isMember(half.from) || !this.#isMember(half.to) || (!voters.has(half.from) && !voters.has(half.to)) || half.from === id) return
     if (half.to !== id) { this.#sendHalf(half); return }
+    const had = this.#keys.has(half.from)
     const answer = await this.#keys.take(half.from, half)
     if (answer !== null) this.#sendHalf({ ...answer, from: id, to: half.from })
+    if (!had && this.#keys.has(half.from)) this.#flushConfirmFor(half.from)
+  }
+
+  /**
+   * Ask `L + 1` members of the group deciding `factId` in `domain` to confirm its standing by tag
+   * (without triggering signed votes across the group). Returns whether tag confirmation was started.
+   */
+  askConfirm(domain: string, factId: string): boolean {
+    const key = `${domain}/${factId}`
+    if (this.#confirmed.get(key) === 'final' || this.#confirmed.get(key) === 'refused') return true
+    const group = this.#host.groupFor?.(domain, factId) ?? null, { tagsFrom = TAGS_FROM, identity } = this.#host
+    if (group === null || group.voters.signers.length < tagsFrom || group.voters.signers.includes(identity.id)) return false
+    const existing = this.#confirming.get(key)
+    if (existing !== undefined) { this.#sendConfirmAsks(existing); return true }
+    const reachable = new Set<PrincipalId>([...this.#peers(), ...this.#host.relay()?.online() ?? []])
+    const chosen = pickConfirmVoters(identity.id, domain, group, reachable)
+    if (chosen.length === 0) return false
+    const tracker: ConfirmTracker = { domain, factHex: factId, fact: hexToBytes(factId), group, chosen, sent: new Set(), got: new Map(), confirmed: this.#confirmed.get(key) ?? null }
+    this.#confirming.set(key, tracker)
+    for (const old of this.#confirming.keys()) { if (this.#confirming.size <= MAX_CONFIRMING) break; this.#confirming.delete(old) }
+    void this.prepare(chosen, true).then(() => { if (this.#confirming.get(key) === tracker) this.#sendConfirmAsks(tracker) }).catch(() => undefined)
+    return true
+  }
+
+  /** The standing of `factId` in `domain` confirmed by `> liars` voter tags, if any (local to this non-voter). */
+  confirmed(domain: string, factId: string): ConfirmStatus | undefined { return this.#confirmed.get(`${domain}/${factId}`) }
+
+  /** Notify waiting non-voters once decisions in `domain` have moved. */
+  notifyConfirm(domain: string): void {
+    const now = this.#host.now()
+    for (const [key, waiter] of this.#confirmWaiters) {
+      if (now - waiter.atMs > CONFIRM_WAIT_MS) { this.#confirmWaiters.delete(key); continue }
+      if (waiter.domain !== domain) continue
+      const status = this.#host.statusOf?.(domain, waiter.factHex) ?? null
+      if (status === null || (waiter.sent !== null && STATUS_RANK[status] <= STATUS_RANK[waiter.sent])) continue
+      if (this.#replyConfirm(waiter.domain, waiter.fact, waiter.to, status)) {
+        waiter.sent = status
+        if (status === 'final' || status === 'refused') this.#confirmWaiters.delete(key)
+      }
+    }
+  }
+
+  /** Receive a non-voter confirmation ask or a voter's tagged confirmation reply, or pass it on. */
+  async receiveConfirm(from: TagLink | TagRelay, msg: ConfirmVote): Promise<void> {
+    const voters = this.#host.voters(), { id } = this.#host.identity
+    if (!this.#within(from, 'votes', VOTES_EACH) || msg.fact.length !== 32 || !this.#isMember(msg.from) || !this.#isMember(msg.to) || (!voters.has(msg.from) && !voters.has(msg.to)) || msg.from === id) return
+    if (msg.to !== id) { this.#sendConfirm(msg); return }
+    const factHex = bytesToHex(msg.fact)
+    if (msg.reply === null) {
+      if (!voters.has(id)) return
+      const status = this.#host.statusOf?.(msg.domain, factHex) ?? null
+      let sent: ConfirmStatus | null = null
+      if (status !== null && this.#replyConfirm(msg.domain, msg.fact, msg.from, status)) sent = status
+      if (sent === 'final' || sent === 'refused') return
+      const key = `${msg.domain}/${factHex}/${msg.from}`
+      this.#confirmWaiters.delete(key)
+      this.#confirmWaiters.set(key, { domain: msg.domain, factHex, fact: msg.fact, to: msg.from, atMs: this.#host.now(), sent })
+      for (const old of this.#confirmWaiters.keys()) { if (this.#confirmWaiters.size <= MAX_CONFIRMING) break; this.#confirmWaiters.delete(old) }
+      if (!this.#keys.has(msg.from)) void this.prepare([msg.from]).catch(() => undefined)
+      return
+    }
+    const key = `${msg.domain}/${factHex}`, tracker = this.#confirming.get(key)
+    if (tracker === undefined) return
+    const idx = tracker.group.voters.signers.indexOf(msg.from)
+    if (idx < 0 || voteWeight(tracker.group.voters, idx) <= 0) return
+    if (!this.#keys.holdsFor(msg.from, 'confirm', confirmInput(this.#host.logId, msg.from, id, msg.domain, msg.fact, msg.reply.status), msg.reply.tag)) return
+    const prev = tracker.got.get(msg.from), next = msg.reply.status
+    if (prev === 'conflict') return
+    if (prev !== undefined && ((prev === 'refused') !== (next === 'refused'))) {
+      tracker.got.set(msg.from, 'conflict')
+    } else if (prev === undefined || STATUS_RANK[next] > STATUS_RANK[prev]) {
+      tracker.got.set(msg.from, next)
+    }
+    let wFinal = 0, wAccepted = 0, wRefused = 0
+    for (const [voter, status] of tracker.got) {
+      if (status === 'conflict') continue
+      const w = voteWeight(tracker.group.voters, tracker.group.voters.signers.indexOf(voter))
+      if (status === 'final') { wFinal += w; wAccepted += w } else if (status === 'accepted') wAccepted += w; else wRefused += w
+    }
+    const reached: ConfirmStatus | null = wFinal > tracker.group.liars ? 'final' : wRefused > tracker.group.liars ? 'refused' : wAccepted > tracker.group.liars ? 'accepted' : null
+    if (reached === null || (tracker.confirmed !== null && STATUS_RANK[reached] <= STATUS_RANK[tracker.confirmed])) return
+    tracker.confirmed = reached
+    this.#confirmed.delete(key)
+    this.#confirmed.set(key, reached)
+    for (const old of this.#confirmed.keys()) { if (this.#confirmed.size <= MAX_CONFIRMED) break; this.#confirmed.delete(old) }
+    if (reached === 'final' || reached === 'refused') this.#confirming.delete(key)
+    this.#host.onConfirm?.(msg.domain, factHex, reached)
   }
 
   /** What somebody's last vote is that only tags show, for this device or for somebody further on. */
@@ -282,6 +448,43 @@ export class SessionTags {
     const relay = this.#host.relay()
     if (relay?.online().has(half.to) !== true) return false
     relay.send([half])
+    return true
+  }
+
+  #isMember(id: PrincipalId): boolean { return this.#host.voters().has(id) || this.#host.member?.(id) === true }
+
+  #sendConfirmAsks(tracker: ConfirmTracker): void {
+    for (const to of tracker.chosen) {
+      if (tracker.sent.has(to) || !this.#keys.has(to)) continue
+      if (this.#sendConfirm({ domain: tracker.domain, from: this.#host.identity.id, to, fact: tracker.fact, reply: null })) tracker.sent.add(to)
+    }
+  }
+
+  #replyConfirm(domain: string, fact: Uint8Array, to: PrincipalId, status: ConfirmStatus): boolean {
+    const tag = this.#keys.tagFor(to, 'confirm', confirmInput(this.#host.logId, this.#host.identity.id, to, domain, fact, status))
+    return tag !== null && this.#sendConfirm({ domain, from: this.#host.identity.id, to, fact, reply: { status, tag } })
+  }
+
+  #flushConfirmFor(peer: PrincipalId): void {
+    for (const tracker of this.#confirming.values()) if (tracker.chosen.includes(peer)) this.#sendConfirmAsks(tracker)
+    const now = this.#host.now()
+    for (const [key, waiter] of this.#confirmWaiters) {
+      if (now - waiter.atMs > CONFIRM_WAIT_MS) { this.#confirmWaiters.delete(key); continue }
+      if (waiter.to !== peer) continue
+      const status = this.#host.statusOf?.(waiter.domain, waiter.factHex) ?? null
+      if (status !== null && (waiter.sent === null || STATUS_RANK[status] > STATUS_RANK[waiter.sent]) && this.#replyConfirm(waiter.domain, waiter.fact, waiter.to, status)) {
+        waiter.sent = status
+        if (status === 'final' || status === 'refused') this.#confirmWaiters.delete(key)
+      }
+    }
+  }
+
+  #sendConfirm(confirm: ConfirmVote): boolean {
+    const [next] = passOn(this.#host.identity.id, this.#peers(), [confirm.to]).keys(), link = next === undefined ? undefined : this.#linkTo(next)
+    if (link?.sendConfirm !== undefined) { link.sendConfirm(confirm); return true }
+    const relay = this.#host.relay()
+    if (relay?.online().has(confirm.to) !== true) return false
+    relay.send([confirm])
     return true
   }
 

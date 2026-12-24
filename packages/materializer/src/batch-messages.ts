@@ -525,6 +525,7 @@ export function readJudge(module: string, bytes: Uint8Array): JudgeMessage | nul
       }) : r.map('fact', f => {
         f.hash('id'); f.whole('atMs')
         if (f.has('author')) f.hash('author')
+        f.list('shown', (v, what) => { if (!(v instanceof Map)) throw new BatchMessageError(what) }, { optional: true })
         return { payload: f.bytes('payload'), seal: f.bytes('seal') }
       }),
     }

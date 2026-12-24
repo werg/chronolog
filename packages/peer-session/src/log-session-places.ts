@@ -5,7 +5,8 @@
 import type { PrincipalId } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { CommitteeClock } from './clock.js'
-import type { SessionTags, TagGroup, TagGroups } from './log-session-tags.js'
+import type { ConfirmGroup, SessionTags, TagGroup, TagGroups } from './log-session-tags.js'
+import { mayLie } from './vote-decision.js'
 import type { SessionVotes } from './log-session-votes.js'
 import { PlaceHistories, votesIn, type Place } from './place-histories.js'
 import { PlaceVoter, type PlaceVoterHost, type PlaceVoterTimes } from './place-voter.js'
@@ -184,6 +185,11 @@ export class SessionPlaces {
   tagGroups(domain: string): TagGroups | null {
     const line = this.#lines.get(domain), { self } = this.#host.votes, of = ({ policy, voters }: Stretch): TagGroup => ({ voters, enough: placeWeight(policy, voters) })
     return line === undefined ? null : { open: line.histories.openTo(self, this.#host.clock.now()).map(of), all: this.#groups(line).flatMap(groups => this.#own(groups) ?? []).map(of) }
+  }
+  /** The group that decides `topic` in `domain` at `atMs`, for tag confirmation by a non-voter. */
+  groupFor(domain: string, topic: string, atMs: number): ConfirmGroup | null {
+    const stretch = this.#lines.get(domain)?.periods.at(atMs)?.of(topic)
+    return stretch === undefined ? null : { voters: stretch.voters, liars: mayLie(stretch.policy, stretch.voters) }
   }
   /** Everybody who settles something, now or in the next period. */
   voters(): ReadonlySet<PrincipalId> {

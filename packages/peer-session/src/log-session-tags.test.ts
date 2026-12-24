@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { wantedNeighbours } from './log-peer-mesh.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session-identity.js'
 import { ONE_TAG } from './tag-mail.js'
-import { MAX_TAGGED_BYTES, SessionTags, type PairHalf, type TagLink, type TaggedVote } from './log-session-tags.js'
+import { MAX_TAGGED_BYTES, SessionTags, type ConfirmStatus, type ConfirmVote, type PairHalf, type TagLink, type TaggedVote } from './log-session-tags.js'
 import { signVote } from './own-votes.js'
 
 const LOG = 'ab'.repeat(32), PAY = 'pay'
@@ -155,5 +155,84 @@ describe('votes by tag between devices', () => {
     lost.all[2]!.send(PAY, copy, entry)
     await lost.settle()
     expect(lost.got.map(g => g.length)).toEqual([1, 1, 0, 1, 1])
+  })
+
+  it('a non-voter confirms by tag from L + 1 voters, refuses L colluding liars, and never triggers signed votes', async () => {
+    const voters = people(10), phone = createLogIdentity({ signingSeed: new Uint8Array(32).fill(99), wrapSeed: new Uint8Array(64).fill(99) })
+    const allIds = [...voters, phone], voterSet = new Set(voters.map(v => v.id)), memberSet = new Set(allIds.map(p => p.id))
+    const wrap = new Map(allIds.map(p => [p.id, bytesToHex(p.wrapPublicKey)])), clock = { t: 1_000 }
+    const liars = 2, group = { voters: { from: 0, signers: voters.map(v => v.id), liars }, liars }
+    const statusByVoter = new Map<string, ConfirmStatus | null>(), confirmedEvents: string[] = [], queue: (() => void | Promise<void>)[] = []
+    const confirms: ConfirmVote[] = [], signedCalls: string[] = []
+    const links = new Map(allIds.map(p => [p.id, [] as TagLink[]]))
+    const tags = new Map<string, SessionTags>()
+    const makeLink = (from: LogPrincipalIdentity, to: LogPrincipalIdentity): TagLink => ({
+      peer: to.id,
+      sendTagged: () => undefined,
+      sendPair: half => { queue.push(() => tags.get(to.id)!.receiveHalf(ends.get(`${to.id}/${from.id}`)!, half)) },
+      sendLast: () => undefined,
+      sendHere: () => undefined,
+      sendConfirm: msg => { confirms.push(msg); queue.push(() => tags.get(to.id)!.receiveConfirm(ends.get(`${to.id}/${from.id}`)!, msg)) },
+      want: () => undefined,
+    })
+    const ends = new Map<string, TagLink>()
+    for (const v of voters) {
+      const p2v = makeLink(phone, v), v2p = makeLink(v, phone)
+      ends.set(`${phone.id}/${v.id}`, p2v); ends.set(`${v.id}/${phone.id}`, v2p)
+      links.get(phone.id)!.push(p2v); links.get(v.id)!.push(v2p)
+    }
+    for (const identity of allIds) {
+      tags.set(identity.id, new SessionTags({
+        logId: LOG, identity, store: new MemoryBytesStore(), now: () => clock.t, wrapKeyOf: id => wrap.get(id),
+        groups: domain => (domain === PAY && voterSet.has(identity.id) ? { open: [{ voters: group.voters, enough: 7 }], all: [{ voters: group.voters, enough: 7 }] } : null),
+        tagsFrom: 4, voters: () => voterSet, member: id => memberSet.has(id),
+        groupFor: domain => (domain === PAY ? group : null),
+        statusOf: (_domain, factId) => statusByVoter.get(`${identity.id}/${factId}`) ?? null,
+        onConfirm: (domain, factId, status) => { confirmedEvents.push(`${domain}/${factId.slice(0, 8)}:${status}`) },
+        last: () => null, show: async d => { signedCalls.push(d) }, named: async () => false, take: async () => undefined,
+        domains: () => [PAY], vote: () => undefined, bytes: () => undefined, links: () => links.get(identity.id)!, relay: () => null, here: () => undefined,
+      }))
+    }
+    const settle = async (): Promise<void> => {
+      for (let round = 0; round < 10; round++) {
+        await new Promise(r => setTimeout(r, 5))
+        while (queue.length > 0) await queue.shift()!()
+      }
+    }
+    const phoneTags = tags.get(phone.id)!, fact1 = '11'.repeat(32)
+    expect(phoneTags.askConfirm(PAY, fact1)).toBe(true)
+    await settle()
+    // Only L + 1 = 3 voters were asked, not all 10
+    const askedVoters = [...new Set(confirms.filter(c => c.reply === null).map(c => c.to))]
+    expect(askedVoters).toHaveLength(liars + 1)
+    expect(phoneTags.confirmed(PAY, fact1)).toBeUndefined()
+    // L = 2 colluding voters saying 'final' is NOT enough
+    for (const v of askedVoters.slice(0, liars)) { statusByVoter.set(`${v}/${fact1}`, 'final'); tags.get(v)!.notifyConfirm(PAY) }
+    await settle()
+    expect(phoneTags.confirmed(PAY, fact1)).toBeUndefined()
+    // A forged tag from the 3rd voter is rejected
+    await phoneTags.receiveConfirm(ends.get(`${phone.id}/${askedVoters[2]!}`)!, { domain: PAY, from: askedVoters[2]!, to: phone.id, fact: hexToBytes(fact1), reply: { status: 'final', tag: new Uint8Array(16).fill(5) } })
+    expect(phoneTags.confirmed(PAY, fact1)).toBeUndefined()
+    // Once the (L + 1)-th honest voter answers 'accepted', phone confirms 'accepted' (2 final + 1 accepted = 3 > L accepted)
+    statusByVoter.set(`${askedVoters[2]!}/${fact1}`, 'accepted')
+    tags.get(askedVoters[2]!)!.notifyConfirm(PAY)
+    await settle()
+    expect(phoneTags.confirmed(PAY, fact1)).toBe('accepted')
+    // Once it progresses to 'final', phone confirms 'final' with zero signed votes
+    statusByVoter.set(`${askedVoters[2]!}/${fact1}`, 'final')
+    tags.get(askedVoters[2]!)!.notifyConfirm(PAY)
+    await settle()
+    expect(phoneTags.confirmed(PAY, fact1)).toBe('final')
+    expect(confirmedEvents).toEqual([`${PAY}/11111111:accepted`, `${PAY}/11111111:final`])
+    expect(signedCalls).toEqual([])
+    // Second payment reuses PairKeys with 0 new key exchanges
+    const fact2 = '22'.repeat(32)
+    for (const v of askedVoters) statusByVoter.set(`${v}/${fact2}`, 'final')
+    confirms.length = 0
+    expect(phoneTags.askConfirm(PAY, fact2)).toBe(true)
+    await settle()
+    expect(phoneTags.confirmed(PAY, fact2)).toBe('final')
+    expect(confirms.filter(c => c.reply === null)).toHaveLength(liars + 1)
+    expect(confirms.filter(c => c.reply !== null)).toHaveLength(liars + 1)
   })
 })

@@ -186,4 +186,24 @@ describe('votes by tag in sessions', () => {
     expect(ownRoots(back).length).toBeGreaterThan(0)
     for (const d of devices) await d.session.close()
   }, 60_000)
+
+  it('a non-voting phone confirms an entry accepted and final by tag from L + 1 voters without triggering signed votes', async () => {
+    const { devices, until, cost, sent } = await world(4, 1), voters = devices.slice(0, 4), phone = devices[4]!
+    const first = await write(voters[0]!, 'one', 'w')
+    await until(all(voters, 'final', first), 5_000)
+    sent.length = 0
+    const id = await write(voters[0]!, 'one', 'x')
+    await until(all(voters, 'accepted', id))
+    expect(phone.session.factStatus('notes', id)).toBe('provisional')
+    expect(given(cost)).toEqual([])
+    expect(phone.session.askConfirm('notes', id)).toBe(true)
+    expect(await until(() => phone.session.factStatus('notes', id) === 'accepted')).toBeLessThanOrEqual(300)
+    expect(given(cost)).toEqual([])
+    await until(all(voters, 'final', id), 5_000)
+    expect(await until(() => phone.session.factStatus('notes', id) === 'final')).toBeLessThanOrEqual(300)
+    // Voters never signed a single vote for the phone's confirmation
+    expect(given(cost)).toEqual([])
+    expect(cost('confirm').length).toBeGreaterThanOrEqual(4)
+    for (const d of devices) await d.session.close()
+  }, 60_000)
 })
