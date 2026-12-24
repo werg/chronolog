@@ -79,6 +79,21 @@ describe('members settle what comes next in each topic', () => {
     net.stop()
   })
 
+  it.each([0, 1, 1_000, 1_999, 2_500])('what is written %i ms after a closing, while the voters before are still being settled without one who left, doesn\'t wait for the next closing', async ms => {
+    const net = new PlaceNetwork(() => Promise.resolve(engine), 5, 1), next = GENESIS + 30 * 60_000, [a, b, c, gone, came] = net.devices as [Device, Device, Device, Device, Device], there = [a, b, c, came]
+    net.voters([GENESIS, [a, b, c, gone]], [next, there])
+    gone.awake = false
+    // An exchange takes so long that the first closing of the new voters is due before they reach their first place
+    net.delayMs = () => 700
+    net.start(...there)
+    await net.run(next + 60_000 - net.clock.time + ms)
+    const e = net.write(came, ['account/ada']), from = net.clock.time
+    await net.run(20_000)
+    expect(at(e, there)).toEqual(['in', 'in', 'in', 'in'])
+    expect(Math.max(...there.map(d => d.decided.get(e.id)!.atMs)) - from).toBeLessThan(15_000)
+    net.stop()
+  })
+
   it('four of whom one sleeps for half an hour: only the first payment waits for it', async () => {
     const net = network(4, 1), awake = net.devices.slice(0, 3)
     net.devices[3]!.awake = false
