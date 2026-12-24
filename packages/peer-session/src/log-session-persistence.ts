@@ -44,6 +44,8 @@ export interface LogSessionPersistenceAccess {
   startFromOwn(domain: string, base: LogBase, record: OwnBase, published: LogBase | undefined): void
   /** The published checkpoint `domain` starts from, whatever own base lies on it. */
   publishedBase(domain: string): LogBase | undefined
+  /** The domains whose own reading goes on behind what they show, and how many entries it had then. */
+  readonly setAside: Map<string, number>
   ownBaseHolds(domain: string): Promise<boolean>
   /** `LogSession.holdEarlier`. */
   holdEarlier(domain: string): Promise<void>
@@ -60,6 +62,7 @@ export interface LogSessionPersistenceAccess {
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
   genesis: DomainLogGenesis | null
+  begins: LoadedSessionState['begins']
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<string, Uint8Array>>
@@ -68,7 +71,7 @@ export interface LogSessionPersistenceAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
   /** Loads what the folds of these need (`LogSession.#readyFor`). */
-  readyFor(entries: readonly LogEntry[]): Promise<void>
+  readyFor(entries: readonly LogEntry[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void>
   readonly pendingOutbox: PendingOutboxItem[]
   /** Take over a sibling's unsent writes once it is gone (`OutboxWriters.watch`). */
   watchWriter(writer: string): void
@@ -132,6 +135,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   if (genesis.logId !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   assertGenesis(genesis, session.logId)
   session.genesis = genesis
+  session.begins = loaded.begins
   for (const [key, programRef] of loaded.builds) session.ownBuilds.set(key, programRef)
   for (const k of loaded.groupKeys) {
     if (k.pseudonymSeed !== undefined) session.pseudonymSeeds.set(`${k.group}@${k.epoch}`, k.pseudonymSeed)
@@ -144,6 +148,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
   session.addedToRestored(loaded.addedToRestored)
+  for (const [d, entries] of loaded.setAside) session.setAside.set(d, entries)
   // What was read at another host says nothing of this one
   for (const [d, c] of loaded.serviceCursors) if (c.host === session.otherHost) { session.serviceCursors.set(d, c.entries); session.voteCursors.set(d, c.votes) } else session.readElsewhere()
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
@@ -158,6 +163,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       try {
         if (d === AUTHORITY_DOMAIN) {
           const { registers, entryCount, inlineBodies, programBindings } = b.authority!
+          await session.readyFor([], registers)
           session.ensureAuthorityView(genesis).installBase({
             throughMs: b.throughMs, entryCount, registers: AuthorityRegisters.fromRecord(registers),
             ...(inlineBodies !== undefined ? { inlineBodies } : {}),

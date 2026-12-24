@@ -3,11 +3,13 @@ import type { LogSessionOptions, VerificationPolicy, VerifySetting } from './log
 
 type Options = NonNullable<LogSessionOptions['modules']>['derive']
 type ProcessProofs = NonNullable<NonNullable<Options>['processProofs']>
-const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['verifierWasm', 'loadVerifier', 'precompiledModules', 'trustedJetImages', 'fuel'])
+export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane'])
+export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages'])
 
-/** Refuse `derive.processProofs` with a key it does not know (`OPTION_UNKNOWN:<key>`): the capture below copies known keys only. */
-export function assertProcessProofOptions(proofs: ProcessProofs | undefined, where: string): void {
-  assertKnownOptions(proofs, PROCESS_PROOF_OPTIONS, where)
+/** Refuses a key it does not know (`OPTION_UNKNOWN:<key>`), at each level. */
+export function assertDeriveOptions(options: Options, where: string): void {
+  assertKnownOptions(options, DERIVE_OPTIONS, where)
+  assertKnownOptions(options?.processProofs, PROCESS_PROOF_OPTIONS, `${where}.processProofs`)
 }
 
 /** An entry names its author by id. A policy with a whole key in it would trust nobody, and nobody would hear why. */
@@ -17,30 +19,20 @@ function signersById(signers: Iterable<string>): ReadonlySet<string> {
   return ids
 }
 
-/** Capture local policy before open() awaits any imports or a later log binding creates its table. */
+/**
+ * The options as they are now: what the caller changes in them later, while `open` still waits for imports, says nothing. Everything is copied, so that no new
+ * option gets lost here; only what holds an object of its own that could change is named.
+ */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
-  const { policy, continuationRunners, maxContinuationReplaySteps, attest, processProofs, verify, deferUnclaimedMs, runLane } = options
+  const { policy, processProofs, verify, deferUnclaimedMs } = options, images = processProofs?.trustedJetImages
   if (deferUnclaimedMs !== undefined && !(typeof deferUnclaimedMs === 'number' && deferUnclaimedMs >= 0)) throw new Error('DERIVE_DEFER_INVALID')
-  const captured = policy.mode === 'execute' ? { mode: 'execute' as const } :
-    { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' as const : signersById(policy.trustedSigners) }
-  // Preserve own data slots without invoking accessors. The table validates exact keys.
-  const runners = continuationRunners === undefined ? undefined :
-    Object.freeze(Object.create(null, Object.getOwnPropertyDescriptors(continuationRunners))) as typeof continuationRunners
-  // Copy the verifier bytes and trusted images: a later change by the caller cannot alter them.
-  const proofs = processProofs === undefined ? undefined : {
-    ...(processProofs.verifierWasm === undefined ? {} : { verifierWasm: processProofs.verifierWasm.slice() }),
-    ...(processProofs.loadVerifier === undefined ? {} : { loadVerifier: processProofs.loadVerifier }),
-    ...(processProofs.precompiledModules === undefined ? {} : { precompiledModules: { ...processProofs.precompiledModules } }),
-    ...(processProofs.trustedJetImages === undefined ? {} : { trustedJetImages: new Set(processProofs.trustedJetImages) }),
-  }
-  return { policy: captured, ...(attest === undefined ? {} : { attest }),
+  return {
+    ...options,
+    policy: policy.mode === 'execute' ? { ...policy } : { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' : signersById(policy.trustedSigners) },
     ...(verify === undefined ? {} : { verify: captureVerify(verify) }),
-    ...(deferUnclaimedMs === undefined ? {} : { deferUnclaimedMs }),
-    ...(proofs === undefined ? {} : { processProofs: proofs }),
-    ...(maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps }),
-    ...(runners === undefined ? {} : { continuationRunners: runners }),
-    ...(runLane === undefined ? {} : { runLane }) }
+    ...(processProofs === undefined ? {} : { processProofs: { ...processProofs, ...(images === undefined ? {} : { trustedJetImages: new Set(images) }) } }),
+  }
 }
 
 /** A copy of one verification policy, or DERIVE_VERIFY_INVALID. */

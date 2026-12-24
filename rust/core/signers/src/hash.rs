@@ -194,6 +194,12 @@ pub fn changes_hash(changes: &[Change]) -> Id {
             fields([("list", text(list)), ("settings", settings(s))])
         }
         Change::Orders(orders) => fields([("orders", by_name(orders, |o| text(o)))]),
+        Change::GoesOn(ends) => {
+            let end = |(at, votes): &(u64, Vec<Id>)| {
+                list(vec![number(*at), list(votes.iter().map(hex).collect())])
+            };
+            fields([("goesOn", by_name(ends, end))])
+        }
     };
     hashed(
         "chronolog/signer-changes/v1",

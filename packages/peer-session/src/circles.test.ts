@@ -228,7 +228,7 @@ describe('circles in the log', () => {
   })
 
   it('no quorum changes one, and no proposal names one', () => {
-    const p = new Page().act(owner, { relation: 'grant', subject: 'acct:ada', role: 'owner', target: PAGE }).act(owner, { relation: 'quorum', quorum: { gated: ['govern', 'admit'], threshold: 2, approvers: 'holders:govern' } })
+    const p = new Page().act(owner, { relation: 'grant', subject: 'acct:ada', role: 'owner', target: PAGE }).act(owner, { relation: 'quorum', quorum: { gated: ['govern', 'admit'], need: 2, approvers: 'holders:govern' } })
     p.act(ben, circle({ members: ids(cem) }), epoch(2))
     expect(p.try(owner, { relation: 'propose', nonce: 'a'.repeat(32), expiresAtMs: p.time + 100_000, assertions: [circle({ members: ids(owner) }) as never] })).not.toBe('ok')
   })

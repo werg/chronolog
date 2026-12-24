@@ -292,7 +292,7 @@ describe('reducer pool overhead and workers on demand', () => {
           expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
           authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
           factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: `op${i}` },
-          effectiveTimeMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [], shown: [],
+          effectiveTimeMs: 1_000 + i, clockMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [], shown: [],
         } as unknown as FoldContext
         state = (await program.reduce(state, 'add', { by: 1 }, ctx)).state
         fuel += meter.totalFuel

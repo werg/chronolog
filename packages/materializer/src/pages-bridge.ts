@@ -192,7 +192,7 @@ export const PROLLY_BUILTIN_DESCRIPTOR = JSON.stringify({
   shim: PROLLY_MODULE_SHIM,
   format: '@chronolog/prolly root header / branch / leaf nodes; value blob links = prollyValueLinks(value): every ASCII cas:sha256-<64 hex> and every canonical CBOR ["cas", bstr(32)] reference it names, sorted and unique',
   transport: 'roots returned as cas:sha256- references, accepted as references or bare hashes; keys and values UTF-8 strings',
-  fuel: 'every CAS node read or written: 1 pageReads/pageWrites + hostBytesFuel(node bytes), charged as the walk proceeds; transfer: casBytes hostBytesFuel(bytes); range scans stop at limit or fuel',
+  fuel: 'every CAS node read or written: 1 pageReads/pageWrites + hostBytesFuel(node bytes), charged as the walk proceeds; transfer: casBytes hostBytesFuel(bytes); spliceTree reads each node on the way to the paths it writes once, and no value beside them; range scans stop at limit or fuel',
   reads: 'roots read that are neither in the invocation state nor produced/linked during it are reported to onCasRead',
 })
 

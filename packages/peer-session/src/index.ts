@@ -35,6 +35,7 @@ export {
   compareSemver,
   checkRuntimeManifestCompatibility,
 } from '@chronolog/protocol'
+export type { OwnVote } from './own-votes.js'
 export type {
   ChronologRuntimeInfo,
   ParsedSemver,
@@ -51,6 +52,7 @@ export { defaultReducerHost, setDefaultReducerHost } from './reducer-host-defaul
 export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
 export * from './live-view.js'
 export * from './view-store.js'
+export { VOTES_TOPICS, votesBinding } from './votes-binding.js'
 export * from './event-forwarder.js'
 export * from './checkpoint.js'
 export * from './tools.js'
@@ -107,6 +109,7 @@ export * from './application-binding.js'
 
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
+export { publicNames, type PublicName } from './public-name.js'
 export { restoreLog, type LogHistorySource } from './log-restore.js'
 export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
 export type { BatchBound, BatchChanges, BatchLimits, BatchRow } from '@chronolog/materializer/batch-program'
@@ -151,8 +154,10 @@ export { PREVIEW_MAX_BYTES, previewsOf, type LogPreview, type PreviewAttachment 
 export { CONTENT_PROGRESS_INTERVAL_MS, type ContentProgress } from './log-content-progress.js'
 export { LogSignals, LogPresence, linkDigestOf, signalMember, signalMemberDevice, type LogSignalsHost, type LogSignalRoute, type LogPresenceMember } from './log-signals.js'
 export { signLogSignalFrame, verifyLogSignalFrame, decodeLogSignalFrame, LogSignalFrameError, LogSignalAuthorUnknownError, LOG_SIGNAL_FRAME_DOMAIN, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, type LogSignalFrame, type LogSignalBody } from './log-signal-frame.js'
-export { LogPeerMesh, overlayDistances, DEFAULT_MAX_GROUP_NEIGHBOURS, DEFAULT_MAX_LINKS, DEFAULT_DIAL_CONCURRENCY, type LogPeerMeshHost } from './log-peer-mesh.js'
-export { reconcilePeerSessions, PeerFactLink, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
+export type { PeerFactStats } from './log-peer-facts.js'
+import type { reconcilePeerSessions as reconcileSessions } from './log-peer-facts.js'
+/** Give two sessions what each of them lacks of the other's, without a service: once both have the same. */
+export const reconcilePeerSessions = async (...sessions: Parameters<typeof reconcileSessions>): ReturnType<typeof reconcileSessions> => (await import('./log-peer-facts.js')).reconcilePeerSessions(...sessions)
 export * from './log-branch.js'
 // Types: the code loads with its first use, the ways in from `@chronolog/peer-session/entrance`
 export type * from './log-sql-branch.js'
@@ -212,7 +217,6 @@ export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type Sequ
 // How an authority fact names a policy (`domain_finality`'s `verifier`)
 export { finalityBinding } from './domain-records.js'
 // The votes of this device's key on a domain, one chain
-export { OwnVotes, type OwnVote, type OwnVotesHost, type OwnVotesOptions, type SayVote } from './own-votes.js'
 
 export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation, type MigrationProgramSpec } from './binding-sync.js'
 export type { FollowedLine, SaidRelease } from './release-lines.js'

@@ -1,20 +1,24 @@
 import { perfTime, setOwn } from '@chronolog/canonical'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
+import type { AuthorityCheck } from './authority-sources.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import { presentSegment } from './member-presence.js'
-import { staticSignerSegments, withStops, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
+import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import { SOURCE_TOPICS, type GuestStanding, type LogEntry, type ShownCheck } from '@chronolog/kernel'
-import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { type Ballot, SOURCE_TOPICS, type GuestStanding, type LogEntry } from '@chronolog/kernel'
+import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, holdsWithin, NOT_HELD, PAGE, targetKind, topicTarget, withinUntil, type AuthorityState } from '@chronolog/authority'
-import { domainFactKey, factsNamedIn, signedInAs,
+import { domainFactKey, factsNamedIn, signedInAs, trusting,
   AuthorityRegisters,
   applyAuthorityEntry,
   approvedHere,
+  approverKey,
+  mayVoice,
+  voterName,
   authorityPrincipals,
   authorityStateOf,
   canDecideDerivation,
@@ -71,11 +75,12 @@ const PROGRAM_ACTIONS: Readonly<Record<string, string>> = { read: 'read', write:
  * A member's program words (`LOG_CAPABILITIES`): its capabilities on the page as actions, the words
  * they grant (`logCapabilitiesOf`), and `agent` for a device signed in as an agent account (`agent:…`,
  * issued by a trusted issuer): programs keep people's decisions from agents (`ctx.can('agent')`).
- * The capabilities the log declares follow under their own names.
+ * `confirmed` stands for a key of which more than a sign-in says whose it is. The capabilities the log declares follow under their own names.
  */
-function wordsOf(caps: readonly string[], account: string | undefined, declared: AuthorityRegisters['capabilities']): string[] {
+function wordsOf(caps: readonly string[], account: string | undefined, declared: AuthorityRegisters['capabilities'], confirmed: boolean): string[] {
   const words = logCapabilitiesOf(caps.flatMap(c => (PROGRAM_ACTIONS[c] !== undefined ? [PROGRAM_ACTIONS[c]] : [])))
   if (words.length > 0 && /^agent:./u.test(account ?? '')) words.push('agent')
+  if (words.length > 0 && confirmed) words.push('confirmed')
   return [...words, ...caps.filter(c => declared.has(c))]
 }
 
@@ -123,10 +128,10 @@ export class LogAuthorityView {
 
   readonly #onEntry: ((id: string) => void) | undefined
   /** What checks an entry that shows another log. */
-  readonly #check: () => ShownCheck | undefined
+  readonly #check: () => AuthorityCheck | undefined
 
   /** `onEntry` hears the id of each entry as it is first taken. */
-  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void, check: () => ShownCheck | undefined = () => undefined) {
+  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void, check: () => AuthorityCheck | undefined = () => undefined) {
     this.#genesis = genesis
     this.#check = check
     this.#onEntry = onEntry
@@ -385,9 +390,10 @@ export class LogAuthorityView {
    * The signers of a settlement policy per author time: its keys and every principal holding one of
    * its roles in the state before that time, each with its weight (a named key's, else 1). Segments
    * start where the set changes. `from`: the earliest author time the caller decides; the first
-   * segment holds for every earlier one, which says nothing about a time before this view starts.
+   * segment holds for every earlier one, which says nothing about a time before this view starts. `ends`: where steps went on because
+   * too few voters were left (`FinalitySegment.goesOn`). From there on those sign who do after the step.
    */
-  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight' | 'oneLiarIn'>, from: number): SignerSegment[] {
+  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight' | 'oneLiarIn'>, from: number, ends: readonly NamedEnd[] = []): SignerSegment[] {
     const { roles, keys } = policy
     if (policy.oneLiarIn !== null) return this.#presentSegments(policy, policy.oneLiarIn, from)
     if (roles.length === 0) return staticSignerSegments(policy)
@@ -410,7 +416,10 @@ export class LogAuthorityView {
       if (last.from === ms + 1) segments[segments.length - 1] = next
       else segments.push(next)
     }
-    return segments
+    return ends.reduce((all, { throughMs, atMs }) => {
+      const after = all.findLast(s => s.from <= atMs + 1)!
+      return [...all.filter(s => s.from <= throughMs && s !== after), { ...after, from: after.from <= throughMs ? after.from : throughMs + 1 }, ...all.filter(s => s.from > atMs + 1)]
+    }, segments)
   }
 
   /**
@@ -469,8 +478,8 @@ export class LogAuthorityView {
   }
 
   /**
-   * The authority as of `placeMs`, its rights that end by the clock judged at `timeMs`. A batch gives both: it
-   * goes by the changes up to its `authorityMs`, at its own time (docs/SOVEREIGN_DOMAINS.md §3). Everywhere else they are one.
+   * The authority as of `placeMs`, its rights that end by the clock judged at `timeMs`. An entry that a batch settled goes by the changes up to
+   * the batch's `authorityMs`, and by its own date for what had run out (docs/SOVEREIGN_DOMAINS.md §2). Everywhere else they are one.
    */
   atTime(timeMs: number, placeMs = timeMs): AuthorityAt {
     if (timeMs === Number.MAX_SAFE_INTEGER) timeMs = this.latestTimeMs
@@ -550,7 +559,7 @@ export class LogAuthorityView {
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const subject = deviceSubjectOf(p)
-      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities)
+      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities, at.state.withheld(subject) === null)
       if (caps.includes('read')) caps.push(...(circlesOf.get(subject.slice(4)) ?? []))
       if (caps.length > 0) table[p] = caps
     }
@@ -570,7 +579,7 @@ export class LogAuthorityView {
     const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, entry, topic, timeMs)
     if (standing === undefined) return undefined
     const { joins, ...guest } = standing
-    return joins === undefined ? { ...guest, limits: guestLimitsOf(at.registers, domain) } : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
+    return joins === undefined ? { ...guest, limits: guestLimitsOf(at.registers, domain) } : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities, false) } }
   }
 
   /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its entry carries). */
@@ -594,8 +603,21 @@ export class LogAuthorityView {
     return guarded ? approvedHere(registers, entry) : undefined
   }
 
+  /** Which open vote on a proposal of this log `topic` is of (its second part names it), where the voices stand in `domain`, and who `author` is there (`ReducerTx.ballot`). */
+  ballot(author: string, topic: string, cutTimeMs: number, domain: string, placeMs?: number): Ballot | undefined {
+    const { registers } = this.atTime(cutTimeMs, placeMs)
+    if (registers.quorum?.votes !== domain) return undefined
+    const vote = topic.split('/')[1], p = [...registers.proposals.values()].find(p => p.vote !== undefined && p.vote === vote)
+    if (p === undefined || p.passed !== undefined || cutTimeMs > p.expiresAtMs) return undefined
+    const by = principalOf(author), speaks = mayVoice(authorityGenesisOf(this.#genesis), registers, p, by)
+    return {
+      vote: p.vote!, kinds: [...new Set(p.assertions.map(a => a.relation))].sort(), openedMs: p.proposedAtMs, expiresMs: p.expiresAtMs, people: p.people!,
+      voter: speaks ? voterName(this.#genesis.logId, approverKey(registers, by)) : null,
+    }
+  }
+
   /** The account that the author of `entry` signed in as with the entry itself, or null. */
-  signedIn(entry: GuestEntry, timeMs: number): string | null { return signedInAs(authorityGenesisOf(this.#genesis), entry, timeMs) }
+  signedIn(entry: GuestEntry, timeMs: number): string | null { return signedInAs(trusting(authorityGenesisOf(this.#genesis), this.atTime(timeMs).registers), entry, timeMs) }
 
   /** The account member device `deviceHex` signed in as at `cutTimeMs`, if any. */
   account(deviceHex: string, cutTimeMs: number, placeMs?: number): string | undefined {

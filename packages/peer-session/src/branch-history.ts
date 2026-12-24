@@ -1,14 +1,6 @@
 import type { LogOperation, LogSubmission } from './log-application.js'
 import type { LogBranch, LogBranchEntry, LogBranchSubmitResult } from './log-branch.js'
 
-export function branchWrite(submit: LogBranch['submit']): LogBranch['write'] {
-  return (topic, command, input, options) => submit({
-    updates: [{ topic, command, input }],
-    ...(options?.attest !== undefined ? { attest: options.attest } : {}),
-    ...(options?.authorTimeMs !== undefined ? { authorTimeMs: options.authorTimeMs } : {}),
-  })
-}
-
 /** Only replayable fields belong to the history. Signals and publication
  * policy belong to the individual attempt. */
 export function branchEntry(

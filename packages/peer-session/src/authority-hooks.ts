@@ -16,7 +16,7 @@
  */
 import { encodeKernelCbor } from '@chronolog/kernel'
 import type { LogEntry } from '@chronolog/kernel'
-import { callPinnedWasm, compilePinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
+import { callPinnedWasm, compiledPinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { AuthorityRegisters } from './datalog-authority.js'
 
 export type AuthorityHookKind = 'authorize' | 'post'
@@ -36,7 +36,7 @@ const VIEWS = new WeakMap<AuthorityRegisters, unknown>()
  * The registers a hook reads (v1), canonical and sorted: grants (`[subject, role, target, until]`,
  * until -1 for none), roles (`[name, caps]`), group members (`[group, member, until]`), inheritance
  * cuts, accounts, removed devices, seals, bindings (`[topic, domain, programHash]`), admission
- * settings (`[mode, scope, defaultRole]`), group epochs and the quorum threshold. One view per
+ * settings (`[mode, scope, defaultRole]`), group epochs and the quorum (`QuorumConfig`, null for none). One view per
  * register snapshot.
  */
 export function registersView(regs: AuthorityRegisters): unknown {
@@ -53,12 +53,12 @@ export function registersView(regs: AuthorityRegisters): unknown {
     rows([...regs.groupMembers.values()].map(m => [m.group, m.member, m.untilMs ?? -1] as const)),
     [...regs.cuts].sort(),
     byKey([...regs.accounts]),
-    [...regs.revoked].sort(),
+    [...regs.revoked.keys()].sort(),
     [...regs.seals].sort(),
     byKey([...regs.bindings.values()].flatMap(b => b.topics.map((t): [string, string[]] => [t, [b.domain, b.programHash]]))),
     [regs.admissionMode, regs.approvalScope, regs.defaultRole ?? ''],
     byKey([...regs.groups].map(([g, e]) => [g, e.currentEpoch])),
-    regs.quorum?.threshold ?? 0,
+    regs.quorum,
   ]
   VIEWS.set(regs, view)
   return view
@@ -74,7 +74,7 @@ const hookOptions = (kind: AuthorityHookKind) => ({ memoryMaxBytes: AUTHORITY_HO
  * `compileAuthorityHookAsync` compiled is taken from the cache (no compile here).
  */
 export function compileAuthorityHook(kind: AuthorityHookKind, ref: string, bytes: Uint8Array): PinnedWasm {
-  return compilePinnedWasm(ref, bytes, hookOptions(kind))
+  return compiledPinnedWasm(ref, bytes, hookOptions(kind))
 }
 
 /** `compileAuthorityHook` off this thread's critical path: the fold's later compile is a cache hit. */

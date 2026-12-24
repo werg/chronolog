@@ -221,7 +221,13 @@ declare module 'chronolog/reducer' {
      */
     readonly factId?: string
     readonly author: string
+    /** The date of the entry this belongs to. Deadlines, order and every other rule go by it. */
     readonly authorTimestampMs: number
+    /**
+     * What the author's clock said when this ran for them: the date, or earlier where the topic's binding allows it (`config.clockBehindMs`), since a long run
+     * is dated when it goes out. For what a person or a program reads as the time of day, and never for a rule: the author picks it.
+     */
+    readonly clockMs: number
     readonly operationId: string
     readonly payload: TPayload
     readonly logId?: string
@@ -241,6 +247,14 @@ declare module 'chronolog/reducer' {
     authorLastOpTime(author: string): number | null
     /** The id of what this command sets off, by its place in the entry and the slot. Another write has another one. */
     effectId(slot: string): string
+    /**
+     * Whether this entry's date is before `timeMs`. Every rule with a time limit asks this and never compares `tx.authorTimestampMs` itself: anybody can date an entry
+     * back, so a limit holds only because the voters close the domain past it, and they do that for the times asked here. A time in the command's own input becomes a deadline by
+     * asking. One from the state has to be one already (`DEADLINE_NOT_SET` otherwise).
+     */
+    before(timeMs: number): boolean
+    /** Makes `timeMs`, which the program worked out, a deadline of this topic, and gives it back: `state.until = ctx.deadline(tx.authorTimestampMs + 86_400_000)`. */
+    deadline(timeMs: number): number
     /**
      * What this topic's newest commands returned as their `result`, oldest first. For a query an
      * application asks; null in a command and in a query a program asks: no write depends on results.
@@ -274,7 +288,7 @@ declare module 'chronolog/reducer' {
    */
   export type ReducerOutcome<TState = unknown> =
     | { readonly ok: true; readonly keep: true; readonly state?: undefined; readonly result?: unknown }
-    | { readonly ok: true; readonly keep?: false; readonly state: TState; readonly result?: unknown; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly TopicCommands[] }
+    | { readonly ok: true; readonly keep?: false; readonly state: TState; readonly result?: unknown; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly TopicCommands[]; readonly deadline?: number | readonly number[] }
     | { readonly ok: false; readonly code: string; readonly detail?: string }
   export interface CommandSpec<TState = unknown, TArgs = Record<string, unknown>> {
     readonly description?: string

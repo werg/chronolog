@@ -20,7 +20,7 @@
 import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
+import { HostFaultError, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
   branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal,
   type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike, type JsonValue,
@@ -214,7 +214,7 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
     authorityGrants: () => undefined, declaredCapabilities: () => undefined,
     foldHeads: () => undefined,
     factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: 'stable-op' },
-    effectiveTimeMs: 1_000, updates: [{ topic: c.binding(s).topics[0]!, command: 'do', input: payload }], updateIndex: 0, content: [], shown: [],
+    effectiveTimeMs: 1_000, clockMs: 1_000, updates: [{ topic: c.binding(s).topics[0]!, command: 'do', input: payload }], updateIndex: 0, content: [], shown: [],
   } as unknown as FoldContext
   let outcome: unknown
   try {
@@ -257,6 +257,10 @@ const CASES: Readonly<Record<string, FoldCase>> = {
       answer: () => undefined,
       resolve: async () => { throw new FoldInterruptedError({ reason: 'host-fault', detail: 'DERIVATION_RUN_FAILED:test' }) },
     }),
+  },
+  'a read set this device cannot describe': {
+    binding: s => s.deriver, payload: { a: 1 }, topics: { kv: { b: 1 } },
+    derive: () => ({ answer: () => undefined, resolve: async () => { throw new HostFaultError('WASI_PROC_V3_READS_UNDESCRIBED') } }),
   },
   'wasi-proc-v3 derivation': {
     binding: s => s.wasi, payload: { which: 0, inputs: { args: ['main'], timeMs: 1, intentId: '1'.repeat(64) } }, derive: wasiTable,
@@ -370,6 +374,8 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
       expect(results[name], name).toMatchObject({ outcome: { error: 'thrown', message: 'NOT_NOW' } })
     }
     expect(results['refused: a derivation this device cannot run']).toMatchObject({ outcome: { error: 'interrupted', name: 'FoldInterruptedError' } })
+    // A fault of this device stops its fold and is never a refusal
+    expect(results['a read set this device cannot describe']).toMatchObject({ outcome: { error: 'thrown', message: 'HOST_FAULT: WASI_PROC_V3_READS_UNDESCRIBED' } })
     expect(results['wasi-proc-v3 derivation']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'hello from wasi' } } } })
     expect(results['wasi-proc-v3 derivation with an input']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'echo\0process input', stderr: 'LANG=C\0PWD=/mnt\0' } } } })
     expect(results['refused: wasi-proc-v3 invalid input']).toMatchObject({ outcome: { state: { out: { rejected: 'wasi:invalid_input' } } } })

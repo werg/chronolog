@@ -83,9 +83,9 @@ retain their meaning. The `decide` capability controls which claims count;
 explicit guest accounts need a verified sign-in, and bans take precedence. A cached claim needs a
 still-eligible quorum when a later invocation uses it, without a policy-only rewind of settled results.
 
-`app.simulate({ updates, operationId, authorTimeMs })` can reuse the same local derivation answers on
-an immediately matching `app.submit`. It does not publish a fact or reserve the ID. The
-command's id (`tx.opId`) is the same in both; `tx.factId` is not a stable derivation input. A different
+`const trial = await app.simulate(asked)` and then `app.submit({ ...asked, from: trial })` runs nothing a second
+time, as long as what it read hasn't changed. Any number of simulations may wait at once. One doesn't publish a fact
+or reserve the ID. The write takes over its id and its clock ([a run that takes long](WASI_PROCESSES.md#a-run-that-takes-long)). The command's id (`tx.opId`) is the same in both; `tx.factId` is not a stable derivation input. A different
 invocation or changed reads still require normal execution/validation.
 
 ### VFS, process snapshots and scratchpads
@@ -193,11 +193,9 @@ Compilers that track header identity by inode can set `inputs.packageInodes` to 
 The virtual `/dev` directory offers `stdin`, `stdout`, `stderr`, `null`, `zero` and `full`. Stream aliases refer to this invocation's descriptors. Writes to `full` report `ENOSPC`. `fd_allocate` can extend a writable file up to the descriptor's memory ceiling. The separate resumable quantum adapter retains its own descriptor model.
 
 For finite standalone continuation chains, see [finite continuation
-chains](CONTINUATION_CHAINS.md). The separate `wasm-continuation-v1` adapter
-requires a pinned local runner and an accepted seed. A reader re-executes each
-edge before using its stored step reference as a predecessor.
+chains](CONTINUATION_CHAINS.md).
 
-External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` uses this interface. `quickjs-inline` and `wasi-proc-v3` are built in, and nothing registered under their names stands in for them. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
+External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` uses this interface. `quickjs-inline` and `wasi-proc-v3` are built in, and nothing registered under their names stands in for them. The direct evaluator needs a `sandbox` only for `quickjs-inline`. A page log takes no runners: what one device lacked would stop it. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
 
 ## Process derivations and views
 

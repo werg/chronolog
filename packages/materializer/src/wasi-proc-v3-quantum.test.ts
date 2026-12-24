@@ -782,12 +782,12 @@ it('links a package directory onto the drive by reference: readable at once, sta
   const { cas, drive } = await fixture('')
   const big = new Uint8Array(20_000).map((_, i) => i & 0xff)
   const tree = await putTreeDag(cas, { 'pkg/a.py': utf8('print(1)'), 'pkg/sub/b.so': big, 'other.txt': utf8('no') }, 'public')
-  const link = (from: string, to: string) => `${JSON.stringify({ call: 'link', request: { from, to } })}\n`
-  const step = async (request: string, readBack: string | null, vfsAllow?: string[]) => {
+  const link = (from: string, to: string, skip?: number) => `${JSON.stringify({ call: 'link', request: { from, to, ...(skip === undefined ? {} : { skip }) } })}\n`
+  const step = async (request: string, readBack: string | null, vfsAllow?: string[], paths?: number) => {
     const d = await deviceDescriptors(cas, linkGuest(request, readBack))
     return (await executeWasiProcV3({
       cas, descriptor: { ...d.resident, packages: { wheels: tree.ref } }, context: { drive: drive('A') }, partition: 'public',
-      inputs: { quantum: { entry: '_start', quantumFuel: 50_000, ...(vfsAllow === undefined ? {} : { vfsAllow }) } },
+      inputs: { quantum: { entry: '_start', quantumFuel: 50_000, ...(vfsAllow === undefined ? {} : { vfsAllow }), ...(paths === undefined ? {} : { paths }) } },
     })).output as { status?: string; stdout?: string; commands?: unknown[] }
   }
   const command = writeTree([['a.py', casRef(computeBlobDagHash(utf8('print(1)'))), 8], ['sub/b.so', casRef(computeBlobDagHash(big)), 20_000]])
@@ -804,6 +804,21 @@ it('links a package directory onto the drive by reference: readable at once, sta
   expect(await cas.get(parseCasRef(command.arguments.tree as string), 'public')).not.toBeNull()
   expect(await step(link('/pkg/wheels/pkg', '/mnt/note/site'), '/mnt/note/site/a.py', ['/mnt/note'])).toEqual(linked)
 
+  // One of more files than the step may change links as many, and the step ends. The next says how many are left
+  const some = async (skip: number) => {
+    const d = await deviceDescriptors(cas, linkGuest(link('/pkg/wheels/pkg', '/mnt/note/site', skip), null)), steps: { checkpointRoot?: string; stdoutDelta?: string; commands?: unknown[] }[] = []
+    do {
+      const from = steps.at(-1)?.checkpointRoot
+      steps.push((await executeWasiProcV3({
+        cas, descriptor: { ...d.resident, packages: { wheels: tree.ref } }, context: { drive: drive('A') }, partition: 'public',
+        inputs: { quantum: { entry: '_start', quantumFuel: 50_000, paths: 1, ...(from === undefined ? {} : { checkpointRoot: from }) } },
+      })).output as typeof steps[number])
+    } while (steps.length < 2)
+    return [steps[0]!.commands, steps[1]!.commands, steps.map(step => step.stdoutDelta ?? '').join('')]
+  }
+  expect(await some(0)).toEqual([[writeTree([['a.py', casRef(computeBlobDagHash(utf8('print(1)'))), 8]])], undefined, '{"value":{"files":1,"left":1}}\n'])
+  expect(await some(1)).toEqual([[writeTree([['sub/b.so', casRef(computeBlobDagHash(big)), 20_000]])], undefined, '{"value":{"files":1}}\n'])
+
   // Nearest refusals stage nothing: a target outside the process's scope, a source that is no
   // package directory, a target below a file, and a one-shot run, whose output names each write.
   const refused = async (request: string, error: string, vfsAllow?: string[]) => {
@@ -813,6 +828,7 @@ it('links a package directory onto the drive by reference: readable at once, sta
   await refused(link('/pkg/wheels/pkg', '/mnt/elsewhere'), 'chronolog:unauthorized', ['/mnt/note'])
   await refused(link('/pkg/wheels/other.txt', '/mnt/note/site'), 'link:no_source')
   await refused(link('/pkg/wheels/missing', '/mnt/note/site'), 'link:no_source')
+  await refused(link('/pkg/wheels/pkg', '/mnt/note/site', -1), 'chronolog:invalid_request')
   await refused(link('/pkg/wheels/pkg', '/mnt/note/a/site'), 'link:not_a_directory')
   const once = await deviceDescriptors(cas, deviceGuest(link('/pkg/wheels/pkg', '/mnt/note/site')))
   expect((await executeWasiProcV3({ cas, descriptor: { ...once.oneShot, packages: { wheels: tree.ref } }, inputs: {}, context: { drive: drive('A') }, partition: 'public' })).output)
@@ -844,11 +860,11 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
   const big = new Uint8Array(20_000).map((_, i) => i & 0xff)
   const tree = await putTreeDag(cas, { 'pkg/a.py': utf8('print(1)'), 'pkg/sub/b.so': big }, 'public')
   const request = `${JSON.stringify({ call: 'link', request: { from: '/pkg/wheels/pkg', to: '/mnt/note/site' } })}\n`
-  const step = async (extra: Parameters<typeof linkGuest>[3]) => {
+  const step = async (extra: Parameters<typeof linkGuest>[3], paths?: number) => {
     const d = await deviceDescriptors(cas, linkGuest(request, null, false, extra))
     return (await executeWasiProcV3({
       cas, descriptor: { ...d.resident, packages: { wheels: tree.ref } }, context: { drive: drive('A') }, partition: 'public',
-      inputs: { quantum: { entry: '_start', quantumFuel: 50_000, vfsAllow: ['/mnt/note'] } },
+      inputs: { quantum: { entry: '_start', quantumFuel: 50_000, vfsAllow: ['/mnt/note'], ...(paths === undefined ? {} : { paths }) } },
     })).output as { status?: string; stdout?: string; commands?: unknown[] }
   }
   const data = `(data (i32.const 300) "mnt/note/site/a.py") (data (i32.const 330) "mnt/note/site/RECORD")
@@ -867,6 +883,8 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
       { command: 'writeFile', arguments: { path: '/note/site/RECORD', base64: bytesToBase64(utf8('print(1)')), mode: 0o644 } },
       { command: 'move', arguments: { from: '/note/site/sub', to: '/note/site/sub2' } },
     ] })
+  // A directory that holds more than one step may change is not moved (EXDEV): `mv` then copies it file by file
+  expect(await step({ data, after: `(call $is ${moveSub} (i32.const 75))` }, 3)).toMatchObject({ status: 'suspended' })
   // A link into a directory removed earlier in the step makes it again
   expect(await step({ data, before: `(call $ok (call $unlink (i32.const 3) (i32.const 380) (i32.const 10))) (call $ok ${rmdir(400, 8)})`, after: `(call $ok ${stat(400, 8)})` }))
     .toMatchObject({ status: 'suspended', commands: [
@@ -1061,13 +1079,16 @@ it('a quantum that spawns a large /pkg child stops to compile it asynchronously,
 })
 
 it('goes on in a next step once it changed as many drive paths as one fold call takes, and leaves none out', async () => {
-  // Writes a file at /mnt/note/0000 up to `count`, then waits
-  const writer = (count: number) => wat(`(module
+  // Writes a file at /mnt/note/0000 up to `count`, then waits. With `renames`, after each 350 it moves a file away and back
+  const writer = (count: number, renames: boolean) => wat(`(module
     (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
     (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
     (memory (export "memory") 1)
     (data (i32.const 100) "mnt/note/0000")
+    (data (i32.const 200) "mnt/note/a")
+    (data (i32.const 220) "mnt/note/b")
     (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
     (func (export "_start") (local $n i32) (local $at i32) (local $rest i32)
       (loop $next
@@ -1078,18 +1099,22 @@ it('goes on in a next step once it changed as many drive paths as one fold call 
           (br_if $digit (i32.gt_u (local.tee $at (i32.sub (local.get $at) (i32.const 1))) (i32.const 108))))
         (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 13) (i32.const 1) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 0)))
         (call $ok (call $close (i32.load (i32.const 0))))
-        (br_if $next (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const ${count}))))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        ${renames ? `(if (i32.eqz (i32.rem_u (local.get $n) (i32.const 350))) (then
+          (call $ok (call $rename (i32.const 3) (i32.const 200) (i32.const 10) (i32.const 3) (i32.const 220) (i32.const 10)))
+          (call $ok (call $rename (i32.const 3) (i32.const 220) (i32.const 10) (i32.const 3) (i32.const 200) (i32.const 10)))))` : ''}
+        (br_if $next (i32.lt_u (local.get $n) (i32.const ${count}))))
       (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0))))))
   )`)
-  const run = async (count: number) => {
+  const run = async (count: number, { renames = false, paths }: { renames?: boolean; paths?: number } = {}) => {
     const { cas, drive } = await fixture('')
-    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(writer(count), { maxMemoryBytes: 1 << 20, stackMemoryBytes: 65536, allowWasi: true, polls: 'io+fuel' }), 'public')
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(writer(count, renames), { maxMemoryBytes: 1 << 20, stackMemoryBytes: 65536, allowWasi: true, polls: 'io+fuel' }), 'public')
     const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000_000 } as const
     const steps: [string, unknown][] = []
     let from: string | undefined
     do {
       const { output } = await executeWasiProcV3({ cas, descriptor, context: { drive: drive('A') }, partition: 'public',
-        inputs: { quantum: { entry: '_start', quantumFuel: 100_000_000, vfsAllow: ['/mnt/note'], ...(from === undefined ? {} : { checkpointRoot: from }) } } })
+        inputs: { quantum: { entry: '_start', quantumFuel: 100_000_000, vfsAllow: ['/mnt/note'], ...(paths === undefined ? {} : { paths }), ...(from === undefined ? {} : { checkpointRoot: from }) } } })
       const step = output as { waitReason: string; checkpointRoot: string; commands: unknown }
       from = step.checkpointRoot
       steps.push([step.waitReason, step.commands])
@@ -1099,7 +1124,16 @@ it('goes on in a next step once it changed as many drive paths as one fold call 
   // One command names the files of a step
   const files = (from: number, to: number) => driveTreeCommands([{ path: '/note', files: Array.from({ length: to - from }, (_, i): [string, string, number] =>
     [String(from + i).padStart(4, '0'), casRef(computeBlobDagHash(new Uint8Array(0))), 0]) }], [])
-  expect(await run(2000)).toEqual([['quantum', files(0, 800)], ['quantum', files(800, 1600)], ['input', files(1600, 2000)]])
+  expect(await run(2000, { paths: 800 })).toEqual([['quantum', files(0, 800)], ['quantum', files(800, 1600)], ['input', files(1600, 2000)]])
   // One path short of the limit stays one step
-  expect(await run(799)).toEqual([['input', files(0, 799)]])
+  expect(await run(799, { paths: 800 })).toEqual([['input', files(0, 799)]])
+  // A request that names no limit has one
+  expect(await run(700)).toEqual([['quantum', files(0, 600)], ['input', files(600, 700)]])
+  // A rename seals what the step wrote before it into a command: its files count all the same, and it changes two paths itself
+  const awayAndBack = [['a', 'b'], ['b', 'a']].map(([from, to]) => ({ command: 'move', arguments: { from: `/note/${from}`, to: `/note/${to}` } }))
+  expect(await run(1900, { renames: true, paths: 800 })).toEqual([
+    ['quantum', [...files(0, 350), ...awayAndBack, ...files(350, 700), ...awayAndBack, ...files(700, 792)]],
+    ['quantum', [...files(792, 1050), ...awayAndBack, ...files(1050, 1400), ...awayAndBack, ...files(1400, 1584)]],
+    ['input', [...files(1584, 1750), ...awayAndBack, ...files(1750, 1900)]],
+  ])
 })

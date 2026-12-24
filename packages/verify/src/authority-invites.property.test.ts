@@ -356,7 +356,7 @@ describe('quorum governance (Layer 3)', () => {
       }
       const admins = [...devices, issuer]
       expect(submit(owner, admins.flatMap((d, i) => admitAs(d.id, 'admin', ACCOUNT_OF[i]))).ok).toBe(true)
-      expect(submit(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold, approvers: 'holders:admit' } }]).ok).toBe(true)
+      expect(submit(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], need: threshold, approvers: 'holders:admit' } }]).ok).toBe(true)
 
       // The model: who is in, and each proposal's endorsers and fate (only actors 0-4 ever approve)
       const actors = [owner, ...admins, ...spares]
@@ -381,7 +381,7 @@ describe('quorum governance (Layer 3)', () => {
         } else if (s.kind === 'endorse') {
           const p = proposals[s.proposal]
           if (p === undefined) continue
-          const ok = submit(actors[s.device]!, [{ relation: 'endorse', proposalId: p.id }]).ok
+          const ok = submit(actors[s.device]!, [{ relation: 'voice', proposalId: p.id, says: 'yes' }]).ok
           expect(ok).toBe(p.state === 'pending' && member.has(s.device) && s.device <= 4)
           if (!ok) continue
           p.endorsers.add(s.device)

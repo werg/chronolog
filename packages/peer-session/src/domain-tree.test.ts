@@ -1,5 +1,5 @@
 import { bytesToHex, perfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
-import { noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, type DomainRows } from '@chronolog/kernel'
+import { EntryHistory, noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, type DomainRows } from '@chronolog/kernel'
 import { decodeStateNode, encodeStateNode } from '@chronolog/materializer'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -21,6 +21,12 @@ function rowsOf(topics: Record<string, unknown>, results: Record<string, number>
     results: new SharedMap(Object.entries(results).map(([topic, first]) => [topic, { first, kept: [0, 1].map(i => ({ factId: id(first + i), operationId: `op-${first + i}`, authorHex: 'ab'.repeat(8), timeMs: 5, result: { n: first + i } })) }])),
     authors: new SharedMap([[AUTHOR, { opId: id(7), authorTimestampMs: 9 }]]), imported: new SharedSet([id(3)]),
   }
+}
+/** `history`, and `n` entries more. */
+function longer(history: EntryHistory, n: number): EntryHistory {
+  const next = history.copy()
+  for (let i = 0; i < n; i++) next.add({ id: id(next.count + 1), seed: new Uint8Array(32).fill(next.count % 251), parts: [next.count % 7 === 0 ? { refused: 'full' } : { answer: { n: next.count } }] })
+  return next
 }
 const big = (of: string): Record<string, unknown> => Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`${of}-${i}`, { text: `${of} says ${i}`.repeat(3), n: i }]))
 const topicsOf = (n: number): Record<string, unknown> => ({ small: { n: 1 }, ...Object.fromEntries(Array.from({ length: n }, (_, i) => [`big-${i}`, big(`t${i}`)])) })
@@ -128,6 +134,23 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     for (const tree of [maker, reader, anew, later]) tree.close()
   })
 
+  it('goes on with the list of what came of the entries, without any of them', async () => {
+    const kept = store(), rows = rowsOf({ small: 1 }), at = (n: number): DomainRows => ({ ...rows, history: longer(EntryHistory.none(), n) })
+    const maker = new DomainTree(key), anew = new DomainTree(key), begun = maker.save(at(0))
+    kept.keep([...begun.nodes, ...maker.save(at(300)).nodes])
+    const { ref } = maker.save(at(300)), reader = new DomainTree(key, kept), opened = (await reader.open(ref)).rows
+    expect([opened.history.count, (await reader.open(begun.ref)).rows.history.count]).toEqual([300, 0])
+    const next = reader.save({ ...opened, history: longer(opened.history, 45) })
+    expect(next.ref.root).toBe(bytesToHex(anew.root(at(345))))
+    expect(new Set([begun.ref.root, ref.root, next.ref.root, bytesToHex(anew.root(at(344)))]).size).toBe(4)
+    // It stands in the part on top
+    expect(next.nodes.length).toBeLessThan(3)
+    kept.keep(next.nodes)
+    const later = new DomainTree(key, kept)
+    expect((await later.open(next.ref)).rows.history.count).toBe(345)
+    for (const tree of [maker, anew, reader, later]) tree.close()
+  })
+
   it('refuses a part that is another, and takes the right one after it', async () => {
     const kept = store(), maker = new DomainTree(key), topics = topicsOf(3)
     const { ref, nodes } = maker.save(rowsOf(topics))
@@ -182,7 +205,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
         if (how !== 'made here' && step % 10 === 0) { tree = new DomainTree(key, nodes); rows = (await tree.open(saved.ref)).rows }
         const topic = `big-${random(4)}`, row = `t${topic.slice(4)}-${random(400)}`, page = rows.states.raw(topic)
         if (page instanceof TopicPage) await page.hydrate()
-        const next = { ...rows, states: rows.states.snapshot() }
+        const next = { ...rows, states: rows.states.snapshot(), history: longer(rows.history, random(3)) }
         // Now and then a row is again what it was at first, so parts come back that a sweep took
         next.states.set(topic, { ...stateOf(rows, topic) as object, [row]: random(2) === 0 ? (big(`t${topic.slice(4)}`))[row] : { n: step } })
         rows = next
@@ -196,6 +219,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
         return Object.fromEntries(of.states)
       }
       expect(await whole(opened)).toEqual(await whole(rows))
+      expect(opened.history.count).toBe(rows.history.count)
     }
   })
 
@@ -332,7 +356,7 @@ it('a private part is sealed under another key when its content lies elsewhere',
 })
 
 it('a state is still written under the key before, after two newer ones', () => {
-  const states = new DomainStates({ logId: () => id(1), keptParts: () => undefined, epochAt: (_domain, atMs) => atMs, epochs: () => new Map([1, 2, 3].map(epoch => [`epoch ${epoch}`, epoch])), epochKey: (_domain, epoch) => new Uint8Array(32).fill(epoch), fetchNodes: async () => { throw new Error('nobody has it') }, cas: () => undefined, hostHolds: () => false, fetchContent: async () => {} })
+  const states = new DomainStates({ logId: () => id(1), domains: () => [], entries: () => [], labelOf: () => undefined, bindings: () => [], keptParts: () => undefined, epochAt: (_domain, atMs) => atMs, epochs: () => new Map([1, 2, 3].map(epoch => [`epoch ${epoch}`, epoch])), epochKey: (_domain, epoch) => new Uint8Array(32).fill(epoch), fetchNodes: async () => { throw new Error('nobody has it') }, cas: () => undefined, hostHolds: () => false, fetchContent: async () => {}, fetchOpen: async () => {}, openStates: () => [] })
   const final = rowsOf({ small: { n: 1 } }), shown = rowsOf({ small: { n: 2 } })
   const refs = [1, 2, 3].map(epoch => states.save('app', final, epoch))
   states.save('app', shown, 3)

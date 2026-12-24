@@ -62,6 +62,11 @@ export interface AuthorityFacts {
    * for everybody else. What works for somebody may do what it was granted itself and never more than they may (`lentUntil`).
    */
   worksFor(subject: string): string | null | undefined
+  /**
+   * The capabilities a key (its device subject) doesn't have, whatever its person was given: they wait until the key is known to be theirs
+   * by more than a host's word (`CONFIRMED_CAPABILITIES`, `KEPT_CAPABILITIES`). Null for every other subject.
+   */
+  withheld(subject: string): ReadonlySet<string> | null
   /** The domains whose content is encrypted to a key group. */
   domainsOf(group: string): readonly string[]
   /** The scope a device subject is a keyring for (`admit` with `keyringScope`), if it is one. */
@@ -283,6 +288,7 @@ const throughCohorts = (state: AuthorityState, subject: string, cap: string, tar
 
 /** Until when `principal` holds `cap` on `target` (`NEVER`: no end), or `NOT_HELD`: `can` says yes exactly until then. Not for a circle's key. */
 export function rightUntil(state: AuthorityState, principal: string, cap: string, target: string): number {
+  if (state.withheld(principal)?.has(cap)) return NOT_HELD
   const who = actsAs(state, principal)
   return lender(state, who) !== undefined ? lentUntil(state, who!, [cap], target) : throughCohorts(state, principal, cap, target)
 }
@@ -302,7 +308,7 @@ function explainPath(state: AuthorityState, principal: string, cap: string, targ
     const inIt = CIRCLE_CAPS.includes(cap) && members.includes(principal) && (person === undefined || members.some(m => person !== null && actsAs(state, m) === accountSubject(person)))
     return inIt && can(state, principal, 'read', PAGE, at) ? { subject: principal, target } : null
   }
-  if (targetKind(target) === null) return null
+  if (targetKind(target) === null || state.withheld(principal)?.has(cap)) return null
   if (person !== undefined && lentUntil(state, who!, [cap], target) < at) return null
   const subjects = subjectsOf(state, principal, at)
   if (subjects.length === 0) return null
@@ -338,7 +344,7 @@ export function capsOf(state: AuthorityState, principal: string, target: string,
   if (worker && targetKind(target) === 'keys') return can(state, principal, 'read', target, at) ? ['read'] : []
   const subjects = subjectsOf(state, principal, at)
   if (subjects.length === 0) return []
-  const caps = new Set<string>()
+  const caps = new Set<string>(), withheld = state.withheld(principal)
   const steps = ancestry(state, target)
   for (const s of subjects) {
     if (isSomebody(s)) continue
@@ -353,7 +359,7 @@ export function capsOf(state: AuthorityState, principal: string, target: string,
       }
     }
   }
-  return [...caps].filter(cap => !worker || lentUntil(state, who!, [cap], target) >= at).sort()
+  return [...caps].filter(cap => withheld?.has(cap) !== true).filter(cap => !worker || lentUntil(state, who!, [cap], target) >= at).sort()
 }
 
 export interface Explanation {
@@ -507,15 +513,15 @@ export function checkGrant(
 /**
  * The first capability `subject` holds anywhere at `at` that `author` does not hold on the same
  * target, or null when the author dominates it: what revoking a device, banning a principal or
- * adding a member to a group needs (§2.5).
+ * adding a member to a group needs (§2.5). `but`: capabilities that don't matter here.
  */
-export function undominated(state: AuthorityState, author: string, subject: string, at: number): { readonly cap: string; readonly target: string } | null {
+export function undominated(state: AuthorityState, author: string, subject: string, at: number, but?: ReadonlySet<string> | null): { readonly cap: string; readonly target: string } | null {
   const held = new Map<string, Set<string>>()
-  const subjects = subjectsOf(state, subject, at), worker = lender(state, actsAs(state, subject)) !== undefined
+  const subjects = subjectsOf(state, subject, at), less = lender(state, actsAs(state, subject)) !== undefined || state.withheld(subject) !== null
   for (const s of subjects) {
     authorityCounters.lookups += 1
     for (const [cap, target, until] of state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s)) {
-      if (at > until || granteeOn(s, target) === null) continue
+      if (at > until || granteeOn(s, target) === null || but?.has(cap) === true) continue
       let caps = held.get(target)
       if (caps === undefined) held.set(target, (caps = new Set()))
       caps.add(cap)
@@ -523,7 +529,7 @@ export function undominated(state: AuthorityState, author: string, subject: stri
   }
   for (const target of [...held.keys()].sort()) {
     for (const cap of [...held.get(target)!].sort()) {
-      if (!can(state, author, cap, target, at) && (!worker || can(state, subject, cap, target, at))) return { cap, target }
+      if (!can(state, author, cap, target, at) && (!less || can(state, subject, cap, target, at))) return { cap, target }
     }
   }
   return null

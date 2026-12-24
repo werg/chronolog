@@ -14,6 +14,7 @@ import type { LogHost } from './log-hosts.js'
 import { contentOf } from './log-programs.js'
 import { compareCopies, endCopy, sendCopy, type CopyRequest } from './log-restore.js'
 import type { LogService, LogServiceApi } from './log-service-runtime.js'
+import { publicNames, type PublicName } from './public-name.js'
 import { contentRootOf } from './content-bytes.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
@@ -235,13 +236,18 @@ class Carrier {
     }
     // What this host says of itself: its answer to somebody who has nothing
     const own = await ask(here)(Object.fromEntries(domains.map(d => [d, NOTHING_HELD])))
-    const { lacked, missing, next, lacks } = await compareCopies(ask(here), askThere, Object.fromEntries(domains.map(d => [d, own.domains[d]!.nextMessage ?? NOTHING_HELD])))
+    const { lacked, missing, next, lacks, since } = await compareCopies(ask(here), askThere, Object.fromEntries(domains.map(d => [d, own.domains[d]!.nextMessage ?? NOTHING_HELD])))
     // The authority first, both ways: it says what may be read and what was withdrawn
     for (const domain of domains) {
       await this.#named(there, here, domain, [...missing.get(domain)!])
       await this.#named(here, there, domain, [...lacked.get(domain)!])
       here.cursors.set(domain, own.next)
       there.cursors.set(domain, next)
+    }
+    // Each has the entries now that the other had: so the one whose copy went less far back goes as far as the other
+    for (const domain of this.#domains) {
+      const from = own.since?.[domain] ?? -1, to = since[domain] ?? -1
+      if (from !== to) await this.#goesBack(from < to ? there : here, domain, Math.min(from, to))
     }
     this.#supply(here, there, lacks)
     this.#supply(there, here, own.lacks)
@@ -254,6 +260,13 @@ class Carrier {
     for (const at of [from, to]) { at.cursors.clear(); at.checkpoints.clear(); at.given.clear(); at.boxes = '' }
     await this.#carry(from, to, true)
     await endCopy(to.api, this.#logId, body => this.#sign(to, 'give_copy', body))
+    // A certificate isn't signed for the host it goes to, so it is taken only where the log is found
+    for (const domain of [AUTHORITY_DOMAIN, ...this.#domains]) await this.#carryCertificates(from, to, domain)
+  }
+
+  /** `to` has all of `domain` that is dated later than `since`. */
+  #goesBack(to: Side, domain: string, since: number): Promise<void> {
+    return sendCopy(to.api, this.#logId, domain, { since }, this.#keys.get, body => this.#sign(to, 'give_copy', body))
   }
 
   /** Give `to` these entries of `from`. */
@@ -279,24 +292,25 @@ class Carrier {
   }
 
   /** All that came to `from` since it was last read goes to `to`. */
-  async #carry(from: Side, to: Side, begins = false): Promise<void> {
-    await this.#carryDomain(from, to, AUTHORITY_DOMAIN, begins)
+  async #carry(from: Side, to: Side, fills = false): Promise<void> {
+    await this.#carryDomain(from, to, AUTHORITY_DOMAIN, fills)
     const voted: string[] = [AUTHORITY_DOMAIN]
-    for (const domain of this.#domains) if (await this.#carryDomain(from, to, domain, false)) voted.push(domain)
-    for (const domain of voted) await this.#carryCertificates(from, to, domain)
-    for (const domain of voted) await this.#carryCheckpoint(from, to, domain)
+    for (const domain of this.#domains) if (await this.#carryDomain(from, to, domain, fills)) voted.push(domain)
+    if (!fills) for (const domain of voted) await this.#carryCertificates(from, to, domain)
+    for (const domain of voted) await this.#carryCheckpoint(from, to, domain, fills)
   }
 
-  /** Whether votes on it came. A log that `begins` there does so by all of its authority at once: a part of it may not say yet who gives it. */
-  async #carryDomain(from: Side, to: Side, domain: string, begins: boolean): Promise<boolean> {
-    const votes = votesDomain(domain), keepsBoxes = domain === AUTHORITY_DOMAIN
+  /** Whether votes on it came. `fills`: `to` didn't have the log. It begins there by all of its authority at once: a part of that may not say yet who gives it. */
+  async #carryDomain(from: Side, to: Side, domain: string, fills: boolean): Promise<boolean> {
+    const votes = votesDomain(domain), keepsBoxes = domain === AUTHORITY_DOMAIN, begins = fills && keepsBoxes
     const all: { entries: StoredLogEntry[]; votes: StoredLogEntry[]; lockboxes: GroupLockbox[] } = { entries: [], votes: [], lockboxes: [] }
-    let voted = false
+    let voted = false, since: number | undefined
     for (;;) {
       const page = await from.api.pullAfter(this.#logId, domain, from.cursors.get(domain) ?? '', {
         ...this.#reader(from), votesAfter: from.cursors.get(votes) ?? '', ...(keepsBoxes ? { boxesAfter: from.boxes } : {}), have: [...from.given].slice(-PULL_HAVE_MAX),
       })
       for (const [, key] of page.keys) this.#keys.pass(key)
+      since ??= page.since
       const fresh = (rows: readonly StoredLogEntry[]) => rows.filter(row => !from.given.has(row.copy))
       all.entries.push(...fresh(page.entries)); all.votes.push(...fresh(page.votes)); all.lockboxes.push(...page.lockboxes ?? [])
       if (!begins || !page.more) {
@@ -311,7 +325,9 @@ class Carrier {
       from.cursors.set(domain, page.next)
       from.cursors.set(votes, page.nextVotes)
       if (keepsBoxes) from.boxes = page.nextBoxes!
-      if (!page.more) return voted
+      if (page.more) continue
+      if (fills && since !== undefined) await this.#goesBack(to, domain, since)
+      return voted
     }
   }
 
@@ -341,7 +357,8 @@ class Carrier {
   async #carryContent(from: Side, to: Side, roots: readonly string[]): Promise<readonly string[]> {
     if (roots.length === 0) return []
     const wanted = [...new Set(roots)], met = new Set(wanted), absent = new Set<string>()
-    let level = wanted
+    // Entries name it in the clear, or what they name does
+    let level = publicNames(wanted)
     while (level.length > 0) {
       const { held } = await to.api.holdsContent(this.#logId, level.slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES)), has = new Set(held)
       let ask = level.slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES).filter(hash => !has.has(hash))
@@ -352,7 +369,7 @@ class Carrier {
         if (answer.nodes.length > 0) await to.api.putContent(this.#sign(to, 'put_content', { nodes: answer.nodes, roots: [] }))
         const inflate = { inflated: 0, max: LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES }
         for (const { hash, encoded } of answer.nodes) {
-          for (const link of decodeCasNode(plainCasTransferBody(hash, encoded, LOG_SERVICE_CONTENT_BATCH_BYTES * 2, inflate)).links) if (!met.has(link)) { met.add(link); next.push(link) }
+          for (const link of decodeCasNode(plainCasTransferBody(hash, encoded, LOG_SERVICE_CONTENT_BATCH_BYTES * 2, inflate)).links) if (!met.has(link)) { met.add(link); next.push(link as PublicName) }
         }
         const left = ask.filter(hash => !came.has(hash) && !absent.has(hash))
         if (left.length === ask.length) throw new Error('CONTENT_FETCH_NO_PROGRESS')
@@ -402,10 +419,11 @@ class Carrier {
     }
   }
 
-  async #carryCheckpoint(from: Side, to: Side, domain: string): Promise<void> {
+  async #carryCheckpoint(from: Side, to: Side, domain: string, fills: boolean): Promise<void> {
     const made = await from.api.getLatestCheckpoint(this.#logId, domain, this.#reader(from))
     if (made === null || made.throughMs <= (from.checkpoints.get(domain) ?? -1)) return
-    const there = await to.api.getLatestCheckpoint(this.#logId, domain, this.#reader(to))
+    // A log that is being filled is found by nobody who only reads
+    const there = fills ? null : await to.api.getLatestCheckpoint(this.#logId, domain, this.#reader(to))
     if (there === null || there.throughMs < made.throughMs) {
       await this.#carryContent(from, to, [...made.state === null ? [] : [made.state], ...made.bundle?.roots ?? [], ...made.picture === undefined ? [] : [contentRootOf(made.picture)]])
       await to.api.publishCheckpoint(this.#logId, this.#sign(to, 'publish_checkpoint', made))

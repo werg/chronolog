@@ -5,7 +5,8 @@ use crate::value::Item;
 use crate::{who, Keys, Of, Refused, Verify};
 use alloc::{collections::BTreeMap, collections::BTreeSet, format, string::String, vec::Vec};
 use chronolog_signers::{
-    ask, now_hash, say, start_hash, step_hash, Id, Kind, Now, Outcome, State, Step, MAX_SIGNERS,
+    ask, now_hash, say, stands_alone, start_hash, step_hash, Id, Kind, Now, Outcome, State, Step,
+    MAX_SIGNERS,
 };
 
 /// A step of a source as it was seen.
@@ -50,11 +51,17 @@ pub fn read(of: &Of, root: &Id, word: &Item, keys: &Keys, verify: Verify) -> Res
         let before = state.signers.clone();
         let at = after(&of.log, &mut state, step, keys, verify).ok_or(NO)?;
         let now = &state.signers;
-        // One that takes the place of a step in this very word leads nowhere new
-        if now.step.number != before.step.number + 1 {
+        // One that a sign-in alone made counts for nothing, so it is only shown with what goes back over it. Any other that takes the place of a step in this very word leads
+        // nowhere new
+        if now.step.number == before.step.number && stands_alone(&before, now.step.number) {
+            through.pop();
+        } else if now.step.number != before.step.number + 1 {
             return Err(NO);
         }
-        let firm = before.now.need.is_some() || (now.keys.passkey && now.keys.code);
+        // Nor does any step take the place of one that got its yes late
+        let firm = before.now.need.is_some()
+            || (now.keys.passkey && now.keys.code)
+            || now.keys == Default::default();
         through.push(Seen {
             step: now.step,
             made: Some(Made {
@@ -63,6 +70,15 @@ pub fn read(of: &Of, root: &Id, word: &Item, keys: &Keys, verify: Verify) -> Res
                 wait_ms: if firm { 0 } else { before.now.wait_ms },
             }),
         });
+    }
+    // A step that nothing but a sign-in stands behind
+    if state
+        .signers
+        .former
+        .iter()
+        .any(|f| f.until_ms == chronolog_signers::NEVER)
+    {
+        return Err(NO);
     }
     voted(of, root, &state, &votes[1..], keys, verify)
         .map(|w| Word { through, ..w })
@@ -173,8 +189,9 @@ fn after(log: &Id, state: &mut State, item: &Item, keys: &Keys, verify: Verify) 
     state.asks.clear();
     for (i, item) in core::iter::once(first).chain(words).enumerate() {
         let entry = Entry::read(item)?;
-        // It was made before the last word, or was said where an app decides what its people sign
-        if made.is_some() || entry.domain != "authority" {
+        // After the word that made it only the late yes comes, to one that a sign-in alone had made; or it was said where an app decides what its people sign
+        let last = &state.signers;
+        if made.is_some() && !stands_alone(last, last.step.number) || entry.domain != "authority" {
             return None;
         }
         let (id, at) = (entry.opened(log, keys, verify)?, entry.at?);
@@ -244,7 +261,7 @@ fn after(log: &Id, state: &mut State, item: &Item, keys: &Keys, verify: Verify) 
         match out.ok()? {
             Outcome::Waits => {}
             Outcome::Stopped => return None,
-            Outcome::Step(_) => made = Some(at),
+            Outcome::Step(_) | Outcome::Confirmed => made = Some(at),
         }
     }
     made

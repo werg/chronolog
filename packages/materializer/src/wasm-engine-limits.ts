@@ -17,7 +17,7 @@
  * It covers what a rewrite can add to. Table initializers and memory limits stay as the admitted
  * source has them. A table's entries have a limit of our own (`WASM_TABLE_ENTRIES`).
  */
-import { WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
+import { WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 
 /** The limits, by the reason a module over one is refused with (`wasm_limit_<name>`). */
 export const WASM_ENGINE_LIMITS = {

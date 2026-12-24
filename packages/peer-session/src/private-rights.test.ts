@@ -9,6 +9,7 @@ import { signVote } from './own-votes.js'
 import { connectLogPeer } from './log-rtc.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { LogEntrance, type LogEntered } from './log-entrance.js'
+import { publicNames } from './public-name.js'
 import {
   createAuthorityEntry, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession,
   LogService, LogSession, reconcilePeerSessions, sealGroupLockbox, seatSecretsIn, signHostRequest,
@@ -93,7 +94,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
   const node = { hash: computeCasHash(utf8('mine')), encoded: encodeCasNode(utf8('mine')), partition: 'public' as const }
   return {
     info: host => host.info(),
-    askClosing: host => host.askClosing(logId, req('ask_closing', { domain, throughMs: at })),
+    askClosing: host => host.askClosing(logId, req('ask_closing', { domain, times: [at] })),
     // Its own log, under the one name it knows
     openLog: host => host.openLog({ genesis: { v: 2, logId } } as never),
     boot: host => host.boot({ logId, reader: req('read', null) }),
@@ -118,10 +119,10 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     giveCopy: host => host.giveCopy(logId, { domain, keys: [] }, req('give_copy', { domain, end: 'log' })),
     deleteLog: host => host.deleteLog(req('delete_log', {})),
     putContent: host => host.putContent(req('put_content', { nodes: [node], roots: [node.hash] })),
-    getContent: host => host.getContent(logId, ['a'.repeat(64)]),
-    holdsContent: host => host.holdsContent(logId, ['a'.repeat(64)]),
     contentSize: host => host.contentSize(['a'.repeat(64)]),
     copySize: host => host.copySize(req('copy_size', {})),
+    getContent: host => host.getContent(logId, publicNames(['a'.repeat(64)])),
+    holdsContent: host => host.holdsContent(logId, publicNames(['a'.repeat(64)])),
   }
 }
 
@@ -245,6 +246,20 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
       await reconcilePeerSessions(member.session, fresh, { signal: AbortSignal.timeout(10_000) })
       expect([...fresh.authority!.latest().registers.devices], String(lower)).toEqual(expect.arrayContaining(known))
       await fresh.close()
+    }
+  }, 60_000)
+
+  it('a stranger that has only the genesis is told that there is nothing to compare, whichever of the two asks first', async () => {
+    const p = await page()
+    for (const lower of [true, false]) {
+      let device = createLogIdentity()
+      while (device.id < p.owner.id !== lower) device = createLogIdentity()
+      const stranger = new LogSession({ logId: p.logId, genesis: p.genesis, identity: device, domains: p.genesis.domains })
+      // It ends by itself, not by the limit
+      const limit = AbortSignal.timeout(10_000)
+      await reconcilePeerSessions(p.a.session, stranger, { signal: limit })
+      expect([limit.aborted, stranger.authority?.entries().size ?? 0], String(lower)).toEqual([false, 0])
+      await stranger.close()
     }
   }, 60_000)
 

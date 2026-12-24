@@ -86,8 +86,8 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
       return { left: leftConn, right: rightConn }
     })
 
-    const detachA = a.peers.attach(left)
-    const detachB = b.peers.attach(right)
+    const detachA = await a.peers.attach(left)
+    const detachB = await b.peers.attach(right)
     context.onTestFinished(async () => { await Promise.all([detachA(), detachB()]) })
 
     expect(a.peers.list().some(p => p.peer === writer.id && p.reasons.includes('manual'))).toBe(true)

@@ -5,6 +5,7 @@
  */
 import { accountSubject, ANYONE, PAGE, SIGNED_IN, subjectsOf, type Signers, type SignersAsk } from '@chronolog/authority'
 import type { PrincipalId } from '@chronolog/canonical'
+import { takenOver, type TakenOver } from './device-confirm.js'
 import { workerOf } from './authority-members.js'
 import {
   approvalByProposal, authorityStateOf, capable, deviceSubjectOf, groupAdmits, isBannedSigner, recoveryShareCount,
@@ -27,13 +28,15 @@ export interface LogStanding {
   /** The current epoch of each key group it holds. */
   readonly epochs: Readonly<Record<string, string>>
   /** While it waits and only the page's quorum lets it in: the proposal for it, and how many have to confirm still. */
-  readonly approval: { readonly proposalId: string | null; readonly endorsements: number; readonly threshold: number; readonly missing: number } | null
+  readonly approval: { readonly proposalId: string | null; readonly endorsements: number; readonly threshold: number | null; readonly missing: number | null } | null
   /** Its own request for recovery, and the shares its guardians sealed to it. */
   readonly recovery: StandingRecovery | null
   /** As a guardian: its share, and the devices that ask. */
   readonly guards: StandingGuard | null
   /** As a key that changes who signs for the log (`signers.ts` of `@chronolog/authority`): who does now, and the changes asked for. */
   readonly signing: { readonly signers: Signers; readonly asks: ReadonlyMap<string, SignersAsk> } | null
+  /** Where a device that has nothing but a sign-in put this one out, which it can take back. */
+  readonly takenOver: readonly TakenOver[]
   /** As in `PullAfterResponse`: this device may be one that the copy given back doesn't know yet. */
   readonly restored?: string
 }
@@ -113,5 +116,6 @@ export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, 
     },
     signing: Object.hasOwn(regs.signers.devices, who) || Object.hasOwn(regs.signers.proofs, who) || Object.hasOwn(regs.signers.helpers?.weights ?? {}, who)
       ? { signers: regs.signers, asks: regs.signersAsks } : null,
+    takenOver: takenOver(regs, who).filter(t => t.out.includes(who)),
   }
 }

@@ -2,13 +2,16 @@
  * Domains that settle each topic by itself, in a session (docs/FINALITY.md#histories-by-topic): what the votes say of
  * their entries, and this device's own voice.
  */
+import type { PrincipalId } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { CommitteeClock } from './clock.js'
-import type { DomainDecisions, FactDecision, HeldFact } from './log-anchors.js'
+import type { SessionTags } from './log-session-tags.js'
 import type { SessionVotes } from './log-session-votes.js'
-import { PlaceHistories, type Place } from './place-histories.js'
+import { PlaceHistories, votesIn, type Place } from './place-histories.js'
 import { PlaceVoter, type PlaceVoterTimes } from './place-voter.js'
-import type { MayComeNext, TopicEntry } from './topic-histories.js'
+import { placeWeight, type MayComeNext, type TopicEntry } from './topic-histories.js'
+import type { Groups } from './member-groups.js'
+import { voteWeight, type DomainDecisions, type FactDecision, type HeldFact, type Stretch } from './log-anchors.js'
 import { VotingPeriods, type VotersThen } from './voting-periods.js'
 import { VOTING_PERIODS } from './periods.js'
 
@@ -21,7 +24,18 @@ export interface SessionPlacesHost {
   mayVote(): boolean
   /** This device gave a vote: count it. */
   given(domain: string): void
+  /** Votes by tag, for the domains whose votes everybody may read; null: this device signs each of its own. */
+  tags(domain: string): SessionTags | null
+  /** From how many voters on a group's votes go by tag. */
+  readonly tagsFrom?: number | undefined
 }
+
+/** With fewer voters a signature on each vote costs little, and everybody can check it. */
+const TAGS_FROM = 16
+/** So long this device signs every vote after somebody asked who doesn't vote with it: that one can't check a tag. */
+const ASKED_MS = 2_000
+/** So often at most a device looks which keys it still lacks. */
+const PREPARE_MS = 1_000
 
 /** An entry with all that its outcome rests on. */
 export interface UsedEntry extends TopicEntry {
@@ -65,6 +79,8 @@ interface Line {
   lasts: { readonly by: string; readonly ids: ReadonlySet<string> }
   /** How often it was decided. */
   turn: number
+  /** Until when every vote is signed. */
+  signsUntilMs: number
 }
 
 /** A device's own pace: what can't be judged holds up a topic so long, and an exchange takes about so long. */
@@ -139,12 +155,13 @@ export class SessionPlaces {
     const groupsAt = (ms: number) => periods.at(ms), entryOf = (id: string) => at().entryOf(id)
     const histories = new PlaceHistories({ times, startsMs, groupsAt, entryOf })
     const line: Line = {
-      domain, now, periods, histories, decided: new Map(), since: new Map(), lasts: { by: '', ids: new Set() }, turn: 0,
+      domain, now, periods, histories, decided: new Map(), since: new Map(), lasts: { by: '', ids: new Set() }, turn: 0, signsUntilMs: Number.NEGATIVE_INFINITY,
       voter: new PlaceVoter({
         domain, self: votes.self, clock, times, histories, book: () => votes.book(domain), groupsAt, entryOf,
         held: () => this.#open(line), mayComeNext: (entry, place) => at().mayComeNext(entry, place),
         journal: () => votes.journal(), engine: engine ?? (() => Promise.reject(new Error('CONSENSUS_ENGINE_MISSING: this session has none to settle with'))),
         vote: async said => { const vote = await votes.vote(domain, () => said); if (vote !== null) this.#host.given(domain); return vote },
+        show: async () => { await votes.show(domain); this.#host.given(domain) },
         // Every vote goes on to the service and over all links as it comes
         handOn: () => undefined,
         want: () => { this.#wantsMs = Math.min(this.#wantsMs, clock.now() + 200) },
@@ -163,6 +180,61 @@ export class SessionPlaces {
     }
   }
 
+  // --- Votes by tag ---
+
+  /** The groups that may still settle something, and those of the next period once they are drawn. */
+  #groups({ histories, periods }: Line): readonly Groups[] {
+    const nowMs = this.#host.clock.now(), now = periods.at(nowMs), next = now === null ? null : periods.at(now.untilMs + 1)
+    return [...new Set([...histories.openTo(this.#host.votes.self, nowMs).map(stretch => periods.at(stretch.from)), now, next])].filter(groups => groups !== null)
+  }
+  #own(groups: Groups): Stretch | undefined { return groups.all.find(stretch => votesIn(stretch, this.#host.votes.self)) }
+
+  /** With whom this device settles `domain`, now or in the next period, where their votes go by tag. */
+  companions(domain: string): readonly PrincipalId[] {
+    const line = this.#lines.get(domain), { self } = this.#host.votes
+    if (line === undefined || this.#host.tags(domain) === null) return []
+    const own = this.#groups(line).flatMap(groups => this.#own(groups) ?? []).filter(({ voters }) => voters.signers.length >= (this.#host.tagsFrom ?? TAGS_FROM))
+    return [...new Set(own.flatMap(({ voters }) => voters.signers))].filter(id => id !== self) as PrincipalId[]
+  }
+  /** Everybody who settles something, now or in the next period. */
+  voters(): ReadonlySet<PrincipalId> {
+    const groups = [...this.#lines.values()].flatMap(line => this.#groups(line)), known = this.#voters
+    if (known.groups.length === groups.length && known.groups.every((one, i) => one === groups[i])) return known.all
+    const all = new Set(groups.flatMap(one => one.all.flatMap(({ voters }) => voters.signers)) as PrincipalId[])
+    this.#voters = { groups, all }
+    return all
+  }
+  #voters: { readonly groups: readonly Groups[]; readonly all: ReadonlySet<PrincipalId> } = { groups: [], all: new Set() }
+
+  /** Whether enough of the others get a vote of this device by tag to settle what it names, in every group where it may still name something. */
+  byTag(domain: string): boolean {
+    const line = this.#lines.get(domain), tags = this.#host.tags(domain), { votes: { self }, clock, tagsFrom = TAGS_FROM } = this.#host
+    if (line === undefined || tags === null || clock.now() < line.signsUntilMs) return false
+    const open = line.histories.openTo(self, clock.now())
+    if (open.length === 0 || open.some(({ voters }) => voters.signers.length < tagsFrom)) return false
+    const reached = new Set<string>([self, ...tags.reaches(domain)])
+    return open.every(({ policy, voters }) => voters.signers.reduce((sum, id, i) => sum + (reached.has(id) ? voteWeight(voters, i) : 0), 0) >= placeWeight(policy, voters))
+  }
+  /** `by` waits for something in `domain`, or somebody this device doesn't know: whoever doesn't settle it with this device needs signatures. */
+  async asked(domain: string, by: PrincipalId | null): Promise<void> {
+    const line = this.#lines.get(domain)
+    if (line === undefined || (by !== null && (by === this.#host.votes.self || this.companions(domain).includes(by)))) return
+    line.signsUntilMs = this.#host.clock.now() + ASKED_MS
+    await this.#host.votes.show(domain)
+    this.#host.given(domain)
+  }
+  /** Have keys with those whom this device's votes go to. */
+  #prepare(): void {
+    const nowMs = this.#host.clock.now()
+    if (Math.abs(nowMs - this.#preparedMs) < PREPARE_MS) return
+    this.#preparedMs = nowMs
+    for (const domain of this.#lines.keys()) {
+      const others = this.companions(domain)
+      if (others.length > 0) void this.#host.tags(domain)!.prepare(others).catch(() => undefined)
+    }
+  }
+  #preparedMs = Number.NEGATIVE_INFINITY
+
   /** `domain` is decided anew, from the first vote on. */
   restart(domain: string): void {
     this.#lines.get(domain)?.voter.close()
@@ -178,6 +250,7 @@ export class SessionPlaces {
   async look(): Promise<void> {
     if (this.#closed || !this.#host.mayVote()) return
     this.#wantsMs = Number.POSITIVE_INFINITY
+    this.#prepare()
     for (const { voter } of [...this.#lines.values()]) await voter.look()
   }
 

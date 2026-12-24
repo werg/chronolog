@@ -2,3 +2,4 @@
 export { SessionClosings } from './log-session-closings.js'
 export { SessionPlaces } from './log-session-places.js'
 export { SessionPresence } from './log-session-presence.js'
+export { SessionTags } from './log-session-tags.js'

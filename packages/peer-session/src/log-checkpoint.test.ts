@@ -6,7 +6,7 @@ import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { decodeStateNode, QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
-import { lyingAbout, offerSaid, saidBy } from './checkpoint-state-fixture.js'
+import { handedOver, lyingAbout, offerSaid, saidBy } from './checkpoint-state-fixture.js'
 import { stateRootOf } from './domain-tree.js'
 import * as checkpointInstaller from './log-session-checkpoints.js'
 import { CHECKPOINT_RENEW_MS, DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
@@ -251,18 +251,11 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       expect(asked.filter(hash => workingSet.includes(hash))).toEqual([])
     } finally { content.mockRestore() }
 
-    // The same root over a bundle with one of them altered: the reader starts from it all the same, and asks for that one
-    const { encodeCheckpointBundle } = await import('./log-session.js')
-    const corrupt = await publisher.content.put(encodeCheckpointBundle({
-      ...bundle, programs: bundle.programs.map(encoded => (hashCasNode(encoded) === module ? new Uint8Array([0]) : encoded)),
-    }), { visibility: 'public' })
-    const corruptRoot = (corrupt as { hash: string }).hash
-    await publisher.session.publishContent([corruptRoot])
+    // One of them comes altered: the reader starts from the checkpoint all the same, and asks for what didn't come
     const boot = host.boot.bind(host)
     const spy = vi.spyOn(host, 'boot').mockImplementation(async request => {
       const response = await boot(request)
-      const cp = response.bestCheckpoints['app']
-      return cp ? { ...response, bestCheckpoints: { ...response.bestCheckpoints, app: { ...cp, bundle: { roots: [corruptRoot], refs: [corrupt] } } } } : response
+      return { ...response, content: response.content.map(node => (node.hash === module ? { ...node, encoded: new Uint8Array([0]) } : node)) }
     })
     try {
       const other = await open(writer)
@@ -1276,7 +1269,7 @@ describe('checkpoints with no service: peers only', () => {
     const spy = vi.spyOn(checkpointInstaller, 'installCheckpoints').mockImplementationOnce((session, candidates, options) =>
       install({ ...session, forgetFolds() {} }, candidates, options))
     try {
-      expect(await retained.installCheckpoints([{ checkpoint: await sign(owner), bundle: bytes }])).toEqual({ installed: ['app'], refused: [] })
+      expect(await retained.installCheckpoints([handedOver(retained, await sign(owner), bundle)])).toEqual({ installed: ['app'], refused: [] })
       expect(spy).toHaveBeenCalledOnce()
       expect(stateRootOf(retained.getEngine('app'))).toBe(stateRootOf(a.getEngine('app')))
     } finally { spy.mockRestore() }
@@ -1284,7 +1277,7 @@ describe('checkpoints with no service: peers only', () => {
     // The root the owner signed installs: the peer starts from the state, folding none of the history
     const bCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const b = await hostlessPeer(genesis, owner, a, bCas)
-    expect(await b.installCheckpoints([{ checkpoint: await sign(owner), bundle: bytes }])).toEqual({ installed: ['app'], refused: [] })
+    expect(await b.installCheckpoints([handedOver(b, await sign(owner), bundle)])).toEqual({ installed: ['app'], refused: [] })
     expect(b.checkpointBaseOf('app')).toEqual({ throughMs: bundle.base.throughMs, entryCount: 3, withdrawn: 0 })
     expect(b.getEngine('app').getTopicState('counter')).toEqual({ n: 3, last: { i: 2 } })
     expect(stateRootOf(b.getEngine('app'))).toBe(stateRootOf(a.getEngine('app')))

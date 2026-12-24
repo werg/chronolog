@@ -150,7 +150,7 @@ A session does all of this by itself. A program has to bring what `BatchTopic.ke
   one leads to which, their `level` and `near`, and when they are read. It sees no row, no key of one, and not which content a row names.
 - **Name a fact's content by its own hash** (`content` of `authorCommand`). The fact then declares a sealed copy, and so shows nobody which module or file it is. The
   program learns the content's own hash, once all of the copy was opened and is what it says. Anything else that is declared stands for itself. Content that
-  the service has in the clear already stays there.
+  the service has in the clear already stays there. For other programs it is the same, except that whatever this device has as public only is declared as it is.
 - **Whoever reads a row can fetch what it names** (`fetchContent`). Before that a device doesn't know where it lies.
 - **A device that lacks a key has no outcome** for what needs it. The fold stops there (`key-missing`) and goes on when the key is there.
 - **A witness for something that isn't there shows places of other rows**, and so does one for a row that comes or goes. From a place anyone can try out what the key is. So
@@ -248,6 +248,10 @@ Only what every device decides alike may be recorded. So a call either gives out
 (`mprotect failed`), and no code in the page can catch that. Chromium and Firefox give an error, which becomes a `HostFaultError`. In all three a new
 instance that finds no room is one too. So what a page keeps has to be right at every moment, as after a power cut, and `memoryBytes` has to be small
 enough for the smallest device of a log. It is the same on all of them, since a fact may be refused by it.
+
+**A program can say that a refusal is for good** (`lasts: true` beside the code): with the same config it refuses that entry in every later state and at any
+later time, as with a wrong signature or something that was done already. Where it doesn't say so, the entry may still go through later. Members who vote on
+an entry needn't wait for one that is refused for good. The program answers for it: Chronolog takes its word.
 
 ## A program that fails
 

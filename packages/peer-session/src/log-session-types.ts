@@ -267,6 +267,8 @@ export interface BootRequest {
   readonly checkpoints?: boolean
   /** `true`: the page draws from pictures, so the answer brings those beside its checkpoints, before what the checkpoints consist of. */
   readonly pictures?: boolean
+  /** Programs this device has already, though it is new to the log: they don't come along with a checkpoint. */
+  readonly has?: readonly string[]
 }
 
 /**
@@ -283,10 +285,22 @@ export interface LogCheckpoint {
   readonly before: EarlierVotes
   /** The authority's comes with the log's steps, from the genesis to the one these votes stand under. */
   readonly steps?: readonly ShownStep[]
-  /** Where its hints are (`encodeCheckpointBundle`). */
-  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
+  /** Where its hints are (`encodeCheckpointBundle`), and what goes along with them. */
+  readonly bundle?: CheckpointParts
   /** Where readers get the answers a page draws from before it has the state (`Picture`). Gone once one of the domain's entries is withdrawn or hidden: it may show it. */
   readonly picture?: BlobReference
+}
+/**
+ * `roots`, `refs`: the hints, as content. The rest is content the log has anyway, under its own names, so a checkpoint sends only what is new and a reader
+ * fetches only what it lacks. Nobody relies on these names: what doesn't come along is loaded when it is needed.
+ */
+export interface CheckpointParts {
+  readonly roots: readonly string[]
+  readonly refs: readonly unknown[]
+  /** The parts of the state to have first (`LogCheckpointBundle.first`). */
+  readonly first?: readonly string[]
+  /** What the domain's programs are made of. */
+  readonly programs?: readonly string[]
 }
 /** A checkpoint as a signer hands it to the service. */
 export interface PublishedCheckpoint extends LogCheckpoint {
@@ -306,14 +320,15 @@ export interface BootResponse {
    * carries of them (an answer cut short on its way is not taken for the page), and whether more
    * follow `cursors` and `voteCursors`.
    */
-  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly votes: number; readonly more: boolean }>>
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly votes: number; readonly more: boolean; readonly since?: number }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
   /**
    * The votes on each domain (the authority domain included), the first page, and where it ended
-   * (`pullAfter`'s `votesAfter`). None for a domain offered a checkpoint to a device with no cursor
-   * there: it reads them from the cut on once it starts from it (docs/FINALITY.md).
+   * (`pullAfter`'s `votesAfter`). None for a domain where the answer goes on from the device's cursor: a pull brings them.
+   * Those of a domain it starts from its signed state are from the cut on, and so are its entries. So it does for a device without
+   * a cursor of this service, and for one that lacks more than `SIGNED_AHEAD_ENTRIES` entries under that state.
    */
   readonly votes: Readonly<Record<string, readonly StoredLogEntry[]>>
   readonly voteCursors: Readonly<Record<string, string>>
@@ -334,6 +349,8 @@ export interface BootResponse {
    * A hint, never a grant: what programs may use is what their bindings say.
    */
   readonly prefetch?: readonly string[]
+  /** Domains that this copy has from a signed state on (`CopiesCompared.since`), with no such state here that a new device could start from: who signs states makes the next at once. */
+  readonly startless?: readonly string[]
   /** The service has public content that belongs to no log, and gives it to whoever asks without naming one (`getContent`). */
   readonly givesContent?: true
   /** As in `PullAfterResponse`. */
@@ -450,12 +467,19 @@ export interface CopiesCompared {
   readonly next: string
   /** Content that the log names and that isn't there, some of it where that is much (`MAX_LACKS_NAMED`). */
   readonly lacks: readonly string[]
+  /**
+   * The domains that aren't there from their beginning, since whoever gave the log there started from a signed state: what is
+   * dated later than this is there, and the state stands for the rest. All of the authority is there always.
+   */
+  readonly since?: Readonly<Record<string, number>>
 }
 
 /** What a `give_copy` request says of the page beside it: its domain, and what ends with it. `domain`: the giver has no more entries of it; `log`: it has given all. */
 export interface CopyStep {
   readonly domain: string
   readonly end: 'page' | 'domain' | 'log'
+  /** With the end of a domain: now all is there that is dated later than this (`CopiesCompared.since`), or simply all (-1). */
+  readonly since?: number
 }
 
 /** Some of what one copy of a log has of a domain, for another (`LogService.giveCopy`). */
@@ -602,7 +626,7 @@ export interface LateChange {
  * What `LogSession.bindTopic` did: the `bind` fact it submitted, or for an upgrade of a bound topic
  * what `rebindTopic` did (`submitted: false` when the topic already ran that program).
  */
-export type BindTopicResult = AuthorityFactResult | RebindTopicResult
+export type BindTopicResult = Exclude<AuthorityFactResult, { readonly ok: false }> | RebindTopicResult
 
 /** What a command of a batch program may do, by its bytes alone (`LogSession.boundOf`). */
 export interface BatchPayloadBound {
@@ -631,7 +655,8 @@ export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
   | BatchBindRefused
-  | Extract<AuthorityFactResult, { readonly ok: false }>
+  /** `assertions`: where the log decides together, what to propose for the same change. The program is at the service already. */
+  | Extract<AuthorityFactResult, { readonly ok: false }> & { readonly assertions?: readonly AuthorityAssertion[] }
 
 export interface LogSessionSnapshot {
   readonly pinId: number
@@ -713,7 +738,7 @@ export type LogMomentTarget = { readonly factId: string } | { readonly atMs: num
 export interface LogMomentPending {
   readonly domain: string
   readonly factId: string
-  /** Why it waits (`DERIVATION_AWAITING_ATTESTATION:<drv>`, `CONTINUATION_EXECUTION_REQUIRED:<drv>`, missing content, ...). */
+  /** Why it waits (`DERIVATION_AWAITING_ATTESTATION:<drv>`, missing content, ...). */
   readonly reason: string
 }
 
@@ -871,12 +896,20 @@ export interface LogSessionOptions {
    * Without it this device counts closings and votes, and leaves the agreeing on them to other voters.
    */
   readonly engine?: (kind: CommitteeKind) => Promise<ProtocolEngineFactory>
+  /** From how many voters on a group's votes go by tag (docs/FINALITY.md, "Votes by tag"). For tests. */
+  readonly tagsFrom?: number
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with
    * one it is otherwise read from the service's boot answer.
    */
   readonly genesis?: DomainLogGenesis
+  /**
+   * The first entries of a log that this device made itself (`buildLogGenesis`), with nobody asked. It works on it at once. The first
+   * time its host answers and doesn't have the log, the session opens it there with these and hands over what was written since. A
+   * session over a store that has the log already pays no attention to them.
+   */
+  readonly begins?: readonly GivenEntry[]
   readonly domains: readonly DomainRecord[]
   readonly programs?: readonly DomainProgram[]
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
@@ -913,10 +946,6 @@ export interface LogSessionOptions {
      */
     readonly derive?: {
       readonly policy: DerivePolicy
-      /** Locally installed implementations keyed by exact public continuation descriptor. */
-      readonly continuationRunners?: NonNullable<DerivationTableOptions['continuationRunners']>
-      /** Locally reexecute at most this many missing continuation predecessors per request (0–255, default 0). */
-      readonly maxContinuationReplaySteps?: number
       /**
        * Attest what this device runs for others:
        * - `'own'`: application submissions attach inline claims by default. Replaying a peer's
@@ -928,13 +957,7 @@ export interface LogSessionOptions {
        *   `publishAttestations()` once settled and folded in global order.
        */
       readonly attest?: boolean | 'deferred' | 'own'
-      /**
-       * Chronolog's pinned receipt verifier (`assets/receipt-verifier.wasm`, refused
-       * unless it hashes to the pinned digest) and the jet images this replica trusts. With it, a
-       * `wasi-proc-v3` derivation can verify a process proof in-process (`chronolog_proc.zk_verify`,
-       * a fixed charge: `zk verify` in a shell); without it such a run faults and this replica
-       * waits for others' answers instead of answering differently.
-       */
+      /** Which jet images this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
       readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
       /**
        * Which answers taken from claims this replica runs itself (`VerificationPolicy`), before a
@@ -952,7 +975,7 @@ export interface LogSessionOptions {
        * pending, never refused, and the reducer never sees it. The fold goes on from that fact when
        * a claim for it arrives, when the time passes (checked on sync), when this device writes to
        * the domain, on `resolvePending`, or before a release. Omitted: it runs at once.
-       * `Infinity`: only on need. Never applies to continuations, to this device's own facts, or to
+       * `Infinity`: only on need. Never applies to this device's own facts, or to
        * a `claims-only` replica (which waits instead).
        */
       readonly deferUnclaimedMs?: number
@@ -1176,6 +1199,8 @@ export interface PullAfterResponse {
   readonly nextBoxes?: string
   /** Where the service has the log back from a device, and signs nothing in it (`StoredLogMeta.restored`): the name of its store. */
   readonly restored?: string
+  /** For whoever comes with no cursor of this store: `CopiesCompared.since` of this domain. */
+  readonly since?: number
 }
 
 /** A domain's finality as this replica sees it (`LogSession.finality`). */

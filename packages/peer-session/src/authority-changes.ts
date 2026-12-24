@@ -1,7 +1,7 @@
 /**
- * Which acts of a log's authority wait where a domain names a waiting time (docs/AUTHORITY_MODEL.md, "Changes that wait").
+ * Which acts of a log's authority wait where its quorum names a notice (`QuorumConfig.noticeMs`, docs/AUTHORITY_MODEL.md, "Changes that wait").
  *
- * An entry of such a domain can be final before the authority is closed up to its date. So whatever the authority does either waits, and
+ * An entry of a domain can be final before the authority is closed up to its date. So whatever the authority does either waits, and
  * then nothing final lies behind it, or it cannot reach the outcome of an entry at all. `domainRules` is everything of the authority that
  * can: an act that changes it waits, and `CHANGES` says for every relation which of the two it is, and why.
  */
@@ -13,7 +13,7 @@ import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 
 export type AuthorityRelation = AuthorityAssertion['relation']
 
-/** What becomes of an act in a log with a domain that names a waiting time, and why. */
+/** What becomes of an act in a log whose quorum names a notice, and why. */
 export type ChangeRow =
   /** It changes the rules, and waits. */
   | { readonly waits: string }
@@ -36,9 +36,10 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   // Who orders, and what is seen
   domain_finality: { waits: 'who makes the domain final' },
   signers_ask: { atOnce: 'it only asks: it takes another key, or days, to make a step of it' },
-  signers_say: { waitsIf: 'it makes the step that changes who closes the domain', otherwise: 'it is one word of several, or the step changes who signs for something else' },
+  signers_say: { atOnce: 'a stolen key has to go quickly; how many it takes and how long, only whoever decides about the rules changes' },
   domain_privacy: { waits: 'who can read the domain' },
   approval: { waitsIf: 'it guards a topic of the domain, or did', otherwise: 'it guards nothing of the domain' },
+  issuers: { waits: 'who says which person a device belongs to' },
   history_retention: { waits: 'how long anybody can check the past' },
   authority_rules: { waits: 'the rules by which rights are derived, and their hooks' },
   seal: { waitsIf: 'it freezes a rule', otherwise: 'it freezes a page' },
@@ -64,7 +65,9 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   opens: { carriesOut: 'the way the finality names: the numbers of those drawn say who votes on what' },
   redeem: { carriesOut: 'the invitation, which waited if it had to' },
   propose: { carriesOut: 'nothing by itself: what it proposes has rows of its own' },
-  endorse: { carriesOut: 'nothing by itself: what was proposed has rows of its own' },
+  voice: { carriesOut: 'nothing by itself: what was proposed has rows of its own' },
+  carry_out: { carriesOut: 'what was decided, once its notice is over' },
+  outcome: { carriesOut: 'nothing by itself: it says what came of a vote, and the change waits from then on' },
   withdraw_proposal: { atOnce: 'the rules stay as they are' },
   // Who is on the page
   admit: { atOnce: 'it gives no say: that takes a grant, and a device speaks for an account only once its person let it in' },
@@ -130,6 +133,8 @@ export interface DomainRules {
   readonly seals: readonly string[]
   readonly quorum: AuthorityRegisters['quorum']
   readonly guardians: AuthorityRegisters['guardians']
+  /** Who confirms accounts, where that isn't as the genesis has it. */
+  readonly issuers: AuthorityRegisters['issuers']
   readonly governors: readonly Governor[]
   /** Governors who are banned: they keep their place and cannot use it. */
   readonly silenced: readonly string[]
@@ -167,7 +172,7 @@ function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlyS
   // Whoever approves a proposal has a say through that alone
   const approvers = regs.quorum?.approvers
   if (approvers === 'signers') for (const d of Object.keys(regs.signers.devices)) take(deviceSubjectOf(principalOf(d)), 'approver', 'page', undefined, new Set())
-  else if (approvers !== undefined && !approvers.startsWith('holders:')) take(approvers, 'approver', 'page', undefined, new Set())
+  else for (const name of [approvers ?? []].flat()) if (!name.startsWith('holders:')) take(name, 'approver', 'page', undefined, new Set())
   const governors = [...out].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, g]) => g)
   if (!governors.some(everybodys)) return governors
   const except = [...new Set([...regs.grants.values()].filter(({ subject, target }) => target === PAGE && subject.startsWith('acct:')).map(({ subject }) => subject))].sort()
@@ -199,6 +204,7 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
     seals: [...regs.seals, ...[...regs.cuts].filter(cutHere).map(t => `cut:${t}`)].filter(s => !s.startsWith('release:')).sort(),
     quorum: regs.quorum,
     guardians: regs.guardians,
+    issuers: regs.issuers,
     governors: governors.map(g => ({ ...g, caps: sayOf(regs, g.role) })),
     silenced: [...new Set([...governors.map(g => g.subject).filter(s => regs.banned.has(s)),
       ...[...regs.banned].filter(b => b.startsWith('acct:') && hasSay(governors, b.slice(5)))])].sort(),
@@ -219,7 +225,7 @@ function newInvitations(before: AuthorityRegisters, after: AuthorityRegisters, g
 function takesAnothersDevice(before: AuthorityRegisters, after: AuthorityRegisters, governors: readonly Governor[], author: PrincipalId): boolean {
   const accountOf = (hex: PrincipalId) => before.accounts.get(hex) ?? before.keyringOwners.get(hex)?.accountId
   const mine = accountOf(author)
-  for (const hex of after.revoked) {
+  for (const hex of after.revoked.keys()) {
     if (before.revoked.has(hex) || hex === author) continue
     const account = accountOf(hex)
     if (account !== undefined && account === mine) continue
@@ -230,7 +236,7 @@ function takesAnothersDevice(before: AuthorityRegisters, after: AuthorityRegiste
   return false
 }
 
-const same = (a: unknown, b: unknown): boolean => {
+export const same = (a: unknown, b: unknown): boolean => {
   if (a === b) return true
   if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
   if (Array.isArray(a) !== Array.isArray(b)) return false

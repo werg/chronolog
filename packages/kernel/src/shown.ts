@@ -64,6 +64,28 @@ export const bringsSource = ({ shown, says }: { readonly shown: readonly unknown
 /** Whose keys one needs to check the words among these. */
 export const shownSigners = (shown: readonly ShownRows[]): Uint8Array[] => shown.flatMap(({ word }) => signersOfWord(word))
 
+/** The two slots of a seat (docs/AUTHORITY_MODEL.md §2.10) opened: this device and this cohort are in it, until then. */
+export interface SeatOpened { readonly device: Uint8Array; readonly seat: number; readonly cohort: number; readonly until: number; readonly slots: Uint8Array }
+/** Who says early what an authority's state is, and who signs there: from that the reader judges what the word may do (docs/SHOWN.md §1). */
+export interface EarlyWord {
+  readonly by: string
+  /** The owner's devices and proofs at the log's last step. */
+  readonly devices: readonly string[]
+  readonly proofs: readonly string[]
+  /** Seats under the last root that enough signers signed. */
+  readonly opens: readonly SeatOpened[]
+  /** Whom it names, and who takes the place of the one that signs: one of the owner's proofs puts out nobody else. */
+  readonly out?: { readonly devices: readonly string[]; readonly place: string | null }
+  /** Nothing but their person's sign-in, and the days, made `by` a signer. Whoever sees that may ask somebody, and goes by none of it. */
+  readonly signIn?: SignInClaim
+}
+/** A device whose person has no other key left (docs/AUTHORITY_MODEL.md §2.15), as the log's own chain of steps shows it. */
+export interface SignInClaim {
+  /** The devices that its person says are lost. */
+  readonly lost: readonly string[]
+  /** The step after which it signs. */
+  readonly step: StepName
+}
 /** A root whose word was checked. */
 export interface HeldRoot {
   readonly root: string
@@ -90,5 +112,7 @@ export interface Given {
   readonly root: Uint8Array
   /** Null where it is nobody's word. */
   readonly by: Omit<HeldRoot, 'root'> | null
+  /** One key's word of its own log's authority, before that log's signers said it (`EarlyWord`). Nobody else is given one. */
+  readonly early?: EarlyWord
   readonly rows: readonly GivenRow[]
 }

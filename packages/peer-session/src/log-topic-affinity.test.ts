@@ -7,14 +7,13 @@ import {
   LogApplicationSession,
   LogService,
   LogSession,
-  PeerFactLink,
   admitPrincipal,
   createLog,
   createLogIdentity,
   createOrderedSignalLane,
   createTopicGroup,
 } from './index.js'
-import { memoryFrameLanePair } from './log-peer-facts.js'
+import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 
 const KV_PROGRAM = `export default {
   reduce(state, tx) {

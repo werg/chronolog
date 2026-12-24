@@ -32,7 +32,7 @@ const SLACK_MS = 2_500
  * `chronolog_author_last_op`). Each topic's head is its last accepted write and each author's
  * head its last accepted write and that write's time, against a reference model, whatever the
  * authors, topics and refusals; a write reads the heads as they stood before it. A reader that
- * starts from a checkpoint taken anywhere (`exportState` into a fresh engine, and end to end a
+ * starts from a checkpoint taken anywhere (`start` with the rows of another, and end to end a
  * published checkpoint installed by `LogApplicationSession`) holds the same heads, decides every
  * later write alike and answers every read alike as a reader replaying from the genesis.
  */
@@ -129,7 +129,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           if (resumed !== null) await apply(resumed, fact)
           if (i + 1 === cut) {
             resumed = engine()
-            resumed.importState(full.exportState())
+            resumed.start(full.rows())
             expect(headsOf(resumed)).toEqual(headsOf(full))
           }
         }

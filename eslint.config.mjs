@@ -58,7 +58,6 @@ export default tseslint.config(
       "**/*.test.ts",
       "**/*.fixture.ts",
       "packages/canonical/src/wasm-compile.ts",
-      "packages/materializer/src/pinned-continuation-fixture.ts",
       "packages/materializer/src/wasm-continuation-prototype.ts",
       "packages/verify/src/worker-jets-fixture.ts",
       "tools/prototypes/compile-native-wasm-continuation.ts",

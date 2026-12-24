@@ -271,7 +271,9 @@ export const vfsComponent = {
     if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
-    const nowMs = Number(tx.authorTimestampMs || 0);
+    // The clock of whoever ran what writes here. What takes a file's place is never older than that one was, since two
+    // clocks may be apart and `make` takes an older file for one that hasn't changed
+    const nowMs = Number(tx.clockMs || 0), since = (...before) => Math.max(nowMs, ...before.map(e => Number(e?.updatedAtMs) || 0));
     const action = typeof input.action === 'string' ? input.action : 'writeRange';
 
     if (action === 'assertReads') {
@@ -542,7 +544,7 @@ export const vfsComponent = {
         createdBy: baseEntry ? baseEntry.createdBy : tx.author,
         createdAtMs: baseEntry ? baseEntry.createdAtMs : nowMs,
         updatedBy: tx.author,
-        updatedAtMs: nowMs,
+        updatedAtMs: since(baseEntry),
       };
       ops.push({ type: 'set', key: targetPath, value: JSON.stringify(entry) });
       mutate(cur, ops);
@@ -580,7 +582,7 @@ export const vfsComponent = {
           createdBy: existing ? existing.createdBy : tx.author,
           createdAtMs: existing ? existing.createdAtMs : nowMs,
           updatedBy: tx.author,
-          updatedAtMs: nowMs,
+          updatedAtMs: since(existing),
         }),
       });
       mutate(cur, ops);
@@ -598,7 +600,7 @@ export const vfsComponent = {
       ops.push({
         type: 'set',
         key: path,
-        value: JSON.stringify({ ...e, mode: input.mode, version: (Number(e.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+        value: JSON.stringify({ ...e, mode: input.mode, version: (Number(e.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: since(e) }),
       });
       mutate(cur, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.chmod', payload: { path, mode: input.mode } }] };
@@ -619,7 +621,7 @@ export const vfsComponent = {
         ops.push({
           type: 'set',
           key: path,
-          value: JSON.stringify({ ...e, mtimeNs: time, version: (Number(e.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+          value: JSON.stringify({ ...e, mtimeNs: time, version: (Number(e.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: since(e) }),
         });
       }
       mutate(cur, ops);
@@ -652,14 +654,14 @@ export const vfsComponent = {
         ops.push({
           type: 'set',
           key: to,
-          value: JSON.stringify({ ...entry, path: to, version: (Number(entry.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+          value: JSON.stringify({ ...entry, path: to, version: (Number(entry.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: since(entry, destination) }),
         });
       } else {
         ops.push({ type: 'delete', key: from });
         ops.push({
           type: 'set',
           key: to,
-          value: JSON.stringify({ ...entry, path: to, version: (Number(entry.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+          value: JSON.stringify({ ...entry, path: to, version: (Number(entry.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: since(entry, destination) }),
         });
         const children = prollyRange(settle(cur), { prefix: from + '/' });
         for (const item of children) {
@@ -671,7 +673,7 @@ export const vfsComponent = {
           ops.push({
             type: 'set',
             key: nextP,
-            value: JSON.stringify({ ...parsed, path: nextP, version: (Number(parsed.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+            value: JSON.stringify({ ...parsed, path: nextP, version: (Number(parsed.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: since(parsed) }),
           });
         }
       }
@@ -719,7 +721,7 @@ export const vfsComponent = {
         ops.push({
           type: 'set',
           key: originalPath,
-          value: JSON.stringify({ ...clean, path: originalPath, version: nextVersion, opId: causeOf(tx), updatedBy: tx.author, updatedAtMs: nowMs }),
+          value: JSON.stringify({ ...clean, path: originalPath, version: nextVersion, opId: causeOf(tx), updatedBy: tx.author, updatedAtMs: since(clean, prev) }),
         });
       } else if (strategy === 'keep_both') {
         const { conflictOf: _drop, ...clean } = conflictEntry;

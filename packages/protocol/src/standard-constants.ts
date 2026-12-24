@@ -25,7 +25,8 @@ export const MLKEM768_ENCAPSULATED_KEY_BYTES = 1088
  * - `administrator`: `bind` or `admin`. Whoever may rebind a program can already do anything it
  *   allows, so binders administer the application (admins and up); `admin` (the owner) governs
  *   the log itself;
- * - `agent`: a member's device signed in as an agent account.
+ * - `agent`: a member's device signed in as an agent account;
+ * - `confirmed`: a member's key of which more than a sign-in says whose it is (docs/AUTHORITY_MODEL.md §2.15).
  * `guardian` and `scope:<name>` mean nothing on the page log. Asking for them, or for any other
  * name, is a program error (`capability:unknown`), never a silent no.
  */
@@ -37,8 +38,8 @@ export const LOG_PROGRAM_CAPABILITIES: Readonly<Record<string, readonly string[]
   publisher: Object.freeze(['bind']),
   administrator: Object.freeze(['bind', 'admin']),
 })
-/** The names a program may ask on the page log: `LOG_PROGRAM_CAPABILITIES` and `agent`. */
-export const LOG_PROGRAM_CAPABILITY_NAMES: ReadonlySet<string> = new Set([...Object.keys(LOG_PROGRAM_CAPABILITIES), 'agent'])
+/** The names a program may ask on the page log: `LOG_PROGRAM_CAPABILITIES`, `agent` and `confirmed`. */
+export const LOG_PROGRAM_CAPABILITY_NAMES: ReadonlySet<string> = new Set([...Object.keys(LOG_PROGRAM_CAPABILITIES), 'agent', 'confirmed'])
 /**
  * Whether a key group is a circle (`circle:<principal id of who started it>:<16 random bytes>`, both in hex): its
  * readers are listed by its own keepers. A program may ask for one like for a capability: whether somebody is in it.
@@ -49,7 +50,7 @@ export const LOG_CAPABILITIES: ReadonlySet<string> = new Set([...LOG_AUTHORITY_A
 
 /**
  * Everything a principal holding the authority `actions` can (`LOG_CAPABILITIES`, in a fixed
- * order): those actions and each program word one of them grants. `agent` is the caller's to add.
+ * order): those actions and each program word one of them grants. `agent` and `confirmed` are the caller's to add.
  */
 export function logCapabilitiesOf(actions: readonly string[]): string[] {
   const out = LOG_AUTHORITY_ACTIONS.filter(a => actions.includes(a))

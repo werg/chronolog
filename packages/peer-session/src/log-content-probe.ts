@@ -9,6 +9,7 @@
  * names as missing then is sent, whatever it said before (`NamedContent`).
  */
 import type { CasNode, CasPartition, ContentAddressedStore } from '@chronolog/records'
+import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 
 /** New nodes from which a publication first asks the host what it holds: below it, no round trip is added. */
@@ -16,6 +17,9 @@ export const CONTENT_PROBE_MIN_NODES = 64
 /** The same in bytes: a few large files of another device's may be there already. */
 const CONTENT_PROBE_MIN_BYTES = 128 * 1024
 const LARGE_LEAF_BYTES = 16 * 1024
+
+/** Up to so many new nodes go out with the write that names them. */
+export const MAX_INLINE_NODES = 512
 
 // Bound outstanding CAS reads and the memory held by a batch of transfer bodies.
 export const PUBLICATION_READS = 16
@@ -42,8 +46,8 @@ interface Walk {
   readonly capped: boolean
 }
 
-/** Breadth first under `roots`, never into `except`, up to `cap` nodes and `most` bytes that are here. */
-export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readonly string[], except: ReadonlySet<string>, cap = Infinity, partition: CasPartition | 'any' = 'any', most = Infinity): Promise<Walk> {
+/** The public content under `roots`, breadth first, never into `except`, up to `cap` nodes and `most` bytes that are here. */
+export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readonly string[], except: Pick<ReadonlySet<string>, 'has'>, cap = Infinity, most = Infinity): Promise<Walk> {
   const todo: string[] = [], here: string[] = [], elsewhere: string[] = []
   const seen = new Set<string>()
   const leaves = new Set<string>()
@@ -53,7 +57,7 @@ export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readon
     // Read a known frontier together. Append links in traversal order even when reads
     // finish out of order, and drain the batch before propagating the first failure.
     const frontier = todo.slice(at, at + PUBLICATION_READS)
-    const results = await Promise.allSettled(frontier.map(hash => cas.get(hash, partition, { cache: false })))
+    const results = await Promise.allSettled(frontier.map(hash => cas.get(hash, 'public', { cache: false })))
     for (const result of results) {
       if (result.status === 'rejected') throw result.reason
       const hash = todo[at++]!
@@ -106,7 +110,7 @@ export async function contentToPublish(
   probe: HeldContentProbe | null,
 ): Promise<Pick<Walk, 'here' | 'elsewhere'>> {
   if (probe === null) return walkContent(cas, roots, held)
-  const top = await walkContent(cas, roots, held, CONTENT_PROBE_MIN_NODES, 'any', CONTENT_PROBE_MIN_BYTES)
+  const top = await walkContent(cas, roots, held, CONTENT_PROBE_MIN_NODES, CONTENT_PROBE_MIN_BYTES)
   if (!top.capped) return top
   // The nodes read that link others, or are large: the frontier is unknown, small leaves never pay
   const first = top.here.filter(hash => !top.leaves.has(hash))
@@ -117,6 +121,31 @@ export async function contentToPublish(
   if (firstHeld === 0 || all.here.length < CONTENT_PROBE_MIN_NODES) return all
   const asked = new Set(first), second = all.here.filter(hash => !all.leaves.has(hash) && !asked.has(hash))
   return (await ask(cas, probe, second, held)) === 0 ? all : walkContent(cas, roots, held)
+}
+
+/** Content of which all lies in the clear in this store, the nodes that name others. */
+const allOpen = new WeakMap<object, Set<string>>()
+
+/**
+ * Of `hashes` and all below them, one that would have to go out openly and is private on this device; `sealed`: also one that is not here, and that a private domain
+ * names. It goes only as far down as nobody has looked yet and the service doesn't have, and in a large tree also not below what the log names in the clear.
+ */
+export async function privateBelow(claimed: LogSessionDerivationsAccess['claimed'], hashes: readonly string[], sealed = false): Promise<string | undefined> {
+  const { hostHolds, states } = claimed, cas = claimed.cas()
+  if (cas === undefined) return undefined
+  let known = allOpen.get(cas)
+  if (known === undefined) allOpen.set(cas, known = new Set())
+  const open = known, passed = { has: (hash: string) => hostHolds.has(hash) || open.has(hash) }
+  if (hashes.every(hash => passed.has(hash))) return undefined
+  let walked = await walkContent(cas, hashes, passed, MAX_INLINE_NODES, 512 * 1024)
+  if (walked.capped) {
+    const named = (await states.content()).named()
+    walked = await walkContent(cas, hashes, { has: hash => passed.has(hash) || named.has(hash) })
+  }
+  const { here, leaves, elsewhere } = walked
+  if (elsewhere.length === 0) { for (const hash of here) if (!leaves.has(hash)) open.add(hash); return undefined }
+  const own = await Promise.all(elsewhere.map(hash => cas.getRaw(hash, 'private'))), asked = sealed ? elsewhere : elsewhere.filter((_, i) => own[i] !== null)
+  return asked.length === 0 ? undefined : (await states.content()).foreign(asked)
 }
 
 /** The nodes a host named as nowhere to be found when it refused roots (`putContent`), or null when it refused for another reason. */

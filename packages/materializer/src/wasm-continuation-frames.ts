@@ -129,7 +129,8 @@ export interface FramesHost {
   readonly depth: WebAssembly.Global
   readonly side: (module: number) => WebAssembly.Instance
   /** Calls the quantum's entry. */
-  readonly enter: () => Results
+  /** A program that may pause in a call (`pausable`) answers later. */
+  readonly enter: () => Results | Promise<Results>
   /** The most bytes of frames kept off the engine's stack. */
   readonly maxBytes: number
   /** Pays for moving frames, or ends the run. */
@@ -182,7 +183,13 @@ export class ContinuationFrames {
   }
 
   /** Runs a chunk on the stack from its first call or from its frames. */
-  #run(chunk: OpenChunk | SavedChunk): Results {
+  #run(chunk: OpenChunk | SavedChunk): Results | Promise<Results> {
+    this.#open(chunk)
+    return chunk.fn === ENTRY ? this.#host.enter() : this.#call(chunk)
+  }
+
+  /** Puts a chunk on the stack, with its frames to be rebuilt when it has any. */
+  #open(chunk: OpenChunk | SavedChunk): void {
     this.#live.push({ module: chunk.module, fn: chunk.fn, depth: chunk.depth })
     if ('frames' in chunk) {
       const { buffer } = this.#host.memory
@@ -193,22 +200,25 @@ export class ContinuationFrames {
       view.setUint32(HEADER + 4, buffer.byteLength, true)
       this.#asyncify.asyncify_start_rewind(HEADER)
     }
-    if (chunk.fn === ENTRY) return this.#host.enter()
+  }
+
+  /** Calls the function a chunk begins with, any but the entry. */
+  #call(chunk: OpenChunk | SavedChunk): undefined {
     const { exports } = chunk.module < 0 ? this.#host.instance : this.#host.side(chunk.module)
     ;(exports[WASM_CONTINUATION_CALL] as (fn: number) => void)(chunk.fn)
     return undefined
   }
 
   /** Runs until the program returns (`value`) or stops (`image`). */
-  run(image?: Uint8Array): { readonly value: Results } | { readonly image: Uint8Array } {
+  async run(image?: Uint8Array): Promise<{ readonly value: Results } | { readonly image: Uint8Array }> {
     let value: Results
-    if (image === undefined) value = this.#run({ module: -1, fn: ENTRY, depth: 0 })
+    if (image === undefined) value = await this.#run({ module: -1, fn: ENTRY, depth: 0 })
     else {
       const frames = decodeFrames(image) ?? this.#host.invalid()
       this.#saved.push(...frames.saved)
       this.#savedBytes = frames.saved.reduce((n, chunk) => n + sizeOf(chunk), 0)
       this.#resuming = frames.live.slice(1)
-      value = this.#run(frames.live[0]!)
+      value = await this.#run(frames.live[0]!)
     }
     for (;;) {
       if (this.#asyncify.asyncify_get_state() === SAVING) {
@@ -222,7 +232,7 @@ export class ContinuationFrames {
         if (this.#savedBytes > this.#host.maxBytes) this.#host.exhausted()
         this.#host.charge(WASM_CONTINUATION_MOVE_FUEL * unwound.reduce((n, chunk) => n + chunk.depth, 0))
         this.#host.depth.value = 0
-        value = this.#run({ ...next, depth: 0 })
+        value = await this.#run({ ...next, depth: 0 })
         continue
       }
       // Frames that lead to no stop or call are not a stop's
@@ -231,7 +241,7 @@ export class ContinuationFrames {
       const outer = this.#saved.pop()
       if (outer === undefined) return { value }
       this.#savedBytes -= sizeOf(outer)
-      value = this.#run(outer)
+      value = await this.#run(outer)
     }
   }
 
@@ -248,7 +258,8 @@ export class ContinuationFrames {
         return
       }
       this.#resuming = rest
-      this.#run(inner)
+      this.#open(inner)
+      this.#call(inner)
     } else {
       chunk.depth = depth.value as number
       const used = this.#live.reduce((n, open) => n + open.depth, 0)
@@ -259,7 +270,9 @@ export class ContinuationFrames {
         return
       }
       depth.value = 0
-      this.#run({ module, fn, depth: 0 })
+      const inner = { module, fn, depth: 0 }
+      this.#open(inner)
+      this.#call(inner)
     }
     if (this.#asyncify.asyncify_get_state() === NORMAL) {
       this.#live.pop()
@@ -276,6 +289,9 @@ export class ContinuationFrames {
     this.#live.at(-1)!.depth = this.#host.depth.value as number
     this.#unwind()
   }
+
+  /** Whether nothing of the host's lies on the stack below the program's calls, so that it can pause where it is. */
+  get direct(): boolean { return this.#live.length === 1 && this.#live[0]!.fn === ENTRY }
 
   /** At a poll: whether the program is back at the stop it resumed from. */
   resumed(): boolean {

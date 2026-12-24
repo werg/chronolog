@@ -11,7 +11,7 @@ import {
   type QuickJSWASMModule,
 } from 'quickjs-emscripten-core'
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, setOwn, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, setOwn, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { effectId } from '@chronolog/kernel'
 import { isCircle, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
@@ -26,6 +26,8 @@ import {
 import {
   createEmptyProllyTreeSync,
   getProllyEntrySync,
+  prollyValueHashesSync,
+  rangeProllyKeysSync,
   getProllyRootInfoSync,
   missingBesideSync,
   missingRangeValuesSync,
@@ -65,8 +67,9 @@ import {
   hostBytesFuel,
 } from './fuel.js'
 import type { WasmSandbox } from './wasm-sandbox.js'
-import type { ComputePriority, CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
+import type { ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
 import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
+import { CommandDeadlines } from './command-deadlines.js'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
@@ -412,6 +415,8 @@ export interface ReducerInvocationInput {
     readonly factId?: string
     readonly author: string
     readonly authorTimestampMs: number
+    /** What the author's clock said when this ran for them. Left out: the date. */
+    readonly clockMs?: number
     readonly operationId: string
     readonly visibility?: 'public' | 'encrypted'
     readonly updates?: readonly { readonly topic: string; readonly input: JsonValue }[]
@@ -484,7 +489,7 @@ export interface ReducerInvocationInput {
 }
 
 export type ReducerInvocationResult =
-  | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector }
+  | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector; /** What a command asked `ctx.before` and `ctx.deadline`. */ readonly deadlines?: Deadlines }
   | { readonly ok: false; readonly code: string; readonly detail?: string; readonly usage?: UsageVector }
 
 const CRYPTO_MODULE_SHIM = `
@@ -608,7 +613,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, config,
+  (topic, query, can, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, before, deadline, config, logId) => _freeze({ logId, topic, query, can, before, deadline, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, config,
     effectId(slot) {
       const result = effectId(slot);
       if (result.code) __reject(result.code);
@@ -706,7 +711,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -789,7 +794,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
 function txJson(input: ReducerInvocationInput): JsonValue {
-  return input.tx === undefined ? null : { ...input.tx, payload: input.payload }
+  return input.tx === undefined ? null : { ...input.tx, clockMs: input.tx.clockMs ?? input.tx.authorTimestampMs, factFuel: input.maxFuel, payload: input.payload }
 }
 
 /**
@@ -2673,58 +2678,49 @@ export class QuickJsSandbox {
                 }
               }
 
+              const pathPrefix = basePath === '/' ? '/' : basePath + '/'
+              const parentOf = (p: string): string | null => {
+                if (p === '/') return null
+                const slash = p.lastIndexOf('/')
+                return slash <= 0 ? '/' : p.slice(0, slash)
+              }
+              // The entries at the files' paths and at the directories above them are looked up together:
+              // what else a directory holds, however much, is not read.
+              const targets = files.map(([rel]) => pathPrefix + rel)
+              const paths = new Set(targets)
+              for (const p of [basePath, ...targets.map(target => parentOf(target)!)]) {
+                for (let dir: string | null = p; dir !== null && !paths.has(dir); dir = parentOf(dir)) paths.add(dir)
+              }
+              const lacks = (missing: readonly string[]): never => {
+                const absent = new MissingContentNodesError(missing[0]!, missing)
+                interruption ??= absent
+                throw absent
+              }
+              const valueHashes = metered.run(meterNodes, () => prollyValueHashesSync(metered.cas, root, [...paths].map(utf8), { partition: readPartition, onMissingCas: lacks }))
+              const valueHashAt = new Map<string, string>()
+              ;[...paths].forEach((p, i) => { const hash = valueHashes[i]; if (typeof hash === 'string') valueHashAt.set(p, hash) })
+              {
+                const read = new Set(targets.flatMap(target => valueHashAt.get(target) ?? []))
+                for (const p of [basePath, ...targets.map(target => parentOf(target)!)]) {
+                  let dir: string | null = p
+                  while (dir !== null && !valueHashAt.has(dir)) dir = parentOf(dir)
+                  if (dir !== null) read.add(valueHashAt.get(dir)!)
+                }
+                const missing = [...read].filter(hash => cas.getSyncView(hash, readPartition) === null)
+                if (missing.length > 0) lacks(missing)
+              }
               const getEntry = (p: string): Record<string, unknown> | null => {
-                const raw = metered.run(meterNodes, () => getProllyEntrySync(metered.cas, root, utf8(p), {
-                  partition: readPartition,
-                  onMissingCas: h => tripMissing(h, 'cas'),
-                }))
-                if (raw === null) return null
+                const hash = valueHashAt.get(p)
+                if (hash === undefined) return null
+                const raw = (metered.run(meterNodes, () => metered.cas.getSyncView(hash, readPartition)) ?? lacks([hash])).bytes
                 noteValueRefs(raw)
                 return JSON.parse(decodeUtf8(raw)) as Record<string, unknown>
               }
-
-              const rangeFrom = (start: Uint8Array, bounds: { readonly end?: Uint8Array | undefined; readonly limit?: number }) => {
-                const entries = rangeEntries(root, {
-                  partition: readPartition,
-                  start,
-                  ...(bounds.end !== undefined ? { end: bounds.end } : {}),
-                  ...(bounds.limit !== undefined ? { limit: bounds.limit } : {}),
-                })
-                for (const entry of entries) noteValueRefs(entry.value)
-                return entries
-              }
-              const entriesBelow = (dir: string) => {
-                const prefix = utf8(dir + '/')
-                return rangeFrom(prefix, { end: nextPrefixEnd(prefix) })
-              }
-
-              // What a directory holds is read at once. The whole drive may be too much for that: at the
-              // root, the first entry from a file's path on, which also answers for the files up to it.
-              const atRoot = basePath === '/'
-              const pathPrefix = atRoot ? '/' : basePath + '/'
-              const rootExisting = getEntry(basePath)
-              const existingRaw = new Map<string, string>()
-              if (!atRoot && rootExisting !== null && rootExisting.kind === 'dir') {
-                for (const entry of entriesBelow(basePath)) existingRaw.set(decodeUtf8(entry.key), decodeUtf8(entry.value))
-              }
-              let seen: { readonly from: Uint8Array; readonly next: { readonly key: Uint8Array; readonly value: Uint8Array } | undefined } | null = null
-              const seekEntry = (p: string): Record<string, unknown> | null => {
-                const key = utf8(p)
-                if (seen === null || compareBytes(key, seen.from) < 0 || (seen.next !== undefined && compareBytes(key, seen.next.key) > 0)) {
-                  seen = { from: key, next: rangeFrom(key, { limit: 1 })[0] }
-                }
-                return seen.next !== undefined && compareBytes(seen.next.key, key) === 0
-                  ? JSON.parse(decodeUtf8(seen.next.value)) as Record<string, unknown>
-                  : null
-              }
-              const heldEntry = (p: string): Record<string, unknown> | null => {
-                const raw = existingRaw.get(p)
-                return raw === undefined ? null : JSON.parse(raw) as Record<string, unknown>
-              }
-
-              const lookupEntry = (p: string): Record<string, unknown> | null => {
-                if (p === basePath) return rootExisting
-                return !atRoot && p.startsWith(pathPrefix) ? heldEntry(p) : getEntry(p)
+              const keysBelow = (dir: string): readonly Uint8Array[] => {
+                const start = utf8(dir + '/'), end = nextPrefixEnd(start)
+                return metered.run(meterNodes, () => rangeProllyKeysSync(metered.cas, root, {
+                  partition: readPartition, start, ...(end !== undefined ? { end } : {}), onMissingCas: (h, parent) => tripMissing(h, 'cas', parent),
+                }))
               }
 
               let nextIno = typeof spec.nextIno === 'number' && Number.isSafeInteger(spec.nextIno) ? spec.nextIno : 1
@@ -2733,15 +2729,10 @@ export class QuickJsSandbox {
               const nowMs = typeof spec.nowMs === 'number' ? spec.nowMs : 0
               const muts: ProllyMutation[] = []
               const dirs = new Set<string>()
-              const parentOf = (p: string): string | null => {
-                if (p === '/') return null
-                const slash = p.lastIndexOf('/')
-                return slash <= 0 ? '/' : p.slice(0, slash)
-              }
               const dirAt = (dirPath: string): void => {
                 const missing: string[] = []
                 for (let p: string | null = dirPath; p !== null && !dirs.has(p); p = parentOf(p)) {
-                  const existing = lookupEntry(p)
+                  const existing = getEntry(p)
                   if (existing !== null && existing.kind === 'dir') break
                   missing.push(p)
                 }
@@ -2763,15 +2754,13 @@ export class QuickJsSandbox {
               dirAt(basePath)
               for (const [rel, blobRef, size] of files) {
                 const target = pathPrefix + rel
-                let existing = atRoot ? seekEntry(target) : heldEntry(target)
+                let existing = getEntry(target)
                 if (existing !== null && existing.kind === 'dir') {
                   if (hasSubtreeRule) {
                     const code = checkDenial(target, true)
                     if (code !== null) return ctx.newString(JSON.stringify({ ok: false, code }))
                   }
-                  const below = atRoot ? entriesBelow(target).map(e => e.key)
-                    : [...existingRaw.keys()].filter(key => key.startsWith(target + '/')).map(utf8)
-                  for (const key of below) muts.push({ type: 'delete', key })
+                  for (const key of keysBelow(target)) muts.push({ type: 'delete', key })
                   existing = null
                 } else if (hasSubtreeRule) {
                   const code = checkDenial(target, false)
@@ -2804,7 +2793,7 @@ export class QuickJsSandbox {
                     createdBy: existing !== null && typeof existing.createdBy === 'string' ? existing.createdBy : author,
                     createdAtMs: existing !== null && typeof existing.createdAtMs === 'number' ? existing.createdAtMs : nowMs,
                     updatedBy: author,
-                    updatedAtMs: nowMs,
+                    updatedAtMs: Math.max(nowMs, Number(existing?.updatedAtMs) || 0),
                   })),
                 })
               }
@@ -3187,6 +3176,7 @@ export class QuickJsSandbox {
           return cached
         }
 
+        let deadlines: CommandDeadlines | undefined
         // Host-implemented `ctx` methods dispatched directly without allocating a Map or per-call closures.
         const dispatchMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
           switch (name as CtxMemberName) {
@@ -3220,6 +3210,14 @@ export class QuickJsSandbox {
               try { held = programCan(input, capability, actor) } catch (error) { throw new VmThrow(ctx.newError((error as Error).message)) }
               fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
               return held ? ctx.true : ctx.false
+            }
+            case 'before': case 'deadline': {
+              const timeH = args[0], t = timeH !== undefined && ctx.typeof(timeH) === 'number' ? ctx.getNumber(timeH) : NaN, date = input.tx?.authorTimestampMs
+              try {
+                if (date === undefined) throw new Error(`ctx.${name}: only a command has a date`)
+                const answer = (deadlines ??= new CommandDeadlines(date, input.payload)).ask(name === 'deadline', t)
+                return typeof answer === 'number' ? ctx.newNumber(answer) : answer ? ctx.true : ctx.false
+              } catch (error) { throw new VmThrow(ctx.newError((error as Error).message)) }
             }
             case 'topicLastOpId': {
               const opId = topicLastOpId(vmString(args[0]))
@@ -3478,7 +3476,8 @@ export class QuickJsSandbox {
           const undeclared = contentResourceHashes([value]).find(hash => !contentAdmitted(hash))
           if (undeclared !== undefined) return { ok: false, code: 'content:undeclared', detail: undeclared, ...withUsage }
         }
-        return { ok: true, value, ...withUsage }
+        const asked = deadlines?.asked
+        return { ok: true, value, ...withUsage, ...(asked === undefined ? {} : { deadlines: asked }) }
       } catch (err) {
         // A host-native overflow escaping a QuickJS call unwound its WASM frames without cleanup.
         if (isHostStackOverflow(err)) stack.corrupted = true

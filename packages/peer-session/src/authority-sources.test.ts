@@ -1,9 +1,10 @@
 /** Who is in here because another log has them in an audience (docs/SHOWN.md §1): both authorities as folds, and between them only signed roots and rows. */
 import { can, fromSubject, PAGE } from '@chronolog/authority'
+import { compareBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { ShownRow } from '@chronolog/kernel'
-import { sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
+import { pathsOf, sourceValue, wordValues, type SourceRule } from '@chronolog/state-tree/shown'
 import { describe, expect, it } from 'vitest'
-import { keyOf } from '../../state-tree/src/path-check.fixture.js'
+import { keyOf, laptop, passkey, phone, service, tablet, thief, vote, type Person } from '../../state-tree/src/path-check.fixture.js'
 import { inDomain, RULE, show, src } from '../../state-tree/src/shown.fixture.js'
 import { expectReplay, grant, member, MIN, page, pid, revoke, START } from './authority-page.fixture.js'
 import type { SeatShown } from './authority-sources.js'
@@ -11,12 +12,12 @@ import { AuthorityTree } from './authority-tree.js'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, isMember, type AuthorityAssertion } from './datalog-authority.js'
 import { authorityRegistersDigest } from './log-authority-view.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
-import { audiencesOf, ownSeat, seatNews, type SeatNews } from './seat-news.js'
+import { audiencesOf, earlyGrounds, earlyNews, ownSeat, seatNews, type EarlyGrounds, type SeatNews } from './seat-news.js'
 import { shownCheck } from './shown-check.js'
 
 const check = shownCheck(keyOf), FROM = fromSubject('home', 'writer'), HOME = inDomain(src, AUTHORITY_DOMAIN)
 const goesBy = (rule: Partial<SourceRule> = {}): AuthorityAssertion => {
-  const { name, ...said } = sourceValue('home', { ...RULE, of: [src.from.log, AUTHORITY_DOMAIN], at: [['seats'], ['audience']], old: null, ...rule })
+  const { name, ...said } = sourceValue('home', { ...RULE, of: [src.from.log, AUTHORITY_DOMAIN], at: [['seats'], ['audience'], ['registers']], old: null, ...rule })
   return { relation: 'source', name: name as string, rule: said }
 }
 
@@ -25,9 +26,9 @@ function home() {
   const p = page()
   let tree = AuthorityTree.of(p.regs())
   const there = () => { if (tree.registers !== p.regs()) tree = AuthorityTree.of(p.regs()); return tree }
-  const root = (rows: readonly ShownRow[], at = p.now(), of: 'home' | 'shop' = 'home') => {
+  const root = (rows: readonly ShownRow[], at = p.now(), of: 'home' | 'shop' = 'home', by = [phone, service]) => {
     const parts = [], over = there().tree
-    for (let i = 0; i === 0 || i < rows.length; i += 64) parts.push({ ...show(of, HOME, { over, rows: rows.slice(i, i + 64), vote: { through: at, authority: at } }), ...(i === 0 ? {} : { word: null }) })
+    for (let i = 0; i === 0 || i < rows.length; i += 64) parts.push({ ...show(of, HOME, { by, over, rows: rows.slice(i, i + 64), vote: { through: at, authority: at } }), ...(i === 0 ? {} : { word: null }) })
     return { rows: parts, keys: [] }
   }
   const people = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()] as const
@@ -39,7 +40,7 @@ type Home = ReturnType<typeof home>
 function here(from: Home, rule: Partial<SourceRule> = {}) {
   const p = page({}, check)
   p.ok(p.owner, [goesBy(rule), grant(FROM, 'writer')])
-  const say = (who: LogPrincipalIdentity, { says, rows }: SeatNews, rest: AuthorityAssertion[] = []) => p.submit(who, [...says, ...rest], undefined, from.root(rows))
+  const say = (who: LogPrincipalIdentity, { says, rows }: SeatNews, rest: AuthorityAssertion[] = []) => p.submit(who, [...says, ...rest], Math.max(p.now() + MIN, from.now()), from.root(rows))
   const enter = (who: LogPrincipalIdentity) => {
     const seat = ownSeat('home', audiencesOf(p.regs(), 'home'), from.there(), who.id, from.now())
     return seat === null ? null : say(who, seat)
@@ -63,13 +64,13 @@ describe('somebody comes in by the seat they have in another log', () => {
     const rows = ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), ben.id, h.now())!.rows, theirs = seatOf(h, ben)
     const tries: [string, Partial<SeatShown>][] = [['as a stranger', { deviceHex: stranger.id }], ['with a cohort more', { cohort: theirs.cohort + 1 }], ['for longer', { until: theirs.until - 1 }], ['with other slots', { slots: seatOf(h, ann).slots }]]
     for (const [how, wrong] of tries) {
-      const res = p.submit(wrong.deviceHex === undefined ? ben : stranger, [{ relation: 'seated', source: 'home', audience: 'writer', people: [{ ...theirs, ...wrong }] }], undefined, h.root(rows))
+      const res = p.submit(wrong.deviceHex === undefined ? ben : stranger, [{ relation: 'seated', source: 'home', audience: 'writer', people: [{ ...theirs, ...wrong }] }], Math.max(p.now() + MIN, h.now()), h.root(rows))
       expect([how, res.ok]).toEqual([how, false])
     }
     // What nobody was given lets nobody in
     h.ok(h.owner, [{ relation: 'admit', principalHex: stranger.id }, grant(pid(stranger), 'reader')])
     const reader = h.there().seat('reader', pid(stranger), pid(stranger), h.now())!
-    expect(outcome(p.submit(stranger, [{ relation: 'seated', source: 'home', audience: 'reader', people: [{ deviceHex: stranger.id, ...reader }] }], undefined,
+    expect(outcome(p.submit(stranger, [{ relation: 'seated', source: 'home', audience: 'reader', people: [{ deviceHex: stranger.id, ...reader }] }], Math.max(p.now() + MIN, h.now()),
       h.root([['seats', reader.seat], ['audience', 'reader', 'cohorts', String(reader.cohort)]].map(path => ({ path, taker: null })))))).toBe('AUTHORITY_OPEN_ROLE_REJECTED')
     expectReplay(p)
   })
@@ -80,7 +81,7 @@ describe('somebody comes in by the seat they have in another log', () => {
     const early = [ben, cem].map(who => ({ who, seat: ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), who.id, h.now())!, root: h.root(ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), who.id, h.now())!.rows) }))
     for (let i = 0; i < 5; i++) h.ok(h.owner, [{ relation: 'admit', principalHex: createLogIdentity().id }])
     expect(outcome(p.enter(ann))).toBe('ok')
-    expect(early.map(({ who, seat, root }) => outcome(p.submit(who, [...seat.says], undefined, root)))).toEqual(['ok', 'ok'])
+    expect(early.map(({ who, seat, root }) => outcome(p.submit(who, [...seat.says], Math.max(p.now() + MIN, h.now()), root)))).toEqual(['ok', 'ok'])
   })
 })
 
@@ -100,7 +101,7 @@ describe('somebody who lost the right there', () => {
     expect(p.news(ben).map(outcome)).toEqual(['ok'])
     expect([ann, ben, cem].map(p.writes)).toEqual([false, true, true])
     // The root from before shows them nothing any more
-    expect(outcome(p.submit(ann, [...before.says], undefined, old))).toBe('AUTHORITY_SOURCE')
+    expect(outcome(p.submit(ann, [...before.says], Math.max(p.now() + MIN, h.now()), old))).toBe('AUTHORITY_SOURCE')
     expect(p.news()).toEqual([])
     h.ok(h.owner, [grant(pid(ann), 'writer')])
     expect([outcome(p.enter(ann)), p.writes(ann)]).toEqual(['ok', true])
@@ -269,6 +270,213 @@ it('a device that is there on a sign-in\'s word is so here, until somebody confi
   expectReplay(p)
 })
 
+/** What one key says of the Home as it is now, or as `there` has it, beside the last root that enough signers signed. */
+function earlyWords(h: Home, p: ReturnType<typeof here>) {
+  const signers = [phone.id, laptop.id]
+  let base = AuthorityTree.of(h.regs()), signedAt = h.now()
+  const signs = () => { base.release(); base = AuthorityTree.of(h.regs()); signedAt = h.now() }
+  const part = (over: AuthorityTree, rows: readonly ShownRow[], word: unknown) =>
+    ({ of: 'home', root: over.root, word, rows, proof: rows.length === 0 ? new Uint8Array() : over.tree.record(t => { for (const path of pathsOf(rows)) t.get(path) }, { neighbours: true }) })
+  interface Told { readonly there?: AuthorityTree; readonly at?: number; readonly news?: readonly SeatNews[]; readonly grounds?: EarlyGrounds | null; readonly under?: AuthorityTree; readonly who?: LogPrincipalIdentity; readonly out?: readonly { readonly id: string }[]; readonly place?: LogPrincipalIdentity | null }
+  const grounds = (by: Person, at = h.now(), under = base) => earlyGrounds(under, by.id as PrincipalId, signers, at)
+  const tells = (by: Person, { there = AuthorityTree.of(h.regs()), at = h.now(), under = base, grounds: by_ = by === passkey ? null : grounds(by, at, under), news, who = h.people[1], out = [phone], place = who }: Told = {}): string[] => {
+    const proof = by === passkey, named = out.map(d => d.id), mayTake = proof ? (_: number, keys: readonly string[]) => keys.every(k => named.includes(k)) : by_?.mayTake ?? (() => false)
+    const said = vote(by, { log: HOME.log, domain: `votes/${AUTHORITY_DOMAIN}`, over: there.root, through: at, authority: at, ...(proof ? { out: { devices: out.map(d => hexToBytes(d.id)).sort(compareBytes), place: place === null ? null : hexToBytes(place.id) } } : {}) })
+    const word = wordValues(HOME.first, HOME.from, AUTHORITY_DOMAIN, [], { vote: said, opens: by_?.opens ?? [] })
+    const enough = show('home', HOME, { over: under.tree, rows: [], vote: { through: signedAt, authority: signedAt } }).word
+    return (news ?? earlyNews(p.regs(), 'home', there, at, mayTake, proof ? signers : null)).map(({ says, rows }) =>
+      outcome(p.submit(who, [...says], Math.max(p.now() + MIN, h.now()), { rows: [...proof ? [] : [part(under, by_?.rows ?? [], enough)], part(there, rows, word)], keys: [] })))
+  }
+  return { signs, tells, grounds }
+}
+
+describe('one key\'s word, before enough signers signed', () => {
+  const id = (p: Person) => createLogIdentity({ signingSeed: p.seed }), acct = (p: Person, accountId: string): AuthorityAssertion => ({ relation: 'admit', principalHex: p.id, accountId })
+  /** The Home of Olga: her phone and laptop sign for it, her tablet doesn't. Theo lets people in there. All are on the page by the Home. */
+  function olgas() {
+    const h = home(), p = here(h), [ann, ben] = h.people
+    h.ok(h.owner, [phone, laptop, tablet].map(d => acct(d, 'olga')))
+    h.ok(h.owner, [acct(thief, 'theo'), grant('acct:olga', 'owner'), grant('acct:olga', 'writer'), grant('acct:theo', 'admin'), grant('acct:theo', 'writer')])
+    const all = [ann, ben, ...[phone, laptop, tablet, thief].map(id)]
+    for (const who of all) expect(outcome(p.enter(who))).toBe('ok')
+    /** The Home as it would be after this, which it never was. */
+    const madeUp = (...says: AuthorityAssertion[]) => { const f = h.fork(); expect(outcome(f.submit(h.owner, says))).toBe('ok'); return { there: AuthorityTree.of(f.regs()), at: f.now() } }
+    return { h, p, ann, ben, madeUp, ...earlyWords(h, p), in: () => all.map(p.writes) }
+  }
+
+  it('puts out whom a device removed that signs nothing, and nobody comes back by an older state', () => {
+    const { h, p, ann, tells, signs, in: who } = olgas(), old = ownSeat('home', ['writer'], h.there(), ann.id, h.now())!, before = h.root(old.rows)
+    h.ok(h.owner, [revoke(pid(ann), 'writer')])
+    expect([tells(tablet), who(), tells(tablet)]).toEqual([['ok'], [false, true, true, true, true, true], []])
+    expect(outcome(p.submit(ann, [...old.says], Math.max(p.now() + MIN, h.now()), before))).toBe('AUTHORITY_SOURCE')
+    // The next root of enough signers says the same
+    signs()
+    expect(p.news().filter(r => !r.ok)).toEqual([])
+    expect(who()).toEqual([false, true, true, true, true, true])
+    h.ok(h.owner, [grant(pid(ann), 'writer')])
+    expect([outcome(p.enter(ann)), p.writes(ann)]).toEqual(['ok', true])
+    expectReplay(p)
+  })
+
+  it('of an administrator puts out nobody who signs there, whatever it says, and enough signers put it right', () => {
+    const { h, p, ann, ben, tells, madeUp, in: who } = olgas()
+    const lie = madeUp(...[pid(ann), pid(ben), 'acct:olga', 'acct:theo'].map(subject => revoke(subject, 'writer')), revoke('acct:olga', 'owner'), revoke('acct:theo', 'admin'))
+    // Told of everybody the page takes what this word may do, and nothing else
+    expect(tells(thief, { ...lie, news: earlyNews(p.regs(), 'home', lie.there, lie.at, () => true, null) })).toEqual(['ok'])
+    expect(who()).toEqual([false, false, true, true, true, false])
+    h.ok(h.owner, [{ relation: 'role', name: 'other', label: 'Other', caps: ['read'] }])
+    h.ok(h.owner, [{ relation: 'role', name: 'other', label: 'Another', caps: ['read'] }])
+    expect([ann, ben].map(d => outcome(p.enter(d)))).toEqual(['ok', 'ok'])
+    expect(who()).toEqual([true, true, true, true, true, false])
+    expectReplay(p)
+  })
+
+  it('goes no further than its author\'s own person where they let nobody in', () => {
+    const { h, p, ann, tells, signs, grounds, madeUp, in: who } = olgas()
+    h.ok(h.owner, [revoke('acct:theo', 'admin')])
+    signs()
+    expect(p.news().every(r => r.ok)).toBe(true)
+    const lie = madeUp(revoke(pid(ann), 'writer'), revoke('acct:theo', 'writer'))
+    expect([grounds(thief)!.mayTake(h.regs().seats.get(pid(ann))!.seat, [ann.id]), tells(thief, lie)]).toEqual([false, ['ok']])
+    expect(who()).toEqual([true, true, true, true, true, false])
+  })
+
+  it('lets nobody in and gives nobody longer', () => {
+    const { h, p, ann, tells, signs, madeUp } = olgas(), hour = h.now() + 60 * MIN
+    h.ok(h.owner, [grant(pid(ann), 'writer', PAGE, hour)])
+    signs()
+    expect(p.news().every(r => r.ok)).toBe(true)
+    const lasts = () => [...p.regs().groupMembers.values()].find(m => m.member === pid(ann))?.untilMs
+    expect(lasts()).toBe(hour)
+    const longer = madeUp(grant(pid(ann), 'writer')), row = { deviceHex: ann.id, ...longer.there.seat('writer', pid(ann), pid(ann), longer.at)! }
+    const says: SeatNews = { says: [{ relation: 'seated', source: 'home', audience: 'writer', people: [row] }], rows: [['seats', row.seat], ['audience', 'writer', 'cohorts', String(row.cohort)], ['audience', 'writer', 'lost']].map(path => ({ path, taker: null })) }
+    for (const by of [thief, passkey]) tells(by, { ...longer, news: [says] })
+    expect(lasts()).toBe(hour)
+    h.ok(h.owner, [revoke(pid(ann), 'writer')])
+    signs()
+    expect([p.news().every(r => r.ok), p.writes(ann)]).toEqual([true, false])
+    for (const by of [thief, passkey]) expect(tells(by, { ...longer, at: h.now() + 1, news: [says], who: ann })).toEqual(['AUTHORITY_SOURCE'])
+    for (const by of [thief, passkey]) expect(tells(by, { ...longer, at: h.now() + 1, news: [says] })).toEqual(['AUTHORITY_SOURCE'])
+    expect(p.writes(ann)).toBe(false)
+  })
+
+  it('of a proof puts out also a device that signs, whose word counts for nothing until the next step', () => {
+    const { h, p, ann, tells, signs, in: who } = olgas(), by = (...signers: Person[]) => { const seat = ownSeat('home', ['writer'], h.there(), h.people[2].id, h.now())!; return outcome(p.submit(h.people[2], [...seat.says], Math.max(p.now() + MIN, h.now()), h.root(seat.rows, h.now(), 'home', signers))) }
+    h.ok(h.owner, [{ relation: 'revoke_device', principalHex: phone.id }, revoke(pid(ann), 'writer')])
+    // Another of her devices can't do that by itself
+    expect([tells(tablet), who()]).toEqual([['ok'], [false, true, true, true, true, true]])
+    expect([tells(passkey), who(), tells(passkey)]).toEqual([['ok'], [false, true, false, true, true, true], []])
+    expect(p.regs().sources.get('home')!.barred).toMatchObject({ [phone.id]: { place: null } })
+    signs()
+    expect([by(phone, service), by(phone, laptop), by(laptop, service)]).toEqual(['AUTHORITY_SOURCE', 'AUTHORITY_SOURCE', 'ok'])
+    expectReplay(p)
+  })
+
+  /** What `who` shows of their own seat by the state of the Home as it is, with the removal of these beside it. */
+  const placeOf = (h: Home, who: LogPrincipalIdentity, gone: readonly Person[], audiences = ['writer']): SeatNews => {
+    const { says, rows } = ownSeat('home', audiences, h.there(), who.id, h.now())!
+    return { says, rows: [...rows, ...gone.map(d => ({ path: ['registers', `m/revoked/${d.id}`], taker: null }))] }
+  }
+
+  it('of a proof gives the place of a device that it bars to one other of the same person, once, and nothing more', () => {
+    const { h, p, ann, tells, in: who } = olgas(), [anew, more] = [createLogIdentity(), createLogIdentity()]
+    // The phone is in as a writer alone, though as an owner there it could be more
+    p.ok(p.owner, [grant(fromSubject('home', 'owner'), 'owner')])
+    h.ok(h.owner, [...[anew, more].map((d): AuthorityAssertion => ({ relation: 'admit', principalHex: d.id, accountId: 'olga' })), { relation: 'revoke_device', principalHex: phone.id }])
+    const seat = () => placeOf(h, anew, [phone], ['owner', 'writer'])
+    // Not by a key that is no proof, nor brought by somebody else, nor for somebody in another seat
+    expect(tells(tablet, { news: [seat()], who: anew })).toEqual(['AUTHORITY_SOURCE'])
+    expect(tells(passkey, { news: [seat()], who: ann })[0]).not.toBe('ok')
+    expect(p.regs().devices.has(anew.id)).toBe(false)
+    expect(tells(passkey, { news: [seat()], who: anew })).toEqual(['ok'])
+    expect([p.writes(anew), who()]).toEqual([true, [true, true, false, true, true, true]])
+    const mine = [...p.regs().groupMembers.values()].filter(m => m.member === pid(anew))
+    expect(mine).toMatchObject([{ group: FROM, replaces: phone.id }])
+    expect(p.regs().sources.get('home')!.barred[phone.id]).toMatchObject({ place: anew.id })
+    // The word is used up, for the same one and for another
+    const again = [[anew, seat()], [more, placeOf(h, more, [phone])]] as const
+    for (const [d, news] of again) expect(tells(passkey, { news: [news], who: d })[0]).not.toBe('ok')
+    // A later word finds the place taken
+    h.ok(h.owner, [{ relation: 'role', name: 'other', label: 'Other', caps: ['read'] }])
+    expect(tells(passkey, { news: [placeOf(h, more, [phone])], who: more })[0]).not.toBe('ok')
+    expect(p.regs().devices.has(more.id)).toBe(false)
+    // The next root of enough signers looks at whoever came so, and they still replaced the phone
+    h.ok(h.owner, [revoke(pid(ann), 'writer')])
+    expect(seatNews(p.regs(), 'home', h.there(), h.now()).length).toBeGreaterThan(0)
+    expectReplay(p)
+  })
+
+  it('of a proof bars and lets in only whom it names, whatever the state is that it stands for', () => {
+    const { h, p, tells, madeUp, in: who } = olgas(), anew = createLogIdentity()
+    h.ok(h.owner, [{ relation: 'admit', principalHex: anew.id, accountId: 'olga' }])
+    // A page that lies asks for a word about the phone and shows it the state of a Home without the laptop
+    const lie = madeUp(...[phone, laptop].map((d): AuthorityAssertion => ({ relation: 'revoke_device', principalHex: d.id }))), news = [placeOf({ ...h, there: () => lie.there, now: () => lie.at }, anew, [phone, laptop])]
+    for (const place of [null, tablet] as const) expect(tells(passkey, { ...lie, news, who: anew, place: place as LogPrincipalIdentity | null })).toEqual(['AUTHORITY_SOURCE'])
+    expect([p.regs().devices.has(anew.id), Object.keys(p.regs().sources.get('home')!.barred)]).toEqual([false, []])
+    expect(tells(passkey, { ...lie, news, who: anew })).toEqual(['ok'])
+    expect(Object.keys(p.regs().sources.get('home')!.barred)).toEqual([phone.id])
+    expect([p.writes(anew), who()]).toEqual([true, [true, true, false, true, true, true]])
+    expectReplay(p)
+  })
+
+  it('of a proof puts out nobody whom it doesn\'t name, though the state has them no more', () => {
+    const { p, ann, ben, tells, madeUp, in: who } = olgas(), lie = madeUp({ relation: 'revoke_device', principalHex: phone.id }, ...[ann, ben].map(d => revoke(pid(d), 'writer')))
+    // Told of everybody all the same
+    const all = earlyNews(p.regs(), 'home', lie.there, lie.at, () => true, [phone.id]).map(n => ({ ...n, says: [] }))
+    expect(all.flatMap(n => n.rows).filter(r => r.path[0] === 'seats').length).toBeGreaterThan(1)
+    expect(tells(passkey, { ...lie, news: all, place: null })).toEqual(['ok'])
+    expect(who()).toEqual([true, true, false, true, true, true])
+    expect(tells(passkey, { ...lie, at: lie.at + 1, news: all, out: [phone, ann], place: null })).toEqual(['ok'])
+    expect(who()).toEqual([false, true, false, true, true, true])
+    expectReplay(p)
+  })
+
+  it('of a proof lets the one device in after an approval where the page approves every device', () => {
+    const { h, p, tells, in: who } = olgas(), anew = createLogIdentity()
+    p.ok(p.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }])
+    h.ok(h.owner, [{ relation: 'admit', principalHex: anew.id, accountId: 'olga' }, { relation: 'revoke_device', principalHex: phone.id }])
+    expect(tells(passkey, { news: [placeOf(h, anew, [phone])], who: anew })).toEqual(['ok'])
+    expect([p.writes(anew), p.regs().joinRequests.has(anew.id), who()[2]]).toEqual([false, true, false])
+    p.ok(p.owner, [{ relation: 'approve_join', principalHex: anew.id }])
+    expect(p.writes(anew)).toBe(true)
+    expect([...p.regs().groupMembers.values()].filter(m => m.replaces !== undefined)).toMatchObject([{ member: pid(anew), replaces: phone.id }])
+    expectReplay(p)
+  })
+
+  it('of a proof: whom the phone\'s thief let in by a root the Home never had is out by their name, and comes in by none of the phone\'s', () => {
+    const { h, p, tells, madeUp, in: who } = olgas(), theirs = createLogIdentity(), lie = madeUp({ relation: 'admit', principalHex: theirs.id }, grant(pid(theirs), 'writer'))
+    const seat = ownSeat('home', ['writer'], lie.there, theirs.id, lie.at)!
+    const shown = () => ({ rows: [show('home', HOME, { by: [phone, service], over: lie.there.tree, rows: seat.rows, vote: { through: lie.at, authority: lie.at } })], keys: [] })
+    expect(outcome(p.submit(theirs, [...seat.says], Math.max(p.now() + MIN, lie.at), shown()))).toBe('ok')
+    expect(p.writes(theirs)).toBe(true)
+    h.ok(h.owner, [{ relation: 'revoke_device', principalHex: phone.id }])
+    h.ok(h.owner, [{ relation: 'role', name: 'other', label: 'Other', caps: ['read'] }])
+    // Nobody saw their name when the passkey was asked, so its word leaves them in
+    expect(tells(passkey, { place: null })).toEqual(['ok'])
+    expect([p.writes(theirs), who()]).toEqual([true, [true, true, false, true, true, true]])
+    h.ok(h.owner, [{ relation: 'role', name: 'other', label: 'Another', caps: ['read'] }])
+    expect(tells(passkey, { out: [phone, theirs], place: null })).toEqual(['ok'])
+    expect([p.writes(theirs), who()]).toEqual([false, [true, true, false, true, true, true]])
+    expect(outcome(p.submit(theirs, [...seat.says], Math.max(p.now() + MIN, h.now()), shown()))).toBe('AUTHORITY_SOURCE')
+    // Nor by one that the page holds already
+    expect(outcome(p.submit(theirs, [...seat.says], Math.max(p.now() + MIN, h.now()), { rows: [{ ...shown().rows[0]!, word: null }], keys: [] }))).toBe('AUTHORITY_SOURCE')
+    expectReplay(p)
+  })
+
+  it('is refused where it is older, dated ahead, or hides who signs there', () => {
+    const { h, ann, tells, signs, grounds, in: who } = olgas(), under = AuthorityTree.of(h.regs()), then = h.now()
+    h.ok(h.owner, [revoke(pid(ann), 'writer')])
+    const all = grounds(thief)!, news = [{ says: [], rows: [['seats', h.regs().seats.get(pid(ann))!.seat], ['audience', 'writer', 'lost']].map(path => ({ path, taker: null })) }]
+    const without = (d: Person) => ({ ...all, opens: all.opens.filter(o => Buffer.compare(o.device, d.by) !== 0) })
+    for (const wrong of [phone, laptop, thief]) expect([wrong.id, tells(thief, { grounds: without(wrong) })]).toEqual([wrong.id, ['AUTHORITY_SOURCE']])
+    expect([tells(thief, { at: then - 1, news }), tells(thief, { at: h.now() + 20 * MIN, news }), tells(service, { grounds: all, news })]).toEqual(Array(3).fill(['AUTHORITY_SOURCE']))
+    // Beside a root that isn't the newest one the page knows
+    expect(tells(thief, { under, at: then, news })).toEqual(['AUTHORITY_SOURCE'])
+    signs()
+    expect([tells(thief, { news }), who()[0]]).toEqual([['AUTHORITY_SOURCE'], true])
+  })
+})
+
 /** A page follows a log through anything that happens there and here; after each time somebody brought what is new, exactly those are in whom the other log has in then. */
 it.each(Array.from({ length: 24 }, (_, i) => i))('a page and the log it goes by, at random (%i)', seed => {
   let x = seed * 7919 + 1
@@ -279,7 +487,10 @@ it.each(Array.from({ length: 24 }, (_, i) => i))('a page and the log it goes by,
   h.ok(h.owner, accounts.map(a => grant(`acct:${a}`, 'reader')))
   for (const a of accounts) for (let i = 0; i < 2; i++) { const d = createLogIdentity(); h.join(d, a); devices.push(d) }
   const who = () => { const n = roll(devices.length + accounts.length); return n < devices.length ? pid(devices[n]!) : `acct:${accounts[n - devices.length]}` }
-  const removedHere = new Set<number>()
+  const removedHere = new Set<number>(), early = earlyWords(h, p)
+  h.ok(h.owner, [phone, laptop, thief].map((d): AuthorityAssertion => ({ relation: 'admit', principalHex: d.id })))
+  h.ok(h.owner, [grant(`pid:${phone.id}`, 'reader'), grant(`pid:${laptop.id}`, 'reader'), grant(`pid:${thief.id}`, 'admin')])
+  early.signs()
   for (let step = 0; step < 24; step++) {
     const d = devices[roll(devices.length)]!, kind = roll(9)
     if (kind < 2) h.submit(h.owner, [grant(who(), 'writer', PAGE, roll(2) === 0 ? undefined : h.now() + (2 + roll(12)) * MIN)])
@@ -288,10 +499,16 @@ it.each(Array.from({ length: 24 }, (_, i) => i))('a page and the log it goes by,
     else if (kind === 4) h.submit(h.owner, [{ relation: 'group_member', group, member: who(), remove: true }])
     else if (kind === 5 && roll(3) === 0) h.submit(h.owner, [{ relation: 'revoke_device', principalHex: d.id }])
     else if (kind === 6 && roll(4) === 0) { if (p.submit(p.owner, [{ relation: 'revoke_device', principalHex: d.id }]).ok) removedHere.add(devices.indexOf(d)) }
-    else p.enter(d)
+    else if (p.enter(d)?.ok === true) early.signs()
     if (roll(3) !== 0) continue
-    expect(p.news().map(res => (res.ok ? 'ok' : `${res.code}: ${res.reason}`)).filter(r => r !== 'ok')).toEqual([])
-    expect(seatNews(p.regs(), 'home', h.there(), h.now())).toEqual([])
+    // Of one key first, sometimes, and then of enough signers: either leaves nobody in who lost it
+    const byOne = roll(2) === 0
+    if (byOne) expect(early.tells(thief, { who: p.owner }).filter(r => r !== 'ok')).toEqual([])
+    else {
+      expect(p.news().map(res => (res.ok ? 'ok' : `${res.code}: ${res.reason}`)).filter(r => r !== 'ok')).toEqual([])
+      expect(seatNews(p.regs(), 'home', h.there(), h.now())).toEqual([])
+      early.signs()
+    }
     const at = Math.max(h.now(), p.now())
     for (const [i, device] of devices.entries()) {
       const stands = can(h.state(), pid(device), 'write', PAGE, at), in_ = p.regs().devices.has(device.id) && can(p.state(), pid(device), 'write', PAGE, at)

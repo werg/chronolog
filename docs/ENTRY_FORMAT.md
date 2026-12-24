@@ -37,13 +37,14 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
 | `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
 | `content` | ids of the content its programs may read | everywhere |
-| `approved` | the leaf (section 2) of each `do/n` and `say/n`, in their order: the author was shown these and agreed to them. Then, as text, the origin of the page that asked, if one did | domains whose program asks for it |
+| `approved` | the leaf (section 2) of each `do/n` and `say/n`, and of a vote's `root` and `out`, in their order: the author was shown these and agreed to them. Then, as text, the origin of the page that asked, if one did | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
 | `signers` | ids of those beside the author whose signatures stand in a command for its program to check, ascending, each once, at most 512 | domains with a batch program, section 4 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
-| `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `came`, `place/0` …, `agree/0` … | section 11 | votes |
+| `clock` | what the author's clock said when the programs ran for them, where that was before the entry's date. Programs read it as `tx.clockMs`, and no rule goes by it. Earlier than the date, and by no more than the bindings of the topics it writes allow (`config.clockBehindMs`, else `CLOCK_BEHIND`). A topic whose binding says nothing of it is given the date | with commands |
+| `under`, `list/0` …, `also`, `closed`, `root`, `out`, `seen`, `came`, `signs`, `place/0` …, `agree/0` … | section 11 | votes |
 
 **Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without
 `approved` is refused there with `ENTRY_NEEDS_APPROVAL:<topic>`, at its place, before the program runs and without a fee. The part comes from the app that holds the author's key, after
@@ -170,6 +171,9 @@ log, in a link, to whoever takes it over). An answer leaves out a vote's signatu
 (`votesTogether`). A vote with a `root` keeps its own, since a checkpoint shows it alone. Whoever needs the signature of one vote, to prove a lie to
 somebody who has nothing else, asks the service for that vote by name (`entriesNamed`) and gets it whole.
 
+- **A vote on the authority can stand for votes on other domains** (`signs`), sealed ones too, whose `after` only their readers see. A device that votes on several domains at once
+  so makes one signature, and everybody checks one. Such a vote comes from the service without one of its own, and with it at a start the vote on the authority that names it. A
+  vote with a `root` is always signed itself.
 - **One without either isn't none, it is not there yet.** It counts as soon as such a later one arrives, or a right signature of its own. So the rule is
   the same for everybody, whatever came first.
 - **The later entry only has to be signed.** It may be refused, late or withdrawn itself, or what counts would depend on its outcome.
@@ -446,7 +450,7 @@ two. Hashing the parts takes about 15 short hashes for an entry with one part.
 ## 11. Votes
 
 A vote is an entry in the reserved domain `votes/<domain>`, which is chained. Its record follows from the decided domain's, with the same readers and the
-same group. The vote before it is in `after`, and its clock is its date (section 6). A vote is only ever about its own domain. It is signed alone and not
+same group. The vote before it is in `after`, and its clock is its date (section 6). A vote is only ever about its own domain, besides that one on the authority can lend others its signature (`signs`). It is signed alone and not
 together with others, so that a shown one stays small.
 
 | Part | Says |
@@ -456,8 +460,10 @@ together with others, so that a shown one stays small.
 | `also` = [vote, …] | The voter lists what those votes list, by their ids, ascending, each once and at least one |
 | `closed` = T | The voter has listed everything dated up to and including T that it ever will |
 | `root` = F, A, R, P | The domain's root R at the cut F, under the authority as of A. P is the hash of what the signer made of that state for who waits for it (a picture of the page, as it is stored), or `null`. With F = `null` an early one, see below; it has no P |
+| `out` = [device, …], place | Only beside a `root` with a cut, in the word of one of the owner's proofs ([SHOWN.md](SHOWN.md) §1): the devices it puts out, by their ids, ascending, each once, 1 to 1,024; and the device that takes the place of the one among them that signs, or `null` |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
 | `came` = `from`, group, after, through, digest | What came in among the topics of the voter's group, see below. `from` is the start of the segment of voters, and the groups of a segment count from 0 |
+| `signs` = [copy, …] | Other votes of this voter that this one's signature stands for too, by their copies: ascending, each once, 1 to 256. Only in a vote on the authority, whose votes everybody reads |
 | `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
 | `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, and what it is about |
 
@@ -466,7 +472,7 @@ with none of them.
 Otherwise everything after it would wait for good. (`packages/kernel/src/vote.ts`)
 
 **One signature stands for a voter's whole chain,** as for all entries (section 3): a vote counts if it is signed, or if a later signed one of the same
-voter names it by `after`. Two votes after the same one prove a lie once each branch has a signed vote. Somebody else's vote never stands for one, also not
+voter names it by `after`, or one on the authority by `signs`. Two votes after the same one prove a lie once each branch has a signed vote. Somebody else's vote never stands for one, also not
 by `also`. Whoever passes on votes without their signatures sends the signed one along (section 3).
 
 **`under`, the step a vote is given under.** A step changes who decides in the log or orders it. Steps count from 1, and each names the one before it.
@@ -481,17 +487,10 @@ This part goes for the whole vote:
   from 4 to 3, and that is no lie.
 - `list/n`, `also` and `closed` mean the same under every step.
 - **`null` has to stand there before the first step.** Somebody who is shown only one part of a vote can't tell that another one is missing.
-- **Two questions are answered by whom the step itself names, whatever the time.** They have `from` = 0 and the step's hash as `after`, and no other question has 0 there:
-  - *The closing that everything under this step goes on from:* topic `null`. The answer is its digest, with its S and T (zeros where there is none yet, and both are the last ms before the first segment). The
-    voters of the step alone settle it, before they vote on anything else, and their first segment begins right after T. From then on votes under the step before count only for what this
-    closing has in. Otherwise some that come later, or are made later with a stolen key, would make two devices disagree.
-    A place that had enough votes under the step before, but in no closing yet, is to come again: so the new voters first ask everybody for such votes, and
-    give their first word there to that entry. If nobody shows them in time and another entry excludes it, it falls away, and devices that held it as final go back.
-    *The latest closing goes by its step first and by its time second.* One under an earlier step of the same chain, or else the answer agreed on under that step, beats every closing
-    under the steps before it. Whoever checks a proposal says no to one that has been left out like that, or a later step would bring it back.
-  - *The next step, where several parties decide:* topic `steps` in the domain of the authority, where programs have no topics. The answer is the hash of the new step. Before the
-    first one `under` is `null` and `after` is zeros.
-- **On these two nobody gives a first word,** and a `place/n` is malformed. A party votes only for what its person has agreed to, and people can agree later. If two parties had named one step
+- **What the log's next step is, where several parties decide, is answered by whom the last step names, whatever the time.** The topic is `steps` in the domain of the authority,
+  where programs have no topics, `from` is 0 and `after` the step's hash. No other question has 0 there. The answer is the hash of the new step. Before the first one `under` is `null`
+  and `after` is zeros.
+- **On that nobody gives a first word,** and a `place/n` is malformed. A party votes only for what its person has agreed to, and people can agree later. If two parties had named one step
   and two another, they would all stay bound to it. So a proposal names no votes there, `[]`, and does so nowhere else.
 
 **`list/n`:** the date has to stand there, since a listing already counts when the entry itself is still missing. As a part of its own it can be shown
@@ -669,6 +668,7 @@ enters it in the authority first.
 | `open_join` | |
 | `domain_guest_limits` | `domain`, `limits?` (*none*: unset) |
 | `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
+| `issuers` | `issuers` (up to 8 whole keys), `outFrom?` (a time) |
 | `hosts` | `hosts?`: 1 to 8 of [address, `"all"`, key] or [address, `"content"`], one of them with `"all"` (*none*: only the host it was opened at) |
 | `ban` | `who`, `banned` |
 | `remove_person` | `account`, or `seat` [source, number]: somebody who came in by their seat in another log |
@@ -701,8 +701,10 @@ enters it in the authority first.
 | `branch_policy` | `branch`, `policy?` (*none*: it goes) |
 | `admission_mode`, `approval_scope`, `default_role` | one field each: `mode`, `scope`, `role?` (*none*: unset) |
 | `approve_join` | `key`, `role?` |
-| `propose` | `nonce`, `until`, `statements` |
-| `endorse`, `withdraw_proposal` | `proposal` |
+| `propose` | `nonce`, `until`, `statements`, `fallback?` (`true`) |
+| `voice` | `proposal`, `says`: `"yes"`, `"no"`, `"abstain"` or { `for`: a voter's name } |
+| `carry_out`, `withdraw_proposal` | `proposal` |
+| `outcome` | `proposal`. The entry shows the row `outcome` of `decision/<vote>` in the domain of the votes |
 | `recovery_request` | `wrapKey`, `commitments` (16), `label?`, `attestation?` |
 | `recovery_number` | `device`, `guardian`, `value` |
 | `recovery_share` | `key`, `share` |

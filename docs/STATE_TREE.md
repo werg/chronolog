@@ -48,10 +48,13 @@ to one member shows no other. A string or byte value over 4 KB is a list of 4 KB
 late, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
 ones would have two roots.
 
-- An item is a small map: the entry's id, who signed it, and the outcome of each part: topic, command, input, and the answer or why it was refused. So one field can be shown
-  without the others. A list finds an item by its number, so whoever shows an outcome must know its place.
-- Whoever goes on with the list needs only its right edge, one digest a level. The state holds that beside the list's root, 100 to 300 bytes, and not the items. Payer and payee
+- An item is the root of a small map: `id`, the entry's, and `parts`, what came of each of its commands: `answer`, or `refused` with why, or `unfinished`. So one field can be shown
+  without the others. Who signed the entry, its topics, commands and input aren't said again: the id stands for them, and [the entry's own parts](ENTRY_FORMAT.md) show each of
+  them under it. A list finds an item by its number, so whoever shows an outcome must know its place.
+- Whoever goes on with the list needs only its right edge, one digest a level. The state holds that beside the list's root, 100 to 700 bytes, and not the items. Payer and payee
   keep the path of their own entry; whoever has the entries can make any path.
+- In a private domain a key made of the entry's own seed hides the places of an item, and not the group's key. So the list is the same on a device that folded an entry when it
+  came as on one that folds it years and many keys later.
 - A path stays good under later closed roots only in a domain without `withdraw`. A path from an early root is good for that root alone, because an entry with an earlier date
   moves all items behind it.
 
@@ -248,7 +251,9 @@ parts begin. It has the *keys* of its entries, not only their hashes, or nobody 
   - **A new key changes no copy.** What stood in the state when it came keeps the copies made with the key before, or gets them now if this device never made them. Only what comes after is
     sealed with the new one. Whoever is admitted later is sent the keys of all epochs, and opens them all.
   - **The service never hears what a content is called.** It is asked for copies by their own hash. Nobody asks it whether it has something either, since that would tell it which known files
-    are in there. What the state or a sealed copy says lies in the clear is asked for as it is.
+    are in there. It is asked by name only for what it knows anyway: what the state or a sealed copy says lies in the clear, what stands in the clear part of an entry, in the authority or in the state of a public
+    domain, and all that such content names (`PrivateContent.askable`). A query in a public domain that is told the name of something private ends with `CONTENT_PRIVATE`. A device that doesn't know where something lies looks for its copy, then asks linked devices that read the domain, and then says
+    `CONTENT_MISSING`. An entry that needs it waits, and goes on when the content comes. A call to the service takes a `PublicName`, so a plain string doesn't compile.
 - **A state leads to all content it needs.** A device that starts from a checkpoint, a host that copies the log and a service that drops what nobody needs all go by what a state's values name,
   and nobody looks into the pages of a database for that. So a program that keeps references in tables also keeps them in a *content map*: by `<hash>/<table>`, how many times it is
   named there. The state names the map as `{ profile: 'chronolog-content-map/v1', hash }`. A device finds one content in it with a few nodes, however many there are. Up to 32 contents that
@@ -257,6 +262,28 @@ parts begin. It has the *keys* of its entries, not only their hashes, or nobody 
   still needs something of it takes the newer one instead, as it does when it was away longer than the history is kept.
 - **On a device** the parts lie under `state-parts/`, apart from what a session reads when it opens. A part is written before the record that names its state. When as much was written as the
   states still named take up, what nobody names goes.
+
+### Content you bring into a private domain
+
+```js
+const pkg = await putPackageDag(app.cas, { runtime: 'wasi-proc-v3', files, wasm, tool }, 'private')
+await app.submit({ updates: [{ topic: 'os/dev', command: 'installPackage', input: { name, ref: pkg.ref } }], content: [pkg.hash] })
+await app.session.bindTopic({ domain, topic, module: casRef(await app.cas.put(source, [], 'private')) })
+```
+
+- **Name it by its own hash.** The programs of all members do too. In the clear part of the write, and in the binding, stands the name of its sealed copy.
+- **What is private on this device is sealed,** with all below it. What it has as public only stays open, under its own hash. If it has something as both, it is sealed.
+- **The copies go out with the write.** They are stored first. So a device that is closed before it sent them sends both when it is opened again, and until then nobody else sees anything of it.
+- **Each device that folds the write loads and opens all of the copy** before a program reads it. Then a copy that is broken somewhere says the same everywhere: it is content that the write didn't
+  declare. A device that starts from a checkpoint loads what it needs.
+- **What is refused at once:** private content in a write or a binding of a public domain (`CONTENT_UNAVAILABLE`), and in an `initialState`, which stands in the clear; public content that has something
+  private below it, in any domain (`CONTENT_UNAVAILABLE`, with the name of the private one); a `bind` handed to `submitAuthority` with the plain name of private content (`CONTENT_PRIVATE`:
+  `bindTopic` puts in the name of the sealed copy); a root that isn't on this device, or lacks something below it (`CONTENT_MISSING`). Nothing is recorded then.
+- **It takes the group's key.** Until a new device has it, a write or a binding that names private content fails there, and nothing waits for the key.
+- **Members store such content twice,** the sealed copy and what they opened.
+- **The service sees** how many copies there are, how large each is and which one leads to which, that this write or binding brought them, and from the epoch's name which key sealed them.
+- **A checkpoint names a private program by its copies,** as the binding does. So a new device gets them with the service's first answer, like a program in the clear.
+- `session.bindings()` gives a program back under its own hash, once the device has opened it. Its `programHash` is made from the names that stand in the log.
 
 **A device starts from a state of its own fold.** It keeps one every 64 settled entries, at least 32 of them back, with what became of each entry before it. Opened again, it reads the
 entries that follow. What lies before stays in its store, and is read when somebody asks for the past. Opening costs the same with 20 and with 800 entries (docs/PERFORMANCE.md).

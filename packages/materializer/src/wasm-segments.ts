@@ -1,5 +1,5 @@
 import { skipValType } from './wasm-compile-budget.js'
-import { WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
+import { WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 
 /** What a module is instantiated with, as far as its segments need it. */
 export interface SegmentHost {

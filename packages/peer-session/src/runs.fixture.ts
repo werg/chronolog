@@ -1,5 +1,5 @@
 /** A log whose programs run WASM modules that write files into its repository and its drive. */
-import { bytesToBase64, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, utf8 } from '@chronolog/canonical'
 import { compileWasmContinuation, putWasiProcV3Descriptor, putWasmContinuationProgram, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { casRef, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, putBlobDag, sha1Hex } from '@chronolog/records'
 import { expect, onTestFinished } from 'vitest'
@@ -94,13 +94,13 @@ export default {
 
 /**
  * A private domain with a repository and programs that write files into it. `drive`: also with a drive, and a process that stays (`EDITOR`). `more`: other
- * topics of its own, for the test to bind. `open`: the domain is public.
+ * topics of its own, for the test to bind. `open`: the domain is public. `beside`: topics of a public domain `open` beside it.
  */
-export async function page(derive: OpenLogApplicationOptions['derive'], programs: readonly Uint8Array[] = [writes('/src/new', 'a new file')], drive = false, { more = [], open: isPublic = false }: { readonly more?: readonly string[]; readonly open?: boolean } = {}) {
+export async function page(derive: OpenLogApplicationOptions['derive'], programs: readonly Uint8Array[] = [writes('/src/new', 'a new file')], drive = false, { more = [], beside = [], open: isPublic = false }: { readonly more?: readonly string[]; readonly beside?: readonly string[]; readonly open?: boolean } = {}) {
   const clock = { t: Date.now() }, host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t }), owner = createLogIdentity(), member = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { quietMs: 50, intervalMs: 0 }),
-    domains: [{ domain: 'os', ...(isPublic ? {} : { privacy: { content: { group: GROUP } } }), isDefaultDomain: true, topics: ['source', 'tool', ...drive ? ['vfs', 'proc', 'db'] : [], ...more] }], initialGroups: [groupEpoch(GROUP, KEYS[0]!)],
+    domains: [{ domain: 'os', ...(isPublic ? {} : { privacy: { content: { group: GROUP } } }), isDefaultDomain: true, topics: ['source', 'tool', ...drive ? ['vfs', 'proc', 'db'] : [], ...more] }, ...beside.length > 0 ? [{ domain: 'open', topics: beside }] : []], initialGroups: [groupEpoch(GROUP, KEYS[0]!)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', accountId: 'member' })
   const open = async (identity: LogPrincipalIdentity, epochs = 1, own = derive, checkpoints: OpenLogApplicationOptions['checkpoints'] = {}, from: OpenLogApplicationOptions['host'] = host) => {
@@ -165,4 +165,19 @@ export async function push(app: LogApplicationSession, name: string, text: strin
 export const caught = async (app: LogApplicationSession) => {
   let timer: ReturnType<typeof setTimeout> | undefined
   await Promise.race([app.caughtUp(), new Promise((_, fail) => { timer = setTimeout(() => { fail(new Error('not caught up: ' + JSON.stringify([...app.session.interruptedFolds.values()]).slice(0, 1500))) }, 5_000) })]).finally(() => { clearTimeout(timer) })
+}
+
+/** `host`, and all that somebody tells it. */
+export function watched(host: LogService) {
+  const said: string[] = []
+  const words = (value: unknown): void => {
+    if (value instanceof Uint8Array) said.push(Buffer.from(value).toString('latin1'), bytesToHex(value))
+    else if (typeof value === 'string') said.push(value)
+    else if (value !== null && typeof value === 'object') { for (const [key, item] of Object.entries(value)) { said.push(key); words(item) } }
+  }
+  const own = new Proxy(host, { get: (of, name) => {
+    const call = Reflect.get(of, name, of) as unknown
+    return typeof call !== 'function' ? call : (...args: unknown[]) => { words(args); return (call as (...args: unknown[]) => unknown).apply(of, args) }
+  } })
+  return { host: own, said }
 }

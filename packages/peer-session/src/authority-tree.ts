@@ -17,8 +17,7 @@ import type { ShownRight } from '@chronolog/state-tree/rights'
 import { registerRowChanges, registerRowPath } from './authority-index.js'
 import type { AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
 import { keysChanged } from './layered-map.js'
-import { principalOfSubject } from './authority-values.js'
-import { seatDevices, type AuthorityRegisters } from './datalog-authority.js'
+import { seatDevices, withheldFrom, type AuthorityRegisters } from './datalog-authority.js'
 
 /** Registers that stand in the tree in a form of their own. */
 const SHAPED: ReadonlySet<string> = new Set(['seats', 'audiences'])
@@ -56,10 +55,10 @@ function unnamed(seat: SeatRegister, bits: ReadonlyMap<number, number>, k: numbe
 
 const seated = (registers: AuthorityRegisters, who: string, seat: SeatRegister): Seated =>
   ({ fact: seat.fact, seat: seat.seat, devices: seatDevices(registers, who).map(d => inSlot(registers, d)), cohorts: seat.cohorts })
-/** What stands in a device's slot: its key's id, or what says that it is here on a sign-in's word alone. */
+/** What stands in a device's slot: its key's id, or what says that nothing but a host's word stands behind it (`withheldFrom`). */
 function inSlot(registers: AuthorityRegisters, device: string): Uint8Array {
   const id = hexToBytes(device.slice(4))
-  return registers.settledJoins.get(principalOfSubject(device)) === false ? onSignIn(id) : id
+  return withheldFrom(registers, device) !== null ? onSignIn(id) : id
 }
 
 /** The records of these people in list `k`. The later lists serve only proofs without a name: their other half is a seat with no slot taken. */
@@ -153,8 +152,19 @@ export class AuthorityTree {
 
   /** The same without the proof, for whoever shows many seats with one (`seat-news.ts`). */
   seat(audience: string, person: string, device: string, at: number): Omit<ShownRight, 'proof'> | null {
-    const cohort = this.#leads(audience, person, at), seat = this.registers.seats.get(person)
-    if (cohort === null || seat === undefined) return null
+    const cohort = this.#leads(audience, person, at)
+    return cohort === null ? null : this.#open(person, device, cohort)
+  }
+
+  /** That this key has this seat, by whichever of its person's cohorts lasts longest: for whoever doesn't ask what they may do. */
+  sits(person: string, device: string): Omit<ShownRight, 'proof'> | null {
+    const last = this.registers.seats.get(person)?.cohorts.toSorted((a, b) => b[1] - a[1] || a[0] - b[0])[0]
+    return last === undefined ? null : this.#open(person, device, last[0])
+  }
+
+  #open(person: string, device: string, cohort: number): Omit<ShownRight, 'proof'> | null {
+    const seat = this.registers.seats.get(person)
+    if (seat === undefined) return null
     const slots = showSeat(seated(this.registers, person, seat), inSlot(this.registers, device), cohort)
     return slots === null ? null : { seat: seat.seat, cohort, until: seat.cohorts.find(c => c[0] === cohort)![1], slots }
   }

@@ -136,6 +136,10 @@ fn change(v: &Value) -> Change {
             list: v["list"].as_str().unwrap().into(),
             settings: settings(&v["settings"]),
         }
+    } else if has("goesOn") {
+        Change::GoesOn(by_name(&v["goesOn"], |end| {
+            (n(&end[0]), ids(&end[1]).into_iter().collect())
+        }))
     } else {
         Change::Orders(by_name(&v["orders"], |o| o.as_str().unwrap().into()))
     }
@@ -246,6 +250,7 @@ fn makes_the_same_of_random_chains_and_refuses_the_same() {
             let place = format!("chain {c}, fact {i}: {}", f["say"]);
             match out {
                 Ok(Outcome::Waits) => assert_eq!(f["out"], "waits", "{place}"),
+                Ok(Outcome::Confirmed) => assert_eq!(f["out"], "confirmed", "{place}"),
                 Ok(Outcome::Stopped) => assert_eq!(f["out"], "stopped", "{place}"),
                 Ok(Outcome::Step(step)) => {
                     assert_eq!(f["out"].get("step").map(of), Some(step.hash), "{place}")

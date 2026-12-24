@@ -2,13 +2,14 @@
  * What a session does for an entry that somebody approves (`log-approver.ts`), and for the rule that asks for it (docs/APPROVALS.md).
  * A file of its own: most pages never load it.
  */
-import { bytesToHex, hexToBytes, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
-import { draftParts, encodeEntry, readEntry, type EntryDraft } from '@chronolog/kernel'
+import { bytesToHex, hexToBytes, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
+import { draftParts, encodeEntry, readEntry, type EntryDraft, type RootVote } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import type { ApprovalObject } from './approval.js'
 import { writeStatement } from './authority-relations.js'
-import { admitKeyringAs, approversOf, AUTHORITY_DOMAIN, said, type ApprovalRule, type AuthorityAssertion, type AuthoredEntry, type AuthorityRegisters } from './datalog-authority.js'
+import { admitKeyringAs, approversOf, AUTHORITY_DOMAIN, displayNameKey, said, type ApprovalRule, type AuthorityAssertion, type AuthoredEntry, type AuthorityRegisters } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
+import { votesDomain } from './entry-log.js'
 import { alsoApproved, sealApproved, signsAlso, type ApprovedSigner, type Approver } from './log-approver.js'
 import { declarations, type LogSessionAuthoringAccess } from './log-session-authoring.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
@@ -24,13 +25,35 @@ export function withDevice(approver: Approver, regs: Pick<AuthorityRegisters, 'a
   return (regs?.approval?.need ?? 1) === 1 || approver.also !== undefined || !(device.id in regs!.signers.devices) ? approver : alsoApproved(approver, signsAlso(device))
 }
 
+interface Asks { readonly logId: string; readonly creator: PrincipalId; readonly approver: Approver }
+
+/** Ask for an entry that says `draft`: whose key it is, and the entry once it has a date. `more`: another is asked for at once. */
+async function askFor({ logId: log, creator, approver }: Asks, domain: string, says: EntryDraft, more = false): Promise<{ readonly by: PrincipalId; readonly write: (at: number) => Promise<AuthoredEntry> }> {
+  const draft = { ...says, request: { id: bytesToHex(random()) } }, signer = await approver.ask({ log, creator, domain, draft, ...(more ? { more } : {}) })
+  const along = approver.also === undefined ? [] : [approver.also]
+  return { by: bytesToHex(principalIdSync(signer.publicKey)) as PrincipalId, async write(at) {
+    const seed = random(), open = { head: { log: hexToBytes(log), domain, by: principalIdSync(signer.publicKey), at }, seed, parts: draftParts({ ...draft, along: along.map(key => principalIdSync(key)), approved: { from: signer.askedFrom } }, seed) }
+    const entry = { ...open, seal: await sealApproved(signer, open) }
+    return { entry: encodeEntry(entry), keys: [signer.publicKey, ...along].map(key => [KEY_SCHEME, key] as const), said: readEntry(entry) }
+  } }
+}
+
 /** An entry of the log's authority (`createAuthorityEntry`), said and dated once `approver` agreed, and signed by them. */
-export async function createApprovedAuthorityEntry(params: { readonly logId: string; readonly creator: PrincipalId; readonly approver: Approver; readonly now: () => number; readonly assertions: readonly AuthorityAssertion[] }): Promise<AuthoredEntry> {
-  const { logId: log, creator, approver, now, assertions } = params, says = { request: { id: bytesToHex(random()) }, says: assertions.map(said) }
-  const signer = await approver.ask({ log, creator, domain: AUTHORITY_DOMAIN, draft: says }), along = approver.also === undefined ? [] : [approver.also], seed = random()
-  const open = { head: { log: hexToBytes(log), domain: AUTHORITY_DOMAIN, by: principalIdSync(signer.publicKey), at: now() }, seed, parts: draftParts({ ...says, along: along.map(key => principalIdSync(key)), approved: { from: signer.askedFrom } }, seed) }
-  const entry = { ...open, seal: await sealApproved(signer, open) }
-  return { entry: encodeEntry(entry), keys: [signer.publicKey, ...along].map(key => [KEY_SCHEME, key] as const), said: readEntry(entry) }
+export async function createApprovedAuthorityEntry({ now, assertions, ...asks }: Asks & { readonly now: () => number; readonly assertions: readonly AuthorityAssertion[] }): Promise<AuthoredEntry> {
+  return (await askFor(asks, AUTHORITY_DOMAIN, { says: assertions.map(said) })).write(now())
+}
+
+/**
+ * What puts a device out by a passkey in the window (`LogApplicationSession.removeDevice`): the passkey's vote for the authority as it is now, and what it says of who
+ * signs. One yes is for both, so both are asked for before either is signed. `by`: whose vote it has to be.
+ */
+export async function askForRemoval(asks: Asks, vote: { readonly says: RootVote; readonly by: PrincipalId } | null, says: readonly AuthorityAssertion[]): Promise<{ readonly vote?: (at: number) => Promise<AuthoredEntry>; readonly fact?: (at: number) => Promise<AuthoredEntry> }> {
+  const [voted, fact] = await Promise.all([
+    vote === null ? undefined : askFor(asks, votesDomain(AUTHORITY_DOMAIN), { vote: vote.says }, says.length > 0),
+    says.length === 0 ? undefined : askFor(asks, AUTHORITY_DOMAIN, { says: says.map(said) }),
+  ])
+  if (voted !== undefined && voted.by !== vote!.by) throw Object.assign(new Error('APPROVAL_OTHER_PASSKEY: this passkey is not the one named among those who sign for the log'), { code: 'APPROVAL_OTHER_PASSKEY' })
+  return { ...(voted === undefined ? {} : { vote: voted.write }), ...(fact === undefined ? {} : { fact: fact.write }) }
 }
 
 /** Ask `asked` for an entry that says `says`. `draft`: what to write now, just as it was asked. */
@@ -59,6 +82,10 @@ export async function approvalObjectOf(session: LogSession, what: ApprovalObject
   if ('module' in what) return session.readContentRange(what.module, 0, Number.MAX_SAFE_INTEGER)
   if ('entry' in what) return session.heldEntries(AUTHORITY_DOMAIN)?.find(e => e.said.id === what.entry)?.entry ?? null
   const registers = session.authority?.latest().registers
+  if ('name' in what) {
+    const name = registers?.displayNames.get(displayNameKey(what.name, registers.accounts.get(what.name as PrincipalId))) ?? registers?.joinRequests.get(what.name as PrincipalId)?.displayName
+    return name === undefined ? null : utf8(name)
+  }
   if ('program' in what) {
     const bound = [...registers?.bindings.values() ?? []].find(b => b.programHash === what.program)
     return bound === undefined ? null : programBytes(bound)

@@ -15,6 +15,8 @@ export type ReducerCapability =
   | 'publisher'
   | 'member'
   | 'guardian'
+  /** More than a sign-in says that the device is its person's. */
+  | 'confirmed'
   | 'agent'
   | `scope:${string}`
   /** A capability the log declares (`capability`), such as `escrow.arbiter`. */
@@ -34,7 +36,15 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly from?: { readonly topic: string; readonly program: string; readonly opId: string }
   readonly factId?: string
   readonly author: string
+  /** The date of the entry this belongs to. Deadlines, order and every other rule go by it. */
   readonly authorTimestampMs: number
+  /**
+   * What the author's clock said when this ran for them: the date, or earlier where the topic's binding allows it (`config.clockBehindMs`), since a long run
+   * is dated when it goes out. For what a person or a program reads as the time of day, and never for a rule: the author picks it.
+   */
+  readonly clockMs: number
+  /** The fuel this command may spend here, the same on every device. Past it the whole entry is refused. */
+  readonly factFuel: number
   readonly operationId: string
   readonly payload: TPayload
   readonly logId?: string
@@ -70,6 +80,24 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
    * counts. The program says what of its topic that is, and refuses it where this is false.
    */
   readonly approved?: boolean
+  /**
+   * Present in the domain where voices on the log's own proposals stand (`QuorumConfig.votes`), in topics that name an open vote in their second part
+   * (`decision/<vote>`, `voices/<vote>/…`).
+   */
+  readonly ballot?: ReducerBallot
+}
+
+export interface ReducerBallot {
+  readonly vote: string
+  /** What is proposed, by the names of its relations. */
+  readonly kinds: readonly string[]
+  readonly openedMs: number
+  /** After this nobody can go on with it. */
+  readonly expiresMs: number
+  /** How many could vote when it was proposed. */
+  readonly people: number
+  /** The author's name as a voter, the same on all of a person's devices, or null: they have no voice here. It says nothing about who they are, and programs go by nothing else. */
+  readonly voter: string | null
 }
 
 export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonValue> {
@@ -93,6 +121,14 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   authorLastOpTime(author: string): number | null
   /** The id of what this command sets off: made of its entry's id, its place there and `slot`. */
   effectId(slot: string): string
+  /**
+   * Whether this entry's date is before `timeMs`. Every rule with a time limit asks this and never compares `tx.authorTimestampMs` itself: anybody can date an entry
+   * back, so a limit holds only because the voters close the domain past it, and they do that for the times asked here. A time in the command's own input becomes a deadline by
+   * asking. One from the state has to be one already (`DEADLINE_NOT_SET` otherwise).
+   */
+  before(timeMs: number): boolean
+  /** Makes `timeMs`, which the program worked out, a deadline of this topic, and gives it back: `state.until = ctx.deadline(tx.authorTimestampMs + 86_400_000)`. */
+  deadline(timeMs: number): number
   /**
    * What this topic's newest commands returned as their `result`, oldest first. For a query an
    * application asks; null in a command and in a query a program asks: no write depends on results.
@@ -122,6 +158,8 @@ export type ReducerOutcome<TState extends ReducerJsonValue = ReducerJsonValue> =
       /** What the command answers; the topic keeps the newest (`config.results` of them). */
       readonly result?: ReducerJsonValue
       readonly events?: readonly ReducerEvent[]
+      /** Times to come that are deadlines of this topic from now on, as with `ctx.deadline`: for a program that can't call that. */
+      readonly deadline?: number | readonly number[]
       /** Commands for other topics of the domain, which get them right after this one, or the whole write is refused. */
       readonly applies?: readonly { readonly topic: string; readonly commands: readonly { readonly command: string; readonly arguments: ReducerJsonValue }[] }[]
     }

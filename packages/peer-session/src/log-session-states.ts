@@ -1,13 +1,16 @@
 /** The states of a session's domains as trees (domain-tree.ts), where their parts are kept (kept-parts.ts), and how the keys of private ones are found. */
-import { FoldInterruptedError, TopicPage, type DomainRows, type SharedMap } from '@chronolog/kernel'
+import { FoldInterruptedError, TopicPage, type DomainRows, type FactLabel, type LogEntry, type SharedMap } from '@chronolog/kernel'
 import type { BatchKey } from '@chronolog/materializer/batch-program'
 import { contentResourceHashes, MemoryBytesStore, sealedContentIds, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import { Tree } from '@chronolog/state-tree'
 import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateRef, type TopicStore } from './domain-tree.js'
+import type { BindRegister } from './datalog-authority.js'
 import type { LogRows } from './log-rows.js'
 import { KeptParts } from './kept-parts.js'
 import { ContentPlaces } from './log-sealed-content.js'
+import type { ContentAnswer } from './log-service-runtime.js'
 import type { Copies, PrivateContent } from './private-content.js'
+import { publicNames, type PublicName } from './public-name.js'
 import type { TopicNodes } from './topic-nodes.js'
 
 /** Where the content is that states name. */
@@ -17,10 +20,22 @@ export interface ContentAccess {
   /** Whether the service gives this to anyone, as far as this device knows. */
   hostHolds(hash: string): boolean
   fetchContent(hashes: readonly string[]): Promise<unknown>
+  /** All entries that this device has, by domain. */
+  entries(): Iterable<readonly [string, ReadonlyMap<string, LogEntry>]>
+  /** Under which label a domain's entries lie. */
+  labelOf(domain: string): FactLabel | undefined
+  /** What is bound, as the log says it: in a private domain with the names of the sealed copies. */
+  bindings(): readonly BindRegister[]
+  /** The states of the public domains, by topic. */
+  openStates(): Iterable<ReadonlyMap<string, unknown>>
+  /** Fetches nodes into `cas` that are called so in the clear, such as sealed copies: with `links` also all that they link. */
+  fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<unknown>
 }
 
 export interface DomainStatesAccess extends ContentAccess {
   logId(): string
+  /** All domains of the log, as far as this device knows. */
+  domains(): Iterable<string>
   /** Where the device keeps this domain's parts; none for a session without a store. */
   keptParts(domain: string): KeptParts | undefined
   /** The number of the epoch of the group that reads `domain`, by the authority as of a time; null for a public one. */
@@ -68,9 +83,18 @@ export class DomainStates {
     return parts
   }
 
+  /** Those of the parts with these hashes that are on this device. A private domain's may also have come with a write, among the content that anyone may have. */
+  async here(domain: string, hashes: readonly string[]): Promise<readonly (CasNode | null)[]> {
+    const kept = await this.parts(domain).read(hashes), cas = this.#at.epochs(domain) === null ? undefined : this.#at.cas()
+    if (cas === undefined || !kept.includes(null)) return kept
+    const others = await cas.getMany(hashes.filter((_, i) => kept[i] === null), 'public')
+    let at = 0
+    return kept.map(node => node ?? others[at++]!)
+  }
+
   /** The parts with these hashes, from here or from elsewhere. */
   async nodes(domain: string, hashes: readonly string[]): Promise<readonly CasNode[]> {
-    const parts = this.parts(domain), here = await parts.read(hashes)
+    const parts = this.parts(domain), here = await this.here(domain, hashes)
     const lacking = [...new Set(hashes.filter((_, i) => here[i] === null))]
     if (lacking.length === 0) return here as readonly CasNode[]
     const fetched = new Map((await this.#at.fetchNodes(lacking)).map((node, i) => [lacking[i]!, node]))
@@ -90,7 +114,7 @@ export class DomainStates {
       })
       const keys = isPublic ? undefined : { of: (epoch: number) => this.key(domain, epoch), named: (epoch: string) => this.keyNamed(domain, epoch) }
       // Whatever comes next needs it
-      if (!isPublic) this.#content().catch(() => { /* Whoever needs it asks again */ })
+      if (!isPublic) this.content().catch(() => { /* Whoever needs it asks again */ })
     }
     return shared
   }
@@ -252,7 +276,7 @@ export class DomainStates {
       if (this.#at.epochKey(domain, epoch) === undefined) continue
       const { places, nodes } = await this.sealContent(domain, this.key(domain, epoch), names.filter((_, i) => own[i] !== null))
       this.parts(domain).put(nodes)
-      this.places(domain).tell(places)
+      this.places(domain).tell(places, nodes.map(node => node.hash))
     }
     this.#older.delete(domain)
   }
@@ -261,23 +285,34 @@ export class DomainStates {
   places(domain: string): ContentPlaces { return this.#shared(domain).places }
 
   /** Loaded with the first private domain. */
-  #content(): Promise<PrivateContent> {
+  content(): Promise<PrivateContent> {
     this.#contentLoaded ??= import('./private-content.js').then(({ PrivateContent }) => new PrivateContent(this, this.#at))
     this.#contentLoaded.catch(() => { this.#contentLoaded = null })
     return this.#contentLoaded
   }
   #contentLoaded: Promise<PrivateContent> | null = null
-  privateDomains(): readonly string[] { return [...this.#topics.keys()].filter(domain => this.#at.epochs(domain) !== null) }
+  privateDomains(): readonly string[] { return [...this.#at.domains()].filter(domain => this.#at.epochs(domain) !== null) }
 
   async sealContent(domain: string, key: StateKey, hashes: readonly string[]): Promise<Copies>
   /** Null if that takes copies of more than `most` bytes. */
   async sealContent(domain: string, key: StateKey, hashes: readonly string[], most: number): Promise<Copies | null>
-  async sealContent(domain: string, key: StateKey, hashes: readonly string[], most = Infinity): Promise<Copies | null> { return (await this.#content()).seal(domain, key, hashes, most) }
-  async openClaimed(...asked: Parameters<PrivateContent['openClaimed']>): Promise<void> { return (await this.#content()).openClaimed(...asked) }
+  async sealContent(domain: string, key: StateKey, hashes: readonly string[], most = Infinity): Promise<Copies | null> { return (await this.content()).seal(domain, key, hashes, most) }
+  async openClaimed(...asked: Parameters<PrivateContent['openClaimed']>): Promise<void> { return (await this.content()).openClaimed(...asked) }
   /** Opens into `cas` what of `hashes` lies sealed, with `links` also all that is below. The answer is what lies in the clear (`PrivateContent.open`). */
   async openInto(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<readonly string[]> {
-    return this.privateDomains().length === 0 ? hashes : (await this.#content()).open(cas, hashes, links)
+    return this.privateDomains().length === 0 ? hashes : (await this.content()).open(cas, hashes, links)
   }
+
+  /** Those of `hashes` that the service may be asked for (`PrivateContent.askable`). In a log without private domains all are. */
+  async askable(hashes: readonly string[]): Promise<readonly PublicName[]> { return hashes.length === 0 || this.privateDomains().length === 0 ? publicNames(hashes) : (await this.content()).askable(hashes) }
+  /** Of `hashes` those that the service may not hear of (`PrivateContent.fetchUnknown`). */
+  async fetchUnknown(...asked: Parameters<PrivateContent['fetchUnknown']>): Promise<void> { return (await this.content()).fetchUnknown(...asked) }
+  /** Asks for those of `hashes` that may be asked for. The others count as absent. */
+  async askNamed(hashes: readonly string[], ask: (names: readonly PublicName[]) => Promise<ContentAnswer>): Promise<ContentAnswer> { return this.privateDomains().length === 0 ? ask(publicNames(hashes)) : (await this.content()).askNamed(hashes, ask) }
+  /** Throws if a read of a public domain asks for what this device knows from a private one alone (`PrivateContent.refuseForeign`). */
+  async refuseForeign(hashes: readonly string[]): Promise<void> { if (this.privateDomains().length > 0) await (await this.content()).refuseForeign(hashes) }
+  /** The service gave nodes that name these. */
+  async heard(names: readonly string[]): Promise<void> { if (names.length > 0 && this.privateDomains().length > 0) (await this.content()).hear(names) }
 
   /** Whether a private state, or what it leads to, says where this lies. */
   knows(hash: string): boolean { return [...this.#topics.values()].some(({ places }) => places.find(hash) !== undefined) }
@@ -305,7 +340,7 @@ export class DomainStates {
         if (lacking !== undefined) throw new Error(`CONTENT_MISSING:${lacking}`, { cause: error })
         // With nothing in between: a copy that no part names yet is one to throw away (`sweep`)
         this.parts(domain).put(nodes)
-        this.places(domain).tell(places)
+        this.places(domain).tell(places, nodes.map(node => node.hash))
       }
     }
   }

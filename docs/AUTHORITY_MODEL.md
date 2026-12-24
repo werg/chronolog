@@ -328,7 +328,7 @@ These stop naming roles in their own fields and become grants:
 | `branch_policy` read lists | Stay, evaluated by the host at delivery (§2.2). `read` grants on `branch:<b>` in a private domain are the way to also hide the content. `hidden` stays a branch display flag. |
 | `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. How much guests may write is a setting of each domain (`domain_guest_limits`: per key, account and all together), counted by the fold ([FINALITY.md](FINALITY.md#guest-limits)). Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
-| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `gated` may also name `@anyone`, `@signed-in`, organizations and `@invite` (below). Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
+| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], need, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `gated` may also name `@anyone`, `@signed-in`, organizations and `@invite` (below). Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group, a list of accounts, or `holders:<cap>`. Each account counts once ([How a proposal is decided](#how-a-proposal-is-decided)). The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
 | keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope, accountId })` lists them; `revokeKeyring` takes one back). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`). Grants and group memberships name a scope's keyrings as `keyring:<scope>`. `keyring:` names no account: an `admit` under a `keyring:<scope>` account is refused (`AUTHORITY_KEYRING_ACCOUNT`), and `enrollKeyring` with an account label throws `KEYRING_SCOPE_REQUIRED`. No log carries the old form (ledger-cr starts a fresh storage revision), so nothing migrates it. |
 
@@ -341,9 +341,7 @@ an account holds what the account holds, and the key becomes a quorum's approver
 A device that is in already and signs in as another account waits like a new one.
 
 **Whose a keyring is.** The log records who enrolled each keyring (`KeyringOwner`): the account the page
-approved for the enrolling device, the device, and when. An account that only the sign-in service gave the
-device does not count (`LogMember.attested`); the keyring is then nobody's until somebody the page approved
-enrolls it again.
+approved for the enrolling device, the device, and when. A device that only signed in enrolls none (§2.15).
 
 **Whether the keyring agreed.** The keyring signs the entry that enrolls it, together with the device (`enrollKeyring`), or publishes its own wrap key.
 Then `KeyringOwner.agreed` is true. Without it an entry only shows that somebody named this key here, which anybody who knows the key could do: whoever holds
@@ -411,7 +409,7 @@ longer time, and whatever gives an open one's role more. Taking something away n
 
 - Whoever signs in with an organization is signed in: what `@signed-in` gets, the organization gets.
 - While a page has a quorum, only a proposal changes or lifts it, whatever it gates. The proposal is
-  judged as its proposer's, so that person holds `govern` or the quorum gates it.
+  judged as its proposer's, so that person holds `govern`, or the quorum gates it or has a notice.
 - A proposal that only lets people in (`approve_join`) needs one among the approvers who agreed who may do
   all of it, at the moment it takes effect. That need not be the proposer. If several may, the one with the lowest id
   is recorded as who let them in, so that every device records the same.
@@ -448,6 +446,7 @@ with an earlier date would otherwise turn a payment round that somebody already 
 - **Who decides about the rules is itself a rule, and waits.** Otherwise two thirds could first make themselves one and then do as they
   like. *A stolen key is the exception that needs none:* its own person removes it at once, and so does the governors' quorum. Its
   account keeps its place, and the number of voices needed is counted from all governors, so nobody gains by removing others.
+- **A step of the signers holds at once** too, for the same reason. How many it takes and how long, only whoever decides changes.
 
 The table says what becomes of each relation. It is the one in the code, where a relation without a row does not compile, and the test
 goes through every row with an act of each kind.
@@ -460,9 +459,10 @@ goes through every row with an act of each kind.
 | `domain_uses` | waits | which interpreters and ways of finality the domain may use |
 | `domain_finality` | waits | who makes the domain final |
 | `signers_ask` | at once | it only asks: it takes another key, or days, to make a step of it |
-| `signers_say` | waits if | it makes the step that changes who closes the domain; otherwise it is one word of several, or the step changes who signs for something else |
+| `signers_say` | at once | a stolen key has to go quickly; how many it takes and how long, only whoever decides about the rules changes |
 | `domain_privacy` | waits | who can read the domain |
 | `approval` | waits if | it guards a topic of the domain, or did; otherwise it guards nothing of the domain |
+| `issuers` | waits | who says which person a device belongs to |
 | `history_retention` | waits | how long anybody can check the past |
 | `authority_rules` | waits | the rules by which rights are derived, and their hooks |
 | `seal` | waits if | it freezes a rule; otherwise it freezes a page |
@@ -487,7 +487,9 @@ goes through every row with an act of each kind.
 | `opens` | at once | carries out the way the finality names: the numbers of those drawn say who votes on what |
 | `redeem` | at once | carries out the invitation, which waited if it had to |
 | `propose` | at once | carries out nothing by itself: what it proposes has rows of its own |
-| `endorse` | at once | carries out nothing by itself: what was proposed has rows of its own |
+| `voice` | at once | carries out nothing by itself: what was proposed has rows of its own |
+| `carry_out` | at once | carries out what was decided, once its notice is over |
+| `outcome` | at once | carries out nothing by itself: it says what came of a vote, and the change waits from then on |
 | `withdraw_proposal` | at once | the rules stay as they are |
 | `admit` | at once | it gives no say: that takes a grant, and a device speaks for an account only once its person let it in |
 | `responsible` | at once | a job has no say over the rules, whoever answers for it |
@@ -521,6 +523,72 @@ goes through every row with an act of each kind.
 | `group_epoch` | at once | an entry counts whatever epoch it is sealed under |
 | `group_pseudonyms` | at once | it decides how authors are shown |
 | `circle` | at once | it decides who can open a cell, and gives no say |
+
+#### How a proposal is decided
+
+A log's `quorum` says who decides and by what rule. Most pages need one line, and nothing more loads for it:
+
+```ts
+await app.setQuorum({ gated: ['govern'], need: 2, approvers: ['acct:ann', 'acct:ben', 'acct:cem'] })
+```
+
+**The rule** is one, wherever the voices stand (`packages/authority/src/deciding.ts`):
+
+- **`need`:** how many say yes. A number, or more than a part: `[2, 3]`. That part is of all who could vote when the proposal was made, or with
+  `of: 'voices'` of those who said yes or no.
+- **`least`:** so many, or this part of all, have to say something, if only `abstain`.
+- **`voteMs`:** how long voices come in, at most 21 days. It is decided then and not before. Without it a proposal has passed once enough say yes.
+- **`kinds`:** other rules for some kinds of change, by the relation: `{ domain_finality: { need: [3, 4] } }`. A proposal has to meet the rule of each kind in it.
+
+A person has one voice, however many devices they have. Only those have one who were here when the proposal was made: a part is taken of them.
+The last word of each counts. `{ for: voter }` gives one's voice to somebody else for this proposal (`app.voterOf(account)` is their name). A
+rule sees voters by a name made of a hash. It says nothing about the person, and no rule may ask.
+
+**`noticeMs`: whoever goes by the rules sees a change before it holds.** A change of the log's rules that has passed waits that long. Then any member carries it out
+(`carryOut`). Up to that moment, also after the notice, another proposal can withdraw it. If something it changes is different by then, it is judged anew against what is
+in force: of two that contradict each other the first one carried out holds. With a notice, nothing but a decision changes the rules, whatever `gated` names, and the decision
+has the `bind` and `govern` that this takes. So a member who holds neither can propose it.
+
+**`votes`: the voices stand in a domain of their own.** At most 64 people decide in the authority itself, since every device loads that at the start. For more, name a domain and bind the
+program that counts there. The rule is then the program's setting:
+
+```ts
+const modules = await seedStandardModules(app.cas)
+await app.bindTopic({ domain: 'votes', module: modules['chronolog/votes'], ...votesBinding({ need: [1, 2], of: 'voices', least: [1, 10], voteMs: 7 * DAY }) })
+await app.setQuorum({ gated: ['govern'], approvers: '@signed-in', votes: 'votes', noticeMs: 14 * DAY, fallback: ['acct:ann', 'acct:ben', 'acct:cem'] })
+```
+
+`propose`, `endorse`, `voice` and `carryOut` are the same for both. Here `carryOut` first has the voices counted, then shows the authority the outcome. An outcome counts only under a root
+that the votes' domain has made final by its own finality, and the authority keeps which root that was. If another final root shows the opposite during the notice, neither holds, and the program
+in force decides again. Such a quorum needs a notice.
+
+**A program of one's own** takes the place of `chronolog/votes` in that domain, for any way to decide. It is bound to `decision/*`, and its config lists the commands that make a vote's topic
+(`instanceCommands`). The host tells it in `tx.ballot` which proposal this is about, of what kinds, since when, how many may vote, and by what name the author votes (`voter`, null for whoever has no voice).
+It writes `outcome` into the state of `decision/<vote>`, once: `passed` or `refused`. It is a program like any other: rebound, or following a release line, under the same checks and laws. In the authority itself only the
+standard rule counts, which is a part of the protocol.
+
+**A way to decide is replaced by the one in force,** with its notice, and never by the word of the new one. That goes for the quorum, its program and the program's settings, the rule for the
+signers' steps (`signers`), and who confirms accounts. So a log can begin with named governors, go on to the votes of all its members, and from there to a rule that they
+write themselves, on one genesis (`log-governance.test.ts`).
+
+**It can't lock itself out by accident.** A quorum is refused (`AUTHORITY_QUORUM_LOCKOUT`) if fewer people than it needs could decide, if its domain has no program or one that can't make the topics, or if those people may
+not write there. The same goes for any change that would leave too few. What remains is that nobody comes, or that the program is wrong. For that there is `fallback`:
+
+- *Who holds it:* the accounts the log lists there, and only the program in force changes the list.
+- *What it can do:* more than two thirds of them can put themselves in the place of the approvers, with the standard rule, and nothing else (`propose(…, { fallback: true })`).
+- *How long it takes:* the notice and 30 days more, and until somebody carries it out the program in force can withdraw it.
+
+**Letting people in.** Where the approvers are `@signed-in` or `holders:<cap>`, letting somebody in by hand gives them a voice, so it takes a decision. Signing in does not. Where they are a group or a list of names, neither does.
+
+#### Who confirms accounts
+
+`trustedIssuers` in the genesis is only the beginning. `setIssuers(keys)` names them all anew, and is a rule like the others: with a quorum it takes a decision, and it waits for the notice.
+
+- One that is taken off confirms nobody from then on, and requests that wait on its word go. Whom it confirmed before stays.
+- The decision can say otherwise: `setIssuers(keys, { outFromMs })` puts out the devices that rest on that issuer's word alone, of people who came since that time (to the minute). Whoever is real among them signs in
+  again with another issuer. Somebody a member vouched for stays, and so does whoever another log let in.
+- **A stolen issuer key lets in people who don't exist, so taking one off is quick:** `changeSigners([{ distrust: [principalOf(key)] }])`, a step of the log's signers. With two of the
+  owner's keys it holds at once, with one alone after the signers' waiting time. It never adds anybody.
 
 *Open:* who validates can be named by a role (`domain_finality` with `roles`). A grant of that role then waits, as the table has it.
 Whether a member who takes a seat by a rule in force needs no waiting is for the consensus to say.
@@ -623,19 +691,34 @@ Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and 
 
 **What devices do by themselves.** A person has several devices, and nobody should have to think of the lists.
 
-- **A device that governs the log and signs nothing asks to be let in,** with its own key alone (`{ admit }` of itself). That is no key's yes, so it holds nothing up and never happens by itself. Whoever lets such a device in with `admitMember` or `approveJoin`,
+- **A device that governs the log and signs nothing asks to be let in,** once it is confirmed (§2.15), with its own key alone (`{ admit }` of itself). That is no key's yes, so it holds nothing up and never happens by itself. Whoever lets such a device in with `admitMember` or `approveJoin`,
   and is one of the owner's devices, asks along or says yes to it.
 - **No device says yes unasked** to what another device asked for. To a restored service that hands on its place, the first device that governs the log does.
 - A passkey's key is not in the page: `proofs` and `with` take the approval window in its place (`openApproval`, [approvals](APPROVALS.md)), which shows the change and signs it.
 - `letSign(device, { proofs })` is for the dialog that adds a device: with passkey and code it signs at once, with one of them after the days. Nobody has to come back for it.
 - `removeDevice(device, { proofs })` and `removePerson` remove and make the step in one act. The service refuses what the removed device sends from then on. Everybody else does once the step holds, and `refusedFromMs` says when: now, a day to come, or
-  `null` if these keys are not enough. A device that signs nothing yet and removes another takes its place in the same step.
+  `null` if these keys are not enough. A device that signs nothing yet and removes another takes its place in the same step. `stands` says whether the logs that go by this one hear of it now ([SHOWN.md](SHOWN.md) §1).
 - `whoSigns()`, `signersWaiting()`, `changeSigners(changes, { with, insteadOf })` and `answerSigners(ask, { no, with })` are for everything else.
   A tab whose session runs in a Worker has them too. There the session's device signs, and `approved` adds a passkey in its window ([approvals](APPROVALS.md)). `device: false` leaves the device out.
 
 **Who orders a domain** is changed by a step too (`orders`), and by nothing else: the change has the domain's whole new finality in canonical bytes. One step can name several domains. A key that ordered here and was
 replaced never comes back, and a device of the log never orders. Refused is also a domain whose orderer stays the same, and one whose finality is sealed. Every step, whatever it changes, begins a new segment of the finality
 in each domain that has an order, and its orderer goes on under it ([sovereign domains](SOVEREIGN_DOMAINS.md) §2).
+
+**Where a domain goes on whose voters are too few** is said by a step as well (`goesOn`). Every time is decided by those who had the vote then, also the time up to the removal of one of them. If one of two is gone for good, or
+the only device is lost, nobody closes that time any more. So the step names for each such domain a time T and the last votes there are of those before (`{ goesOn: { app: [T, [vote ids]] } }`):
+
+- **Up to T these votes decide, each with its voter's votes before it, and nothing else does,** as an agreed closing would. A vote of theirs that turns up later, or that somebody with a stolen key signs, changes nothing.
+  If a device lacks one of them, or they don't reach T, nothing after them is final there.
+- **After T those have the vote who have it after the step.** They list what they hold from then on, so what one of those before wrote or listed at the last isn't lost by that.
+- **What a device called final after T by other votes goes back.** It says so (`givenUp(domain)`, `onGivenUp`), and its own writes among it are written again. That happens where the one who is gone went on voting out of everybody's sight.
+- **A domain that isn't named closes the time up to the step by its own voters,** as after every removal. So a step names one only if too few of them are left, and no votes only if nothing was ever closed.
+- T is before the step and never before where the domain went on from earlier. Refused are also domains with an order, which goes on from its last batch, those settled by topics or by members who are present, and those whose orderer the same step names.
+- In every other domain it counts once the step itself is final. In the authority it counts at once, and whoever votes after it decides about the step too: those before it could have closed its time without it.
+
+`changeSigners`, `removeDevice` and `removePerson` name all this by themselves: the time that is final on this device, after they asked the service for the votes it has. Where one key alone asks, and the step comes days later, they do so
+only if the log has waited for one of those who go for longer than `intervalMs`. If that one comes back in these days, stop the change and ask anew. `goOnWithout({ with })` is for a log that waits for somebody
+who is off the page already.
 
 **A log of a group.** `signers.need` says whose a log is. `null` is one owner, as above. With a number the log belongs to a group, and `need` of its `devices` make a step at once.
 
@@ -657,7 +740,7 @@ has the page for a while and not for good. Between two with as many keys the fir
 - **Whoever asks for the stronger step names the step before the weaker one,** and so do those who say yes. It goes by the devices, proofs and helpers of then. Until it has more keys behind it than the weaker step, that one stays in force.
 - **Then all is as if the weaker step had never been:** the lists, whose votes end, and who orders each domain. Steps that came after it go with it. Votes and batches that stand on one of them count no more.
   Everything else stays: a member who was let in meanwhile is still one, and has to be removed.
-- `signersBefore/<number>` keeps what a step changed, for as long as the log can go back over it. After going back an ask from before is not taken up again.
+- `signersBefore/<number>` keeps what a step changed, for as long as the log can go back over it. After a step that a sign-in alone made that is until somebody confirms the device (§2.15). After going back an ask from before is not taken up again.
 - A reader who walks the chain from the genesis ends with the same step, by the same rule, if it is shown both (`walkSteps`). It is shown them in the order in which they were made.
 
 A step's hash covers the log, its number, the step before, the changes and each list by its own hash. So a reader follows one list with the hashes of the others. Each is the SHA-256 of canonical CBOR. A chain of seven with all their bytes
@@ -746,8 +829,8 @@ the key in with it.
 
 **Keys of a private domain** come from a courier, as for everybody. What works for a person also gets them from that person's own devices, so nobody else has to be online.
 
-**Two hints in `admit`** decide nothing about rights. `hostHeld: false` says that the service never had this keyring's secret. Left out, it has. Such a keyring can stand on the list
-of a Home, and it can't be one of the owner's proofs (§2.11). `hostKey` is a second key of the device, by which a service knows it that is not to know the page's people.
+**Two hints in `admit`.** `hostHeld: false` says that the service never had this keyring's secret. Left out, it has. Such a keyring can stand on the list
+of a Home, but it can't be one of the owner's proofs (§2.11), and it governs nothing and confirms nobody (§2.15). `hostKey` is a second key of the device, by which a service knows it that is not to know the page's people.
 
 ### 2.14 Rights that end by the clock
 
@@ -766,6 +849,47 @@ from the registers: only those at which somebody can do something for the last t
 - **What was written in time and arrives after that,** or was written while the right was over, waits on its author's device (`pending: { reason: 'right-ended' }`). It goes in by itself, with a new date, once they
   may write again. Being out counts more than the date. Where somebody took the right away, the author is told that it is refused.
 
+### 2.15 A device that only signed in
+
+A service says of a key that it signed in as somebody. It can say that of any key. So a device that came by a sign-in **reads and writes** as its person, and no more. It lets nobody in, removes nobody, gives and
+changes nothing, seals no keys to others and signs nothing (`CONFIRMED_CAPABILITIES`): `AUTHORITY_UNCONFIRMED`. Rights that an app defines itself stay with the sign-in, and a program that wants more asks `ctx.can('confirmed')`.
+
+**One of these confirms it,** once and for good. `status.confirm` names those there are, and `app.confirmDevice()` does it:
+
+- another confirmed device of the same person, their passkey or their recovery code (a keyring with `hostHeld: false`, or one of the owner's proofs);
+- somebody who may let people in, for whoever has no more rights than they have themselves;
+- a step of the signers that lets the device in (§2.11).
+
+**Most people never meet this.** It takes nothing for whoever begins a log, for whoever comes by an invitation to more than reading and writing and had no such rights before, and for the first device of whoever a log was made for, as long
+as nobody ever governed it. Where a device is named by its key, the log says itself whose it is.
+
+**A keyring whose secret a service has** is no more than a sign-in. It lets devices in and hands on keys. It governs nothing and removes nobody, and whom it lets in is as unconfirmed as before.
+
+**Four digits.** `compareDevice(device)` gives the number that the new device shows (`deviceNumbers()`), if both are there. With the same on both, the key is that of the device in front of the person, and not one that a service
+made up. After `deviceDiffers`, or two exchanges that broke off, there are no more numbers until a device was confirmed in another way.
+
+**Whoever has no other key left** can wait: `confirmDevice(id, { lost })` asks for the days (`waitMs`, 7 by default). Only an owner who set up neither passkey, code nor helpers can do that, and only in a log whose keys some
+service has, since nobody else could hand them on.
+
+- **Every older key stops it,** with one no: that person's devices, and those of others who may let people in. They all see it in `signersWaiting()`, with the day.
+- **Somebody else counts the days** if there is anybody: a device of theirs that may let people in, by its own clock, from when it first heard of it. A sync does it. Else the service that vouched for the sign-in would count them alone.
+- **Nothing has happened before the day.** What `lost` names has all its rights until then. After it these devices are out like any that was removed: they get no new keys, and what they write doesn't count.
+- **Each of them still has one act: to take the page back** (`takeBack()`). With it they are in again, with all they had, and the device that came by the sign-in is out, with all that came by it: whom it let in, what these gave, their
+  invitations, and what they sealed. Every older key can do that, however late.
+- **It ends when an older key confirms the new device.** Keys that the new device made itself don't count, and neither does anybody with fewer rights than that person.
+- **Until then nothing takes anything from an older key:** no right, no account, no place among the signers, and not by a second takeover (`AUTHORITY_OLDER_KEY`). There can be four at a time.
+
+`takenOver()` lists such devices for everybody it is about. A page should say it plainly, such as: "On 3 January a new device took this page over by a sign-in alone. Your old phone can still take this back. Confirm with your recovery code or
+another device to end that." So a service that lies never keeps the owner out for good, and whoever finds the phone can't quietly read on. They can do one thing, and everybody sees it.
+
+**The yes that ends it is a late one:** `signers_say` with `{ yes: true }` to the ask that made the step. The step stays the same, with the same hash, and has a key from before behind it from then on. That matters to whoever only reads the steps, such
+as other logs and programs, and sees none of the people here:
+
+- They go by no step that nothing but a sign-in stands behind (`standsAlone`), and by none after it: `walkSteps` refuses it, unless it is asked for the claim itself. Until the yes, the page counts for them as it was before.
+- They take the yes of whoever was on a list before the step and after it. Where the person had no such key left, and somebody else confirms them, other logs still don't know that somebody, and let the person in by a yes of their own.
+- Where the page was taken back, they are shown both steps (`StepRecord.over`), since one act was enough for the second one only because of the first. If a key that is on no list took it back, the next of the owner's devices says yes to that by itself.
+- A new device of this log takes the step as it is, since the log's own rule let it in, and sees it in `takenOver()`.
+
 ## 3. Mapping every authority relation
 
 Every assertion has exactly one check, `can(author, cap, target)`, plus dominance where marked
@@ -782,7 +906,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `revoke_keyring`, and `revoke_device` of a keyring that is somebody's | None for its person; else `govern` (page). `admit` (page) + D for a keyring without `admit`, or one the author let in |
 | `ban`, and lifting one | `admit` or `moderate` (page) + D over the subject; for an account, over it and each of its devices not removed |
 | `group`, `group_member` | `admit` (page) + D over the group |
-| `role`, `capability`, `target_policy`, `quorum`, `source`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
+| `role`, `capability`, `target_policy`, `quorum`, `issuers`, `source`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
 | `approval` | `govern` (page), and in a log of one owner a device of theirs. Once it is set, an approval ([approvals](APPROVALS.md)) |
 | admission tightening | `admit` (page) |
 | `seal` | `seal` (T) + D |
@@ -792,7 +916,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `circle` | being one of its keepers, or a member for itself and its own person's devices; to start one, `read` (page) (§2.12) |
 | `withdraw`, `hide` | `moderate` (page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
-| `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
+| `join`, `redeem`, `recovery_*`, `propose`/`voice`/`carry_out`/`outcome`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
 
 **One encoding per state.** Each relation is written in one form, `[relation, { field: value }]`
 (ENTRY_FORMAT.md §12), and any other is refused (`AUTHORITY_MALFORMED`): an `admit` with two of

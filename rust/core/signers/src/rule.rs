@@ -203,12 +203,45 @@ pub fn list_of(rules: String, settings: Settings, signers: BTreeMap<Id, Signer>)
     })
 }
 
-/// The lists after these changes, if they can be made.
+/// Whether nothing but a sign-in stands behind a step: no reader goes by it until a key from before says yes (`say`).
+pub fn stands_alone(signers: &Signers, number: u64) -> bool {
+    signers
+        .former
+        .iter()
+        .any(|f| f.number == number && f.until_ms == NEVER)
+}
+
+/// Whether these changes let in `author`, and at most put out others and give the owner proofs, in this order. No more is done by a sign-in alone.
+fn takes_over(changes: &[Change], author: &Id) -> bool {
+    let [Change::Admit { key, .. }, rest @ ..] = changes else {
+        return false;
+    };
+    let rest = match rest {
+        [Change::Remove(_), rest @ ..] => rest,
+        rest => rest,
+    };
+    key == author && matches!(rest, [] | [Change::Proofs { .. }])
+}
+
+/// Whether nothing but a sign-in stands behind what waits: its days run, and none of the owner's keys said yes.
+fn by_sign_in(ask: &Ask, now: &Now) -> bool {
+    takes_over(&ask.changes, &ask.author)
+        && ask.since.is_some()
+        && now.keys_of(&ask.yes).0.how_many() == 0
+}
+
+/// Whether these changes leave everything as it is with `now`.
+fn restores(changes: &[Change], now: &Now) -> bool {
+    matches!(changes, [Change::Days { by, wait_ms }] if *by == now.by && *wait_ms == now.wait_ms)
+}
+
+/// The lists after these changes, if they can be made. `claims`: whether they are a takeover, which may name others among those removed than signers.
 fn changed(
     state: &State,
     author: &Id,
     changes: &[Change],
     kind_of: KindOf,
+    claims: bool,
 ) -> Option<(Now, BTreeMap<String, List>)> {
     let mut now = state.signers.now.clone();
     let since = state.signers.step.number + 1;
@@ -226,7 +259,7 @@ fn changed(
                     for (_, signers) in drafts.values_mut() {
                         was |= signers.remove(&key).is_some();
                     }
-                    if !was {
+                    if !was && !claims {
                         return None;
                     }
                     now.handed.retain(|_, there| *there != key);
@@ -314,7 +347,7 @@ fn changed(
                 now.need = *need;
             }
             Change::List { list, settings } => drafts.get_mut(list)?.0 = *settings,
-            Change::Orders(_) => {}
+            Change::Orders(_) | Change::GoesOn(_) => {}
         }
     }
     let mut lists = BTreeMap::new();
@@ -347,6 +380,9 @@ fn changed(
 }
 
 /// `author` asks for changes with the fact `id`, which is its own yes too. Whatever is refused changes nothing.
+///
+/// Whether the log knew somebody from before nobody sees here. So anybody may ask to go back over a step that a sign-in alone made, if that leaves all as it was, and where no list has
+/// them that stands alone in its turn.
 #[allow(clippy::too_many_arguments)]
 pub fn ask(
     log: &Id,
@@ -358,18 +394,38 @@ pub fn ask(
     at: u64,
     kind_of: KindOf,
 ) -> Result<Outcome, Refused> {
-    under(state, &author, named, at, &|s| {
+    let back = named
+        .number
+        .checked_add(1)
+        .filter(|n| stands_alone(&state.signers, *n))
+        .and_then(|n| state.before.get(&n))
+        .is_some_and(|was| restores(changes, &was.signers.now));
+    under(state, &author, named, at, back, &|s| {
+        let now = &s.signers.now;
+        let device = || kind_of(&author, &[]) == Some(Kind::Device);
+        let claims = takes_over(changes, &author);
+        let signs_in = claims
+            && now.need.is_none()
+            && now.helpers.is_none()
+            && now.proofs.is_empty()
+            && !now.has_word(&author)
+            && device();
         // A device that signs nothing yet may ask to be let in itself
-        let itself = matches!(changes, [Change::Admit { key, .. }] if *key == author)
-            && kind_of(&author, &[]) == Some(Kind::Device);
-        if !s.signers.now.has_word(&author) && !itself && hands_on(&author, changes, s).is_none() {
+        let itself = matches!(changes, [Change::Admit { key, .. }] if *key == author) && device();
+        if !now.has_word(&author)
+            && !back
+            && !signs_in
+            && !itself
+            && hands_on(&author, changes, s).is_none()
+        {
             return Err(Refused::Unauthorized);
         }
-        changed(s, &author, changes, kind_of).ok_or(Refused::Invalid)?;
-        let after = s.signers.step.number;
+        changed(s, &author, changes, kind_of, claims).ok_or(Refused::Invalid)?;
+        let (after, now) = (s.signers.step.number, s.signers.now.clone());
         // Of each author one proposal
-        s.asks
-            .retain(|_, a| a.author != author || a.since.is_some());
+        s.asks.retain(|_, a| {
+            a.author != author || a.since.is_some() && (a.after != after || !by_sign_in(a, &now))
+        });
         s.asks.insert(
             id,
             Ask {
@@ -378,11 +434,11 @@ pub fn ask(
                 author,
                 yes: BTreeSet::new(),
                 no: BTreeSet::new(),
-                since: None,
+                since: signs_in.then_some(at),
                 over: BTreeSet::new(),
             },
         );
-        word(log, s, id, id, author, Word::Yes, at, kind_of)
+        word(log, s, id, id, author, Word::Yes, at, back, kind_of)
     })
 }
 
@@ -413,6 +469,9 @@ fn hands_on(author: &Id, changes: &[Change], state: &State) -> Option<Id> {
 }
 
 /// `author` says a word to the ask `id`, with the fact `fact`.
+///
+/// A yes may also come late, to a step that nothing but a sign-in stands behind, by whoever was on a list before it and after it: from then on it is a step like any other, with the
+/// same hash.
 #[allow(clippy::too_many_arguments)]
 pub fn say(
     log: &Id,
@@ -425,8 +484,31 @@ pub fn say(
     at: u64,
     kind_of: KindOf,
 ) -> Result<Outcome, Refused> {
-    under(state, &author, named, at, &|s| {
-        word(log, s, id, fact, author, said, at, kind_of)
+    if let Some(number) = named.number.checked_add(1) {
+        let after = state
+            .before
+            .get(&(number + 1))
+            .map_or(&state.signers, |b| &b.signers);
+        let late = state.before.get(&number).is_some_and(|was| {
+            was.ask == id
+                && was.signers.step == named
+                && was.signers.now.has_word(&author)
+                && after.now.has_word(&author)
+        });
+        if said == Word::Yes && late && stands_alone(&state.signers, number) {
+            // Whoever goes back over a later step comes to it as it is now
+            let later = state.before.range_mut(number + 1..);
+            for signers in later
+                .map(|(_, b)| &mut b.signers)
+                .chain([&mut state.signers])
+            {
+                signers.former.retain(|f| f.number != number);
+            }
+            return Ok(Outcome::Confirmed);
+        }
+    }
+    under(state, &author, named, at, false, &|s| {
+        word(log, s, id, fact, author, said, at, false, kind_of)
     })
 }
 
@@ -436,6 +518,7 @@ fn under(
     author: &Id,
     named: Step,
     at: u64,
+    back: bool,
     run: &dyn Fn(&mut State) -> Result<Outcome, Refused>,
 ) -> Result<Outcome, Refused> {
     if named == state.signers.step {
@@ -453,22 +536,23 @@ fn under(
         .find(|f| Some(f.number) == next)
         .map(|f| f.until_ms);
     let (Some(was), Some(until)) = (was, until) else {
-        return Err(taken(state, author));
+        return Err(taken(state, author, back));
     };
     if at < was.at || at >= until || was.signers.step != named {
-        return Err(taken(state, author));
+        return Err(taken(state, author, back));
     }
     let mut past = went_back(state, named.number);
     let out = run(&mut past)?;
     if let Outcome::Step(step) = out {
         // Held for as long as it was in force when this one came
         if step.hash == was.hash
-            || !goes_over(
-                was.keys,
-                at - was.at,
-                past.signers.keys,
-                was.signers.now.wait_ms,
-            )
+            || !back
+                && !goes_over(
+                    was.keys,
+                    at - was.at,
+                    past.signers.keys,
+                    was.signers.now.wait_ms,
+                )
         {
             return Err(Refused::StepTaken);
         }
@@ -481,8 +565,8 @@ fn under(
     Ok(out)
 }
 
-fn taken(state: &State, author: &Id) -> Refused {
-    if state.signers.now.has_word(author) {
+fn taken(state: &State, author: &Id, back: bool) -> Refused {
+    if state.signers.now.has_word(author) || back {
         Refused::StepTaken
     } else {
         Refused::Unauthorized
@@ -493,11 +577,8 @@ fn taken(state: &State, author: &Id) -> Refused {
 fn went_back(state: &State, number: u64) -> State {
     let mut out = state.clone();
     out.asks.retain(|_, a| a.after == number);
-    for n in (number + 1..=state.signers.step.number).rev() {
-        let was = out
-            .before
-            .remove(&n)
-            .expect("each step since the oldest that can be gone back over");
+    // Later ones may stand with one that a sign-in made (`word`)
+    for was in out.before.split_off(&(number + 1)).into_values().rev() {
         out.signers = was.signers;
         out.lists.extend(was.lists);
     }
@@ -513,6 +594,7 @@ fn word(
     author: Id,
     said: Word,
     at: u64,
+    back: bool,
     kind_of: KindOf,
 ) -> Result<Outcome, Refused> {
     let signers = state.signers.clone();
@@ -535,6 +617,7 @@ fn word(
         .filter(|a| a.after == signers.step.number)
         .ok_or(Refused::AskUnknown)?
         .clone();
+    let signs_in = by_sign_in(&asked, now);
     if said == Word::No {
         asked.no.insert(author);
     }
@@ -548,8 +631,10 @@ fn word(
     {
         return Ok(Outcome::Waits);
     }
+    let claims = takes_over(&asked.changes, &asked.author);
     let (keys, count) = now.keys_of(&asked.yes);
-    asked.since = if keys.how_many() == 0 {
+    let alone = signs_in && keys.how_many() == 0;
+    asked.since = if keys.how_many() == 0 && !alone {
         None
     } else {
         asked.since.or(Some(at))
@@ -568,7 +653,13 @@ fn word(
         && asked.yes.iter().any(|key| {
             *key != asked.author && (now.devices.contains_key(key) || now.proofs.contains_key(key))
         });
-    if !follows && !now.may_change(keys, asked.over.len()) {
+    let days = !now.by.is_empty() && asked.over.len() >= now.by.len().div_ceil(2);
+    let enough = if alone {
+        days
+    } else {
+        now.may_change(keys, asked.over.len())
+    };
+    if !back && !follows && !enough {
         // One waits under each key. Whoever could stop the others puts theirs in their place, in one act
         if said == Word::Yes {
             let others: Vec<Id> = state
@@ -598,13 +689,14 @@ fn word(
     let last = keys.both_proofs() || now.need.is_some();
     if !last && former.len() >= MAX_FORMER
         || former
-            .first()
+            .iter()
+            .find(|f| f.until_ms != NEVER)
             .is_some_and(|f| number - f.number >= MAX_BEFORE)
     {
         return Err(Refused::Full);
     }
     let (after, lists) =
-        changed(state, &asked.author, &asked.changes, kind_of).ok_or(Refused::Invalid)?;
+        changed(state, &asked.author, &asked.changes, kind_of, claims).ok_or(Refused::Invalid)?;
     // A shorter wait takes passkey and code, or a change that waited, and no former step that can be gone back over
     if after.wait_ms < now.wait_ms && !(former.is_empty() && (waited.is_some() || last)) {
         return Err(Refused::Invalid);
@@ -627,31 +719,51 @@ fn word(
     if !last {
         former.push(Former {
             number,
-            until_ms: at.saturating_add(now.wait_ms),
+            until_ms: if alone || back && !now.has_word(&author) {
+                NEVER
+            } else {
+                at.saturating_add(now.wait_ms)
+            },
         });
     }
-    // Whoever goes back over a step takes what came later along
-    let oldest = former.first().map(|f| f.number);
-    state
-        .before
-        .retain(|n, _| oldest.is_some_and(|oldest| *n >= oldest));
-    if oldest.is_some() {
-        let had = state
-            .lists
-            .iter()
-            .filter(|(purpose, l)| lists[*purpose] != **l)
-            .map(|(purpose, l)| (purpose.clone(), l.clone()))
-            .collect();
-        state.before.insert(
-            number,
-            Before {
-                hash: step.hash,
-                keys,
-                at,
-                signers: signers.clone(),
-                lists: had,
-            },
-        );
+    let had = state
+        .lists
+        .iter()
+        .filter(|(purpose, l)| lists[*purpose] != **l)
+        .map(|(purpose, l)| (purpose.clone(), l.clone()))
+        .collect();
+    state.before.insert(
+        number,
+        Before {
+            hash: step.hash,
+            ask: id,
+            keys,
+            at,
+            signers: signers.clone(),
+            lists: had,
+        },
+    );
+    // Whoever goes back over a step takes what came later along. Of a step that a sign-in made that is ever more, so what later ones changed stands with it once they
+    // can't be gone back over
+    let from = former
+        .iter()
+        .find(|f| f.until_ms != NEVER)
+        .map_or(number + 1, |f| f.number);
+    let past: Vec<u64> = state.before.range(..from).map(|(n, _)| *n).collect();
+    for n in past {
+        if former.iter().any(|f| f.number == n) {
+            continue;
+        }
+        let was = state.before.remove(&n).expect("it is there");
+        if let Some(under) = former.iter().rfind(|f| f.number < n) {
+            let first = state
+                .before
+                .get_mut(&under.number)
+                .expect("each that can be gone back over is kept");
+            for (purpose, list) in was.lists {
+                first.lists.entry(purpose).or_insert(list);
+            }
+        }
     }
     state.lists = lists;
     state.signers = Signers {

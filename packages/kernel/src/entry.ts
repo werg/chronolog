@@ -97,7 +97,7 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
 /** A part's leaf: what the way starts at, and what `approved` names a command by. */
 export const partDigest = (part: EntryPart, salt: Uint8Array): Uint8Array => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'signers', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen', 'came'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'signers', 'entry', 'family', 'after', 'clock', 'under', 'also', 'closed', 'root', 'out', 'seen', 'came', 'signs'])
 const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'shown', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
@@ -151,9 +151,9 @@ export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { read
   return { levels, places }
 }
 
-/** What `approved` holds for these parts: the leaf of each `do/n` and `say/n`, in their order. Salted, so whoever is shown it learns nothing of a part they aren't shown. */
+/** What `approved` holds for these parts: the leaf of each `do/n` and `say/n`, and of a vote's `root` and `out`, in their order. Salted, so whoever is shown it learns nothing of a part they aren't shown. */
 export const approvalOf = (seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array[] =>
-  parts.flatMap((part, i) => /^(?:do|say)\//u.test(part[0]) ? [partDigest(part, entrySalt(seed, i))] : [])
+  parts.flatMap((part, i) => /^(?:(?:do|say)\/|(?:root|out)$)/u.test(part[0]) ? [partDigest(part, entrySalt(seed, i))] : [])
 
 /** The root over all parts: in a private entry it stands in clear, and the parts don't. */
 export function entryRoot(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {

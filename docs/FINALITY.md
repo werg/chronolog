@@ -117,7 +117,7 @@ nothing happens costs nothing, and when a vote closes which time is up to the vo
 
 - **Half a second after the last entry it heard of** (`quietMs`) it gives one vote that lists what is new and closes the time
   through the latest date. The half second is for what is still on its way.
-- **While entries keep coming** it votes every ten seconds (`intervalMs`), and closes through what it has known for half a second.
+- **Otherwise not sooner than ten seconds after its last vote** (`intervalMs`). So while entries keep coming it votes every ten seconds, and closes through what it has known for half a second.
 - **Where somebody waits**, half a second after the entry they wait for ([below](#asking-for-it)).
 - **An entry whose content isn't there yet** is not listed. It holds back the closing for `intervalMs` at most.
 - **One dated ahead of its clock** waits until the clock is there, and holds up nothing else. More than `maxFutureSkewMs` ahead it isn't taken.
@@ -141,16 +141,52 @@ a program's final state: an effect, a payment, a merge. So a neighbour who types
 where nobody waits.
 
 The request names a time, the entry's date, and goes to linked devices and to the log's service, which tells the signers it reaches in its
-notice. Of an entry that hides its date it says only that it lies before now. It only makes things faster. If it gets lost, the entry is final after `intervalMs` at most, and nobody hears back what became of it. Only whoever orders a domain by batches may hold an entry that the authority's voters
-never hear of, so it asks them again, each time after twice as long.
+notice. Of an entry that hides its date it says only that it lies before now. It only makes things faster: the signers vote without it too, `intervalMs` later at most, if they have the entry. Whoever asked and
+still waits asks again by itself, each time after twice as long, up to every ten minutes. That matters above all to whoever orders a domain by batches: they may hold an entry that the authority's signers never hear of.
 
 A signer closes that time also where it holds nothing dated then. So a device learns within a second that a write of its own can't count any more,
 also where nobody else writes ([the wait](#late-writes-keep-their-order)).
 
-Only who may write in the domain can ask, for the authority also who only reads the log, since whoever orders a domain waits for it, and only for a time that has come. A signer votes at most once each `quietMs`, whoever
-asks. One person can ask eight times at once and then once more each `intervalMs` (`AskBudget`). At worst one person who asks without pause doubles
-how often the signers of a busy domain vote, from about 1.3 to 2.6 MB an hour for each signer. Many people together can have them vote every half second, which they could as
-well by writing.
+Only who may write in the domain can ask, for the authority also who only reads the log, since whoever orders a domain waits for it. A time still to come is a [deadline](#deadlines). A signer votes at most once each `quietMs`, whoever
+asks. Each entry that comes lets somebody ask once (`AskBudget`), so whoever writes one thing after the other and waits for each has the tenth final as soon as the first.
+A busy domain then has at most as many votes as if each of its entries had come alone, and never more than two a second. Beyond that one person can ask eight times at once
+and then once more each `intervalMs`, so whoever only asks and writes nothing at most doubles how often the signers vote.
+
+Where somebody in a domain waits without a pause for minutes, the votes for that domain come further apart, up to two seconds after five minutes (`askedPause`), and as fast as before once nobody
+has asked for `intervalMs`. Other domains don't notice. While one person types without a pause, each of three signers stores 3.8 MB of votes an hour if nobody waits (measured), and
+about 14 MB if somebody waits all the time (worked out from the size of a vote, 3.7 kB, and two seconds between them).
+
+#### Deadlines
+
+An offer is open until Friday 18:00. On Sunday somebody accepts it, with an entry dated Friday 17:59. If nobody wrote in between, no voter has closed Friday yet, and the
+entry would count. So a time limit holds only if the voters close the domain past it. They do that by themselves, within a second after it has passed, for each time
+that a program names:
+
+- **`ctx.before(time)`** says whether this entry's date is before `time`. Every rule with a time limit asks this and never compares `tx.authorTimestampMs` itself. A time to
+  come in the command's own input becomes a deadline of the topic by asking.
+- **`ctx.deadline(time)`** names a time that the program works out, and gives it back: `until: ctx.deadline(tx.authorTimestampMs + 86_400_000)`.
+- **`deadline`** in the answer, a time or a list of them, does the same for a program that can't call either, such as a WASM one.
+
+A command that does what it does because a time hasn't passed yet, which nobody has named, is refused: `DEADLINE_NOT_SET:<topic>`. Its author sees that at the first try, and
+not when somebody uses the gap. A program that replaces another one and finds times in the old state has to name them with a command first.
+The deadlines of a topic belong to the domain's state, so whoever starts from a checkpoint has them (`deadlines` in [PROVEN_LOGS.md](PROVEN_LOGS.md)).
+
+**Who closes it.** A device that votes has the deadlines from its own fold. A service doesn't run programs, and in a private domain it can't read a thing. So the device
+of whoever wrote the command tells it the time, by the same request that [asks for a closing](#asking-for-it): `askClosing` with a time to come. The service hears when, in which domain, and
+from whom, not what for. Where a deadline has passed and nobody closed the domain in the next seconds, a device that has the page open asks for it.
+
+**What it costs.** One vote for the domain and one for the authority at each deadline, and nothing before. A domain without deadlines costs nothing. A service keeps 256
+of each person, and whoever names more shares those among their own: of two that lie close together the earlier is closed with the later. All guests count as one person. Of a domain it keeps
+1,024. Where there are more, it closes the domain once a minute as long as that lasts, so nobody's deadline is open for longer than a minute. A voting device does the same.
+
+**A voter that was away** closes the deadline first when it is back, and takes entries dated before it only then. A device that votes also shuts out an entry that
+goes by a deadline and reached it only after that, unless another voter had listed it in time.
+
+So where only devices vote and none was there at the deadline, somebody who was in time can be refused: nobody can tell their entry from one that was dated back.
+**For authors of apps:** where a time limit matters, let the service vote too, since it is always there. If only people's devices vote, tell your users that
+an answer counts once it is final, not once it is sent.
+
+In a domain that is [ordered](CONSENSUS_ENGINES.md) or settles each topic by itself nobody has to name anything to the service: there time closes by itself.
 
 **One key signs one chain,** however often its device stops or its page is open. Each vote stands in a journal in the
 device's store before it goes out (`OwnVotes`, `ProtocolStepJournal`), and whoever opens the journal last is the one who votes. Where
@@ -168,6 +204,11 @@ a new date, as often as it takes. Until then it shows on the device, and counts 
 outcome follows the new entry (`LogSession.revisedWrite`). Only the signers' votes say that a write came too late, never a clock, and no
 device gives one up because time passed. Not written again are one whose date the caller asked for (`authorTimeMs`), and one that would undo something newer
 ([below](#late-writes-keep-their-order)). Such a write reads as refused with its reason (`refusalOf`, `operations.subscribe`), and is counted as `session.ownWrite.refused:<code>`.
+
+**Voters who are enough to decide can keep a write out for good.** They close each date without listing it, however often it is written again, and it stays provisional
+where it was made. Votes alone can't prevent that, and `leftOut(factId)` tells the writer: how often it was left out, and which voters did so
+every time. Voters who sign for the authority as well also decide whether anybody takes their vote away. Where that worries people, see
+[one device with several votes](#a-person-with-most-of-the-devices).
 
 **A device dates by what it has learnt**, or a slow one would come too late for ever where others write all the time. A signer that gets an entry
 whose date is off by more than a quarter of a second says what its clock was. So does the service. The device takes how far that is
@@ -196,7 +237,8 @@ late write on a copy of the state, then its own newer writes to those topics on 
 
 After such a move the person's writes stand behind what others wrote meanwhile, also where one of
 them was still in time under its old date. `tx.factId` and `tx.authorTimestampMs` are those
-of the new fact, while `tx.opId` and `tx.operationId` stay. A program that names a record by `tx.opId` gives it the same name
+of the new fact, while `tx.opId` and `tx.operationId` stay, and so do `tx.clockMs` and what a run of it came to
+([a run that takes long](WASI_PROCESSES.md#a-run-that-takes-long)). A program that names a record by `tx.opId` gives it the same name
 again. Don't name one by `tx.operationId`: another author can use the same. `op.inspect().revisions` lists the
 old fact with the code `late`, or `moved` where it was in time.
 
@@ -337,7 +379,7 @@ goes on from there, then votes again. Where the policy reckons with nobody who l
 ### Members who validate while present
 
 With `signers: { keys, present: { oneLiarIn } }` whoever holds `anchor` on the page votes while they are there, one key a person
-(`member-presence.ts`). `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
+(`member-presence.ts`). A person is an account: a device that belongs to none never votes, or somebody with many of them would count as many people. `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
 with the same number: it settles who is there, by its own votes, for every domain of the log that goes by it. No service has a part in it.
 
 Who votes stays the same for a period of an hour and is fixed five minutes before it begins.
@@ -387,20 +429,41 @@ thousand million years, and with one in ten it is far rarer still (calculated).
 A topic passes to another group only at the end of a period. That is a closing, and what stands for the history up to it is made of the time alone, so the next group needs nothing from the one before
 but that it closed. What one of them left open is settled by it also after its period has ended, beside what comes next. An entry in topics of several groups is decided by each for its own, in turns, as always.
 
+#### One signature for several domains
+
+A device that has to vote on several domains at once signs the vote on the authority alone, and names the others in it by their copies (`signs`, [ENTRY_FORMAT.md §11](ENTRY_FORMAT.md)). Whoever gets one of
+those counts it once that vote is there, and keeps it waiting until then. A device sends the vote on the authority along over a link with what it signs, and the service does at a start. Where the device stops in between, it signs what it had said when it starts again. A vote on one domain alone, and one with a root, has its
+own signature. Everybody who reads the authority sees by this how many other domains the device voted on and when, but not which.
+
 #### Votes by tag
 
-*The parts are there and tested, and no session uses them yet.* Nearly all of a vote is its signature. Inside a group a tag of 16 bytes for each recipient can stand in its place, made
-with a key that only the two share. A tag proves nothing to a third, so a signature follows wherever something has to be shown.
+Nearly all of a vote is its signature. Where at least 16 vote together, a tag of 16 bytes for each recipient stands in its place, made
+with a key that only the two share. A tag proves nothing to a third, so a signature follows wherever something has to be shown. All of it is in public domains that settle each topic by itself.
+
+- **Only votes that do nothing but name what comes next** go out so (`own-votes.ts`), and only while enough of the group to settle it are reached with tags. Everything else a voter says
+  is signed at once: closings, steps on a settlement, roots, presence.
+- **One signature stands for all before it**, as in every chain of votes. So the next closing makes a whole minute of them good for anybody. A voter signs its last vote earlier where a settlement
+  begins, since a proposal names only votes that everybody can check, and where somebody waits for an entry (`askClosing`) who isn't in the group.
+- **Nobody is offered a vote that no signature stands for** (`KeptEntry.tagged`), neither the service nor a device outside the group. Those in the group aren't sent it a second time when it is signed for, and ask for one
+  that they miss.
 
 - **The key of a pair** (`pair-keys.ts`) comes out of two boxes: each of the two makes one for the other's wrap key, which the authority names (ML-KEM-768). Only the holder of a wrap key learns what is
   in a box for it, so nothing here is signed. A box that somebody else sends in another's name leads to a key that neither uses, since both show each other that they have the same one. A device keeps the key,
   and one that lost it makes a new box.
 - **On its way** (`vote-spread.ts`) a vote goes from link to link, each time with the tags for those whom that link is closest to on the ring of all ids. In a group of 500 with the 14 links that the
   mesh makes, it reaches everybody once, after 3.8 hops on average and 7 at most, with some 60 bytes of tags each.
+- **Whom no link leads to** gets it through the service's relay (`tag-mail.ts`), from the voter that no other link is closer to them than. One frame holds the vote with a tag for each of them, and the relay
+  gives each its own part and keeps nothing. What is in it proves itself, so the frame isn't signed: it shows the relay by a [hash chain](PAGE_PEERS.md) whose it is, with one signature every two minutes. A relay
+  that drops such a vote, or changes it, does what it could do with a signed one: whoever misses it asks for it.
 
 - **Whoever isn't in a group** doesn't need its votes. Its members say in their votes which entries came in with each closing (`came`, [ENTRY_FORMAT.md §11](ENTRY_FORMAT.md)), and what more of them say than
   may lie is so. The device compares it with what it holds. If that comes to something else, it asks any of them for the list, which the digest checks. `PlaceVoter` says it with `saysCame`, and
   `PlaceHistories` goes by it. In random networks with liars such a device found the same as the members for every entry, and was never behind them.
+
+- **Not built yet: tags on ordinary pages,** where a few signers wait only for each other, private domains too. It changes no format. A vote that only signers asked for goes out by tag alone. Once each
+  `intervalMs`, one vote on the authority signs all that went out so (`signs`). It does so at once when somebody waits who doesn't sign, for a root or a certificate, before the signers change, and
+  when a tab is hidden or closes. What it takes: the service passes on who asked for a closing (today it doesn't say), not where a domain hides its authors; `companions` and `voters` for domains that
+  close by time; sealed votes in `SessionTags.receive`; and a higher limit on votes a minute (`VOTES_EACH`). Until the signature is there, an entry is final only for the signers.
 
 ### Histories by topic
 
@@ -682,6 +745,16 @@ at `t` is decided with `S(t)` from the accepted authority facts before it. Signe
 change as admins are admitted and removed, and every replica derives the same set for every `t` up to
 the authority domain's final cut. A numeric quorum larger than `n` is capped at `n`.
 
+### A person with most of the devices
+
+By `roles` each device of an owner or administrator has a vote, not each person. A proposal's approvals count people
+([AUTHORITY_MODEL](AUTHORITY_MODEL.md)), but someone with three of five devices decides alone what becomes final. They can't
+write in anybody's name, or change what is final. They can leave out what somebody writes for as long as they like, and also the entry that would remove them.
+
+With [`present`](#members-who-validate-while-present) each person has one vote, whatever number of devices they have. It is worth it where several people hold something in common
+and don't rely on each other: a group's money, a ledger. It costs a vote an hour by one device of each person, two more files to load, and nothing becomes final
+while too many are away. No service breaks ties.
+
 ### With or without a service
 
 `sharedPolicy(key)` gives each owner's and administrator's device 2 votes and the service 1. More than
@@ -699,9 +772,9 @@ Naming it is the log creator's choice, and it changes what can go wrong (`signer
 
 | | Default, no service | `sharedPolicy` |
 | --- | --- | --- |
-| One of two is gone for good | Nothing turns final any more | The log goes on, and they can be removed |
+| One of two is gone for good | Nothing turns final until the owner removes them with two keys, or one and the days | The log goes on, and they can be removed |
 | The service is gone for good | Nothing changes | One owner, or two people who are both there, go on and can name another service |
-| The only owner's only device is lost | Nothing turns final any more | The same ([proposal](SIGNER_REMOVAL.md)) |
+| The only owner's only device is lost | Nothing turns final until the owner takes it off with passkey and code, or one of them and the days | The same |
 | Who can split it: two devices, and each calls something else final for good | One of two administrators, alone, by signing twice | The same, and the service, alone |
 
 A service that sides with one of two administrators can hold off what the other one does, their own
@@ -794,7 +867,9 @@ What a device behind a broken connection wrote in that time is late once the oth
   vote that leaves it out. A service in the policy is such a third
   ([with or without a service](#with-or-without-a-service)). What was final stays final, and writes go on, marked as not final.
   The same goes for a sole signer whose device is lost: the one that takes its place can't close its
-  time. [A proposal](SIGNER_REMOVAL.md) covers both.
+  time. **A step of the owner's keys ends that.** It names the last votes of those before and up to which time they decide, and after that those
+  vote who are left ([where a domain goes on](AUTHORITY_MODEL.md#211-who-signs-for-the-log), `going-on.test.ts`). `removeDevice(device, { proofs })` does it
+  in the same act, `goOnWithout` afterwards.
 - **Joins.** A principal admitted at `t` is a signer only after `t`. Its earlier facts are refused by
   authorization anyway. A self-admission (attestation, invite, open role) is an authority fact of a
   non-signer, so it is accepted only once a quorum of signers covers it in time.
@@ -802,8 +877,9 @@ What a device behind a broken connection wrote in that time is late once the oth
   early. One with a slow clock lists what is dated ahead of it later, and so delays finality where it is needed. Facts dated beyond a replica's clock plus `maxFutureSkewMs` are
   held. Honest authors keep their clocks above the newest time that any signer closed. Votes dated in the future
   are held too, so a signer can't close times ahead of real time.
-- **The revocation window.** A device removed at `r` can still sign facts dated before `r`. They are
-  accepted only if a quorum lists them before it closes `r`, in every domain about half a second after it heard of the removal.
+- **The revocation window.** In a domain ordered in batches there is none: once whoever orders has the removal as final, nothing of the removed device
+  gets in ([a removal](SOVEREIGN_DOMAINS.md#2-ordering-lanes)). In a domain that voters close, a device removed at `r` can still sign facts dated before `r`. They are
+  accepted only if a quorum lists them before it closes `r`, in every such domain about half a second after it heard of the removal.
 
 ### Server load
 
@@ -859,7 +935,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `LogCheckpoint` at the final cut `F`, whose root enough of the log's signers gave in votes. Facts dated `<= F` can't appear later, so reinsertion can't happen |
 | Persistence | Facts, votes, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). Each vote is checked as any vote is. What becomes of its own votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
+| Recovery (`addHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). Each vote is checked as any vote is. What becomes of its own votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
 | Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). Nothing that is closed refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
 | Guest attestation clock | Author time in both. Expiry is bounded by what is closed |
@@ -949,6 +1025,9 @@ online or not, and says that nothing new there is final:
   order, so wherever that stopped (full, switched off), what is left of a domain can be folded.
 - A write from before the authority's checkpoint that only comes later (another device was offline)
   waits until the history is there. The domain shows the rest meanwhile.
+- The history comes from the service or over a link. Two linked devices compare all of the authority,
+  so one that has it gives it to the other, with the votes, while no service answers. It is taken only
+  if the votes decide it up to the cut, as from a service.
 
 The history leaves out what the log refused as late, as a replica's fold does. The registers alone
 show neither such a fact folded by mistake nor one that is missing: a later fact can overwrite what
@@ -983,6 +1062,17 @@ refuses while something is open there (`CHECKPOINT_OWN_WRITES_UNDECIDED`):
 An entry whose body the service dropped shows the time the service indexed it by. A hidden author time
 would show as 0, which a device takes for one behind its base, and it would go on without the entry.
 
+#### A device that comes back after a while
+
+It takes the signed state like a new device where that is cheaper than what it missed: with more than 32 entries under the newest
+checkpoint that it doesn't have (`SIGNED_AHEAD_ENTRIES`), the service answers its opening as it answers a new device's, with what came
+after the state. With fewer it gets the entries.
+
+- What it had shows at once, and until the newer state and all that came after it are here. Then the page goes over in one step.
+- What was written offline shows all the time. What isn't settled yet is settled first, as above. Where that doesn't come to an end the
+  device reads on from where it stood.
+- What it had read stays in its store. The entries in between come when there is time, and check the state ("What a device checks itself").
+
 #### When it takes several signers
 
 A signature under a state is part of a vote, so it reaches every device as votes do, by the service or over links.
@@ -1002,13 +1092,19 @@ device: the state after the last final entry dated through `throughMs`, with eve
 - **Every root that others sign** is compared with the state that this device's own entries give at the same cut, as soon as it has
   them all. That holds with one signer as with a committee, for the authority as for every other domain. It costs a hash where
   the state was kept, and otherwise one fold of the past at a time, never while somebody waits.
-- **A state it started from** on others' signatures is looked at once, in idle time (`checkpoints.checkAfterMs`, 10 s after opening): a
-  session of its own reads the log from the genesis on, starts from no signed state and keeps nothing
-  (`LogSession.checkBases`). If the state comes out as it was signed, it is from then on the device's own word. In a log with more
-  than `checkpoints.checkEntries` entries (5,000) the signatures stand until the device has the entries for another reason. The
-  session of this check only reads: it signs no vote, since a key's votes are one chain.
+- **A state it started from** on others' signatures is checked by reading what lies under it, in idle time (`checkpoints.checkAfterMs`,
+  10 s after opening): a session of its own goes on where this device's own reading stood, from the log's start where there was none
+  (`LogSession.checkBases`). It asks for 256 entries at a time, only while the page waits for nothing, and not where the browser says
+  to save data. What it has read lies in the device's store beside the rest (`own-reading.ts`), so it goes on from there after the
+  app was closed. If the state comes out as it was signed, it is from then on the device's own word, and the device has the log's
+  whole history (`holdsHistory`): one more place that a service which lost the log can get it back from. In a log with more than
+  `checkpoints.checkEntries` entries (5,000) still to be read the signatures stand. The authority is the exception on a device that
+  governs the log: it reads and keeps all of that, however much it is, so that it can give the log to a new host. This session only
+  reads: it signs no vote, since a key's votes are one chain.
+- **With little room left** (under 256 MB) a device keeps no history for others. It checks the state all the same, a piece at a time,
+  and lets each piece go again. What it kept before goes too. The state, and what it wrote itself, stay.
 - **If another state comes out, those who signed said what the log doesn't hold.** `status.wrongRoots` names the domain, the cut, the
-  root and the signers. A device that had started there folds the log from the start and shows that.
+  root and the signers. A device that had started there goes over to what the entries say.
 - **No verdict** where the service no longer has all of the entries, or this device lacks a key. Then the signatures are all there is.
 
 Nothing on the page waits for any of this. A signer alone can so mislead a new device for as long as it takes to read the
@@ -1020,8 +1116,8 @@ The service is storage, not the only way in. While the service does not answer (
 the device is offline or has no service, or none answered within `checkpoints.serviceWaitMs`,
 default 10 s), a device asks each linked peer for the checkpoint it offers of each held domain it
 reads (`ckpt-want` on the fact lane, `log-peer-facts.ts`). A peer offers the newest checkpoint it
-installed or published: the claim with the signers' votes for its root, where the bundle is, and every content node the bundle's
-parts reach, as stored (a private domain's bundle stays the ciphertext the service holds). It
+installed or published: the claim with the signers' votes for its root, where its header is, and the content nodes the header
+reaches, with the parts of the state and the programs that go along, as stored (a private domain's header and state stay the ciphertext the service holds). It
 serves a domain only to a peer the log lets read it, within a byte budget per link.
 
 What is trusted, and what is still checked: the peer is not trusted at all. Each node is stored
@@ -1085,6 +1181,7 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | How old the word of another log may be (`age`, `old` of a source) | `state-tree/src/shown.ts`, `authority-sources.ts` | Fold | The entry's author time, against the times under that log's signed root |
 | Request freshness, signal nonces | `log-service-runtime.ts` | Local | The service's clock (it guards its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Local | The service's clock (it guards its storage) |
+| Time limits in a program's own rules (`ctx.before`, `ctx.deadline`) | `command-deadlines.ts`, `domain-fold.ts`, `vote-due.ts` | Fold | Author time with votes that close the domain past each limit ([deadlines](#deadlines)) |
 | Guest limits of a domain | `allowance.ts`, `domain-fold.ts` | Fold | Fixed windows of the time that counts in the domain, in its order ([guest limits](#guest-limits)) |
 | How much of guests the service stores | `log-service-runtime.ts` | Local | The service's clock, entries and uploads together, twice the limits |
 | Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Local | The receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`) |

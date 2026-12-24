@@ -28,6 +28,12 @@ export const PULL_PAGE_ENTRIES = 1024
 
 /** Entries per domain a boot carries at most; the session pulls the rest page by page. */
 export const BOOT_DELTA_ENTRIES = 256
+/**
+ * With more missing than this under the newest signed state, a device takes that state. Where the state needs one more
+ * request (0.1 s away), both cost the same at about 75 entries on a computer (`page-log.check.ts`, `BENCH_BACK`), and
+ * at about 20 on a device that takes four times as long for each, say a phone.
+ */
+export const SIGNED_AHEAD_ENTRIES = 32
 
 /** Most certificates of the `settled-sequence` lane one `putCertificates` call takes. */
 export const PUT_CERTIFICATES_BATCH = 16

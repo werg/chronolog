@@ -14,6 +14,7 @@ import { clearObjectStoreCaches, ObjectLog, type ObjectStorageBucket } from './o
 import { LogApplicationSession } from './log-application.js'
 import { LogStoreKeys } from './log-session-storage.js'
 import { createMemoryBucket } from './memory-bucket.fixture.js'
+import { publicNames } from './public-name.js'
 import type { DomainLogGenesis, JointEntry } from './log-session-types.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 
@@ -77,8 +78,8 @@ async function setup(store: BytesStore, logs = 1) {
   /** Which of `nodes` the service gives out: this one and one opened again say the same. */
   const served = async (nodes: readonly Node[], logId = ids[0]!) => {
     const hashes = nodes.map(n => n.hash)
-    const { absent } = await host.getContent(logId, hashes)
-    expect((await open().getContent(logId, hashes)).absent).toEqual(absent)
+    const { absent } = await host.getContent(logId, publicNames(hashes))
+    expect((await open().getContent(logId, publicNames(hashes))).absent).toEqual(absent)
     return nodes.map(n => !absent.includes(n.hash))
   }
   const stored = (nodes: readonly Node[]) => Promise.all(nodes.map(async n => (await store.get(`cas/pub/${n.hash}`)) !== null))
@@ -105,7 +106,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     // What only the withdrawn root reached is gone, at every depth; what another root reaches stays
     expect(await t.served(all)).toEqual([true, false, false, false, true])
     expect(await t.stored(all)).toEqual([true, false, false, false, true])
-    expect(await t.host.holdsContent(t.ids[0]!, all.map(n => n.hash))).toEqual({ held: [shared.hash, other.hash] })
+    expect(await t.host.holdsContent(t.ids[0]!, publicNames(all.map(n => n.hash)))).toEqual({ held: [shared.hash, other.hash] })
     // It can be sent and named again; until then an entry naming it is refused
     expect(await handIn(t.host, t.ids[0]!, { domain: 'app', ...t.naming([root]) })).toMatchObject({ ok: false, code: 'CONTENT_UNAVAILABLE' })
     await t.host.putContent(t.put([own, middle, root], [root]))
@@ -119,25 +120,25 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     const store = STORES[kind]!(), t = await setup(store), logId = t.ids[0]!
     const lost = node(), leaf = node(), middle = node([lost, leaf]), root = node([middle]), all = [lost, leaf, middle, root]
     await t.host.putContent(t.put(all, [root]))
-    const first = await t.write([root]), held = async (host = t.host) => (await host.holdsContent(logId, all.map(n => n.hash))).held
+    const first = await t.write([root]), held = async (host = t.host) => (await host.holdsContent(logId, publicNames(all.map(n => n.hash)))).held
     expect(await held()).toHaveLength(4)
     const get = store.get.bind(store)
     // A store that fails says nothing about what it holds
     store.get = key => (key === `cas/pub/${lost.hash}` ? Promise.reject(new Error('unavailable')) : get(key))
-    await t.open().getContent(logId, [lost.hash]).catch(() => undefined)
+    await t.open().getContent(logId, publicNames([lost.hash])).catch(() => undefined)
     store.get = get
     expect(await held(t.open())).toHaveLength(4)
 
     await store.delete!(`cas/pub/${lost.hash}`)
     clearObjectStoreCaches()
     const host = t.open()
-    expect((await host.getContent(logId, all.map(n => n.hash))).absent).toEqual([lost.hash])
+    expect((await host.getContent(logId, publicNames(all.map(n => n.hash)))).absent).toEqual([lost.hash])
     // A device asks from the top down what it need not send
     for (const h of [host, t.open()]) expect(await held(h)).toEqual([leaf.hash])
     await expect(host.putContent(t.put([], [root]))).rejects.toThrow(`CONTENT_UNAVAILABLE:${lost.hash}`)
     await host.putContent(t.put([lost, middle, root], [root]))
     for (const h of [host, t.open()]) expect(await held(h)).toHaveLength(4)
-    expect((await t.open().getContent(logId, all.map(n => n.hash))).absent).toEqual([])
+    expect((await t.open().getContent(logId, publicNames(all.map(n => n.hash)))).absent).toEqual([])
     // Withdrawn, it all goes: nothing was counted twice
     t.clock.ms++
     expect(await handIn(host, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: t.owner, authorTimeMs: t.clock.ms, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [first] }] }) })).toMatchObject({ ok: true })
@@ -255,7 +256,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     const ref = { resource: `cas:sha256-${picture}` }
     const first = await app.write('book', 'add', ref)
     await app.sync()
-    expect((await t.host.getContent(logId, [picture])).absent).toEqual([])
+    expect((await t.host.getContent(logId, publicNames([picture]))).absent).toEqual([])
     t.clock.ms++
     // The device knows that the service has the picture; the only entry naming it is withdrawn on the way
     between = () => t.withdraw([first.id])
@@ -265,7 +266,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(app.session.refusalOf(second.id)).toBeUndefined()
     expect(app.status.pendingOperations).toBe(0)
     expect((await t.host.pullAfter(logId, 'app', '')).entries.filter(e => said(e.entry) !== undefined).map(e => e.id)).toEqual([second.id])
-    expect((await t.host.getContent(logId, [picture])).absent).toEqual([])
+    expect((await t.host.getContent(logId, publicNames([picture]))).absent).toEqual([])
     await app.close()
   })
 
@@ -386,7 +387,7 @@ describe('two processes on one bucket', () => {
     expect(await request(slow, loses)).toMatchObject({ ok: true })
     expect([met, tries]).toEqual([true, 2])
     const fresh = openLogServiceHost({ identity: t.identity, store: new ObjectLog(memory.process(), 'p').store, now: () => t.clock.ms, autoVote: false })
-    const { nodes: got, absent } = await fresh.getContent(logId, nodes.map(n => n.hash))
+    const { nodes: got, absent } = await fresh.getContent(logId, publicNames(nodes.map(n => n.hash)))
     expect(absent).toEqual([])
     expect(got.map(n => n.hash).sort()).toEqual(nodes.map(n => n.hash).sort())
     expect((await fresh.pullAfter(logId, 'app', '')).entries.map(e => said(e.entry) !== undefined)).toEqual([false, true])

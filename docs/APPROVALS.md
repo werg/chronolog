@@ -71,8 +71,11 @@ button.onclick = async () => {
 }
 ```
 
-`submit`, `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic`, `rebindTopic`, `setSource` and `setApproval` take `approved`. It works from a page whose session runs in a Worker too.
+`confirmDevice`, `letSign` and `removeDevice` take the window as `with` or in `proofs`. `submit`, `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic`, `rebindTopic`, `setSource` and `setApproval` take `approved`. It works from a page whose session runs in a Worker too.
 
+- `removeDevice(device, { approved })` locks a lost device out ([shown rows](SHOWN.md) §1). It asks for two entries under one yes: a vote that names the device, and the device that comes in for it, and what the passkey says
+  of who signs for the log. The window shows both as one thing, "Lock out this device, everywhere, now?", with the devices' numbers
+  and, as the page's word, what the log calls them (`object` gets `{ name }`). What the vote doesn't name counts nowhere by it.
 - `object` hands over bytes the window wants to look at. `app.approvalObject` has what the log has. Git objects and published files are the page's to find.
 - `writes: 2` asks for two writes in one window with one yes, such as a merge and the release made from it.
   A single call that makes several entries counts as one write: it marks each but the last with `more` in its `ApprovalAsk`.
@@ -98,6 +101,8 @@ Give it an **origin of its own**, with nothing else on it that others can change
 
 - **What stands there comes from what it signs.** A merge names two commits. The window gets their directories and files from the page and checks each against its hash, then compares them itself. All changed files are listed and each opens, however many there are.
 - **What others wrote stands as theirs**, with characters shown that would hide something: the commit's message, its author's name.
+- **A device to confirm** ([authority](AUTHORITY_MODEL.md) §2.15) is shown with the four digits that it shows itself, if it is there. The window works them out with that device. The page only passes the messages on (`app.approvalObject`), and
+  has one guess in 10,000. On the new device itself there is nothing to compare, and the window says so.
 - **What it can't show, it doesn't sign.** An unknown field, a second command beside the first or a missing directory: there is no button.
 - Its key comes out of the passkey for one yes, signs that, and is wiped. It is another key for the logs of each device that began one. No page gets it.
 - The button works after a moment in front, so a double click on the page agrees to nothing.
