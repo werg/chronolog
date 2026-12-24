@@ -1,11 +1,11 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
-import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry, } from './log-entries.js'
-import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
+import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } from './log-entries.js'
+import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement, closableThrough, closesAt } from './log-anchors.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage, type ShownCheck } from '@chronolog/kernel'
+import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import {
   ContentAddressedStore,
@@ -21,9 +21,8 @@ import {
   type TransferOutcome,
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
-import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
+import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, assertionOf, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit } from './datalog-authority.js'
 import { workerOf, worksForPersonOf } from './authority-members.js'
-import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, assertionOf, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, mayRestore } from './datalog-authority.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
 import { accountSubject, can as canOn, fromOf, PAGE, holdsWithin } from '@chronolog/authority'
@@ -53,7 +52,7 @@ import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
+import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage, ContentUnavailable } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -73,8 +72,6 @@ import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, checkLogSignalFrame, decodeLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
 } from './log-signal-frame.js'
-/** A guest fact the service counts (`EntryKeys.guests`); its limits are those of the authority as it stands when it is counted. */
-type HeldGuestFact = Omit<GuestQuotaItem, 'limits' | 'decided'> & { readonly domain: string }
 
 /** A signer's key as it is stored with a log. `first`: the storage position of the first thing it signed there, null as long as that is only requests. */
 type StoredKey = readonly [scheme: string, key: Uint8Array, first: string | null]
@@ -229,12 +226,9 @@ const EntryKeys = {
   counted: (logId: string) => `${LogStoreKeys.log(logId)}signers-counted`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
   /** What each signer offers as the domain's checkpoint, by its id, until enough of them signed the same. */
-  offeredCheckpoints: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpf/${encodeURIComponent(domain)}`,
   /** Set while the domain's current checkpoint may still hold what the log withdrew or hid since: its bundle goes with the next one. */
   outdatedCheckpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpo/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
-  /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
-  guests: (logId: string) => `${LogStoreKeys.log(logId)}gq/`,
   /** The latest sign-in a guest's accepted facts carried (`SignedInGuest`), by signer: who may use signals as a signed-in guest. */
   signedInGuest: (logId: string, signerHex: PrincipalId) => `${LogStoreKeys.log(logId)}sg/${signerHex}`,
 } as const
@@ -258,10 +252,29 @@ const LOOSE_CONTENT_MS = 24 * 60 * 60 * 1000
 /** Nodes a log notes as lost at most: the rest it notes as it finds these again. */
 const MAX_LOST_CONTENT = 4096
 /** Whether a log has the node and everything under it. While some node is `lost`, only a leaf shows that by itself. */
+const lostIn = (raw: Uint8Array | null): ReadonlySet<string> => new Set(raw === null ? [] : decodeRecord<readonly string[]>(raw))
 const heldWhole = (state: number, hash: string, lost: ReadonlySet<string>): boolean =>
   state >= (lost.size === 0 ? ContentState.WHOLE : ContentState.LEAF) && !lost.has(hash)
 /** Nodes read together while content is dropped. */
 const CONTENT_DROP_PARALLEL = 32
+/** Nodes looked up together while a declared graph is gone through. */
+const CONTENT_WALK_PARALLEL = 128
+/** Missing nodes named in one refusal. */
+const MAX_ABSENT_NAMED = LOG_SERVICE_HOLDS_CONTENT_HASHES
+
+type NodeRead = { readonly links: readonly string[] }
+/** Of `hashes`, the public nodes `cas` has, each checked against its hash. */
+async function readNodes(cas: ContentAddressedStore | null, hashes: readonly string[]): Promise<ReadonlyMap<string, NodeRead>> {
+  const out = new Map<string, NodeRead>(), read = cas === null || hashes.length === 0 ? [] : await cas.getTransferBodies(hashes, 'deflate-raw', { links: true })
+  for (const [i, node] of read.entries()) {
+    if (!node.ok) throw node.error
+    if (node.value !== null) out.set(hashes[i]!, { links: node.value.links ?? [] })
+  }
+  return out
+}
+
+/** A node the log lacks: the root it lies under, and the node that links it (null for a root). `vouched`: shared content says it has it. */
+interface AbsentNode { readonly hash: string; readonly root: string; readonly linkedBy: string | null; readonly inLog: string; readonly vouched: boolean }
 
 const receiptOf = ({ id, copy, at }: StoredLogEntry): EntryReceipt => ({ id, copy, at })
 const withoutBytes = ({ entry: _, ...row }: StoredLogEntry): StoredLogEntry => row
@@ -379,8 +392,10 @@ export interface SharedContentSource {
   /** The nodes, in the CAS store layout (`cas/pub/<hash>`). */
   readonly store: BytesStore
   /**
-   * Whether the whole graph under `hash` is held (an admitted root, or a node under one). Asked of
-   * nodes a log lacks; it should answer from an index, never by walking the graph.
+   * Whether the whole graph under `hash` is held: only for one that was checked down to its last node
+   * (an admitted root, or a node under one), since nothing below is looked at or sent again after a yes.
+   * It should answer from an index, never by walking the graph. Of a graph that is still filling the
+   * answer is no; the service then takes from `store` what is there.
    */
   holdsWhole(hash: string): Promise<boolean>
   /**
@@ -406,8 +421,9 @@ export function parentLogSharedContentSource(params: {
   const isPubCasKey = (key: string): boolean => key.startsWith('cas/pub/')
   const holdsManyWhole = async (hashes: readonly string[]): Promise<readonly boolean[]> => {
     if (hashes.length === 0) return []
-    const keys = hashes.map(h => LogStoreKeys.content(logId, h))
-    return (await readBytesMany(parent, keys)).map(raw => raw !== null && decodeRecord<ContentMark>(raw)[0] >= ContentState.WHOLE)
+    const [gone = null, ...marks] = await readBytesMany(parent, [LogStoreKeys.lostContent(logId), ...hashes.map(h => LogStoreKeys.content(logId, h))])
+    const lost = lostIn(gone)
+    return marks.map((raw, i) => raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], hashes[i]!, lost))
   }
   return {
     store: {
@@ -658,8 +674,8 @@ export class LogService {
   readonly #authorityChanges: [logId: string, change: AuthorityChange][] = []
   /** Logs the current run read or changed. */
   readonly #touched = new Set<string>()
-  /** Guests' content uploads in the current window, by log (`#countGuestUpload`). */
-  readonly #guestWindows = new Map<string, { bucket: number; windowMs: number; counts: Map<string, number> }>()
+  /** What guests handed in, by log and domain (`#countGuest`). */
+  readonly #guestRows = new Map<string, Map<string, Uint8Array>>()
 
   /**
    * Run one call alone and commit its writes together. A call that throws writes nothing, and the
@@ -964,7 +980,7 @@ export class LogService {
       this.#announced.delete(logId)
       const payload: LogChangeNotice | null = log === undefined ? null : {
         mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
-        // Statements are named by a flag alone: a linked member that took none since syncs for them
+        // Votes are named by a flag alone: a linked member that took none since syncs for them
         entries: announced === undefined ? [] : announced.entries,
         ...(announced === undefined || (announced.sealed !== null && announced.sealed.size === 0) ? {} : { sealed: announced.sealed === null ? null : [...announced.sealed] }),
         ...(announced?.lockboxes === true ? { lockboxes: true } : {}),
@@ -1996,9 +2012,7 @@ export class LogService {
     if (refused !== null) return refused
     // A binding declares its module, imports, config and initial state: folds read them from here
     const absent = await this.#absentContent(logId, contentOf(row))
-    if (absent !== null) {
-      return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the entry declares content ${absent} the log does not hold; put it first (putContent)` }
-    }
+    if (absent !== null) return this.#contentUnavailable(row.id, absent)
     const authorTime = row.at
     // Dated before the log existed: every replica refuses it (`before_genesis`), so it is never stored
     if (authorTime < log.genesis.createdAtMs) {
@@ -2280,6 +2294,7 @@ export class LogService {
       const content = params.content
       if (content.logId !== logId) return Promise.reject(new Error('CONTENT_UNAUTHORIZED:REQUEST_LOG_MISMATCH'))
       return this.#run(async () => {
+        // Where a root lacks a node, the entries that declare it say so, each for itself
         const { plainNodes } = await this.#ingestContent(content)
         return this.#submitEntries(logId, params.domain, params.items, plainNodes)
       })
@@ -2311,7 +2326,8 @@ export class LogService {
   async #submitTogether(logId: string, { entries = [], content }: Pick<OpenLogParams, 'entries' | 'content'>): Promise<EntryReceipt[]> {
     if (entries.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     if (content !== undefined && content.logId !== logId) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_LOG_MISMATCH')
-    const plainNodes = content === undefined ? undefined : (await this.#ingestContent(content)).plainNodes
+    const taken = content === undefined ? undefined : await this.#ingestContent(content), plainNodes = taken?.plainNodes
+    if (taken !== undefined && taken.refused !== null) throw new Error(taken.refused)
     const stored: EntryReceipt[] = []
     for (const [index, { domain, lockboxes, ...item }] of entries.entries()) {
       const refuse = (refusal: JointRefusal['refusal']): never => { throw new JointRefusal(index, refusal) }
@@ -2441,7 +2457,7 @@ export class LogService {
    * it but what `GUEST_NOTES` names. The latest authority only narrows
    * it: a ban or a closed topic since refuses it, as it would any guest write dated back. An
    * admission since does not: its author is a member there, so no guest, yet its write, on its way
-   * when the admission folded, was a guest's at its time (specs/tla/GuestQuota.tla `NoLostWrite`).
+   * when the admission folded, was a guest's at its time.
    */
   async #guestOf(log: HostLogState, registers: AuthorityRegisters, domain: string, entry: LogEntry): Promise<{ readonly account: string | null; readonly joins?: unknown } | undefined> {
     if (!opensWrites(registers)) return undefined
@@ -2476,102 +2492,25 @@ export class LogService {
   }
 
   /**
-   * Check a guest's entry against the log's guest limits as every replica counts them
-   * (log-guest-quota.ts): with the guest facts held in the window of its author time, in authored
-   * order. Refused for good (`quota`) when it would be excluded, or when the window already holds
-   * twice a limit's facts of its key, account or of all guests (an author dating facts ever earlier
-   * would otherwise have each stored while pushing a later one out). Kept with the log, so a
-   * restarted service counts the same. Taken: it joins the window's index.
+   * Count what a guest hands in, an entry or an upload: twice what a domain takes of its guests, by this service's clock and in its memory. What counts in
+   * the log every replica counts by itself (`spendGuest`); this only keeps somebody from filling the store with what counts nowhere, and with content.
+   * An upload names no domain: it goes on the count of the first one that takes one more.
    */
-  async #checkGuestQuota(log: HostLogState, row: StoredLogEntry, entry: LogEntry): Promise<SubmitEntryResult | null> {
-    const logId = log.genesis.logId, { domain, at: t, copy: factId } = row
-    const item = await this.#guestQuotaItemAt(log, row, entry)
-    // Claims that a guest makes later (`attest: 'deferred'`) are not counted: each of them
-    // names a command of the same guest, which was (`#guestOf`), so the commands bound them
-    if (item === null && commandTopics(entry).length === 0) return null
-    if (item === null) return { ok: false, code: 'UNAUTHORIZED', reason: 'no guest standing at the entry\'s date' }
-    const { from, to } = guestQuotaWindow(t, item.limits)
-    const held: GuestQuotaItem[] = []
-    const prefix = EntryKeys.guests(logId)
-    // The window, and before it the look back that says whether a key is new (counted as they stand)
-    const since = Math.max(0, Math.min(from, t - guestQuotaLookBackMs(item.limits)))
-    for (const row of await this.#scanRange(prefix, logTimeKey(since), logTimeKey(to))) {
-      const c = decodeRecord<HeldGuestFact>(row.value)
-      if (c.id === factId || log.authority.withdrawn.has(domainFactKey(c.domain, c.id))) continue
-      const regs = await this.#registersBefore(log, c.t)
-      if (opensGuestWrites(regs)) held.push({ ...c, limits: guestLimitsOf(regs.guestLimits), ...(c.t < from ? { decided: true as const } : {}) })
-    }
-    const l = item.limits
-    const inWindow = held.filter(h => h.t >= from)
-    const crowded = inWindow.length >= 2 * l.perLog || inWindow.filter(h => h.key === item.key).length >= 2 * l.perKey ||
-      (item.account !== null && inWindow.filter(h => h.account === item.account).length >= 2 * l.perAccount)
-    if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {
-      return { ok: false, code: 'quota', reason: `past the log's guest limits in the window ${from}..${to} of its author time` }
-    }
-    this.#put(prefix + logTimeKey(t) + '-' + factId, { id: factId, domain, t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
-    return null
-  }
-
-  /** `entry` as the guest limits count it, under the authority through its date (as replicas fold it). */
-  async #guestQuotaItemAt(log: HostLogState, row: StoredLogEntry, entry: LogEntry): Promise<GuestQuotaItem | null> {
-    return guestQuotaItem(entry, row.entry!.length, authorityGenesisOf(log.genesis), await this.#registersBefore(log, row.at))
-  }
-
-  /** Rows of `prefix` whose key after it lies in `[from, to)` (fixed-width keys), with this transaction's writes. */
-  async #scanRange(prefix: string, from: string, to: string): Promise<BytesStoreEntry[]> {
-    const out = new Map<string, Uint8Array>()
-    for await (const row of this.store.iteratePrefix(prefix, { after: prefix + from, before: prefix + to })) {
-      const rest = row.key.slice(prefix.length)
-      if (rest < from) continue
-      if (rest >= to) break
-      out.set(row.key, row.value)
-    }
-    for (const [key, value] of this.#tx ?? []) {
-      if (!key.startsWith(prefix)) continue
-      const rest = key.slice(prefix.length)
-      if (rest < from || rest >= to) continue
-      if (value === null) out.delete(key)
-      else out.set(key, value)
-    }
-    return [...out].map(([key, value]) => ({ key, value }))
-  }
-
-  /**
-   * Count a guest's content upload (`putContent` batch) against the log's guest limits, in the
-   * current window of this service's clock: with the guest facts the log holds in that window (by
-   * author time) and the uploads it took in it, per key, per account and for all guests. Uploads are
-   * no part of the log, so they never count against facts (replicas could not count them); facts
-   * count against uploads. Uploads are counted in memory.
-   */
-  async #countGuestUpload(log: HostLogState, keyHex: string, guest: { readonly account: string | null }, nowMs: number): Promise<SubmitEntryResult | null> {
-    const limits = guestLimitsOf(log.authority.guestLimits)
-    const bucket = Math.floor(nowMs / limits.windowMs)
-    let w = this.#guestWindows.get(log.genesis.logId)
-    if (w === undefined || w.bucket !== bucket || w.windowMs !== limits.windowMs) {
-      w = { bucket, windowMs: limits.windowMs, counts: new Map() }
-      this.#guestWindows.set(log.genesis.logId, w)
-    }
-    const facts = new Map<string, number>()
-    const from = bucket * limits.windowMs
-    const own: number[] = []
-    const since = Math.max(0, Math.min(from, nowMs - guestQuotaLookBackMs(limits)))
-    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(since), logTimeKey(from + limits.windowMs))) {
-      const c = decodeRecord<HeldGuestFact>(row.value)
-      if (c.key === keyHex) own.push(c.t)
-      if (c.t < from) continue
-      for (const who of ['log', `key:${c.key}`, ...(c.account !== null ? [`account:${c.account}`] : [])]) facts.set(who, (facts.get(who) ?? 0) + 1)
-    }
-    // A new key uploads at its newcomer rate too
-    const perKey = guestQuotaNewKey(own, nowMs, limits) ? Math.min(limits.perKey, limits.perNewKey) : limits.perKey
-    const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, perKey]]
-    if (guest.account !== null) counted.push([`account:${guest.account}`, limits.perAccount])
-    for (const [who, max] of counted) {
-      if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) >= max) {
-        return { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: who === 'log' ? 'guests' : who, bucket: BigInt(bucket) }
+  #countGuest(log: HostLogState, domains: readonly string[], guest: { readonly key: string; readonly account: string | null; readonly bytes: number }): SubmitEntryResult | null {
+    const { logId } = log.genesis, nowMs = this.#now()
+    let refused: SubmitEntryResult = { ok: false, code: 'UNAUTHORIZED', reason: 'no domain takes anything of guests' }
+    for (const domain of domains) {
+      const limits = guestLimitsOf(log.authority, domain), at = `${logId}/${domain}`, held = this.#guestRows.get(at) ?? new Map<string, Uint8Array>()
+      const spent = spendGuest(held, nowMs, guest, { ...limits, perKey: 2 * limits.perKey, perNewKey: 2 * limits.perNewKey, perAccount: 2 * limits.perAccount, perDomain: 2 * limits.perDomain })
+      if ('rows' in spent) {
+        for (const [who, row] of spent.rows) if (row === null) held.delete(who); else held.set(who, row)
+        this.#guestRows.set(at, held)
+        return null
       }
+      if (spent.refused === 'too_large') return { ok: false, code: 'ENTRY_INVALID', reason: `GUEST_ENTRY_TOO_LARGE:${limits.maxEntryBytes}` }
+      refused = { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: guest.key, bucket: BigInt(Math.floor(nowMs / limits.windowMs)) }
     }
-    for (const [who] of counted) w.counts.set(who, (w.counts.get(who) ?? 0) + 1)
-    return null
+    return refused
   }
 
   /** Whether a private log has never heard of `id`, nor lets such keys write: it is told nothing else, whatever it sent. */
@@ -2652,17 +2591,20 @@ export class LogService {
     // Named senders need write at the entry's date (the authored-order authority fold before
     // it). A key that has not joined is judged by the grants, as replicas judge it from the entry itself
     // (`guestStanding`): on a page open to it its write joins the page (a member's write under its role, no
-    // guest budget); where only a topic is open it writes as a guest, counted against the log's guest limits.
+    // guest budget); where only a topic is open it writes as a guest, within the domain's limits for guests.
     // Either way its execution claims need `decide`.
     let guest: { readonly account: string | null } | undefined
     if (on !== null) {
       if (!await this.#mayVote(log, on, by)) return refuse('UNAUTHORIZED', `Principal ${by.slice(0, 12)} signs nothing for ${on}`)
     } else if (!hidden) {
       // One that takes another over: its importer writes as a member. The command's author is judged as if it
-      // wrote here at that time: a member's write, or a guest's counted against the limits
+      // wrote here at that time: a member's write, or a guest's
       const taken = said === null || said.takes === null ? null : writingOf(said), writers = [{ by, entry: said }, ...taken === null ? [] : [{ by: taken.by, entry: taken }]]
       const registers = await this.#registersAt(log, row.at, evaluations)
+      // For a batch program: it decides itself who may do what, and whoever hasn't joined says nothing beside it
+      const free = registers.programsDecide(domain, said === null ? null : commandTopics(said)) && !said?.notes.some(note => !GUEST_NOTES.has(note.relation))
       for (const writer of writers) {
+        if (free && writer.entry === said) continue
         if (isJoined(registers, writer.by) && this.#writesIn(log, registers, writer.by, row.at, domain)) continue
         const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
         if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)
@@ -2676,10 +2618,11 @@ export class LogService {
     // declaring content the log does not hold in full is refused, never settled (`declaredContent`;
     // a sealed one's declarations stand in clear)
     const absent = await this.#absentContent(logId, contentOf(row))
-    if (absent !== null) return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the entry declares content ${absent} the log does not hold; put it first (putContent)` }
+    if (absent !== null) return this.#contentUnavailable(row.id, absent)
 
-    if (guest !== undefined) {
-      const refused = await this.#checkGuestQuota(log, row, said!)
+    // Claims that a guest makes later (`attest: 'deferred'`) are not counted: each names a command of the same guest, which was
+    if (guest !== undefined && commandTopics(said!).length > 0) {
+      const { by: key, parts } = writingOf(said!), refused = this.#countGuest(log, [domain], { key, account: guest.account, bytes: encodeKernelCbor(parts).length })
       if (refused !== null) return refused
     }
 
@@ -2720,12 +2663,11 @@ export class LogService {
   }
 
   /**
-   * Keep a checkpoint of a domain's final state, signed by those who sign for the log. The request comes from one of
-   * them, or from who may `anchor` the domain: what stands beside the root isn't signed, and somebody else could spoil it. Where
-   * it takes more signers than those in it, it waits for the others to offer the same root, and is null until then. The
-   * service can't tell whether the cut is final, and no reader asks it to: they check the signatures, and what is there against the root.
+   * Keep a checkpoint of a domain's final state, signed by enough of those who sign for the log: whoever holds their votes brings it whole.
+   * The request comes from one of them, or from who may `anchor` the domain: what stands beside the root isn't signed, and somebody else
+   * could spoil it. The service can't tell whether the cut is final, and no reader asks it to: they check the signatures, and what is there against the root.
    */
-  publishCheckpoint(logId: string, request: SignedHostRequest<PublishedCheckpoint>): Promise<BootCheckpoint | null> {
+  publishCheckpoint(logId: string, request: SignedHostRequest<PublishedCheckpoint>): Promise<BootCheckpoint> {
     return this.#run(async () => {
       const log = await this.#getLog(logId), { domain, throughMs, before, votes, state, bundle, picture } = request.body
       if (this.#isStranger(log, idOf(request.signer))) throw new Error('CHECKPOINT_UNAUTHORIZED')
@@ -2750,33 +2692,14 @@ export class LogService {
       const named = Array.isArray(votes) && votes.length <= MAX_SIGNERS ? rootNamed(votes) : null
       if (named === null || !Number.isSafeInteger(throughMs) || throughMs > named.cut.throughMs || named.cut.throughMs > this.#now() + this.#maxFutureSkewMs(log.genesis, domain)) throw new Error('CHECKPOINT_VOTES_INVALID')
       if (state !== null && ((await this.#get<ContentMark>(LogStoreKeys.content(logId, state)))?.[0] ?? 0) < ContentState.WHOLE) throw new Error('CHECKPOINT_STATE_UNKNOWN: put the state first')
-      // Each is right for itself; whether they are enough comes after
-      // The keys are here: each of these signers has just asked for something, or their votes came before the root
-      const offers = EntryKeys.offeredCheckpoints(logId, domain), offered = { ...await this.#get<Readonly<Record<string, LogCheckpoint>>>(offers) }
-      const keyOf = await this.#keysOfShown(logId, [...votes, ...Object.values(offered).flatMap(o => o.votes)])
-      const { signedBy: { weight, keys }, picture: made } = checkRoot({ ...signers, lists: new Map([[purpose, { ...list, need: 1 }]]) }, domain, votes, keyOf)
+      // Their keys are here: each of these signers has given its vote before the root counted
+      const { picture: made } = checkRoot(signers, domain, votes, await this.#keysOfShown(logId, votes))
       if (picture !== undefined) {
         const root = contentRootOf(picture)
         if (made === null || root !== bytesToHex(made)) throw new Error('CHECKPOINT_PICTURE_INVALID')
         if (((await this.#get<ContentMark>(LogStoreKeys.content(logId, root)))?.[0] ?? 0) === ContentState.NONE) throw new Error('CHECKPOINT_PICTURE_UNKNOWN: put the picture as content first')
       }
-      let cp: LogCheckpoint = { domain, throughMs, before, votes, ...(bundle ? { bundle } : {}), ...(picture ? { picture } : {}) }
-      if (weight < list.need) {
-        const others = Object.values(offered).filter(o => { const root = rootNamed(o.votes)!; return sameStep(root.under, named.under) && root.stateRoot === named.stateRoot && root.cut.throughMs === named.cut.throughMs && root.cut.authorityMs === named.cut.authorityMs })
-        const all = new Map([...others.flatMap(o => o.votes), ...votes].map(vote => [bytesToHex(vote.head.by), vote]))
-        if ([...all.keys()].reduce((sum, key) => sum + (list.signers[key]?.weight ?? 0), 0) < list.need) {
-          // One of each signer: the next takes its place, with the content it names
-          const [first] = Object.keys(keys)
-          offered[first!] = cp
-          this.#put(offers, offered)
-          await this.#nameContent(logId, contentNamer.offered(domain, first!), [...bundle?.roots ?? [], ...(state === null ? [] : [state]), ...(picture === undefined ? [] : [contentRootOf(picture)])])
-          return null
-        }
-        // The picture that enough of them name, whoever of them brought it
-        const { picture: _, ...rest } = cp, agreed = checkRoot(signers, domain, [...all.values()], keyOf).picture
-        const shown = agreed === null ? undefined : [picture, ...others.map(o => o.picture)].find(p => p !== undefined && contentRootOf(p) === bytesToHex(agreed))
-        cp = { ...rest, votes: [...all.values()], ...(shown ? { picture: shown } : {}) }
-      }
+      const cp: LogCheckpoint = { domain, throughMs, before, votes, ...(bundle ? { bundle } : {}), ...(picture ? { picture } : {}) }
       const key = EntryKeys.checkpoint(logId, domain), prev = await this.#get<LogCheckpoint>(key)
       const names = [...bundle?.roots ?? [], ...(cp.picture === undefined ? [] : [contentRootOf(cp.picture)])]
       if (names.length > 0) await this.#nameContent(logId, contentNamer.checkpoint(domain, throughMs), names)
@@ -2790,12 +2713,6 @@ export class LogService {
           await this.#dropCheckpoints(logId, domain, throughMs)
         }
         if (domain !== AUTHORITY_DOMAIN && prev && throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log, domain, prev)
-      }
-      const over = Object.keys(offered).filter(signer => offered[signer]!.throughMs <= throughMs)
-      if (over.length > 0) {
-        for (const signer of over) { delete offered[signer]; await this.#nameContent(logId, contentNamer.offered(domain, signer), []) }
-        if (Object.keys(offered).length === 0) this.#del(offers)
-        else this.#put(offers, offered)
       }
       return cp
     })
@@ -3261,11 +3178,11 @@ export class LogService {
     const closings: number[] = [], next = new Map<string, VoteDuty>()
     for (const { domain, signs, duty } of held) {
       if (signs === null) continue
-      const { slackMs, intervalMs } = signs
+      const { intervalMs } = signs
       const before = await lastAt(domain)
       let { closed } = duty, closeThrough = Number.NEGATIVE_INFINITY, closeAt = Infinity
       for (const other of held) for (const t of domain === AUTHORITY_DOMAIN && other.duty.lateMs !== undefined ? [...other.marks, other.duty.lateMs] : other.marks) {
-        const at = t + Math.max(slackMs, other.windowMs)
+        const at = closesAt(signs, t, other.windowMs)
         if (at <= now) closeThrough = Math.max(closeThrough, t)
         else closeAt = Math.min(closeAt, at)
       }
@@ -3355,8 +3272,8 @@ export class LogService {
     const marks = markWrites(duty.marks ?? [], reached.map(c => c[1] ?? now), longestMs, now)
     const lateMs = domain !== AUTHORITY_DOMAIN && reached.some(c => c[1] !== null && c[1] <= said.closed) ? said.closed : duty.lateMs
     // Closed once behind the last entry, and behind the latest date that a hidden one can have
-    const closeAts = [...(duty.closeAtMs === null ? [] : [duty.closeAtMs]), ...reached.map(c => (c[1] ?? now) + policy.slackMs)].filter(at => at - policy.slackMs > said.closed)
-    const lastHidden = said.hidden.reduce((at, [, until]) => Math.max(at, until + policy.slackMs), 0)
+    const closeAts = [...(duty.closeAtMs === null ? [] : [duty.closeAtMs]), ...reached.map(c => closesAt(policy, c[1] ?? now))].filter(at => at - policy.slackMs > said.closed)
+    const lastHidden = said.hidden.reduce((at, [, until]) => Math.max(at, closesAt(policy, until)), 0)
     const closeAtMs = closeAts.length > 0 ? closeAts.reduce((a, b) => Math.max(a, b), from) : lastHidden > 0 ? lastHidden : null
     this.#put(dutyKey, { ...said, cursor, deferred, closeAtMs, marks, ...(lateMs !== undefined ? { lateMs } : {}) } satisfies VoteDuty)
     return nextDue((await voter.journal.last(domain, 'entry'))!.n + policy.intervalMs, pendingNew, closeAtMs, deferred)
@@ -3367,7 +3284,7 @@ export class LogService {
    * Each is in the journal before it is stored with the duty after it, so no two ever follow the same one. A vote says
    * nothing about what is dated later than itself, so an entry that hides its date is listed again until it can't be.
    */
-  async #say(log: HostLogState, { key, journal }: Voter, domain: string, { slackMs }: ResolvedSettlement, duty: VoteDuty, reached: readonly Listed[], closes: boolean, given: ServiceVote[]): Promise<VoteDuty> {
+  async #say(log: HostLogState, { key, journal }: Voter, domain: string, policy: ResolvedSettlement, duty: VoteDuty, reached: readonly Listed[], closes: boolean, given: ServiceVote[]): Promise<VoteDuty> {
     const { genesis: { logId }, authority: { signers: { step: under } } } = log, now = this.#now(), skew = this.#maxFutureSkewMs(log.genesis, domain)
     const hidden = new Map([...duty.hidden, ...reached.flatMap(([copy, at]) => at === null ? [[copy, now + skew] as const] : [])])
     // What it has closed it can't list any more
@@ -3376,7 +3293,7 @@ export class LogService {
     let { closed } = duty, before: { readonly n: number; readonly id: string } | null = await journal.last(domain, 'entry')
     for (let from = 0; from === 0 || from < all.length; from += LISTED_AT_ONCE) {
       const at = Math.max(now, (before?.n ?? -1) + 1), last = from + LISTED_AT_ONCE >= all.length
-      if (last && closes) closed = Math.max(closed, at - slackMs)
+      if (last && closes) closed = Math.max(closed, closableThrough(policy, at - policy.slackMs))
       const parts: EntryPart[] = [['after', before === null ? null : hexToBytes(before.id)], ...voteParts({
         under, list: all.slice(from, from + LISTED_AT_ONCE).map(([copy, t]) => ({ copy: hexToBytes(copy), at: t })), closed: last && closes && closed >= 0 ? closed : null,
       })]
@@ -3592,7 +3509,7 @@ export class LogService {
         if (body === undefined && stub.pruned !== true && !hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
         return entry
       })
-      for (const entry of await this.#storeRestored(genesis, bare)) await this.#countGuest(log, entry)
+      for (const entry of await this.#storeRestored(genesis, bare)) await this.#noteGuest(log, entry)
     }
     const added = await this.#storeRestored(genesis, votes), key = this.#voterKey(log)
     if (added.some(({ entry }) => bytesToHex(outerEntry(entry!).entry.head.by) === key.id)) await this.#forgot(log, await this.#voterOf(log))
@@ -3620,14 +3537,14 @@ export class LogService {
     }
   }
 
-  /** Index a guest's entry that came with a restore: the limits count it (log-guest-quota.ts), and it may carry a sign-in (signals). */
-  async #countGuest(log: HostLogState, row: StoredLogEntry): Promise<void> {
-    const { genesis } = log, { logId } = genesis, { domain, copy: id } = row, spec = genesisRecordOf(genesis, domain)
+  /** Note the sign-in that a guest's entry from a restore carries (signals). */
+  async #noteGuest(log: HostLogState, row: StoredLogEntry): Promise<void> {
+    const { genesis } = log, { logId } = genesis, spec = genesisRecordOf(genesis, row.domain)
     if (row.entry === undefined || spec === undefined || domainLabel(spec) !== 'public') return
-    const entry = readEntry(decodeEntry(row.entry)), item = await this.#guestQuotaItemAt(log, row, entry)
-    if (item === null) return
-    this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, domain, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
-    const signedIn = item.account != null ? signedInGuestOf(entry) : null
+    const entry = readEntry(decodeEntry(row.entry)), registers = await this.#registersBefore(log, row.at), topic = entry.commands[0]?.topic
+    if (topic === undefined || isJoined(registers, entry.by)) return
+    const guest = guestStanding(authorityGenesisOf(genesis), registers, entry, topic, row.at)
+    const signedIn = guest !== undefined && guest.joins === undefined && guest.account !== null ? signedInGuestOf(entry) : null
     if (signedIn === null) return
     const key = EntryKeys.signedInGuest(logId, entry.by)
     this.#put(key, laterSignedInGuest(await this.#get<SignedInGuest>(key), signedIn))
@@ -3674,7 +3591,7 @@ export class LogService {
       restored.sealed = null
       const log = await this.#getLog(logId)
       for (const spec of genesis.domains) {
-        if (domainLabel(spec) === 'public') for (const row of await this.#scan(EntryKeys.entries(logId, spec.domain))) await this.#countGuest(log, decodeRecord<StoredLogEntry>(row.value))
+        if (domainLabel(spec) === 'public') for (const row of await this.#scan(EntryKeys.entries(logId, spec.domain))) await this.#noteGuest(log, decodeRecord<StoredLogEntry>(row.value))
       }
       return genesis
     })
@@ -3800,15 +3717,16 @@ export class LogService {
   }
 
   /**
-   * A read found these nodes missing, though the log holds them. Until they are back no `WHOLE` counts as held
+   * A read found these nodes missing, though the log holds them, or shared content vouched for them (`vouched`).
+   * Until they are back no `WHOLE` counts as held
    * (`heldWhole`), so a device that has them finds its way down to them and sends them again. The marks stay: they
    * say who names what.
    */
-  async #loseContent(logId: string, hashes: readonly string[]): Promise<void> {
+  async #loseContent(logId: string, hashes: readonly string[], vouched = false): Promise<void> {
     const marks = await this.#getMany<ContentMark>(hashes.map(hash => LogStoreKeys.content(logId, hash)))
     const before = await this.#lost(logId), lost = new Set(before)
     for (const [i, hash] of hashes.entries()) {
-      if ((marks[i]?.[0] ?? ContentState.NONE) !== ContentState.NONE && lost.size < MAX_LOST_CONTENT && (await this.#cas.getRaw(hash, 'public')) === null) lost.add(hash)
+      if ((vouched || (marks[i]?.[0] ?? ContentState.NONE) !== ContentState.NONE) && lost.size < MAX_LOST_CONTENT && (await this.#cas.getRaw(hash, 'public')) === null) lost.add(hash)
     }
     if (lost.size > before.size) this.#put(LogStoreKeys.lostContent(logId), [...lost])
   }
@@ -3901,24 +3819,25 @@ export class LogService {
    * content never comes here in plaintext; it travels sealed.
    */
   putContent(request: PutContentRequest): Promise<{ readonly stored: number }> {
-    return this.#run(async () => {
-      const { stored } = await this.#ingestContent(request)
+    return this.#run(() => this.#ingestContent(request)).then(({ stored, refused }) => {
+      if (refused !== null) throw new Error(refused)
       return { stored }
     })
   }
 
-  /** Validate, authorize, meter, store and retain a `put_content` request inside the active service transaction. */
-  async #ingestContent(request: PutContentRequest): Promise<{ readonly stored: number; readonly plainNodes: ReadonlyMap<string, Uint8Array> }> {
+  /**
+   * Validate, authorize, meter, store and retain a `put_content` request inside the active service transaction. `refused`: a root
+   * lacks a node. Then no root is kept, but the nodes that came stay, loose like any without a root, so nobody sends them twice.
+   */
+  async #ingestContent(request: PutContentRequest): Promise<{ readonly stored: number; readonly plainNodes: ReadonlyMap<string, Uint8Array>; readonly refused: string | null }> {
     const log = await this.#getLog(request.logId)
     const checked = await this.#checkRequest(log, request, 'put_content', null)
     if (!checked.ok) throw new Error(`CONTENT_UNAUTHORIZED:${checked.reason}`)
     const body: unknown = request.body
     const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
     let guest: { readonly account: string | null } | undefined
-    let guestNowMs = 0
     if (!isJoined(log.authority, checked.signerHex) || !this.#writesIn(log, log.authority, checked.signerHex, this.#now())) {
-      guestNowMs = this.#now()
-      guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, guestNowMs)
+      guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, this.#now())
       if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')
     }
     const rawNodes: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['nodes'] : undefined
@@ -3946,155 +3865,106 @@ export class LogService {
     // Match publishContent and getContent: a valid node cannot be split across batches.
     const limit = nodes.length === 1 ? this.#cas.maxChunkBytes + 65_536 : LOG_SERVICE_CONTENT_BATCH_BYTES
     if (bytes > limit) throw new Error('CONTENT_BATCH_TOO_LARGE')
-    const known = new Set(nodes.map(n => n.hash))
     const rootHashes: string[] = []
-    const toVerify: string[] = []
     for (const r of roots) {
       if (typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) throw new Error('CONTENT_INVALID')
       rootHashes.push(r)
-      if (!known.has(r)) toVerify.push(r)
     }
-    if (toVerify.length > 0) {
-      const sharedHits = await this.#sharedManyWhole(toVerify)
-      const checkLocal: string[] = []
-      for (let i = 0; i < toVerify.length; i++) {
-        if (!sharedHits[i]) checkLocal.push(toVerify[i]!)
-      }
-      if (checkLocal.length > 0) {
-        const marks = await this.#getMany<ContentMark>(checkLocal.map(r => LogStoreKeys.content(request.logId, r)))
-        if (marks.some(m => (m?.[0] ?? 0) === ContentState.NONE)) throw new Error('CONTENT_ROOT_UNKNOWN')
-      }
-    }
-    // A guest's upload counts against the log's guest limits like a guest's fact: without it,
-    // anyone a log lets write as a guest could store and retain content without bound
+    // A guest's upload counts like a guest's entry: without it, anyone a log lets write as a guest could store and retain content without bound
     if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {
-      const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)
+      const domains = log.genesis.domains.filter(d => domainLabel(d) === 'public').map(d => d.domain)
+      const refused = this.#countGuest(log, domains, { key: checked.signerHex, account: guest.account, bytes: 0 })
       if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
     }
+    const uploadedLinks = new Map(nodes.map(n => [n.hash, decodeCasNode(n.encoded).links] as const))
     if (nodes.length > 0) await this.#cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
     await this.#foundContent(request.logId, nodes.map(n => n.hash))
     // A leaf is whole at once; an internal node once its graph is checked, under a root.
-    const uploadedLinks = nodes.length > 0 ? new Map<string, readonly string[]>() : undefined
     const marks = await this.#getMany<ContentMark>(nodes.map(n => LogStoreKeys.content(request.logId, n.hash)))
-    for (const [i, n] of nodes.entries()) {
-      const links = decodeCasNode(n.encoded).links
-      uploadedLinks!.set(n.hash, links)
+    for (const [i, { hash }] of nodes.entries()) {
       const [state, uses, kept] = marks[i] ?? NO_CONTENT
-      if (state === ContentState.NONE) this.#put(LogStoreKeys.content(request.logId, n.hash), [links.length === 0 ? ContentState.LEAF : ContentState.NODE, uses, kept] satisfies ContentMark)
+      if (state === ContentState.NONE) this.#put(LogStoreKeys.content(request.logId, hash), [uploadedLinks.get(hash)!.length === 0 ? ContentState.LEAF : ContentState.NODE, uses, kept] satisfies ContentMark)
     }
     // Each root must have its full graph here, sent now or held before: it is then marked whole,
-    // so `holdsContent` and future CoW deltas recognize it in O(1). A root missing a
-    // node is refused (`CONTENT_UNAVAILABLE:<hash>`) and nothing of the request is recorded: kept,
-    // it would be retained and named held while a reader finds the node missing, and a writer that
-    // skipped the node on a hint (`LogSession.#hostHolds`) would never learn to send it.
-    if (rootHashes.length > 0) {
-      const checkRoots = rootHashes.filter(r => !uploadedLinks?.has(r))
-      const sharedSet = new Set<string>()
-      if (checkRoots.length > 0) {
-        const flags = await this.#sharedManyWhole(checkRoots)
-        for (let i = 0; i < checkRoots.length; i++) if (flags[i]) sharedSet.add(checkRoots[i]!)
-      }
-      for (const r of rootHashes) {
-        if (sharedSet.has(r)) continue
-        const absent = await this.#absentContent(request.logId, [r], uploadedLinks)
-        if (absent !== null) throw new Error(`CONTENT_UNAVAILABLE:${absent}`)
-      }
-    }
-    await this.#keepRoots(request.logId, rootHashes)
+    // so `holdsContent` and future CoW deltas recognize it in O(1). Roots missing a
+    // node are refused (`CONTENT_UNAVAILABLE:<hash>,…`): kept, they would be named held while a reader
+    // finds the node missing.
+    const absent = await this.#absentContent(request.logId, rootHashes, uploadedLinks)
+    if (absent === null) await this.#keepRoots(request.logId, rootHashes)
     // The rest is loose until a root takes it in
     const loose = (await this.#getMany<ContentMark>(nodes.map(n => LogStoreKeys.content(request.logId, n.hash)))).flatMap((m, i) => (m !== null && m[1] === 0 && m[2] === 0 ? [nodes[i]!.hash] : []))
     if (loose.length > 0) this.#put(LogStoreKeys.looseContent(this.#now(), request.logId, loose[0]!), loose)
-    return { stored: nodes.length, plainNodes }
+    return { stored: nodes.length, plainNodes, refused: absent === null ? null : `CONTENT_UNAVAILABLE:${absent.map(({ hash }) => hash).join(',')}: ${await this.#tellAbsent(absent)}` }
   }
 
   /**
-   * The first node under `roots` the log does not hold as content (`putContent`), or null when it
-   * holds them all. Leaf nodes (0 links) are marked on upload, and verified roots
-   * and their internal subtrees are marked `WHOLE` in `LogStoreKeys.content`, so incremental CoW
-   * updates (e.g. a few dirty 4 KiB pages of a Merkle RAM tree) never re-read unchanged leaves or
-   * already-complete subtrees. Shared content (`sharedContent`) is checked in batch before per-log
-   * CAS storage so OS images, kits, and public parent lineage nodes skip per-key miss I/O.
+   * The nodes under `roots` that the log lacks and shared content doesn't vouch for (at most `MAX_ABSENT_NAMED`, the upper
+   * ones first), or null when all of it is held. The one rule for every request that names roots: `putContent`, and each entry
+   * that declares some. Whoever is told of a node here sends it (`NamedContent`), and fetches it first where it only knows the
+   * link: `getContent` also serves shared nodes that nobody vouches for yet, as of an image that is still being put there.
+   *
+   * Leaf nodes (0 links) are marked on upload, and verified roots and their internal subtrees are marked `WHOLE` in
+   * `LogStoreKeys.content`, so incremental CoW updates (e.g. a few dirty 4 KiB pages of a Merkle RAM tree) never re-read
+   * unchanged leaves or already-complete subtrees. Shared content (`sharedContent`) is asked in batch before the log's own
+   * marks, so OS images, kits, and public parent lineage nodes skip per-key miss I/O.
    */
-  async #absentContent(logId: string, roots: readonly string[], uploadedLinks?: ReadonlyMap<string, readonly string[]>): Promise<string | null> {
-    if (roots.length === 0) return null
-    const uniqueRoots: string[] = []
-    const rootSeen = new Set<string>()
-    for (const r of roots) {
-      if (!rootSeen.has(r)) { rootSeen.add(r); uniqueRoots.push(r) }
-    }
-    const lost = await this.#lost(logId)
-    const nonUploaded = uniqueRoots.filter(r => !uploadedLinks?.has(r))
-    const completeRoots = new Set<string>()
-    if (nonUploaded.length > 0) {
-      const sharedHits = await this.#sharedManyWhole(nonUploaded)
-      const checkLocal: string[] = []
-      for (let i = 0; i < nonUploaded.length; i++) {
-        if (sharedHits[i]) completeRoots.add(nonUploaded[i]!)
-        else checkLocal.push(nonUploaded[i]!)
+  async #absentContent(logId: string, roots: readonly string[], uploadedLinks?: ReadonlyMap<string, readonly string[]>): Promise<readonly [AbsentNode, ...AbsentNode[]] | null> {
+    const todo = [...new Set(roots)], linkedBy = new Map<string, string | null>(todo.map(root => [root, null])), absent: AbsentNode[] = []
+    if (todo.length === 0) return null
+    const lost = await this.#lost(logId), wrong = await this.#vouchedWrongly(lost)
+    const whole = new Map<string, readonly string[]>(), back: string[] = []
+    for (let at = 0; at < todo.length && absent.length < MAX_ABSENT_NAMED;) {
+      const frontier = todo.slice(at, at + CONTENT_WALK_PARALLEL)
+      at += frontier.length
+      const links = new Map<string, readonly string[]>()
+      const asked = frontier.filter(hash => { const sent = uploadedLinks?.get(hash); if (sent !== undefined) links.set(hash, sent); return sent === undefined })
+      const flags = await this.#sharedManyWhole(asked), vouched = new Set(asked.filter((_, i) => flags[i]))
+      const rest = wrong ? asked : asked.filter(hash => !vouched.has(hash))
+      const marks = await this.#getMany<ContentMark>(rest.map(hash => LogStoreKeys.content(logId, hash)))
+      const open = rest.map((hash, i) => ({ hash, state: marks[i]?.[0] ?? ContentState.NONE })).filter(({ hash, state }) => !heldWhole(state, hash, lost))
+      for (const [hash, node] of await readNodes(this.#cas, open.filter(({ hash, state }) => state !== ContentState.NONE && !lost.has(hash)).map(({ hash }) => hash))) links.set(hash, node.links)
+      const elsewhere = open.filter(({ hash }) => !links.has(hash))
+      // Vouched for one by one, but not as a graph any more (`wrong`): these are gone through where they are
+      for (const [hash, node] of await readNodes(this.#shared?.cas ?? null, elsewhere.filter(({ hash }) => vouched.has(hash)).map(({ hash }) => hash))) {
+        links.set(hash, node.links)
+        if (lost.has(hash)) back.push(hash)
       }
-      if (checkLocal.length > 0) {
-        const marks = await this.#getMany<ContentMark>(checkLocal.map(h => LogStoreKeys.content(logId, h)))
-        for (let i = 0; i < checkLocal.length; i++) {
-          if (heldWhole(marks[i]?.[0] ?? ContentState.NONE, checkLocal[i]!, lost)) completeRoots.add(checkLocal[i]!)
-        }
+      for (const { hash, state } of elsewhere) {
+        if (links.has(hash) || absent.length >= MAX_ABSENT_NAMED) continue
+        let root = hash
+        for (let above = linkedBy.get(root); above != null; above = linkedBy.get(root)) root = above
+        absent.push({ hash, root, linkedBy: linkedBy.get(hash) ?? null, inLog: state === ContentState.NONE ? 'never stored' : 'stored once, its bytes are gone', vouched: vouched.has(hash) })
+      }
+      for (const hash of frontier) {
+        const below = links.get(hash)
+        if (below === undefined || below.length === 0) continue
+        whole.set(hash, below)
+        for (const link of below) if (!linkedBy.has(link)) { linkedBy.set(link, hash); todo.push(link) }
       }
     }
-    const BATCH = 32
-    for (const root of uniqueRoots) {
-      if (completeRoots.has(root)) continue
-      const seen = new Set<string>([root])
-      const todo: string[] = [root]
-      const whole = new Map<string, readonly string[]>()
-      let at = 0
-      while (at < todo.length) {
-        const frontier = todo.slice(at, at + BATCH)
-        at += frontier.length
-        const toLookup = frontier.filter(hash => !uploadedLinks?.has(hash))
-        const sharedComplete = new Set<string>()
-        const stateByHash = new Map<string, number>()
-        if (toLookup.length > 0) {
-          const sharedFlags = await this.#sharedManyWhole(toLookup)
-          const localLookup: string[] = []
-          for (let i = 0; i < toLookup.length; i++) {
-            if (sharedFlags[i]) sharedComplete.add(toLookup[i]!)
-            else localLookup.push(toLookup[i]!)
-          }
-          if (localLookup.length > 0) {
-            const marks = await this.#getMany<ContentMark>(localLookup.map(hash => LogStoreKeys.content(logId, hash)))
-            for (let i = 0; i < localLookup.length; i++) stateByHash.set(localLookup[i]!, marks[i]?.[0] ?? ContentState.NONE)
-          }
-        }
-        const checks = await Promise.all(frontier.map(async hash => {
-          const fresh = uploadedLinks?.get(hash)
-          if (fresh !== undefined) {
-            return { hash, status: 'node' as const, links: fresh, alreadyComplete: fresh.length === 0 }
-          }
-          if (sharedComplete.has(hash)) {
-            return { hash, status: 'complete' as const }
-          }
-          const held = stateByHash.get(hash) ?? ContentState.NONE
-          if (heldWhole(held, hash, lost)) {
-            return { hash, status: 'complete' as const }
-          }
-          if (held === ContentState.NONE || lost.has(hash)) {
-            return { hash, status: 'missing' as const }
-          }
-          const encoded = await this.#cas.getRaw(hash, 'public')
-          if (encoded === null) {
-            return { hash, status: 'missing' as const }
-          }
-          return { hash, status: 'node' as const, links: decodeCasNode(encoded).links, alreadyComplete: false }
-        }))
-        for (const item of checks) {
-          if (item.status === 'missing') return item.hash
-          if (item.status !== 'node') continue
-          if (!item.alreadyComplete) whole.set(item.hash, item.links)
-          for (const link of item.links) if (!seen.has(link)) { seen.add(link); todo.push(link) }
-        }
-      }
-      await this.#markWhole(logId, whole)
-    }
+    if (absent.length > 0) return absent as [AbsentNode, ...AbsentNode[]]
+    await this.#foundContent(logId, back)
+    await this.#markWhole(logId, whole)
     return null
+  }
+
+  /** What is missing and where this host looked, in words for whoever has to find out why. */
+  async #tellAbsent([{ hash, root, linkedBy, inLog, vouched }, ...more]: readonly [AbsentNode, ...AbsentNode[]]): Promise<string> {
+    const shared = this.#shared === null ? 'there is none' : vouched ? 'vouched for and not there'
+      : (await readNodes(this.#shared.cas, [hash])).size > 0 ? 'there, but not vouched for with all it links' : 'not there'
+    return `${hash}${linkedBy === null ? '' : `, linked by ${linkedBy === root ? '' : `${linkedBy} under `}${root}`}, is missing (in the log: ${inLog}; in shared content: ${shared})${more.length > 0 ? `, and ${more.length} more` : ''}`
+  }
+
+  async #contentUnavailable(id: string, absent: readonly [AbsentNode, ...AbsentNode[]]): Promise<ContentUnavailable> {
+    return { ok: false, code: 'CONTENT_UNAVAILABLE', missing: absent.map(({ hash }) => hash), reason: `entry ${id} declares content ${absent[0].root}: ${await this.#tellAbsent(absent)}` }
+  }
+
+  /**
+   * Shared content vouched for a node it couldn't give (`#loseContent`): what it says of whole graphs doesn't hold here.
+   * Until that node is back it counts for nothing, and the graphs are gone through.
+   */
+  async #vouchedWrongly(lost: ReadonlySet<string>): Promise<boolean> {
+    return lost.size > 0 && (await this.#sharedManyWhole([...lost])).includes(true)
   }
 
   /** Batched shared-content whole-graph check (`sharedContent.holdsManyWhole` when available). */
@@ -4127,31 +3997,16 @@ export class LogService {
       await this.#awaitCommitted()
       const loaded = this.#logs.get(logId)
       if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
-      const isHeld = new Array<boolean>(unique.length).fill(false)
-      const remainingIndices: number[] = []
-      if (this.#shared !== null && unique.length > 0) {
-        const sharedFlags = await this.#sharedManyWhole(unique)
-        for (let i = 0; i < unique.length; i++) {
-          if (sharedFlags[i]) isHeld[i] = true
-          else remainingIndices.push(i)
-        }
-      } else {
-        for (let i = 0; i < unique.length; i++) remainingIndices.push(i)
+      if (unique.length === 0) return { held: [] }
+      const lost = lostIn((await readBytesMany(this.store, [LogStoreKeys.lostContent(logId)]))[0] ?? null)
+      const flags = await this.#vouchedWrongly(lost) ? [] : await this.#sharedManyWhole(unique), held = new Set(unique.filter((_, i) => flags[i]))
+      const rest = unique.filter(hash => !held.has(hash))
+      const marks = rest.length === 0 ? [] : await readBytesMany(this.store, rest.map(hash => LogStoreKeys.content(logId, hash)))
+      for (const [i, hash] of rest.entries()) {
+        const raw = marks[i] ?? null
+        if (raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], hash, lost)) held.add(hash)
       }
-      if (remainingIndices.length > 0) {
-        const keys = remainingIndices.map(i => LogStoreKeys.content(logId, unique[i]!))
-        const [gone = null, ...rawStates] = await readBytesMany(this.store, [LogStoreKeys.lostContent(logId), ...keys])
-        const lost = new Set(gone === null ? [] : decodeRecord<readonly string[]>(gone))
-        for (let j = 0; j < remainingIndices.length; j++) {
-          const raw = rawStates[j] ?? null
-          if (raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], unique[remainingIndices[j]!]!, lost)) isHeld[remainingIndices[j]!] = true
-        }
-      }
-      const held: string[] = []
-      for (let i = 0; i < unique.length; i++) {
-        if (isHeld[i]) held.push(unique[i]!)
-      }
-      return { held }
+      return { held: unique.filter(hash => held.has(hash)) }
     })()
   }
 
@@ -4259,6 +4114,10 @@ export class LogService {
               const gone = owned.filter((_, i) => { const item = mine[i]!; return item.ok && item.value === null })
               if (gone.length > 0) await this.#run(() => this.#loseContent(logId, gone)).catch(() => undefined)
             }
+            // Shared content that vouches for a node and doesn't have it: then the word on what lies above it is wrong too
+            const strange = this.#shared === null ? [] : unshared.filter(hash => !owned.includes(hash)), vouched = await this.#sharedManyWhole(strange)
+            const gaps = strange.filter((_, i) => vouched[i])
+            if (gaps.length > 0) await this.#run(() => this.#loseContent(logId, gaps, true)).catch(() => undefined)
           }
           return { sharedOut, own }
         })()

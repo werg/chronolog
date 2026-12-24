@@ -60,7 +60,7 @@ export class EntryError extends Error {
 
 /** The key of one use of BLAKE3 in this format. */
 export const entryUse = (name: string) => blake3Key(blake3Sync(utf8(`chronolog/entry/v2/${name}`)))
-const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'), PROGRAM_ID = entryUse('id/program'),
+const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'),
   REQUEST = entryUse('request'), ONCE = entryUse('once'), EFFECT = entryUse('effect'), SENT = entryUse('sent'), TOGETHER = entryUse('together')
 const ENTRIES = utf8('chronolog/entries/v2'), ALONG = utf8('chronolog/entry-with/v2')
 
@@ -164,11 +164,6 @@ export function entryRoot(seed: Uint8Array, parts: readonly EntryPart[]): Uint8A
 export function entryId(head: EntryHead, root: Uint8Array): Uint8Array {
   if (!isDigest(root)) throw new EntryError('ENTRY_ROOT', 'a root has 32 bytes')
   return hashPair(ID, blake3Sync(headBytes(head)), root)
-}
-
-/** The id of an entry that a program vouches for: one part, which everybody has who has the entry. */
-export function programEntryId(head: EntryHead, payload: Uint8Array): Uint8Array {
-  return hashPair(PROGRAM_ID, blake3Sync(headBytes(head)), blake3Sync(encodeKernelCbor(['do/0', payload])))
 }
 
 /** What an entry asks for. */
@@ -428,20 +423,25 @@ export function signersOfWord(word: unknown): Uint8Array[] {
   const shown = [...list(steps).flatMap(step => { const [ask, words] = list(step); return [ask, ...list(words)] }), ...list(votes).slice(1)]
   return shown.flatMap(entry => { const by = list(list(entry)[0])[3]; return isDigest(by) ? [by] : [] })
 }
-/** The same of all parts of an entry, and of the one inside it that a hidden author signed. */
-const wordSigners = (parts: readonly EntryPart[]): Uint8Array[] =>
-  parts.flatMap(part => (part[0].startsWith('shown/') ? signersOfWord(part[3]) : part[0] === 'entry' && Array.isArray(part[3]) && part[3].every(Array.isArray) ? wordSigners(part[3] as unknown as EntryPart[]) : []))
-const ordered = (keys: readonly WholeKey[]): WholeKey[] => [...keys].sort((a, b) => compareBytes(a[1], b[1]))
+/** Who signed something inside an entry besides whoever seals it: whom it names `with` it, whose word it shows, and those of an entry it takes over or that a hidden author signed. */
+const signersInside = (parts: readonly EntryPart[]): Uint8Array[] => parts.flatMap(part => {
+  if (part[0].startsWith('shown/')) return signersOfWord(part[3])
+  if (part[0] === 'with') return Array.isArray(part[1]) ? (part[1] as unknown[]).filter(isDigest) : []
+  if (part[0] !== 'entry') return []
+  const by = Array.isArray(part[1]) ? (part[1] as unknown[])[3] : null, inner = part[3]
+  return [...isDigest(by) ? [by] : [], ...Array.isArray(inner) && inner.every(Array.isArray) ? signersInside(inner as unknown as EntryPart[]) : []]
+})
 
 /**
- * What gets sealed: the seed, all parts but `content`, and the whole keys behind the words it shows, each once. Those can't go beside it as elsewhere:
- * the service would learn whose word a private domain goes by, and nobody but the group could tell that one is missing.
+ * What gets sealed: the seed, all parts but `content`, and the whole key of everybody who signed inside. Those can't go beside it as elsewhere: the
+ * service would learn who they are. And it could not tell that one is missing, so voters who can't read the domain would order an entry that all others
+ * wait for in vain. Hence each is here, always.
  */
 export function entryContents(seed: Uint8Array, parts: readonly EntryPart[], keyOf: KeyOf = () => null): Uint8Array {
   assertNames(parts)
-  const ids = new Set(wordSigners(parts).map(bytesToHex)), keys = wholeKeys(ids, keyOf)
-  if (keys.length < ids.size) throw new EntryError('ENTRY_VALUE', 'it shows the word of somebody whose key is not here')
-  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts, ordered(keys)])
+  const inside = new Set(signersInside(parts).map(bytesToHex)), keys = wholeKeys(inside, keyOf).sort((a, b) => compareBytes(a[1], b[1]))
+  if (keys.length !== inside.size) throw new EntryError('ENTRY_KEY', `the key of ${[...inside].find(id => keyOf(id) === null)} isn't here, who signed in this entry`)
+  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts, keys])
 }
 
 /** What was sealed in `sent`, or null if it doesn't give the root in clear: then this copy is none, for every member alike. */
@@ -451,9 +451,9 @@ export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents
     if (!Array.isArray(value) || value.length !== 3) return null
     const [seed, sealed, keys] = value as [Uint8Array, EntryPart[], WholeKey[]]
     if (!Array.isArray(keys) || !Array.isArray(sealed) || !sealed.every(Array.isArray) || sealed.some(([name]) => name === 'content')) return null
-    const parts = sent.content === null ? sealed : [sent.content.part, ...sealed], needed = new Set(wordSigners(parts).map(bytesToHex)), ids = keys.map(idOfKey)
-    // Exactly those keys, each once: with one missing the members would wait for ever
-    if (ids.length !== needed.size || ids.some((id, i) => id === null || !needed.has(id) || (i > 0 && compareBytes(keys[i - 1]![1], keys[i]![1]) >= 0))) return null
+    const parts = sent.content === null ? sealed : [sent.content.part, ...sealed], inside = new Set(signersInside(parts).map(bytesToHex))
+    // The keys of all who signed in it, each once, and nothing else
+    if (keys.length !== inside.size || keys.some((key, i) => { const id = idOfKey(key); return id === null || !inside.has(id) || (i > 0 && compareBytes(keys[i - 1]![1], key[1]) >= 0) })) return null
     return compareBytes(entryRoot(seed, parts), sent.root) === 0 ? { seed, parts, keys } : null
   } catch { return null }
 }

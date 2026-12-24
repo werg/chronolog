@@ -22,6 +22,7 @@ import { domainFactKey, factsNamedIn,
   domainPrivacyAt,
   evaluationOf,
   expiriesBefore,
+  guestLimitsOf,
   guestStanding,
   isJoined,
   assertionOf,
@@ -101,7 +102,7 @@ export class LogAuthorityView {
   #pastSnapshots: ReadonlyMap<number, AuthorityRegisters> | null = null
   /** Every authority entry this replica holds, by entry id. */
   readonly #entries = new Map<string, LogEntry>()
-  /** Facts refused as late (`decideDomain`): never folded. */
+  /** Facts refused as late (`decideVotes`): never folded. */
   #excluded: ReadonlySet<string> = new Set()
   #timeline: ReturnType<typeof foldLogAuthority> | undefined
   #fold: AuthorityFoldSession | undefined
@@ -248,6 +249,9 @@ export class LogAuthorityView {
     return true
   }
 
+  /** The entries left out as refused. */
+  get excluded(): ReadonlySet<string> { return this.#excluded }
+
   /** Leave out entries refused as late; returns whether the fold changed. */
   exclude(refused: ReadonlySet<string>): boolean {
     if (refused.size === this.#excluded.size && [...refused].every(id => this.#excluded.has(id))) return false
@@ -369,11 +373,6 @@ export class LogAuthorityView {
     return registers
   }
 
-  /** Whether the log took guest writes at any time (a grant opening a topic to non-members, `opensGuestWrites`). */
-  everTookGuests(): boolean {
-    return this.#latestRegisters().tookGuests
-  }
-
   atTime(timeMs: number): AuthorityAt {
     if (timeMs === Number.MAX_SAFE_INTEGER) timeMs = this.latestTimeMs
     const cached = this.#times.get(timeMs)
@@ -449,14 +448,14 @@ export class LogAuthorityView {
    * The standing of a key that has not joined writing `topic` at `cutTimeMs` (`guestStanding`), from
    * the entry itself: a guest's, or, on a page open to it, a joining member's with its role's words.
    */
-  guest(entry: GuestEntry, topic: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
+  guest(entry: GuestEntry, topic: string, domain: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
     const at = this.atTime(cutTimeMs)
     // A joined device writes as itself: the common case answers from one lookup
     if (isJoined(at.registers, entry.by)) return undefined
     const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, entry, topic, timeMs)
     if (standing === undefined) return undefined
     const { joins, ...guest } = standing
-    return joins === undefined ? guest : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
+    return joins === undefined ? { ...guest, limits: guestLimitsOf(at.registers, domain) } : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
   }
 
   /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its entry carries). */

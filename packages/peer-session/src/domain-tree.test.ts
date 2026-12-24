@@ -105,17 +105,20 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const reader = new DomainTree(key, kept), opened = (await reader.open(ref)).rows
     await (opened.states.raw('big-0') as TopicPage).hydrate()
     await (opened.results.get('small') as TopicPage).hydrate()
+    const guests = opened.guests.copy(), row = (n: number) => new Uint8Array(32).fill(n)
+    for (const [who, n] of [['all', 1], ['key:a', 2]] as const) guests.set(who, row(n))
     const state = opened.states.snapshot(), changed = { ...topics['big-0'] as object, 't0-5': { text: 'other', n: -1 } }
     state.set('big-0', changed)
-    const after = { ...opened, states: state, results: rowsOf(topics, { small: 5 }).results }
+    const after = { ...opened, states: state, guests, results: rowsOf(topics, { small: 5 }).results }
     const next = reader.save(after)
     expect(next.nodes.length).toBeLessThan(8)
     kept.keep(next.nodes)
     const anew = new DomainTree(key)
-    expect(bytesToHex(anew.root(rowsOf({ ...topics, 'big-0': changed }, { small: 5 })))).toBe(next.ref.root)
+    expect(bytesToHex(anew.root({ ...rowsOf({ ...topics, 'big-0': changed }, { small: 5 }), guests }))).toBe(next.ref.root)
 
     // What nobody loaded yet is found from the later state, though the parts of the one before are gone
     const later = new DomainTree(key, kept), again = (await later.open(next.ref)).rows
+    expect([...again.guests]).toEqual([['all', row(1)], ['key:a', row(2)]])
     expect(reader.topicRoots(after).get('big-0')).toBe(later.topicRoots(again).get('big-0'))
     expect(reader.topicRoots(after).get('big-0')).not.toBe(maker.topicRoots(rowsOf(topics, { small: 4 })).get('big-0'))
     kept.nodes.delete(ref.hash)

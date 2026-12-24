@@ -35,7 +35,7 @@ only looks alike (merging forks, key delivery, derivations) is in §6.
 | Page observations: replay, consent, outbox, following | What does this program give over these signed facts? | One Tendriller template (`verified-poll`), its panels and agent tools | Nobody, but only for the facts shown | 7.5 KB and 10 to 16 ms a fact in QuickJS. Shows every fact | Commits to a set of facts, not to a state. The verdict stays on one device; no reducer can use it |
 | Exported views, `import`, `delegate` (558, and about 500 in `datalog-authority.ts`) | Which rows does this log publish? | Every Tendriller Home and its pages | The source's signers, over a view root nothing ties to its state | Small deltas, up to 100,000 grants. Shows the view | Its own root, its own rotation of signers, its own chunking |
 | Release channels and governed tracks (1,747) | What is the current release? | Tendriller polls. Its `openLogPage` can pin a `track`, but nothing there calls `connectTrack` to apply one | A quorum of release keys | Paths, small | A second follower, a second evidence format |
-| Finality certificate (790) | Is this domain final through this time? | Namlu's answers; ledger tests | The log's signers | Every statement ever signed: 124 came to 1.0 MB. Shows all fact ids and the member list | Starts at genesis. Says what is final, not what the program accepted |
+| Finality certificate (790) | Is this domain final through this time? | Namlu's answers; ledger tests | The log's signers | Every vote ever signed (measured with anchor statements, before votes: 124 came to 1.0 MB). Shows all fact ids and the member list | Starts at genesis. Says what is final, not what the program accepted |
 | Checkpoints (about 1,180) | What is the state now? | Every page that opens | Any one owner or admin | State and tail | The root is one flat hash of the header, so there is no path to one value |
 | Sequence batches (branch `sequence-format`) | What did the committee order? | Ordered ledgers | One orderer, a majority, or over 2/3 | Header of 93 or 125 bytes, 3.3 KB a signature | Good. It can already carry a 32-byte state |
 | Ledger imports and signed vaults (87 and 398) | Is this row in that ledger? | Bridge demo, tests | Over 2/3 of a committee | Path and signatures | A certificate format of its own |
@@ -85,7 +85,8 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 | `write` | By topic, 72 bytes: id of the last accepted write, the running digest over the topic's places, and their number |
 | `results` | By topic: the results it keeps, by their numbers |
 | `history` | What came of every entry: `list`, a list of its own by its root, and `edge`, what its next item needs ([State tree §1](STATE_TREE.md#1-two-shapes)) |
-| `last`, `quota` | By author: the last accepted write; what a guest used up |
+| `last` | By author: the last accepted write |
+| `guests` | What guests used up in the current window: `all`, `key:<id>`, `account:<name>` ([guest limits](FINALITY.md#guest-limits)) |
 | `once` | Marks of requests that count once, by the day after which nothing with that date can come in any more; then the whole day goes with one edit. Beside them those kept for good |
 | `used` | By source: entries of another log that were taken. They never go |
 | `out` | By receiver and id: messages to another log or to the world, until the receiver has them |
@@ -302,7 +303,7 @@ About 12,300 lines go, and their tests. The new code is perhaps 3,500 with the t
 
 | Domain | Two histories | Leaving out, delaying |
 |---|---|---|
-| Author-ordered | A quorum of anchor signers | The same, and hosts that all hold a fact back |
+| Author-ordered | A quorum of signers | The same, and hosts that all hold a fact back |
 | `sequencer` | The one orderer | The orderer |
 | `crash-quorum` | Any member who lies, in the wrong moment | The leader for a while; a majority for good |
 | `bft-qc` | Over 1/3 | Over 1/3 |

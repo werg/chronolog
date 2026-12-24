@@ -108,13 +108,15 @@ describe('a topic that is loaded when a program first reads it', () => {
     const write = await add(phone, 'notes', { text: 'second', count: 'large', careful })
     let outcome: string | undefined
     const written = write.materialized().then(o => { outcome = o.outcome })
-    await vi.waitFor(() => { expect(phone.session.interruptedFolds.get('app')?.reason).toBe('host-fault') }, { timeout: 10_000 })
+    await vi.waitFor(() => { expect(phone.session.interruptedFolds.get('app')).toMatchObject({ reason: 'missing-content', missing: [expect.any(String)] }) }, { timeout: 10_000 })
     // What is there can be read and written, and the waiting write is no refusal
     await add(phone, 'small', { text: 'a small one' })
     await vi.waitFor(async () => { expect(await texts(phone, 'small')).toEqual(['a small one']) }, { timeout: 10_000 })
     expect(await texts(phone, 'notes')).toEqual(['first'])
     expect(outcome).toBeUndefined()
-    // It signs nothing while it lacks what the state rests on
+    // Both are in, and final from the next votes on. It signs nothing while it lacks what the state rests on
+    await phone.sync()
+    expect(phone.session.pendingCount).toBe(0)
     await settle(desk)
     await phone.sync()
     expect(await phone.publishCheckpoint('app')).toEqual([])

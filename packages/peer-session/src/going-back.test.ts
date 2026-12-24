@@ -168,8 +168,9 @@ describe('a log that goes on from before what was final here', () => {
     const stolen = (await write(w, 'stolen')).factId
     await sync(w, a, q)
     await app.sync()
-    // It has no program for the topic, so what is in the order folds to nothing there
-    expect(app.session.factStatus('notes', stolen)).toBe('accepted')
+    // It has no program for the topic, so it can't say what came of what is in the order
+    expect(app.session.factStatus('notes', stolen)).toBe('provisional')
+    expect(app.session.interruptedFolds.get('notes')?.message).toContain('TOPIC_PROGRAM_MISSING')
     expect([a, w].map(finalTexts)).toEqual([['before', 'stolen'], ['before', 'stolen']])
 
     const bundle = (await w.exportCheckpoint('notes'))!, checkpoint = await saidBy(owner, bundle.base)
@@ -209,7 +210,7 @@ describe('a log that goes on from before what was final here', () => {
     const { port1, port2 } = new MessageChannel()
     const stop = serveLogApplication(app, port1), page = await connectLogApplication(port2)
     try {
-      expect(await page.givenUp()).toMatchObject([{ domain: 'notes', factId: stolen, status: 'accepted', step: { number: 1 } }])
+      expect(await page.givenUp()).toMatchObject([{ domain: 'notes', factId: stolen, status: 'provisional', step: { number: 1 } }])
       expect(await page.ordererToFollow()).toBeNull()
       await expect(page.followOrderer()).rejects.toThrow('NO_ORDERER_TO_FOLLOW')
       await page.acknowledgeGivenUp()

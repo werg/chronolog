@@ -1200,7 +1200,7 @@ describe('checkpoints with no service: peers only', () => {
     // A refusal as a value, so a guard that throws fails this assertion
     expect(await session.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } }).catch((e: Error) => e.message)).toMatchObject({ ok: true })
     for (let i = 0; i < n; i++) expect((await session.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: { i } })).provisionalOutcome?.status).toBe('accepted')
-    for (const ms of [0, SLACK + 10]) { clock.t += ms; await session.publishVotes() }
+    for (const ms of [0, SLACK + 60]) { clock.t += ms; await session.publishVotes() }
     expect(session.finality('app').finalThroughMs).not.toBeNull()
     return { owner, genesis, session }
   }

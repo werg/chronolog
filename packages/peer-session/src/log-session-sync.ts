@@ -42,9 +42,8 @@ export interface LogSessionSyncAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly online: boolean
   readonly pendingOutbox: PendingOutboxItem[]
-  readonly refusedWrites: Map<string, { readonly domain: string; readonly code: string; readonly reason?: string; readonly commandId?: string }>
-  /** A write of this device the service refused as past the guest limits: written again in a later window. */
-  requeueQuota(domain: string, entry: LogEntry): void
+  /** Remember that a write was refused for good, and why, also after a restart (`refusalOf`). */
+  keepRefusal(domain: string, factId: string, entry: LogEntry, refusal: { readonly code: string; readonly reason?: string }): void
   /** Writes of the outbox kept back for now (`LogSession.#heldBackWrites`): they stay in it. */
   heldBackWrites(domain: string): ReadonlySet<string>
   /** Note durably that these go to the service now; answers those that must not (written again meanwhile). */
@@ -108,9 +107,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     // Refused for good: the write leaves the outbox and this device's state (no ghost write that
     // only this device sees); its outcome stays readable by fact id
     done.add(item)
-    session.refusedWrites.set(item.factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: item.entry.request!.id })
-    // Past the guest limits: recorded (before the outbox forgets it) and written again later
-    if (code === 'quota') session.requeueQuota(domain, item.entry)
+    session.keepRefusal(domain, item.factId, item.entry, { code, ...(reason !== undefined ? { reason } : {}) })
     session.entries.forget(domain, session.entries.rows(domain, item.factId).map(row => row.copy))
     refusedDomains.add(domain)
   }
@@ -153,17 +150,9 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           if (prepared.kind === 'inline') {
             try {
               results = await session.submitEntries(domain, submitItems, prepared.request)
-              if (results.some(r => !r.ok && r.code === 'CONTENT_UNAVAILABLE')) {
-                // Optimistic `#hostHolds` missed an unheld subtree (e.g. host reset); clear and republish cleanly.
-                session.clearHostHolds()
-                await session.publishDeclaredContent(domain, said)
-                results = await session.submitEntries(domain, submitItems)
-              } else {
-                session.noteHostHolds(prepared.hashes)
-              }
+              session.noteHostHolds(prepared.hashes)
             } catch (err) {
-              // If inline content fails (e.g. clock skew on put_content or a refused root in a
-              // batch of several), fall back to standard per-root publishDeclaredContent + submitEntries.
+              // If inline content fails (e.g. clock skew on put_content), it goes by itself, root by root
               if ((err as { status?: unknown } | null)?.status === 429) throw err
               session.clearHostHolds()
               await session.publishDeclaredContent(domain, said)
@@ -172,14 +161,6 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           } else {
             if (prepared.kind === 'separate') await session.publishDeclaredContent(domain, said)
             results = await session.submitEntries(domain, submitItems)
-            // A `#hostHolds` hint the service does not bear out (a link of a node it served, a
-            // subtree it holds only in part) skipped content it lacks, on either path: clear the
-            // hints and publish again, or the write is refused for content this device holds
-            if (results.some(r => !r.ok && r.code === 'CONTENT_UNAVAILABLE')) {
-              session.clearHostHolds()
-              await session.publishDeclaredContent(domain, said)
-              results = await session.submitEntries(domain, submitItems)
-            }
           }
           // Items the service wants under a newer epoch: open that key once, seal the same
           // entries for it and send them again as one batch

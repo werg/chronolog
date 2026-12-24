@@ -21,6 +21,7 @@ import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, STANDARD_USES } from './program-registry.js'
 import { giveVotes, said, votesBy } from './votes.fixture.js'
+import { loadCommitteeEngine } from './native.js'
 import { votesDomain } from './entry-log.js'
 import { signedVote } from './votes.fixture.js'
 
@@ -37,11 +38,11 @@ const LIST: DomainProgram = {
 }
 const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'] }
 const SLACK = 1_000
-const POLICY = { signers: { roles: ['owner', 'admin'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { roles: ['owner', 'admin'] }, slackMs: SLACK, intervalMs: 0, roundMs: 1 } as const satisfies SettlementPolicy
 
 interface Clock { t: number }
 
-function options(genesis: DomainLogGenesis, identity: ReturnType<typeof createLogIdentity>, clock: Clock, extra: { host?: LogServiceApi; store?: MemoryBytesStore; domains?: readonly DomainRecord[] } = {}) {
+function options(genesis: DomainLogGenesis, identity: ReturnType<typeof createLogIdentity>, clock: Clock, extra: { host?: LogServiceApi; engine?: typeof loadCommitteeEngine; store?: MemoryBytesStore; domains?: readonly DomainRecord[] } = {}) {
   return {
     logId: genesis.logId,
     genesis,
@@ -52,6 +53,7 @@ function options(genesis: DomainLogGenesis, identity: ReturnType<typeof createLo
     initialBindings: (extra.domains ?? genesis.domains).map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),
     now: () => clock.t,
     ...(extra.host !== undefined ? { host: extra.host } : {}),
+    ...(extra.engine !== undefined ? { engine: extra.engine } : {}),
     ...(extra.store !== undefined ? { store: extra.store } : {}),
   }
 }
@@ -265,12 +267,12 @@ describe('finality with no service', () => {
     await settle(clock, 10, a, w)
     expect(w.refusalOf(away)?.code).toBe('late')
     // Written again, once, in the open window, by itself: the same command, a new fact
-    await w.requeueQuotaWrites()
+    await w.writeLateAgain()
     const again = w.revisedWrite(away)!
     expect(again).toBeDefined()
     expect(w.requeuePending(away)).toBe(false)
     expect(w.knownFact('notes', again)?.request!.id).toBe(w.knownFact('notes', away)!.request!.id)
-    expect(await w.requeueQuotaWrites()).toBe(0)
+    expect(await w.writeLateAgain()).toBe(0)
     await gossip(a, w)
     await settle(clock, 10, a, w)
     await settle(clock, SLACK + 10, a, w)
@@ -285,7 +287,7 @@ describe('finality with no service', () => {
     await settle(clock, 10, a, w)
     expect(w.refusalOf(backdated)?.code).toBe('late')
     expect(w.requeuePending(backdated)).toBe(false)
-    expect(await w.requeueQuotaWrites()).toBe(0)
+    expect(await w.writeLateAgain()).toBe(0)
     expect(finalTexts(w)).toEqual(['while away'])
     expect(perfCounters()['session.ownWrite.refused:late']).toBe(1)
   }, 60_000)
@@ -307,13 +309,13 @@ describe('finality with no service', () => {
     await give(w, 'authority', [withdraw])
     await pass()
     expect(w.refusalOf(away)?.code).toBe('late')
-    expect([await w.requeueQuotaWrites(), w.requeuePending(away)]).toEqual([0, true])
+    expect([await w.writeLateAgain(), w.requeuePending(away)]).toEqual([0, true])
     if (outcome === 'taken') await give(a, 'authority', [withdraw])
     // Something of its own to sign for, so its cut goes on
     await write(a, 'after')
     for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a)
     await pass()
-    await w.requeueQuotaWrites()
+    await w.writeLateAgain()
     expect(w.authority!.latest().registers.withdrawn.has(domainFactKey('notes', away))).toBe(outcome === 'taken')
     expect(w.revisedWrite(away) !== undefined).toBe(outcome === 'refused')
     expect(w.requeuePending(away)).toBe(false)
@@ -438,7 +440,7 @@ describe('finality with no service', () => {
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
-      domains: [{ ...DOMAIN, finality: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0 }) }],
+      domains: [{ ...DOMAIN, finality: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0, roundMs: 1 }) }],
     })
     const a = open(genesis, owner, clock)
     const s1 = open(genesis, k[0]!, clock)
@@ -661,7 +663,7 @@ describe('the cut and equivocating signers', () => {
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
-      finality: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0 }),
+      finality: committeePolicy(k.map(x => x.publicKeyHex), 2, { slackMs: SLACK, intervalMs: 0, roundMs: 1 }),
     })
     const store = new MemoryBytesStore()
     const a = open(genesis, owner, clock, { store })
@@ -698,7 +700,7 @@ describe('the cut and equivocating signers', () => {
     // k0 weighs 3, k1 and k2 1 each: W = 5, q = 3, no equivocators, so refusing and sealing take 3
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
-      finality: committeePolicy([{ key: k[0]!.publicKeyHex, weight: 3 }, k[1]!.publicKeyHex, k[2]!.publicKeyHex], 3, { slackMs: SLACK, intervalMs: 0, equivocators: 0 }),
+      finality: committeePolicy([{ key: k[0]!.publicKeyHex, weight: 3 }, k[1]!.publicKeyHex, k[2]!.publicKeyHex], 3, { slackMs: SLACK, intervalMs: 0, roundMs: 1, equivocators: 0 }),
     })
     const a = open(genesis, owner, clock)
     const [s0, s1, s2] = k.map(x => open(genesis, x, clock)) as [LogSession, LogSession, LogSession]
@@ -728,14 +730,14 @@ describe('the cut and equivocating signers', () => {
     expect(finalTexts(a)).toEqual(['h', 'm'])
   }, 120_000)
 
-  it('with four members tolerating one equivocator, a fact whose votes split two and two stays pending for good, shown provisionally, and the cut waits before it', async () => {
+  it('with four members tolerating one equivocator and none that takes part in closings, a fact whose votes split two and two stays pending for good, shown provisionally, and the cut waits before it', async () => {
     const clock = { t: 170_000 }
     const owner = createLogIdentity()
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
       // A committee of four tolerates floor(3 / 3) = 1 equivocator unless it says otherwise
-      finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { slackMs: SLACK, intervalMs: 0 }),
+      finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { slackMs: SLACK, intervalMs: 0, roundMs: 1 }),
     })
     const a = open(genesis, owner, clock)
     const [s1, s2, s3, s4] = k.map(x => open(genesis, x, clock))
@@ -780,10 +782,10 @@ describe('the cut and equivocating signers', () => {
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
-      finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { slackMs: SLACK, intervalMs: 0 }),
+      finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { slackMs: SLACK, intervalMs: 0, roundMs: 1 }),
     })
     const a = open(genesis, owner, clock)
-    const honest = k.slice(0, 3).map(x => open(genesis, x, clock))
+    const honest = k.slice(0, 3).map(x => open(genesis, x, clock, { engine: loadCommitteeEngine }))
     await give(a, 'authority', facts)
     await gossip(a, ...honest)
     clock.t += 100
@@ -821,25 +823,28 @@ describe('the cut and equivocating signers', () => {
     await gossip(...all)
     expect(await a.submitAuthority([{ relation: 'withdraw', domain: 'notes', factIds: [id] }])).toMatchObject({ ok: true })
     await gossip(...all)
-    for (let i = 0; i < 4; i++) {
+    // What the lie leaves open a closing settles. Its voters wait by the real clock where it's the liar's turn to propose
+    for (let i = 0, seen = 0; seen < 3; i++) {
+      expect(i).toBeLessThan(1_000)
       await settle(clock, SLACK + 10, ...all)
       await lies()
       await agrees()
+      await new Promise(done => setTimeout(done, 20))
+      // From the round on in which the withdrawal is final
+      if (!a.authority!.atTime(a.finality('authority').finalThroughMs!).registers.withdrawn.has(domainFactKey('notes', id))) continue
+      if (a.factStatus('notes', y) === 'final') seen++
       const without = open(genesis, createLogIdentity(), clock)
       await give(without, 'authority', a.heldEntries('authority')!)
       await give(without, 'notes', [held(a, 'notes', y)!])
       for (const domain of ['authority', 'notes']) await giveVotes(a, without, [domain])
       expect(without.knownFact('notes', id)).toBeUndefined()
-      // From the round on in which the withdrawal is final
-      const final = a.authority!.atTime(a.finality('authority').finalThroughMs!).registers.withdrawn.has(domainFactKey('notes', id))
-      expect(final || i === 0).toBe(true)
-      if (final) expect([liveState(without), without.finality('notes').finalThroughMs]).toEqual([['y'], a.finality('notes').finalThroughMs])
+      expect([liveState(without), without.finality('notes').finalThroughMs]).toEqual([['y'], a.finality('notes').finalThroughMs])
     }
     // However its votes stood, also split for good (two of the honest ones against one): it holds nothing any more
     expect([a.factStatus('notes', id), a.factStatus('notes', y)]).toEqual(['refused', 'final'])
     expect(a.finality('notes').finalThroughMs!).toBeGreaterThan(t)
     // Refused as late as well, it is not written again: it was withdrawn
-    expect([liveState(a), await a.requeueQuotaWrites(), a.revisedWrite(id)]).toEqual([['y'], 0, undefined])
+    expect([liveState(a), await a.writeLateAgain(), a.revisedWrite(id)]).toEqual([['y'], 0, undefined])
   }, 60_000)
 })
 

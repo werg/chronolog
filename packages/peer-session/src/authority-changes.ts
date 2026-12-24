@@ -74,7 +74,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   admission_mode: { atOnce: 'how one comes to a page, not what one may do there' },
   approval_scope: { atOnce: 'how one comes to a page, not what one may do there' },
   default_role: { atOnce: 'it gives nobody anything: the approval that uses it has its own row' },
-  guest_limits: { atOnce: "a ledger's entries are not counted against them" },
+  domain_guest_limits: { atOnce: "a ledger's entries are not counted against them" },
   recovery_request: { atOnce: 'it only asks' },
   recovery_share: { atOnce: 'it only hands on a share' },
   cancel_recovery: { atOnce: 'the rules stay as they are' },

@@ -132,7 +132,7 @@ describe('an image every page of a host shares', () => {
     const probes: string[][] = []
     const stranger = 'cd'.repeat(32)
     const held = new Set<string>()
-    const sent = await contentToPublish(cas, [page], held, async asked => { probes.push([...asked]); return [img.nano, stranger] })
+    const { here: sent } = await contentToPublish(cas, [page], held, async asked => { probes.push([...asked]); return [img.nano, stranger] })
     // What the host holds is closed under links: the chunk bc shares with nano is not sent either
     expect(held).toEqual(img.nanoNodes)
     expect(new Set(sent)).toEqual(new Set([page, ...[...img.nodes].filter(h => !img.nanoNodes.has(h))]))
@@ -141,16 +141,15 @@ describe('an image every page of a host shares', () => {
 
   })
 
-  it('asks about everything it lacks, however much that is, in requests the host takes', async () => {
+  it('sends what it has of a state it opened, and asks nothing about the rest', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     // A state that was opened: this device holds the top and one part it changed, and none of the others
     const elsewhere = Array.from({ length: 2 * LOG_SERVICE_HOLDS_CONTENT_HASHES + 10 }, (_, i) => i.toString(16).padStart(64, '0'))
     const changed = await cas.put(utf8('changed'), [], 'public'), top = await cas.put(utf8('top'), [...elsewhere, changed], 'public')
-    const asked: string[][] = []
-    const sent = await contentToPublish(cas, [top], new Set(), async hashes => { asked.push([...hashes]); return hashes.filter(hash => elsewhere.includes(hash)) })
-    expect(new Set(sent)).toEqual(new Set([top, changed]))
-    expect(Math.max(...asked.map(hashes => hashes.length))).toBeLessThanOrEqual(LOG_SERVICE_HOLDS_CONTENT_HASHES)
-    expect(new Set(asked.flat()).size).toBe(asked.flat().length)
+    const probe = vi.fn(async () => [])
+    // It couldn't send them: whether the host has them, the host says when it is given the top
+    expect(await contentToPublish(cas, [top], new Set(), probe)).toMatchObject({ here: [top, changed], elsewhere: elsewhere.filter(hash => hash !== changed) })
+    expect(probe).not.toHaveBeenCalled()
   })
 })
 

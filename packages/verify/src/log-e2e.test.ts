@@ -134,7 +134,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_001_000)
     await ownerSession.syncWithHost()
     const pubCpRoot = await host.cas.put(utf8('public-cp-h1'), [], 'public')
-    const publicCheckpoint = (await host.publishCheckpoint(genesis.logId, await rootSaidBy(owner, host.address, { logId: genesis.logId, domain: 'public', throughMs: clock.ms, root: pubCpRoot })))!
+    const publicCheckpoint = await host.publishCheckpoint(genesis.logId, await rootSaidBy(owner, host.address, { logId: genesis.logId, domain: 'public', throughMs: clock.ms, root: pubCpRoot }))
 
     await ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
     await ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
@@ -403,7 +403,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(notes.map(n => n.text)).toEqual(['readable', 'after'])
   })
 
-  it('3c. Peers refuse a stale writer\'s envelope under an epoch a rotation closed, keep passing on history written before it, and take the write once its writer seals it again', async () => {
+  it('3c. Peers leave a stale writer\'s envelope under an epoch a rotation closed waiting, keep passing on history written before it, and take the write once its writer seals it again', async () => {
     const host = new LogService({ now: clock.now })
     const alice = createLogIdentity()
     const bob = createLogIdentity()

@@ -35,6 +35,7 @@ export interface LogSessionFamilyAccess {
   /** Part `part` of fact `factId`'s outcome in the domain's current fold. */
   outcomeOf(domain: string, factId: string, part: number): CommandOutcomeRecord | undefined
   readonly refusalOf: LogSession['refusalOf']
+  readonly domainOfTopic: LogSession['domainOfTopic']
 }
 
 /** An entry of the family as a log offers it to the others: whole, with the keys of those who signed it. */
@@ -104,7 +105,7 @@ export type FamilyImportResult =
  * its original author time, so a command final in its own log (and so at least a window old) is
  * never refused here as late. Every replica folds an import alike: as the command's author writing
  * here at that place, under this log's rules (an author it does not let write is refused; a guest's
- * command counts toward the guest limits in the import's window), once, however many imports carry
+ * command counts toward the domain's limits for guests, by the import's date), once, however many imports carry
  * it (`DomainFoldState.imported`). A command written in this log (its home) is its own: held, or
  * delivered as itself. Only public entries with commands that name this family qualify.
  *
@@ -177,8 +178,8 @@ export async function importFamilyFacts(session: LogSessionFamilyAccess,
   }
   if (own.length > 0 || foreign.length > 0) {
     await session.syncWithHost()
-    // Report what this log decided: an import its fold refused, or one refused as late or past
-    // the guest limits, is no import
+    // Report what this log decided: an import its fold refused, or one refused as late,
+    // is no import
     for (const { index } of [...own, ...foreign]) {
       const r = results[index]!
       if (!r.ok) continue
@@ -214,7 +215,7 @@ async function admitImportedAuthors(
   for (const { index, entry } of entries) {
     const authorHex = entry.by
     const asWritten = { ...entry, head: { ...entry.head, log: hexToBytes(session.logId) }, family: null }
-    const member = view !== null && entry.commands.every(({ topic }) => view.guest(asWritten, topic, t, t) === undefined && view.can(authorHex, 'write', topic, t))
+    const member = view !== null && entry.commands.every(({ topic }) => view.guest(asWritten, topic, session.domainOfTopic(topic) ?? '', t, t) === undefined && view.can(authorHex, 'write', topic, t))
     if (member) continue
     pending.set(authorHex, [...(pending.get(authorHex) ?? []), index])
   }

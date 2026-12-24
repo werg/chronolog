@@ -89,7 +89,12 @@ stand in `votes/notes`, with the same readers and sealed for the same group. No 
 
 A signer has one chain of votes for each domain, and its dates go up. A signature stands for every vote before it, so
 whoever takes a chain needs only the last one checked. A list names copies and not ids: an entry sealed twice for two
-keys of its group has two copies, and each counts by itself. A blind signer, which can't open the entries, lists them the same way.
+keys of its group has two copies, and each counts by itself. A blind signer, which can't open the entries, lists them the same way:
+the log's service, and a device that votes on a private domain without its group's key. The service and linked devices give it the sealed
+copies, and it lists those that anybody can see are in order: signed, by somebody who may write there at that date (or, hidden, by one of the
+epoch's pseudonyms), under a key the group still wrote under. Its votes are readable by all, since it knows nothing else. A copy that turns
+out to hold no entry is none for every reader alike, so it holds up nobody, however many votes list it. When the key comes, the device checks
+what it holds, and its earlier votes stay.
 
 Two votes after the same one, or one dated no later than the one it follows, prove that the signer lied. Everybody
 keeps the two as evidence, and from the date of the earlier one on nothing it says counts.
@@ -109,7 +114,8 @@ it, and whoever starts at the cut needs none of them for what they list.
 
 - it holds valid entries that it hasn't listed and whose time it hasn't closed, or
 - an entry it holds is dated `t`, with `t + slackMs <= now`, and it hasn't closed `t` yet. One vote then
-  closes everything up to `now - slackMs`. This counts the entries of the log's other domains too, once the entry's
+  closes everything up to `now - slackMs`, rounded down to a multiple of `roundMs` where several vote, so that
+  their cuts are the same and one root stands for all. This counts the entries of the log's other domains too, once the entry's
   own window has also passed: a domain's cut never passes the authority domain's, which may be quiet. It
   holds while writes go on, however close together they come.
 
@@ -250,18 +256,21 @@ One author can do that on purpose, and a slow connection does it by itself: with
 signers left, one lists a fact and the other closes past it.
 
 So what votes leave open is settled in a second part, by agreement (`vote-closing.ts`). The voters
-agree on one **closing**: a time, and what is in up to it since the closing before. All else is out.
+agree on one **closing**: a span of time, and what is in of everything dated there. All else is out.
 A consensus engine decides, and a closing is one question to it, however many facts it is about.
 
-- **A proposal names the time and votes:** of each voter one that closes that time, together weighing at
+- **A proposal names the span and votes:** of each voter one that closes the end of the span, together weighing at
   least `W - e`. What is in is not in it, everybody works it out from these votes, each with those before
   it. So all come to the same answer, whatever else they hold, and a voter who is away holds nobody up.
-- **The answer is a digest** over the time and the copies that are in ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). So one entry can be shown to be in
+- **The span begins where the domain is final already** for whoever proposes it, by votes or by the closing before. Nobody votes for
+  it, and nobody counts it, before being final up to there too. So what votes alone settled is never gone through again, however long
+  ago the last closing was, and a device that starts at a cut can check every closing that begins there or later.
+- **The answer is a digest** over the span and the copies that are in ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). So one entry can be shown to be in
   without the others. Each copy counts by itself: an entry sealed twice for two keys of its group is listed twice.
 - **A fact is in** if more than `e` listed it in time, so at least one honest voter, and if nobody can
   hold it to be refused, however those not named voted and whomever the liars showed something else.
 - **It never contradicts the votes.** What anybody holds to be accepted by votes is in every closing over
-  its time, what anybody holds to be refused is in none, and later votes change nothing about that. For
+  its date, what anybody holds to be refused is in none, and later votes change nothing about that. For
   that, the weight that accepts and the weight that refuses must be more than `W + 3e` together
   (`voteWeights`): `floor((W + 3e) / 2) + 1` accepts, unless the policy asks for more.
 - **More weight than before:** with four voters and one that may lie, votes alone settle a fact only if
@@ -272,8 +281,8 @@ A consensus engine decides, and a closing is one question to it, however many fa
   again. So a lost device can always be taken out. Each fact goes by the voters of its own time.
 - **A closing lies in one stretch of voters.** The chain of closings begins anew when the voters change.
   Nobody votes for a closing of the new stretch, and nobody counts one, before all of the stretch before
-  is final. A device that is taken out counts until then. What keeps it to one result is the check when it is counted.
-  The one before voting only saves an answer that nobody could use yet.
+  is final. A device that is taken out counts until then. In the authority's domain an entry inside the span can change who votes. Then
+  the span ends right before what it changes (`untilIf`), and the next closing belongs to the new voters.
 - **One that names a vote or a copy not held here** waits for it, and says which (`judgeClosing`). Some honest voter has it.
 
 **Starting at a cut.** No vote says anything about an entry dated later than itself. So a device with the state at a cut needs only the votes dated after it,
@@ -287,9 +296,17 @@ Nobody ever decides differently.
 chain, and a lie in the chain takes no root away. The latest cut counts for which signers with enough weight give the same root, under the same step of
 the log and the same state of the authority (`VoteBook.latestRoot`). Of a signer that gives one cut two roots, neither counts there.
 
-**Not wired yet:** what makes a closing and the driver that asks the engine
-([one question at a time](CONSENSUS_ENGINES.md#one-question-at-a-time)) are built (`vote-closing.ts`,
-`vote-agreements.ts`), and no session opens them yet. Sessions go by votes alone, and what those leave open stays open.
+**In a session** (`log-session-closings.ts`, `vote-closings.ts`) votes and closings take turns: votes decide as far as they reach, the next closing that the votes show
+goes on from there, then votes again. Where the policy reckons with nobody who lies, votes always suffice, and none of this is loaded.
+
+- **A voter asks for a closing** once voters weighing at least `W - e` closed past the cut and the votes left it open for longer than one more vote would take
+  (`slackMs`, `intervalMs` and `roundMs` after it). It joins in as soon as somebody else asked. The steps of the agreement are parts of its votes, so they are
+  stored, passed on and handed to new devices like all votes.
+- **It votes on the next one only if it knows how far the last one went.** Otherwise two closings could settle the same time.
+- **It needs the engine for that** (`engine` of `LogSession.open`, `loadCommitteeEngine` in Node). A device without it lists, closes and counts closings, and leaves
+  the agreeing to the others. So does a service with a voting key.
+- **An offline certificate** counts closings from the same votes in the same way (`finality-certificate.ts`).
+- **A new device whose checkpoint lies inside the span of a later closing** can't check that one, and is final only through its checkpoint until the next.
 
 ### Members who validate while present
 
@@ -417,77 +434,39 @@ log that doesn't want that names its admins, or its admins and the notary.
 
 ### Guest limits
 
-A log that takes guest writes (a grant of `write` on topics to `@anyone` or `@signed-in`) limits
-them by its `guest_limits` per window of `limits.windowMs`: each
-guest key (`perKey`), each signed-in account over all its keys (`perAccount`) and all guests together
-(`perLog`), and each fact's size (`maxFactBytes`). A key new to the log writes at most `perNewKey`
-per window (default 5, never more than `perKey`) while `newKeyMs` is set (default 0, off; at most
-ten windows): a key is new at a fact's time `t` unless one of its counted facts is dated in
-`[t - 2·newKeyMs, t - newKeyMs]`. So a key is new until it has written for `newKeyMs`, and new again
-after a pause longer than that; a banned guest who comes back under a fresh key starts slow. Every
-replica and the service count the same way
-([`log-guest-quota.ts`](../packages/peer-session/src/log-guest-quota.ts)):
+Where a log takes guest writes (a grant of `write` on topics to `@anyone` or `@signed-in`), each **domain** counts its own guests and has its own
+limits (`domain_guest_limits`, `setGuestLimits(limits, domain)`): in a window of `windowMs`, so many entries of a key (`perKey`), of a signed-in
+account over all its keys (`perAccount`) and of all guests together (`perDomain`), and how large an entry may be (`maxEntryBytes`, over its parts).
+Nothing is counted over several domains, so none waits for another. A log with two open domains takes as much as both allow.
 
-- the guest facts of the log's public domains are counted in windows of their **author time**, in
-  authored order `(authorTime, factId)`;
-- a fact counts when its key, its account and the log's guests are all under their limits among the
-  facts counted before it in its window, and it is not too large; a fact that does not count is
-  **refused as `quota`**, for good, and counts toward nothing;
-- a fact refused for another reason (late, withdrawn, unauthorized) is not counted.
+- **Windows begin at fixed times,** at the multiples of `windowMs`, not with somebody's first write. So everybody knows beforehand when the next one begins.
+- **The fold counts** ([`spendGuest`](../packages/kernel/src/allowance.ts)): one entry after the other in the domain's order, by the time that counts there,
+  before anything of the entry runs. An entry within the limits counts for the work it makes, also when the program refuses it. One past a limit changes
+  nothing, counts for nothing, and has the outcome `GUEST_LIMIT:<ms>` with the time from which on its author can write again; one that is too large has
+  `GUEST_ENTRY_TOO_LARGE:<bytes>`. Such an entry is in the log like any other that was refused, and final when its place is.
+- **What is counted lies under the domain's signed root** (`guests`): 16 bytes for a key, an account and all together, the number of the last window and
+  how many entries. With the first entry of a new window the rows of those before it go. So a device that starts from a checkpoint, folds again or comes
+  back counts on alike, and votes on the root are votes on the counts.
+- **A new key writes less.** While `newKeyMs` is set (default 0, off; at most ten windows), a key writes at most `perNewKey` a window (default 5) until it
+  has written for `newKeyMs`, and again after a pause of more than twice that: a banned guest who comes back under a fresh key starts slow. Its row then
+  has two more times: since when it writes, and when it last did. Those rows go once they are too old to matter.
+- **An entry for a batch program alone is not counted.** Such a program counts by itself, with the same function
+  ([units that are free](BATCH_PROGRAMS.md#units-that-are-free)).
+- A guest's deferred entry of claims alone is not counted: each claim names one of the guest's commands. Nor is what was withdrawn or came too late.
 
-So a fact past a limit is refused on every replica whether it came from the service, over a peer
-link or by restore. A quota refusal is a decision like `late`: the fact does not fold, does not block
-the cut (a signer listing it does not hold the cut back), and a member that votes
-does not list it. A fact's count depends on every earlier fact of its window, in any public domain,
-so while a log takes guest writes its public domains share one final cut: the least of theirs.
+Before an entry is final, one dated earlier can still arrive and take its place within the limits. Then it is refused after all, on every device alike.
 
-**The closed window.** A quota decision is made for good only at or before the shared cut. There,
-every timely fact of every public domain is held and decided, so the count is a function of the
-evidence alone. Past the cut a guest fact counted now may still be displaced by an earlier-authored
-one that arrives late in a domain whose cut lags. So each replica keeps two views:
-- **Provisional:** counted over every held fact. A fact past a limit is kept out of the live fold
-  and of listings, and `refusalOf` reports it as `quota` at once. This is how a guest's third write
-  in a window is refused immediately, before any cut.
-- **Committed:** the provisional refusals at or before the shared cut. These go to the verifier,
-  which never proposes them, and into the decision map as `refused`. The limits count in authored
-  order, and a fact's standing depends only on the facts authored before it in its window. So for a
-  fact at or before the cut, this equals counting the closed window alone.
+**Nobody has to write anything twice.** A write past a limit is given to nobody. It waits in its device's outbox, also while the page is closed, and is
+written again by itself in the next window, as a new entry with a new date and the same request id. Until then
+`op.inspect()` says `pending: { reason: 'guest-limit', againMs }` and has no outcome, and `app.withdraw([op.id])` takes it back.
+If the sign-in it was written under is over by then, it waits for a new one of the same account (`pending: { reason: 'sign-in' }`, `app.writeAsGuest`).
+`app.guestAllowance(domain)` says beforehand how many are left and until when. A device that didn't know how much the others wrote may have sent one that is
+past the limit. That one is written again too, but only once its refusal is final, so the first can't count any more. In a domain where nothing becomes
+final (`finality: 'none'`) it stays refused. An import of another log's entry stays refused too; whoever imported it can do so again.
 
-A guest fact past the shared cut stays undecided in the decision map, whatever a leading domain's
-verifier decided, and its status shows `provisional`. It is never shown accepted and then refused,
-or refused and then accepted. Replicas that received the facts in different orders reach the same
-decisions. A change in the provisional count folds the other public domains again.
-
-The quota decision is made before any fold and only removes facts from what folds, so every way a
-device reaches its fold agrees: a fact folded at the tip of the live fold (this device's own write
-past a limit is shown at once, then folded out and written again), a fold again from a kept copy of
-the engine (one every 8 facts over the last 64 and one every 128 over the last 512; a late, earlier-authored guest fact that displaces a later one changes the
-facts from its place on), and a fold kept across reopen (restored only while the facts held begin
-with exactly those it folded).
-
-A checkpoint carries the counted guest facts at or before its cut whose window reaches past it, and,
-while `newKeyMs` is set, those dated within `2·newKeyMs` of the cut, which say whether a later
-fact's key is new (`LogCheckpointHeader.guestQuota`, covered by the state root). A device booted from
-the checkpoint counts them as they stand: they were decided, so they are not judged again.
-
-The service applies the rule before it stores a fact, over an index of the guest facts it holds by
-author time (`gq/`, rebuilt by `completeRestore`), so a restart or a restore does not reset it. It
-stores at most twice each limit of a window. A guest's fact authored earlier but delivered later can
-still displace one the service already stored: the replicas then refuse the later-authored one as
-`quota`. Content uploads (`putContent`) are no part of the log: the service counts a guest's uploads
-together with the guest facts of the current window, but uploads never count against facts. A
-guest's deferred claims-only fact is not counted (each claim names one of the guest's commands). A
-new key's uploads count against `perNewKey` too, judged by the key's guest facts the service holds.
-
-A device whose write is refused as `quota`, by the service or by the fold, writes it again as a new
-fact with the same command id, dated at the start of the next window (or now, if later), and the
-app sees it as a revision of the same operation: `op.inspect().revisions` lists the refused fact and
-its code, `opId` names the new fact, and the local view shows the write provisionally throughout. It
-never waits for finality to do so. A service refusal is recorded in the device store before the
-write leaves the outbox (`StoredQuotaRefusal`), so a restart before the new fact is signed reads it
-back and signs it then, once, under the same operation and command id (it reuses the write's own
-sign-in credential if the device has not signed in again). A fold refusal needs no record: the
-refused fact stays in the store.
+**The service** counts nothing for the log. For its own sake, so that nobody fills its store with what counts nowhere, it takes twice each limit in a
+window, by its own clock and from memory, entries and content uploads (`putContent`) together. Past that it answers `INGRESS_RATE_LIMITED`, and the entry
+stays in the outbox. No outcome depends on that count.
 
 ### Bans and withdrawal
 
@@ -585,6 +564,7 @@ type SettlementPolicy =
       readonly quorum?: number | 'majority' | 'all' | 'any'   // a weight; default 'majority' (floor(n/2) + 1)
       readonly slackMs?: number                               // default 600_000
       readonly intervalMs?: number                            // default 60_000
+      readonly roundMs?: number                               // voters close only at multiples of it; default slackMs / 20, at least 1
       readonly maxFutureSkewMs?: number                       // default 60_000
       readonly equivocators?: number                          // a weight; default 0 (committeePolicy: floor((n - 1) / 3))
     }
@@ -762,9 +742,9 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | Settled history (`finalCommands`, `familyFacts`, `history()`) | Final facts in authored order. Cursor `{ authorTimeMs, factId }`. `history()` also lists the provisional commands of the current fold, each with `final: false` and its current outcome (`final: true` lists final commands only) |
 | Settled fold | Accepted and at or before the final cut |
 | `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
-| Checkpoints | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen |
+| Checkpoints | `LogCheckpoint` at the final cut `F`, whose root enough of the log's signers gave in votes. Facts dated `<= F` can't appear later, so reinsertion can't happen |
 | Persistence | Facts, votes, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). What becomes of the service's votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
+| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). While it is restored, the service checks votes with the entries they name (`RestorePage`), and nothing of it counts before the end. What becomes of its own votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
 | Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
 | Guest attestation clock | Author time in both. Expiry is bounded by the open window |
@@ -888,6 +868,15 @@ refuses while something is open there (`CHECKPOINT_OWN_WRITES_UNDECIDED`):
 An entry whose body the service dropped shows the time the service indexed it by. A hidden author time
 would show as 0, which a device takes for one behind its base, and it would go on without the entry.
 
+#### When it takes several signers
+
+A signature under a state is part of a vote, so it reaches every device as votes do, by the service or over links.
+Whoever publishes a checkpoint first gives its own vote for the root. A signer that sees another's root compares it with
+what its own entries come to, and if they agree, it votes for the same root. Each device that then holds enough of these
+votes has the checkpoint. The one that made it offers it to linked devices at once and hands it to the service, whole, or
+with a later sync if the service is away. The service gathers nothing and refuses a checkpoint with too few votes
+(`checkpoint-without-service.test.ts`).
+
 #### What a device checks itself
 
 A root that a signer votes for says: these entries come to this state. Anybody with the entries can check that, so no device
@@ -915,17 +904,15 @@ The service is storage, not the only way in. While the service does not answer (
 the device is offline or has no service, or none answered within `checkpoints.serviceWaitMs`,
 default 10 s), a device asks each linked peer for the checkpoint it offers of each held domain it
 reads (`ckpt-want` on the fact lane, `log-peer-facts.ts`). A peer offers the newest checkpoint it
-installed or published: the signed claim, where the bundle is, and every content node the bundle's
+installed or published: the claim with the signers' votes for its root, where the bundle is, and every content node the bundle's
 parts reach, as stored (a private domain's bundle stays the ciphertext the service holds). It
 serves a domain only to a peer the log lets read it, within a byte budget per link.
 
 What is trusted, and what is still checked: the peer is not trusted at all. Each node is stored
 only if it hashes to its name; the bundle is then read from the device's own store, and installed
-through `installCheckpoints`, the same checks as a checkpoint from the service: the claim's
-ML-DSA-65 signature, its cut inside the authority domain's final prefix (the authority comes over
-the same link, with its votes), the claimer an owner or admin at that cut, and the bundle
-hashing to the claimed root. Trusting the checkpoint is trusting the log's owners and admins, as
-from the service. A refused offer is noted (`checkpointNotes`) and the next newest is tried. The
+through `installCheckpoints`, the same checks as a checkpoint from the service: votes for
+its root by enough of those who sign the log's states (list `roots`), and the bundle hashing to that
+root. Trusting the checkpoint is trusting those signers, as from the service. A refused offer is noted (`checkpointNotes`) and the next newest is tried. The
 domain then reads only the facts after the cut, from the links, and is reconciled on every link
 at once.
 
@@ -982,8 +969,8 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Fold | The exporter's signed cut at `F` |
 | Request freshness, signal nonces | `log-service-runtime.ts` | Local | The service's clock (it guards its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Local | The service's clock (it guards its storage) |
-| Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Fold | Author-time windows in authored order; refused as `quota` ([guest limits](#guest-limits)) |
-| Guest limits on content uploads | `log-service-runtime.ts` | Local | The service's clock, with the window's guest facts counted |
+| Guest limits of a domain | `allowance.ts`, `domain-fold.ts` | Fold | Fixed windows of the time that counts in the domain, in its order ([guest limits](#guest-limits)) |
+| How much of guests the service stores | `log-service-runtime.ts` | Local | The service's clock, entries and uploads together, twice the limits |
 | Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Local | The receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`) |
 
 Nothing on this list needs trusted time. Expiries need votes to bound backdating, not-before checks
@@ -1001,20 +988,24 @@ need the hold rule, and the rest is local.
 | `finalCommands(domain, { after, limit })` | Cursor `{ authorTimeMs, factId }` |
 | `votesOn(domain)` | The votes held on a domain |
 | `publishVotes()`, `nextVoteDueAt()` | Give the votes this device owes as a signer (also run on every sync and on peer facts), and when the next is due |
-| `votingError` | Why this device votes no more, or null |
+| `votingError` | Why this device votes no more, or takes no part in closings, or null |
 | `refusalOf(factId)` | Why a fact was refused, including `{ code: 'late' }` |
-| `unfinalFacts(domain)`, `holdsFacts(domain)` | How many held facts are neither final nor refused; whether any is held |
+| `unfinalFacts(domain)`, `settled(domain)`, `holdsFacts(domain)` | How many held facts are neither final nor refused; whether none is and no write of this device waits to go out or to be written anew; whether any is held |
 | `readEvidence(domain)` | What a read of the domain rests on now ([read evidence](#read-evidence)) |
 | `peerItems`, `peerEntries`, `ingestPeerEntries`, `peerVoteItems`, `peerVotes`, `ingestPeerVotes`, `onVotes`, `onEvidence` | What the peer fabric reconciles and pushes (entries and votes) |
+
+Votes decide before this device has folded what they decide, and the fold may have to fetch content first.
+All of these say what the fold has worked out (`FoldedCut.decided`), never what is decided and not shown yet.
 
 ### LogApplicationSession
 
 | Member | Meaning |
 | --- | --- |
 | `app.finality(domain?)` | `LogSession.finality` for a domain, by default the default domain |
-| `app.whenFinal(domain?, { signal })` | Resolves once everything this device holds in the domain is final or refused |
-| `operation.finalized()` | Resolves with the final outcome, or the refusal (`late` included) |
-| `inspect().status` | `'provisional' \| 'accepted' \| 'final' \| 'refused'` |
+| `app.whenFinal(domain?, { signal })` | Resolves once everything this device holds in the domain is final or refused, and shown so: in `finalCommands`, the final state and `finality`, with the change event given. A write of this device that came too late is waited for until it is in anew. What comes by itself is waited for: a connection, a slow answer, content or a key that is on its way, and `status` says what is waited for. Once five syncs in a row were answered and brought nothing, it rejects with `FOLD_INTERRUPTED` (`interruption` says why the fold stopped), `CONTENT_MISSING` (a program nobody has) or `KEY_MISSING` (`missing` names group and epoch); `LOG_GONE` at once. It can be asked again |
+| `operation.finalized()` | Resolves with the final outcome, or the refusal (`late` included): `rejectionCode`, and in `rejectionReason` what whoever refused it says beside it |
+| `inspect().status` | `'provisional' \| 'accepted' \| 'final' \| 'refused'`. One that its signers accepted stays `'provisional'` while the fold here has not got to it. One that was accepted here and is refused for good later, by the service or as late, turns `'refused'` with its reason in `materialized`: `operations.subscribe` gives that as its last value, also to whoever subscribes after a restart |
+| `inspect().pending` | What a write without an outcome waits for: what the fold stopped at (`FoldInterruption`), or null for one that is folded, or is in a moment. A fold that stopped goes on by itself |
 | `LogEvent.final` | Whether the event is in the final cut |
 | `view.evidenceForDomain(domain)`, `view.revision.evidence` | What the view's state of a domain rests on, and a digest of it for every domain ([read evidence](#read-evidence)) |
 
@@ -1051,48 +1042,18 @@ and `ingestPeerVotes`, which is what the peer fabric calls.
   segment that may propose anything, an authority cut that moves up, and a rotation that applies once
   that cut reaches it. The guard keeps each cut monotone and behind the authority cut. A refused
   fact stays refused, only held facts are decided, and every decision stands in the segment whose
-  binding governs its fact's time. The `aq` mode is the anchor-quorum verifier (the former
-  `AnchorFinality.tla`, whole), a refinement check. It models signers' chains, facts with author
-  times, delivery in any order to a replica and late injection. One signer equivocates (`Byz`,
-  tolerated with `E = 1`): the replica sees one chain of it, and any other replica may see that
-  signer vote either way. The signers weigh 1 each, or the first weighs 2 (the three-signer case of
-  a committee such as `[4,1,1,1]` whose heavy signer is a quorum alone); both are checked. The replica evaluates the verifier on each delivery through the guard.
-  Decisions agree with what any other replica may decide, final prefixes never change and are held,
-  a fact injected after `v` signers passed its window is accepted nowhere, no fact is both accepted
-  and refused, and the cut never moves back (`CutMonotone`). The guard never drops the proposal and
+  binding governs its fact's time. The `aq` mode is the program that decides by votes, a refinement
+  check: signers' chains of votes, each with what it lists and through when it closes, facts with author
+  times, delivery in any order to a replica and late injection. One signer lies (`Byz`, `E = 1`): the
+  replica sees one chain of it, and any other replica may see that signer vote either way. The signers
+  weigh 2, 1 and 1, or 2, 2 and 1. Decisions agree with what any other replica may decide, final
+  prefixes never change and are held, a fact injected after enough signers closed its date is accepted
+  nowhere, and the cut never moves back (`CutMonotone`). A closing never contradicts what votes decide
+  on any replica, whichever voters it names (`ClosingTells`). The guard never drops the proposal and
   the record is the replica's view (`RecordIsView`).
-  - Named mutations of the anchor-quorum instance: coverage counted after the deadline, refusal with
-    less than `v` of vetoing weight, a refusal quorum without the tolerated equivocators, a refusal
-    quorum counted in signers instead of weight (`DecisionAgreement`), a final cut past an undecided
-    fact, a cut sealed by less than weight `v`, a refused fact's late
-    listing holding the cut (`CutMonotone`), and an evaluation that applies no acceptance
-    (`RecordIsView`).
-  - Named mutations of the guard: a cut moving back or passing the authority cut, an accepted fact
-    refused, a fact not held decided, the old binding deciding past a rotation not final yet, and a
-    rotation applied ahead of the authority cut.
-  - Bound: the `aq` mode checks one replica against what the chains allow elsewhere with 1 fact,
-    3 signers and quorum 2 (2 facts would exceed the checker's state bound), under both weightings;
-    226,620 states. `before_genesis` is a function of the fact alone and adds no transition.
-  - `PeerFactDelivery.tla` has no notary or watermark: peers carry facts and statements, and a
-    member's final cut comes from the statements it holds.
-  - [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer:
-    three facts of one account in one window, two of them in one millisecond, submitted to the
-    service in any order, pulled by two replicas or handed to them over links. No replica folds more
-    than the limit, every final prefix is the service log's counted facts, and the service stores
-    only facts that count unless an earlier-authored one reached it later. An owner may admit the
-    guest while its writes are on their way: a fact dated before the admission stays a guest's, and
-    the service judges its standing under the authority through its author time, never refusing it
-    for want of a standing its author then held (`NoLostWrite`). Its mutations: a fold that ignores
-    the limits, a refused fact counted over a link, a service that stores past the limit, and a guest
-    write judged under the admission that followed it.
-  - [`GuestQuotaCuts.tla`](../specs/tla/GuestQuotaCuts.tla) models [the closed window](#guest-limits):
-    two public domains whose signers seal their cuts independently, one account with one fact
-    counted per window, an earlier fact in the lagging domain, and two replicas that receive the
-    facts over links in any order. A committed decision, once shown, never changes (`NoFlip`); only
-    facts at or before the shared cut are committed accepted or quota (`CommittedInCut`); and the
-    replicas show the same committed decisions (`Agreement`). Its mutations: a quota refusal
-    committed past the shared cut, a cut passing listed facts the replica does not hold, a fact
-    refused as late still counted, and a replica breaking same-millisecond ties the other way.
+  - Bound: one fact and three signers. `before_genesis` is a function of the fact alone and adds no transition.
+  - `PeerFactDelivery.tla` has no notary or watermark: peers carry facts and votes, and a
+    member's final cut comes from the votes it holds.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
   refusal on every replica, admission over peers, key rotation on a private log, one writer's offline
@@ -1105,32 +1066,22 @@ and `ingestPeerVotes`, which is what the peer fabric calls.
   are refused (`before_genesis`) at once on every replica and after a reopen, and a service refuses
   to store one. Then a notary policy with a relay that reverses entries, drops votes and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
-  `log-anchors.test.ts` checks the quorums of a policy (an accepting and a refusing quorum overlap
-  in more than `e` signers); `vote-book.test.ts`, `vote-decision.test.ts` and `vote-closing.test.ts`
-  check chains, decisions and closings. `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
+  `log-closings.test.ts` does it with four voters, one of whom may lie, and one away: closings settle what votes leave open, on every device to the same.
+  `vote-book.test.ts` and `vote-decision.test.ts` unit-test chains, votes, forks, weights, cuts with late and hidden listings, and facts before the genesis,
+  `vote-closing.test.ts` what a closing says, against votes in random order. `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
   `log-peer-facts.test.ts` rejects a forged fact and a forged vote from a peer. The `guest limits in
-  the fold` tests in `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
-  owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
-  a third write is re-authored and lands in the next window, also when the device restarts between
-  the refusal and the re-author; the service keeps refusing after a
-  reopen or a restore; a checkpoint carries the window's counted facts; two devices of one account
-  writing offline at once converge on the account's earliest facts. `guest limits across public domains whose cuts
-  differ`: an earlier guest fact arriving late in the lagging domain displaces a later one the
-  leading domain's verifier already passed, and one the lagging domain refuses as late releases it.
-  In both, the later fact is refused provisionally at once, stays undecided until the shared cut
-  passes it, is never decided both ways, and a replica that got the facts in another order ends equal. `on every fold path` compares
-  the fold written at the tip, refolded from the start and restored on reopen, for a guest's third
-  write at the tip, a late earlier-authored guest fact displacing one inside the kept 64, and a
-  device booted from a checkpoint reopening from its kept fold.
+  the fold` tests in `log-guest-writes.test.ts`: a write past the limit waits on its device over a reopen and past closed windows, goes by itself in the
+  next one and counts once; one that was sent is written again once its refusal is final; one that comes over a link or from the service has the same
+  outcome and root everywhere, on a fresh device too; a device that starts from a checkpoint goes on counting; two devices of one account writing offline
+  at once end with the account's earliest entries; and the fold at the tip, folded again and after a reopen agree. Another test has two domains with other
+  limits, one of them behind. `guest-write-budget.test.ts` checks the function and the service against models that keep every entry.
 - **Defects the tests must catch.** For finality: the deadline
-  comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
+  comparison, the refusal quorum, the final cut's undecided check, vote signature checks, a
   refused fact being folded, a signer back from offline vetoing what reached it meanwhile, a write
   dated ahead of the service dropped instead of kept queued, a refused fact's listing or a hidden
   listing holding the cut, a refusal quorum without the tolerated equivocators, a fact dated before
   the genesis voted on or stored, and the jet's cut moving back. The session's cut ratchet has no
   test of its own: with the rules above the cut is already monotone (`CutMonotone`), so removing it changes
-  no outcome. For guests: the fold ignoring the limits, counting in arrival order, the
-  service not checking or not rebuilding its index on restore, a signer listing a refused fact, a
-  listing blocking the cut, a checkpoint not carrying counted facts, a dropped refusal, a service
-  refusal not recorded or not read back after a restart, a write re-authored twice, and a
-  re-authored write in the same window.
+  no outcome. For guests: the fold ignoring the limits, counting in arrival order, a
+  checkpoint without the counts, a write past the limit sent or lost, one written again twice, and one written
+  again while its first entry could still count.

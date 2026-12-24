@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogApplicationSession } from './log-application.js'
+import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { signHostRequest } from './datalog-authority.js'
 
@@ -119,14 +119,15 @@ it('publishes the roots a write declares in one request and still sends availabl
     const good = await put('available'), bad = await put('incomplete', ['e'.repeat(64)])
     const refused = await app.submit({ operationId: 'install.partial', updates: [{ topic: 'notes', input: 'partial' }], content: [good, bad] })
     await app.sync()
-    expect(await refused.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'CONTENT_UNAVAILABLE' })
-    // Only the available root is sent (initial separate publish + one retry after clearing hostHolds).
-    expect(batches).toEqual([[good], [good]])
+    const reason = expect.stringContaining('e'.repeat(64)) as string
+    expect(await refused.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'CONTENT_UNAVAILABLE', rejectionReason: reason })
+    // Both went along with the entry, whose refusal names the node that is nowhere. Nothing is sent twice
+    expect(batches).toEqual([])
     expect(await app.query('notes', null)).toBe('all')
   } finally { await app.close() }
 }, 60_000)
 
-it('the service refuses a root missing a node, and a publication sent on a wrong hint goes again whole', async () => {
+it('the service refuses a root missing a node, and after a wrong hint gets only what it lacks', async () => {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(service, { finality: 'none', creator: identity,
@@ -138,12 +139,12 @@ it('the service refuses a root missing a node, and a publication sent on a wrong
     const under = await put('under mid')
     const mid = await put('mid', [under])
     const root = await put('root', [mid])
-    // Named as a root without `mid`, which the service never got: refused, nothing kept
+    // Named as a root without `mid`, which the service never got: refused, and not held as a whole
     const body = (await app.cas.getTransferBody(root))!.body
     await expect(service.putContent(signHostRequest({ to: service.address, action: 'put_content', logId: genesis.logId, signer: identity, issuedAtMs: Date.now(),
       body: { nodes: [{ hash: root, encoded: body, partition: 'public' }], roots: [root] } }))).rejects.toThrow(`CONTENT_UNAVAILABLE:${mid}`)
     expect((await service.holdsContent(genesis.logId, [root])).held).toEqual([])
-    // A hint the service does not bear out skips `mid`: refused, the hints go, and it is sent again whole
+    // A hint the service does not bear out skips `mid`: refused, the hints go, and what lies there follows
     let puts = 0
     const send = service.putContent.bind(service)
     service.putContent = async request => { puts++; return send(request) }
@@ -209,4 +210,42 @@ it('piggybacks deep CoW Merkle diffs inline on submitEntries and delivers them i
     await alice.close()
     await bob.close()
   }
+}, 60_000)
+
+it('a write that was accepted here and that the service refuses after the sync says so, with the reason, to whoever asks or listens', async () => {
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity(), store = new MemoryBytesStore()
+  const genesis = await createLog(service, { finality: 'none', creator: identity, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+  const open = async () => {
+    const app = await LogApplicationSession.open({ genesis, identity, host: service, store, syncIntervalMs: 0 })
+    onTestFinished(() => app.close())
+    return app
+  }
+  const app = await open()
+  await app.sync()
+  const put = (text: string, links: string[] = []) => app.cas.put(new TextEncoder().encode(text), links, 'public')
+  const module = 'cas:sha256-' + await put('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }')
+  expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
+  app.setOnline(false)
+  const missing = 'e'.repeat(64), root = await put('incomplete', [missing])
+  const op = await app.submit({ operationId: 'save', updates: [{ topic: 'notes', input: 'saved' }], content: [root] })
+  expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
+  const heard: LogOperationInspection[] = [], listening = (async () => { for await (const value of app.operations.subscribe({ operationId: 'save' })) heard.push(value) })()
+  await vi.waitFor(() => { expect(heard.map(v => [v.status, v.materialized?.outcome])).toEqual([['provisional', 'accepted']]) })
+  app.setOnline(true)
+  await app.sync()
+  const refusal = { outcome: 'rejected', rejectionCode: 'CONTENT_UNAVAILABLE', rejectionReason: expect.stringMatching(new RegExp(`${op.id}.*${root}.*${missing}`, 'u')) as string }
+  // The stream ends with it
+  await listening
+  expect(heard.at(-1)).toMatchObject({ status: 'refused', finalized: true, pending: null, materialized: refusal })
+  expect(await op.materialized()).toMatchObject(refusal)
+  expect(await op.finalized()).toMatchObject(refusal)
+  expect(await app.query('notes', null)).not.toBe('saved')
+  // Whoever comes later is told the same, also once the device was started anew
+  await app.close()
+  const again = await open(), later: LogOperationInspection[] = []
+  for await (const value of again.operations.subscribe({ operationId: 'save' })) later.push(value)
+  expect(later).toHaveLength(1)
+  expect(later[0]).toMatchObject({ status: 'refused', materialized: refusal })
+  await again.sync()
+  expect((await (await again.operations.get('save'))!.inspect()).materialized).toMatchObject(refusal)
 }, 60_000)

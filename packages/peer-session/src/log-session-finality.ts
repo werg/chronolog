@@ -48,7 +48,7 @@ export interface DecideFinalityInput {
   /** The registry, at a position: each binding's verifier name resolves where its segment starts. */
   readonly resolve: ResolveRegistry
   readonly commit?: boolean
-  /** Held facts refused before the verifier (as `quota`): never proposed, decided elsewhere. */
+  /** Held facts the log withdrew: never proposed, decided elsewhere. */
   readonly excluded?: ReadonlySet<string>
 }
 
@@ -163,14 +163,15 @@ export const copiesOf = (held: readonly HeldFact[]) => held.flatMap(f => f.copie
 
 /**
  * What is decided of each fact: one copy that is in brings it in. With several copies it is refused only once
- * the domain is final past it, since voters may have listed one that isn't here yet.
+ * the domain is final past it, since voters may have listed one that isn't here yet. Of its own entries a device knows all
+ * copies, so it hears of them also where the cut stands still: behind history that the service dropped, for one.
  */
 export function byFact(held: readonly HeldFact[], { decisions: byCopy, finalThroughMs, waitingOn }: Pick<DomainDecisions, 'decisions' | 'finalThroughMs' | 'waitingOn'>): DomainDecisions {
   const decisions = new Map<string, FactDecision>()
-  for (const { id, copies, t } of held) {
+  for (const { id, copies, t, whole } of held) {
     const said = copies.map(copy => byCopy.get(copy))
     if (said.includes('accepted')) decisions.set(id, 'accepted')
-    else if (said.length > 0 && said.every(d => d === 'refused') && (copies[0] === id || (finalThroughMs !== null && t <= finalThroughMs))) decisions.set(id, 'refused')
+    else if (said.length > 0 && said.every(d => d === 'refused') && (whole === true || copies[0] === id || (finalThroughMs !== null && t <= finalThroughMs))) decisions.set(id, 'refused')
   }
   return { decisions, finalThroughMs, waitingOn }
 }

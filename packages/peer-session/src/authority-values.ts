@@ -5,7 +5,8 @@
 import { REGISTRY_NAME } from './program-registry.js'
 import { capabilityProblem, isUnboundedSubject, PAGE, subjectKind, targetKind } from '@chronolog/authority'
 import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
-import type { AuthorityAssertion, BranchPolicy, GuestLimits, HistoryRetention, QuorumConfig } from './datalog-authority.js'
+import type { AuthorityAssertion, BranchPolicy, HistoryRetention, QuorumConfig } from './datalog-authority.js'
+import { MAX_WINDOW_MS, type GuestLimits } from '@chronolog/kernel'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
 /** The most topics one binding names. */
@@ -43,12 +44,12 @@ export function isBindConfig(value: unknown): boolean {
 export const isStringRecord = (v: unknown): v is Record<string, string> =>
   v !== null && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every(x => typeof x === 'string')
 
-export const DEFAULT_GUEST_LIMITS: Required<GuestLimits> = Object.freeze({
+export const DEFAULT_GUEST_LIMITS: GuestLimits = Object.freeze({
   windowMs: 60_000,
   perKey: 30,
   perAccount: 60,
-  perLog: 600,
-  maxFactBytes: 64 * 1024,
+  perDomain: 600,
+  maxEntryBytes: 64 * 1024,
   perNewKey: 5,
   newKeyMs: 0,
 })
@@ -121,16 +122,16 @@ export function parseQuorum(raw: unknown): QuorumConfig | null {
 }
 
 /** Guest limits in canonical form (known fields, in range, sorted), or null when malformed. */
-export function parseGuestLimits(raw: unknown): GuestLimits | null {
+export function parseGuestLimits(raw: unknown): Partial<GuestLimits> | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const out: Record<string, number> = {}
   for (const [k, value] of Object.entries(raw as Record<string, unknown>)) {
     if (!(Object.hasOwn(DEFAULT_GUEST_LIMITS, k)) || !isInt(value) || value < 0) return null
-    if (k === 'windowMs' && (value < 1_000 || value > 86_400_000)) return null
-    if (k === 'maxFactBytes' && value > 4 * 1024 * 1024) return null
+    if (k === 'windowMs' && (value < 1_000 || value > MAX_WINDOW_MS)) return null
+    if (k === 'maxEntryBytes' && value > 4 * 1024 * 1024) return null
     out[k] = value
   }
-  // A new key is judged by its facts of the last `2 * newKeyMs`: at most ten windows, so a checkpoint carries few
+  // A key's row stays for `2 * newKeyMs`: at most twenty windows, so a state carries few
   if ((out.newKeyMs ?? DEFAULT_GUEST_LIMITS.newKeyMs) > 10 * (out.windowMs ?? DEFAULT_GUEST_LIMITS.windowMs)) return null
   return Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : 1)))
 }

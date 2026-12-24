@@ -71,7 +71,7 @@ async function page({ slackMs = SLACK, intervalMs = 0, module: source = LIST, se
     for (let i = 0; i < 2; i++) {
       clock.t += slackMs + 500
       await host.vote(genesis.logId)
-      for (const app of apps) { await app.sync(); await app.session.requeueQuotaWrites(); await app.sync() }
+      for (const app of apps) { await app.sync(); await app.session.writeLateAgain(); await app.sync() }
     }
   }
   const write = async (app: LogApplicationSession, text: string, topic = 'list') => { clock.t += 10; return app.write(topic, 'add', text) }
@@ -272,7 +272,7 @@ describe('while a later write may be with somebody', () => {
   }
   /** What the service was given so far. */
   const sent = async (p: Awaited<ReturnType<typeof page>>, topic = 'list') => p.whole(topic)
-  const pushed = async (app: LogApplicationSession) => { for (let i = 0; i < 40; i++) { await app.session.requeueQuotaWrites(); await new Promise(r => setTimeout(r, 5)) } }
+  const pushed = async (app: LogApplicationSession) => { for (let i = 0; i < 40; i++) { await app.session.writeLateAgain(); await new Promise(r => setTimeout(r, 5)) } }
 
   it('keeps back what is written on the topic, and nothing else, and says so', async () => {
     const p = await waiting()
@@ -649,7 +649,7 @@ describe('a move is whole, whatever happens to the device', () => {
       device.killAfter(at)
       a.setOnline(true)
       await a.sync().catch(() => undefined)
-      await a.session.requeueQuotaWrites().catch(() => undefined)
+      await a.session.writeLateAgain().catch(() => undefined)
       await a.close().catch(() => undefined)
       const back = await p.open(p.owner, device.inner)
       await back.caughtUp()
@@ -692,7 +692,7 @@ describe('a move is whole, whatever happens to the device', () => {
     await away(p, ['one', 'two', 'three'])
     const other = await p.open()
     p.a.setOnline(true)
-    await Promise.all([p.a.sync(), other.sync(), p.a.session.requeueQuotaWrites(), other.session.requeueQuotaWrites()])
+    await Promise.all([p.a.sync(), other.sync(), p.a.session.writeLateAgain(), other.session.writeLateAgain()])
     const all = ['first', 'one', 'two', 'three']
     for (let i = 0; i < 3; i++) {
       for (const app of [p.a, other]) for (const text of all) expect(once(await p.list(app), text)).toBeLessThanOrEqual(1)

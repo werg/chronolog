@@ -3,8 +3,9 @@ import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import type { EarlierVotes } from './log-session-checkpoint-format.js'
 import type { ShownEntry, ShownStep } from '@chronolog/state-tree/signers'
-import type { ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
+import type { ResolvedSettlement, SettlementPolicy, DomainDecisions } from './log-anchors.js'
 import type { VoteFork } from './vote-book.js'
+import type { CommitteeKind } from './sequence-member.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
@@ -13,6 +14,7 @@ import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, Entry
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
+import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
@@ -335,6 +337,14 @@ export interface BootResponse {
 /** What the service says of an entry it holds: enough to know it by. Whoever handed it in has the rest. */
 export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'>
 
+/** The entry declares content of which these nodes are nowhere on the service: whoever has them sends them (`putContent`), and the entry again. */
+export interface ContentUnavailable {
+  readonly ok: false
+  readonly code: 'CONTENT_UNAVAILABLE'
+  readonly missing: readonly string[]
+  readonly reason: string
+}
+
 export type SubmitEntryResult =
   | { readonly ok: true; readonly entry: EntryReceipt }
   | {
@@ -353,10 +363,11 @@ export type SubmitEntryResult =
   | {
       readonly ok: false
       /** `KEY_NEEDED`: it came without the key of somebody who signed it, and doesn't hold with what the service has. It is to come again with the keys. */
-      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'
+      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'BEFORE_GENESIS'
         | FamilyRefusal
       readonly reason: string
     }
+  | ContentUnavailable
   /**
    * Dated further ahead of the service's clock than the domain allows. Nothing is wrong with the
    * entry: replicas hold it until due, and the author's session keeps it queued and sends it again.
@@ -368,11 +379,6 @@ export type SubmitEntryResult =
    * again under the new key.
    */
   | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: number; readonly reason: string }
-  /**
-   * Past the log's guest limits in the window of its author time (log-guest-quota.ts), as every
-   * replica counts them: refused for good. The author's session writes it again in a later window.
-   */
-  | { readonly ok: false; readonly code: 'quota'; readonly reason: string }
 
 /** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
 export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
@@ -485,7 +491,8 @@ export interface StartingEpochKey {
 export type AuthorityFactResult =
   /** `standing`: how the author stands now, where it has no right to read the log (`LogService.standing`). */
   | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean; readonly standing?: LogStanding }
-  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'PRINCIPAL_SUSPENDED' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
+  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'PRINCIPAL_SUSPENDED' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'BEFORE_GENESIS'; readonly reason: string }
+  | ContentUnavailable
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
   /** By a key that is not on the page, whose clock is behind: it dates the fact by `nowMs` and sends it again. */
   | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }
@@ -574,7 +581,7 @@ export interface DomainReadEvidence {
     readonly final: number
     /** Facts it folds on top of them that are not final yet: each `accepted` or `provisional` in `factStatus`. */
     readonly provisional: number
-    /** Facts refused (late, before the genesis or by the guest limits): out of the state (`DomainFinality.refused`). */
+    /** Facts refused (late or before the genesis): out of the state (`DomainFinality.refused`). */
     readonly refused: number
     /** On the `settled-sequence` lane: the settled height the final facts end at. */
     readonly sequence?: SequenceCut
@@ -644,6 +651,11 @@ export interface FoldedCut {
   readonly settledCount: number
   /** The provisional facts folded after them, in fold order. */
   readonly provisional: readonly LogEntry[]
+  /**
+   * What its votes had decided when this was folded: the one record of how far this device has worked the domain out.
+   * Whatever a reader can ask goes by it, so that what counts as final is in the state too. `null`: nobody decides there.
+   */
+  readonly decided: DomainDecisions | null
   /** The engine holding their outcomes (outcomes of folded facts never change in it). */
   readonly engine: DomainFoldEngine
 }
@@ -747,6 +759,12 @@ export interface LogSessionOptions {
    * orderer in place of another (default: ten minutes). What it isn't shown by then falls away.
    */
   readonly gatherMs?: number
+  /**
+   * How to load what voters agree by, for closings (docs/FINALITY.md): `loadCommitteeEngine` of `./native`, or
+   * `createCommitteeEngine` over bytes the caller fetches. Asked for only when a domain of this device needs a closing.
+   * Without it this device counts closings and votes, and leaves the agreeing on them to other voters.
+   */
+  readonly engine?: (kind: CommitteeKind) => Promise<ProtocolEngineFactory>
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with
@@ -1098,5 +1116,6 @@ export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>
   return finality.policy !== null || finality.sequence !== undefined
 }
 
+/** `accepted`: its signers accepted it and it is folded here, but the cut has not passed it. One that a stopped fold hasn't got to is `provisional`. */
 export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'
 

@@ -23,7 +23,7 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits } from '@chronolog/kernel'
 import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
@@ -44,7 +44,7 @@ import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns } from './signer-steps.js'
 import { personOf, workerOf, worksForPersonOf } from './authority-members.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS } from './datalog-authority.js'
 import { authorityGenesisOf, defaultDomainOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
@@ -376,6 +376,8 @@ export interface LogMaterialized {
   readonly revision: LogRevision
   readonly outcome: 'accepted' | 'rejected'
   readonly rejectionCode: string | null
+  /** What whoever refused it says beside the code, such as the content that is missing and where was looked for it. */
+  readonly rejectionReason?: string
 }
 
 /** Where one write stands. */
@@ -388,17 +390,22 @@ export interface LogOperationInspection {
   readonly operationId: string
   readonly visibility: 'public' | 'encrypted'
   readonly stored: boolean
-  readonly pending: 'key' | null
-  /** Its outcome as folded here (provisional until finalized). */
+  /**
+   * What its outcome here waits for: a key, content, a step's claim or a runtime that recovers (`interruptedFolds`); past the limit for guests, the next
+   * window (`againMs`), and then a new sign-in where the one it was written with is over (`writeAsGuest`). It is written again by itself then with the
+   * same operation id, also after the page was closed; `withdraw` takes it back. Null for one that is folded, or is in a moment.
+   */
+  readonly pending: FoldInterruption | NonNullable<ReturnType<LogSession['waitingAsGuest']>> | null
+  /** Its outcome as folded here (provisional until finalized), or the refusal, also of one that was accepted here first. */
   readonly materialized: LogMaterialized | null
-  /** Inside its domain's final cut and folded in the final prefix. */
+  /** Inside its domain's final cut and folded in the final prefix, or refused for good. */
   readonly finalized: boolean
   /** `accepted`: its signers accepted it but the cut has not passed it yet; `refused`: refused by the service or as late. */
   readonly status: 'provisional' | 'accepted' | 'final' | 'refused'
   readonly excluded: boolean
   /**
    * The facts this write was signed as before, oldest first, each refused for good with its code
-   * (`quota`: past the log's guest limits; the session wrote it again in a later window, as `opId`).
+   * (`late`: its window had closed; the session wrote it again in the open one, as `opId`).
    * Empty for a write never written again.
    */
   readonly revisions: readonly { readonly factId: string; readonly code: string }[]
@@ -801,8 +808,8 @@ export interface LogApplicationStatus {
    * Domains whose fold stopped before a fact on a fault of this device (`LogSession.interruptedFolds`):
    * waiting for content it could not fetch (`reason: 'missing-content'`, `missing` names it), after
    * a host fault, or on a step of another device nobody has claimed yet (`derivation-pending`,
-   * `derivation` names it: show it as pending). The state shows what came before that fact; every
-   * sync tries again. Empty while nothing waits.
+   * `derivation` names it: show it as pending). The state shows what came before that fact; it goes
+   * on by itself, and `operations.retry` or a sync tries at once. Empty while nothing waits.
    */
   readonly interruptedFolds: readonly (FoldInterruption & { readonly domain: string })[]
   /**
@@ -836,7 +843,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'orderingKey', 'gatherMs', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'identity', 'orderingKey', 'gatherMs', 'engine', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
@@ -868,6 +875,7 @@ export interface OpenLogApplicationOptions {
   /** The key this session orders with (`LogSessionOptions.orderingKey`). */
   readonly orderingKey?: LogSessionOptions['orderingKey']
   readonly gatherMs?: LogSessionOptions['gatherMs']
+  readonly engine?: LogSessionOptions['engine']
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
   readonly store: BytesStore
@@ -1210,6 +1218,10 @@ export class LogApplicationSession {
   #syncing: Promise<void> | null = null
   #syncAgain = false
   #lastSyncAtMs: number | null = null
+  /** How many syncs the service answered; how many of them in a row left the same waiting (`#waitingFor`). */
+  #synced = 0
+  #broughtNothing = 0
+  #lastWaited = ''
   #syncError: string | null = null
   #contentPublishError: string | null = null
   #lastPrefetchError: string | null = null
@@ -1461,6 +1473,10 @@ export class LogApplicationSession {
       observed.set(domain, engine.rows())
     }
     for (const { domain } of options.genesis.domains) observe(domain)
+    if (this.#firstQueries.length > 0) session.makesPictures(async (domain, throughMs) => {
+      const picture = domain === AUTHORITY_DOMAIN ? null : (await session.exportCheckpoint(domain, { throughMs, firstQueries: this.#firstQueries }))?.picture ?? null
+      return picture === null ? undefined : this.#putCheckpointPart(domain, encodePicture(picture), PICTURE_MEDIA_TYPE)
+    })
     this.#unsubscribe = session.onChange((domains, source) => {
       const topics = new Set<string>()
       for (const d of domains) observe(d, topics)
@@ -1560,6 +1576,7 @@ export class LogApplicationSession {
       identity: options.identity,
       ...(options.orderingKey !== undefined ? { orderingKey: options.orderingKey } : {}),
       ...(options.gatherMs !== undefined ? { gatherMs: options.gatherMs } : {}),
+      ...(options.engine !== undefined ? { engine: options.engine } : {}),
       ...(options.host !== undefined ? { host: options.host } : {}),
       domains: options.genesis.domains,
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
@@ -1647,9 +1664,9 @@ export class LogApplicationSession {
         if (spec === undefined) return false
         return domainLabel(spec) === 'public'
           ? app.canPeerLink(device)
-          : app.isReader(device) && app.holdsGroup(domainLabel(spec), device)
+          : app.isReader(device) && (app.holdsGroup(domainLabel(spec), device) || app.session.votesOnDomain(domain, device))
       },
-      selfReads: domain => app.#readable(domain) && !app.session.heldForCheckpoint(domain),
+      selfReads: domain => app.#takes(domain) && !app.session.heldForCheckpoint(domain),
       connect: async (peer, peerSession, signal) => {
         const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
         const configuration = await app.#iceConfiguration()
@@ -2263,7 +2280,7 @@ export class LogApplicationSession {
    */
   #ownState(own: OwnWriteRecord): { readonly state: OwnWriteState; readonly attempts: readonly string[] } {
     const attempts = [...own.attempts]
-    // Written again by the session (past the guest limits, late and dated by the clock): only a
+    // Written again by the session (late and dated by the clock): only a
     // write the session refused is (`revisedWrite` scans the domain's facts, so only then)
     while (this.session.refusalOf(attempts.at(-1)!) !== undefined) {
       const next = this.session.revisedWrite(attempts.at(-1)!)
@@ -2576,24 +2593,27 @@ export class LogApplicationSession {
   }
 
   /**
-   * Resolve once every fact this device holds in the domain is final or refused (syncing, and
-   * signing as a signer, meanwhile). Never resolves for a domain whose policy is `'none'`, and
-   * rejects with `LOG_GONE` once the service says the log is gone.
+   * Resolve once every fact this device holds in the domain is final or refused and everything shows it:
+   * the final commands, the final state, `finality` and the change event (syncing, and signing as a
+   * signer, meanwhile). A write of this device that came too late is waited for until it is in anew; what
+   * a checkpoint stands for counts as there. What comes by itself is waited for: a device offline, a slow
+   * answer, content or a key that is not there yet, a step that others may still answer. `status` says what for.
+   * Rejects where this device can't get further by itself: `LOG_GONE` once the service says the log is gone, and
+   * after `WAIT_PROMPT_TRIES` syncs that reached the service and brought nothing, `FOLD_INTERRUPTED` for a fold that
+   * stopped on a fault or at content nobody has (`interruption`), `CONTENT_MISSING` for a program nobody has, and
+   * `KEY_MISSING` for a key of the domain (`missing`). It can be asked again.
+   * Never resolves for a domain whose policy is `'none'`.
    */
   async whenFinal(domain?: string, options: { readonly signal?: AbortSignal } = {}): Promise<DomainFinality> {
-    const d = domain ?? this.#defaultDomain()
-    const done = (): boolean => {
-      if (this.session.host !== null && this.session.pendingCount > 0) return false
-      return this.session.unfinalFacts(d) === 0
-    }
+    const d = domain ?? this.#defaultDomain(), synced = this.#synced
+    const done = () => this.session.settled(d) && this.#missingKeyOf(d) === undefined
     if (done()) return this.session.finality(d)
     await new Promise<void>((resolve, reject) => {
       const check = () => {
-        if (done()) { this.#settleWaiters.delete(check); resolve() }
-        else if (this.#closed || this.#hostGone || options.signal?.aborted === true) {
-          this.#settleWaiters.delete(check)
-          reject(this.#closed ? new Error('SESSION_CLOSED') : this.#hostGone ? this.#goneError() : new Error('ABORTED'))
-        }
+        if (done()) { this.#settleWaiters.delete(check); resolve(); return }
+        const error = this.#closed ? new Error('SESSION_CLOSED') : this.#hostGone ? this.#goneError() : options.signal?.aborted === true ? new Error('ABORTED')
+          : this.#askedInVain(synced) ? this.#stoppedAt(d) : null
+        if (error !== null) { this.#settleWaiters.delete(check); reject(error) }
       }
       this.#settleWaiters.add(check)
       options.signal?.addEventListener('abort', check, { once: true })
@@ -2601,6 +2621,34 @@ export class LogApplicationSession {
       else this.#kick(0)
     })
     return this.session.finality(d)
+  }
+
+  /**
+   * Whether those this device can ask were asked often enough and brought nothing, at least once since it had synced `since` times:
+   * who waits is told then what is missing. Asked is the service (`#heardAll`).
+   */
+  #askedInVain(since: number): boolean { return this.#synced > since && this.#broughtNothing >= WAIT_PROMPT_TRIES }
+
+  /** A sync that was answered ended: whether it left the same waiting as the one before. */
+  #heardAll(): void {
+    const waits = `${this.#waitingFor()}${this.#syncError ?? ''}`
+    this.#synced++
+    this.#broughtNothing = waits === this.#lastWaited ? this.#broughtNothing + 1 : 0
+    this.#lastWaited = waits
+  }
+
+  /** The key of `domain`'s own group that this device waits for. */
+  #missingKeyOf(domain: string): { readonly group: string; readonly epoch: number } | undefined {
+    const spec = this.session.domains.find(d => d.domain === domain), label = spec === undefined ? 'public' : domainLabel(spec)
+    return label === 'public' ? undefined : this.#missingKeys().find(k => k.group === label)
+  }
+
+  /** What `domain` lacks to be read on, as the error a wait for it ends with; null: nothing, or a step that somebody may still answer. */
+  #stoppedAt(domain: string): Error | null {
+    const interruption = this.session.interruptedFolds.get(domain), missing = this.#missingKeyOf(domain)
+    if (this.#syncError?.startsWith('CONTENT_MISSING:') === true) return Object.assign(new Error(this.#syncError), { code: 'CONTENT_MISSING' })
+    if (interruption !== undefined && interruption.reason !== 'derivation-pending' && (interruption.reason !== 'missing-content' || interruption.missing.some(h => this.session.contentAbsent(h)))) return Object.assign(new Error(interruption.message), { code: 'FOLD_INTERRUPTED', interruption })
+    return missing === undefined ? null : Object.assign(new Error(`KEY_MISSING: the key of ${missing.group}, epoch ${missing.epoch}`), { code: 'KEY_MISSING', missing })
   }
 
   /** Export the locally held entries, votes and signed facts. A sealed fact requested by id is disclosed as plaintext. */
@@ -2627,22 +2675,36 @@ export class LogApplicationSession {
       for (let i = 0; i < record.parts; i++) { const topic = engine.getOutcome(record.factId, i)?.topic; if (topic !== undefined) await engine.hydrateTopics([topic]) }
       return this.#operation(operationId, record)
     },
-    /** A stored write is retried by every sync until the service settles or refuses it: retrying syncs now. */
+    /**
+     * A stored write is retried by every sync until the service settles or refuses it: retrying syncs now.
+     * Where it waits for a step this device lets rest after several faults (`pending.resting`), that step runs again.
+     */
     retry: async (operationId: string): Promise<LogOperation | null> => {
       const op = await this.operations.get(operationId)
-      if (op !== null) this.#asked()
+      if (op === null) return null
+      this.#asked()
+      const { domain } = this.#operations.get(operationId)!
+      if (this.session.interruptedFolds.has(domain)) void this.session.retryFold(domain).catch(() => undefined)
       return op
     },
     /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
     subscribe: (params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection> => {
       return observeOperation<LogOperationInspection>(this, params, {
-        key: value => JSON.stringify([value.opId, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized]),
+        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.pending]),
         terminal: value => value.finalized,
       })
     },
   }
 
+  /** What a write of `domain` without an outcome waits for: what the fold stopped at, or the key it is to be sealed under. */
+  #pendingOf(domain: string): FoldInterruption | null {
+    const stopped = this.session.interruptedFolds.get(domain), key = stopped === undefined ? this.#missingKeyOf(domain) : undefined
+    return stopped ?? (key === undefined ? null : { reason: 'key-missing', missing: [], key, message: `KEY_MISSING: the key of ${key.group}, epoch ${key.epoch}` })
+  }
+
   #outcomes(record: StoredOperation): LogMaterialized | null {
+    // Past the limit for guests: it is written again
+    if (this.session.waitingAsGuest(record.factId) !== null) return null
     const engine = this.session.getEngine(record.domain)
     const outcomes: CommandOutcomeRecord[] = []
     for (let i = 0; i < record.parts; i++) {
@@ -2658,7 +2720,7 @@ export class LogApplicationSession {
     const inspect = (): LogOperationInspection => {
       const { record, revisions } = this.#current(operationId, first)
       const withdrawal = this.session.withdrawal(record.domain, record.factId)
-      const materialized = withdrawal === 'none' ? this.#outcomes(record) : this.#withdrawnOutcome(record)
+      const refused = withdrawal === 'none' ? this.#refused(record) : null, materialized = withdrawal === 'none' ? refused ?? this.#outcomes(record) : this.#withdrawnOutcome(record)
       return {
         applicationId: this.applicationId,
         author: this.id,
@@ -2667,9 +2729,9 @@ export class LogApplicationSession {
         operationId,
         visibility: record.visibility,
         stored: true,
-        pending: materialized === null ? 'key' : null,
+        pending: materialized !== null ? null : this.session.waitingAsGuest(record.factId) ?? this.#pendingOf(record.domain),
         materialized,
-        finalized: withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final',
+        finalized: refused !== null || (withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final'),
         status: this.#status(record),
         excluded: false,
         revisions,
@@ -2687,7 +2749,7 @@ export class LogApplicationSession {
   }
 
   /**
-   * Where write `first` stands now: a write the guest limits refused (`quota`) is written again as a
+   * Where write `first` stands now: a write refused as late is written again as a
    * new fact by the session (`LogSession.revisedWrite`); the record follows it (and is kept so), and
    * the facts it replaced are its revisions.
    */
@@ -2696,8 +2758,8 @@ export class LogApplicationSession {
     const revisions = [...(known.revisions ?? [])]
     let record = known
     for (let next = this.session.revisedWrite(record.factId); next !== undefined && next !== record.factId; next = this.session.revisedWrite(record.factId)) {
-      // Refused by the service or as late (`quota`, `late`), or rebased after a refusal in the fold
-      revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? this.#outcomes(record)?.rejectionCode ?? 'quota' })
+      // Refused as late (`late`), or rebased after a refusal in the fold
+      revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? this.#outcomes(record)?.rejectionCode ?? 'late' })
       const entry = this.session.knownFact(record.domain, next)
       record = { ...record, factId: next, authorTimeMs: entry?.head.at ?? record.authorTimeMs, revisions }
     }
@@ -2715,9 +2777,16 @@ export class LogApplicationSession {
     return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: 'withdrawn' }
   }
 
+  /** The refusal of a write that never enters the log, or null: also for one that is written again, past the guest limits or late (`requeuePending`). */
+  #refused({ factId }: StoredOperation): LogMaterialized | null {
+    const refused = this.session.refusalOf(factId)
+    if (refused === undefined || this.session.requeuePending(factId)) return null
+    return { opId: factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code, ...(refused.reason === undefined ? {} : { rejectionReason: refused.reason }) }
+  }
+
   /** Where a write of this device stands (`refused`: the service refused it for good, its signers refused it as late, or the log withdrew it). */
   #status(record: StoredOperation): 'provisional' | 'accepted' | 'final' | 'refused' {
-    if (this.session.refusalOf(record.factId) !== undefined || this.session.withdrawal(record.domain, record.factId) === 'final') return 'refused'
+    if (this.#refused(record) !== null || this.session.withdrawal(record.domain, record.factId) === 'final') return 'refused'
     const status = this.session.factStatus(record.domain, record.factId)
     return status === 'unknown' ? 'provisional' : status
   }
@@ -2725,8 +2794,8 @@ export class LogApplicationSession {
   /**
    * The write's outcome in this device's fold, as soon as the fold has it (or the service's refusal
    * for good). Never a wait for finality: a fold that does not hold the write yet (a rebuild under
-   * way, a fold interrupted before it) answers on the change that brings it. A write refused past
-   * the guest limits and written again in a later window (`quota`) answers for its current revision.
+   * way, a fold interrupted before it) answers on the change that brings it. A write refused as
+   * late and written again answers for its current revision.
    */
   #folded(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
     return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.#outcomes(record), signal)
@@ -2746,17 +2815,16 @@ export class LogApplicationSession {
     signal?: AbortSignal,
   ): Promise<LogMaterialized> {
     // A write the service refused for good is final too: it never reaches the log (unless it was
-    // written again in a later window: past the guest limits, `quota`)
+    // written again)
     const read = (): LogMaterialized | null => {
       const { record } = this.#current(operationId, first)
       // Withdrawn: the local outcome says so at once, the final one when no signer can refuse the withdrawal any more
       const withdrawal = this.session.withdrawal(record.domain, record.factId)
       if (withdrawal !== 'none') return withdrawal === 'final' || waiters === this.#foldWaiters ? this.#withdrawnOutcome(record) : null
-      const refused = this.session.refusalOf(record.factId)
-      // Written again in a later window (past the guest limits, or late and dated by the clock): its next revision answers
-      if (refused !== undefined && this.session.requeuePending(record.factId)) return null
-      if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
-      return outcome(record)
+      const refused = this.#refused(record)
+      if (refused !== null) return refused
+      // Written again (`LogSession.requeuePending`): its next revision answers
+      return this.session.refusalOf(record.factId) === undefined ? outcome(record) : null
     }
     if (signal?.aborted) return Promise.reject(new Error('ABORTED'))
     const now = read()
@@ -3318,17 +3386,26 @@ export class LogApplicationSession {
   }
 
   /**
-   * How much guests may send, enforced by the page's service at intake (`guest_limits`), defaults
-   * filled in. Who writes as a guest is a grant: `write` to `@signed-in` or `@anyone`, on the page
+   * How much guests may write in `domain` (`domain_guest_limits`), defaults filled in. Each domain counts its own guests, and every device counts alike
+   * (`spendGuest`). Who writes as a guest is a grant: `write` to `@signed-in` or `@anyone`, on the page
    * or a `topic:` (`grant`); a device that holds no write of its own then writes as a guest.
    */
-  guestLimits(): Required<GuestLimits> {
-    return guestLimitsOf(this.session.authority?.latest().registers.guestLimits ?? null)
+  guestLimits(domain?: string): GuestLimits {
+    const registers = this.session.authority?.latest().registers
+    return registers === undefined ? DEFAULT_GUEST_LIMITS : guestLimitsOf(registers, domain ?? this.#defaultDomain())
   }
 
-  /** Set the guest limits (needs `govern`); `null` restores the defaults. */
-  async setGuestLimits(limits: GuestLimits | null): Promise<void> {
-    await this.#authority([{ relation: 'guest_limits', limits }])
+  /** Set `domain`'s limits for guests (needs `govern`); `null` restores the defaults. */
+  async setGuestLimits(limits: Partial<GuestLimits> | null, domain?: string): Promise<void> {
+    await this.#authority([{ relation: 'domain_guest_limits', domain: domain ?? this.#defaultDomain(), limits }])
+  }
+
+  /**
+   * How many entries this device can still write as a guest in `domain` now, and when the next window begins (`again`); null where it doesn't write as a
+   * guest. A write past that waits here until then (`LogOperationInspection.pending`).
+   */
+  guestAllowance(domain?: string): { readonly left: number; readonly again: number } | null {
+    return this.session.guestAllowance(domain ?? this.#defaultDomain())
   }
 
   /**
@@ -3409,10 +3486,12 @@ export class LogApplicationSession {
    * them again. Copies devices took before stay with them (docs/FINALITY.md#bans-and-withdrawal).
    * `domain` names the one of facts this device does not hold (default: the log's only domain).
    * Refused in a domain with an order (`AUTHORITY_WITHDRAW_ORDERED`): `hide` is for those.
+   * A write of this device that nobody was given yet is taken back at once, and needs no right.
    */
   async withdraw(factIds: readonly string[], options: { readonly domain?: string } = {}): Promise<void> {
     const byDomain = new Map<string, Set<string>>()
     for (const id of factIds) {
+      if (await this.session.takeBack(id)) continue
       const { domain, ids } = await this.#locateFact(id, options.domain)
       for (const each of ids) byDomain.set(domain, (byDomain.get(domain) ?? new Set()).add(each))
     }
@@ -4076,7 +4155,8 @@ export class LogApplicationSession {
     ])
     clearTimeout(settleTimer)
     this.#peerWaitsForAuthority = false
-    const released: string[] = []
+    // What it only votes on, it needs no state for
+    const released = this.session.peerDomains().map(spec => spec.domain).filter(d => this.session.heldForCheckpoint(d) && !this.#readable(d) && this.#takes(d))
     await Promise.all(this.#heldReadable().map(async domain => {
       let offers = this.#peerOffers.get(domain)
       if (offers === undefined) {
@@ -4176,6 +4256,9 @@ export class LogApplicationSession {
     return spec !== undefined && (domainLabel(spec) === 'public' || this.session.getGroupKey(domainLabel(spec)) !== null)
   }
 
+  /** Whether it takes its entries: to read them, or to vote on them as they are sealed. */
+  #takes(domain: string): boolean { return this.#readable(domain) || this.session.votesOnDomain(domain) }
+
   /**
    * Hold every empty domain for its checkpoint (`LogSession.holdForCheckpoint`): a device that
    * holds nothing of a domain starts it from the newest trusted checkpoint, never from what a peer
@@ -4195,7 +4278,7 @@ export class LogApplicationSession {
     for (const spec of this.session.peerDomains()) {
       // (What a held domain holds is what this device wrote meanwhile, after any checkpoint's cut)
       if (!this.session.heldForCheckpoint(spec.domain)) continue
-      if (this.#readable(spec.domain)) { perfCount('session.checkpoint.due'); return true }
+      if (this.#takes(spec.domain)) { perfCount('session.checkpoint.due'); return true }
     }
     return false
   }
@@ -5143,7 +5226,7 @@ export class LogApplicationSession {
    * waiting for content or a fault.
    */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.outside?.waits === true || this.session.pendingCount > 0 || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
+    return this.#syncError !== null || this.session.outside?.waits === true || this.session.pendingCount > this.session.waitingAsGuestCount || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
       (this.#checkpointTrust !== 'none' && this.session.prunedBehind().some(d => this.#readable(d))) ||
       // A step left pending for a late claim is no work undone: the claim, or the user, moves it
       [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')
@@ -5319,7 +5402,7 @@ export class LogApplicationSession {
     }
     if (this.#closed || !this.session.online) return
     const known = this.session.outside !== null
-    let adding = false
+    let adding = false, answered = false
     try {
       // Known to be outside: its standing says when that is over, and costs less than a boot that is refused
       if (this.session.outside !== null && !(await this.session.standing()).reads) {
@@ -5351,6 +5434,7 @@ export class LogApplicationSession {
       this.session.settlingOnly(new Set(behind))
       await this.#addToRestored()
       if (this.isAdministrator()) for (const { domain, ids, height } of this.session.entriesToForget()) await this.#forget(domain, ids, height)
+      await this.session.finishCheckpoints()
       await this.#checkpointIfDue()
       await this.#signRights()
       await this.#ensureWrapKey()
@@ -5373,6 +5457,7 @@ export class LogApplicationSession {
       this.#checkSoon()
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
       this.#hints?.afterSync()
+      answered = true
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : this.#historyLost()
       // A loop that ended because the log was gone, or the service spoke another protocol
       if (this.#relayWanted()) this.#startSignalLoop()
@@ -5380,7 +5465,10 @@ export class LogApplicationSession {
       // Refused because it does not read the log is no fault: `status.standing` says it
       if (this.session.outside === null || adding) this.#failed(err)
       else this.#heardOutside(known)
+      // It answered: what a program needs is nowhere
+      answered = this.#syncError?.startsWith('CONTENT_MISSING:') === true
     } finally {
+      if (answered) this.#heardAll()
       for (const w of [...this.#settleWaiters]) w()
       this.#hearSoon()
       this.#emitStatus()
@@ -5488,9 +5576,10 @@ export class LogApplicationSession {
     } finally {
       this.#readingCheckpoints -= 1
       // Tried with the domain readable (installed, refused or none offered): the domain reads on
-      // from here, and from the linked peers too. One this device cannot read yet stays held until its key arrives.
+      // from here, and from the linked peers too. One this device cannot read yet stays held until its key arrives,
+      // unless it votes on it: then it starts from no state, and takes the sealed entries.
       for (const spec of this.session.peerDomains()) {
-        if (!this.#readable(spec.domain) || !this.session.heldForCheckpoint(spec.domain)) continue
+        if (!this.#takes(spec.domain) || !this.session.heldForCheckpoint(spec.domain)) continue
         // Released with no checkpoint under it: the domain replays from its genesis
         if (this.session.checkpointBaseOf(spec.domain) === undefined) perfCount('session.checkpoint.replayFromGenesis')
         this.session.holdForCheckpoint(spec.domain, false)
@@ -5555,36 +5644,21 @@ export class LogApplicationSession {
   }
 
   /**
-   * Publish a checkpoint of each domain (or of `domain`) at its verified chain tip: the state as
-   * content on the log (encrypted under the domain's group on a private domain), and its root in this
-   * device's next vote. Needs a device that signs roots for the log. Returns the checkpoints enough of them signed.
+   * Publish a checkpoint of each domain (or of `domain`) at its verified chain tip: its root in this device's next vote, and, once enough of
+   * those who sign for the log gave the same one, the state as content on the log (encrypted under the domain's group on a private
+   * domain) and with linked devices. Needs a device that signs roots for the log. Returns the checkpoints enough of them signed by now.
    */
   async publishCheckpoint(domain?: string): Promise<readonly BootCheckpoint[]> {
-    const host = this.session.host
-    if (host === null) throw new Error('SESSION_NO_HOST')
     const out: BootCheckpoint[] = []
     const domains = domain !== undefined ? [domain] : [...this.session.domains.map(d => d.domain), AUTHORITY_DOMAIN]
     for (const d of domains) {
       const isAuthority = d === AUTHORITY_DOMAIN
       const spec = isAuthority ? undefined : this.session.domains.find(x => x.domain === d)
       if (!isAuthority && spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
-      const isPublic = isAuthority || domainLabel(spec!) === 'public'
       // The authority's last, and no later than the domains' own allow (`#authorityCut`)
       const bundle = await this.session.exportCheckpoint(d, isAuthority ? { throughMs: this.#authorityCut().throughMs } : { firstQueries: this.#firstQueries })
       if (bundle === null) continue
-      // Before anybody can start from it, the state is there with everything it names: a program can make content that no input declared
-      const state = bundle.base.state?.hash ?? null
-      if (state !== null) await this.session.publishState(d, state)
-      const put = async (part: Uint8Array, mediaType: string): Promise<BlobReference> => {
-        const ref = await this.#contentStore.put(part, {
-          visibility: isPublic ? 'public' : 'private',
-          mediaType,
-          // Convergent under the group's key: devices publishing the same checkpoint put the same content
-          ...(isPublic ? {} : { group: domainLabel(spec!), deduplicate: true }),
-        })
-        await this.session.publishContent([rootOf(ref)])
-        return ref
-      }
+      const put = (part: Uint8Array, mediaType: string) => this.#putCheckpointPart(d, part, mediaType)
       if (bundle.gaps.length > 0) this.pictureGaps.set(d, bundle.gaps)
       else this.pictureGaps.delete(d)
       const picture = bundle.picture === null ? undefined : await put(encodePicture(bundle.picture), PICTURE_MEDIA_TYPE)
@@ -5604,13 +5678,16 @@ export class LogApplicationSession {
       this.#checkpointThrough.set(d, bundle.base.throughMs)
       if (bundle.base.height !== undefined) this.#checkpointedHeight.set(d, bundle.base.height)
       this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
-      // Waits at the service for the word of other signers
-      if (published === null) continue
-      // Offered to linked peers too: a device that cannot reach the service starts from it
-      this.session.notePeerCheckpoint(published)
-      out.push(published)
+      // Null: it waits for the votes of other signers
+      if (published !== null) out.push(published)
     }
     return out
+  }
+
+  /** Keep a part of `domain`'s checkpoint here. Convergent under the group's key: devices that make the same checkpoint make the same content. */
+  #putCheckpointPart(domain: string, part: Uint8Array, mediaType: string): Promise<BlobReference> {
+    const spec = this.session.domains.find(d => d.domain === domain), group = spec === undefined ? 'public' : domainLabel(spec)
+    return this.#contentStore.put(part, { mediaType, ...(group === 'public' ? { visibility: 'public' } : { visibility: 'private', group, deduplicate: true }) })
   }
 
   /** How many withdrawn facts each domain's last published checkpoint left out. */
@@ -5696,8 +5773,8 @@ export class LogApplicationSession {
 
   /** How many entries of `domain` were withdrawn for good: a root leaves out what is final, so none is owed before. */
   #withdrawn(domain: string): number {
-    const { authority } = this.session, finalMs = this.session.finality(AUTHORITY_DOMAIN).finalThroughMs
-    return authority == null || finalMs === null ? 0 : factsNamedIn(authority.atTime(finalMs).registers.withdrawn, domain).size
+    const { authority } = this.session, { finalThroughMs } = this.session.finality(AUTHORITY_DOMAIN)
+    return authority === null || finalThroughMs === null || finalThroughMs < authority.startsAtMs ? 0 : factsNamedIn(authority.registersAt(finalThroughMs).withdrawn, domain).size
   }
 
   /**
@@ -5767,7 +5844,7 @@ export class LogApplicationSession {
     }
     await this.#hearNow()
     // What was written in between is dated now, or its date would be one at which they were out
-    await this.session.requeueQuotaWrites()
+    await this.session.writeLateAgain()
   }
 
   async #hearNow(): Promise<void> {
@@ -5857,7 +5934,8 @@ export class LogApplicationSession {
       now,
       mayUseSignals: author => app.#mayUseSignals(author),
       keyOf: app.session.keyOf,
-      missesKey: id => { void app.session.wantKeys([id]) },
+      // Whoever relays signals answers, whatever else of the service is out: a new device finds the others by it
+      missesKey: id => { void app.session.wantKeys([id], true) },
       isReader: device => app.canPeerLink(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
@@ -6008,7 +6086,7 @@ export class LogApplicationSession {
       if (votesBefore !== null && this.session.votesTaken === votesBefore) { this.#moved(); return }
       // Anything named that no link brought (or a notice that could not say) is fetched now
       // (a domain this member cannot read is not fetched by a sync either)
-      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#moved(); return }
+      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))) { this.#moved(); return }
       const now = Date.now()
       if (this.#changeSyncAt <= now) this.#changeSyncAt = Math.max(now, this.#changeSyncAt + CHANGE_SYNC_LINKED_MS)
       this.#kick(this.#changeSyncAt - now)
@@ -6027,7 +6105,7 @@ export class LogApplicationSession {
   #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null): void {
     const flagged = isRecordLike(notice) && (notice.votes === true || (notice.lockboxes === true && this.#lacksKeys()))
     if (this.session.signsFinality || flagged || named === null) { this.#moved(); return }
-    const lacking = () => named.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))
+    const lacking = () => named.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))
     void Promise.all([this.#syncing, this.session.ownWritesSettled()]).catch(() => undefined).then(() => {
       if (this.#closed) return
       if (lacking()) this.#moved()

@@ -253,7 +253,7 @@ export class OwnWrites {
     let { record } = held
     const seen = this.#access.state(record)
     const { state } = seen
-    // The session wrote it again (past the guest limits, late and dated by the clock): follow that
+    // The session wrote it again (late and dated by the clock): follow that
     if (seen.attempts.length !== record.attempts.length) record = { ...record, attempts: seen.attempts }
     if (state.kind === 'pending') {
       if (record !== held.record) await this.#claim(operationId, held.bytes, record)
