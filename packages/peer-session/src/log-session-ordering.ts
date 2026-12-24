@@ -5,17 +5,18 @@
  */
 import { hexToBytes, sameStep, templateOf, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
-import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine, type LogEntry } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine, type GuestStanding, type LogEntry } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { AtHost } from './at-host.js'
 import { programsRoot, type AuthorityRoots } from './authority-roots.js'
-import { AUTHORITY_DOMAIN, epochsByNumber } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, epochsByNumber, type AuthorityAssertion } from './datalog-authority.js'
 import type { DeclaredContent } from './declared-content.js'
 import type { EntryLogs } from './entry-log.js'
 import type { DomainDecisions, ResolvedSettlement } from './log-anchors.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { compareAuthored } from './log-entries.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
+import { commandTopics } from './log-session-derivations.js'
 import { awaitsBatch, batchPlace, stepPlace, type LaneRecord, type LaneSegment, type SessionLanes } from './log-session-lane.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { AppStateCut, DomainLogGenesis, DomainRecord, SequenceCut, SettledCommandRecord } from './log-session-types.js'
@@ -27,6 +28,12 @@ import { MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequencerMessage
 /** How long a device holds a new group key before it proposes to write a domain's state under it, and how long it waits after the first time in vain. */
 const STATE_KEY_SETTLE_MS = 60_000
 const STATE_KEY_RETRY_MAX_MS = 3_600_000
+
+/** What the authority says that no program can ask for, and that gives or takes no right. */
+const UNSEEN: ReadonlySet<string> = new Set<AuthorityAssertion['relation']>([
+  'present', 'opens', 'display_name', 'seat_secret', 'wrap_key', 'member_wrap_key', 'group_epoch', 'group_pseudonyms', 'invite', 'revoke_invite', 'decline_join', 'propose', 'withdraw_proposal',
+  'guardians', 'recovery_request', 'recovery_number', 'recovery_share', 'cancel_recovery', 'history_retention', 'hosts',
+])
 
 /** An entry of the authority that domains are closed past. `votesOnly`: because others vote from there on, and nothing else. */
 export interface PageTurn { readonly id: string; readonly t: number; readonly votesOnly: boolean }
@@ -128,29 +135,53 @@ export class SessionOrdering {
 
   readonly #appStateListeners = new Set<(domain: string) => void>()
 
-  /** What an entry's author may do on each of its topics at `atMs`, by the authority's changes up to `placeMs`: null where not all it asks, or where a topic runs nothing yet. */
-  #standingAt(entry: LogEntry, atMs: number, placeMs: number): string | null {
-    const view = this.#s.authorityView!, said: unknown[] = [view.grants(atMs, placeMs)[entry.by] ?? null, view.account(entry.by, atMs, placeMs) ?? null]
+  /** By what right the author of `entry` writes `topic`, by the authority's changes up to `placeMs` and those of them that hadn't run out at its date: a guest's, a member's or none. */
+  #rightOn(entry: LogEntry, topic: string, domain: string, placeMs: number): GuestStanding | 'member' | null {
+    const view = this.#s.authorityView!, t = entry.head.at!
+    return view.guest(entry, topic, domain, t, t, placeMs) ?? (view.can(entry.by, 'write', topic, t, placeMs) ? 'member' : null)
+  }
+
+  /** What an entry's author may do on each of its topics by the authority's changes up to `placeMs`: null where not all it asks, or where a topic runs nothing yet. */
+  #standingAt(entry: LogEntry, placeMs: number): string | null {
+    const view = this.#s.authorityView!, t = entry.head.at!, said: unknown[] = [view.grants(t, placeMs)[entry.by] ?? null, view.account(entry.by, t, placeMs) ?? null]
     for (const topic of new Set(entry.commands.map(c => c.topic))) {
       const domain = this.#s.domainOfTopic(topic) ?? '', bound = view.boundSince(domain)
       if ((bound.get(topic) ?? bound.get(templateOf(topic) ?? '') ?? placeMs) > placeMs) return null
-      const guest = view.guest(entry, topic, domain, atMs, atMs, placeMs)
+      const right = this.#rightOn(entry, topic, domain, placeMs)
       // Where a program decides itself what a key may do, everybody's entries stand
-      if (guest === undefined && !view.can(entry.by, 'write', topic, atMs, placeMs) && !view.registersAt(placeMs).programsDecide(domain, [topic])) return null
-      said.push(guest ?? null)
+      if (right === null && !view.registersAt(placeMs).programsDecide(domain, [topic])) return null
+      said.push(right)
     }
     return JSON.stringify(said)
   }
 
   /**
-   * Whether these entries, at `atMs`, go alike by the authority's changes up to either time: by the same programs, keys and orderers, and with
+   * Whether the author of `entry` had the right to write it at its date already, as far back as this device knows the authority. One that was given
+   * later doesn't reach back: an orderer leaves such an entry out until its window has passed, and in a committee nobody votes for a batch that names it.
+   * A device's own clock never dates an entry before a change of the authority it knows.
+   */
+  #wasInTime(domain: string, entry: LogEntry, placeMs: number): boolean {
+    const view = this.#s.authorityView!, t = entry.head.at!, then = Math.max(t, view.startsAtMs)
+    return t >= view.latestTimeMs || commandTopics(entry).every(topic => view.registersAt(placeMs).programsDecide(domain, [topic]) || this.#rightOn(entry, topic, this.#s.domainOfTopic(topic) ?? '', then) !== null)
+  }
+
+  /**
+   * Whether these entries go alike by the authority's changes up to either time: by the same programs, keys and orderers, and with
    * their authors' rights unchanged. Whatever else changed in between (a name, somebody who joined) holds nobody up.
    */
-  #goesAlike(domain: string, entries: readonly LogEntry[], atMs: number, a: number, b: number): boolean {
+  #goesAlike(domain: string, entries: readonly LogEntry[], a: number, b: number): boolean {
     const view = this.#s.authorityView!, before = view.registersAt(a), after = view.registersAt(b)
     if (before === after) return true
     return this.#s.sameBindings(domain, a, b) && view.finalityAt(domain, a) === view.finalityAt(domain, b) && sameStep(before.signers.step, after.signers.step) &&
-      entries.every(entry => { const was = this.#standingAt(entry, atMs, a); return was === null || was === this.#standingAt(entry, atMs, b) })
+      entries.every(entry => this.#standingAt(entry, a) === this.#standingAt(entry, b))
+  }
+
+  /** Whether something changed in between that the program of one of these entries can ask for: who the members are and what they may do. One that decides itself who may write asks for none of it. */
+  #looksAlike(domain: string, entries: readonly LogEntry[], a: number, b: number): boolean {
+    const view = this.#s.authorityView!, registers = view.registersAt(b)
+    if (view.registersAt(a) === registers || entries.every(entry => registers.programsDecide(domain, commandTopics(entry)))) return true
+    for (const { head: { at }, says } of view.entries().values()) if (at! > a && at! <= b && says.some(({ relation }) => !UNSEEN.has(relation))) return false
+    return true
   }
 
   /** For how long at most a batch waits for a change of the authority that came here and isn't final: as long as its voters take, and never so long that what waits would be late. */
@@ -166,20 +197,20 @@ export class SessionOrdering {
   readonly #heldBackBy = new Map<string, number>()
 
   /**
-   * Until when the next batch waits for a change dated up to `atMs` that is here and not final yet, because `due` would come out
+   * Until when the next batch waits for a change dated up to now that is here and not final yet, because `due` would come out
    * otherwise by it; null: for none. A removal then counts before what the removed one still writes. Nobody stops a log with
    * changes that never get final: no height waits longer than `#holdMs`, and for one author's changes together no window does.
    */
-  #heldUntil(domain: string, height: number, due: readonly LogEntry[], windowMs: number, atMs: number, authorityMs: number): number | null {
+  #heldUntil(domain: string, height: number, due: readonly LogEntry[], windowMs: number, authorityMs: number): number | null {
     const view = this.#s.authorityView!, now = this.#s.now(), holdMs = this.#holdMs(windowMs)
-    if (view.registersAt(authorityMs) === view.registersAt(atMs)) return null
+    if (view.registersAt(authorityMs) === view.registersAt(now)) return null
     const held = this.#heldSince.get(domain), since = held?.height === height ? held.sinceMs : now
     if (now >= since + holdMs) return null
     const changes = new Map<number, LogEntry[]>()
-    for (const entry of view.entries().values()) { const t = entry.head.at!; if (t > authorityMs && t <= atMs) changes.set(t, [...changes.get(t) ?? [], entry]) }
+    for (const entry of view.entries().values()) { const t = entry.head.at!; if (t > authorityMs && t <= now) changes.set(t, [...changes.get(t) ?? [], entry]) }
     let until: number | null = null, before = authorityMs
     for (const t of [...changes.keys()].sort((a, b) => a - b)) {
-      if (!this.#goesAlike(domain, due, atMs, before, t)) for (const { id, by } of changes.get(t)!) {
+      if (!this.#goesAlike(domain, due, before, t)) for (const { id, by } of changes.get(t)!) {
         const key = `${domain} ${by}`, first = this.#heldBackBy.get(key), from = first === undefined || now >= first + windowMs ? now : first
         if (now >= from + holdMs) continue
         this.#heldBackBy.set(key, from)
@@ -197,9 +228,9 @@ export class SessionOrdering {
    * authored order. Null while there is nothing to settle, while a change of the authority that they would come out otherwise by is on its
    * way (`#heldUntil`), or while the chain waits for something else than a certificate.
    *
-   * It goes by the authority as far as that is final here, and at its own time: what is removed counts from its place in the order on. Its time is
+   * It goes by the authority as far as that is final here, also past its own time: what is removed counts from its place in the order on. Its time is
    * past the last batch's, where it names entries no more than the window past that authority, and never passes the window of a timely entry this device
-   * holds: a batch closes the window of whatever it leaves out. It carries no entry when only the chain
+   * holds: a batch closes the window of whatever it leaves out. An entry from before its author had the right (`#wasInTime`) holds none back. It carries no entry when only the chain
    * has to move: past a rotation or the lane's end, past a change of the authority that takes a right or binds a program, once to close the window behind the last settled
    * entry (or one no later batch can settle), and, where batches name a state, once the domain is quiet to
    * name what the last one doesn't (`#owesState`).
@@ -239,24 +270,32 @@ export class SessionOrdering {
       // One whose content isn't here stays out until it comes
       else if (this.#s.contentHere(domain, entry)) open.push({ id, t, entry })
     }
-    const view = this.#s.authorityView!, reached = Math.max(chain.authorityMs, bound, ceiling), latest = view.registersAt(Number.MAX_SAFE_INTEGER)
-    // Only a change that isn't final gives its author the right, or its topic a program: it waits for that, and nothing else for it
-    const early = (f: { readonly t: number; readonly entry: LogEntry }) => view.registersAt(reached) !== latest && this.#standingAt(f.entry, f.t, reached) === null && this.#standingAt(f.entry, f.t, Number.MAX_SAFE_INTEGER) !== null
-    const ready = reached < view.startsAtMs ? open : open.filter(f => !early(f)), waits = ready.length < open.length ? open.find((f, i) => ready[i] !== f) : undefined
-    ready.sort(compareAuthored)
-    // The latest it can be dated with nobody who is in time left behind, and the latest where it names entries: those go by an authority from within the window
-    const latestMs = Math.max(last + 1, open.reduce((ms, f) => Math.min(ms, f.t + policy.windowMs), this.#s.now()))
-    const namingMs = Math.max(last + 1, Math.min(this.#s.now(), (ready[0]?.t ?? Number.POSITIVE_INFINITY) + policy.windowMs, reached + policy.windowMs))
-    const authorityMs = Math.max(chain.authorityMs, bound, Math.min(ceiling, namingMs))
+    const view = this.#s.authorityView!, authorityMs = Math.max(chain.authorityMs, bound, ceiling), latest = view.registersAt(Number.MAX_SAFE_INTEGER)
     // Not final as far as the authority's checkpoint yet
     if (authorityMs < Math.max(0, view.startsAtMs)) return null
+    const ready: typeof open = [], timely: typeof open = [], pending = view.registersAt(authorityMs) !== latest
+    let waits: { readonly id: string; readonly t: number } | undefined, tooEarlyMs = Number.POSITIVE_INFINITY
+    for (const f of open) {
+      const stands = (placeMs: number) => this.#standingAt(f.entry, placeMs) !== null, will = () => pending && !stands(authorityMs) && stands(Number.MAX_SAFE_INTEGER)
+      if (!this.#wasInTime(domain, f.entry, authorityMs) && (stands(authorityMs) || will())) { tooEarlyMs = Math.min(tooEarlyMs, f.t); continue }
+      timely.push(f)
+      // Only a change that isn't final gives its author the right, or its topic a program: it waits for that, and nothing else for it
+      if (will()) waits ??= f
+      else ready.push(f)
+    }
+    ready.sort(compareAuthored)
+    // The latest it can be dated with nobody who is in time left behind, and the latest where it names entries: those go by an authority from within the window
+    const latestMs = Math.max(last + 1, timely.reduce((ms, f) => Math.min(ms, f.t + policy.windowMs), this.#s.now()))
+    this.#tooEarly.set(domain, tooEarlyMs + policy.windowMs + 1)
+    if (tooEarlyMs < latestMs - policy.windowMs) expires = true
+    const namingMs = Math.max(last + 1, Math.min(this.#s.now(), (ready[0]?.t ?? Number.POSITIVE_INFINITY) + policy.windowMs, authorityMs + policy.windowMs))
     // Those dated after a lane's end are for the next one, once this one ends
     const due = namingMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
     // The voters of the authority may not know that an entry waits here: they may never hear of one that only this device has
-    const asks = waits !== undefined ? this.#changeBefore(waits, reached) : due.length === 0 && ready.length > 0 && ready[0]!.t > reached && ready[0]!.t <= this.#s.now() ? ready[0]! : null
+    const asks = waits !== undefined ? this.#changeBefore(waits, authorityMs) : due.length === 0 && ready.length > 0 && ready[0]!.t > authorityMs && ready[0]!.t <= this.#s.now() ? ready[0]! : null
     if (asks !== null) this.#s.askThrough(AUTHORITY_DOMAIN, asks.id, asks.t)
     const atMs = due.length > 0 ? namingMs : latestMs
-    if (due.length > 0 && authorityMs < atMs && this.#heldUntil(domain, chain.height + 1, due.map(f => f.entry), policy.windowMs, atMs, authorityMs) !== null) return null
+    if (due.length > 0 && this.#heldUntil(domain, chain.height + 1, due.map(f => f.entry), policy.windowMs, authorityMs) !== null) return null
     const returns = due.length === 0 ? due : this.#givenBack(domain, due)
     // What fell away comes first and by itself, in its old order: a removal or a freeze is back before anybody can use the gap
     const ids = (returns.length > 0 ? returns : due).slice(0, MAX_BATCH_FACTS).map(f => f.id)
@@ -272,6 +311,9 @@ export class SessionOrdering {
     }
     return { height: chain.height + 1, prev: chain.head, atMs, authorityMs, ids }
   }
+
+  /** By domain, when the window of the first entry that came before its author's right has passed: a batch refuses it then. */
+  readonly #tooEarly = new Map<string, number>()
 
   /** The latest change of the authority past `reached` that an entry which waits for one may wait for. */
   #changeBefore(waits: { readonly id: string; readonly t: number }, reached: number): { readonly id: string; readonly t: number } {
@@ -427,12 +469,13 @@ export class SessionOrdering {
       if (f === undefined) { lacks ||= voided?.has(id) !== true; continue }
       // Late, or dated after the batch: no honest member names it
       if (!placed.has(f.id) && (f.t < floor || f.t > batch.atMs)) return 'invalid'
-      named.push(f.entry)
+      if (!placed.has(f.id)) named.push(f.entry)
       if (!placed.has(f.id) && !this.#s.contentHere(domain, f.entry)) lacks = true
     }
     if (lacks) return 'wait'
-    // A change that is final here and that the batch leaves out: whoever is removed gets nothing in any more because somebody keeps quiet about it
-    if (!stands && ceiling > batch.authorityMs && !this.#goesAlike(domain, named, batch.atMs, batch.authorityMs, Math.min(ceiling, batch.atMs))) return 'wait'
+    // A change that is final here and that the batch leaves out, however either is dated: whoever is removed gets nothing in any more because somebody keeps quiet about it
+    if (!stands && (!this.#goesAlike(domain, named, batch.authorityMs, ceiling) || !this.#looksAlike(domain, named, batch.authorityMs, ceiling) ||
+        named.some(entry => !this.#wasInTime(domain, entry, batch.authorityMs) && this.#standingAt(entry, batch.authorityMs) !== null))) return 'wait'
     // The authority is final through the batch's cut, so every member has the same there
     const registers = this.#s.authorityView!.registersAt(batch.authorityMs), state = batch.stateBefore
     if (batch.programs !== programsRoot(registers.bindings, domain)) return 'invalid'
@@ -664,8 +707,8 @@ export class SessionOrdering {
     for (const id of order) last = Math.max(last, known?.get(id)?.head.at ?? Number.NEGATIVE_INFINITY)
     const closes = Number.isFinite(last) && last >= chain.floorMs ? last + policy.windowMs + 1 : Number.POSITIVE_INFINITY
     const ceiling = this.#s.authorityFinal(this.#s.decisions.get(AUTHORITY_DOMAIN) ?? null)
-    const shows = Number.isFinite(ceiling) && this.#owesState(domain, policy, chain, Math.max(chain.authorityMs, Math.min(ceiling, this.#s.now()))) ? chain.atMs + policy.quietMs : Number.POSITIVE_INFINITY
-    const due = Math.min(closes, shows)
+    const shows = Number.isFinite(ceiling) && this.#owesState(domain, policy, chain, Math.max(chain.authorityMs, ceiling)) ? chain.atMs + policy.quietMs : Number.POSITIVE_INFINITY
+    const early = this.#tooEarly.get(domain) ?? 0, due = Math.min(closes, shows, early > this.#s.now() ? early : Number.POSITIVE_INFINITY)
     return Number.isFinite(due) ? Math.max(earliest, due) : null
   }
 }

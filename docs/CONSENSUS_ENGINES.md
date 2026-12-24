@@ -166,7 +166,7 @@ Nobody begins a height before the last batch's time, so a batch dated ahead hold
   only limit. A Raft leader with a fast clock keeps its own pace. When another member takes over, the
   chain stands still once, for as long as that clock was ahead. A sequencer paces only itself.
 - **`authorityMs`** gives no such hold. A member votes only when the authority domain is final through
-  it here, so a batch that names a later cut loses its round. It can't be later than `atMs`, nor
+  it here, so a batch that names a later cut loses its round. It may be later than `atMs`, but not
   earlier than the last batch's, nor more than the window before `atMs` where the batch names entries. The entries themselves may be
   dated up to `atMs` ([two times](SOVEREIGN_DOMAINS.md#2-ordering-lanes)).
 

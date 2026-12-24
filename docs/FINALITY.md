@@ -866,8 +866,9 @@ What a device behind a broken connection wrote in that time is late once the oth
   early. One with a slow clock lists what is dated ahead of it later, and so delays finality where it is needed. Facts dated beyond a replica's clock plus `maxFutureSkewMs` are
   held. Honest authors keep their clocks above the newest time that any signer closed. Votes dated in the future
   are held too, so a signer can't close times ahead of real time.
-- **The revocation window.** A device removed at `r` can still sign facts dated before `r`. They are
-  accepted only if a quorum lists them before it closes `r`, in every domain about half a second after it heard of the removal.
+- **The revocation window.** In a domain ordered in batches there is none: once whoever orders has the removal as final, nothing of the removed device
+  gets in ([a removal](SOVEREIGN_DOMAINS.md#2-ordering-lanes)). In a domain that voters close, a device removed at `r` can still sign facts dated before `r`. They are
+  accepted only if a quorum lists them before it closes `r`, in every such domain about half a second after it heard of the removal.
 
 ### Server load
 
