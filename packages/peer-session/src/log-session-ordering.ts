@@ -9,7 +9,7 @@ import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine, type LogEntr
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { AtHost } from './at-host.js'
 import { programsRoot, type AuthorityRoots } from './authority-roots.js'
-import { AUTHORITY_DOMAIN, epochsByNumber, type AuthorityRegisters } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, epochsByNumber } from './datalog-authority.js'
 import type { DeclaredContent } from './declared-content.js'
 import type { EntryLogs } from './entry-log.js'
 import type { DomainDecisions, ResolvedSettlement } from './log-anchors.js'
