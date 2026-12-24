@@ -789,7 +789,6 @@ const NOTHING_FOLDED: Omit<FoldedCut, 'engine'> = { settled: [], settledCount: 0
 /** How long an answer over a link is waited for before a key is asked for again. */
 const KEYS_WAIT_MS = 5_000
 
-
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -12680,7 +12679,6 @@ export class LogSession {
     const copies = this.#entries.listedAgain(domain)
     if (copies.length > 0) for (const link of this.#committeeLinks) link.askEntries(domain, copies)
   }
-
 
   /**
    * Whether this copy is sealed under an epoch before the group's newest at its time (a rotation that removed a reader came first), or
