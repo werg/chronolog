@@ -197,7 +197,8 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
     oldestMs = Math.min(oldestMs, entry.atMs)
     // What came before its closing was due has a claim. What comes later has none, so nobody can put a closing off
     const writes = entry.writes.filter(topic => mineAt(topic) !== undefined)
-    if (writes.length === 0 || histories.standing(writes.length < entry.writes.length ? { ...entry, writes } : entry) !== 'open' || !(mine.has(entry.id) || sinceMs <= closingFrom(times, entry.atMs) + times.waitMs)) continue
+    // Out in one topic it is out in all, also where that one is others' by now. In, it has to be in those that this voter decides: of the others it may not know yet
+    if (writes.length === 0 || histories.standing(entry) === 'out' || histories.standing(writes.length < entry.writes.length ? { ...entry, writes } : entry) !== 'open' || !(mine.has(entry.id) || sinceMs <= closingFrom(times, entry.atMs) + times.waitMs)) continue
     since.set(entry.id, sinceMs)
     let keeps = mine.has(entry.id), never = false
     for (const topic of writes) {

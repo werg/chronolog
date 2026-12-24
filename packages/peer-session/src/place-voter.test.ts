@@ -36,6 +36,46 @@ describe('members settle what comes next in each topic', () => {
     net.stop()
   })
 
+  it('an entry that lost in a topic of others by now holds back no closing of those who named it elsewhere', async () => {
+    const net = network(8, 1), [away, ada, ben, dora, ...others] = net.devices as [Device, Device, Device, Device, ...Device[]], NEXT = GENESIS + 60_000, first = [away, ada, ben, dora]
+    const groups = (then: readonly Device[]) => { const rest = (g: readonly Device[]) => net.devices.filter(d => !g.includes(d)); net.voters([GENESIS, net.devices, [first, rest(first)]], [NEXT, net.devices, [then, rest(then)]]) }
+    // Two topics of one group, of which one goes to the others in the next period
+    groups([away, ada, others[0]!, others[1]!])
+    const groupOf = (topic: string, ms: number) => net.groupsAt(ms)!.of(topic).group
+    const topics = Array.from({ length: 200 }, (_, i) => `row/${i}`).filter(t => groupOf(t, GENESIS) === 0), gone = topics.find(t => groupOf(t, NEXT) === 0)!, stays = topics.find(t => groupOf(t, NEXT) === 1)!
+    net.start(...net.devices.filter(d => d !== away))
+    await net.run(57_500)
+    // Only dora has x, which has to come in the one topic before it can in the other. She names it there, and the others close that topic
+    const x = net.write(dora, [gone, stays], { turns: [[gone]] }, [])
+    await net.run(60_000)
+    // Dora, who named x there, closes as well, though nobody else has x yet
+    expect([gone, stays].map(t => ada.histories.closedIn(t) >= NEXT - 1)).toEqual([true, true])
+    net.send(dora, { entry: x })
+    await net.run(120_000)
+    const honest = net.devices.filter(d => d !== away)
+    expect(at(x, honest)).toEqual(honest.map(() => 'out'))
+    expect(honest.map(d => d.histories.closedMs >= NEXT - 1)).toEqual(honest.map(() => true))
+    net.stop()
+  })
+
+  it('says the same of what came in, whenever it is asked: also once the next voters have gone on in the same topics', async () => {
+    const net = network(4, 1), [a, ...rest] = net.devices as [Device, ...Device[]], NEXT = GENESIS + 60_000
+    net.saysCame = true
+    net.voters([GENESIS, net.devices], [NEXT, net.devices])
+    net.start(a, ...rest)
+    await net.run(20_000)
+    const before = net.write(a, ['account/ada'])
+    await net.run(45_000)
+    const after = net.write(a, ['account/ada'])
+    await net.run(1_000)
+    expect([at(before, net.devices), at(after, net.devices)]).toEqual([rest, rest].map(() => net.devices.map(() => 'in')))
+    // Somebody who reads all of it at once has the list of the ones who said it as soon as they could
+    const stretch = net.groupsAt(GENESIS)!.all[0]!, late = a.startedAt(GENESIS - 1)
+    expect(late.cameIn(stretch).map(c => late.listOf(bytesToHex(c.digest)))).toEqual([[before.id]])
+    expect(late.cameIn(stretch)).toEqual(a.histories.cameIn(stretch))
+    net.stop()
+  })
+
   /** `count` payments, one each 90 s by whoever is next: how long each took, and what all of it cost. */
   async function payments(net: PlaceNetwork, awake: readonly Device[], count: number) {
     const took: number[] = [], cost: (typeof net.made)[] = []

@@ -129,6 +129,8 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 ### Outer shell
 
+- **Fixed: voters could wait for ever for an entry that was out**, in domains that settle each topic by itself: it had lost in a topic that belonged to others since the hour changed, and whoever had named it in another one closed nothing any more.
+- **Fixed: honest voters could say different things of what came in**, depending on when they were asked: the list of one period went on into the next. Whoever goes by their word waited for ever.
 - **`leftOut(factId)` says which voters keep a write out.** Voters who are enough to decide can close every date without it. The writer sees how often, and who did so every time.
 - **With `present` only accounts vote.** A device that belongs to none isn't enrolled, or somebody with many of them would count as many people.
 - **A page loads what only voting members need when its log asks for it.** Closings, histories by topic, presence and groups are a file of their own (`log-session-members.ts`), and a worker starts with 7.7 kB (gzip) less.

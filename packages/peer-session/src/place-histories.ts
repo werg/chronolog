@@ -379,6 +379,8 @@ export class PlaceHistories {
       if ((entries.at(-1)?.atMs ?? -1) < from || groups === null || !sameStretch(groups.of(topic), stretch)) continue
       for (let i = entries.length - 1; i >= 0 && entries[i]!.atMs >= from; i--) {
         const { id, atMs, writes } = entries[i]!, at = Math.min(untilMs, closingFrom(times, atMs))
+        // Of the next voters
+        if (atMs > untilMs) continue
         if (at > closedMs || writes.some(other => other !== topic && sameStretch(groups.of(other), stretch) && !this.#topic(other).entries.some(e => e.id === id))) continue
         closings.set(at, (closings.get(at) ?? new Set()).add(id))
       }
