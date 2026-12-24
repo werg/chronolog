@@ -91,7 +91,7 @@ const preparedPrograms = JSON.parse(execFileSync(process.execPath, ['--import', 
 `], { cwd: root, encoding: 'utf8' }).trim())
 
 const PROBE_FN = `
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical';
+import { bytesToHex, hexToBytes, KEY_SCHEME, sha256Sync, utf8 } from '@chronolog/canonical';
 import { casRef, ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putBlobDag, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
 import { evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor, QuickJsSandbox, verifyReducerPackage, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   ContinuationChain, DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE,

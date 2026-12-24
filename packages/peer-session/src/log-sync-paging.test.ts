@@ -1,4 +1,6 @@
 import { written } from './entries.fixture.js'
+import type { PrincipalId } from '@chronolog/canonical'
+import { KEY_BOX_SUITE_MLKEM } from '@chronolog/crypto'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
@@ -17,7 +19,10 @@ import {
   type DomainLogGenesis,
   type LogPrincipalIdentity,
 } from './log-session.js'
+import { lockboxChunks } from './log-session-wire-limits.js'
+import type { GroupLockbox } from './log-session-identity.js'
 
+const principalId = (i: number) => i.toString(16).padStart(64, '0') as PrincipalId
 const notes: DomainProgram = {
   hash: 'd'.repeat(64),
   reduce: state => ({ state: Number(state) + 1 }),
@@ -143,5 +148,17 @@ describe('log sync over long logs and wrong clocks', () => {
         expect(device.pendingCount).toBe(0)
       }
     }
+  })
+
+  it('lockboxes go out in runs that fit a request, all of them and in their order', () => {
+    const boxes = Array.from({ length: 40 }, (_, i): GroupLockbox => ({
+      suite: KEY_BOX_SUITE_MLKEM, group: 'd'.repeat(64), epoch: i.toString(16).padStart(64, '0'), recipientHex: principalId(i), keyCommitment: 'e'.repeat(64), encapsulatedKey: new Uint8Array(1088), ciphertext: new Uint8Array(64),
+    }))
+    const one = encodeLogWire(boxes[0]).length, runs = lockboxChunks(boxes, 10 * one)
+    expect(runs.length).toBeGreaterThanOrEqual(4)
+    expect(runs.flat()).toEqual(boxes)
+    for (const run of runs) expect(encodeLogWire(run).length).toBeLessThanOrEqual(10 * one + 16)
+    // One that alone is larger still goes
+    expect(lockboxChunks(boxes.slice(0, 2), 10).map(run => run.length)).toEqual([1, 1])
   })
 })

@@ -58,8 +58,11 @@ import {
   readDelegationImport,
   replayAuthority,
   delegationViewEntries,
+  delegationGrantKey,
 } from '@chronolog/peer-session'
 import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant } from '@chronolog/peer-session'
+import { encodeLogWire } from '../packages/peer-session/src/log-wire.js'
+import { LOG_BATCH_BYTES } from '../packages/peer-session/src/log-session-wire-limits.js'
 import {
   buildProllyTree,
   diffProllyTreeHashes,
@@ -399,7 +402,7 @@ async function measureDelegationImport(size: number): Promise<{
 
   await publish({ changes: {
     set: delegationViewEntries([{ accountId: 'acct:member-1', role: 'reader' }, { accountId: 'acct:newcomer', role: 'writer' }]),
-    removed: ['account:acct:member-2'],
+    removed: [delegationGrantKey({ accountId: 'acct:member-2', role: 'writer' })],
   } })
   resetPerfCounters()
   const change = await importAll()
@@ -408,27 +411,37 @@ async function measureDelegationImport(size: number): Promise<{
   return { firstFacts: first.facts, firstMs: first.ms, changeReadEntries: change.entries, changeFactBytes: change.bytes, changeHashes: hashes, changeMs: change.ms }
 }
 
+/** The requests of one step, and the bytes of those that carry lockboxes. */
+interface KeyDelivery { readonly calls: Record<string, number>; readonly sentBytes: number; readonly largestBytes: number }
+
 /**
  * Key delivery on a log of `members` readers with wrap keys: the requests an administrator's sync
  * makes to deliver every member's lockbox, a fresh administrator device's sync (which checks them
  * all again), and a removal that rotates the group (sealing a lockbox for every remaining member).
  */
-async function measureKeyDelivery(members: number): Promise<{ readonly deliver: Record<string, number>; readonly fresh: Record<string, number>; readonly rotate: Record<string, number>; readonly deliverMs: number }> {
+async function measureKeyDelivery(members: number): Promise<{ readonly deliver: KeyDelivery; readonly fresh: KeyDelivery; readonly rotate: KeyDelivery; readonly deliverMs: number }> {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const calls = new Map<string, number>()
+  const calls = new Map<string, number>(), sent = { all: 0, largest: 0 }
   const host = new Proxy(service, {
     get(target, prop) {
       const value = Reflect.get(target, prop, target) as unknown
       if (typeof value !== 'function') return value
       return (...args: unknown[]) => {
         calls.set(String(prop), (calls.get(String(prop)) ?? 0) + 1)
+        // Lockboxes of a new epoch go along with the entry that starts it
+        if (prop === 'storeLockboxes' || prop === 'submitAuthorityEntry') {
+          const bytes = encodeLogWire(args.slice(1)).length
+          sent.all += bytes
+          sent.largest = Math.max(sent.largest, bytes)
+        }
         return (value as (...a: unknown[]) => unknown).apply(target, args)
       }
     },
   })
-  const take = (): Record<string, number> => {
-    const out = Object.fromEntries(calls)
+  const take = (): KeyDelivery => {
+    const out = { calls: Object.fromEntries(calls), sentBytes: sent.all, largestBytes: sent.largest }
     calls.clear()
+    sent.all = sent.largest = 0
     return out
   }
   const owner = createLogIdentity()
@@ -477,23 +490,28 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
 async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
   const at100 = await measureKeyDelivery(100)
   const at1000 = await measureKeyDelivery(1_000)
-  const n = (r: Record<string, number>, k: string): number => r[k] ?? 0
+  const n = ({ calls }: KeyDelivery, k: string): number => calls[k] ?? 0
+  const requests = ({ calls }: KeyDelivery): number => Object.values(calls).reduce((a, b) => a + b, 0)
   // Counters: delivering to 1,000 members asks once which hold a lockbox, not once per member, and
   // uploads them in a few requests within LOG_BATCH_BYTES
   for (const [label, r] of [['deliver', at1000.deliver], ['fresh', at1000.fresh]] as const) {
     assert(n(r, 'fetchLockbox') <= 1, `${label} at 1,000 members fetched ${n(r, 'fetchLockbox')} lockboxes one by one`)
     assert(n(r, 'lockboxPresence') <= 1, `${label} at 1,000 members asked ${n(r, 'lockboxPresence')} presence requests`)
   }
-  assert(n(at1000.deliver, 'storeLockboxes') <= 6, `delivering 1,000 lockboxes took ${n(at1000.deliver, 'storeLockboxes')} uploads`)
-  assert(n(at1000.deliver, 'storeLockboxes') >= 2, 'delivering 1,000 lockboxes must split its upload within LOG_BATCH_BYTES')
-  assert(n(at1000.rotate, 'storeLockboxes') >= 1, 'a rotation at 1,000 members must split its lockboxes within LOG_BATCH_BYTES')
+  for (const [label, r] of [['delivering 1,000 lockboxes', at1000.deliver], ['a rotation at 1,000 members', at1000.rotate]] as const) {
+    assert(r.sentBytes > 999 * 1_088, `${label} sent ${r.sentBytes} bytes: not one for every member`)
+    assert(n(r, 'storeLockboxes') <= 6, `${label} took ${n(r, 'storeLockboxes')} uploads`)
+    // (and a few KB for the request around them)
+    assert(r.largestBytes <= LOG_BATCH_BYTES + 16 * 1024, `${label} sent ${r.largestBytes} bytes at once`)
+  }
   // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates
   return {
-    deliverRequests100: Object.values(at100.deliver).reduce((a, b) => a + b, 0),
-    deliverRequests1000: Object.values(at1000.deliver).reduce((a, b) => a + b, 0),
+    deliverRequests100: requests(at100.deliver),
+    deliverRequests1000: requests(at1000.deliver),
     deliverUploads1000: n(at1000.deliver, 'storeLockboxes'),
-    freshSyncRequests1000: Object.values(at1000.fresh).reduce((a, b) => a + b, 0),
-    rotateUploads1000: n(at1000.rotate, 'storeLockboxes'),
+    deliverLargestBytes1000: at1000.deliver.largestBytes,
+    freshSyncRequests1000: requests(at1000.fresh),
+    rotateLargestBytes1000: at1000.rotate.largestBytes,
     deliverMs1000: Math.round(at1000.deliverMs),
   }
 }
@@ -579,7 +597,8 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     }
     await writer.sync()
     await host.vote()
-    clock += 1_001
+    // Past the slack, and past the last write's date: a device's dates always rise, so they may be ahead of a clock that hardly moves
+    clock += 1_100
     await host.vote()
     await writer.sync()
     await writer.sync()

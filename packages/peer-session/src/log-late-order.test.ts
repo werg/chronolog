@@ -181,6 +181,8 @@ describe('writes made offline on one topic, hours apart', () => {
     for (const [i, text] of texts.entries()) {
       if (i === 0 || i === 750) await p.settle(p.b)
       await p.write(p.a, text)
+      // Nothing here waits for a network: without a pause Vitest hears nothing from this file for a minute, and calls the run failed
+      if (i % 50 === 0) await new Promise(resolve => setImmediate(resolve))
       if (i === 749) { await p.write(p.b, 'b', 'other'); await p.b.sync() }
     }
     p.a.setOnline(true)
