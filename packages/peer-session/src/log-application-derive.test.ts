@@ -259,8 +259,8 @@ describe('application submissions with same-fact derivation claims', () => {
     await expect(app.submit(submission)).rejects.toMatchObject({
       code: 'FOLD_INTERRUPTED', reason: 'missing-content', missing: [programHash],
     })
-    // Before the run, then for it with all its parts, then by itself: and no more
-    expect(missing.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => hash === programHash)).toHaveLength(3)
+    // Before the run, by the run while it waits, then for it with all its parts, then by itself: and no more
+    expect(missing.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => hash === programHash)).toHaveLength(4)
     expect(await app.operations.get(submission.operationId)).toBeNull()
     expect((await app.history({ topics: ['process'], limit: 32 })).commands).toEqual([])
     expect(await app.query('process', null)).toBeNull()
