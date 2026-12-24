@@ -41,7 +41,7 @@ describe('the authority view', () => {
       expect(encodeLogWire(view.latest().registers.toRecord())).toBe(encodeLogWire(full.latest().registers.toRecord()))
       expect(view.latestTimeMs).toBe(full.latestTimeMs)
       for (const at of [t - 30, t - 7, t]) expect(encodeLogWire(view.atTime(at).registers.toRecord())).toBe(encodeLogWire(full.atTime(at).registers.toRecord()))
-      const roles = { roles: ['owner', 'admin'] as const, keys: [], weights: new Map<string, number>(), roleWeight: 1 }
+      const roles = { roles: ['owner', 'admin'] as const, keys: [], weights: new Map<string, number>(), roleWeight: 1, oneLiarIn: null }
       expect(view.signerSegments(roles, Number.NEGATIVE_INFINITY)).toEqual(full.signerSegments(roles, Number.NEGATIVE_INFINITY))
     }
     same()

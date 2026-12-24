@@ -261,7 +261,11 @@ describe('history the service itself dropped', () => {
     for (let i = 0; i < 3; i++) await app.write('count', 'add', { id: `mine ${i}` })
     await app.close()
     p.clock.t += 5
-    for (let i = 0; i < 1_000; i++) await p.owned.write('count', 'add', { i })
+    for (let i = 0; i < 1_000; i++) {
+      await p.owned.write('count', 'add', { i })
+      // Nothing here waits for a network: without a pause Vitest hears nothing from this file for a minute, and calls the run failed
+      if (i % 50 === 0) await new Promise(resolve => setImmediate(resolve))
+    }
     await p.settle()
     // The service indexes a hidden time by its own clock, minutes ahead
     p.clock.t += 3_600_000

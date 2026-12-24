@@ -2885,12 +2885,13 @@ export class LogService {
    */
   async #maySign(log: HostLogState, policy: ResolvedSettlement, signer: PrincipalId): Promise<boolean> {
     if (policy.keys.includes(signer)) return true
-    if (policy.roles.length === 0) return false
+    if (policy.roles.length === 0 && policy.oneLiarIn === null) return false
     const fold = await this.#authorityFold(log)
     const known = fold.signers.get(signer)
     if (known !== undefined) return known
     const genesis = authorityGenesisOf(log.genesis)
-    const holds = (r: AuthorityRegisters) => signsAs(genesis, r, signer, policy.roles)
+    // Where members vote while they are there, whoever may do so says that they are
+    const holds = (r: AuthorityRegisters) => policy.oneLiarIn !== null ? capable(genesis, r, signer, 'anchor', PAGE) : signsAs(genesis, r, signer, policy.roles)
     const result = holds(AuthorityRegisters.initial(genesis)) || fold.registers.some(holds)
     if (fold.signers.size < 4096) fold.signers.set(signer, result)
     return result

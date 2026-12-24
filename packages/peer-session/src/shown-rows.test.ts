@@ -165,3 +165,25 @@ it.each([false, true])('a row that is taken shows until when it can be, and noth
   expect([given.rows.map(r => r.found === false), takes.map(t => t.ends)]).toEqual([[false, false], [5, null]])
   if (sealed) await expect(shows(shop, [take('one'), take('three')])).rejects.toThrow('STATE_TREE_NEIGHBOUR')
 }, 60_000)
+
+it.each([[false, false], [true, true]])('a row is taken once, whoever takes it and under whichever root, also for a device that starts with the state (that one sealed: %s, this one: %s)', async (from, to) => {
+  const shop = await page('prices', from), here = await page('payments', to), taker = ['topic', 'payments']
+  const take = (key: string): ShownRow => ({ path: ['topic', 'prices', key], taker })
+  await shop.app.write('prices', 'set', { key: 'one', value: { to: 'ann' } })
+  await shop.app.write('prices', 'set', { key: 'two', value: { to: 'ben' } })
+  await shop.final(2)
+  const pays = async (app: LogApplicationSession, key: string, rows: readonly ShownRow[]) => {
+    const { outcome, rejectionCode } = await (await app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key } }], shown: await shows(shop, rows) })).materialized()
+    return rejectionCode ?? outcome
+  }
+  // Only to look at it takes nothing
+  expect([await pays(here.app, 'looked', [{ ...take('one'), taker: null }]), await pays(here.app, 'first', [take('one')]), await pays(here.app, 'again', [take('one')])]).toEqual(['accepted', 'accepted', 'shown:taken'])
+  // The other log has gone on, so the row stands under another root
+  await shop.app.write('prices', 'set', { key: 'three', value: 3 })
+  await shop.final(3)
+  await here.final(3)
+  await here.app.publishCheckpoint('app')
+  const late = await here.device(here.owner)
+  expect([await pays(late, 'later', [take('one')]), await pays(late, 'both', [take('one'), take('two')]), await pays(late, 'other', [take('two')])]).toEqual(['shown:taken', 'shown:taken', 'accepted'])
+  await expect.poll(async () => { await here.app.sync(); return Object.keys(await here.app.query<object>('payments', null)).sort() }).toEqual(['first', 'looked', 'other'])
+}, 60_000)

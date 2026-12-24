@@ -4,11 +4,11 @@ import { ANYONE, PAGE } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
-import { LOG_CHANGED_SIGNAL, createLogIdentity, type RelayedSignal } from './log-session.js'
+import { createLogIdentity, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { admitAs, deviceSubjectOf } from './datalog-authority.js'
 import { closePagesAfterEach, expectedLinks, meshPage, query, held, SECRET } from './log-peer-mesh-fixture.js'
-import { keyNo } from './log-testing.js'
+import { keptLockbox, keyNo } from './log-testing.js'
 
 /** The peer mesh of a page log (`peers` option) over an in-memory WebRTC network. */
 closePagesAfterEach()
@@ -154,7 +154,7 @@ describe('the peer mesh of a page log', () => {
     expect(held(reader, 'secret').size).toBe(0)
   }, 120_000)
 
-  it('a member a link makes a writer hears it at once and takes its key group\'s key over the link, with no service request on any side', async () => {
+  it.each([['at once', 0], ['late', 1_500]])('a member a link makes a writer hears it and takes its key group\'s key over the link, which comes %s, while the service answers neither side; it has the key too afterwards', async (_, linkMs) => {
     // 0 owner (holds the secret group), 1 reader, 2 an admin the owner admits: the three link
     // The service votes on the log, so no member owes it a sync for a vote
     const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().voterId, { slackMs: 300, intervalMs: 0 }) })
@@ -174,46 +174,31 @@ describe('the peer mesh of a page log', () => {
     expect(keyNo(member.session, SECRET, 1)).toBeNull()
     const heard: boolean[] = []
     member.onStatus(status => heard.push(status.canAuthor))
-    page.gates[0]!.paused = true
-    page.gates[1]!.paused = true
-    // The service's change notices are held back: a device whose links take longer than a moment to
-    // bring what a notice names asks the service, as it should, and on a busy machine they do. What
-    // arrives below came over a link alone. Then every request a notice heard before still causes is let pass
-    for (const gate of page.gates) gate.relay = signals => signals.filter(s => s.topic !== LOG_CHANGED_SIGNAL)
-    const asked = () => page.gates.reduce((n, gate) => n + gate.requests.length, 0)
-    for (let last = -1; last !== asked();) {
-      last = asked()
-      await new Promise(resolve => setTimeout(resolve, 1_000))
-    }
-    const before = page.gates.map(gate => gate.requests.length)
+    // What arrives below came over a link alone. Both ask the service all the same, a moment later: whoever lacks a key, since it can't know
+    // whether a link still brings it, and whoever handed one over, to store it there too
+    for (const i of [0, 1]) page.gates[i]!.off = 'but signals'
+    const take = member.session.ingestPeerLockboxes.bind(member.session)
+    vi.spyOn(member.session, 'ingestPeerLockboxes').mockImplementation(async (...given) => { await new Promise(resolve => setTimeout(resolve, linkMs)); return take(...given) })
 
     // The admin's device makes the member a writer of the page, and delivers nothing itself (a bare
     // authority write). The fact reaches the member over a link: its page hears it may write now
     const [writer, keys] = admitAs(member.publicKeyHex, 'writer', undefined, [{ role: 'reader', target: `keys:${SECRET}` }]).filter(a => a.relation === 'grant')
     expect(await admin.session.submitAuthority([writer!])).toMatchObject({ ok: true })
-    let submitted = page.gates[2]!.requests.length
     await expect.poll(() => heard.includes(true), { timeout: 15_000 }).toBe(true)
     expect(keyNo(member.session, SECRET, 1)).toBeNull()
-    expect(page.gates[2]!.requests.slice(submitted)).toEqual([])
 
     // Then a reader of the secret group's keys: the owner learns it over its link, seals the member
     // the group's key and hands it over their link
     expect(await admin.session.submitAuthority([keys!])).toMatchObject({ ok: true })
-    submitted = page.gates[2]!.requests.length
     await vi.waitFor(() => expect(keyNo(member.session, SECRET, 1)).not.toBeNull(), { timeout: 15_000 })
-    // None of it took a request to the service
-    expect(page.gates[0]!.requests.slice(before[0])).toEqual([])
-    expect(page.gates[1]!.requests.slice(before[1])).toEqual([])
-    expect(page.gates[2]!.requests.slice(submitted)).toEqual([])
 
     // The key is the group's: the member's note under it reaches the owner. (The owner's earlier
     // note comes with the domain's checkpoint, which an empty domain starts from: the service's)
-    for (const gate of page.gates) delete gate.relay
-    page.gates[0]!.paused = false
-    page.gates[1]!.paused = false
+    for (const i of [0, 1]) delete page.gates[i]!.off
     await member.write('notes', 'add', 'from the member')
     await member.sync()
     await owner.sync()
+    expect(await keptLockbox(page.service, owner.logId, SECRET, 1, member.id, owner.identity)).not.toBeNull()
     // The link may bring the note while the owner syncs: the sync then ends before the note is shown
     await expect.poll(() => query(owner, 'notes'), { timeout: 10_000 }).toEqual(['for writers', 'from the member'])
   }, 120_000)

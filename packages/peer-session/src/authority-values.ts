@@ -93,7 +93,7 @@ const MAX_QUORUM_THRESHOLD = 64
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
   'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms', 'circle',
   'propose', 'endorse', 'withdraw_proposal',
-  'recovery_request', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh', 'seated', 'signers_ask', 'signers_say',
+  'recovery_request', 'recovery_number', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh', 'seated', 'present', 'opens', 'signers_ask', 'signers_say',
 ])
 /** Whether `a` may be part of a proposal. */
 export function isProposable(a: AuthorityAssertion): boolean {

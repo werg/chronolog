@@ -311,13 +311,47 @@ goes on from there, then votes again. Where the policy reckons with nobody who l
 
 ### Members who validate while present
 
-`presentSegments` (`member-presence.ts`) says who signs in each period, from the authority's final
-entries alone. Each member present signs one list a period of everybody who answered it. Whoever is
-on more lists than may lie is present in the next one, so the liars alone bring nobody in and keep
-nobody out. How many may lie (`L`) is a share of all enrolled, since those who lie may always be
-awake. More than `3 L` must be present; if fewer would be, those of the period before go on. A
-segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than
-`(n + L) / 2` of them. **Not wired yet:** no policy names it, and nobody signs such lists.
+With `signers: { keys, present: { oneLiarIn } }` whoever holds `anchor` on the page votes while they are there, one key a person
+(`member-presence.ts`). `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
+with the same number: it settles who is there, by its own votes, for every domain of the log that goes by it. No service has a part in it.
+
+Who votes stays the same for a period of an hour and is fixed five minutes before it begins.
+
+1. **The call,** a minute before that. Whoever is there closes the authority's votes through this time, as a voter does anyway. One who may vote and
+   doesn't yet gives this one vote and no other. That is all that anybody does to be there, and nobody can do it for somebody else.
+2. **The entry.** From ten seconds after the call on one of those who vote now writes `present`: from when, who comes and who goes. The first in turn does it, and the
+   next one five seconds later if no right one has come; each period another one begins. Where nobody comes or goes nothing is written.
+3. **The voters judge it.** They list it only if they heard everybody who comes, and if nobody is left out whom they heard more than two seconds before its date.
+   So as long as no more lie than reckoned with, nobody who was there is kept out, and nobody who wasn't is brought in. An entry that isn't right falls away
+   like any other that voters didn't list. It gets in nobody's way: the last one dated in time counts.
+
+How many may lie (`L`) is one in `oneLiarIn` of all enrolled, and at least one from four on, since those who lie may always be awake. More than `3 L` must be there;
+if fewer would be, those of the period before go on, as they do when no entry becomes final. So the smaller part of a split network never goes on by itself with a few.
+A segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than `(n + L) / 2` of them.
+Whoever loses `anchor` stops counting at once, but still weighs in what a decision takes until the period ends.
+
+Somebody who comes in the middle of a period reads, writes and pays as always, and votes from the next one on. Somebody who leaves without a word is waited for until
+the period ends. Everybody enrolled who is there gives one vote an hour even if nothing else happens, and that vote reaches everybody.
+
+#### Groups
+
+In a domain that settles its [histories by topic](#histories-by-topic) the voters of a period are drawn into groups once they are enough (`member-groups.ts`).
+Each group decides some of the topics, alone: it names, closes and settles them, and no word of anybody else counts there. The authority is always decided by all.
+How many groups there are follows from how many voters there are and from `L` (`groupCount`): each has less than a fifth of liars, and one with more comes up less than once in a million years,
+as calculated for hourly draws. Where each group could stand all the liars there are, twelve voters are enough for two groups. Beyond that it takes some 400 with one liar in ten, and far fewer with
+one in twenty.
+
+1. **A chain for each voter.** Once there are enough for groups, every voter begins one with `opens`: the first number of a hash chain, with one more for each hour of about a year.
+   So all its numbers are settled before anybody can know what they will draw. A device works its numbers out of its key and keeps nothing.
+2. **Eight say their next number,** in the minute after the voters of the next period are fixed. Who they are the last seed draws, among those whose chain began before it was known.
+   They wait until no voter would list an entry any more that changes who votes: whoever knew the numbers could pick those people by them.
+3. **The hash of the last seed and of the numbers that are in is the next seed.** It draws the groups, and which of them has which topic. A liar can only keep its number back, so eight of them
+   choose between 256 seeds at most, and the size of the groups reckons with that.
+4. **Groups are drawn only by a seed that has three before it, hour by hour.** Before that somebody could have picked their keys by one they knew. An hour in which nobody says a number begins that anew,
+   and until then, or while they are too few, all decide everything together. That is slower, and never less safe.
+
+A topic passes to another group only at the end of a period. That is a closing, and what stands for the history up to it is made of the time alone, so the next group needs nothing from the one before
+but that it closed. What one of them left open is settled by it also after its period has ended, beside what comes next. An entry in topics of several groups is decided by each for its own, in turns, as always.
 
 ### Histories by topic
 
@@ -341,17 +375,39 @@ stands in the topics' order like an entry that writes all of them: once it is fi
 itself, but the next place in the domain's own history, and its digest says which copies are in ([the edge of a window](#the-edge-of-a-window)).
 A voter doesn't name one as long as an entry before it is being decided in its author's topic, or the closing would overtake a payment.
 
-If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
-just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is
-the entry with more than half of them, else the first one they name that isn't dated too far ahead by the clock of whoever checks it. So whatever is final by
-votes is all that can be proposed, and a proposer that lies cannot prefer a later entry. Both steps
-together are Bosco (Song and van Renesse, 2008).
+**Topics close by a calendar** (`place-histories.ts`). The end of every so many milliseconds is a closing, and it comes in each topic behind all entries dated up to it.
+A voter says once for all topics that nothing more comes up to a time (`closed`), wherever it has named nothing. It does so once nothing with a claim is open there any more, and an entry has one if it
+came before the closing was due. A quiet domain says nothing. In a topic that has been quiet for long a voter says in one vote that it closed and what comes next after that.
+What stands for a topic's history that is closed through a time follows from the time alone, so whoever starts at a closing knows it for every topic.
+
+**What the signers' words leave open they settle for all topics at once,** with one agreement of Malachite and one chain of settlements for each stretch of voters. A settlement
+names the last votes of signers that leave out no more than may lie. In every place where all of these have a word they leave no choice (`placeSettled`): it is
+the entry with more than half of them, else the first one they name that isn't dated too far ahead, by the dates of these votes and no clock of a reader. So whatever is final by
+votes is all that can be settled, and a proposer that lies cannot prefer a later entry. Only the places without such a majority are listed. Both steps
+together are Bosco (Song and van Renesse, 2008). Whoever names an entry that nobody has is left out of the next proposal, and so holds up nothing.
 
 One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
 results, however late votes are, since nothing that keeps them apart goes by time. Clocks only say from
-when an entry may be voted for. **Not wired yet:** the
-second step has its driver ([one question at a time](CONSENSUS_ENGINES.md#one-question-at-a-time)), and no session opens it. A domain that takes entries written long ago keeps its windows, since a
-history does not go back.
+when an entry may be voted for.
+
+**A domain does this with `settles: 'topics'` in its policy,** from its start on and for good. `PlaceVoter` (`place-voter.ts`) then names, closes and settles by itself in every session of a voter (`log-session-places.ts`).
+An entry is `accepted` as soon as it stands in the history of every topic it writes, and `final` from the next closing on. The final cut is always a closing that the authority is final past.
+The authority itself closes by windows, and so does a domain that takes entries written long ago, since a history does not go back.
+
+- **Who votes is the same for a whole period** (one hour, `voting-periods.ts`): whom the authority named five minutes before it began. So nothing that is written waits for the authority. Where nobody
+  could vote by that, or fewer are present than the liars reckoned with allow, those of the period before go on.
+- **Whoever starts from a state starts at a closing,** and what a voter says of a topic counts only if it said it after the last closing there. So nobody who starts there lacks a word that others count. With the
+  state it gets the votes of the last settlement before, and goes on from that one. Where signers have their say by role, a device whose authority starts within the period can't tell who they were, and counts from the next period on.
+- **A batch program says itself which topics an entry uses,** by its bytes alone, and in which turns ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md)). It alone says who may write. Of any other program an entry writes the
+  topics of its commands, and voters name it if its author may write in the log at its date.
+- **A program that takes the place of another does so with the next period** whose voters are fixed after the change was written, as `sinceMs` of the binding says. By then every voter knows it.
+  So no change that somebody hasn't heard of can alter what is in. A topic's first program holds from its own date on.
+- **`accepted` says that an entry counts, `lasts` that its effect stays** (`LogSession.lasts`, `lasts` of an app's operation). Show a payment as paid once it lasts, mostly after the same exchange. It doesn't last yet
+  while something earlier in a topic it uses is open, while it is refused here, or while a program is the first there and the authority isn't final past the entry. Where it reads or writes something that others may
+  still add to or change, it lasts once that time is closed, unless its program says that this can't make it fail (`fixed`, `spend`). An entry for any other program lasts once the authority is final past it. So with more
+  than the liars reckoned with, and only then, can what lasts still change.
+- **When topics close stays as it was chosen at the start** (`closingEveryMs`, `slackMs`, `maxFutureSkewMs`), since every place is named after it. Who votes can change.
+- **There is no finality certificate** for such a domain: a certificate names entries without their topics. What anybody can check is its signed root.
 
 ### The draw
 
@@ -359,8 +415,7 @@ With many members each topic is decided by a group of them (`member-groups.ts`).
 hash chain with a number for each period. Once the list of those present is closed, eight openers drawn
 from all of them publish their next numbers, and the next seed is the hash of the last one and of the
 numbers that are in. Keeping numbers back is all a liar can do, which gives at most 256 seeds to choose
-from, and the groups are large enough for that. **Not wired yet.** A domain that takes entries written long
-ago keeps its windows, since a history does not go back.
+from, and the groups are large enough for that. **Not wired yet.**
 
 ### Signers that lie
 
@@ -494,7 +549,9 @@ order. A withdrawn fact never happened: every device folds without it, it is in 
 it does not fold when delivered again, and the service never sequences it. A device that holds one
 reads it as refused, with the code `withdrawn`. Once the withdrawal is final, the signers' votes on the
 fact hold nothing up any more, whatever they were: finality goes past it, on devices that hold it and
-on those that never got it.
+on those that never got it. Votes list the sealed copies of a private fact, so the withdrawal names those too.
+What a withdrawn fact asked for `once` stays asked for: a second try is refused as before
+([entry format](ENTRY_FORMAT.md) §3).
 
 **Hiding** (`app.hide(factIds)`, needs `moderate`) is for a domain with an order
 ([`settled-sequence`](SOVEREIGN_DOMAINS.md)). Nobody takes a settled fact out of an order, neither the
@@ -568,6 +625,8 @@ type SettlementPolicy =
       readonly roundMs?: number                               // voters close only at multiples of it; default slackMs / 20, at least 1
       readonly maxFutureSkewMs?: number                       // default 60_000
       readonly equivocators?: number                          // a weight; default 0 (committeePolicy: floor((n - 1) / 3))
+      readonly settles?: 'topics'                             // each topic by itself; then slackMs is 2_000 by default and maxFutureSkewMs 5_000
+      readonly closingEveryMs?: number                        // with settles: 'topics': all topics close at its multiples; default 60_000
     }
 ```
 
@@ -744,12 +803,13 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
   it, its writer seals the entry again under the new key, or the domain is final past its date. At most
   1,024 entries or 8 MiB of one link wait like that, and 4,096 or 32 MiB of all; the oldest go first, and
   are asked for again when a vote lists them. Key delivery to a new member never waits for finality: a
-  device that may deliver keys seals them as soon as it folds the admission and wrap key, and keeps
-  a list of the keys it sealed on admissions not final yet (in its store). Once such an admission is
-  final the entry is dropped. Should the log refuse the admission (late), the recipient is no member
-  in that device's authority, and the device starts a new epoch of the group without it, so the
-  recipient reads nothing written after. A private log's members deliver keys among themselves,
-  with no service.
+  device that may deliver keys seals them as soon as it folds the admission and wrap key. Should the log refuse the
+  admission (late), the group gets a new key without them, so they read nothing written after. Two things see to that.
+  An epoch's entry names the readers whose admission wasn't final when it was started (`pending`); if one of them isn't let in,
+  the group is marked stale on every device, also on one that never heard of the admission, and any writer starts the next epoch.
+  And every member's device keeps a list, in its store, of those it saw let in and whose admission isn't final. Where one is refused who may have
+  the group's newest key, a device that hands out keys starts a new one, whether it was the one that let them in or not. A private log's members deliver
+  keys among themselves, with no service.
 - **Expiries** (invites, proposals, grants, join attestations) compare against author
   time. A backdated redemption can stretch an expiry by at most the open window, `slackMs`. Not-before
   checks (recovery delays) can only be stretched by future dating, which the hold rule bounds by
@@ -1004,6 +1064,7 @@ need the hold rule, and the rest is local.
 | Member | Meaning |
 | --- | --- |
 | `factStatus(domain, factId)` | `'provisional' \| 'accepted' \| 'final' \| 'refused' \| 'unknown'` |
+| `lasts(domain, factId)` | Whether its effect stays: it is final, or its domain settles each topic by itself and nothing it rests on is open |
 | `finality(domain)` | `{ policy, finalThroughMs, signers, waitingOn, refused, forks }`. `waitingOn` lists the signers whose votes would move the cut, `forks` the proofs that one lied |
 | `queryFinal(domain, topic, input)` | Query at the final cut. `cut.throughMs` is `F` |
 | `finalCommands(domain, { after, limit })` | Cursor `{ authorTimeMs, factId }` |

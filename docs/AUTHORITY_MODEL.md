@@ -239,6 +239,9 @@ somebody leave the group and who that was, each upon the one before. If the log 
 it, or not all of these, the group stays marked: the device that started it may have given the key to
 somebody whose removal it hadn't heard of. The next writer starts a further epoch. One key too many
 does no harm, one too few would.
+Keys go out before an admission is final, and the log may still refuse it. So the entry also names
+those readers whose admission was open (`pending`), and the group is marked where one of them turns
+out not to be let in ([FINALITY.md](FINALITY.md)).
 Nobody starts a circle under the name of one that ended: they would come back to its keys.
 Peers check the epoch too, as the service does, but at the entry's author time. They refuse an
 entry under an epoch that a rotation closed before it was written. History written before
@@ -354,6 +357,8 @@ has its own scope (`home:unconfirmed`), and the confirmed one takes its place un
 four digits, and a person compares them. It takes three messages: the asking device sends a commitment to its words and a random value (`NumberAsker.commitment`), the other answers with its own
 (`NumberAnswerer.answer`), and only then the asker opens (`NumberAsker.open`, `NumberAnswerer.check`). Whoever is in between has one guess in 10,000. `NumberAttempts` keeps it at one: a number that
 didn't match, or two exchanges in a row that broke off, end it, and only a link or a picture code goes from there. Store its `history`, or opening the page anew gives another guess.
+The three messages may take days: the asker stores what `NumberAsker.kept` gives, before it sends its opening, and an answerer that gets a secret of its device answers the same request with the
+same value each time. Recovery by helpers does it so, with the messages on the log ([ARCHITECTURE.md](ARCHITECTURE.md)).
 
 - In a quorum, a keyring counts as its person, never as a second one. It votes for one thing: letting in a
   device that signed in as that person, with no role but the one the request would get anyway. It needs
@@ -477,6 +482,8 @@ goes through every row with an act of each kind.
 | `remove_person` | waits if | the person has a say over the rules, or would have one as anybody signed in; otherwise a ledger's entries go by the ledger's own list of devices |
 | `revoke_keyring` | waits if | one alone takes back a keyring of another governor, or one that is nobody's and has a say itself; its own person or the governors' quorum does it at once; otherwise nobody loses a way back to a say over the rules |
 | `recover` | at once | carries out the guardians, whom the log named, give back what the lost device held |
+| `present` | at once | carries out the way the finality names: whoever may vote does while they are there |
+| `opens` | at once | carries out the way the finality names: the numbers of those drawn say who votes on what |
 | `redeem` | at once | carries out the invitation, which waited if it had to |
 | `propose` | at once | carries out nothing by itself: what it proposes has rows of its own |
 | `endorse` | at once | carries out nothing by itself: what was proposed has rows of its own |
@@ -493,6 +500,7 @@ goes through every row with an act of each kind.
 | `default_role` | at once | it gives nobody anything: the approval that uses it has its own row |
 | `domain_guest_limits` | at once | a ledger's entries are not counted against them |
 | `recovery_request` | at once | it only asks |
+| `recovery_number` | at once | it only lets two people compare |
 | `recovery_share` | at once | it only hands on a share |
 | `cancel_recovery` | at once | the rules stay as they are |
 | `seat_secret` | at once | it changes how somebody shows a right, not who holds one |
@@ -1217,8 +1225,9 @@ Somebody who isn't on a closed log can only knock. `LogEntrance({ host, logId, i
 | `join(how, seat)` | the genesis and the sealed keys if the device is in now, or `genesis: null` while somebody has to let it in |
 | `standing()` | what the service says to this key about itself (below) |
 | `approveJoinWith(keyring)` | lets a waiting device in with the person's recovery code |
-| `requestRecovery`, `completeRecovery`, `cancelRecovery` | the way in by helpers, for the device that asks |
-| `approveRecovery(deviceHex)` | a helper's answer; a helper need not be on the log |
+| `requestRecovery`, `recoveryNumbers`, `completeRecovery`, `cancelRecovery` | the way in by helpers, for the device that asks |
+| `recoveryNumber(deviceHex, attempts)` | for a helper: the four digits that the person on the other device reads out |
+| `approveRecovery(deviceHex, by)` | a helper's answer, once the digits were compared; a helper need not be on the log |
 
 `LogApplicationSession.open({ genesis, lockboxes })` then opens the log with what `join` brought.
 

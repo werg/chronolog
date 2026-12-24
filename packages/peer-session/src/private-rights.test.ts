@@ -10,7 +10,7 @@ import { connectLogPeer } from './log-rtc.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import {
   createAuthorityEntry, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession, LogEntrance,
-  LogService, LogSession, reconcilePeerSessions, recoveryMatchCode, sealGroupLockbox, seatSecretsIn, signHostRequest,
+  LogService, LogSession, reconcilePeerSessions, sealGroupLockbox, seatSecretsIn, signHostRequest,
   type AuthorityAssertion, type HostRequestAction, type LogEntered, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
 } from './index.js'
 
@@ -360,12 +360,11 @@ describe('a private page is joined first and read then, with everybody else gone
     await p.a.close()
     const device = createLogIdentity()
     const app = await p.open(device)
-    const { matchCode } = await app.requestRecovery({ label: 'new phone', attestation: p.attest(device, 'acct:ada-lovelace').attestation })
+    const { code } = await app.requestRecovery({ label: 'new phone', attestation: p.attest(device, 'acct:ada-lovelace').attestation })
     expect(app.status.standing?.recovery).toMatchObject({ threshold: 1, shares: [] })
     const helper = new LogEntrance({ host: p.host, logId: p.logId, identity: p.helper })
     expect((await helper.standing()).guards?.requests).toMatchObject([{ principalHex: device.id, label: 'new phone', answered: false }])
-    expect(recoveryMatchCode(p.logId, device.id)).toBe(matchCode)
-    await helper.approveRecovery(device.id)
+    await helper.approveRecovery(device.id, { code })
     expect(await app.completeRecovery()).toMatchObject({ role: 'owner' })
     await works(app)
   }, 60_000)

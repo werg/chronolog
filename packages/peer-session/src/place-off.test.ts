@@ -18,7 +18,9 @@ const pages: Page[] = [], passed = { ms: 0 }
 beforeEach(() => { passed.ms = 0 })
 afterEach(() => { for (const page of pages.splice(0)) for (const gate of page.gates) gate.off = false })
 
-/** An owner, two writers and a reader, all linked; then the service is out of reach for everybody. */
+/** A service out of reach refuses at once, or lets each call hang: here for longer than those who sign leave a time open. */
+let failsAfterMs = 0
+/** An owner and writers, all linked; then the service is out of reach for everybody. */
 async function linked(n = 4, closed = false): Promise<Page> {
   const page = await meshPage(n, { passed, closed, writers: n - 1, finality: () => ({ signers: { roles: ['owner', 'admin'] }, quorum: 'majority', slackMs: 1_500, intervalMs: 0 }) })
   pages.push(page)
@@ -26,20 +28,24 @@ async function linked(n = 4, closed = false): Promise<Page> {
   // Everybody has everybody's wrap key and is done with what the service brought
   await expect.poll(async () => { await Promise.all(page.apps.map(app => app.sync())); return page.apps.map(app => app.session.authority!.latest().registers.wrapKeys.size) }, SOON).toEqual(page.apps.map(() => n))
   await Promise.all(page.apps.map(app => app.sync()))
-  for (const gate of page.gates) gate.off = true
+  for (const gate of page.gates) Object.assign(gate, { off: true, failsAfterMs })
   return page
 }
 const registers = (app: LogApplicationSession) => app.session.authority!.latest().registers
 const tries = (page: Page) => Promise.all(page.apps.map(app => app.sync().catch(() => undefined)))
 /** Everybody has asked the service in vain, and goes on asking until it has been silent for long enough. */
 const silent = async (page: Page) => { await tries(page); passed.ms += SERVICE_SILENT_MS }
-/** The authority's changes through `atMs` become final on this device, by the votes alone. */
-const settled = async (page: Page, app: LogApplicationSession, atMs: number) => {
+/** The authority's changes this device has seen become final on it, by the votes alone. */
+const settled = async (page: Page, app: LogApplicationSession) => {
+  const atMs = registers(app).timeMs
+  expect(app.finality(AUTHORITY_DOMAIN).finalThroughMs ?? 0).toBeLessThan(atMs)
   await silent(page)
   await expect.poll(async () => { await tries(page); return app.finality(AUTHORITY_DOMAIN).finalThroughMs ?? 0 }, SOON).toBeGreaterThanOrEqual(atMs)
 }
 
-describe('no service, devices linked', () => {
+describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices linked: it %s', (_, ms) => {
+  beforeEach(() => { failsAfterMs = ms })
+
   it('a write, open or private, reaches the others and becomes final', async () => {
     const page = await linked()
     await page.apps[1]!.write('feed', 'say', 'hello')
@@ -53,11 +59,10 @@ describe('no service, devices linked', () => {
   }, 60_000)
 
   it('somebody gets another role', async () => {
-    const page = await linked()
-    await page.apps[0]!.grant({ subject: page.identities[3]!.id, role: 'writer' })
-    const at = Date.now()
-    for (const app of page.apps) await expect.poll(() => app.isWriter(page.identities[3]!.id), SOON).toBe(true)
-    await settled(page, page.apps[1]!, at)
+    const page = await linked(), role = { subject: page.identities[3]!.id, role: 'reader', target: 'topic:new' }
+    await page.apps[0]!.grant(role)
+    for (const app of page.apps) await expect.poll(() => [...registers(app).grants.values()].some(g => g.target === role.target), SOON).toBe(true)
+    await settled(page, page.apps[1]!)
   }, 60_000)
 
   it('a device is let in', async () => {
@@ -69,12 +74,11 @@ describe('no service, devices linked', () => {
   it('a device is removed: the others go on under a new key, which it never gets', async () => {
     const page = await linked(), gone = page.identities[2]!.id
     await page.apps[0]!.removeDevice(gone)
-    const at = Date.now()
     for (const i of [0, 1, 3]) await expect.poll(() => registers(page.apps[i]!).revoked.has(gone), SOON).toBe(true)
     await expect.poll(() => keyNo(page.apps[1]!.session, SECRET, 2), SOON).not.toBeNull()
     await page.apps[1]!.write('notes', 'say', 'without them')
     await expect.poll(() => query(page.apps[0]!, 'notes'), SOON).toHaveLength(1)
-    await settled(page, page.apps[1]!, at)
+    await settled(page, page.apps[1]!)
     expect(keyNo(page.apps[2]!.session, SECRET, 2)).toBeNull()
   }, 60_000)
 
@@ -153,7 +157,7 @@ describe('no service, devices linked', () => {
 
   it('a signer who hears from nobody closes no time in which others write', async () => {
     const page = await meshPage(2, { passed, mesh: false, finality: () => ({ signers: { roles: ['owner', 'admin'] }, quorum: 'majority', slackMs: 1_500, intervalMs: 0 }) }), [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
-    page.gates[0]!.off = true
+    Object.assign(page.gates[0]!, { off: true, failsAfterMs })
     await owner.write('feed', 'say', 'alone')
     const { id } = await writer.write('feed', 'say', 'meanwhile')
     await writer.sync()

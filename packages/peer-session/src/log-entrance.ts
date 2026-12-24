@@ -5,18 +5,21 @@
  */
 import { bytesToHex, hexToBytes, principalOf } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
-import type { LogStanding } from './authority-standing.js'
+import type { LogStanding, StandingGuard } from './authority-standing.js'
 import {
   createAuthorityEntry, inviteIdOf, PROPOSAL_TTL_MS, signHostRequest, signInviteRedeem, validDisplayName,
   type AuthorityAssertion, type HostRequestAction, type JoinAttestation,
 } from './datalog-authority.js'
-import { openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare } from './log-recovery.js'
+import {
+  answerRecoveryNumber, openRecoveryShare, rebuildRecoveryKeyring, recoveryCode, sealRecoveryShare, type RecoveryAnswer, type RecoveryNumber, type RecoveryNumbers,
+} from './log-recovery.js'
 import { isGenesisOf } from './genesis-parts.js'
 import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.js'
 import type { NewSeatSecret } from './seat-secrets.js'
 import type { SaidWithRows } from './seats-between-logs.js'
 import type { DomainLogGenesis, GivenEntry, SelfAdmitted, ShownWithKeys, SubmitRefusal } from './log-session-types.js'
 import type { LogServiceApi } from './log-service-runtime.js'
+import type { NumberAttempts } from './short-number.js'
 
 /** How a device not yet a member joins a log. */
 export type LogJoin = (
@@ -155,31 +158,76 @@ export class LogEntrance {
    * Ask the log's guardians to recover its recovery role onto this device (which holds no keys yet,
    * and need not be a member). When the guardians recover an account (`guardians.accountId`), pass
    * the page host's sign-in `attestation` of that account for this device (or join as it first).
-   * Show `matchCode` to each guardian; once enough answered, call `completeRecovery`. Retrying keeps
+   * Then show what `recoveryNumbers` gives, for each guardian to compare, or `code` as a picture or a link to
+   * one who has this device in front of them; once enough answered, call `completeRecovery`. Retrying keeps
    * the pending request; a full queue refuses (`AUTHORITY_RECOVERY_REQUESTS_FULL`).
    */
-  async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation } = {}): Promise<{ readonly matchCode: string; readonly readyAtMs: number; readonly standing: LogStanding }> {
-    const { logId, identity } = this.#o
+  async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation; readonly numbers: RecoveryNumbers }): Promise<{ readonly code: string; readonly readyAtMs: number; readonly standing: LogStanding }> {
+    const { logId, identity } = this.#o, wrapKeyHex = bytesToHex(identity.wrapPublicKey), code = recoveryCode(logId, identity.id, wrapKeyHex)
+    // Numbers a guardian has seen serve that request alone: is it still there?
+    const opened = await options.numbers.opened(), before = opened ? await this.standing() : null
+    if (before?.recovery != null) return { code, readyAtMs: before.recovery.readyAtMs, standing: before }
+    const commitments = await options.numbers.commitments(opened)
     const answered = await this.#settle(identity, () => [{
-      relation: 'recovery_request', wrapKeyHex: bytesToHex(identity.wrapPublicKey),
+      relation: 'recovery_request', wrapKeyHex, commitments,
       ...(options.label !== undefined ? { label: options.label } : {}),
       ...(options.attestation !== undefined ? { attestation: options.attestation } : {}),
     }], options.attestation?.issuedAtMs)
     const standing = answered ?? await this.standing(), { recovery } = standing
     if (recovery === null) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
-    return { matchCode: recoveryMatchCode(logId, identity.id), readyAtMs: recovery.readyAtMs, standing }
+    return { code, readyAtMs: recovery.readyAtMs, standing }
   }
 
   /**
-   * As a guardian (this identity; it need not be a member): open its share and reseal it to the requesting
-   * device (`LogStanding.guards` lists them). Compare `recoveryMatchCode(requestDeviceHex)` with the person
-   * first. Refused before the guardians' delay has passed.
+   * On the requesting device: the four digits for each guardian that has begun to answer. To be asked again while the
+   * request is shown: the guardian sees the number only once this device has heard of the answer and opened its own side.
    */
-  async approveRecovery(requestDeviceHex: string): Promise<void> {
+  async recoveryNumbers(numbers: RecoveryNumbers): Promise<readonly RecoveryNumber[]> {
+    const { identity } = this.#o, { recovery } = await this.standing()
+    if (recovery === null) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
+    const { shown, say } = await numbers.open(recovery)
+    if (say.length > 0) await this.#settle(identity, () => say.map(one => ({ relation: 'recovery_number', deviceHex: identity.id, ...one })))
+    return shown
+  }
+
+  async #guards(requestDeviceHex: string): Promise<{ readonly guards: StandingGuard; readonly request: StandingGuard['requests'][number]; readonly exchange: RecoveryAnswer }> {
     const { logId, identity } = this.#o, device = principalOf(requestDeviceHex), { guards } = await this.standing()
     if (guards === null) throw refused('AUTHORITY_RECOVERY_NOT_GUARDIAN')
     const request = guards.requests.find(r => r.principalHex === device)
     if (request === undefined) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
+    return { guards, request, exchange: answerRecoveryNumber({ logId, guardian: identity, guards, request }) }
+  }
+
+  /**
+   * As a guardian (this identity; it need not be a member), for the one request its person chose (`LogStanding.guards` lists
+   * them): the four digits to compare with those on the asking device, over a call or face to face. Null while that device has
+   * yet to open its side: ask again. `attempts` (topic `recoveryTopic`) is kept by the guardian, so that nobody gets a second guess.
+   */
+  async recoveryNumber(requestDeviceHex: string, attempts: NumberAttempts): Promise<{ readonly number: string; readonly compared: (same: boolean) => void } | null> {
+    const { request, exchange } = await this.#guards(requestDeviceHex), attempt = exchange.begin(attempts), valueHex = bytesToHex(attempt.answer.value)
+    if (request.number === null) {
+      await this.#settle(this.#o.identity, () => [{ relation: 'recovery_number', deviceHex: request.principalHex, guardianHex: this.#o.identity.id, valueHex }])
+      return null
+    }
+    if (request.number.openingHex === undefined) return null
+    return { number: exchange.numberOf(request.number.openingHex), compared: same => { attempts.compared(attempt, same) } }
+  }
+
+  /**
+   * As a guardian: open its share and reseal it to the requesting device. Only for a device whose person it has made sure of: they
+   * compared the number (`recoveryNumber`), or the guardian has its `code` from the device itself. Refused before the guardians'
+   * delay has passed; the number needn't be compared again then.
+   */
+  async approveRecovery(requestDeviceHex: string, by: { readonly attempts: NumberAttempts } | { readonly code: string }): Promise<void> {
+    const { logId, identity } = this.#o, { guards, request, exchange } = await this.#guards(requestDeviceHex), device = request.principalHex
+    if ('code' in by) {
+      if (by.code !== recoveryCode(logId, device, request.wrapKeyHex)) throw refused('RECOVERY_CODE_OTHER', 'the code is of another device')
+    } else {
+      const openingHex = request.number?.openingHex
+      if (openingHex === undefined || !by.attempts.foundSame({ commitment: hexToBytes(request.commitmentHex) })) throw refused('RECOVERY_NOT_COMPARED', 'nobody has compared the number of this request')
+      // The keys the share goes to are those the number stood for
+      exchange.numberOf(openingHex)
+    }
     const { keyringHex, shareIndex } = guards
     const share = await openRecoveryShare({ logId, keyringHex, shareIndex, sealed: guards.sealedShare, recipient: identity })
     try {

@@ -145,7 +145,7 @@ describe('guardian recovery (Layer 3)', () => {
               issuerHex: issuer.publicKeyHex, issuedAtMs: t, expiresAtMs: t + 60_000,
               signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: d.publicKeyHex, accountId: s.signIn, issuedAtMs: t, expiresAtMs: t + 60_000 }),
             }
-            const got = submit(d, [{ relation: 'recovery_request', wrapKeyHex: hex(d.wrapPublicKey), ...(attestation !== undefined ? { attestation } : {}) }])
+            const got = submit(d, [{ relation: 'recovery_request', commitments: Array.from({ length: 16 }, () => '11'.repeat(32)), wrapKeyHex: hex(d.wrapPublicKey), ...(attestation !== undefined ? { attestation } : {}) }])
             if (cfg === null) { expect(got).toBe('AUTHORITY_RECOVERY_NOT_SET'); break }
             // A recovered device holds the setter's account, so the log knows it as that account
             if (withAccount && s.signIn !== 'acct:owner' && !recovered.has(s.device)) { expect(got).toBe('AUTHORITY_RECOVERY_ACCOUNT'); break }

@@ -56,11 +56,12 @@ describe('a short number that two devices show', () => {
     for (const n of counts) expect(n).toBeGreaterThan(380)
   })
 
-  it('takes each message once, and none of another topic', () => {
-    const asker = new NumberAsker(TOPIC, KEY), answerer = new NumberAnswerer(TOPIC, HOME, asker), { opening } = asker.open(answerer.answer)
-    expect(() => asker.open(answerer.answer)).toThrow(/NUMBER_USED/u)
-    answerer.check(opening)
-    expect(() => answerer.check(opening)).toThrow(/NUMBER_USED/u)
+  it('takes one answer and no second one, also after the page was opened anew, and none of another topic', () => {
+    const asker = new NumberAsker(TOPIC, KEY), answerer = new NumberAnswerer(TOPIC, HOME, asker), { number } = asker.open(answerer.answer)
+    for (const one of [asker, new NumberAsker(TOPIC, KEY, asker.kept)]) {
+      expect(one.open(answerer.answer).number).toBe(number)
+      expect(() => one.open(new NumberAnswerer(TOPIC, HOME, asker).answer)).toThrow(/NUMBER_USED/u)
+    }
     const other = new NumberAsker('another', KEY), here = new NumberAnswerer(TOPIC, HOME, other)
     expect(() => here.check(other.open(here.answer).opening)).toThrow(/NUMBER_CHANGED/u)
   })
@@ -89,6 +90,20 @@ describe('one guess stays one guess', () => {
     expect(() => attempts.compared(first, true)).toThrow(/NUMBER_USED/u)
     attempts.compared(second, true)
     expect(attempts.history).toMatchObject({ broken: 0, mismatch: false })
+  })
+
+  it('takes a request up again with a secret of the device, as the same attempt, until its person has compared', () => {
+    let kept: NumberHistory | undefined
+    const secret = utf8('a secret of this device'), asker = new NumberAsker(TOPIC, KEY), now = () => new NumberAttempts(TOPIC, kept, h => { kept = h })
+    const first = now().answer(HOME, asker, secret), again = now(), second = again.answer(HOME, asker, secret)
+    expect([second.answer, again.history.broken]).toEqual([first.answer, 1])
+    expect(new NumberAnswerer(TOPIC, HOME, asker, utf8('that of another')).answer.value).not.toEqual(first.answer.value)
+    again.compared(second, true)
+    expect([now().foundSame(asker), now().answer(HOME, asker, secret).answer]).toEqual([true, first.answer])
+    // Not after two different numbers
+    const next = new NumberAsker(TOPIC, KEY), attempts = now()
+    attempts.compared(attempts.answer(HOME, next, secret), false)
+    for (const one of [asker, next]) expect(() => now().answer(HOME, one, secret)).toThrow(/NUMBER_LINK_ONLY/u)
   })
 
   it('answers no request twice', () => {

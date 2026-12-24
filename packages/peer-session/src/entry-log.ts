@@ -7,7 +7,7 @@
  * What an entry says is no business of this file: it checks that one belongs where it is, that its author's
  * signature holds, and opens it.
  */
-import { bytesToHex, equalBytes, hexToBytes, throwHostFault, type PrincipalId } from '@chronolog/canonical'
+import { concatBytes, utf8, bytesToHex, equalBytes, hexToBytes, throwHostFault, type PrincipalId } from '@chronolog/canonical'
 import { epochKeyCommitment, decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
   copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest, shownSigners,
@@ -179,7 +179,7 @@ function hiddenEntry({ head, copy }: { readonly head: EntryHead; readonly copy: 
 }
 
 /** What is in a sealing, or null where the key doesn't open it: then this copy is none, for every reader alike. */
-async function openSealing({ sealing }: SentEntry, id: Uint8Array, key: Uint8Array): Promise<Uint8Array | null> {
+export async function openSealing({ sealing }: Pick<SentEntry, 'sealing'>, id: Uint8Array, key: Uint8Array): Promise<Uint8Array | null> {
   try { return await decryptEpochPayload(key, sealing, id) } catch (err) { throwHostFault(err); return null }
 }
 
@@ -188,6 +188,9 @@ export async function sealFor(label: FactLabel, key: Uint8Array, contents: Uint8
   const { nonce, ciphertext } = await encryptEpochPayload(key, contents, id)
   return { group: groupOf(label), epoch: hexToBytes(epochKeyCommitment(key)), nonce, ciphertext }
 }
+
+/** What the request of the withdrawn entry `id` is sealed to, beside the key: it opens as nothing else. */
+export const requestOf = (id: Uint8Array): Uint8Array => concatBytes(utf8('chronolog/withdrawn-request/v1'), id)
 
 /** What is sealed in `bytes`, sealed under `newest`, for its author to sign: null if it is. `along`: the signatures that stay. */
 export async function sealAgain(label: FactLabel, bytes: Uint8Array, contents: Uint8Array, newest: { readonly epoch: string; readonly key: Uint8Array }): Promise<{ readonly sent: Omit<SentEntry, 'seal'>; readonly copy: Uint8Array; readonly along: readonly Uint8Array[] } | null> {

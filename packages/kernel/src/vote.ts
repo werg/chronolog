@@ -26,8 +26,18 @@ export const byStep = (q: VoteQuestion): boolean => q.from === 0
 /** The voter's first and only word on it: `entry` stands in the topic's history right after `after`. */
 export interface TopicPlace extends VoteQuestion {
   readonly topic: string
-  /** By its id, not by its copy: whoever votes has opened it, and all good copies are the same inside. */
+  /** By its id, not by its copy: whoever votes has opened it, and all good copies are the same inside. `NEXT_CLOSING`: nothing before that. */
   readonly entry: Uint8Array
+}
+
+/** The `number`-th settlement of a stretch of voters, from 0, and the places on which no more than half of its votes agree, ascending by topic. */
+export interface Settles { readonly number: number; readonly places: readonly SettledPlace[] }
+/** What a settlement says of a place that voters named different things for. */
+export interface SettledPlace {
+  readonly topic: string
+  readonly after: Uint8Array
+  /** An entry's id, or `NEXT_CLOSING`. */
+  readonly answer: Uint8Array
 }
 
 /** Everything dated after `afterMs` and up to `throughMs`. */
@@ -39,14 +49,16 @@ export type AgreementStep = VoteQuestion & {
   readonly try: number
 } & ({
   readonly step: 'propose'
-  /** An entry's id, or the digest of a closing (`closingDigest`). */
+  /** The digest of a closing (`closingDigest`) or of a settlement (`settlementDigest`), or a step's hash. */
   readonly answer: Uint8Array
   /** The earlier try whose prevotes back this answer. */
   readonly backed: number | null
   /** The first votes it rests on, one of each voter. For a closing they say what is in it. None `byStep`. */
   readonly votes: readonly Uint8Array[]
-  /** What the closing is about; `null` in a topic's history. */
+  /** What the closing is about, where a domain is closed by windows. */
   readonly span: ClosingSpan | null
+  /** What a settlement says, where voters name what comes next in each topic. */
+  readonly settles?: Settles
 } | {
   readonly step: 'prevote' | 'precommit'
   /** `null`: none in this try. It never says that nothing comes there. */
@@ -86,11 +98,22 @@ export interface Vote {
 }
 
 export const MAX_SEEN = 16
-const PLACE = entryUse('place'), CLOSING = entryUse('closing')
+const PLACE = entryUse('place'), CLOSING = entryUse('closing'), SETTLED = entryUse('settled')
 /** What stands for an empty history. */
 export const HISTORY_START: Uint8Array = new Uint8Array(32)
 /** What stands for a history that `entry` went on from `after`. */
 export const historyAfter = (after: Uint8Array, entry: Uint8Array): Uint8Array => hashPair(PLACE, after, entry)
+/**
+ * What stands for the history of any topic that is closed through `throughMs`. The time says it all: everybody who
+ * has a topic closed through a time has the same history of it. So who starts at a closing knows it for every topic.
+ */
+export const historyClosed = (throughMs: number): Uint8Array => historyAfter(HISTORY_START, blake3Sync(encodeKernelCbor(['closed', throughMs])))
+/** A word on a place, instead of an entry: the closing that comes next there by the domain's calendar. */
+export const NEXT_CLOSING: Uint8Array = new Uint8Array(32)
+/** The digest of a settlement: which votes it goes by, one of each voter, and what it says where they differ. */
+export const settlementDigest = (votes: readonly Uint8Array[], settles: Settles): Uint8Array =>
+  hashPair(SETTLED, blake3Sync(encodeKernelCbor([...votes])), blake3Sync(encodeKernelCbor(settlesValue(settles))))
+const settlesValue = ({ number, places }: Settles) => [number, places.map(p => [p.topic, p.after, p.answer])]
 /** The digest of a closing from what it says: which time it is about, how many copies are in and their root (`HISTORY_START` for none). */
 export const overClosing = ({ afterMs, throughMs }: ClosingSpan, count: number, root: Uint8Array): Uint8Array => hashPair(CLOSING, blake3Sync(encodeKernelCbor([afterMs, throughMs, count])), root)
 /** A closing: of everything of a domain dated in `span` these copies are in, ascending, and all others are out. */
@@ -131,7 +154,7 @@ export function voteParts(vote: Partial<Vote>): EntryPart[] {
     ...seen.length === 0 ? [] : [['seen', [...seen].sort(compareBytes)] as EntryPart],
     ...[...places].sort(compareQuestions).map((p, n): EntryPart => [`place/${n}`, p.topic, p.after, p.from, p.entry]),
     ...[...agreements].sort(compareSteps).map((a, n): EntryPart => [`agree/${n}`, a.topic, a.after, a.from, a.try, a.step, a.answer,
-      ...a.step === 'propose' ? [a.backed, [...a.votes].sort(compareBytes), a.span?.afterMs ?? null, a.span?.throughMs ?? null] : []]),
+      ...a.step === 'propose' ? [a.backed, [...a.votes].sort(compareBytes), a.settles !== undefined ? settlesValue(a.settles) : a.span === null ? null : [a.span.afterMs, a.span.throughMs]] : []]),
   ]
 }
 
@@ -142,14 +165,30 @@ function readQuestion([topic, after, from]: readonly unknown[], under: StepName,
   return (onSteps || (topic === null && !sameStep(under, NO_STEP))) && bytesToHex(after) === under.hash ? question : null
 }
 function readStep(values: readonly unknown[], under: StepName, ofAuthority: boolean): AgreementStep | null {
-  const question = readQuestion(values, under, ofAuthority), [, , , number, step, answer, backed, votes, afterMs, throughMs] = values
-  if (question === null || !isCount(number)) return null
+  const question = readQuestion(values, under, ofAuthority), [, , , number, step, answer, backed, votes, about] = values
+  // On one topic voters give their word (`place/n`). What that leaves open they settle for many topics at once
+  if (question === null || !isCount(number) || (question.topic !== null && !byStep(question))) return null
   const at = { ...question, try: number }
   if (step === 'prevote' || step === 'precommit') return values.length === 6 && (answer === null || isDigest(answer)) ? { ...at, step, answer } : null
-  if (step !== 'propose' || values.length !== 10 || !isDigest(answer) || !isDigests(votes) || (votes.length === 0) !== byStep(question)) return null
+  if (step !== 'propose' || values.length !== 9 || !isDigest(answer) || !isDigests(votes) || (votes.length === 0) !== byStep(question)) return null
   if (backed !== null && !(isCount(backed) && backed < number)) return null
-  if (question.topic !== null) return afterMs === null && throughMs === null ? { ...at, step, answer, backed, votes, span: null } : null
-  return isCount(afterMs) && isCount(throughMs) && afterMs <= throughMs ? { ...at, step, answer, backed, votes, span: { afterMs, throughMs } } : null
+  const says = { ...at, step, answer, backed, votes, span: null } as const
+  if (question.topic !== null) return about === null ? says : null
+  if (!Array.isArray(about) || about.length !== 2) return null
+  const [first, second] = about as readonly unknown[]
+  if (!isCount(first)) return null
+  if (!Array.isArray(second)) return isCount(second) && first <= second ? { ...says, span: { afterMs: first, throughMs: second } } : null
+  const places = readSettled(second), settles = places === null ? null : { number: first, places }
+  return settles !== null && !byStep(question) && compareBytes(settlementDigest(votes, settles), answer) === 0 ? { ...says, settles } : null
+}
+function readSettled(values: readonly unknown[]): readonly SettledPlace[] | null {
+  const places: SettledPlace[] = []
+  for (const value of values) {
+    const [topic, after, answer] = Array.isArray(value) ? value as readonly unknown[] : []
+    if (!Array.isArray(value) || value.length !== 3 || typeof topic !== 'string' || topic.length === 0 || !isDigest(after) || !isDigest(answer)) return null
+    places.push({ topic, after, answer })
+  }
+  return ascending(places, (a, b) => compareBytes(utf8(a.topic), utf8(b.topic))) ? places : null
 }
 
 /** A part shown alone can't tell that `under` is missing, so a vote from before the first step says so. Null where it is missing or malformed. */

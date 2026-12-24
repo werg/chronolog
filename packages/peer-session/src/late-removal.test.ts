@@ -2,11 +2,11 @@
  * Somebody is removed by a device that is out of reach. The removal is an entry like any other: written there, passed on
  * later, final by votes. Where it comes too late it is never undone silently: the device writes it again, with a new key.
  */
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { createAuthorityEntry, AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { assertionOf, createAuthorityEntry, AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, type LogServiceApi } from './log-session.js'
@@ -264,5 +264,62 @@ describe('a removal by a device that is out of reach', () => {
     await p.go(MINUTE, 6)
     expect(p.registers('ann').groups.get(GROUP)!.currentEpoch).not.toBe(epoch)
     p.keyed()
+  }, 60_000)
+})
+
+describe('somebody is let in, had the key, and the log refused it', () => {
+  /** Ann, out of reach, lets a stranger in; the others close that time without it. */
+  const admitted = async (p: Awaited<ReturnType<typeof page>>) => {
+    const stranger = createLogIdentity()
+    p.off.add('ann')
+    await p.apps.ann.admitMember({ principalHex: stranger.id, role: 'writer', wrapKeyHex: bytesToHex(stranger.wrapPublicKey) })
+    return stranger
+  }
+
+  it('a key given out with their admission still open names them, and any writer starts the next: ann, who gave it, never comes back', async () => {
+    const p = await page(), stranger = await admitted(p)
+    await p.go(HOUR, 8)
+    await p.apps.ann.removeDevice(p.who.gone.id)
+    const theirs = p.registers('ann').groups.get(GROUP)!.currentEpoch
+    // The service gets the removal, and nobody else holds what let the stranger in
+    const removal = p.apps.ann.session.heldEntries(AUTHORITY_DOMAIN)!.find(({ said }) => said.says.some(say => assertionOf(say)?.relation === 'revoke_device'))!
+    expect(removal.said.says.map(assertionOf).find(say => say?.relation === 'group_epoch')).toMatchObject({ epoch: theirs, pending: [stranger.id] })
+    expect(await handIn(p.host, p.apps.ann.logId, { domain: AUTHORITY_DOMAIN, entry: removal.entry, keys: removal.keys })).toMatchObject({ ok: true })
+    await p.apps.ann.close()
+    const names = ['ben', 'cat', 'writer'] as const
+    await p.go(MINUTE, 6); await p.go(2 * SLACK, 8)
+    for (const n of names) {
+      const { devices, revoked, groups, staleGroups } = p.registers(n), g = groups.get(GROUP)!
+      expect([devices.has(stranger.id), revoked.has(p.who.gone.id), g.epochs.has(theirs), g.currentEpoch === theirs, g.epochs.size, staleGroups.has(GROUP)], n).toEqual([false, true, true, false, 3, false])
+    }
+    p.keyed(['gone'], names)
+  }, 60_000)
+
+  it('without a new key at the time, whoever saw them let in and hands out keys starts one', async () => {
+    const p = await page()
+    await p.apps.ben.grant({ subject: p.who.writer.id, role: 'courier' })
+    await p.go(2 * SLACK, 8)
+    p.off.add('writer')
+    const stranger = await admitted(p), first = p.registers('ben').groups.get(GROUP)!.currentEpoch
+    await p.link('ann', 'writer')
+    expect(p.registers('writer').devices.has(stranger.id)).toBe(true)
+    await p.apps.ann.close(); await p.apps.writer.close()
+    await p.apps.ben.setDisplayName('Ben')
+    await p.go(HOUR, 8)
+    p.off.delete('writer')
+    // It knows it over a restart
+    await p.open('writer')
+    const names = ['ben', 'cat', 'writer'] as const
+    await p.go(MINUTE, 6); await p.go(2 * SLACK, 8)
+    for (const n of names) expect([p.registers(n).devices.has(stranger.id), p.registers(n).groups.get(GROUP)!.epochs.size], n).toEqual([false, 2])
+    expect(p.registers('ben').groups.get(GROUP)!.currentEpoch).not.toBe(first)
+    p.keyed([], names)
+  }, 60_000)
+
+  it('costs nothing where the admission becomes final', async () => {
+    const p = await page(), ben = createLogIdentity()
+    await p.apps.ann.admitMember({ principalHex: ben.id, role: 'writer', wrapKeyHex: bytesToHex(ben.wrapPublicKey) })
+    await p.go(2 * SLACK, 8)
+    for (const n of p.staying) expect(p.registers(n).groups.get(GROUP)!.epochs.size, n).toBe(1)
   }, 60_000)
 })

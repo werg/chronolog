@@ -69,7 +69,7 @@ function ledger(app: LogApplicationSession, store = new MemoryBytesStore()) {
 describe('effects on the page log', () => {
   it('releases a request\'s effect once its release is final, and delivers it exactly once', async () => {
     const { app, writer, open } = await setup()
-    await app.write('payments', 'pay', { amount: 5, to: 'bob' }, { operationId: 'pay-1' })
+    await app.write('payments', 'pay', { amount: 5, to: 'bob' }, { once: { name: 'pay-1', ends: null } })
     const [intention] = await intentions(app)
     const effects = app.effects()
     const request = { effectId: intention!.id, payloadDigest: effectPayloadDigest(intention!.payload), destination: 'ledger' }
@@ -91,9 +91,9 @@ describe('effects on the page log', () => {
     const refused = await other.effects().request({ ...request, destination: 'ledger' })
     expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'effect_capability_required: administrator' })
 
-    // A retried request (signed again under the same command id) names the same effect
-    const retried = await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, request: { id: 'pay-1' } })
-    expect(retried.provisionalOutcome?.status).toBe('accepted')
+    // A payment asked for again, on this device or another of the same person, counts once and has one effect
+    const again = await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, request: app.session.requestNamed('pay-1', null) })
+    expect(again.provisionalOutcome).toMatchObject({ status: 'rejected', reason: expect.stringMatching(/^operation:counted:/u) as string })
     expect(await intentions(app)).toHaveLength(1)
     await (await effects.request(request, { operationId: 'release-2' })).finalized()
     const page = await effects.releases()

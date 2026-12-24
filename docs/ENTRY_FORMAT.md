@@ -211,26 +211,37 @@ counts. All others are refused with `operation:counted` and the id of that one, 
 
 - **The person** is the account that the key belongs to at the entry's date, or the key itself where it has none.
 - **Refused by its date:** an end earlier than the entry's date (`operation:over`), or more than 32 days after it (`operation:too_far`).
-- **Signed anew,** a late entry keeps id and end. If the new date is past the end, it isn't written again, and the person is told that it has ended.
+- **Signed anew,** a late entry keeps id and end. If the new date is past the end, it is refused with `operation:over`, and the person is told so.
+- **In an application** it is `submit({ …, once: { name, ends } })`: the device works out the id from the name.
 - **The mark** is that of a row which can be taken once: `K(once)` over `BLAKE3(CBOR([taker, [log, domain], map])) ‖ place`. `map` is the path of the map
   that the row stands in, `place` where the state tree keeps the row's own key (`STATE_TREE.md` §1). For a request `taker` is the person, log and domain
   are its own, `map` is `["request", ends]` and the key is the request's id. For a row of another log ([Going by another log](SHOWN.md)) `taker` is where
   the state of whoever takes it lies. What stands in the row isn't in the mark, since a private state is written anew under each new key of its group.
-- The mark has the id of the entry that counts beside it. It stands under the domain's root, or two devices could judge the next entry differently. It
-  goes once nothing dated up to the end can come in any more.
+- **It stands at `["once", day, "<log>/<domain>", mark]`** under the domain's root, or two devices could judge the next entry differently. `day` is the end in
+  whole days since 1970, or `ever` without an end, and the value is the id of the entry that counts. A day goes with all its marks, once nothing dated on it
+  or before can come in any more. A device that opened the state asks for a single mark when an entry needs it, however many there are.
 - **In a domain that settles its topics singly** the mark is one more topic which the entry writes, called `once/<log>/<domain>/<mark>`: it has a place there,
   and an entry with the same mark comes after it. Otherwise nobody could say which of two entries on different topics was first.
 
 **Withdrawn.** If the entry that counted is withdrawn, its mark has to stay, or a second try that everybody saw refused would come to life. But a new
 device never gets the withdrawn contents. So a withdrawal has two forms:
 
-- **With the request shown:** the entry's head and its part `request`, with salt, place and way as any shown part. Where the entry's domain is private it is sealed for the
-  entry's group, also if the domain of the authority is public: otherwise anybody could test guesses at the name. That says that it counted. *An entry withdrawn like this stands at its own place and writes nothing but its mark, and only if no earlier entry has
-  set it.* So a device with the contents and one without come to the same state, also when an older entry with the same request arrives later.
-  The author's device adds it by itself where an entry with an end counted.
+- **With the request shown:** the entry's head and its part `request`, with salt, place and way as any shown part, and the note `credential` where a guest
+  signed in with it, since that says who the person is. In the statement: `requests: [[entry, [head, [[part, salt, place, way], …]]]]`, by entry, with the pair as
+  bytes. Where the entry's domain is private it is sealed for the entry's group, also if the domain of the authority is public: otherwise anybody could test
+  guesses at the name. That says that it counted. *An entry withdrawn like this stands at its own place and writes nothing but its mark, and only if no earlier
+  entry has set it.* So a device with the contents and one without come to the same state, also when an older entry with the same request arrives later.
+  Whoever withdraws an entry that counted once shows it, by itself, if their device holds the entry.
 - **By the id alone:** the entry is out and its request is free. That is right for everything without an end, for refused entries, and for those that nobody
   can open any more.
+- **Sealed** it is `[group, epoch, nonce, ciphertext]` as for an entry, bound to `"chronolog/withdrawn-request/v1" ‖ id`. Whoever reads the domain and lacks that
+  key waits for it, as for an entry.
 - **A shown part that doesn't lead to the entry's id, or has no end, makes the withdrawal invalid.** So nobody can block a request that isn't the entry's own.
+  Of a sealed one only the members can tell. For them it counts as the entry withdrawn by its id alone, for all of them alike.
+- The first withdrawal of an entry counts, with what it shows.
+- **Of a private entry it names the sealings** that whoever withdraws it knows: `sealings: [[entry, [digest of a sealing, …]], …]`, 1 to 16 each. Votes list copies, and a device that
+  never gets the entry can't tell from its id whose a listed copy is (`K(sent)` over both, §3). It would wait for that copy, and nothing in the domain would become final for it.
+- An entry that this log took over from another is withdrawn by its id alone: its request is the other log's.
 - Whoever leaves out the request of an entry that counted lets in another try, which the person could make under a new id as well. Whoever shows
   that of a refused one blocks further tries, which they could withdraw as well. So a lie gains them nothing, and a new device couldn't check it.
 - The id of a request is what remains to be read after withdrawing. Members can test guesses at its name, as above.
@@ -328,6 +339,8 @@ content = [ part, salt, place, way ]                            as any shown par
   left out. Each entry by which somebody loses the right to read the group makes it `SHA-256(cbor([left, id, who]))`: the hash before it, the entry's id,
   and the key ids of those who left with it, sorted. All of it is text, hashes and ids as hex. The key only counts as fresh if the epoch names the hash as
   it stands just before its own entry. Otherwise somebody who had left may have the key, and the group waits for another epoch.
+- **And it says who got the key with their admission still open** (`pending` in `group_epoch`): the ids of their keys, sorted, left out where there is nobody.
+  If the log refuses one of these admissions, that one may not read the group where the epoch stands in the order, and the group waits for another epoch too.
 - **Somebody outside** can be shown a part without the group's key, since the id covers the parts in clear. They get 32 bytes more, the digest of the
   sealing.
 - **A hidden author:** the entry outside is signed by the pseudonym, has `at: null`, and its only sealed part is `entry`, the real one. The log goes by
@@ -442,7 +455,7 @@ together with others, so that a shown one stays small.
 | `root` = F, A, R, P | The domain's root R at the cut F, under the authority as of A. P is the hash of what the signer made of that state for who waits for it (a picture of the page, as it is stored), or `null`. With F = `null` an early one, see below; it has no P |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
 | `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
-| `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal four more values: `backed`, votes, S, T |
+| `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, and what it is about |
 
 **A vote with a wrong value in one of these parts says nothing at all, but keeps its place in the chain.** The same goes for one without `under`, and one
 with none of them.
@@ -551,17 +564,23 @@ entry_before`, zeros at the start, with the closing's digest in place of the ent
 everything before it, which the last entry's id alone wouldn't say. `from` is the time in ms since when the set of voters counts, that is the start of its
 segment. Votes are only compared within one segment, and only those who are voters in it answer.
 
-- **With `null` for the topic** it's about the domain's own history, which goes on by closings. A closing is about everything dated after a time S and up to a
+- **With `null` for the topic** it's about the domain's own history. Where a domain is closed by windows, that goes on by closings. A closing is about everything dated after a time S and up to a
   time T. It says which copies are in, and all others are out. It never goes beyond its segment, S is no earlier than the T of the closing before it, and
   `after` is zeros at the start of each segment.
 - **S is where the domain was final already** for whoever proposed it, by votes alone or by the closing before. Whoever votes for it is final up to there too.
   So a device that starts from a checkpoint can check every later closing without the entries before its cut.
 - **A closing's digest** is `K(closing)` over `BLAKE3(CBOR([S, T, count])) ‖ root`. The root is over the copies that are in, ascending, in the tree for entries
   signed together (section 3), and zeros if there are none. So one entry can be shown to be in without the others.
+- **Where voters name what comes next in each topic,** the domain's own history goes on by settlements instead, one chain for each segment, with zeros before the first. A settlement says what comes next wherever its votes
+  differ. Its digest is `K(settled)` over `BLAKE3(CBOR(votes)) ‖ BLAKE3(CBOR([number, [[topic, after, answer], …]]))`: the votes it goes by, how many settlements came before it in this segment, and
+  the places on which no more than half of these votes agree, ascending by topic. What more than half of them name there comes next without being listed, so the votes named say it.
+- **Each topic closes by a calendar** in such a domain, and `after` of a topic that is closed through T is `historyAfter(zeros, BLAKE3(CBOR(["closed", T])))`, whatever came before. So
+  who starts at a closing knows it for every topic, also for those it has never heard of.
 - **Two different signed answers of one voter to one question prove a lie,** wherever they stand in its chain, just as two votes after the same one do. In an
   agreement that means the same question, try and step of the agreement.
 
-**`place/n`, the voter's first and only word on a question:** `entry` comes there. In the order of topic, `after` and `from`, and never the same three twice.
+**`place/n`, the voter's first and only word on what comes next in a topic:** `entry`, or with zeros instead of it the closing that comes next there by the calendar. In the order of topic, `after` and `from`, and never the same three twice.
+`closed` = T says the same of every topic at once in which the voter has named nothing: no entry comes there up to T. A word given earlier stays, and one given later for the same place counts for nothing.
 
 - **`entry`, and so `after`, go by the id and not by the copy,** unlike the other lists. A validator has opened the entry before it votes here, since the
   topics come from what is inside, and all good copies have the same inside. By copies the votes would split when the group's key changes. Of a hidden
@@ -578,19 +597,20 @@ segment. Votes are only compared within one segment, and only those who are vote
   place before the program has run. They are the ones it names, or the one its command goes to. If the program then changes another one, the entry is refused,
   and keeps its places in those it did name. In every other domain the topics its program changed count as well: the order there comes from the domain.
 
-**`agree/n`:** when the first votes leave a question open, the same voters agree on it with Malachite (`docs/CONSENSUS_ENGINES.md`). Its messages are these
-parts and nothing of their own kind. In the order of topic (`null` first), `after`, `from`, try and step, and never the same five twice.
+**`agree/n`:** what the first votes leave open the same voters settle with Malachite, a closing or many topics at once (`docs/CONSENSUS_ENGINES.md`). Its messages are these
+parts and nothing of their own kind. The topic is `null`, or `steps` in the authority, where several parties settle the log's next step. In the order of topic (`null` first), `after`, `from`, try and step, and never the same five twice.
 
-- **try** counts from 0. **step** is `propose`, `prevote` or `precommit`, and they stand in this order. **answer** is an entry's id, or a closing's digest. In
+- **try** counts from 0. **step** is `propose`, `prevote` or `precommit`, and they stand in this order. **answer** is the digest of a closing or of a settlement, or a step's hash. In
   the last two steps it can also be `null`: none in this try. It never says that nothing comes there.
 - **A proposal** also has `backed`, the earlier try whose prevotes back the answer, or `null`; the first votes it rests on, by their ids, ascending, each once
-  and at least one (none where `from` is 0, see `under`); and for a closing S and T, S no later than T, otherwise `null` twice.
+  and at least one (none where `from` is 0, see `under`); and what it is about: `[S, T]` for a closing, S no later than T, `[number, [[topic, after, answer], …]]` for a settlement, whose digest the answer has to be, and `null` for a step.
 - **Everybody judges a proposal by the votes it names,** never by what other votes they hold. Whoever lacks one of these fetches it. If more than half of
   them name one entry, all come to the same answer. Otherwise each also goes by its own clock, on which of the entries are dated too far ahead, so one try can
   end without an answer. A later one brings it, and never two. Which votes it has to name and which answer they allow is a rule for counting. A voter who sent two different first votes still counts once,
   with the one that is named: whoever proposes may know only that one, and one liar could otherwise stop every proposal.
 - **For a closing** a named vote speaks for its voter's chain up to it, and the closing follows from the named votes, S and T. So a list never travels, and
   whoever comes later checks one against the digest.
+- **For a settlement** every place listed has to follow from the words that the named votes' chains hold up to them. It may leave out places that could be settled: the next one has them.
 - **What was agreed** is shown by the precommits of one try. Whoever reads them needs neither the engine nor the other steps.
 
 **`seen`** says only "I had these votes". It lists nothing, unlike `also`, and changes nothing about a listing or a place. A named vote stands for every
@@ -640,13 +660,15 @@ enters it in the authority first.
 | `signers_ask` | `changes`, `step` { `number`, `hash` } |
 | `signers_say` | `ask`, `word`, `step` |
 | `refresh` | `people`. The first one also says that other logs go by this one |
+| `present` | `from`, `came`, `gone` (two sets of key ids) |
+| `opens` | `from`, `number` (32 bytes) |
 | `seat_secret` | `changing`, `lasting?` |
 | `new_seat` | `who` |
-| `withdraw`, `hide` | `domain`, `entries`; `hide` also `height` |
+| `withdraw`, `hide` | `domain`, `entries`; `withdraw` may have `sealings` and `requests` (§3), `hide` has `height` |
 | `invite` | `key` (whole), `role`, `uses`, `until`, `account?` (a hash) |
 | `revoke_invite` | `invite` |
 | `redeem` | `invite`, `signature` |
-| `group_epoch` | `group`, `epoch` (a hash), `pseudonyms`, `left?` (a hash), `number?` (at least 2) |
+| `group_epoch` | `group`, `epoch` (a hash), `pseudonyms`, `left?` (a hash), `pending?` (key ids), `number?` (at least 2) |
 | `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
 | `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` } |
@@ -664,7 +686,8 @@ enters it in the authority first.
 | `approve_join` | `key`, `role?` |
 | `propose` | `nonce`, `until`, `statements` |
 | `endorse`, `withdraw_proposal` | `proposal` |
-| `recovery_request` | `wrapKey`, `label?`, `attestation?` |
+| `recovery_request` | `wrapKey`, `commitments` (16), `label?`, `attestation?` |
+| `recovery_number` | `device`, `guardian`, `value` |
 | `recovery_share` | `key`, `share` |
 | `display_name` | `name?` (*none*: unset) |
 | `domain_finality` | `domain`, `verifier` |
