@@ -9,7 +9,7 @@ import { firstListsHash, goesOver, isListSettings, isSignerKey, isSignerList, is
 import { bytesToHex, equalBytes, hexToBytes, HostFaultError, NO_STEP, sameStep, type Path, type StepName } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, keysBeside, onceMark, readHeadAndSeal, readShown, sealValues, shownGenesisValue, type EntryPart, type Given, type HeldRoot, type KeyOf, type ShownPart, type ShownRows, type SourceOf, type TakenRow, type WholeKey } from '@chronolog/kernel'
 import { checkAll, type Answer } from './check.js'
-import { checkRoot, PathError, rootsList, walkSteps, type LogSigners, type ShownEntry, type ShownStep } from './path-check.js'
+import { checkRoot, PathError, rootsList, walkSteps, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
 // What a domain keeps of a source
 

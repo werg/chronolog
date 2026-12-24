@@ -157,6 +157,9 @@
       "@chronolog/state-tree/path-check": [
         "./packages/state-tree/src/path-check.ts"
       ],
+      "@chronolog/state-tree/signers": [
+        "./packages/state-tree/src/signers.ts"
+      ],
       "@chronolog/authority": [
         "./packages/authority/src/index.ts"
       ],

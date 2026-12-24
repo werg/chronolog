@@ -180,20 +180,26 @@ describe('the votes of one key', () => {
     })
     await votes.vote(() => lists(1))
     heard = new Promise(done => { wake = done })
-    clock.t = 4_000
+    clock.t = 4_500
     let said = 0
     const next = votes.vote(at => { said = at; return lists(2) })
     await new Promise(r => setTimeout(r, 20))
     expect([said, waiting.length]).toEqual([0, 0])
     wake()
     await new Promise(r => setTimeout(r, 20))
-    expect([said, waiting.map(w => w.ms)]).toEqual([0, [1_001]])
+    expect([said, waiting.map(w => w.ms)]).toEqual([0, [501]])
     clock.t = 5_001
     waiting[0]!.run()
     expect((await next)!.atMs).toBe(5_001)
     expect(log.chain()).toHaveLength(2)
-    // Closing ends a wait
+    // One that is far behind holds nobody up, and one that stands still not for long
     clock.t = 0
+    expect(await votes.vote(() => lists(3))).toBeNull()
+    clock.t = 5_001
+    const still = votes.vote(() => lists(3))
+    for (let i = 1; i < 4; i++) { await new Promise(r => setTimeout(r, 20)); waiting[i]!.run() }
+    expect(await still).toBeNull()
+    // Closing ends a wait
     const never = votes.vote(() => lists(3))
     await new Promise(r => setTimeout(r, 20))
     await Promise.all([expect(never).rejects.toThrow('OWN_VOTES_CLOSED'), votes.close()])
@@ -204,7 +210,7 @@ describe('the votes of one key', () => {
     const votes = await start(log, store, { create: true, clock: { now: () => clock.t, after: (_, run) => { waiting.push(run); return () => {} } } })
     await votes.vote(() => lists(1))
     const other = await start(log, await copied(store))
-    clock.t = 4_000
+    clock.t = 4_500
     const next = votes.vote(() => lists(2)), refused = expect(next).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
     await new Promise(r => setTimeout(r, 20))
     expect(waiting).toHaveLength(1)

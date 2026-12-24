@@ -1007,7 +1007,7 @@ need the hold rule, and the rest is local.
 | `refusalOf(factId)` | Why a fact was refused, including `{ code: 'late' }` |
 | `unfinalFacts(domain)`, `holdsFacts(domain)` | How many held facts are neither final nor refused; whether any is held |
 | `readEvidence(domain)` | What a read of the domain rests on now ([read evidence](#read-evidence)) |
-| `peerItems`, `peerFacts`, `peerVoteItems`, `peerVotes`, `ingestPeerVotes`, `onVotes`, `onEvidence` | What the peer fabric reconciles and pushes (facts and votes) |
+| `peerItems`, `peerEntries`, `ingestPeerEntries`, `peerVoteItems`, `peerVotes`, `ingestPeerVotes`, `onVotes`, `onEvidence` | What the peer fabric reconciles and pushes (entries and votes) |
 
 ### LogApplicationSession
 

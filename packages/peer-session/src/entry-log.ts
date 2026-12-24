@@ -282,6 +282,8 @@ export interface EntryLogHost {
   coming(domain: string, rows: readonly StoredLogEntry[], checks: readonly SignatureCheck[]): Promise<void>
   /** Its signatures hold and it can be read: `leave` it because this device has or wants none of it, `refuse` it, or `later`, when this device can judge it. */
   judge(domain: string, entry: LogEntry, epoch: number | null, source: EntrySource): Promise<Verdict>
+  /** Before an entry is held, wherever it came from: whatever a fold of it needs is loaded (`LogSession.#readyFor`). */
+  ready(entries: readonly LogEntry[]): Promise<void>
   /** A copy is held now. `isNew`: its entry can be read and wasn't here in any copy. */
   held(domain: string, row: KeptEntry, entry: LogEntry | null, isNew: boolean): void
   /** Somebody gave one that is here already. */
@@ -504,6 +506,7 @@ export class EntryLogs {
           if (verdict === 'later' || verdict === 'too old') { this.#wait({ ...row, ...unsent, ...contents, unchecked: true }, source, options.from, verdict === 'too old' ? entry.head.at! : undefined); continue }
           if (verdict === 'leave') { if (waited) this.#leave(row); accepted.push(copy); continue }
         }
+        if (entry !== null) await this.#host.ready([entry])
         this.#waiting.delete(copy)
         accepted.push(copy)
         // It may have come twice while it was opened
@@ -613,6 +616,7 @@ export class EntryLogs {
         const verdict = await this.#host.judge(domain, opened.entry, 'sealing' in outer.entry ? outer.entry.sealing.epoch : null, 'service')
         if (verdict === 'later' || verdict === 'too old') { this.#unread.set(copy, of); continue }
         if (verdict !== 'take') { held.delete(copy); this.#leave(one.row); continue }
+        await this.#host.ready([opened.entry])
         if (opened.keys !== undefined) this.#host.learn(opened.keys.map(key => hexToBytes(idOfKey(key)!)), keysBeside(opened.keys), false)
         const row = { ...one.row, ...opened.contents === undefined ? {} : { contents: opened.contents } }
         this.hold(domain, row, opened.entry)

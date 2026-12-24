@@ -20,7 +20,6 @@ import {
   generateEpochKey,
   groupEpoch,
   publishExportedView,
-  restoreLog,
   rotateGroupEpoch,
   sealGroupLockbox,
   type DomainLogGenesis,
@@ -30,6 +29,7 @@ import {
   type RestoreStep,
   type StoredLogEntry,
 } from './log-session.js'
+import { restoreLog } from './log-session-recovery.js'
 import { follows, votesBy } from './votes.fixture.js'
 import { keptLockbox } from './log-testing.js'
 

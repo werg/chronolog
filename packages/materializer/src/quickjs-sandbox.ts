@@ -62,14 +62,11 @@ import {
   FuelExhaustedError,
   FuelMeter,
   type FuelRecording,
-  ReducerStuckError,
   UNMETERED_FUEL,
   HOST_CALL_FUEL,
   hostBytesFuel,
-  isHostStackOverflow,
-  WASM_BUILTIN_ID,
-  WasmSandbox,
-} from './wasm-sandbox.js'
+} from './fuel.js'
+import type { WasmSandbox } from './wasm-sandbox.js'
 import type { ComputePriority, CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
 import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
@@ -81,7 +78,7 @@ import { moduleBuiltins } from './builtin-need.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
-import { HostFaultError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { HostFaultError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError, isHostStackOverflow, ReducerStuckError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
@@ -193,7 +190,7 @@ function collectGarbage(runtime: QuickJSRuntime, ctx: QuickJSContext, limit: num
 }
 /** Fuel per ML-DSA-65 verification (P-256 costs twice this), on top of the per-call/byte cost. */
 export const SIGNATURE_VERIFY_FUEL = 20
-export { WASM_BUILTIN_ID }
+export const WASM_BUILTIN_ID = 'wasm@1'
 
 /** Demand-page faults on nodes already loaded once in the same invocation (cache thrash) before it gives up. */
 const MAX_REPEAT_FAULTS = 256
@@ -929,7 +926,8 @@ export class QuickJsSandbox {
   readonly #nestedQueryMemo = new Map<string, { readonly value: JsonValue; readonly charges: FuelRecording }>()
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
-  readonly #wasmSandbox: WasmSandbox
+  /** Runs the WebAssembly of programs. Few have any, so its code comes with the first call that does. */
+  #wasmSandbox: WasmSandbox | null = null
   readonly #jetRegistry: JetRegistry | undefined
   readonly #auditMode: boolean
   /** Each running top-level invocation's machine calls, across its attempts (`MachineCallLog`). */
@@ -955,10 +953,6 @@ export class QuickJsSandbox {
     this.#nestedMemo = options.nestedQueryMemo !== false
     this.#jetRegistry = options.jetRegistry
     this.#auditMode = options.auditMode === true
-    this.#wasmSandbox = new WasmSandbox({
-      ...(options.jetRegistry !== undefined ? { jetRegistry: options.jetRegistry } : {}),
-      ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
-    })
   }
 
   readonly #vmImages: boolean
@@ -1074,8 +1068,18 @@ export class QuickJsSandbox {
     return true
   }
 
-  get wasmSandbox(): WasmSandbox {
+  /** Null until a program had some to run. */
+  get wasmSandbox(): WasmSandbox | null {
     return this.#wasmSandbox
+  }
+
+  /** Where it isn't here yet, the call waits for it and runs again, as for a module that has to be compiled. */
+  #wasm(): WasmSandbox {
+    if (this.#wasmSandbox !== null) return this.#wasmSandbox
+    throw new PendingWasmCompileError(async () => {
+      const { WasmSandbox } = await import('./wasm-sandbox.js').catch((cause: unknown) => { throw new HostFaultError('wasm: its runtime did not load', { cause }) })
+      this.#wasmSandbox ??= new WasmSandbox({ ...(this.#jetRegistry === undefined ? {} : { jetRegistry: this.#jetRegistry }), auditMode: this.#auditMode })
+    }, () => { throw new HostFaultError('wasm: its runtime is not loaded') })
   }
 
   #disposed = false
@@ -1091,7 +1095,7 @@ export class QuickJsSandbox {
     }
     this.#moduleCache.clear()
     this.#nestedQueryMemo.clear()
-    this.#wasmSandbox.clearCache()
+    this.#wasmSandbox?.clearCache()
   }
 
   /**
@@ -1215,7 +1219,7 @@ export class QuickJsSandbox {
               const wasmFileRef = getOwn(inspected.pkg.files, inspected.pkg.wasm.entry)
               if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
               const wasmHash = parseCasRef(wasmFileRef)
-              const wasmResult = this.#wasmSandbox.invokeReducer({
+              const wasmResult = this.#wasm().invokeReducer({
                 wasmHash,
                 method: input.method,
                 logId: input.logId ?? '',
@@ -2155,7 +2159,7 @@ export class QuickJsSandbox {
               if (!Array.isArray(args) || !args.every(n => typeof n === 'number' && Number.isFinite(n))) {
                 throw new Error('WASM_ARGS_INVALID')
               }
-              const result = this.#wasmSandbox.invokeNumeric(hash, exportName, args, {
+              const result = this.#wasm().invokeNumeric(hash, exportName, args, {
                 cas,
                 readPartition,
                 writePartition,
@@ -2174,7 +2178,7 @@ export class QuickJsSandbox {
               admitContent(hash)
               const exportName = exactString(exportH)
               const parsedInput = normalizeJsonValue(JSON.parse(exactString(inputJsonH)) as unknown)
-              const result = this.#wasmSandbox.invokeJson(hash, exportName, parsedInput, {
+              const result = this.#wasm().invokeJson(hash, exportName, parsedInput, {
                 cas,
                 readPartition,
                 writePartition,

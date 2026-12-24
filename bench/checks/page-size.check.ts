@@ -24,7 +24,7 @@ const PAGE: Readonly<Record<keyof typeof BUDGET.pageSize, Readonly<Record<string
 }
 
 /** Loads with its first use. */
-const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|log-service-runtime\.ts)/u
+const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|tree-check-wasm|log-service-runtime\.ts)/u
 
 for (const [part, entries] of Object.entries(PAGE)) {
   it(`a page's ${part} starts with little code`, async () => {

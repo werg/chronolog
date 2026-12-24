@@ -4,7 +4,7 @@ import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { genesisId, GENESIS_PARTS, showGenesisPart, type GenesisParts, type ShownRows, type SourceOf } from '@chronolog/kernel'
 import { Tree } from './index.js'
 import { A, F, fill, laptop, logSigners, phone, service, tablet, usual, vote, type Person, type VoteSaid } from './path-check.fixture.js'
-import type { LogSigners, ShownEntry, ShownStep } from './path-check.js'
+import type { LogSigners, ShownEntry, ShownStep } from './signers.js'
 import { pathsOf, wordValues, type SourceRule, type WordStart } from './shown.js'
 
 /** A log whose genesis says who signs, so its id covers them. */

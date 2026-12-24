@@ -6,7 +6,8 @@ import { deviceSubjectOf, seatDevices, signHostRequest } from './datalog-authori
 import { LogApplicationSession } from './log-application.js'
 import { sealGroupLockbox, type LogPrincipalIdentity } from './log-session-identity.js'
 import type { DomainOptions } from './log-session-types.js'
-import { checkNamedRight, signRight } from './shown-rights.js'
+import { checkNamedRight } from './check-named-right.js'
+import { signRight } from './shown-rights.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 
 /** A page anybody signed in may join, its owner, and people who come with their devices. */

@@ -4,7 +4,7 @@ import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { copyBySealing, entryId, entryRoot, keysBeside, sealEntries, showPart, voteParts, type EntryPart } from '@chronolog/kernel'
 import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList, type SignersState, type SignersWord } from '@chronolog/authority/signers'
 import { NO_END } from '@chronolog/authority/seats'
-import type { LogSigners, ShownEntry, ShownStep } from './path-check.js'
+import type { LogSigners, ShownEntry, ShownStep } from './signers.js'
 
 export const fill = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 export const LOG = fill(0x11), OTHER_LOG = fill(0x12), AT = 1_766_500_000_000, F = AT - 5, A = AT - 7

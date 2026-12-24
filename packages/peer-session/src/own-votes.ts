@@ -69,6 +69,11 @@ interface Asked { readonly say: SayVote; readonly done: (vote: OwnVote | null) =
 /** Codes after which this key signs nothing here any more: its journal can't answer for it. */
 const OVER = /^CONSENSUS_(FENCED|JOURNAL|SAFETY|SIGNED_ELSEWHERE)/u
 
+/** So long a vote waits for the clock to pass the date of the last one. A clock that was set back further says nothing for now, and holds nobody up. */
+const DATE_WAIT_MS = 1_000
+/** A timer may ring a little early, or stand still as its clock does. */
+const DATE_WAITS = 3
+
 export class OwnVotes {
   /** This key's id as an author, as votes name it. */
   readonly self: Uint8Array
@@ -101,7 +106,7 @@ export class OwnVotes {
   /** The last vote signed here; why no other ever will be (`error`); and why that one isn't stored yet (`trouble`). */
   status(): { readonly last: OwnVote | null; readonly error: string | null; readonly trouble: string | null } { return { last: this.#last, error: this.#error, trouble: this.#trouble } }
 
-  /** One vote with what `say` gives; the answer is that vote once it is stored and on its way, or null if there was nothing to say. */
+  /** One vote with what `say` gives; the answer is that vote once it is stored and on its way, or null if there was nothing to say, or the clock is behind the last one. */
   vote(say: SayVote): Promise<OwnVote | null> {
     return new Promise((done, failed) => {
       if (this.#closed || this.#error !== null) { failed(new Error(this.#error ?? 'OWN_VOTES_CLOSED')); return }
@@ -150,6 +155,7 @@ export class OwnVotes {
       let taken: readonly Asked[] = []
       try {
         const at = await this.#date()
+        if (at === null) { for (const { done } of this.#asked.splice(0)) done(null); continue }
         const { asked, parts } = this.#take(at)
         taken = asked
         const vote = parts === null ? null : await this.#sign(at, parts)
@@ -174,17 +180,18 @@ export class OwnVotes {
   }
 
   /**
-   * The next vote's date, right after a look at what is held. No vote is dated ahead of the clock, so with one
-   * that was set back this waits; and what came in meanwhile may show another process with this key, so it looks again.
+   * The next vote's date, right after a look at what is held, or null where the clock is behind the last one's: no two have the same,
+   * and none is dated ahead. After a short wait it looks again: what came in meanwhile may show another process with this key.
    */
-  async #date(): Promise<number> {
+  async #date(): Promise<number | null> {
     if (this.#closed) throw new Error('OWN_VOTES_CLOSED')
-    for (;;) {
+    for (let waits = 0; ; waits++) {
       await this.#options.host.ready?.()
       await this.#look()
       const now = Math.floor(this.#clock.now()), after = this.#last?.atMs ?? -1
       if (now > after) return now
-      await this.#pause(Math.min(after + 1 - now, 60_000))
+      if (after + 1 - now > DATE_WAIT_MS || waits === DATE_WAITS) return null
+      await this.#pause(after + 1 - now)
     }
   }
 

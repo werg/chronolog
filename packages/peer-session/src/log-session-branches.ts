@@ -95,6 +95,8 @@ export interface LogSessionBranchesAccess {
   provisionalFacts(domain: string): readonly LogEntry[]
   /** Every entry of the domain this device holds and can read, by id. */
   entriesOf(domain: string): ReadonlyMap<string, LogEntry>
+  /** Loads what the folds of these need (`LogSession.#readyFor`). */
+  readyFor(entries: readonly LogEntry[]): Promise<void>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }>
   readonly pseudonymSeeds: Map<string, Uint8Array>
@@ -134,6 +136,7 @@ async function foldIsolated(
   const { signal } = options, { scratch } = policy
   signal?.throwIfAborted()
   const { entry, key } = isolatedEntry(session, spec, engine, parts, options), factId = entry.id
+  await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
   if (!scratch) session.suppressPendingAttestations++
   try {

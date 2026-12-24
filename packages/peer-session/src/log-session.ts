@@ -68,7 +68,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { bringsSource, prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -193,13 +193,12 @@ import {
   type DerivationModule, type OwnDraft, requestHash, commandsOf, commandTopics, sameCommands } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
-import { type LogSessionRecoveryAccess, addToRestored, exportHistory, restoreHost } from './log-session-recovery.js'
+import type { LogSessionRecoveryAccess } from './log-session-recovery.js'
 import type { FamilyEntry, FamilyImportResult, LogSessionForeignAccess } from './log-session-foreign.js'
 import { type GivenRoot, MAX_ROOTS } from './vote-book.js'
 import { laterSigners, type LogSigners, rootNamed, rootsList, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
-import type { RootAnswer } from '@chronolog/state-tree/path-check'
-import { shownCheck } from './shown-check.js'
-import { showRows, type ShowRowsOptions } from './show-rows.js'
+import type { RootAnswer } from '@chronolog/state-tree/signers'
+import type { ShowRowsOptions } from './show-rows.js'
 import type { CheckpointHints } from './log-session-checkpoint-format.js'
 import { type BlobReference, contentRootOf } from './content-bytes.js'
 import { type LogSessionCheckpointsAccess, addPastCheckpoints, exportCheckpoint, installCheckpoints, signedRoot, standingAt } from './log-session-checkpoints.js'
@@ -553,10 +552,6 @@ export {
   activateForeignImport,
 } from './log-session-authority-commands.js'
 export {
-  type LogHistorySource,
-  restoreLog,
-} from './log-session-recovery.js'
-export {
   LOG_HISTORY_MAX_ENTRIES,
   LOG_HISTORY_FORMAT,
   LOG_HISTORY_MAX_FACTS,
@@ -573,6 +568,7 @@ export type { ContentFetchLimits } from './content-fetch.js'
 
 /** Simulations, branches and forks: loaded with the first. */
 const branches = () => import('./log-session-branches.js')
+const recovery = () => import('./log-session-recovery.js')
 /** What goes between logs: loaded with the first. */
 const foreign = () => import('./log-session-foreign.js')
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
@@ -2922,7 +2918,7 @@ export class LogSession {
    * `hints`: what came beside it (`decodeCheckpointBundle`), or the base this device made it of. It goes into another log's write as `LogSubmission.shown`.
    */
   showRows(checkpoint: Pick<BootCheckpoint, 'domain' | 'votes'>, hints: Pick<CheckpointHints, 'state' | 'authority'>, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys> {
-    return this.#whileOpen(() => showRows({
+    return this.#whileOpen(async () => (await import('./show-rows.js')).showRows({
       logId: this.logId, keyOf: this.keyOf, states: this.#states, logGenesis: () => this.#logGenesis(),
       registers: () => this.#authorityView?.latest().registers ?? AuthorityRegisters.initial(authorityGenesisOf(this.#genesis!)),
       authorityEntries: ids => this.#entries.opened(AUTHORITY_DOMAIN, ids),
@@ -4804,12 +4800,12 @@ export class LogSession {
 
   /** Export the locally held signed entries and notary receipts, by time range or entry id. Sealed entries named by id disclose their plaintext. */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport> {
-    return this.#whileOpen(() => exportHistory(this.#recoveryAccess, request))
+    return this.#whileOpen(async () => (await recovery()).exportHistory(this.#recoveryAccess, request))
   }
 
   /** Restore the locally held verified entries onto a service with the genesis notary key. Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
   restoreHost(): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
-    return this.#whileOpen(() => restoreHost(this.#recoveryAccess))
+    return this.#whileOpen(async () => (await recovery()).restoreHost(this.#recoveryAccess))
   }
 
   #hostRestored: string | null = null
@@ -4839,7 +4835,7 @@ export class LogSession {
     return this.#whileOpen(async () => {
       const store = this.hostRestored
       if (store === null) return
-      if (await addToRestored(this.#recoveryAccess)) this.#noteAdded({ store, onlyHere: this.onlyHere })
+      if (await (await recovery()).addToRestored(this.#recoveryAccess)) this.#noteAdded({ store, onlyHere: this.onlyHere })
     })
   }
 
@@ -5819,22 +5815,26 @@ export class LogSession {
    * and queued for the next sync.
    */
   authorCommand(params: Parameters<typeof authorCommand>[1]): Promise<AuthoredWrite> {
-    if (params.shown !== undefined) this.passKeys(params.shown.keys)
     // To a batch program in a private domain content is named by its own hash: a sealed copy goes out
     const write = (content = params.content) => authorCommand(this.#authoringAccess, { ...params, ...(content !== undefined ? { content } : {}) })
     const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? []
     const sealed = names.length > 0 && hash !== undefined && isBatch(this.#modulePrograms?.get(hash, params.domain)) && this.#states.epochs(params.domain) !== null
-    return this.#whileOpen(() => this.#requested(async () => sealed ? write(await (await this.#batchCalls()).sealDeclared(params.domain, names)) : write()))
+    return this.#whileOpen(() => this.#requested(async () => {
+      await this.#takeShown(params.shown)
+      return sealed ? write(await (await this.#batchCalls()).sealDeclared(params.domain, names)) : write()
+    }))
   }
 
   /** Write what goes with no command: a rule for a source (`sourceValue`), a root that somebody signed for one, or both. */
   authorSource(domain: string, { rule, shown, authorTimeMs }: { readonly rule?: unknown; readonly shown?: ShownWithKeys; readonly authorTimeMs?: number }): Promise<AuthoredWrite> {
-    if (shown !== undefined) this.passKeys(shown.keys)
-    return this.#whileOpen(() => this.#requested(() => commitAuthored(this.#authoringAccess, domain, {
-      at: authorTimeMs ?? this.nextAuthorTime(domain), commands: [],
-      ...(rule === undefined ? {} : { says: [{ relation: 'source', value: rule }] }),
-      ...(shown === undefined ? {} : { shown: shown.rows }),
-    }, { attest: false })))
+    const says = rule === undefined ? [] : [{ relation: 'source', value: rule }]
+    return this.#whileOpen(() => this.#requested(async () => {
+      await this.#takeShown(shown, says)
+      return commitAuthored(this.#authoringAccess, domain, {
+        at: authorTimeMs ?? this.nextAuthorTime(domain), commands: [],
+        ...(says.length > 0 ? { says } : {}), ...(shown === undefined ? {} : { shown: shown.rows }),
+      }, { attest: false })
+    }))
   }
 
   /**
@@ -5861,8 +5861,8 @@ export class LogSession {
     readonly domain: string
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
-    if (params.shown !== undefined) this.passKeys(params.shown.keys)
     return this.#whileOpen(async () => {
+      await this.#takeShown(params.shown)
       const { domain } = params, topics = params.parts.map(p => p.topic)
       if (this.#pendingSteps.has(domain)) await this.#withDomainLock(domain, () => this.#actOnPending(domain, this.#untilFolded(domain, topics)))
       for (;;) {
@@ -6861,12 +6861,29 @@ export class LogSession {
     }
   }
 
-  /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
+  /** Judges what an entry brings of other logs (docs/SHOWN.md). Most pages have none, so its code comes with the first such entry (`#readyFor`). */
   #shownCheck: ShownCheck | null = null
+  readonly #sources: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: value => this.#checkSources().source(value) }
+  #checkSources(): ShownCheck {
+    if (this.#shownCheck === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_NOT_LOADED' })
+    return this.#shownCheck
+  }
+
+  /** What this device itself is about to write of another log. */
+  #takeShown(shown: ShownWithKeys | undefined, says: LogEntry['says'] = []): Promise<void> {
+    if (shown !== undefined) this.passKeys(shown.keys)
+    return this.#readyFor([{ shown: shown?.rows ?? [], says }])
+  }
+
+  /** Before these are folded: the code that judges them is here. */
+  async #readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[]): Promise<void> {
+    if (this.#shownCheck === null && entries.some(bringsSource)) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
+  }
+
+  /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
 
   #foldLog(): Parameters<typeof foldEngineOptionsOf>[1] {
-    this.#shownCheck ??= shownCheck(this.keyOf)
-    return { logId: this.logId, shown: this.#shownCheck, ...(this.#genesis === null ? {} : { familyRootLogId: familyRootOf(this.#genesis) }) }
+    return { logId: this.logId, shown: this.#sources, ...(this.#genesis === null ? {} : { familyRootLogId: familyRootOf(this.#genesis) }) }
   }
 
   /** An engine with the domain's programs and initial bindings, nothing applied. */
@@ -10090,6 +10107,7 @@ export class LogSession {
     const { published } = started, rows = await store.domainRows(domain, published && loadAfter(published)), snapshot = kept ? await store.foldSnapshot(domain) : undefined
     const entries = rows.entries.flatMap(row => { const entry = this.#entries.row(domain, row.copy) === undefined ? keptEntry(row) : null; return entry === null ? [] : [{ row, entry }] })
     if (rows.votes.length > 0) await this.#entries.take(votesDomain(domain), rows.votes, 'store')
+    await this.#readyFor(entries.map(({ entry }) => entry))
     // From here to the fold in one go: nobody sees half of it
     const known = this.#entries.known.get(domain)!
     this.#startedOwn.delete(domain)
@@ -11488,6 +11506,7 @@ export class LogSession {
         await this.#prewarm(checks, 'ingest')
       },
       judge: (domain, entry, epoch, source) => this.#judge(domain, entry, epoch, source),
+      ready: entries => this.#readyFor(entries),
       settled: (domain, copy, atMs) => this.#votes.held(domain)?.lists(copy) === true || this.#pastCut(domain, atMs),
       held: (domain, row, entry, isNew) => {
         this.#holdTag(domain, row.copy)
@@ -11921,6 +11940,7 @@ export class LogSession {
     if (this.#branchesAccessView !== undefined) return this.#branchesAccessView
     const session = this
     return this.#branchesAccessView = {
+      readyFor: entries => this.#readyFor(entries),
       domainSpecs: this.#domainSpecs,
       syncBindings: (...args) => this.#syncBindings(...args),
       flushDeferredFolds: (...args) => this.flushDeferredFolds(...args),
@@ -12327,6 +12347,7 @@ export class LogSession {
     if (this.#persistenceAccessView !== undefined) return this.#persistenceAccessView
     const session = this
     return this.#persistenceAccessView = {
+      readyFor: entries => this.#readyFor(entries),
       states: this.#states, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, voteCursors: this.#voteCursors,
       addedToRestored: added => { this.#added = added },
       takeStoredVotes: async (domain, votes) => { if (votes.length > 0) await this.#entries.take(votesDomain(domain), votes, 'store') },

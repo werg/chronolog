@@ -1,9 +1,8 @@
 import { give, said, held } from './entries.fixture.js'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
+import { MemoryBytesStore } from '@chronolog/records'
 import {
-  AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createAuthorityEntry, createLog, createLogIdentity, deviceSubjectOf, encodeCheckpointBundle, generateEpochKey, groupEpoch, notaryPolicy,
+  AUTHORITY_DOMAIN, LogApplicationSession, LogService, createAuthorityEntry, createLog, createLogIdentity, deviceSubjectOf, encodeCheckpointBundle, generateEpochKey, groupEpoch, notaryPolicy,
 } from './index.js'
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 import { bytesToHex } from '@chronolog/canonical'
@@ -44,29 +43,25 @@ async function log(byRoles = false) {
     domains: DOMAINS.map(domain => ({ domain, isDefaultDomain: domain === 'a', topics: [`t${domain}`], ...(domain === 'p' ? { privacy: { content: { group } } } : {}) })),
     initialGroups: [groupEpoch(group, key)],
   })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-  setup.setGroupKey(group, 1, key)
-  await setup.bootFromHost()
+  const apps: LogApplicationSession[] = []
+  const own = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+  apps.push(own)
+  own.session.setGroupKey(group, 1, key)
+  await own.caughtUp()
   /** Bind `domain`'s topic to a version of the program. */
   const bind = async (domain: Domain, version: number) => {
-    const root = await cas.put(new TextEncoder().encode(program(version)), [], 'public')
-    await setup.publishContent([root])
-    await setup.syncWithHost()
-    expect(await setup.bindTopic({ domain, topic: `t${domain}`, module: `cas:sha256-${root}`, initialState: [] })).toMatchObject({ ok: true })
+    const { hash } = await own.content.put(new TextEncoder().encode(program(version)), { visibility: 'public' }) as { hash: string }
+    await own.session.publishContent([hash])
+    await own.caughtUp()
+    expect(await own.session.bindTopic({ domain, topic: `t${domain}`, module: `cas:sha256-${hash}`, initialState: [] })).toMatchObject({ ok: true })
   }
   for (const d of DOMAINS) await bind(d, 1)
-  const apps: LogApplicationSession[] = []
   const open = async (identity: Identity, options: Partial<Parameters<typeof LogApplicationSession.open>[0]> = {}) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, ...options })
     await app.caughtUp()
     apps.push(app)
     return app
   }
-  const own = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
-  apps.push(own)
-  own.session.setGroupKey(group, 1, key)
-  await own.caughtUp()
   /** Admit `who` and open its first device, which holds the private domain's key from then on. */
   const admit = async (who: Identity, name: string, options: Parameters<typeof open>[1] = {}) => {
     await own.admitMember({ principalHex: who.id, role: name })
@@ -117,7 +112,7 @@ async function log(byRoles = false) {
     // The service holds it before its window closes
     await app.caughtUp()
   }
-  const close = async () => { await Promise.all([...apps, setup].map(a => a.close())) }
+  const close = async () => { await Promise.all(apps.map(a => a.close())) }
   const opened = (app: LogApplicationSession) => { apps.push(app) }
   return { second, group, opened, helpers, publishAuthority, host, genesis, owner, reader, own, open, admit, step, settle, role, bind, finality, write, written, clock, now, close }
 }

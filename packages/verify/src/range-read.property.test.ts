@@ -76,14 +76,16 @@ const call = fc.oneof(
 const size = fc.oneof({ weight: 8, arbitrary: fc.integer({ min: 5, max: 400 }) }, { weight: 2, arbitrary: fc.integer({ min: 4_000, max: 40_000 }) }, { weight: 1, arbitrary: fc.constantFrom(300_000, 1_500_000) })
 
 const scene = fc.record({
-  sizes: fc.array(size, { minLength: 1, maxLength: 48 }),
-  perLeaf: fc.integer({ min: 1, max: 8 }),
+  sizes: fc.oneof(fc.array(size, { minLength: 1, maxLength: 8 }), fc.array(size, { minLength: 12, maxLength: 48 })),
+  perLeaf: fc.integer({ min: 1, max: 5 }),
   perBranch: fc.integer({ min: 2, max: 6 }),
-  harm: fc.option(fc.record({ kind: fc.constantFrom('broken' as const, 'absent' as const, 'swapped' as const), place: fc.double({ min: 0, max: 1, noNaN: true, maxExcluded: true }), upper: fc.boolean() }), { freq: 5 }),
+  harm: fc.option(fc.record({ kind: fc.constantFrom('broken' as const, 'absent' as const, 'swapped' as const), place: fc.nat(999).map(n => n / 1000), upper: fc.boolean() }), { freq: 5 }),
   calls: fc.array(call, { minLength: 1, maxLength: 3 }),
   // In hundredths of what the call needs
   fuel: fc.oneof(fc.constant(200), fc.integer({ min: 1, max: 100 })),
   held: fc.array(fc.boolean(), { minLength: 1, maxLength: 60 }),
+  /** All above the values is here, as after their siblings brought it. */
+  above: fc.boolean(),
   cacheBytes: fc.constantFrom(20_000, 100_000, 600_000, 4_000_000, undefined),
   partial: fc.boolean(),
 })
@@ -115,14 +117,17 @@ it('what a device has in memory never decides how a call ends, what it costs or 
     const everything = 256 * 1024 * 1024, whole = await run(() => true, 50_000_000, everything) as Partial<ReducerInvocationResult>
     // A budget that ends somewhere in the call
     const budget = Math.max(1, Math.floor(s.fuel / 100 * (whole.usage === undefined ? 200_000 : computeTotalFuel(whole.usage, DEFAULT_COST_SCHEDULE)))), expected = await run(() => true, budget, everything)
-    const there = await run(i => s.held[i % s.held.length]!, budget, s.cacheBytes, s.partial)
+    const there = await run(i => (s.above && i > values) || s.held[i % s.held.length]!, budget, s.cacheBytes, s.partial)
     if (there === 'device') { expect(s.cacheBytes).toBeDefined(); seen.device++; return }
     expect(there).toEqual(expected)
     if (typeof expected === 'object' && expected !== null && 'absent' in expected) { expect(expected.absent).toBe(lost ?? '0'.repeat(64)); seen.absent++ }
     else if (!(expected as { ok: boolean }).ok) seen.fuel++
     else if (JSON.stringify(expected).includes('refused')) seen.refused++
     else seen.ok++
-  }), { numRuns: 1_200, plugins: [fc.interruptAfterTimeLimit(200_000)] })
+  }), { numRuns: 1_200, plugins: [fc.interruptAfterTimeLimit(200_000)], examples: [
+    // The broken leaf is here, the values before it are not: whoever names them must not trip over it
+    [{ sizes: Array(12).fill(20) as number[], perLeaf: 4, perBranch: 4, harm: { kind: 'broken', place: 0.4, upper: true }, calls: [{}], fuel: 200, held: [true, ...Array(12).fill(false) as boolean[], ...Array(5).fill(true) as boolean[]], above: true, cacheBytes: undefined, partial: false }],
+  ] })
   // Each way a call can end came up
   expect(Math.min(...Object.values(seen)), JSON.stringify(seen)).toBeGreaterThan(3)
 }, 260_000)

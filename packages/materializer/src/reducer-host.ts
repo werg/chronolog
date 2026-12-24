@@ -21,7 +21,7 @@ import type { DerivationJob, DerivationJobEnv, DerivationJobResult } from './der
 import { programOf, programStart, type ProgramStart } from './program-start.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { MissingContentNodesError, MissingContentTreeError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
-import { ReducerStuckError } from './wasm-sandbox.js'
+import { ReducerStuckError } from './sandbox-errors.js'
 
 /** One kernel's reducer sandbox (`QuickJsSandbox` in process, or its proxy on a reducer worker). */
 export interface ReducerSandbox {
