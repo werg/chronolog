@@ -5,32 +5,45 @@ import { once } from 'node:events'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { chromium, firefox, webkit, type Page } from '@playwright/test'
-import { build } from 'esbuild'
+import { build, type BuildOptions, type Plugin } from 'esbuild'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
 
 /**
  * The approval window (docs/APPROVALS.md) in Chromium, Firefox and WebKit, asked by a page on another origin. In Chromium a virtual
  * authenticator holds the passkey. The other two have none a test can use, so there only the passkey's own answer is made up:
  * whether a real one gives secrets from such a window has to be tried on devices.
+ *
+ * `--package <folder>`: the session as it is published (`pnpm package:session` makes `artifacts/peer-session/package`) in place of the sources, for the part that
+ * has a whole log. The other part makes up entries by hand, with what no package gives.
  */
+const { values: { package: published } } = parseArgs({ options: { package: { type: 'string' } } })
+const fromPackage: Plugin = { name: 'published-session', setup(b) {
+  b.onResolve({ filter: /^@chronolog\/peer-session\// }, ({ path }) => ({ path: join(resolve(published!), `${path.slice('@chronolog/peer-session/'.length)}.mjs`) }))
+} }
+const bundle = () => ({ write: false as const, bundle: true, platform: 'browser' as const, format: 'esm' as const, target: 'es2022', external: ['module', 'node:*', 'binaryen'],
+  // What the package leaves to whoever installs it lies there
+  nodePaths: ['packages/materializer/node_modules'], plugins: published === undefined ? [] : [fromPackage] }) satisfies BuildOptions
 const engines = { chromium, firefox, webkit }, wanted = (process.env.CHRONOLOG_BROWSERS ?? 'chromium,firefox,webkit').split(',') as (keyof typeof engines)[]
-const [page, approval] = await Promise.all(['page', 'window'].map(async name => (await build({
-  entryPoints: [`test/approval-window/${name}.ts`], write: false, bundle: true, platform: 'browser', format: 'esm', external: ['module', 'node:*'], target: 'es2022',
-})).outputFiles[0]!.text)) as [string, string]
+const [page, approval] = await Promise.all(['page', 'window'].map(async name => (await build({ ...bundle(), entryPoints: [`test/approval-window/${name}.ts`] })).outputFiles[0]!.text)) as [string, string]
+/** The page with a log, its Worker and what they load later, by path. */
+const logCode = new Map((await build({ ...bundle(), splitting: true, outdir: '/', entryPoints: ['log-page', 'log-worker'].map(name => `test/approval-window/${name}.ts`) }))
+  .outputFiles.map(file => [file.path, file.text] as const))
 /** How often each server was asked for its page's code: a page whose headers forbid the frame doesn't come that far there. */
 const ran = new Map<Server, number>()
-const serve = async (script: string, body: string, headers: Record<string, string>): Promise<Server> => {
+const serve = async (script: string, body: string, headers: Record<string, string>, more = new Map<string, string>()): Promise<Server> => {
   const server = createServer((request, response) => {
-    const code = request.url === '/code.js'
+    const other = more.get(request.url!), code = request.url === '/code.js' || other !== undefined
     if (code) ran.set(server, (ran.get(server) ?? 0) + 1)
     response.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': code ? 'text/javascript' : 'text/html; charset=utf-8', ...(code ? {} : headers) })
-    response.end(code ? script : `<!doctype html><meta charset="utf-8"><title>t</title><link rel="icon" href="data:,">${body}<script type="module" src="/code.js"></script>`)
+    response.end(other ?? (code ? script : `<!doctype html><meta charset="utf-8"><title>t</title><link rel="icon" href="data:,">${body}<script type="module" src="/code.js"></script>`))
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   return server
 }
 const strict = { 'Content-Security-Policy': "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; img-src data:; frame-ancestors 'none'", 'X-Frame-Options': 'DENY' }
-const pages = await serve(page, '', {}), windows = await serve(approval, '<main></main>', strict), framed = await serve(approval, '<main></main>', {})
+const pages = await serve(page, '', {}), windows = await serve(approval, '<main></main>', strict), framed = await serve(approval, '<main></main>', {}), logs = await serve("import '/log-page.js'", '', {}, logCode)
 const at = (server: Server, host: string) => `http://${host}:${(server.address() as AddressInfo).port}/`
 const pageUrl = (window: string) => `${at(pages, '127.0.0.1')}?window=${encodeURIComponent(window)}`
 
@@ -44,7 +57,7 @@ async function passkeyIn(name: string, popup: Page): Promise<void> {
 /** Where a test can have no authenticator: what one would answer, once it was made. */
 function madeUp(): void {
   const made = () => ({ rawId: new ArrayBuffer(4), id: 'AAAAAA', type: 'public-key', response: { clientDataJSON: new ArrayBuffer(1), authenticatorData: new ArrayBuffer(1), signature: new ArrayBuffer(1), userHandle: null, attestationObject: new ArrayBuffer(1), getTransports: () => [] },
-    getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: new Uint8Array(32).fill(5).buffer } } }) })
+    getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: new Uint8Array(32).fill(location.hostname === 'localhost' ? 5 : 6).buffer } } }) })
   const there = () => sessionStorage.getItem('made') !== null
   Object.defineProperty(globalThis, 'PublicKeyCredential', { configurable: true, value: function PublicKeyCredential() { /* only that there is one */ } })
   Object.defineProperty(navigator, 'credentials', { configurable: true, value: {
@@ -150,7 +163,81 @@ async function run(name: keyof typeof engines): Promise<void> {
   } finally { await browser.close() }
 }
 
+/** A log in a Worker, as an app has it: each thing that takes an approval is refused without the window and goes in with it, at last with two windows of two hosts. */
+async function runLog(name: keyof typeof engines): Promise<void> {
+  const browser = await engines[name].launch({ headless: true })
+  try {
+    const context = await browser.newContext(), problems: string[] = [], yes = '.approval-yes:enabled'
+    await context.addInitScript({ content: 'globalThis.__name = value => value' })
+    if (name !== 'chromium') await context.addInitScript(madeUp)
+    await context.addInitScript(() => { if (typeof window !== 'undefined') window.close = () => { /* the test keeps it */ } })
+    context.on('page', p => { p.on('pageerror', error => { problems.push(String(error)) })
+      p.on('console', message => { if (message.type() === 'error') problems.push(message.text()) }) })
+    // A passkey belongs to a host's name, which 127.0.0.1 is not. Where the answer is made up it does
+    const tab = await context.newPage(), hosts = [at(windows, 'localhost'), at(windows, name === 'chromium' ? 'second.localhost' : '127.0.0.1')], popups: Page[] = []
+    await tab.goto(`${at(logs, '127.0.0.1')}?${hosts.map(url => `window=${encodeURIComponent(url)}`).join('&')}`)
+    const answerOf = async (what: string) => {
+      const answer = await (await tab.waitForFunction(step => (window as unknown as { answers: Record<string, unknown> }).answers[step], what, { timeout: 60_000 })).jsonValue() as { answer?: unknown; fails?: string }
+      assert.equal(answer.fails, undefined, `${what}: ${answer.fails ?? ''} ${problems.join('\n')}`)
+      return answer.answer
+    }
+    /** Click `what`, which opens the window at host `n` or asks in it again. */
+    const ask = async (what: string, n = 0): Promise<Page> => {
+      const there = popups[n]
+      if (there !== undefined) await Promise.all([there.waitForEvent('load'), tab.click(`#${what}`)])
+      else {
+        const [popup] = await Promise.all([tab.waitForEvent('popup'), tab.click(`#${what}`)])
+        await passkeyIn(name, popup)
+        popups[n] = popup
+      }
+      return popups[n]!
+    }
+    for (const [n, what] of ['key', 'key2'].entries()) {
+      await (await ask(what, n)).click('.approval-make:enabled')
+      assert.equal(await answerOf(what), n + 1)
+    }
+    await tab.click('#begin')
+    assert.deepEqual(await answerOf('begin'), Array(4).fill('APPROVAL_REQUIRED'))
+
+    const shows = async (what: string, title: RegExp, changes: readonly string[]): Promise<void> => {
+      const popup = await ask(what)
+      await popup.waitForSelector(yes)
+      assert.match((await popup.locator('h1').textContent())!, title)
+      assert.deepEqual(await popup.locator('.approval-changes code').allTextContents(), changes)
+      // What is in a file is read when it's opened
+      for (const file of await popup.locator('.approval-changes details').all()) { await file.locator('summary').click(); await file.locator('del, ins').first().waitFor() }
+      if (what === 'release') assert.deepEqual([await popup.locator('.approval-changes del').first().textContent(), await popup.locator('.approval-changes ins').first().textContent()].map(text => text!.trim()), ['- a', '+ b'])
+      if (what === 'program') assert.match((await popup.locator('main').textContent())!, /state: 1.*state: 2/su)
+      await popup.click(yes)
+      await answerOf(what)
+    }
+    await shows('release', /^Publish on main\?$/u, ['a.js', 'b.js', 'index.html'])
+    await shows('program', /^Change the program of notes\?$/u, ['Program'])
+    await shows('signers', /^Change who signs for this log\?$/u, [])
+    assert.equal(await answerOf('signers'), true)
+    await shows('need', /^Change what needs your approval\?$/u, [])
+
+    const other = await ask('open2', 1)
+    await answerOf('open2')
+    const one = await ask('route')
+    await one.click(yes)
+    await other.waitForSelector(yes)
+    assert.match((await other.locator('main').textContent())!, /Approved already by/u)
+    await other.click(yes)
+    await answerOf('route')
+
+    await tab.click('#later')
+    const [treeRoot, later] = await answerOf('later') as [string, unknown]
+    assert.deepEqual(later, { release: treeRoot, route: 'other', need: 2, signs: true })
+    assert.deepEqual(problems, [])
+    console.log(`${name} ${browser.version()}: a log in a Worker, approved in windows ok${published === undefined ? '' : ', from the package'}`)
+  } catch (error) {
+    for (const p of browser.contexts().flatMap(c => c.pages())) console.error(p.url(), await p.locator('body').innerText().catch(String))
+    throw error
+  } finally { await browser.close() }
+}
+
 let failed = false
-for (const name of wanted) await run(name).catch((error: unknown) => { failed = true; console.error(`${name}: FAILED`, error) })
-for (const server of [pages, windows, framed]) server.close()
+for (const name of wanted) for (const part of published === undefined ? [run, runLog] : [runLog]) await part(name).catch((error: unknown) => { failed = true; console.error(`${name}: FAILED`, error) })
+for (const server of [pages, windows, framed, logs]) server.close()
 if (failed) process.exitCode = 1

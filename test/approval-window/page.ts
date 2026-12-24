@@ -44,6 +44,7 @@ async function inLog(approved: ApprovalWindow): Promise<unknown> {
     await app.sync()
     // Somebody who comes later, with nothing but the service, reads the same
     const later = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await later.sync()
     try { return { alone, before, after: route(), later: later.routes()['default'] ?? null } } finally { await later.close() }
   } finally { await app.close() }
 }
