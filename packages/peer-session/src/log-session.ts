@@ -8490,11 +8490,13 @@ export class LogSession {
 
   // --- Making batches ---
 
-  /** What an entry's author may do on each of its topics at `atMs`, by the authority's changes up to `placeMs`: null where not all it asks. */
+  /** What an entry's author may do on each of its topics at `atMs`, by the authority's changes up to `placeMs`: null where not all it asks, or where a topic runs nothing yet. */
   #standingAt(entry: LogEntry, atMs: number, placeMs: number): string | null {
     const view = this.#authorityView!, said: unknown[] = [view.grants(atMs, placeMs)[entry.by] ?? null, view.account(entry.by, atMs, placeMs) ?? null]
     for (const topic of new Set(entry.commands.map(c => c.topic))) {
-      const guest = view.guest(entry, topic, this.domainOfTopic(topic) ?? '', atMs, atMs, placeMs)
+      const domain = this.domainOfTopic(topic) ?? '', bound = view.boundSince(domain)
+      if ((bound.get(topic) ?? bound.get(templateOf(topic) ?? '') ?? placeMs) > placeMs) return null
+      const guest = view.guest(entry, topic, domain, atMs, atMs, placeMs)
       if (guest === undefined && !view.can(entry.by, 'write', topic, atMs, placeMs)) return null
       said.push(guest ?? null)
     }
@@ -8597,7 +8599,7 @@ export class LogSession {
       else if (this.#contentHere(domain, entry)) open.push({ id, t, entry })
     }
     const view = this.#authorityView!, reached = Math.max(chain.authorityMs, bound, ceiling), latest = view.registersAt(Number.MAX_SAFE_INTEGER)
-    // Only a change that isn't final gives its author the right: it waits for that, and nothing else for it
+    // Only a change that isn't final gives its author the right, or its topic a program: it waits for that, and nothing else for it
     const early = (f: { readonly t: number; readonly entry: LogEntry }) => view.registersAt(reached) !== latest && this.#standingAt(f.entry, f.t, reached) === null && this.#standingAt(f.entry, f.t, Number.MAX_SAFE_INTEGER) !== null
     const ready = reached < view.startsAtMs ? open : open.filter(f => !early(f))
     ready.sort(compareAuthored)
