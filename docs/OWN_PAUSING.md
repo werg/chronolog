@@ -88,7 +88,23 @@ form of the pass, which takes 23 to 46 s for LLVM on that machine.
 A function reads the fuel global once, on entry and after each call, and counts in a local. It writes
 the global back before anything that can observe it: a call, a return, a stop, and an instruction that can
 trap (a load or store, a division, a truncation, `unreachable`). That is needed once for each stretch of code that is
-charged as one. In the loop of loads and stores it costs about a quarter of the time.
+charged as one.
+
+What writing it before loads, stores, divisions and truncations costs, against a build that leaves that out (Node 24 on a DGX
+Spark, 2026-12-24; the least of two runs of nine rounds each, on a machine with other work, so single figures are rough; fuel
+and output were the same in both builds):
+
+| Program | Without the write |
+|---|---|
+| Loop of loads and stores (`bench/pausing/programs.ts`, `memory`) | 14 % less time |
+| Loops of calls, of numbers, of indirect calls | within 3 % either way |
+| CPython: zlib compress, SHA-256 of 300 kB | 15 to 38 % less |
+| CPython: zlib decompress | 18 % less without page checks, 15 % more with them |
+| CPython: SQLite insert and group by, 20,000 rows | 6 % less |
+| CPython: `re.findall` | 5 to 8 % less |
+| CPython: `json.loads` | 1 to 4 % less |
+
+Not measured: browsers.
 
 Whether the fuel has run out is asked only where it matters: at the top of a loop and at the entry of a function that can
 run long (there one comparison covers the end of the slice too: `fuel <= slice` leads to a cold path that tells them

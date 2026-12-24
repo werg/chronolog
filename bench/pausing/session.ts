@@ -1,7 +1,8 @@
 /**
  * A person at a program: one small step for each line typed, on a device that keeps the instance, and what of it is saving.
- *   npx tsx bench/pausing/session.ts <program> [--dir name=path]... [--env NAME=value]... [--line text]... [--rounds n] [--prof] -- args...
- * `--dir`: a folder that the program finds as `/pkg/<name>`. `--prof`: the functions that took the most time themselves.
+ *   npx tsx bench/pausing/session.ts <program> [--dir name=path]... [--env NAME=value]... [--line text]... [--rounds n] [--public] [--prof] -- args...
+ * `--dir`: a folder that the program finds as `/pkg/<name>`. `--public`: in a public domain.
+ * `--prof`: the functions that took the most time themselves.
  */
 import { Session } from 'node:inspector/promises'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
@@ -22,7 +23,7 @@ const files = (root: string): Record<string, Uint8Array> => {
   walk(root)
   return out
 }
-const MEMORY = 1 << 30, MAX_FUEL = 2 ** 50, partition = 'private'
+const MEMORY = 1 << 30, MAX_FUEL = 2 ** 50, partition = own.includes('--public') ? 'public' : 'private'
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 const packages: Record<string, string> = {}
 for (const [name, path] of pairs('--dir')) packages[name] = (await putTreeDag(cas, files(path), partition)).ref
@@ -41,10 +42,13 @@ const inspector = new Session()
 if (own.includes('--prof')) { inspector.connect(); await inspector.post('Profiler.enable'); await inspector.post('Debugger.enable') }
 for (const line of values('--line')) {
   const took: number[] = []
-  let last = at
+  let last = at, fuel = 0
   const go = async (): Promise<void> => {
     const begun = performance.now()
     last = at = await step({ entry: '_start', checkpointRoot: at.checkpointRoot!, quantumFuel: 2_000_000_000, deliveries: [{ kind: 'stdin', data: `${line}\n` }] })
+    fuel = at.quantumFuelUsed ?? 0
+    // A line that takes longer than a slice goes on until the program waits for the next one
+    for (; at.status === 'suspended' && at.waitReason === 'quantum'; fuel += at.quantumFuelUsed ?? 0) last = at = await step({ entry: '_start', checkpointRoot: at.checkpointRoot!, quantumFuel: 2_000_000_000 })
     took.push(performance.now() - begun)
     if (at.status !== 'suspended') throw new Error(JSON.stringify(at).slice(0, 500))
   }
@@ -54,7 +58,7 @@ for (const line of values('--line')) {
   if (own.includes('--prof')) await inspector.post('Profiler.start')
   for (let i = 0; i < Number(values('--rounds')[0] ?? 30); i++) await go()
   took.sort((a, b) => a - b)
-  console.log(line.slice(0, 50).padEnd(52), `${took[took.length >> 1]!.toFixed(1)} ms, fuel ${last.quantumFuelUsed}, pages written ${last.usage?.pageWrites}, says ${JSON.stringify(last.stdout?.slice(0, 40))}`)
+  console.log(line.slice(0, 50).padEnd(52), `${took[took.length >> 1]!.toFixed(1)} ms, fuel ${fuel}, pages written ${last.usage?.pageWrites}, says ${JSON.stringify(last.stdout?.slice(0, 40))}`)
   if (own.includes('--prof')) {
     const { profile } = await inspector.post('Profiler.stop')
     // By function, all of the program's own as one
