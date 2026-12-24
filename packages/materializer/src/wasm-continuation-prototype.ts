@@ -1251,10 +1251,10 @@ export async function runContinuationParts(
     memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
   } else {
     dl = deferredDynamicLinkImports()
+    const called: WebAssembly.Imports = { ...options.extraImports, ...(linking === undefined ? {} : { env: dl.env }) }
     const imports: WebAssembly.Imports = {
-      ...(pausing ? pausingImports(options.extraImports ?? {}, reads) : options.extraImports ?? {}),
+      ...(pausing ? pausingImports(called, reads) : called),
       [WASM_CONTINUATION_IMPORT_MODULE]: continuationImports(-1),
-      ...(linking === undefined ? {} : { env: dl.env }),
     }
     const given = linking === undefined ? imports : completeWasiImports(activeModule, imports)
     assertImportsGiven(activeModule, given)

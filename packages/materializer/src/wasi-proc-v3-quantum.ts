@@ -996,10 +996,10 @@ export function clearSideBuilds(): void {
 }
 
 /**
- * The side module builds of one step, over its attempts. A `dlopen` cannot wait, so the first one
- * that needs a build nothing here holds stops the step, which asks `builds` for it (the build the
+ * The side module builds of one step, over its attempts. A `dlopen` that needs a build nothing here
+ * holds pauses the step, or stops it where it cannot pause; the step asks `builds` for it (the build the
  * run's packages pin, `pinned`, this device's own, or a claimed one it trusts), fetches it whole,
- * and starts again. Without one it compiles the module, which takes minutes for a large one.
+ * and goes on or starts again. Without one it compiles the module, which takes minutes for a large one.
  */
 class StepSideBuilds {
   /** What was asked for: the build to take, or null for one to compile. */
@@ -3840,11 +3840,18 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     return true
   }
   const stoppedFor: MissingDependencyError[] = []
-  let paused = ''
+  let paused = '', compilePauses = 0
   const attempts: QuantumAttempts = {
     lazyRestarts: 0,
     sides: new StepSideBuilds(options.builds, options.pinnedBuilds ?? NO_PINS, cas, partition),
     loadMissing: error => {
+      if (error instanceof PendingWasmCompileError) {
+        // One that is never ready is for the loop below, which gives up at some point
+        if (compilePauses >= MAX_LOADED_MODULES) return null
+        compilePauses++
+        perfCount('wasi-proc-v3.compile-pause')
+        return error.compile()
+      }
       // What was loaded and is missing again is for the loop below, which gives up at some point
       if (!(error instanceof MissingDependencyError) || error.hash === paused) return null
       paused = error.hash
