@@ -3230,14 +3230,14 @@ export class LogService {
   /**
    * Somebody waits until `throughMs` is closed: this service votes soon where it is a voter, and tells the others who listen (`LogChangeNotice.asked`).
    * It closes past that time also where nothing is dated there: whoever asks may wait to hear that an entry of theirs can't count any more. Only who may
-   * write in the domain can ask, so often (`AskBudget`), and for no later time than an entry could have now. Anything else is dropped, and nobody is told.
+   * write in the domain can ask, and who may read the log for the authority, which whoever orders a domain waits for; so often (`AskBudget`), and for no later time than an entry could have now. Anything else is dropped, and nobody is told.
    */
   askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly throughMs: number }>): Promise<void> {
     return this.#run(async () => {
       const log = await this.#getLog(logId), { domain, throughMs } = request.body, now = this.#now()
       if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || !Number.isSafeInteger(throughMs) || throughMs < 0) return
       const by = idOf(request.signer), policy = this.#policiesOf(log, domain).at(-1)
-      if (policy === undefined || throughMs > now + policy.maxFutureSkewMs || !(this.#allows(log, by, 'write', logId) || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
+      if (policy === undefined || throughMs > now + policy.maxFutureSkewMs || !(this.#allows(log, by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', logId) || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
       const budget = this.#askBudgets.get(logId) ?? new AskBudget()
       this.#askBudgets.set(logId, budget)
       if (!budget.take(log.authority.accountOf(by) ?? by, policy.intervalMs, now)) return

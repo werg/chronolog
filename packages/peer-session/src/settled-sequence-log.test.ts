@@ -1,5 +1,5 @@
 import { give, held } from './entries.fixture.js'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, NO_STEP } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -545,6 +545,29 @@ describe('batches and the authority', () => {
     await order(clock, 1, a, m, q)
     expect(accepted(q)).toEqual(['first'])
     for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m, q)
+    expect(accepted(q)).toEqual(['first', 'x'])
+  }, 120_000)
+
+  it('asks the voters of the authority for the time it needs, also for an entry that nobody else has', async () => {
+    const { clock, a, w, q } = await governedLog(), asked: (readonly [string, number])[] = []
+    onTestFinished(q.onAsk((domain, throughMs) => { asked.push([domain, throughMs]); a.heardAsk(domain, throughMs, q.identity.id) }))
+    clock.t += WINDOW + SLACK
+    const x = held(w, 'notes', await write(w, 'x'))!
+    await give(q, 'notes', [x])
+    // Once for one time, and again where nobody answered
+    for (let i = 0; i < 3; i++) { clock.t += 1; await q.publishBatches() }
+    expect([accepted(q), asked]).toEqual([['first'], [[AUTHORITY_DOMAIN, x.said.head.at]]])
+    const again = q.nextVoteDueAt()!
+    expect(again - clock.t).toBeLessThanOrEqual(2 * SLACK + 1)
+    clock.t = again
+    await q.publishBatches()
+    expect([asked.length, q.nextVoteDueAt()! - clock.t]).toEqual([2, 4 * SLACK + 2])
+    // The voters never saw the entry
+    clock.t += SLACK + 10
+    await a.publishVotes()
+    await giveVotes(a, q)
+    await q.publishBatches()
+    expect(a.knownFact('notes', x.said.id)).toBeUndefined()
     expect(accepted(q)).toEqual(['first', 'x'])
   }, 120_000)
 })
