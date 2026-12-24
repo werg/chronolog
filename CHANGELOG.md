@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A batch program alone says who may write.** An entry whose commands are all for batch programs was refused when its author had no `write` in the log, and counted against the guest limits. Neither judges it any more, at the service or in a fold, so nobody can freeze through the page what somebody has in a ledger. A program that doesn't look at the author now lets everybody do everything.
 - **Passkeys have one module,** `@chronolog/peer-session/passkey`: ask for one or make one, derive a secret for a named purpose, lock and unlock bytes with it, and hear in one word why it didn't work (`unsupported`, `declined`, `exists`, `failed`). It is one small file that imports nothing.
 - **A log that a service lost comes back whole, from more than one device.** Breaking. Whichever device is there first gives its copy back, also the one that made the page if no device that governs was let in yet. A device that governs and holds more adds it by itself with its next sync, also where the older copy doesn't know it; other members hand in their own entries again.
   - `status.hostRestored` says that the service has the log back, `status.onlyHere` how many entries on this device it isn't known to have.

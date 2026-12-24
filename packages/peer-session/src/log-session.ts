@@ -7635,12 +7635,12 @@ export class LogSession {
     }
     if (after.some(w => w.standing === 'out')) return { kind: lateHoldMs(this.#settlement(domain)) === null ? 'stays' : 'waits', following: after }
     // Under its old date a later one may still count where a new one would not
-    if (free.length > 0 && (!this.#mayWriteNow(domain) || !this.#expectationsHold(domain, factId, free))) return { kind: 'stays' }
+    if (free.length > 0 && (!this.#mayWriteNow(domain, free.flatMap(w => w.topics)) || !this.#expectationsHold(domain, factId, free))) return { kind: 'stays' }
     return { kind: 'again', following: free, after }
   }
 
-  #mayWriteNow(domain: string): boolean {
-    if (this.#authorityAllowsMe('write')) return true
+  #mayWriteNow(domain: string, topics: readonly string[]): boolean {
+    if (this.#authorityAllowsMe('write') || this.#authorityView?.latest().registers.programsDecide(domain, topics) === true) return true
     return domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.#authorityView != null && opensWrites(this.#authorityView.latest().registers)
   }
 

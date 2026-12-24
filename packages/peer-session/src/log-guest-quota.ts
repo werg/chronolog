@@ -30,7 +30,8 @@ export const GUEST_QUOTA_CODE = 'quota'
 
 /**
  * `entry`, of so many `bytes`, as the guest limits count it, or null when they do not: it carries no command, no grant
- * opens a topic to non-members at its time (`opensGuestWrites`), or for one of its commands its
+ * opens a topic to non-members at its time (`opensGuestWrites`), its commands are for batch programs, which
+ * decide themselves who may write (`programsDecide`), or for one of them its
  * author has no guest standing (`guestStanding`: a joined device writes as itself, a member, and an
  * unjoined key without `write` is refused by the fold as unauthorized) or its write joins an open
  * page (`joins`: `write` on the page itself, a member's write). As the fold judges it: a guest is
@@ -49,7 +50,7 @@ export function guestQuotaItem(
   // One that takes another over counts as that one's author writing here, at this one's place: in the window of
   // its own time, like any guest write dated then (the original's window is long closed)
   const writing = writingOf(entry), topics = commandTopics(entry)
-  if (topics.length === 0) return null
+  if (topics.length === 0 || regs.programsDecide(entry.head.domain, topics)) return null
   const key = writing.by, t = entry.head.at!
   let account: string | null = null
   for (const topic of topics) {

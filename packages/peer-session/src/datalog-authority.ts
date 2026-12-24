@@ -2554,6 +2554,15 @@ export class AuthorityRegisters {
     return [...this.bindings.values()].filter(b => b.topics.some(t => names.includes(t)))
   }
 
+  /**
+   * Whether an entry of `domain` with commands on `topics` is for batch programs alone. They have lists of their own of who may do what,
+   * so neither the log's `write` nor its guest limits judge it. `null`: the topics are sealed, and the domain has such a program.
+   */
+  programsDecide(domain: string, topics: readonly string[] | null): boolean {
+    const bound = [...this.bindings.values()].filter(b => b.domain === domain && b.interpreterRef === BATCH_INTERPRETER_REF).flatMap(b => b.topics)
+    return topics === null ? bound.length > 0 : topics.length > 0 && topics.every(topic => bound.includes(topic) || bound.includes(templateOf(topic) ?? topic))
+  }
+
   /** The registers a genesis seeds: its creator's key, role definitions and grants. */
   static initial(genesis: AuthorityGenesis): AuthorityRegisters {
     const r = new AuthorityRegisters()

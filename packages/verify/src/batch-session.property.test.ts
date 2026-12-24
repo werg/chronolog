@@ -114,6 +114,43 @@ async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) =>
   return cold
 }
 
+it('a key that the log has never seen enters a payment, and so does one that it removed: only the program says who may', async () => {
+  const clock = { t: 1_000_000 }, now = () => clock.t, host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
+  const log = await createLog(host, { creator: owner, createdAtMs: clock.t, domains: [domainOf(false), { domain: 'notes', topics: ['note'] }], initialAuthority: admitAs(writer.id, 'writer') })
+  const open = async (identity: LogPrincipalIdentity) => {
+    const s = new LogSession({ logId: log.logId, genesis: log, identity, host, domains: log.domains, modules: { cas, sandbox }, now })
+    await s.bootFromHost()
+    await s.syncWithHost()
+    return s
+  }
+  const mine = await open(owner), module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
+  clock.t += 1
+  expect(await mine.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(PEOPLE) })).toMatchObject({ ok: true })
+  const stranger = await open(createLogIdentity()), removed = await open(writer), submitted = vi.spyOn(host, 'submitEntries')
+  clock.t += 1
+  expect(await mine.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+  for (const [i, s] of [stranger, removed].entries()) {
+    submitted.mockClear()
+    clock.t += 1
+    const paid = await send(s, pay('p1', 'p2', 30)), note = await s.authorCommand({ domain: 'notes', topic: 'note', command: 'add', input: 1 })
+    await s.syncWithHost()
+    expect([s.refusalOf(paid.factId), s.refusalOf(note.factId)?.code]).toEqual([undefined, 'UNAUTHORIZED'])
+    // At once: nobody has to ask first whose key it is
+    expect(submitted.mock.calls.filter(([, { domain }]) => domain === DOMAIN)).toHaveLength(1)
+    await mine.syncWithHost()
+    expect([await balance(mine, 'p1'), await balance(mine, 'p2')]).toEqual([1_000 - 30 * (i + 1), 1_000 + 30 * (i + 1)])
+    expect(mine.knownFact('notes', note.factId)).toBeUndefined()
+  }
+  // Over a link too, with no service
+  const far = await open(createLogIdentity())
+  clock.t += 1
+  await send(stranger, pay('p1', 'p3', 5))
+  await reconcilePeerSessions(stranger, far)
+  await far.foldsHeld()
+  expect(await balance(far, 'p3')).toBe(1_005)
+  for (const s of [mine, stranger, removed, far]) await s.close()
+}, 60_000)
+
 describe.each([['public', false], ['private', true]])('a session with a batch program in a %s domain', (_, sealed) => {
   it('folds a payment, answers what is asked, and tells what changed', async () => {
     const { a, clock } = await setUp(sealed)
