@@ -549,7 +549,7 @@ export interface AuthorityOracle {
    * Whether an approver of the log was asked about just what `entry` says, by the page that may ask (docs/APPROVALS.md).
    * Undefined where nothing of `topic` needs that.
    */
-  approved?(entry: LogEntry, topic: string, position: number): boolean | undefined
+  approved?(entry: LogEntry, topic: string, position: number, domain: string): boolean | undefined
   /** The account the author signed in as with the entry itself, as guests do; null: none, or it doesn't hold. */
   signedIn?(entry: LogEntry, timeMs: number): string | null
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
@@ -1878,7 +1878,7 @@ export class DomainFoldEngine {
             if (relation !== 'source') continue
             const said = this.#shown.source(value), topic = SOURCE_TOPICS + (said?.name ?? '')
             const refused = said === null ? 'SOURCE_RULE_INVALID' : !row.authority.can(authorHex, 'bind', topic, row.authorityPosition) ? `UNAUTHORIZED_SOURCE:${said.name}`
-              : row.authority.approved?.(writing, topic, row.authorityPosition) === false ? `APPROVAL_REQUIRED:${topic}` : null
+              : row.authority.approved?.(writing, topic, row.authorityPosition, this.domain) === false ? `APPROVAL_REQUIRED:${topic}` : null
             if (refused !== null) { refuseShown(i, topic, refused); return }
             note(topic)
             keepRecord(said!.name, said!.record)
@@ -1957,7 +1957,7 @@ export class DomainFoldEngine {
           const guest = joins !== undefined ? undefined : standing
           const writer = joins !== undefined || (guest === undefined && row.authority.can(authorHex, 'write', topic, row.authorityPosition))
           const account = standing !== undefined ? (standing.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
-          const approved = row.authority.approved?.(writing, topic, row.authorityPosition)
+          const approved = row.authority.approved?.(writing, topic, row.authorityPosition, this.domain)
           if (!writer && guest === undefined) {
             stagedOutcomes.push({
               factId,
@@ -2109,7 +2109,7 @@ export class DomainFoldEngine {
               const applyInput = { command: APPLY, arguments: { commands } }
               applyUpdates.push({ topic: target, command: APPLY, input: applyInput })
               const targetAccount = targetStanding !== undefined ? (targetStanding.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
-              const targetApproved = row.authority.approved?.(writing, target, row.authorityPosition)
+              const targetApproved = row.authority.approved?.(writing, target, row.authorityPosition, this.domain)
               const applyCtx: DomainFoldContext = {
                 authorHex: ctx.authorHex,
                 factId: ctx.factId,

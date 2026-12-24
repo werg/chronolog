@@ -6,7 +6,7 @@ import { presentSegment } from './member-presence.js'
 import { staticSignerSegments, withStops, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import type { GuestStanding, LogEntry, ShownCheck } from '@chronolog/kernel'
+import { SOURCE_TOPICS, type GuestStanding, type LogEntry, type ShownCheck } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
@@ -583,10 +583,15 @@ export class LogAuthorityView {
     return canDecideDerivation(authorityGenesisOf(this.#genesis), at.registers, signerHex, opts)
   }
 
-  /** Whether `entry` was approved as this log asks for (`approvedHere`); undefined where nothing of `topic` needs that at `cutTimeMs`. */
-  approved(entry: LogEntry, topic: string, cutTimeMs: number, placeMs?: number): boolean | undefined {
+  /**
+   * Whether `entry` was approved as this log asks for (`approvedHere`); undefined where nothing of `topic` needs that at `cutTimeMs`. What a program does
+   * also goes by the logs that its domain takes the word of, so a guarded topic guards all of these names (`source/<name>`).
+   */
+  approved(entry: LogEntry, topic: string, cutTimeMs: number, domain: string, placeMs?: number): boolean | undefined {
     const { registers } = this.atTime(cutTimeMs, placeMs), { approval } = registers
-    return approval === null || !approval.on.includes(topicTarget(topic)) ? undefined : approvedHere(registers, entry)
+    if (approval === null) return undefined
+    const guarded = approval.on.includes(topicTarget(topic)) || (topic.startsWith(SOURCE_TOPICS) && [...registers.bindings.values()].some(b => b.domain === domain && b.topics.some(t => approval.on.includes(topicTarget(t)))))
+    return guarded ? approvedHere(registers, entry) : undefined
   }
 
   /** The account that the author of `entry` signed in as with the entry itself, or null. */

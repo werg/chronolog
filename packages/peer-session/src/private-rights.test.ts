@@ -164,8 +164,8 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     const p = await lively(), secrets = await rightsOf(p)
     expect(Object.values(secrets)).toContain(p.circle)
     expect(Object.keys(secrets).filter(k => k.startsWith('key ')).length).toBeGreaterThanOrEqual(4)
-    // The search finds them where they are: a member's boot holds most, and none of this is vacuous
-    const told = textOf(await p.host.boot({ logId: p.logId, reader: signHostRequest({ to: p.host.address, action: 'read', logId: p.logId, body: null, issuedAtMs: Date.now(), signer: p.owner }) }))
+    // The search finds them where they are: a member's boot holds most, and none of this is vacuous. From the first entry on: a checkpoint stands for some of them
+    const told = textOf(await p.host.boot({ logId: p.logId, checkpoints: false, reader: signHostRequest({ to: p.host.address, action: 'read', logId: p.logId, body: null, issuedAtMs: Date.now(), signer: p.owner }) }))
     expect(['ada', 'ben', 'name', 'helper', 'helper key', 'topic', 'seed'].filter(k => !tells(told, secrets[k]!))).toEqual([])
     for (const [as, who] of [['a stranger', p.stranger], ['one that waits', p.waiting]] as const) {
       const own = await rightsOf(p, [who.id])

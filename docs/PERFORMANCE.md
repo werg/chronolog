@@ -32,7 +32,7 @@ on them is also an AES-256-GCM record under the link's own ML-KEM-768 key (`log-
 [page peers](PAGE_PEERS.md)). That key hides the lane and authenticates the linked device; it does
 not vouch for what the lane carries: entries and votes carry their authors' ML-DSA-65 signatures,
 private ones travel sealed, as the service holds them (ciphertext under the group's key), and
-checkpoint nodes are checked by hash. Messages are CBOR, at most 1 MiB each.
+checkpoint nodes are checked by hash. Messages are CBOR, at most 1 MiB each; an entry larger than that goes in parts.
 
 1. **Reconciliation:** on open, for each domain both sides may read (the authority domain
    included), Negentropy finds the exact difference of two sets in O(difference · log n): the
