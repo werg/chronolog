@@ -131,7 +131,7 @@ describe('the pausing pass', () => {
       const words = new Uint8Array(12)
       for (const [name, bad] of Object.entries({
         'no such function': changed(4, 1000), 'no such place': changed(8, 100_000), 'a frame too many': new Uint8Array([...words, ...frames]),
-        'cut off': frames.slice(4), 'nothing': new Uint8Array(0),
+        'cut off': frames.slice(4), 'nothing': new Uint8Array(0), 'of another function': changed(4, (new DataView(frames.buffer).getUint32(frames.length - 4, true) + 1) % program.functions),
       })) expect(() => runner.resume({ ...state, frames: bad }, MOST), `program ${seed}: ${name}`).toThrow('PAUSING_FRAMES_INVALID')
       expect(runner.resume(state, MOST).status).toBe('stopped')
     }
