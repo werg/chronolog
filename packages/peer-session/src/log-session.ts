@@ -3080,6 +3080,7 @@ export class LogSession {
     entries: () => this.#entries.known,
     labelOf: domain => domain === AUTHORITY_DOMAIN ? 'public' : domainLabel(this.#domainSpecs.get(domain)),
     bindings: () => this.bindings(),
+    openStates: () => [...this.#engines.values()].filter(({ label }) => label === 'public').map(engine => engine.topicStates()),
     fetchNodes: async hashes => {
       // Into a store of its own: the parts are kept with the domain's others
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -5827,6 +5828,8 @@ export class LogSession {
     /** Whether what `err` lacked is here now. */
     const recover = async (err: FoldInterruptedError): Promise<boolean> => {
       if (!named && err.reason === 'missing-content' && cas !== undefined) nameable(cas)
+      // An entry of the log names what it names in the clear. A trial's may have it from a private domain
+      if (isPublic && this.#entries.known.get(engine.domain)?.has(err.factId ?? '') !== true) await this.#states.refuseForeign([...err.missing, ...err.nodes, ...err.trees])
       if (live !== undefined && err.reason === 'host-fault') this.#retries.failed(live, err, this.#programsAt(live, rows.find(r => r.entry.id === err.factId)!.authorityPosition))
       const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
       // Nodes their reader reads alone (a run's package roots): all of them in one round trip,
@@ -6622,6 +6625,7 @@ export class LogSession {
         const host = this.host
         if (hash === null || tried.has(hash) || cas === undefined || host === null || tried.size >= 4096) throw err
         tried.add(hash)
+        if (source.label === 'public') await this.#states.refuseForeign([hash, ...Array.isArray(rec.nodes) ? rec.nodes as readonly string[] : []])
         // Nodes read alone with it (a run's package roots), in one round trip
         if (Array.isArray(rec.nodes) && rec.nodes.length > 1) {
           const alone = (rec.nodes as readonly string[]).filter(h => h === hash || !tried.has(`alone:${h}`))

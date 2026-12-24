@@ -251,8 +251,8 @@ parts begin. It has the *keys* of its entries, not only their hashes, or nobody 
   - **A new key changes no copy.** What stood in the state when it came keeps the copies made with the key before, or gets them now if this device never made them. Only what comes after is
     sealed with the new one. Whoever is admitted later is sent the keys of all epochs, and opens them all.
   - **The service never hears what a content is called.** It is asked for copies by their own hash. Nobody asks it whether it has something either, since that would tell it which known files
-    are in there. It is asked by name only for what it knows anyway: what the state or a sealed copy says lies in the clear, what stands in the clear part of an entry or in the authority, and
-    all that such content names (`PrivateContent.askable`). A device that doesn't know where something lies looks for its copy, then asks linked devices that read the domain, and then says
+    are in there. It is asked by name only for what it knows anyway: what the state or a sealed copy says lies in the clear, what stands in the clear part of an entry, in the authority or in the state of a public
+    domain, and all that such content names (`PrivateContent.askable`). A query in a public domain that is told the name of something private ends with `CONTENT_PRIVATE`. A device that doesn't know where something lies looks for its copy, then asks linked devices that read the domain, and then says
     `CONTENT_MISSING`. An entry that needs it waits, and goes on when the content comes. A call to the service takes a `PublicName`, so a plain string doesn't compile.
 - **A state leads to all content it needs.** A device that starts from a checkpoint, a host that copies the log and a service that drops what nobody needs all go by what a state's values name,
   and nobody looks into the pages of a database for that. So a program that keeps references in tables also keeps them in a *content map*: by `<hash>/<table>`, how many times it is

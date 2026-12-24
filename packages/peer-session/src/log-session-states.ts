@@ -25,6 +25,8 @@ export interface ContentAccess {
   /** Under which label a domain's entries lie. */
   labelOf(domain: string): FactLabel | undefined
   bindings(): readonly BindRegister[]
+  /** The states of the public domains, by topic. */
+  openStates(): Iterable<ReadonlyMap<string, unknown>>
 }
 
 export interface DomainStatesAccess extends ContentAccess {
@@ -295,6 +297,8 @@ export class DomainStates {
   async fetchUnknown(...asked: Parameters<PrivateContent['fetchUnknown']>): Promise<void> { return (await this.#content()).fetchUnknown(...asked) }
   /** Asks for those of `hashes` that may be asked for. The others count as absent. */
   async askNamed(hashes: readonly string[], ask: (names: readonly PublicName[]) => Promise<ContentAnswer>): Promise<ContentAnswer> { return this.privateDomains().length === 0 ? ask(publicNames(hashes)) : (await this.#content()).askNamed(hashes, ask) }
+  /** Throws if a read of a public domain asks for what this device knows from a private one alone (`PrivateContent.refuseForeign`). */
+  async refuseForeign(hashes: readonly string[]): Promise<void> { if (this.privateDomains().length > 0) await (await this.#content()).refuseForeign(hashes) }
   /** The service gave nodes that name these. */
   async heard(names: readonly string[]): Promise<void> { if (names.length > 0 && this.privateDomains().length > 0) (await this.#content()).hear(names) }
 
