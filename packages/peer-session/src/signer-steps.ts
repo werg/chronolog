@@ -50,7 +50,8 @@ async function said(desk: SignersDesk, by: OwnersKey, assertion: AuthorityAssert
   return res.entry.id
 }
 
-function came(desk: SignersDesk, ask: string): SignersAnswer {
+/** What became of what `ask` asked. */
+export function cameOf(desk: SignersDesk, ask: string): SignersAnswer {
   const state = stateOf(desk.regs()), made = [...state.steps].find(([, s]) => s.ask === ask), waits = state.asks.get(ask)
   return { ask, step: made === undefined ? null : { number: Number(made[0]), hash: made[1].hash }, dueMs: made?.[1].at ?? (waits === undefined ? null : askNow(state, waits).dueMs) }
 }
@@ -59,9 +60,14 @@ function came(desk: SignersDesk, ask: string): SignersAnswer {
 export async function changeSigners(desk: SignersDesk, changes: readonly SignerChange[], by: readonly OwnersKey[], insteadOf?: StepName): Promise<SignersAnswer> {
   const [first, ...others] = by, { signers, signersBefore } = desk.regs()
   if (first === undefined) throw Object.assign(new Error('SIGNERS_UNAUTHORIZED: a key of the owner asks for it'), { code: 'SIGNERS_UNAUTHORIZED' })
-  const { number, hash } = insteadOf === undefined ? signers.step : (signersBefore.get(String(insteadOf.number))?.signers.step ?? NO_STEP)
-  return answerWith(desk, await said(desk, first, { relation: 'signers_ask', changes, step: { number, hash } }), others)
+  return answerWith(desk, await said(desk, first, asksFor(changes, insteadOf === undefined ? signers.step : (signersBefore.get(String(insteadOf.number))?.signers.step ?? NO_STEP))), others)
 }
+
+/** The statement that asks for `changes` after this step. */
+export const asksFor = (changes: readonly SignerChange[], { number, hash }: StepName): AuthorityAssertion => ({ relation: 'signers_ask', changes, step: { number, hash } })
+/** The one that says yes, or no, to what waits. */
+export const answers = (regs: AuthorityRegisters, ask: string, no = false): AuthorityAssertion =>
+  ({ relation: 'signers_say', ask, word: no ? { no: true } : { yes: true }, step: askNow(stateOf(regs), regs.signersAsks.get(ask)!).step })
 
 /** Say yes, or no, to something asked for, with each of `by` until it is settled. */
 export async function answerWith(desk: SignersDesk, ask: string, by: readonly OwnersKey[], no = false): Promise<SignersAnswer> {
@@ -69,9 +75,9 @@ export async function answerWith(desk: SignersDesk, ask: string, by: readonly Ow
     const regs = desk.regs(), waits = regs.signersAsks.get(ask)
     if (waits === undefined) break
     if (!no && 'id' in key && waits.yes.includes(key.id)) continue
-    await said(desk, key, { relation: 'signers_say', ask, word: no ? { no: true } : { yes: true }, step: askNow(stateOf(regs), waits).step })
+    await said(desk, key, answers(regs, ask, no))
   }
-  return came(desk, ask)
+  return cameOf(desk, ask)
 }
 
 /** Whether these keys together make a step at once. */

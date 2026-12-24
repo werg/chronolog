@@ -3,7 +3,8 @@ import { expect } from 'vitest'
 import { PAGE, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, signMLDSA65Sync } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
-import { encodeKernelCbor, type LogEntry, type ShownCheck } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
+import type { AuthorityCheck } from './authority-sources.js'
 import {
   AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, replayAuthority, signJoinAttestation,
   type AuthorityAssertion, type AuthorityGenesis, type KeyLimit,
@@ -34,7 +35,7 @@ export const responsible = (job: string, person?: string): AuthorityAssertion =>
 export const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
 
 /** `check`: for a page that goes by another log. */
-export function page(overrides?: Partial<AuthorityGenesis>, check?: ShownCheck) {
+export function page(overrides?: Partial<AuthorityGenesis>, check?: AuthorityCheck) {
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
   const genesis: AuthorityGenesis = {
     logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,

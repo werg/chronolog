@@ -53,7 +53,7 @@ export class PathError extends Error {
 }
 
 /** The entry's id and its author, both in hex, and its parts, if its author signed them in this log. */
-function opened({ head, parts, seal, sealing }: ShownEntry, log: string, keyOf: KeyOf): { readonly id: string; readonly author: string; readonly parts: readonly EntryPart[] } {
+export function opened({ head, parts, seal, sealing }: ShownEntry, log: string, keyOf: KeyOf): { readonly id: string; readonly author: string; readonly parts: readonly EntryPart[] } {
   const no = (reason: string) => new PathError('PATH_ENTRY', reason)
   if (bytesToHex(head.log) !== log) throw no('it is from another log')
   const key = keyOf(head.by)
@@ -84,6 +84,10 @@ function readSaid(parts: readonly EntryPart[]): Said | null {
   if (relation === 'signers_ask') return areSignerChanges(said['changes']) ? { step, changes: said['changes'] } : null
   return relation === 'signers_say' && ask !== null && isSignersWord(said['word']) ? { step, ask, word: said['word'] } : null
 }
+
+/** Whose yes made a step that `walkSteps` took. */
+export const yesOf = ({ ask, words }: ShownStep): readonly string[] =>
+  [ask, ...words.filter(({ parts }) => { const said = readSaid(parts.map(p => p.part)); return said !== null && 'word' in said && 'yes' in said.word })].map(({ head }) => bytesToHex(head.by))
 
 /** Who signs after one more step, by the log's own rule. */
 function after({ log, signers, lists, before }: LogSigners, { ask, words, kinds }: ShownStep, keyOf: KeyOf): LogSigners {

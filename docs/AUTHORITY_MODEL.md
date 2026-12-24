@@ -629,7 +629,7 @@ Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and 
 - A passkey's key is not in the page: `proofs` and `with` take the approval window in its place (`openApproval`, [approvals](APPROVALS.md)), which shows the change and signs it.
 - `letSign(device, { proofs })` is for the dialog that adds a device: with passkey and code it signs at once, with one of them after the days. Nobody has to come back for it.
 - `removeDevice(device, { proofs })` and `removePerson` remove and make the step in one act. The service refuses what the removed device sends from then on. Everybody else does once the step holds, and `refusedFromMs` says when: now, a day to come, or
-  `null` if these keys are not enough. A device that signs nothing yet and removes another takes its place in the same step.
+  `null` if these keys are not enough. A device that signs nothing yet and removes another takes its place in the same step. `stands` says whether the logs that go by this one hear of it now ([SHOWN.md](SHOWN.md) §1).
 - `whoSigns()`, `signersWaiting()`, `changeSigners(changes, { with, insteadOf })` and `answerSigners(ask, { no, with })` are for everything else.
   A tab whose session runs in a Worker has them too. There the session's device signs, and `approved` adds a passkey in its window ([approvals](APPROVALS.md)). `device: false` leaves the device out.
 

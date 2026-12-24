@@ -53,7 +53,7 @@ export function registersView(regs: AuthorityRegisters): unknown {
     rows([...regs.groupMembers.values()].map(m => [m.group, m.member, m.untilMs ?? -1] as const)),
     [...regs.cuts].sort(),
     byKey([...regs.accounts]),
-    [...regs.revoked].sort(),
+    [...regs.revoked.keys()].sort(),
     [...regs.seals].sort(),
     byKey([...regs.bindings.values()].flatMap(b => b.topics.map((t): [string, string[]] => [t, [b.domain, b.programHash]]))),
     [regs.admissionMode, regs.approvalScope, regs.defaultRole ?? ''],

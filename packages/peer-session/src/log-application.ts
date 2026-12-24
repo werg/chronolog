@@ -44,12 +44,12 @@ import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } fr
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
-import { answerWith, askedFor, changeSigners, letGo, letIn, stepAtOnce, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
+import { answers, answerWith, askedFor, asksFor, cameOf, changeSigners, letGo, letIn, stepAtOnce, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
 import type { Approver } from './log-approver.js'
 import type { ApprovalObject } from './approval.js'
 import { releaseDigest } from './named-bytes.js'
 import { personOf, workerOf, worksForPersonOf } from './authority-members.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS, type RemovedKey } from './datalog-authority.js'
 import { authorityGenesisOf, defaultDomainOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
@@ -108,6 +108,7 @@ import {
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { ShowRowsOptions, SignedState } from './show-rows.js'
+import type { RemovalStands } from './early-word.js'
 import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
 import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
 import type { LogHost } from './log-hosts.js'
@@ -176,6 +177,8 @@ export interface LogMember {
   readonly returned?: ReturnRegister
   /** The seats in other logs by which it is here (docs/SHOWN.md §1). */
   readonly seats?: readonly SeatOfPerson[]
+  /** The same person's lost device whose place it took by a word of their passkey or recovery code: somebody replaced a device, and nobody new came. */
+  readonly replaces?: string
   readonly capabilities: readonly string[]
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
   readonly wrapKey: boolean
@@ -1335,6 +1338,23 @@ const NO_ONE: ReadonlySet<PrincipalId> = new Set()
 export interface RemovalOptions {
   /** A passkey, a recovery code, or both: they say yes to the step that takes the removed keys off the lists. */
   readonly proofs?: readonly OwnersKey[]
+  /** A passkey in the approval window, beside them. It is asked once, for everything it is to sign. */
+  readonly approved?: Approver
+  /** Which passkey `approved` has, where there are several (`whoSigns().proofs`). */
+  readonly passkey?: string
+}
+
+export interface OwnRemoval extends RemovedKey {
+  /** The name of whoever did it. */
+  readonly name?: string
+  readonly own: boolean
+  readonly signs: boolean
+}
+export interface Removed {
+  /** From when on every reader refuses what the removed keys sign (`removeDevice`). */
+  readonly refusedFromMs: number | null
+  /** Whether the pages that go by this log hear of it now, or only once one of the devices that it names is open again. */
+  readonly stands: RemovalStands
 }
 
 /** Whether something else stood in the way of a step that only comes along with another act: that act is done, and the step can be asked for again. */
@@ -3146,8 +3166,9 @@ export class LogApplicationSession {
     const at = this.session.authority?.latest()
     if (at === undefined) return []
     const grants = this.session.authority!.grants(Number.MAX_SAFE_INTEGER)
-    const out: LogMember[] = [], seats = new Map<string, Map<string, SeatOfPerson>>()
-    for (const { group, member, seen } of at.registers.groupMembers.values()) if (seen !== undefined) {
+    const out: LogMember[] = [], seats = new Map<string, Map<string, SeatOfPerson>>(), places = new Map<string, string>()
+    for (const { group, member, seen, replaces } of at.registers.groupMembers.values()) if (seen !== undefined) {
+      if (replaces !== undefined) places.set(member, replaces)
       const { source } = fromOf(group)!
       seats.set(member, (seats.get(member) ?? new Map<string, SeatOfPerson>()).set(`${source}/${seen.seat}`, [source, seen.seat]))
     }
@@ -3166,6 +3187,7 @@ export class LogApplicationSession {
         ...(at.registers.settledJoins.get(principalHex) === false ? { attested: true as const } : {}),
         ...(at.registers.returned.has(principalHex) ? { returned: at.registers.returned.get(principalHex)! } : {}),
         ...(from !== undefined ? { seats: [...from.values()] } : {}),
+        ...(places.has(deviceSubjectOf(principalHex)) ? { replaces: places.get(deviceSubjectOf(principalHex))! } : {}),
         capabilities: capabilities.filter(c => !isCircle(c)),
         wrapKey: at.registers.wrapKeys.has(principalHex),
         ...(displayName !== undefined ? { displayName } : {}),
@@ -3894,7 +3916,7 @@ export class LogApplicationSession {
     if (source !== null) {
       const { logId, domain = AUTHORITY_DOMAIN, topics, ...rule } = source, people = domain === AUTHORITY_DOMAIN
       said = (await import('@chronolog/state-tree/shown')).sourceValue(name, {
-        of: [logId, domain], at: people ? [['seats'], ['audience']] : topics?.map(topic => ['topic', topic]) ?? [['topic']],
+        of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : topics?.map(topic => ['topic', topic]) ?? [['topic']],
         need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
       })
     }
@@ -4047,8 +4069,13 @@ export class LogApplicationSession {
    * comes after it (`goOnWithout`).
    */
   async changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
-    const by = options.with ?? [this.identity], gone = by[0] === undefined || options.insteadOf !== undefined ? null : letGo(this.#signersDesk.regs(), changes, 'id' in by[0] ? by[0].id : '')
-    return changeSigners(this.#signersDesk, [...changes, ...gone === null ? [] : await this.#ends(gone, !stepAtOnce(this.#signersDesk.regs(), by))], by, options.insteadOf)
+    const by = options.with ?? [this.identity]
+    return changeSigners(this.#signersDesk, options.insteadOf === undefined ? await this.#withEnds(changes, by) : changes, by, options.insteadOf)
+  }
+
+  async #withEnds(changes: readonly SignerChange[], by: readonly OwnersKey[]): Promise<readonly SignerChange[]> {
+    const regs = this.#signersDesk.regs(), gone = by[0] === undefined ? null : letGo(regs, changes, 'id' in by[0] ? by[0].id : '')
+    return gone === null ? changes : [...changes, ...await this.#ends(gone, !stepAtOnce(regs, by))]
   }
 
   async #ends(gone: ReadonlySet<string>, silent = false): Promise<readonly SignerChange[]> {
@@ -4697,10 +4724,10 @@ export class LogApplicationSession {
    * and with one of them after the days, by itself. Null: these keys are not enough, and somebody else has to say yes (`signersWaiting`).
    * Asked again for a device that is gone already, it does what is left.
    */
-  async removeDevice(principalHex: string, options: RemovalOptions = {}): Promise<{ readonly refusedFromMs: number | null }> {
+  async removeDevice(principalHex: string, options: RemovalOptions = {}): Promise<Removed> {
     const id = principalOf(principalHex)
     if (this.session.authority?.latest().registers.revoked.has(id) !== true) await this.#removeDevice(id)
-    return this.#signsNoMore([id], options.proofs)
+    return this.#removed([id], options)
   }
 
   /**
@@ -4710,7 +4737,7 @@ export class LogApplicationSession {
    * brings them back, only a new grant to the account or a new invitation. An administrator does it who
    * holds everything they hold, or they do it themselves from a device the page approved. `proofs` and the answer as there.
    */
-  async removePerson(person: string | SeatOfPerson, options: RemovalOptions = {}): Promise<{ readonly refusedFromMs: number | null }> {
+  async removePerson(person: string | SeatOfPerson, options: RemovalOptions = {}): Promise<Removed> {
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) throw new Error('SESSION_NOT_SYNCED')
     const by = typeof person === 'string' ? [accountSubject(person)] : this.#whoHas(person)
@@ -4726,7 +4753,7 @@ export class LogApplicationSession {
     // Whoever leaves starts no epoch any more: the groups are stale until somebody who stays does
     if (keys.has(this.id)) await this.#authority([removal])
     else if (keys.size > 0 || typeof person !== 'string' || !regs.removedPeople.has(person)) await this.#remove(removal)
-    return this.#signsNoMore([...all], options.proofs)
+    return this.#removed([...all], options)
   }
 
   /** Who is here by this seat: accounts, and keys without one. */
@@ -4734,20 +4761,78 @@ export class LogApplicationSession {
     return [...new Set([...this.session.authority!.latest().registers.groupMembers.values()].flatMap(m => (m.seen?.seat === seat && fromOf(m.group)!.source === source ? [m.member] : [])))]
   }
 
-  /** The step that takes keys off the lists, and from when on every reader has it. This device takes their place where it signs nothing yet. */
-  async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly OwnersKey[] = []): Promise<{ readonly refusedFromMs: number | null }> {
-    const regs = this.#signersDesk.regs(), listed = ids.filter(id => signsHere(regs, id))
-    if (listed.length === 0) {
+  async #removed(ids: readonly PrincipalId[], { proofs = [], approved, passkey }: RemovalOptions): Promise<Removed> {
+    // First: the step may have to wait for days, and whoever goes by this log hears of it now
+    const held = proofs.filter((p): p is LogPrincipalIdentity => 'id' in p), theirs = this.#signersDesk.regs().signers.proofs, proof = held.find(p => p.id in theirs)
+    const [asked, ...others] = [...approved === undefined ? [] : [approved], ...proofs.filter((p): p is Approver => 'ask' in p)]
+    if (proof !== undefined) await this.session.signEarly(proof, ids)
+    if (asked !== undefined) return this.#removedBy(asked, ids, held, others, proof === undefined ? this.#passkeyOf(passkey) : null)
+    if (proof === undefined) await this.#signRights()
+    return { stands: await this.session.removalStands(ids), ...await this.#signsNoMore(ids, held) }
+  }
+
+  /** The passkey whose word is asked for: the only one there is, or the one that somebody named. */
+  #passkeyOf(named?: string): PrincipalId | null {
+    const all = Object.entries(this.#signersDesk.regs().signers.proofs).flatMap(([id, kind]) => (kind === 'passkey' && (named === undefined || id === principalOf(named)) ? [id as PrincipalId] : []))
+    if (all.length > 1) throw Object.assign(new Error('REMOVAL_WHICH_PASSKEY: several passkeys sign for this log, so say which one'), { code: 'REMOVAL_WHICH_PASSKEY' })
+    return all[0] ?? null
+  }
+
+  /** The same with a passkey in the approval window. This device and `held` say theirs first, so that it is asked once, for all that is left. */
+  async #removedBy(approver: Approver, ids: readonly PrincipalId[], held: readonly LogPrincipalIdentity[], others: readonly Approver[], voter: PrincipalId | null): Promise<Removed> {
+    const desk = this.#signersDesk, here = this.id in desk.regs().signers.devices ? [this.identity, ...held] : held, left = [approver, ...others], all = [...here, ...left]
+    const off = this.#withoutThem(ids, held.length + 1), ends = off === null && stepAtOnce(desk.regs(), all) ? await this.#ends(new Set()) : [], changes = off ?? (ends.length > 0 ? ends : null)
+    let ask = changes === null ? null : askedFor(desk.regs(), changes), answer: SignersAnswer | null = null
+    if (changes !== null && here.length > 0) {
+      answer = await (ask === null ? this.changeSigners(changes, { with: here }) : this.answerSigners(ask, { with: here })).catch((error: unknown) => { notOnSigners(error); return null })
+      ask = answer?.ask ?? null
+    }
+    const regs = desk.regs(), says = changes === null || (here.length > 0 && ask === null) ? [] : ask === null ? [asksFor(await this.#withEnds(changes, all), regs.signers.step)] : regs.signersAsks.has(ask) ? [answers(regs, ask)] : []
+    const { vote, fact } = await this.session.askForRemoval(approver, ids, says, voter)
+    await vote()
+    // A word counts under the step it was given under
+    const stands = await this.session.removalStands(ids), res = await fact()
+    if (res?.ok === true) { ask ??= res.entry.id; answer = others.length > 0 ? await this.answerSigners(ask, { with: others }) : cameOf(desk, ask); if (!res.sent) this.#kick(0) }
+    else if (res !== null) throw Object.assign(new Error(res.code), { code: res.code })
+    return { stands, refusedFromMs: off === null ? this.session.nowMs() : answer?.dueMs ?? null }
+  }
+
+  /**
+   * That this device was removed here, by whose key and when; null: it wasn't. Its person has to be told at once and plainly, for it may not have been them. `own`: a device of their own account
+   * did it. `signs`: this one still stands among those who sign. Then its key and the recovery code are two, and bring everything back at once: a new device on the same
+   * phone calls `removeDevice(byHex, { proofs: [<this device's key>, <the code>] })`.
+   */
+  wasRemoved(): OwnRemoval | null {
+    const regs = this.session.authority?.latest().registers, by = regs?.revoked.get(this.id)
+    if (regs === undefined || by === undefined) return null
+    const account = regs.accounts.get(this.id), theirs = regs.accounts.get(by.byHex), name = regs.displayNames.get(displayNameKey(by.byHex, theirs))
+    return { ...by, ...(name === undefined ? {} : { name }), own: account !== undefined && account === theirs, signs: this.id in regs.signers.devices }
+  }
+
+  /** How far the removal of a device that was removed goes by now (`Removed.stands`): it changes once somebody signs who does that for this log. */
+  removalStands(principalHex: string): Promise<RemovalStands> { return this.session.removalStands([principalOf(principalHex)]) }
+
+  /** What takes keys off the lists, with this device in their place where it signs nothing yet; null: nothing is left to do. `keys`: how many proofs are at hand. */
+  #withoutThem(ids: readonly PrincipalId[], keys: number): readonly SignerChange[] | null {
+    const regs = this.#signersDesk.regs(), listed = ids.filter(id => signsHere(regs, id)), own = !ids.includes(this.id) && this.#shouldSign(this.id) ? [letIn(regs, this.id)] : []
+    if (listed.length > 0) return [...own, { remove: listed }]
+    // With two of the owner's keys at hand this device signs from now on, in place of those that were removed and still stand there
+    const gone = Object.keys(regs.signers.devices).filter(id => regs.revoked.has(id as PrincipalId)).sort()
+    return keys > 1 && own.length > 0 ? [...own, ...(gone.length > 0 ? [{ remove: gone }] : [])] : null
+  }
+
+  /** The step that takes keys off the lists, and from when on every reader has it. */
+  async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly LogPrincipalIdentity[] = []): Promise<{ readonly refusedFromMs: number | null }> {
+    const regs = this.#signersDesk.regs(), changes = this.#withoutThem(ids, proofs.length), by = this.#withProofs(proofs), listed = ids.some(id => signsHere(regs, id))
+    if (changes === null) {
       // Who votes by a role is off with it. Only where the log can't go on without them it takes a step, and these keys may be enough for one
-      const by = this.#withProofs(proofs)
       if (stepAtOnce(regs, by)) await this.goOnWithout({ with: by })
       return { refusedFromMs: this.session.nowMs() }
     }
-    if (!(this.id in regs.signers.devices) && proofs.length === 0) return { refusedFromMs: null }
-    const own = this.#shouldSign(this.id) && !ids.includes(this.id) ? [letIn(regs, this.id)] : [], changes = [...own, { remove: listed }], by = this.#withProofs(proofs)
+    if (listed && !(this.id in regs.signers.devices) && proofs.length === 0) return { refusedFromMs: null }
     const asked = askedFor(regs, changes)
     const answer = await (asked === null ? this.changeSigners(changes, { with: by }) : this.answerSigners(asked, { with: by })).catch((error: unknown) => { notOnSigners(error); return null })
-    return { refusedFromMs: answer?.dueMs ?? null }
+    return { refusedFromMs: listed ? answer?.dueMs ?? null : this.session.nowMs() }
   }
 
   /**
@@ -6607,7 +6692,11 @@ export class LogApplicationSession {
   #rightsTimer: ReturnType<typeof setTimeout> | null = null
   /** Whatever goes by this log's rights hears of a change as soon as it is final: enough of its signers sign that state (`LogSession.signRights`), and the others only if those don't. */
   async #signRights(): Promise<void> {
-    if (!this.#signsStates()) return
+    // What it took from somebody it says early. The word of one who signs counts so by itself, where it takes more
+    if (!this.#signsStates()) {
+      await this.session.signEarly().catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-signed') })
+      return
+    }
     const { need } = this.session.authority!.latest().registers.signerLists.get('roots')!, turn = Math.max(0, this.#stateSigners().indexOf(this.id) + 1 - need)
     const left = await this.session.signRights(Math.min(turn, MAX_RIGHTS_TURNS) * RIGHTS_TURN_MS).catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-signed'); return null })
     if (left === null || this.#rightsTimer !== null) return

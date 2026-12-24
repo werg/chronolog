@@ -2,7 +2,7 @@
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import { bytesToHex, hexToBytes, NO_STEP, type Path, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
 import { MAX_SHOWN_ROWS, shownSigners, type ShownRow, type ShownRows } from '@chronolog/kernel'
-import { pathsOf, readRows, ShownError, wordValues, type WordStart } from '@chronolog/state-tree/shown'
+import { type EarlyVote, pathsOf, readRows, ShownError, wordValues, type WordStart } from '@chronolog/state-tree/shown'
 import { type OpenedEntry, readOpened } from './entry-log.js'
 import type { AuthorityTree } from './authority-tree.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
@@ -54,8 +54,8 @@ async function stepShown(session: ShowRowsAccess, registers: AuthorityRegisters,
 }
 
 /** Rows of `domain` for others. `checkpoint` is one of this log with the word of enough signers, `hints` what came beside it or what this device made it of. */
-export async function showRows(session: ShowRowsAccess, { domain, votes }: Pick<BootCheckpoint, 'domain' | 'votes'>, hints: SignedState, rows: readonly ShownRow[], { as, from = NO_STEP, neighbours = false }: ShowRowsOptions = {}): Promise<ShownWithKeys> {
-  const named = rootNamed(votes), genesis = await session.logGenesis(), registers = session.registers(), last = registers.signers.step
+export async function showRows(session: ShowRowsAccess, { domain, votes }: { readonly domain: string; readonly votes: BootCheckpoint['votes'] | EarlyVote }, hints: SignedState, rows: readonly ShownRow[], { as, from = NO_STEP, neighbours = false }: ShowRowsOptions = {}): Promise<ShownWithKeys> {
+  const named = rootNamed('vote' in votes ? [votes.vote] : votes), genesis = await session.logGenesis(), registers = session.registers(), last = registers.signers.step
   if (named === null) throw new Error('CHECKPOINT_VOTES_INVALID')
   if (!sameStep(named.under, last)) throw new Error('SHOW_STEP_OLD: these votes stand under an earlier step of the log')
   if (as === undefined && from.number !== 0) throw new Error('SHOW_FROM: who does not know this log begins at its genesis')

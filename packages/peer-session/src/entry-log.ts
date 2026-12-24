@@ -809,6 +809,9 @@ export class EntryLogs {
   /** What was made here of `domain` and isn't done with, oldest first. */
   mine(domain: string): KeptEntry[] { return [...this.#mine.get(domain)?.values() ?? []].sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1)) }
 
+  /** Whether this device made something in `domain` that nobody else has yet. */
+  anyUnsent(domain: string): boolean { return [...this.#unsent.values()].some(row => row.domain === domain) }
+
   /** Changes what this device keeps beside a copy it made: `unsent`, `mine`. */
   note(domain: string, copy: string, change: (row: KeptEntry) => KeptEntry): void {
     const held = this.#held.get(domain)?.get(copy)

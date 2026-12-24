@@ -1,14 +1,16 @@
 /** How a session's folds judge what an entry shows of another log (`@chronolog/state-tree/shown`, docs/SHOWN.md). */
 import { blake3Sync, bytesToHex } from '@chronolog/canonical'
-import { encodeKernelCbor, FoldInterruptedError, type KeyOf, type ShownCheck, type SourceOf } from '@chronolog/kernel'
+import { encodeKernelCbor, FoldInterruptedError, type KeyOf, type SourceOf } from '@chronolog/kernel'
 import { seated, WitnessError } from '@chronolog/state-tree/check'
 import { firstRecord, readSourceRule, readWord, ShownError, ShownKeyMissing, takeShown, type SourceRecord, type Word } from '@chronolog/state-tree/shown'
+import type { AuthorityCheck } from './authority-sources.js'
+import { readSources, settleSources } from './source-rules.js'
 
 /** So many words are remembered: entries of one time bring the same few. */
 const WORDS_KEPT = 256
 
 /** The signatures of a word are checked once here, whoever brings it and however often a fold runs again. */
-export function shownCheck(keyOf: KeyOf): ShownCheck {
+export function shownCheck(keyOf: KeyOf): AuthorityCheck {
   const names = new WeakMap<object, string>(), known = new Map<string, Word | ShownError>()
   const word = (of: SourceOf, root: Uint8Array, value: unknown): Word => {
     let name = names.get(value as object)
@@ -23,11 +25,11 @@ export function shownCheck(keyOf: KeyOf): ShownCheck {
     return found
   }
   return {
-    take: (shown, held, atMs) => {
+    take: (shown, held, atMs, may) => {
       try {
-        const { given, record, takes } = takeShown(shown, (held ?? null) as SourceRecord | null, atMs, word)
+        const { given, record, takes, settled } = takeShown(shown, (held ?? null) as SourceRecord | null, atMs, word, may)
         // One that had ended before is refused, so this part ended it
-        return { given, record, takes, ended: record !== null && record.ended !== null }
+        return { given, record, takes, ended: record !== null && record.ended !== null, ...(settled === undefined ? {} : { settled }) }
       } catch (error) {
         // The code alone: an outcome stands in the state, and the words of an error do not
         if (error instanceof ShownError) return { refused: error.code }
@@ -35,7 +37,12 @@ export function shownCheck(keyOf: KeyOf): ShownCheck {
         throw error
       }
     },
-    seated: (record, device, cohort, until, slots) => { try { return seated(record, device, cohort, until, slots) } catch (error) { if (error instanceof WitnessError) return false; throw error } },
+    seated: sits,
+    rules: { readSources, settleSources },
     source: value => { const said = readSourceRule(value); return said === null ? null : { name: said.name, record: said.rule === null ? null : firstRecord(said.rule) } },
   }
+}
+
+function sits(record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array): boolean {
+  try { return seated(record, device, cohort, until, slots) } catch (error) { if (error instanceof WitnessError) return false; throw error }
 }

@@ -37,14 +37,14 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
 | `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
 | `content` | ids of the content its programs may read | everywhere |
-| `approved` | the leaf (section 2) of each `do/n` and `say/n`, in their order: the author was shown these and agreed to them. Then, as text, the origin of the page that asked, if one did | domains whose program asks for it |
+| `approved` | the leaf (section 2) of each `do/n` and `say/n`, and of a vote's `root` and `out`, in their order: the author was shown these and agreed to them. Then, as text, the origin of the page that asked, if one did | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
 | `signers` | ids of those beside the author whose signatures stand in a command for its program to check, ascending, each once, at most 512 | domains with a batch program, section 4 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
 | `clock` | what the author's clock said when the programs ran for them, where that was before the entry's date. Programs read it as `tx.clockMs`, and no rule goes by it. Earlier than the date, and by no more than the bindings of the topics it writes allow (`config.clockBehindMs`, else `CLOCK_BEHIND`). A topic whose binding says nothing of it is given the date | with commands |
-| `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `came`, `place/0` …, `agree/0` … | section 11 | votes |
+| `under`, `list/0` …, `also`, `closed`, `root`, `out`, `seen`, `came`, `signs`, `place/0` …, `agree/0` … | section 11 | votes |
 
 **Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without
 `approved` is refused there with `ENTRY_NEEDS_APPROVAL:<topic>`, at its place, before the program runs and without a fee. The part comes from the app that holds the author's key, after
@@ -460,6 +460,7 @@ together with others, so that a shown one stays small.
 | `also` = [vote, …] | The voter lists what those votes list, by their ids, ascending, each once and at least one |
 | `closed` = T | The voter has listed everything dated up to and including T that it ever will |
 | `root` = F, A, R, P | The domain's root R at the cut F, under the authority as of A. P is the hash of what the signer made of that state for who waits for it (a picture of the page, as it is stored), or `null`. With F = `null` an early one, see below; it has no P |
+| `out` = [device, …], place | Only beside a `root` with a cut, in the word of one of the owner's proofs ([SHOWN.md](SHOWN.md) §1): the devices it puts out, by their ids, ascending, each once, 1 to 1,024; and the device that takes the place of the one among them that signs, or `null` |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
 | `came` = `from`, group, after, through, digest | What came in among the topics of the voter's group, see below. `from` is the start of the segment of voters, and the groups of a segment count from 0 |
 | `signs` = [copy, …] | Other votes of this voter that this one's signature stands for too, by their copies: ascending, each once, 1 to 256. Only in a vote on the authority, whose votes everybody reads |

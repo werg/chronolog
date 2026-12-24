@@ -3,9 +3,10 @@ import { bytesToHex, NO_STEP } from '@chronolog/canonical'
 import { encodeKernelCbor, MAX_SHOWN, MAX_SHOWN_ROWS, onceMark, readShown, shownFits, shownPart, type EntryPart, type ShownRows, type SourceOf } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { Tree } from './index.js'
-import { A, AT, F, fill, keyOf, KEYS, laptop, madeStep, passkey, person, phone, service, tablet, thief, took, type Person } from './path-check.fixture.js'
-import { after, AGAIN, at, KINDS, other, ROW, RULE, show, type Said, source, src, STATE, stateTree, SWAP, TAKER } from './shown.fixture.js'
-import { checkShown, firstRecord, MAX_HELD_ROOTS, readSourceRule, readWord, ShownKeyMissing, sourceValue, takeShown, type ShownTaken, type SourceRecord, type SourceRule } from './shown.js'
+import type { ShownStep } from './signers.js'
+import { A, AT, code as codeKey, F, fill, idOf, keyOf, KEYS, laptop, madeStep, passkey, person, phone, service, tablet, thief, took, vote, type Person, type VoteSaid } from './path-check.fixture.js'
+import { after, AGAIN, at, inDomain, KINDS, other, ROW, RULE, show, type Said, source, src, STATE, stateTree, SWAP, TAKER } from './shown.fixture.js'
+import { checkShown, firstRecord, MAX_AHEAD_MS, MAX_HELD_ROOTS, readSourceRule, readWord, ShownKeyMissing, sourceValue, takeShown, wordValues, type ShownTaken, type SourceRecord, type SourceRule } from './shown.js'
 
 const word = (of: SourceOf, root: Uint8Array, value: unknown) => readWord(of, root, value, keyOf)
 const take = (shown: ShownRows, record: SourceRecord | null = null, at: number | null = F + 50): ShownTaken => takeShown(shown, record, at, word)
@@ -114,8 +115,8 @@ describe('a source that the domain has a record of', () => {
     const on = take(show('home', src, { from: after(src.from, SWAP, one), at: one, steps: [second], under: two, by: [service, tablet], ...at(2) }), held).record
     expect(steps(on)).toEqual([0, 1, 2])
     expect(steps(take(show('home', src, { steps: [first, second], under: two, by: [service, tablet] }), record()).record)).toEqual([0, 1, 2])
-    // A word under the step before still counts, and those who were let go do not
-    expect(steps(take({ ...under }, on).record)).toEqual([0, 1, 2])
+    // A new root counts under the last step alone, and those who were let go do not
+    expect(code(() => take({ ...under }, on))).toBe('shown:step')
     expect(code(() => take(show('home', src, { steps: [first], under: one, by: [laptop, phone], ...at(3) }), on))).toBe('shown:word')
     // One made up for a step that never was
     expect(code(() => take(show('home', src, { from: after(src.from, AGAIN, one), at: one, by: [phone, tablet], ...at(1) }), held))).toBe('shown:word')
@@ -160,6 +161,71 @@ describe('a source that the domain has a record of', () => {
     const split = take(show('home', src, at(2, { through: F + 1, authority: A + 1 })), held)
     expect(split.record).toEqual({ ...held, ended: { split: [bytesToHex(fill(1)), bytesToHex(fill(2))] } })
     expect(code(() => take(show('home', src, at(3)), split.record))).toBe('shown:ended')
+  })
+
+  it('a signer that was taken off says nothing more, of whatever time, and it ends the source no more', () => {
+    const owners: readonly SignerChange[] = [{ remove: [phone.id] }], step = madeStep(owners, NO_STEP, { log: src.log }), now = took(src.from, owners)
+    const on = (n: number, record: SourceRecord) => take(show('home', src, { steps: [step], under: now, by: [laptop, service], ...at(n) }), record).record!
+    const theirs = (n: number, more: VoteSaid = {}) => show('home', src, { by: [phone, service], ...at(n, more) })
+    const held = on(9, take(theirs(1), record()).record!)
+    expect(held.roots.map(r => r.root)).toEqual([bytesToHex(fill(9)), bytesToHex(fill(1))])
+    // Also of the time before: it could be dated as they like
+    expect([theirs(2), theirs(3, { through: AT }), theirs(4, { through: AT + 100 }), theirs(5, { through: F + 1, authority: A + 1 })].map(s => code(() => take(s, held)))).toEqual(Array(4).fill('shown:step'))
+    // What it had said ahead goes with the step
+    const ahead = take(theirs(6, { through: AT + 50 }), record({ old: null })).record!
+    expect(on(9, ahead).roots.map(r => r.root)).toEqual([bytesToHex(fill(9))])
+    // A source that it ended by two roots for one time counts again
+    const split = take(theirs(7, { through: F + 1, authority: A + 1 }), take(theirs(1), record()).record).record!
+    expect(split.ended).not.toBe(null)
+    expect(code(() => take(theirs(8), split))).toBe('shown:ended')
+    expect(on(9, split)).toMatchObject({ ended: null, roots: [{ root: bytesToHex(fill(9)) }], steps: [{ number: 0 }, { number: 1 }] })
+  })
+
+  it('one key\'s early word is for who takes it alone, and leaves no root in the record', () => {
+    const home = inDomain(src, 'authority'), of = { rule: { of: [src.from.log, 'authority'], at: [['notes']] } as const }, over = stateTree().root
+    const said = (more: VoteSaid = {}, from = home.first): ShownRows => ({ ...show('home', home), word: wordValues(from, home.from, 'authority', [], { vote: vote(thief, { log: src.log, domain: 'votes/authority', over, through: F, authority: F, ...more }), opens: [] }) })
+    const early = (shown: ShownRows, held = record(of.rule), at: number | null = F) => takeShown(shown, held, at, word, { early: true, barred: [] }), why = (f: () => unknown) => code(f)
+    const { given, record: after } = early(said())
+    expect(given).toMatchObject({ by: { throughMs: F, weight: 0 }, early: { by: thief.id, devices: [phone.id, laptop.id].sort(), proofs: [passkey.id, codeKey.id].sort(), opens: [] } })
+    expect(after).toEqual(record(of.rule))
+    // No topic, and nobody a log introduces itself to
+    expect([why(() => take(said(), record(of.rule))), why(() => take({ ...said(), of: home.of }))]).toEqual(['shown:kind', 'shown:kind'])
+    // Not in place of a newer root, not ahead of time, not by other rights, nor for another state
+    const enough = take(show('home', home), record(of.rule)).record!
+    expect(why(() => early(said(), enough))).toBe('shown:old')
+    expect(why(() => early(said({ through: F + 1, authority: F + 1 }), enough))).toBe('taken')
+    expect(why(() => early(said({ through: F + 60_001, authority: F + 60_001 })))).toBe('shown:early')
+    expect([said({ authority: F - 1 }), said({ over: fill(9) }), said({ domain: 'votes/app' }), said({ log: other.log })].map(s => why(() => early(s)))).toEqual(Array(4).fill('shown:word'))
+    // Who was put out signs for nothing here
+    expect(why(() => takeShown(show('home', home, { by: [phone, service] }), record(of.rule), F, word, { early: true, barred: [phone.id] }))).toBe('shown:word')
+    expect(why(() => takeShown(show('home', home, { by: [laptop, service] }), record(of.rule), F, word, { early: true, barred: [phone.id] }))).toBe('taken')
+  })
+
+  it('whom a proof put out makes no step alone, and is heard again after one that two of the owner\'s keys made', () => {
+    const home = inDomain(src, 'authority'), of = { rule: { of: [src.from.log, 'authority'], at: [['notes']] } as const }, held = record(of.rule), DAY = 86_400_000
+    const changes: readonly SignerChange[] = [{ admit: tablet.id, lists: { roots: 1 } }], now = took(home.from, changes)
+    const by = (step: ShownStep, signs: Person, barred = [phone.id]) => takeShown(show('home', home, { steps: [step], under: now, by: [signs, tablet, service], ...at(1) }), held, F, word, { early: true, barred })
+    const made = (asks: Person, says: readonly Person[]) => madeStep(changes, NO_STEP, { asks, says, kinds: KINDS, log: src.log })
+    /** One key alone, and after its days the word of whoever counts them. */
+    const waited = (asks: Person, says: readonly Person[]): ShownStep => {
+      const first = made(asks, says), about = idOf(first.ask, first.ask.parts.map(p => p.part))
+      return { ...first, words: [...first.words, ...madeStep(changes, NO_STEP, { asks, says: [service], about, word: { from: AT, to: AT + 7 * DAY }, log: src.log, at: AT + 7 * DAY }).words] }
+    }
+    // More than half of the devices is one key, and the phone is needed for it
+    const alone = waited(phone, [laptop])
+    expect(by(alone, laptop, []).record!.steps).toHaveLength(2)
+    expect(code(() => by(alone, laptop))).toBe('shown:step')
+    // Somebody else's one key makes a step, and the phone stays out
+    expect(by(waited(passkey, []), laptop)).toMatchObject({ record: { steps: [{ number: 0 }, { number: 1 }] } })
+    expect(by(waited(passkey, []), laptop)).not.toHaveProperty('settled')
+    expect(code(() => by(waited(passkey, []), phone))).toBe('shown:word')
+    // Two of them settle it: without the phone, and with it
+    for (const step of [made(passkey, [codeKey]), made(phone, [laptop, codeKey])]) expect(by(step, phone)).toMatchObject({ settled: true, record: { steps: [{ number: 0 }, { number: 1 }] } })
+  })
+
+  it('no root is of a time to come', () => {
+    const of = (ahead: number) => code(() => take(show('home', src, at(1, { through: F + ahead })), record(), F))
+    expect([of(MAX_AHEAD_MS), of(MAX_AHEAD_MS + 1)]).toEqual(['taken', 'shown:early'])
   })
 
   it('keeps the newest roots, and a word within `old` counts whether they hold it or not', () => {

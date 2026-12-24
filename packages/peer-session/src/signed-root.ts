@@ -3,7 +3,7 @@
  * step it stands under and the root, and nothing else of the vote: neither what it lists nor, in a private domain, the key it was sealed with.
  */
 import { bytesToHex, compareBytes, type StepName } from '@chronolog/canonical'
-import { decodeAnyEntry, decodeEntry, readVoteRoot, showParts } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, readVoteRoot, showParts, type VoteOut } from '@chronolog/kernel'
 import { type LogSigners, rootsList, type ShownEntry, type ShownStep, walkSteps } from '@chronolog/state-tree/signers'
 import type { OpenedEntry } from './entry-log.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
@@ -24,6 +24,12 @@ export interface WrongRoot {
 
 /** The vote with its root and nothing else. */
 export const showRoot = (vote: Pick<OpenedEntry, 'entry' | 'sealing'>): ShownEntry => showEntry(vote, ['under', 'root'])
+/** The same of an early word, with whom it puts out (`out`). Null: one of `proofs` that names nobody, and puts out nobody. */
+export function showEarly(vote: Pick<OpenedEntry, 'entry' | 'sealing'>, proofs: object): { readonly vote: ShownEntry; readonly out?: VoteOut } | null {
+  const { head, parts } = decodeEntry(vote.entry), out = readVoteRoot(parts)?.out
+  if (out === undefined) return bytesToHex(head.by) in proofs ? null : { vote: showRoot(vote) }
+  return { vote: showEntry(vote, ['under', 'root', 'out']), out }
+}
 
 /** An entry with these of its parts, for somebody who gets no others. */
 export function showEntry({ entry, sealing }: Pick<OpenedEntry, 'entry' | 'sealing'>, names: readonly string[]): ShownEntry {

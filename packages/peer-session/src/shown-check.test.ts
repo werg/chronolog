@@ -6,7 +6,7 @@ import { sourceValue, type SourceRecord, type SourceRule } from '@chronolog/stat
 import { Tree } from '@chronolog/state-tree'
 import { describe, expect, it } from 'vitest'
 import { entryBy } from '../../kernel/src/entry.fixture.js'
-import { keyOf, laptop, madeStep, passkey, phone, service, tablet, took } from '../../state-tree/src/path-check.fixture.js'
+import { AT, keyOf, laptop, madeStep, passkey, phone, service, tablet, took } from '../../state-tree/src/path-check.fixture.js'
 import { AGAIN, KINDS, RULE, show, src } from '../../state-tree/src/shown.fixture.js'
 import { shownCheck } from './shown-check.js'
 
@@ -23,7 +23,7 @@ function device(check: ShownCheck, from: DomainFoldState | null = null) {
   const fold = async (facts: readonly LogEntry[]) => (await e.fold(facts.map(entry => ({ entry, authority, authorityPosition: 0 })))).map(o => o.reason ?? o.status)
   return { fold, state: () => decodeKernelCbor(encodeKernelCbor(e.exportState())) as DomainFoldState, a: () => e.getTopicState('a'), record: () => e.getTopicState('source/home') as SourceRecord }
 }
-let clock = 1000
+let clock = AT
 const says = (rule: Partial<SourceRule>) => entryBy(ann, ++clock, { log: LOG, commands: [], says: [{ relation: 'source', value: sourceValue('home', { ...RULE, ...rule }) }] })
 const pays = (command: string, shown: ShownRows) => entryBy(ann, ++clock, { log: LOG, commands: [{ topic: 'a', command, input: {} }], shown: [shown] })
 /** Nothing but the root with its word. */

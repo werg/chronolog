@@ -116,7 +116,7 @@ describe('who signs for a page, with every other device away', () => {
     // It still stands on the list, and one device's no stops nothing
     expect([tablet.signersWaiting().filter(w => w.changes.some(c => 'remove' in c)).length, tablet.whoSigns().step.number]).toEqual([1, 1])
     // Nor does asking again make a second one
-    expect(await tablet.removeDevice(phone.id, { proofs: [p.passkey] })).toEqual({ refusedFromMs })
+    expect(await tablet.removeDevice(phone.id, { proofs: [p.passkey] })).toMatchObject({ refusedFromMs })
     await p.pass(USUAL_WAIT_MS + 10_000)
     expect(await p.devices(tablet)).toEqual([p.laptop.id, tablet.id].sort())
     await p.close()
@@ -132,7 +132,7 @@ describe('who signs for a page, with every other device away', () => {
     expect(await p.devices(phone)).toEqual([p.laptop.id, phone.id].sort())
     // Two devices: one is no half any more
     await laptop.sync()
-    await phone.removeDevice(laptop.id).then(r => { expect(r).toEqual({ refusedFromMs: null }) })
+    await phone.removeDevice(laptop.id).then(r => { expect(r).toMatchObject({ refusedFromMs: null }) })
     await tablet.sync()
     expect(tablet.signersWaiting().map(w => [w.by, w.dueMs])).toContainEqual([phone.id, null])
     await p.close()

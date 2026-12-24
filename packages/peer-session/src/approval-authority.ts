@@ -118,7 +118,7 @@ async function signers(a: Said<'signers_ask'> | Said<'signers_say'>, object: Obj
   if (a.relation === 'signers_ask') changes = a.changes
   else {
     const asked = readEntry(decodeEntry(await object({ entry: a.ask }))), said = asked.says.length === 1 && bytesToHex(asked.head.log) === log ? statementOf(asked.says[0]!) : null
-    if (said?.relation !== 'signers_ask' || 'from' in a.word || ('yes' in a.word && Object.keys(a.word.yes).length > 0)) throw new NotShown('This answers something that can\'t be read.')
+    if (said?.relation !== 'signers_ask' || 'from' in a.word) throw new NotShown('This answers something that can\'t be read.')
     ;({ changes, step } = said)
     no = 'no' in a.word
   }
