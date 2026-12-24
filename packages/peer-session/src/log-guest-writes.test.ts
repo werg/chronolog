@@ -789,6 +789,36 @@ describe('guest limits in the fold', () => {
     await Promise.all([d1.close(), d2.close(), owned.close()])
   }, 60_000)
 
+  it('a write that outlasts its sign-in waits for a new one of the same account', async () => {
+    const { clock, host, owned, genesis } = await limitedPage('service')
+    await openGuests(owned, 'signed-in', ['book'], { perKey: 1, perAccount: 1, perDomain: 100, windowMs: WINDOW })
+    const visitor = createLogIdentity()
+    const app = await LogApplicationSession.open({ genesis, identity: visitor, host, store: new MemoryBytesStore(), now: () => clock.t, syncIntervalMs: 0 })
+    const signIn = (accountId: string) => app.writeAsGuest({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId, issuedAtMs: clock.t, ttlMs: WINDOW / 4 }) })
+    clock.t = Math.ceil(clock.t / WINDOW) * WINDOW + 100
+    await app.sync()
+    signIn('acct:visitor')
+    const again = (Math.floor(clock.t / WINDOW) + 1) * WINDOW
+    await app.write('book', 'sign', 'a')
+    clock.t += 10
+    const waits = await app.write('book', 'sign', 'b')
+    expect((await waits.inspect()).pending).toEqual({ reason: 'guest-limit', againMs: again })
+    clock.t = again + 5
+    await app.session.writeLateAgain()
+    expect((await waits.inspect()).pending).toEqual({ reason: 'sign-in' })
+    // Somebody else on the same device doesn't write it for them
+    signIn('acct:other')
+    await app.session.writeLateAgain()
+    expect((await waits.inspect()).pending).toEqual({ reason: 'sign-in' })
+    signIn('acct:visitor')
+    await app.session.writeLateAgain()
+    await app.sync()
+    expect(await waits.materialized()).toMatchObject({ outcome: 'accepted' })
+    await owned.sync()
+    expect(await texts(owned)).toEqual(['a', 'b'])
+    await Promise.all([app.close(), owned.close()])
+  }, 60_000)
+
   it('an entry larger than the limit is refused, and one that the program refuses counts for the work it made', async () => {
     const { clock, owned, open } = await limitedPage('service', { perKey: 2, perAccount: 2, perDomain: 100, windowMs: WINDOW, maxEntryBytes: 600 })
     const guest = await open(createLogIdentity())
