@@ -3820,10 +3820,11 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       // What was loaded and is missing again is for the loop below, which gives up at some point
       if (!(error instanceof MissingDependencyError) || error.hash === paused) return null
       paused = error.hash
-      return load(error).catch(() => false).then(loaded => {
+      return loadWasiFault(cas, error, readPart, hydrated).catch(() => false).then(loaded => {
         // Why it could not be loaded is this device's matter and never the program's: the attempt ends
         // for the missing content, and the loop meets the failure itself
         if (!loaded) throw error
+        void faults.after(error)
         perfCount('wasi-proc-v3.fault-pause')
         stoppedFor.push(error)
       })

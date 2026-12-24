@@ -535,6 +535,7 @@ const FIRST_READ_AHEAD_BYTES = 256 * 1024
  */
 export class FaultReadAhead {
   #stops = 0
+  #reading = false
   readonly #faulted: string[] = []
 
   constructor(
@@ -544,17 +545,21 @@ export class FaultReadAhead {
     private readonly packages: Readonly<Record<string, string>>,
   ) {}
 
-  /** After a stop's own load (`loadWasiFault`): what it reads ahead. It never fails a run: what is wrong here, the run finds itself if it reads it. */
+  /**
+   * After a stop's own load (`loadWasiFault`): what it reads ahead, one stop's at a time. It never fails a run: what is wrong here, the
+   * run finds itself if it reads it. A run that starts again waits for it, one that goes on where it paused does not.
+   */
   async after(error: MissingDependencyError): Promise<void> {
     const root = error instanceof MissingContentTreeError ? error.treeRoot : error.hash
     this.#faulted.push(root)
-    if (++this.#stops <= FAULTS_WITHOUT_READ_AHEAD) return
+    if (++this.#stops <= FAULTS_WITHOUT_READ_AHEAD || this.#reading) return
+    this.#reading = true
     const bytes = FIRST_READ_AHEAD_BYTES * 2 ** Math.min(this.#stops - FAULTS_WITHOUT_READ_AHEAD - 1, 20)
     try {
       if (this.treeRoot !== null) await this.cas.readAhead([this.treeRoot], this.partition, bytes)
       const next = this.#beside(root)
       if (next.length > 0) await this.cas.readAhead(next, this.partition, bytes)
-    } catch { /* read when it is asked for */ }
+    } catch { /* read when it is asked for */ } finally { this.#reading = false }
   }
 
   /** The contents beside `root` in what holds it, those after it first; none when nothing here names it. */
