@@ -8552,7 +8552,8 @@ export class LogSession {
       const domain = this.domainOfTopic(topic) ?? '', bound = view.boundSince(domain)
       if ((bound.get(topic) ?? bound.get(templateOf(topic) ?? '') ?? placeMs) > placeMs) return null
       const guest = view.guest(entry, topic, domain, atMs, atMs, placeMs)
-      if (guest === undefined && !view.can(entry.by, 'write', topic, atMs, placeMs)) return null
+      // Where a program decides itself what a key may do, everybody's entries stand
+      if (guest === undefined && !view.can(entry.by, 'write', topic, atMs, placeMs) && !view.registersAt(placeMs).programsDecide(domain, [topic])) return null
       said.push(guest ?? null)
     }
     return JSON.stringify(said)
