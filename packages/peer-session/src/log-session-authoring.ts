@@ -8,7 +8,7 @@ import {
   decodeAnyEntry, decodeEntry, decodeKernelCbor, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
   MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, showPart,
   type AuthorityOracle, type CommandOutcomeRecord, type DomainFoldEngine, type Entry, type EntryCommand, type EntryDraft, type EntryExpectation, type EntryPart, type EntryRequest,
-  type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldRow, type LogEntry, type PendingStep, type SentEntry,
+  type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldInterruption, type FoldRow, type KeyOf, type LogEntry, type PendingStep, type SentEntry,
 } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
@@ -18,13 +18,14 @@ import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.
 import type { ActUntil, AttestedFold, OwnDraft, PreparedFold } from './log-session-derivations.js'
 import { claimNote } from '@chronolog/derivations'
 import { claimContext, commandTopics } from './log-session-derivations.js'
-import type { FoldedCut, PendingOutboxItem } from './log-session-types.js'
+import type { FoldedCut, PendingOutboxItem, ShownWithKeys } from './log-session-types.js'
 import type { DomainRecord } from './log-session-types.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionAuthoringAccess {
+  readonly keyOf: KeyOf
   /** The author time for a new fact of `domain`: the clock, kept above the newest anchor and the last write. */
   authorNow(domain: string): number
   /** Throws `AUTHOR_TIME_BEFORE_GENESIS` for an explicit author time before the log's genesis. */
@@ -37,11 +38,10 @@ export interface LogSessionAuthoringAccess {
   /** The lowest epoch of a group that the log takes a write of `atMs` under. */
   readonly lowestEpochAt: (group: string, atMs: number) => number
   readonly authorityView: LogAuthorityView | null
-  authorityAllowsMe(action: string): boolean
+  mayWriteIn(domain?: string): boolean
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
-  readonly keyOf: LogSession['keyOf']
   readonly wantKeys: LogSession['wantKeys']
   /** The keys of these are here from now on: something that stays names them. */
   keepKeys(ids: readonly Uint8Array[]): void
@@ -69,6 +69,7 @@ export interface LogSessionAuthoringAccess {
   foldMoves(domain: string): number
   /** The steps each stopped fold waits for. */
   readonly pendingSteps: ReadonlyMap<string, readonly PendingStep[]>
+  readonly interruptedFolds: ReadonlyMap<string, FoldInterruption>
   readonly deferredAttestFacts: Set<string>
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
@@ -139,6 +140,8 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    * content references its parts carry by itself (`declarations`).
    */
   readonly content?: readonly string[]
+  /** What it shows of other logs, and the keys behind the words in it. */
+  readonly shown?: ShownWithKeys
   /** The person was shown these commands and agreed to them: only an app that asked them itself says so (`LogEntry.approved`). */
   readonly approved?: boolean
   /**
@@ -177,7 +180,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
 
   // A device that holds no write here writes as a guest where the page opens writes (`opensWrites`):
   // to this log only, with its sign-in credential when it has one (`writeAsGuest`)
-  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
+  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.mayWriteIn(spec.domain) &&
     opensWrites(session.authorityView.latest().registers)
   const previews = (params.previews ?? []).map(p => {
     // Preview content is public: a private domain's would show what its readers alone may see
@@ -193,6 +196,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.request !== undefined ? { request: params.request } : {}),
     ...(params.expects !== undefined ? { expects: params.expects } : {}),
     ...(params.content !== undefined ? { content: params.content } : {}),
+    ...(params.shown !== undefined ? { shown: params.shown.rows } : {}),
     ...(params.approved === true ? { approved: true } : {}),
   }, {
     ...(params.authorTimeMs !== undefined && params.datedByClock !== true ? { backdated: true } : {}),
@@ -209,6 +213,8 @@ export interface AuthoredWrite {
   readonly provisionalOutcome: CommandOutcomeRecord | undefined
   /** Every command's outcome, in order. */
   readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
+  /** Why it has no outcome yet: what the fold here stopped at before it (`interruptedFolds`). Null for one that has, or that is folded in a moment. */
+  readonly pending: FoldInterruption | null
 }
 
 /** An entry of this device before anybody signed it. `seal`: a hidden author's own, made already. */
@@ -397,8 +403,8 @@ export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' |
 
 /** What `entry` says, for one that says it again. */
 export function draftOf(entry: LogEntry): EntryDraft {
-  const { request, commands, says, notes, expects, content, approved, along, signers, family, takes } = entry
-  return { request: request!, commands, says, notes, expects, content, approved, along, signers, family, ...(takes === null ? {} : { takes: takes.signed }) }
+  const { request, commands, says, notes, expects, content, shown, approved, along, signers, family, takes } = entry
+  return { request: request!, commands, says, notes, expects, content, shown, approved, along, signers, family, ...(takes === null ? {} : { takes: takes.signed }) }
 }
 
 /** Whoever takes an entry needs the keys of all whom it names, so its author has to have them first. */
@@ -535,7 +541,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       await stageAuthored(session, domain, claims, { origin: options.origin, attest: false, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}) }, group)
     }
   }
-  return { entry, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
+  return { entry, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes, pending: outcomes.length < topics.length ? session.interruptedFolds.get(domain) ?? null : null }
 }
 
 /** A write of this device said again at another time (`LogSession.#writeAgain`): the same request, a new entry. */

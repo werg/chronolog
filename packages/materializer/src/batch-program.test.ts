@@ -5,13 +5,13 @@ import { bytesToHex, encodeCanonicalCbor, hexToBytes, principalIdSync } from '@c
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { judgeMessage, readAnswer, verdictMessage } from './batch-messages.js'
+import { ABOUT, boundMessage, judgeMessage, readAnswer, verdictMessage } from './batch-messages.js'
 import {
   batchCounters, BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ADOPT_STEPS, PROGRAM_FAILED, resetBatchCounters, WORK_LIMIT, WrongNodeError,
   type BatchAdopted, type BatchContext, type BatchFact, type BatchProgram, type BatchRefused, type BatchRow, type BatchRun, type BatchState, type BatchStep,
 } from './batch-program.js'
 import {
-  amount, bad, begin, chase, config, del, empty, fact, declaring, facts, genesis, get, give, id, inCuts, judged, key, LIMITS, load, many, MODULE, NOW, onto, over, own, pay, people, privately, PUBLIC, put,
+  amount, asking, bad, begin, chase, config, del, empty, fact, declaring, facts, genesis, get, give, id, inCuts, judged, key, LIMITS, load, many, MODULE, NOW, onto, over, own, pay, people, privately, PUBLIC, put,
   random, read, recorded, rootsOf, run, seal, set, settle, signed, spin, Store, taken, topicOf, topsOf, unnamed, until, type Setting, type World,
 } from './batch-program.test-support.js'
 import { atTheEndOfTheStack } from '../../canonical/src/stack-end.test-support.js'
@@ -1204,6 +1204,73 @@ describe('a judge', () => {
     expect(program.judge(context, { ...step, committed: id(8, 8) }, store)).toEqual({ says: 'none' })
     expect(program.judge(context, { ...step, topics: topics.slice(1) }, store)).toEqual({ says: 'none' })
     expect(program.judge(context, { ...step, topics: topics.toReversed() }, store)).toEqual({ says: 'none' })
+  })
+
+  describe('a program that comes with the question', () => {
+    // The program of these tests knows the same way to be called, and misbehaves as it is told. What it says is nothing but bytes here
+    const say = (...payloads: Uint8Array[]): Uint8Array => boundMessage(MODULE, PUBLIC, payloads.map(payload => ({ payload, seal: new Uint8Array(0) })))
+    const MUCH = 50_000_000
+    const codeOf = (home: BatchProgram, payload: Uint8Array): string => {
+      const { world, store } = begin(home, people(5))
+      return run(home, world, facts([payload]), store).outcomes[0]!.code
+    }
+
+    it('answers from the message alone, in an instance of its own each time', async () => {
+      const { world, store } = begin(program, people(5)), before = batchCounters.instances
+      const payloads = [asking(WASM, ABOUT, MUCH), asking(WASM, say(pay('p1', 'p2', 3)), MUCH), asking(WASM, ABOUT, MUCH)]
+      const { outcomes } = run(program, world, facts(payloads), store)
+      expect(outcomes.map(o => o.code)).toEqual(['accepted', 'accepted', 'accepted'])
+      expect(readAnswer(outcomes[0]!.answer)).toEqual({ kind: 'about', about: program.about })
+      expect(readAnswer(outcomes[1]!.answer)).toEqual({ kind: 'bounds', facts: program.bound(PUBLIC, [{ payload: pay('p1', 'p2', 3), seal: new Uint8Array(0) }]) })
+      expect(outcomes[2]!.answer).toEqual(outcomes[0]!.answer)
+      expect(batchCounters.instances - before).toBeGreaterThanOrEqual(3)
+    })
+
+    it('is taken in once for a call, however many ask it', () => {
+      const { world, store } = begin(program, people(5)), before = { ...batchCounters }
+      // Taking it in for each would be more than a batch may do
+      const { outcomes } = run(program, world, facts(Array.from({ length: 60 }, () => asking(WASM, ABOUT, MUCH))), store)
+      expect(new Set(outcomes.map(o => o.code))).toEqual(new Set(['accepted']))
+      expect(batchCounters.alone - before.alone).toBe(0)
+      expect(batchCounters.instances - before.instances).toBeLessThanOrEqual(61)
+    })
+
+    it('has no answer if it runs out, traps, says too much or nowhere, or is no program', async () => {
+      const none = (message: Uint8Array, instructions = MUCH, bytes = WASM): void => { expect(codeOf(program, asking(bytes, message, instructions))).toBe('no_answer') }
+      none(ABOUT, 10)
+      for (const what of ['trap', 'spin', 'deep', 'outside', 'huge']) none(say(bad('bound', what)))
+      none(ABOUT, MUCH, key('no program'))
+      none(ABOUT, MUCH, WASM.slice(0, -1))
+      // Its own rules, and not what a batch program may take: 16 MiB
+      none(say(bad('bound', 'memory', 20)))
+    })
+
+    it('comes with its bytes and within what the fact may take, or the fact is refused', async () => {
+      expect(codeOf(program, asking(WASM, ABOUT, MUCH, false))).toBe(WORK_LIMIT)
+      expect(codeOf(program, asking(WASM, ABOUT, MUCH, true, 'c3'.repeat(32)))).toBe(WORK_LIMIT)
+      const small = await load(WASM, { maxGuard: MUCH })
+      // Alone it is twice as much
+      expect(codeOf(small, asking(WASM, ABOUT, 2 * MUCH))).toBe('accepted')
+      expect(codeOf(small, asking(WASM, ABOUT, 2 * MUCH + 1))).toBe(WORK_LIMIT)
+    })
+
+    it('says the same however the facts are cut, and to whoever judges the step, here or for another program', async () => {
+      const { world, store } = begin(program, people(5)), OTHER = 'b2'.repeat(32), evidence = encodeCanonicalCbor([])
+      const all = facts([asking(WASM, ABOUT, MUCH), pay('p1', 'p2', 1), asking(WASM, say(bad('bound', 'trap')), MUCH), asking(WASM, ABOUT, 10), asking(WASM, ABOUT, MUCH, true, 'c3'.repeat(32)), asking(WASM, ABOUT, MUCH)])
+      const whole = run(program, world, all, store)
+      expect(whole.outcomes.map(o => o.code)).toEqual(['accepted', 'accepted', 'no_answer', 'no_answer', WORK_LIMIT, 'accepted'])
+      for (const cuts of [[1, 1, 1, 1, 1, 1], [2, 4], [5, 1]]) for (const fresh of [true, false]) {
+        expect(recorded(inCuts(program, store.copy(), world, all, cuts, { ...PUBLIC, fresh }))).toEqual(recorded(whole))
+      }
+      const away = await load(WASM, {}, OTHER)
+      store.programs.set(OTHER, away)
+      for (const i of [0, 2, 3]) {
+        const step = { topics: [], fact: all[i]!, evidence }
+        expect(program.judge(PUBLIC, step, store)).toMatchObject(whole.outcomes[i]!)
+        const [told] = run(program, world, declaring(facts([judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, step))]), OTHER), store).outcomes
+        expect(readAnswer(told!.answer)).toMatchObject({ kind: 'verdict', verdict: whole.outcomes[i]! })
+      }
+    })
   })
 
   describe('for another program', () => {

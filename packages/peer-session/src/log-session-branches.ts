@@ -58,7 +58,7 @@ export interface LogSessionBranchesAccess {
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
   readonly identity: LogSession['identity']
-  authorityAllowsMe(action: string): boolean
+  mayWriteIn(domain?: string): boolean
   readonly authorityView: LogAuthorityView | null
   readonly privateContentBridge: LogSession['privateContentBridge']
   readonly logId: LogSession['logId']
@@ -95,6 +95,8 @@ export interface LogSessionBranchesAccess {
   provisionalFacts(domain: string): readonly LogEntry[]
   /** Every entry of the domain this device holds and can read, by id. */
   entriesOf(domain: string): ReadonlyMap<string, LogEntry>
+  /** Loads what the folds of these need (`LogSession.#readyFor`). */
+  readyFor(entries: readonly LogEntry[]): Promise<void>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }>
   readonly pseudonymSeeds: Map<string, Uint8Array>
@@ -112,7 +114,7 @@ function isolatedEntry(session: LogSessionBranchesAccess, spec: DomainRecord, en
   const at = options.authorTimeMs ?? session.now()
   const draft = {
     at, commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input })), notes: session.guestCredentialNotes(spec),
-    expects: options.expects ?? [], content: [...options.content ?? []].sort(), family: options.family ?? null,
+    expects: options.expects ?? [], content: [...options.content ?? []].sort(), family: options.family ?? null, shown: options.shown?.rows ?? [],
     // What it would do once its author agreed
     approved: true,
   }
@@ -134,6 +136,7 @@ async function foldIsolated(
   const { signal } = options, { scratch } = policy
   signal?.throwIfAborted()
   const { entry, key } = isolatedEntry(session, spec, engine, parts, options), factId = entry.id
+  await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
   if (!scratch) session.suppressPendingAttestations++
   try {
@@ -190,7 +193,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     ...view(base),
     simulate: async (parts, options = {}) => {
       if (parts.length === 0) throw new Error('SIMULATE_EMPTY')
-      const guest = domainLabel(spec) === 'public' && !session.authorityAllowsMe('write') &&
+      const guest = domainLabel(spec) === 'public' && !session.mayWriteIn(spec.domain) &&
         session.authorityView !== null && opensWrites(session.authorityView.latest().registers)
       const engine = base.clone()
       const { factId, outcomes } = await foldIsolated(session, spec, engine, parts, guest ? { ...options, family: null } : options, { authority: session.makeAuthorityOracle() })

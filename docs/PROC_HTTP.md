@@ -10,6 +10,12 @@ Compile the guest with `compileWasmContinuation(..., { allowWasi: true, maxMemor
 {"format":"chronolog-http/v2","id":"weather","url":"https://example.org/weather","method":"GET"}
 ```
 
+A `GET` may name up to 63 more addresses of the same site in `also`, each once. The owner approves the site, the device fetches all of them at the same time, and one delivery answers them, so a program that needs a hundred files pays for two steps and not for a hundred. The answers stand in the order the request names the addresses, whatever order they arrived in. `accept` (1 to 128 characters) is the one request header a program sets.
+
+```json
+{"format":"chronolog-http/v2","id":"files","url":"https://example.org/a","also":["https://example.org/b","https://example.org/c"],"method":"GET"}
+```
+
 Loop at a metered poll, as for `await_input`. A return of zero asks the VM to suspend at the next poll. A negative return indicates malformed input. A positive return gives the length of the UTF-8 receipt, available via `chronolog_proc.read_last_out`.
 
 ```c
@@ -41,7 +47,8 @@ The delivery carries a `chronolog-http-response/v2` receipt. The ML-DSA-65 signa
 - `origin` is the lower-cased `https://host[:port]` prefix of the request URL, the origin the person approved.
 - `approval` is `once`, `origin` (remembered for that origin) or `denied`.
 - A refusal has `approval: 'denied'`, `error: 'denied'` (the person said no) or `'invalid'` (the device would not show the request, for example a URL whose parsed origin differs from the displayed one), and no `via` or response fields.
-- An approved request names `via: 'direct'` (the device's own fetch) or `'tendriller-relay'` (a host relay used only when the origin refuses cross-origin requests). It has either a response (`status`, `sha256`, optional string `headers`, and inline `base64` or a CAS `bodyRef` with its `content` reference) or one fetch `error`: `blocked`, `network`, `timeout`, `redirect`, `too_large`, `rate_limited` or `uncertain`.
+- An approved request names `via: 'direct'` (the device's own fetch) or `'tendriller-relay'` (a host relay used only when the origin refuses cross-origin requests). It has either a response (`status`, `sha256`, optional string `headers`, and inline `base64` or a CAS `bodyRef` with its `content` reference) or one fetch `error`: `blocked`, `network`, `timeout`, `redirect`, `too_large`, `rate_limited`, `uncertain` or `undeliverable` (the response came, and the log refused for good the step that takes it in, as when the program crashes on it).
+- A response to a request with `also` has `parts` in place of `via`, `status` and `headers`: one for each address in order, either `via`, `status`, `length` and optional `headers`, or an `error` with its `via`. Its body (`sha256`, and `base64` or `bodyRef` with `content`) is those of the parts one after the other, at most 16 MiB. A part `{"error":"deferred"}` had no room left in it: the program asks for that address again.
 - No other fields appear, and the receipt is at most 16 KiB.
 
 A denial or failed fetch therefore ends the wait with a signed error the guest can read, instead of leaving it pending. The guest receives the receipt bytes through `read_last_out`. The device remains responsible for protecting credentials, verifying external responses and publishing content in the correct privacy partition.

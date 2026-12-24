@@ -12,7 +12,8 @@ import {
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
-import { afterAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { BatchModules } from '../../peer-session/src/batch-binding.js'
 import { give as giveTo, held, sealed as sealedBy, written } from '../../peer-session/src/entries.fixture.js'
 import { MAX_WAITING, outerEntry } from '../../peer-session/src/entry-log.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
@@ -59,7 +60,7 @@ class Shelf extends MemoryBytesStore {
 async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?: MemoryBytesStore, bind = true) {
   const clock = { t: 1_000_000 }
   const { genesis, entries: facts } = buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0, roundMs: 1 },
     domains: [domainOf(sealed)], ...groupsOf(sealed),
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...[reader, other].flatMap(r => admitAs(r.publicKeyHex, 'reader'))],
   })
@@ -72,7 +73,7 @@ async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?
   if (bind) expect(await a.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(people) })).toMatchObject({ ok: true })
   const reopen = (identity: LogPrincipalIdentity, store: MemoryBytesStore) =>
     LogSession.open({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t, store })
-  return { clock, open, reopen, a, module, facts }
+  return { clock, open, reopen, a, module, facts, genesis }
 }
 const send = async (s: LogSession, input: Uint8Array, authorTimeMs?: number) => {
   const bound = await s.boundOf(DOMAIN, 't0', input)
@@ -224,7 +225,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     const identity = createLogIdentity(), clock = { offsetMs: 0 }, now = () => Date.now() + clock.offsetMs
     const shop = new MemoryBytesStore(), host = new LogService({ identity, store: shop, now, autoVote: false })
     const log = await createLog(host, {
-      creator: owner, finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [domainOf(sealed)], ...groupsOf(sealed),
+      creator: owner, finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0, roundMs: 1 }), domains: [domainOf(sealed)], ...groupsOf(sealed),
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const binding = async (bind: (s: LogSession) => Promise<unknown>) => {
@@ -385,17 +386,24 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   })
 
   it('takes nobody with it when its author invented a signer', async () => {
-    const { a, clock, facts, open } = await setUp(sealed), ghost = createLogIdentity(), w = open(writer), told: string[][] = []
+    const { a, clock, facts, open, genesis } = await setUp(sealed), ghost = createLogIdentity(), w = open(writer), told: string[][] = []
     await reconcilePeerSessions(a, w)
-    const voter = open(owner)
+    // It votes without the group's key, so it can't look inside what it puts in order
+    const voter = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, now: () => clock.t })
     await giveTo(voter, AUTHORITY, facts)
     await giveTo(voter, AUTHORITY, a.heldEntries(AUTHORITY)!)
     const reader = open(other), input = pay('p1', 'p2', 1), topic = (await a.boundOf(DOMAIN, 't0', input))!.topics[0]!.name
     await reconcilePeerSessions(a, reader)
     reader.askForKeys(ids => { told.push([...ids]) })
     clock.t += 10
-    const bad = written(writer, { logId: a.logId, domain: DOMAIN, at: clock.t, commands: [{ topic, command: 'entry', input }], signers: [hexToBytes(ghost.id)] })
-    const sent = sealed ? await sealedBy(bad, writer, { group: GROUP, epoch: 1, key: KEYS[0]!, inside: [] }) : bad
+    const commands = [{ topic, command: 'entry', input }], bad = written(writer, { logId: a.logId, domain: DOMAIN, at: clock.t, commands, signers: [hexToBytes(ghost.id)] })
+    const seal = (entry: typeof bad) => sealedBy(entry, writer, { group: GROUP, epoch: 1, key: KEYS[0]!, inside: [] }), sent = sealed ? await seal(bad) : bad
+    if (sealed) {
+      // Nor does one of a family that this log isn't of, which nobody without the key can tell either
+      const odd = await seal(written(writer, { logId: a.logId, domain: DOMAIN, at: clock.t, commands, family: 'fa'.repeat(32) }))
+      expect(await reader.ingestPeerEntries(DOMAIN, [odd.entry], { keys: odd.keys })).toMatchObject({ rejected: 1, broken: 1 })
+      expect(await voter.ingestPeerEntries(DOMAIN, [odd.entry], { keys: odd.keys })).toMatchObject({ rejected: 0 })
+    }
     // Sealed, it is no entry for whoever can read it. In clear it waits, since the key may come
     expect(await reader.ingestPeerEntries(DOMAIN, [sent.entry], { keys: sent.keys })).toMatchObject({ rejected: sealed ? 1 : 0 })
     expect(told).toEqual(sealed ? [] : [[writer.id, ghost.id]])
@@ -431,6 +439,29 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     expect(a.interruptedFolds.size).toBe(0)
     expect(a.provisionalCommands(DOMAIN).map(c => c.parts[0]!.reason ?? 'accepted').sort()).toEqual(['accepted', 'no_verdict', 'no_verdict', 'no_verdict'])
     await a.close()
+  })
+
+  it('asks another module only where the author agreed to the command', async () => {
+    // The program of the tests, but one that wants to have its commands approved
+    const load = Reflect.get(BatchModules.prototype, 'load'), spy = vi.spyOn(BatchModules.prototype, 'load').mockImplementation(async function (this: BatchModules, ...args) {
+      const program = await load.apply(this, args)
+      if (program !== null) Object.assign(program, { about: { ...program.about, approves: true } })
+      return program
+    })
+    onTestFinished(() => { spy.mockRestore() })
+    const { a, clock, module, open } = await setUp(sealed), hash = module.slice('cas:sha256-'.length)
+    const topic = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
+    const input = judged(hexToBytes(hash), judgeMessage(hash, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) }), 'p1')
+    const ask = (approved: boolean) => {
+      clock.t += 10
+      return a.authorCommand({ domain: DOMAIN, topic, command: 'entry', content: [hash], input, approved })
+    }
+    await expect(ask(false)).rejects.toThrow('ENTRY_NEEDS_APPROVAL:')
+    await ask(true)
+    expect(a.provisionalCommands(DOMAIN).map(c => c.parts[0]!.outcome)).toEqual(['accepted'])
+    const cold = await coldCopy(a, open)
+    expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
+    for (const s of [a, cold]) await s.close()
   })
 
   it('gives a fact that waited its verdict and its outcome, although its log has gone on to another program meanwhile', async () => {
@@ -505,7 +536,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   it('takes over all topics of a template at once, or none, and those that come later are there too', async () => {
     const clock = { t: 1_000_000 }, crowd = Array.from({ length: 200 }, (_, i) => `p${i}`), own = config({ split: 2n ** 63n + 60n })
     const { genesis, entries: facts } = buildLogGenesis({
-      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0, roundMs: 1 },
       domains: [{ ...domainOf(sealed), topics: ['row/*'] }], ...groupsOf(sealed), initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(other.publicKeyHex, 'reader')],
     })
     const open = (identity: LogPrincipalIdentity) => giveKeys(new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t }))

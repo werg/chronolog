@@ -59,6 +59,33 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     expect(h.requests).toEqual([['cancel:0'], ['after:0']])
   })
 
+  it('a job stopped while it does something else leaves no unhandled rejection, and runs again whole', async () => {
+    const unhandled: unknown[] = []
+    const note = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', note)
+    try {
+      const onError = vi.fn()
+      const h = harness({ onError })
+      let runs = 0
+      h.prefetcher.enqueue({ key: 'saved session', priority: 'explicit', run: async fetch => {
+        runs++
+        const first = fetch(['metadata'])
+        // The job reads its store before it waits for the request: the stop comes in between
+        await new Promise(resolve => setTimeout(resolve, 5))
+        await Promise.all([first, fetch(['memory'])])
+      } })
+      h.state.onRequest = () => { h.state.onRequest = null; h.prefetcher.preempt() }
+      await h.settle()
+      await vi.waitFor(async () => { await h.settle(1000); expect(h.prefetcher.queued).toEqual([]) })
+      expect(unhandled).toEqual([])
+      expect(onError).not.toHaveBeenCalled()
+      expect(runs).toBe(2)
+      expect(h.requests).toEqual([['metadata'], ['metadata'], ['memory']])
+    } finally {
+      process.off('unhandledRejection', note)
+    }
+  })
+
   it('fills a resumed image at full speed: 64 MiB in 64 requests, with no wait between them, and stops at its size', async () => {
     const MiB = 1024 * 1024
     const h = harness({ bytesPerRequest: MiB })

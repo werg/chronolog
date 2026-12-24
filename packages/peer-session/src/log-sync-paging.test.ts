@@ -115,8 +115,10 @@ describe('log sync over long logs and wrong clocks', () => {
     const genesis = await createLog(host, { creator: owner, createdAtMs: clock.ms - 7_200_000,
       domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['notes'] }],
     })
-    for (const offMs of [-3_600_000, 2 * 86_400_000]) {
-      const device = session(host, genesis, owner, () => clock.ms + offMs)
+    const other = createLogIdentity()
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: other.id, role: 'writer' })
+    for (const [who, offMs] of [[owner, -3_600_000], [other, 2 * 86_400_000]] as const) {
+      const device = session(host, genesis, who, () => clock.ms + offMs)
       const booted = await device.bootFromHost()
       expect(booted.response.authenticated).toBe(true)
       await device.authorCommand({ domain: 'feed', topic: 'notes', command: 'add', input: { offMs }, authorTimeMs: clock.ms + offMs })

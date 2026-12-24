@@ -5,16 +5,9 @@
  * All of it follows from the entries folded and from nothing else. Whatever is no longer needed goes when the next entry is folded, never because time has
  * passed: a domain where nobody writes keeps its root.
  */
-import { guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
-
-/** A guest's write as the limits count it, by its id. The limits are those of its time: the reader's authority may start after it. */
-export type GuestRow = Pick<GuestQuotaItem, 't' | 'key' | 'account' | 'bytes' | 'limits'>
-
 export interface LogRows {
   /** How many entries are folded. */
   readonly count: number
-  /** The guests' writes that a later one may still be counted with (log-guest-quota.ts). */
-  readonly guests: ReadonlyMap<string, GuestRow>
   /** Entries settled by a batch whose dates a later batch may still take, with those dates: none of them settles again. */
   readonly settled: ReadonlyMap<string, number>
   /** How many entries of the domain the log had withdrawn: they are left out of the state. */
@@ -39,30 +32,24 @@ export interface ChainRow {
   readonly throughMs: number | null
 }
 
-export const NO_LOG_ROWS: LogRows = Object.freeze({ count: 0, guests: new Map(), settled: new Map(), withdrawn: 0, chain: null })
+export const NO_LOG_ROWS: LogRows = Object.freeze({ count: 0, settled: new Map(), withdrawn: 0, chain: null })
 
 /** An entry that was folded, in the order of the fold. `reachedMs`: what is dated up to there was decided with the batch that settled it. */
 export interface FoldedEntry {
   readonly id: string
   readonly t: number
-  readonly guest: GuestRow | null
   readonly batch?: { readonly reachedMs: number }
 }
 
-const counts = ({ t, limits }: GuestRow, last: number): boolean => guestQuotaWindow(t, limits).to > last || t + guestQuotaLookBackMs(limits) >= last
-
 /** The rows after `entries`, which were folded on top of `before`. What was withdrawn and where the chain stands is said as of now. */
 export function logRowsAfter(before: LogRows, entries: readonly FoldedEntry[], now: Pick<LogRows, 'withdrawn' | 'chain'>): LogRows {
-  const guests = new Map(before.guests), settled = new Map(before.settled)
-  let last = Number.NEGATIVE_INFINITY, reached = Number.NEGATIVE_INFINITY
-  for (const { id, t, guest, batch } of entries) {
-    last = Math.max(last, t)
-    if (guest !== null) guests.set(id, guest)
+  const settled = new Map(before.settled)
+  let reached = Number.NEGATIVE_INFINITY
+  for (const { id, t, batch } of entries) {
     if (batch === undefined) { reached = Math.max(reached, t); continue }
     settled.set(id, t)
     reached = Math.max(reached, batch.reachedMs)
   }
-  if (entries.length > 0) for (const [id, row] of guests) if (!counts(row, last)) guests.delete(id)
   for (const [id, t] of settled) if (t <= reached) settled.delete(id)
-  return { count: before.count + entries.length, guests, settled, ...now }
+  return { count: before.count + entries.length, settled, ...now }
 }

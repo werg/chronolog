@@ -3,18 +3,20 @@ import type { BlobReference } from './content-bytes.js'
 import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import type { EarlierVotes } from './log-session-checkpoint-format.js'
-import type { ShownEntry, ShownStep } from '@chronolog/state-tree/path-check'
+import type { ShownEntry, ShownStep } from '@chronolog/state-tree/signers'
 import type { ExportedViewCut, QuorumState } from './log-signatures.js'
-import type { ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
+import type { DomainDecisions, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { VoteFork } from './vote-book.js'
+import type { CommitteeKind } from './sequence-member.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
-import type { WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
+import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
+import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -255,6 +257,8 @@ export interface PeerIngestResult {
   readonly accepted: readonly string[]
   readonly added: readonly string[]
   readonly rejected: number
+  /** Of the rejected those that only the group's members could tell: a link that brought one did nothing wrong. */
+  readonly broken: number
 }
 
 export interface BootRequest {
@@ -402,11 +406,6 @@ export type SubmitEntryResult =
    * again under the new key.
    */
   | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: number; readonly reason: string }
-  /**
-   * Past the log's guest limits in the window of its author time (log-guest-quota.ts), as every
-   * replica counts them: refused for good. The author's session writes it again in a later window.
-   */
-  | { readonly ok: false; readonly code: 'quota'; readonly reason: string }
 
 /** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
 export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
@@ -609,7 +608,7 @@ export interface DomainReadEvidence {
     readonly final: number
     /** Facts it folds on top of them that are not final yet: each `accepted` or `provisional` in `factStatus`. */
     readonly provisional: number
-    /** Facts refused (late, before the genesis or by the guest limits): out of the state (`DomainFinality.refused`). */
+    /** Facts refused (late or before the genesis): out of the state (`DomainFinality.refused`). */
     readonly refused: number
     /** On the `settled-sequence` lane: the settled height the final facts end at. */
     readonly sequence?: SequenceCut
@@ -679,6 +678,11 @@ export interface FoldedCut {
   readonly settledCount: number
   /** The provisional facts folded after them, in fold order. */
   readonly provisional: readonly LogEntry[]
+  /**
+   * What its votes had decided when this was folded: the one record of how far this device has worked the domain out.
+   * Whatever a reader can ask goes by it, so that what counts as final is in the state too. `null`: nobody decides there.
+   */
+  readonly decided: DomainDecisions | null
   /** The engine holding their outcomes (outcomes of folded facts never change in it). */
   readonly engine: DomainFoldEngine
 }
@@ -695,6 +699,9 @@ export interface CandidateState {
 /** A program a candidate runs a topic under instead of its binding's (`LogSession.openCandidate`). */
 export type CandidateProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>
 
+/** What an entry shows of other logs, and the whole keys behind the words in it (they go beside it, `signersOf`, or into what is sealed). */
+export interface ShownWithKeys { readonly rows: readonly ShownRows[]; readonly keys: readonly WholeKey[] }
+
 export interface CandidateSimulationOptions {
   readonly authorTimeMs?: number
   readonly request?: EntryRequest
@@ -703,6 +710,7 @@ export interface CandidateSimulationOptions {
   readonly expects?: readonly EntryExpectation[]
   /** Content ids the write declares beyond its parts' references (`LogSubmission.content`): what its programs may read. */
   readonly content?: readonly string[]
+  readonly shown?: ShownWithKeys
   /** Stops a one-shot run of this simulation on a run lane at once (`modules.derive.runLane`); it then rejects with the reason. */
   readonly signal?: AbortSignal
 }
@@ -778,6 +786,12 @@ export interface LogSessionOptions {
    * orderer in place of another (default: ten minutes). What it isn't shown by then falls away.
    */
   readonly gatherMs?: number
+  /**
+   * How to load what voters agree by, for closings (docs/FINALITY.md): `loadCommitteeEngine` of `./native`, or
+   * `createCommitteeEngine` over bytes the caller fetches. Asked for only when a domain of this device needs a closing.
+   * Without it this device counts closings and votes, and leaves the agreeing on them to other voters.
+   */
+  readonly engine?: (kind: CommitteeKind) => Promise<ProtocolEngineFactory>
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with
@@ -1129,5 +1143,6 @@ export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>
   return finality.policy !== null || finality.sequence !== undefined
 }
 
+/** `accepted`: its signers accepted it and it is folded here, but the cut has not passed it. One that a stopped fold hasn't got to is `provisional`. */
 export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'
 

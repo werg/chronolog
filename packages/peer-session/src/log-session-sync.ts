@@ -42,9 +42,8 @@ export interface LogSessionSyncAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly online: boolean
   readonly pendingOutbox: PendingOutboxItem[]
-  readonly refusedWrites: Map<string, { readonly domain: string; readonly code: string; readonly reason?: string; readonly commandId?: string }>
-  /** A write of this device the service refused as past the guest limits: written again in a later window. */
-  requeueQuota(domain: string, entry: LogEntry): void
+  /** Remember that a write was refused for good, and why, also after a restart (`refusalOf`). */
+  keepRefusal(domain: string, factId: string, entry: LogEntry, refusal: { readonly code: string; readonly reason?: string }): void
   /** Writes of the outbox kept back for now (`LogSession.#heldBackWrites`): they stay in it. */
   heldBackWrites(domain: string): ReadonlySet<string>
   /** Note durably that these go to the service now; answers those that must not (written again meanwhile). */
@@ -72,6 +71,7 @@ export interface LogSessionSyncAccess {
   readonly outside: LogStanding | null
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
+  mayWriteIn(domain?: string): boolean
   rewrappedTotal: number
   rebuildDomainEngine(domain: string): Promise<void>
 }
@@ -107,9 +107,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     // Refused for good: the write leaves the outbox and this device's state (no ghost write that
     // only this device sees); its outcome stays readable by fact id
     done.add(item)
-    session.refusedWrites.set(item.factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: item.entry.request!.id })
-    // Past the guest limits: recorded (before the outbox forgets it) and written again later
-    if (code === 'quota') session.requeueQuota(domain, item.entry)
+    session.keepRefusal(domain, item.factId, item.entry, { code, ...(reason !== undefined ? { reason } : {}) })
     session.entries.forget(domain, session.entries.rows(domain, item.factId).map(row => row.copy))
     refusedDomains.add(domain)
   }
@@ -189,7 +187,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
                 authorityRefreshed = true
                 await session.refreshAuthority()
               }
-              if (session.outside?.removed === true || session.authorityView !== null && !session.authorityAllowsMe('write')) {
+              if (session.outside?.removed === true || session.authorityView !== null && !session.mayWriteIn(domain)) {
                 for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {
                 for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${domainLabel(spec)}@${epoch}` })

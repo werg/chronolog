@@ -13,7 +13,7 @@
  * Evidence is fed one item per call; the last call of a batch decides. An evaluation without new
  * evidence (held facts changed) is one call with no evidence. The proposal is the held facts not
  * decided yet; held is every held fact. A fact this device just authored, dated above the
- * record's quiet bound, is not evaluated at all (no statement can list it yet), so a local write
+ * record's quiet bound, is not evaluated at all (no vote can list it yet), so a local write
  * costs no call.
  *
  * ## Fast paths
@@ -41,7 +41,7 @@ import { decodeVerifierOutput, encodeVerifierCall, encodeVerifierOutput, type Ve
 import { programRef } from './program-bodies.js'
 
 export const FINALITY_PROFILE: ExecutionProfileId = 'finality-verifier-v1'
-/** The most bytes one evidence item may carry (a statement listing `MAX_ANCHOR_COVERS` entries fits). */
+/** The most bytes one evidence item may carry (a vote that lists the most it may fits). */
 export const MAX_EVIDENCE_BYTES = 192 * 1024
 /** A verifier program's linear memory cap. */
 export const VERIFIER_MEMORY_BYTES = 64 * 1024 * 1024
@@ -170,7 +170,7 @@ export interface EvaluateInput {
   /** False: decide without applying (`commit` applies the last trial). Default true. */
   readonly commit?: boolean
   /**
-   * Held facts decided before the verifier (refused as `quota` by the guest limits): never proposed,
+   * Held facts decided before the verifier (those the log withdrew): never proposed,
    * so the verifier counts them decided elsewhere (their listings hold nothing).
    */
   readonly excluded?: ReadonlySet<string>
@@ -192,7 +192,7 @@ interface Instance {
   until: number
   readonly bindingRef: string
   readonly program: VerifierProgram | null
-  /** The caller's latest statement of this segment (its context closes over the current authority cut). */
+  /** What the caller last said of this segment (its context closes over the current authority cut). */
   input: BindingSegmentInput
   state: StateCell<unknown>
   cut: number | null

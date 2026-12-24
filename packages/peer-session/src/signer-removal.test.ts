@@ -2,13 +2,14 @@
  * What becomes of a log's finality when one of its few signers goes (docs/FINALITY.md "Two signers"):
  * two people share a log and one is removed, leaves, or works against the other.
  */
+import { bytesToHex } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, deviceSubjectOf, sharedPolicy, type LogPrincipalIdentity, type SettlementPolicy } from './index.js'
 import { votesDomain } from './entry-log.js'
 import type { GivenEntry } from './log-session-types.js'
-import { signedVote, votesBy } from './votes.fixture.js'
+import { said, signedVote, votesBy } from './votes.fixture.js'
 
 const SLACK = 1_000, T0 = 1_000_000
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'
@@ -33,12 +34,22 @@ async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: strin
     await app.caughtUp()
     return app
   }
-  const signing = { service: true }
+  const signing = { service: true, byHand: false }
+  /** What the service's key signs with a program of its own: a list of all that is new. */
+  const byHand = async (app: LogApplicationSession) => {
+    for (const domain of [AUTHORITY_DOMAIN, 'app']) {
+      const own = votesBy(app.session, domain, service.publicKeyHex), votes = own.map(said), listed = new Set(votes.flatMap(v => v.list.map(l => bytesToHex(l.copy))))
+      const closed = Math.max(-1, ...votes.map(v => v.closed ?? -1)), list = app.session.heldEntries(domain)!.map(({ said }) => [said.id, said.head.at!] as const).filter(([id, at]) => at > closed && !listed.has(id))
+      const vote = await signedVote(service, { logId: genesis.logId, domain, at: clock.t, after: own.at(-1)?.id, list, closed: clock.t - SLACK })
+      await host.submitEntries(genesis.logId, { domain: votesDomain(domain), items: [vote] })
+    }
+  }
   /** Those who are there sign, over a few windows. */
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (let k = 0; k < 3; k++) {
       for (const app of apps) { await app.caughtUp(); await app.session.publishVotes(); await app.caughtUp() }
       if (signing.service) await host.vote()
+      if (signing.byHand) await byHand(A)
       clock.t += SLACK + 50
     }
     for (const app of apps) await app.caughtUp()
@@ -207,7 +218,8 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     expect(roleOf(A, p.b.id)).toBe('admin')
     expect(p.statusOf(A, settled)).toEqual(['final'])
     expect(A.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(cut)
-    p.signing.service = true
+    // It goes on by hand too: what signed beside it has ended its own journal's word
+    p.signing.byHand = true
     await A.removeDevice(p.b.publicKeyHex)
     const after = await p.write(A)
     await p.settle(A)
@@ -216,20 +228,22 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
   }, 60_000)
 
   it('a service that signs two histories splits two devices: neither takes back what it called final, and both name the service', async () => {
-    const p = await shared('admin', withService), { A } = p
+    const p = await shared('admin', withService), { A, B } = p
     p.signing.service = false
-    await p.B.close()
-    // The service shows B the write only after B closed its window
+    B.setOnline(false)
+    // The service shows B the write only after B closed its window, over one of its own
     const at = p.clock.t, { id } = await A.write('t', 'add', null)
     await A.caughtUp()
     p.clock.t += 5
     await A.session.publishVotes()
     await A.caughtUp()
+    await B.write('t', 'add', null)
+    await B.session.publishVotes()
     const taken = await signs(p, p.service, 'app', p.clock.t, [[id, at]])
     p.clock.t += 2 * SLACK
     const left = await signs(p, p.service, 'app', p.clock.t)
-    await put(p, 'app', [await signs(p, p.b, 'app', p.clock.t)])
-    const B = await p.open(p.b)
+    await B.session.publishVotes()
+    B.setOnline(true)
     await B.session.ingestPeerVotes('app', [left.entry])
     await A.session.ingestPeerVotes('app', [taken.entry])
     p.clock.t += SLACK + 50

@@ -8,6 +8,7 @@
 //! so that it only adds to that topic. The other words are in `judge`.
 //! `["set", key, value]` writes a row; a value of `0xc0` and 32 bytes names a content by its hash.
 //! `["put", name, value]` adds to the table `notes`, and `["empty"]` empties it: the rows of earlier rounds stay in the tree, out of sight.
+//! `["ask", hash, message, instructions, program]` answers what that program says to the message; with an empty `program` it asks without giving it.
 //! `["bad", when, what, n]` misbehaves on purpose: `when` is `bound`, `read`, `more`, `judge` or `done`, `what` is in `misbehave`.
 #![allow(static_mut_refs)]
 mod cbor;
@@ -38,6 +39,8 @@ struct Program {
     /// Signatures and verdicts that the host brought, by what was asked.
     known: BTreeMap<Vec<u8>, V>,
     asked_known: Vec<(bool, Vec<u8>)>,
+    /// The programs that the host was given in this call.
+    given: BTreeSet<Vec<u8>>,
     held: Vec<Vec<u8>>,
 }
 static mut PROGRAM: Option<Program> = None;
@@ -241,6 +244,8 @@ fn count(payload: &[u8]) -> u64 {
             "many" => 1_000 * number(&args, 1).min(MANY),
             "spin" | "walk" => number(&args, 0),
             "judge" => 4_000_000,
+            // The guard has 2,000 instructions for each
+            "ask" => number(&args, 2).div_ceil(2_000),
             "bad" if matches!(args.get(1).and_then(|v| v.t()), Some("memory" | "room")) => number(&args, 2).saturating_mul(1_000),
             _ => 0,
         },
@@ -322,14 +327,14 @@ impl Program {
             "outside" => return Err(Stop::Say(V::U(0xffff_0000 << 32 | 1000))),
             "again" => {
                 let need = Need { digest: self.first(), link: None };
-                return Err(self.needs(vec![(0, need)], Vec::new()));
+                return Err(self.needs(vec![(0, need)], Vec::new(), BTreeSet::new()));
             }
-            "stray" => return Err(self.needs(vec![(0, Need { digest: [1; 32], link: Some(([2; 32], 0)) })], Vec::new())),
+            "stray" => return Err(self.needs(vec![(0, Need { digest: [1; 32], link: Some(([2; 32], 0)) })], Vec::new(), BTreeSet::new())),
             "link" => {
                 let need = Need { digest: [1; 32], link: Some((self.first(), 200)) };
-                return Err(self.needs(vec![(0, need)], Vec::new()));
+                return Err(self.needs(vec![(0, need)], Vec::new(), BTreeSet::new()));
             }
-            "nowhere" => return Err(self.needs(vec![(99, Need { digest: [1; 32], link: None })], Vec::new())),
+            "nowhere" => return Err(self.needs(vec![(99, Need { digest: [1; 32], link: None })], Vec::new(), BTreeSet::new())),
             "nothing" => return Err(Stop::Say(message("needs", []))),
             _ => {}
         }
@@ -349,7 +354,7 @@ impl Program {
         self.open.as_ref().unwrap().numbers.get(name).copied().ok_or_else(|| Stop::Topic(name.into()))
     }
 
-    fn needs(&mut self, mut nodes: Vec<(usize, Need)>, known: Vec<(bool, Vec<u8>, V)>) -> Stop {
+    fn needs(&mut self, mut nodes: Vec<(usize, Need)>, known: Vec<(bool, Vec<u8>, V)>, mut modules: BTreeSet<Vec<u8>>) -> Stop {
         nodes.truncate(1024);
         let node = |(topic, n): &(usize, Need)| {
             let link = n.link.iter().flat_map(|(from, at)| [("from", V::B(from.to_vec())), ("at", V::U(*at as u64))]);
@@ -359,11 +364,15 @@ impl Program {
         if !nodes.is_empty() {
             fields.push(("nodes", V::L(nodes.iter().map(node).collect())));
         }
-        for (judge, name) in [(false, "signatures"), (true, "judges")] {
-            let some: Vec<V> = known.iter().filter(|k| k.0 == judge).map(|k| k.2.clone()).collect();
+        for (ask, name) in [(false, "signatures"), (true, "asks")] {
+            let some: Vec<V> = known.iter().filter(|k| k.0 == ask).map(|k| k.2.clone()).collect();
             if !some.is_empty() {
                 fields.push((name, V::L(some)));
             }
+        }
+        modules.retain(|program| self.given.insert(program.clone()));
+        if !modules.is_empty() {
+            fields.push(("modules", V::L(modules.into_iter().map(V::B).collect())));
         }
         self.asked = nodes;
         self.asked_known = known.into_iter().map(|k| (k.0, k.1)).collect();
@@ -380,7 +389,7 @@ impl Program {
             return Err(Stop::Key(need.digest));
         }
         // These bytes are something else
-        let Stop::Say(V::M(mut m)) = self.needs(vec![(topic, need)], Vec::new()) else { unreachable!() };
+        let Stop::Say(V::M(mut m)) = self.needs(vec![(topic, need)], Vec::new(), BTreeSet::new()) else { unreachable!() };
         if let Some(V::L(nodes)) = m.get_mut(&cbor::Name("nodes".into())) {
             if let V::M(node) = &mut nodes[0] {
                 node.insert(cbor::Name("wrong".into()), V::Is(true));
@@ -396,7 +405,7 @@ impl Program {
             "more" => {
                 let empty = Vec::new();
                 let list = |name| m.get(name).and_then(|l| l.l()).unwrap_or(&empty).to_vec();
-                let (nodes, mut signatures, mut judges) = (list("nodes"), list("signatures").into_iter(), list("judges").into_iter());
+                let (nodes, mut signatures, mut asks) = (list("nodes"), list("signatures").into_iter(), list("asks").into_iter());
                 let asked = std::mem::take(&mut self.asked);
                 if nodes.len() != asked.len() {
                     return Err(MESSAGE);
@@ -406,8 +415,8 @@ impl Program {
                     let content = content.iter().map(|c| c.b()?.try_into().ok()).collect::<Option<Vec<_>>>().ok_or(MESSAGE)?;
                     self.take_node(topic, need, node.get("bytes").and_then(|b| b.b()).ok_or(MESSAGE)?, &content)?;
                 }
-                for (judge, key) in std::mem::take(&mut self.asked_known) {
-                    let answer = if judge { judges.next() } else { signatures.next() };
+                for (ask, key) in std::mem::take(&mut self.asked_known) {
+                    let answer = if ask { asks.next() } else { signatures.next() };
                     self.known.insert(key, answer.ok_or(MESSAGE)?);
                 }
                 let open = self.open.as_mut().ok_or(MESSAGE)?;
@@ -488,6 +497,7 @@ impl Program {
             self.misbehave(f, "read")?;
         }
         let numbers = topics.iter().enumerate().map(|(at, t)| (t.name.clone(), at)).collect();
+        self.given.clear();
         self.open = Some(Open { kind, args: m, split: split(&config), topics, numbers, facts, judged: Vec::new(), now: Rows::new(), owed: BTreeMap::new(), wanted: BTreeSet::new(), rows: None, emptied: false, ready: false, more: 0 });
         if kind == "judge" {
             self.evidence()?;
@@ -539,7 +549,7 @@ impl Program {
         if open.kind == "judge" {
             return Stop::Say(message("verdict", [("says", V::T("short".into()))]));
         }
-        self.needs(vec![(topic, need)], Vec::new())
+        self.needs(vec![(topic, need)], Vec::new(), BTreeSet::new())
     }
 
     fn go_on(&mut self, next: bool) -> Res<V> {
@@ -567,7 +577,7 @@ impl Program {
         let open = self.open.as_ref().unwrap();
         let (at, more, judging, split) = (open.judged.len(), open.more, open.kind == "judge", open.split);
         let (facts, mut rows) = (open.facts[at.min(open.facts.len())..].to_vec(), open.wanted.clone());
-        let (mut nodes, mut known) = (Vec::new(), Vec::new());
+        let (mut nodes, mut known, mut modules) = (Vec::new(), Vec::new(), BTreeSet::new());
         for (number, f) in facts.iter().enumerate().map(|(i, f)| (at + i, f)) {
             if more > 0 {
                 self.misbehave(f, "more")?;
@@ -588,6 +598,11 @@ impl Program {
                 Some((word, args)) if word == "judge" && !self.known.contains_key(&asked(number, f)) => {
                     known.push((true, asked(number, f), map([("fact", V::U(number as u64)), ("module", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1)))])));
                 }
+                Some((word, args)) if word == "ask" && !self.known.contains_key(&asked(number, f)) => {
+                    let ask = [("fact", V::U(number as u64)), ("module", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1))), ("instructions", V::U(crate::number(&args, 2)))];
+                    known.push((true, asked(number, f), map(ask)));
+                    modules.extend(Some(bytes(&args, 3)).filter(|program| !program.is_empty()));
+                }
                 _ => {}
             }
         }
@@ -601,7 +616,7 @@ impl Program {
             }
         }
         if !nodes.is_empty() || !known.is_empty() {
-            return Err(self.needs(nodes, known));
+            return Err(self.needs(nodes, known, modules));
         }
         self.open.as_mut().unwrap().ready = true;
         Ok(message("ready", []))
@@ -720,9 +735,9 @@ impl Program {
                     }
                 }
                 "signed" | "unnamed" => code = if self.known.get(&f.payload) == Some(&V::Is(true)) { "accepted" } else { "signature" },
-                "judge" => match self.known.get(&asked(at, &f)) {
-                    Some(V::B(verdict)) => answer = verdict.clone(),
-                    _ => code = "no_verdict",
+                word @ ("judge" | "ask") => match self.known.get(&asked(at, &f)) {
+                    Some(V::B(said)) => answer = said.clone(),
+                    _ => code = if word == "ask" { "no_answer" } else { "no_verdict" },
                 },
                 "own" if entry(&f).is_none() => code = "seal",
                 "walk" => answer = walk(number(&args, 1)).to_le_bytes().into(),
@@ -980,7 +995,7 @@ impl Program {
         let (mut rows, mut missing) = (Vec::new(), Vec::new());
         self.tree(0).after(Need { digest: root, link: None }, 0, at.as_ref(), STEP, &mut rows, &mut missing);
         if !missing.is_empty() {
-            return Err(if judging { self.missing((0, missing[0])) } else { self.needs(missing.into_iter().map(|need| (0, need)).collect(), Vec::new()) });
+            return Err(if judging { self.missing((0, missing[0])) } else { self.needs(missing.into_iter().map(|need| (0, need)).collect(), Vec::new(), BTreeSet::new()) });
         }
         if rows.iter().any(|(_, (key, _))| &key[..] == b"no") {
             return Ok(if judging { message("verdict", [("says", V::T("none".into()))]) } else { message("refused", [("code", V::T("row".into()))]) });
@@ -1045,12 +1060,12 @@ impl Program {
             }
             if !missing.is_empty() {
                 missing.dedup();
-                return Err(self.needs(missing, Vec::new()));
+                return Err(self.needs(missing, Vec::new(), BTreeSet::new()));
             }
             self.differ(from, to, rounds[1], &mut out, &mut missing);
             self.open.as_mut().unwrap().emptied = from.is_some() && rounds[0] != rounds[1];
             if !missing.is_empty() {
-                return Err(self.needs(missing, Vec::new()));
+                return Err(self.needs(missing, Vec::new(), BTreeSet::new()));
             }
             self.open.as_mut().unwrap().rows = Some(out);
         }

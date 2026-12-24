@@ -96,6 +96,19 @@ export class StateParts {
     return typeof kind !== 'number' ? kind : kind === 0 ? null : this.#module.output()
   }
 
+  /** One witness for what stands at each of these paths, or a part that is not loaded. */
+  proofOf(tree: PartsTree, paths: readonly Path[], { neighbours = false }: { readonly neighbours?: boolean } = {}): Uint8Array | NotShown {
+    // Whoever looks for what is missing first doesn't have to end a recording for nothing
+    for (const path of paths) {
+      const answer = this.#module.get(tree.id, path)
+      if (answer.found === 'missing') return answer
+    }
+    this.#module.run(e => { e.record() })
+    for (const path of paths) this.#module.get(tree.id, path)
+    this.#module.result(e => e.recorded(tree.id, neighbours ? 1 : 0))
+    return this.#module.output()
+  }
+
   /** The keys of the map at `path` as a list in no order that means anything, without what stands under them. Otherwise like `whole`. */
   keys(tree: PartsTree, path: Path): WholeAnswer { return this.#look(path, (e, at, size) => e.nodes_keys(at, tree.id, size)) }
 

@@ -67,6 +67,8 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   withdraw_proposal: { atOnce: 'the rules stay as they are' },
   // Who is on the page
   admit: { atOnce: 'it gives no say: that takes a grant, and a device speaks for an account only once its person let it in' },
+  responsible: { atOnce: 'a job has no say over the rules, whoever answers for it' },
+  accept: { atOnce: 'a job has no say over the rules, whoever answers for it' },
   join: { atOnce: 'it gives what the account holds already' },
   open_join: { atOnce: 'it gives what everybody holds already' },
   revoke_invite: { atOnce: 'somebody does not come to a say; nobody loses one' },
@@ -74,7 +76,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   admission_mode: { atOnce: 'how one comes to a page, not what one may do there' },
   approval_scope: { atOnce: 'how one comes to a page, not what one may do there' },
   default_role: { atOnce: 'it gives nobody anything: the approval that uses it has its own row' },
-  guest_limits: { atOnce: "a ledger's entries are not counted against them" },
+  domain_guest_limits: { atOnce: "a ledger's entries are not counted against them" },
   recovery_request: { atOnce: 'it only asks' },
   recovery_share: { atOnce: 'it only hands on a share' },
   cancel_recovery: { atOnce: 'the rules stay as they are' },

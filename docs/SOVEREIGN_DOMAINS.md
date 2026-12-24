@@ -13,7 +13,7 @@ proven equivalent to (a jet). It never adds a second semantics.
 2. **Declared in the log, rotatable at a cut.** The genesis only seeds the first values. Changes are
    authority facts, and they take effect for evidence about times after the authority domain's
    final cut that includes them (see [Rotation](#7-governance-rotation)).
-3. **Evidence producers are untrusted.** Malachite committees, sequencers, anchor signers, provers
+3. **Evidence producers are untrusted.** Malachite committees, sequencers, signers, provers
    and the log service produce bytes. The log verifies them deterministically. Nobody is believed
    because of who they are; only signatures and checks the log's own programs perform count.
 4. **No waits, no per-write cost.** Writes apply locally at once. Verifiers run per evidence item or
@@ -75,7 +75,7 @@ A domain has one of two lanes, and its finality says which: a policy whose keys 
 
 The domain folds in `(authorTime, factId)`. Finality is a final cut `F` in author time: every fact
 with `t <= F` is decided (accepted or refused as `late`), and the fold of that prefix never changes.
-Above `F` the fold is provisional and eventually consistent. The anchor
+Above `F` the fold is provisional and eventually consistent. The voting
 windows bound how far back a fact can arrive.
 
 ### `settled-sequence`
@@ -254,9 +254,8 @@ on this lane. What was withdrawn before the domain had an order stays withdrawn.
 effect with a new fact, as a ledger books a payment back, `ban` its author to stop more, and `hide` its
 content if nobody should get it any more ([bans and withdrawal](FINALITY.md#bans-and-withdrawal)).
 
-Two things do not combine with this lane yet. Branches and forks of such a domain are refused
-(`BRANCH_LANE_UNSUPPORTED`), because a fork base names a cut in author time. The guest limits count
-only domains in authored order, because their shared cut is in author time too.
+One thing does not combine with this lane. Branches and forks of such a domain are refused
+(`BRANCH_LANE_UNSUPPORTED`), because a fork base names a cut in author time.
 
 `compareAuthored` stays the order of the tail on both lanes.
 
@@ -308,7 +307,7 @@ source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
 | Program | For | Evidence |
 | --- | --- | --- |
 | `chronolog/finality/none` | a domain nothing makes final | none |
-| `chronolog/finality/anchor-quorum` | notary, owners/admins, committee, weighted committee (`decideDomain`) | votes; signer sets and their weights come from the authority context |
+| `chronolog/finality/anchor-quorum` | notary, owners/admins, committee, weighted committee (`decideVotes`) | votes; signer sets and their weights come from the authority context |
 | `bft-qc` | Malachite committees | a certified batch: precommits of more than two thirds of the weight, all in one round |
 | `crash-quorum` | Raft committees (one organization's servers) | a certified batch: signed commits of a majority of the named nodes |
 | `sequencer` | a single sequencer | a certified batch: its signature |
@@ -392,7 +391,7 @@ devices. No extra bundle is added.
 | Nodes for `f` faults | `3f + 1` | `2f + 1` |
 | Rounds to commit | propose, prevote, precommit | one fewer: append, then commit on a majority ack |
 | Safety holds if | at most `f` nodes are Byzantine | no node lies; nodes may only crash |
-| Misbehaviour | two conflicting precommits from one node prove equivocation | two conflicting signed commits `(H, digest)` from one node prove misbehaviour, recorded as evidence like anchor equivocations |
+| Misbehaviour | two conflicting precommits from one node prove equivocation | two conflicting signed commits `(H, digest)` from one node prove misbehaviour, recorded as evidence like two votes after the same one |
 
 `crash-quorum` suits a domain run by a few servers of one organization, where a Byzantine fault is
 out of scope but crash tolerance and a cheaper round matter. `bft-qc` suits mutually distrusting
@@ -404,7 +403,7 @@ signs the batches it commits, so a Raft commit is verifiable evidence.
 Every fast path goes through the kernel `JetRegistry` (`packages/kernel/src/contracts.ts`,
 `chronolog-jet-manifest/v1`). There is no second mechanism. A jet is registered under
 `(programHash, profileId)` of the standard verifier program it accelerates:
-- `decideDomain` is the `anchor-quorum` verifier's jet, with a `host-js` abi;
+- `decideVotes` is the `anchor-quorum` verifier's jet, with a `host-js` abi;
 - weighted and `bft-qc` signature-batch jets register the same way, if they are needed.
 
 The runtime asks the registry by the binding's program hash. An unregistered or quarantined
@@ -435,10 +434,9 @@ Give such a session a journal of what its `orderingKey` signed (`signing`, a `Pr
 opened for the log and that key). Every batch is written there before anyone sees it. After a crash the same
 bytes are given again, never a second batch at that height. Before the session signs, it compares the
 journal with the log. If the log holds something else by this key, or more than the journal knows,
-the key is in use elsewhere or the journal is an old copy: `publishBatches` throws and signs nothing.
-A journal can't notice a copy that hears of nobody. So a sequencer started from a backup has to read
-the log from others first. Only the person who starts it can know that nothing else was signed, and
-says so for that one start (`fromLog`). The same journal holds the key's votes in committees
+the key is in use elsewhere, or the journal is gone or an old copy: `publishBatches` throws, and that key
+signs nothing new any more. A step then names a new one. A journal can't notice a copy that hears of
+nobody, so a sequencer started from a backup has to read the log from others first. The same journal holds the key's votes in committees
 ([what the operator must keep](CONSENSUS_ENGINES.md#what-the-operator-must-keep)).
 Whoever replaces a sequencer names a new key, and that key starts with a new journal. If a policy
 names the same key again at an earlier height, the session signs nothing there.
@@ -570,8 +568,8 @@ Exports and consent live in the page outbox program.
 ### Ordering and finality with hidden times
 
 - **`authored-order`, time sealed.** Blind signers list copies with `null` times.
-  Readers decrypt and decide with the real time: a listing counts for the fact's window when the
-  vote's date `<= t + slack`. Readers who hold the key all reach the same decision; blind
+  Readers decrypt and decide with the real time: a listing counts for the fact's window when its
+  vote comes no later in the signer's chain than the one that closed the fact's time. Readers who hold the key all reach the same decision; blind
   replicas cannot decide private facts and do not need to. The backdating window still binds, since
   the author signs the time inside the sealed part and readers check it. The cost is that a blind
   signer cannot refuse a backdated fact by itself; its listing time is the bound.
@@ -586,7 +584,7 @@ Exports and consent live in the page outbox program.
   application's state and its key's number if the policy asks for them, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
   holders of the key and a service only to readers it may serve, but the service itself sees it. A
   checkpoint's bundle is sealed; its claim shows the domain, `throughMs` and state root.
-- **Pseudonymous authors.** Anchors, rate limits and admission checks that need the principal run
+- **Pseudonymous authors.** Voting rights, rate limits and admission checks that need the principal run
   over the pseudonym's registered epoch commitment.
 
 ### Changing privacy
@@ -624,7 +622,7 @@ come from the authority domain's final cut:
   a rotation reach every other domain, whatever their lanes, at one position.
 - A segment is known only once the authority domain is final through it (`signersKnownThrough`). A domain's cut never passes the authority domain's final cut (`ceiling`). So no
   replica can apply a rotation another replica has not decided yet.
-- Evidence about times in a segment is judged by that segment's verifier. A statement covering facts
+- Evidence about times in a segment is judged by that segment's verifier. A vote listing facts
   on both sides of `from` is split by fact time; each side is judged by its own verifier and state.
 - The per-domain decision record lists, for each segment, the verifier ref and its state root. That
   record is what checkpoints, finality certificates and offline verifiers carry.
@@ -634,8 +632,8 @@ come from the authority domain's final cut:
   rotation that arrives behind the cut is refused as late, and nothing changes. The old signers must
   stay online until the rotation is final. The new ones should be online when it is made: they refuse
   a write whose window closed before it reached them.
-- A replaced signer's statements still count for the times before the rotation. A service therefore
-  takes statements from the signers of every binding the domain ever had, and a service whose own key
+- A replaced signer's votes still count for the times before the rotation. A service therefore
+  takes votes from the signers of every binding the domain ever had, and a service whose own key
   was replaced goes on signing: it does not judge whether the replicas refused the rotation as late.
 
 ## 8. Offline and checkpoint verifiers
@@ -671,7 +669,7 @@ come from the authority domain's final cut:
     For the authority domain itself, a reader who holds only the genesis learns each new signer set
     from facts the signers before it accepted. Once a certificate holds a rotation, the replaced
     signers decide nothing past it. But a quorum of them can hide the rotation: each signs a second
-    chain of statements that leaves it out, and the certificate over those still verifies, at any
+    chain of votes that leaves it out, and the certificate over those still verifies, at any
     later time. The reader can only see that by comparing with another certificate, or with a replica
     of the log. So a replaced quorum has to be trusted not to do that, or its keys destroyed;
   - `authority`: `null` for the authority domain itself, otherwise a nested certificate for the
@@ -688,28 +686,6 @@ come from the authority domain's final cut:
     certificates chain;
   - `decided: { accepted, refused, count }`, each a hash-keyed prolly set of fact ids, so one id's
     inclusion or absence is provable on its own.
-  - `quota`: `null`, or, for a public domain of a log that takes guest writes (now or ever, as
-    the session decides it), `{ facts: [factRef], excluded, window, peers }`. The limits count a
-    guest across every public domain, and a decision is final only where every domain's is, so:
-    - `facts` are every held fact itself, at the time the held map shows;
-    - `peers: [{ domain, held, evidence: [ref], facts: [factRef] }]` are every other public domain
-      of the genesis, sorted by name, each with its held map, evidence in feed order and held facts,
-      decided under its own genesis binding (one with no verifier carries no evidence);
-    - `window` is the shared cut of the trial: the least cut the public domains with a verifier
-      reach deciding with nothing excluded;
-    - `excluded` is SHA-256 of `u32le n ‖ the sorted 32-byte ids` of this domain's facts past a
-      limit at or before `window`.
-
-    The verifier decides every public domain with nothing excluded, counts the limits again over
-    the guest facts none refused (log-guest-quota.ts), and recomputes `window` and `excluded`;
-    any other value refuses (`quota-window`, `quota-mismatch`), and so does a missing or extra
-    peer (`quota-peers`). Excluded facts leave every proposal, their aliases are
-    `decidedElsewhere` (their listings block nothing), and they are refused. Each domain is
-    decided again with the exclusions; the cut is at most the least of those cuts and `window`,
-    and a counted guest fact past it is in neither decided set, even if its own verifier accepted
-    it. This is the session's committed side (log-session.ts `#decidePublic`,
-    specs/tla/GuestQuotaCuts.tla `CommittedInCut`): a refusal past the shared cut is provisional,
-    since an earlier fact can still reach a lagging domain, and no certificate commits to it.
 
   Facts authored before the genesis (`t < createdAtMs`) are refused as `before_genesis`, as on
   every replica.
@@ -740,7 +716,7 @@ come from the authority domain's final cut:
 | Program load | once per program per process, lazily, only for bound domains | counter `programs.loads`; test: a domain with no binding loads nothing |
 | Bundle | standard verifier wasm and Malachite are lazy chunks | bundle-size check in `pnpm package:all` |
 
-Counter tests assert exact numbers for a reference workload: 1,000 writes and 20 statements
+Counter tests assert exact numbers for a reference workload: 1,000 writes and 20 votes
 give 0 verifier calls on write, 20 on evidence, and at most 20 evaluations.
 
 No normal path waits for finality. `whenFinal`, `queryFinal`, `factStatus` and `op.finalized()`

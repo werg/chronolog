@@ -65,7 +65,7 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 | `prove` | A witness for what a final state has at a path, or that it has nothing there. The path begins with the topic. It leads to the root over all topics |
 | `requestOf` | The hash that the ids of a write's effects are made from |
 
-- **The program says who may write.** Neither the log's `write` nor its guest limits judge an entry whose commands are all for batch programs, so nobody
+- **The program says who may write.** Neither the log's `write` nor the domain's guest limits judge an entry whose commands are all for batch programs, so nobody
   can freeze through the page what somebody has in a ledger ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.9). Anybody's entry reaches it, from a key that
   the log has never seen too, and a program that doesn't look at the author lets everybody do everything. In a private domain it takes the group's key.
 - **What runs it is loaded when a log has such a binding**, and never before. A log without one loads nothing of it.
@@ -142,10 +142,31 @@ The module checks none itself. It asks the host about some of them (`needs`: `by
 - **A signature of anybody else doesn't hold,** whether the key is on this device or not. Otherwise the outcome would depend on what a device happens to have.
 - **A key that `bound` named and that isn't here** (`BatchHost.key`) is a fault of the host, and no outcome.
 
+## Units that are free
+
+A program often does something for nothing up to a limit: so many payments a month for each account, before a fee is due. `spend(row, at, units, allowance)`
+of `chronolog-tree` ([`allowance.rs`](../rust/core/tree/src/allowance.rs)) counts them, the same function that counts [guests](FINALITY.md#guest-limits).
+The row has 16 bytes, the number of the last window and what was used in it, and the program keeps it in the account's own topic. Windows begin at multiples of
+`window_ms`, so two ways of using the same allowance name the same window. The answer says how many of the units were free; the program charges for the others
+in the same run, or refuses. With 0 units it only says what is left and when there is more, for a page that asks.
+
+- **The time is the one that counts in the domain** (`atMs`), never the date that an author gave.
+- **Whose units are used is for the program to check.** An entry can name any account as the one that pays. Take units only from an account whose key signed:
+  the author's, or that of one of the `signers`. For any other name use the author's own. Without this check strangers use up somebody's units.
+- **A refused entry that made work counts for it** and stays charged, like a fee. Units don't come back.
+
 ## Asking another module
 
-A fact can ask another module what it says of a step that was made elsewhere (`judges`, with the number of the fact that asks). **It may ask only the modules
-that it declares** (`content` of the fact, which its id has to cover). A log orders a fact once what it declares is there, so the module can be had. For any
+While it judges a fact, a program can ask another module (`asks` in `needs`, each with the number of the fact it is for). There are two kinds.
+
+**A program that it brings along,** such as a contract it keeps in its state. The ask names it by content hash and says how many `instructions` it may take. Its bytes
+come in `modules`, once in a call: the host keeps them until that ends. It is called like a batch program (`memory`, `alloc`, `call`), metered in the same way, imports nothing, and gets an instance of its own for each
+question. So it answers from the message alone. The host reads neither the message nor the answer, but hands them on. There is no answer (null) if the bytes are no such
+program, if it traps, takes more than it may or than 16 MiB, or says more than 128 KiB. All that is the same on every device, so the asking program may refuse the
+fact for it. What a program lets others take counts whether they take it or not: at most as much for a fact as that may take itself. A program that asks for one without giving it
+fails at that fact. It has to see to it that a fact never relies on bytes that only another fact brought.
+
+**A batch program that made a step elsewhere:** what does it say of that step (a `judge` message, without `instructions`)? **A fact may ask only the modules that it declares** (`content` of the fact, which its id has to cover). A log orders a fact once what it declares is there, so the module can be had. For any
 other there is no verdict, and nobody looks for it. Otherwise one fact that names a module nobody has would stop the log for good. There is no verdict either
 if the content is no program.
 
@@ -216,13 +237,14 @@ everything. If it fails there too, its outcome is `program:work_limit`, and all 
 - **Not settled by `judge`:** it runs a step from its evidence and loads no nodes. If the module fails at a fact only while it loads or writes, a judge finds another outcome than
   `run`. So a vault needs a program whose `bound` is true.
 - **A step that needed a verdict itself** gets one from its own log's `judge`, and none from another program: that would go on without end. So nobody can be
-  convicted there of a wrong outcome of such a step.
+  convicted there of a wrong outcome of such a step. A step that asked a program it brings along is judged everywhere.
 
 ## Work
 
 All work is counted in instructions of the metered module. The host's own work has prices in the same unit and is paid before it is done.
 
 - **Judging a fact** has a guard: the program's `guard` times what `bound` says of the fact, at most `maxGuard`. The meter starts anew for each fact.
+- **Programs that a fact asks** may together take as many instructions again. Taking one in costs 400 for each of its bytes, once in a call, and an instance 250,000; that counts as loading.
 - **Loading and changing** may take 2^32 instructions and 4 verdicts of other modules for a batch, however large it is.
 - **A fact that could need too much memory is refused from its bytes alone.** `bound` says how much memory it can need at most, with all its nodes
   (`room`). If that is more than `memoryBytes`, the outcome is `program:work_limit`, on every device, before anything is read.

@@ -185,8 +185,12 @@ describe('a crash-tolerant committee orders a domain', () => {
     again.close()
     Object.assign(m, { store: new MemoryBytesStore() })
     await expect(net.start(0, {})).rejects.toThrow('CONSENSUS_SAFETY_STATE_MISSING')
-    // Nor behind an entry of its own, as a bft-qc member would: it needs a new key
-    await expect(net.start(0, { create: 'lost' })).rejects.toThrow('CONSENSUS_SAFETY_STATE_MISSING')
+    // One said to be new learns from the batches settled with its vote that it isn't
+    m.chain = net.members[1]!.chain
+    const fresh = await net.start(0, { create: true })
+    net.fact(3); await net.run(20_000, net.settledBy(3, net.members.slice(1)))
+    expect(fresh.status()).toMatchObject({ phase: 'failed', error: 'CONSENSUS_JOURNAL_LOST' })
+    expect(net.sent.slice(sent).filter(s => s.from === 0)).toEqual([])
     net.close()
   })
 
@@ -197,7 +201,7 @@ describe('a crash-tolerant committee orders a domain', () => {
     const sent = net.sent.filter(s => s.from === 0).length
     net.fact(2); await net.run(20_000, net.settledBy(2, others))
     expect(net.sent.filter(s => s.from === 0).length).toBe(sent)
-    expect(m!.driver!.status()).toMatchObject({ phase: 'failed', error: 'CONSENSUS_SAFETY_STATE_MISSING' })
+    expect(m!.driver!.status()).toMatchObject({ phase: 'failed', error: 'CONSENSUS_JOURNAL_LOST' })
     expect(others.map(o => o.chain.height >= 2)).toEqual([true, true])
     net.close()
   })

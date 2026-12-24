@@ -108,7 +108,8 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       // Quiescence: the owner lists every write inside its window, then signs past the windows, so
       // everything is final; delivery passes until nothing is left
       await app.sync()
-      ms += 61_000
+      // The window, and the voters' step after it
+      ms += 64_000
       await app.sync()
       for (let i = 0; i < 4; i++) await app.deliverEffects({ sink: ledger(app) })
       const all = await intentions()

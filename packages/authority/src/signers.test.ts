@@ -108,6 +108,30 @@ describe('a step of a log', () => {
     expect(p.state.steps.get('1')).toMatchObject({ ask, words: ['word 2', 'word 3'].map(id) })
   })
 
+  it('a key on the lists hands on its own place with one yes of any other device or proof, and nothing beside it', () => {
+    const three = () => new Owned(['phone', 'laptop', 'tablet'], { lists: { roots: ['phone', 'laptop', 'tablet'], closings: ['phone', 'laptop', 'tablet', 'service'] } })
+    const next: SignerChange = { service: id('service'), with: id('service 2') }
+    for (const yes of ['laptop', 'passkey', 'code']) {
+      const p = three(), [ask, out] = p.ask('service', [next])
+      expect([out, made(p.say(yes, ask)), p.on('closings'), p.state.signers.by]).toEqual(['waits', true, ['laptop', 'phone', 'service 2', 'tablet'], id('service 2')])
+      // One with more behind it still takes its place
+      expect(p.state.signers.former).toHaveLength(1)
+    }
+    // Asked by somebody else, or with anything else, it takes what every change takes
+    const p = three(), [asked] = p.ask('phone', [next])
+    expect(p.say('laptop', asked)).toBe('waits')
+    for (const changes of [[next, admit('new')], [{ service: id('service'), with: null }], [admit('new')]] as SignerChange[][]) expect(three().ask('service', changes)[1]).toBe('SIGNERS_UNAUTHORIZED')
+    // The key that follows is new here
+    for (const taken of ['phone', 'passkey', 'new']) expect(three().ask('service', [{ service: id('service'), with: id(taken) }])[1]).toBe('SIGNERS_INVALID')
+
+    const swap = (lists?: Record<string, number>): SignerChange[] => [remove('phone'), admit('new', lists)], q = three(), [mine, first] = q.ask('phone', swap())
+    expect([first, q.say('phone', mine), made(q.say('tablet', mine)), q.on('roots')]).toEqual(['waits', 'waits', true, ['laptop', 'new', 'tablet']])
+    for (const [who, changes] of [['laptop', swap()], ['phone', swap({ roots: 1 })], ['phone', swap({ roots: 1, closings: 2 })], ['phone', [...swap(), { by: null, waitMs: 0 }]]] as const) {
+      const p = three(), [ask] = p.ask(who, changes)
+      expect([p.say(who === 'phone' ? 'laptop' : 'phone', ask), p.state.signers.step.number]).toEqual(['waits', 0])
+    }
+  })
+
   it('says yes once with each key', () => {
     const p = new Owned(['phone', 'laptop', 'tablet']), [ask] = p.ask('phone', [remove('tablet')])
     expect([p.say('phone', ask), p.say('phone', ask), p.state.asks.get(ask)!.words]).toEqual(['waits', 'waits', []])

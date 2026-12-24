@@ -726,7 +726,8 @@ describe('background sync scheduling', () => {
     let ahead = 0
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       now: () => Date.now() + ahead, checkpoints: { publishEvery: 2, minIntervalMs: 3_600_000 } })
-    const settle = async () => { await app.sync(); ahead += SLACK + 10; await app.sync(); await app.sync() }
+    // Voters close time in steps of a twentieth of the window (`roundMs`)
+    const settle = async () => { await app.sync(); ahead += SLACK + 60; await app.sync(); await app.sync() }
     try {
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s + 1 } } }'), [], 'public')}`
@@ -1372,13 +1373,19 @@ describe('missing keys', () => {
     expect(b.status.pendingOperations).toBe(1)
     expect(b.session.writesAwaitingKeys).toEqual([{ group, epoch: 2 }])
     expect(b.status.missingKeys).toEqual([{ group, epoch: 2 }])
+    // He waits for the final state: nobody brings the key in a few tries, and he hears which
+    const lacks = expect(b.whenFinal('notes')).rejects.toMatchObject({ code: 'KEY_MISSING', missing: { group, epoch: 2 } })
+    for (let i = 0; i < 8; i++) await b.sync()
+    await lacks
 
     // The lockbox reaches him: nothing is missing and the write goes out
     withhold = false
+    const waiting = b.whenFinal('notes')
     await expect.poll(async () => { await b.sync(); return b.status.pendingOperations }, { timeout: 10_000 }).toBe(0)
     expect(b.session.writesAwaitingKeys).toEqual([])
     expect(b.status).toMatchObject({ missingKeys: [], awaitingKeys: false, syncError: null })
     await expect.poll(async () => { await a.sync(); return a.topic('notes') }, { timeout: 10_000 }).toEqual([{ text: 'from bob' }])
+    expect(await waiting).toMatchObject({ finalCount: 1 })
     for (const s of [a, b]) await s.close()
   }, 60_000)
 })

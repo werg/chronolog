@@ -62,6 +62,8 @@ export interface OwnWriteRecord {
   /** The person agreed to these commands (`LogSubmission.approved`). */
   readonly approved?: true
   readonly content?: readonly string[]
+  /** What it shows of other logs (`LogSubmission.shown`), wire-encoded. */
+  readonly shown?: string
   /** Its first outcome in this device's fold (null: none yet). */
   readonly first: 'accepted' | 'rejected' | null
   /** Its facts, oldest first: the first signed, then each rebase or rewrite. */
@@ -251,7 +253,7 @@ export class OwnWrites {
     let { record } = held
     const seen = this.#access.state(record)
     const { state } = seen
-    // The session wrote it again (past the guest limits, late and dated by the clock): follow that
+    // The session wrote it again (late and dated by the clock): follow that
     if (seen.attempts.length !== record.attempts.length) record = { ...record, attempts: seen.attempts }
     if (state.kind === 'pending') {
       if (record !== held.record) await this.#claim(operationId, held.bytes, record)

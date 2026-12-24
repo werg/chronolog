@@ -18,7 +18,7 @@ const H = new Uint8Array(32).fill(0xab), HEX = 'ab'.repeat(32), B = Uint8Array.o
 const about = { kind: 'about', interfaces: ['ledger'], adopts: [{ module: H, how: 'same' }], guard: 2_000n }
 const needs = {
   kind: 'needs', nodes: [{ topic: 0n, digest: H }, { topic: 1n, digest: H, from: H, at: 3n, wrong: true }],
-  signatures: [{ by: H, message: B, signature: B }], judges: [{ fact: 1n, module: H, message: B }],
+  signatures: [{ by: H, message: B, signature: B }], asks: [{ fact: 1n, module: H, message: B }, { fact: 0n, module: H, message: B, instructions: 5n }], modules: [B],
 }
 const judged = { kind: 'judged', code: 'ok', stage: 'program', fuel: 7n, answer: B }
 const node = { topic: 1n, digest: H, bytes: B, level: 2n, near: 0xffffn, links: [{ new: 0n }, { from: H, at: 1n }, { from: H, at: 2n, count: 3n }], content: [H] }
@@ -59,7 +59,7 @@ describe('an answer of a module', () => {
     expect(() => read({ ...about, approves: false })).toThrow()
     expect(read(needs)).toEqual({
       kind: 'needs', nodes: [{ topic: 0, digest: HEX, link: null, wrong: false }, { topic: 1, digest: HEX, link: { from: HEX, at: 3 }, wrong: true }],
-      signatures: [{ by: H, message: B, signature: B }], judges: [{ fact: 1, module: HEX, message: B }],
+      signatures: [{ by: H, message: B, signature: B }], asks: [{ fact: 1, module: HEX, message: B }, { fact: 0, module: HEX, message: B, instructions: 5 }], modules: [B],
     })
     expect(read(judged)).toEqual({ kind: 'judged', outcome: { code: 'ok', stage: 'program', fuel: 7, answer: B } })
     expect(read(done)).toEqual({
@@ -83,7 +83,7 @@ describe('an answer of a module', () => {
 
   it('has every field it must have, each of its kind, and none that nobody knows', () => {
     // These may be left out, alone
-    const optional = new Set(['nodes', 'signatures', 'judges', 'wrong', 'trace', 'editKeys', 'witness', 'keys', 'value', 'emptied', 'count', 'entry', 'fromMs', 'untilMs', 'seen', 'after', 'adds', 'each', 'next', 'content'])
+    const optional = new Set(['nodes', 'signatures', 'asks', 'modules', 'instructions', 'wrong', 'trace', 'editKeys', 'witness', 'keys', 'value', 'emptied', 'count', 'entry', 'fromMs', 'untilMs', 'seen', 'after', 'adds', 'each', 'next', 'content'])
     let tried = 0
     for (const [name, message] of Object.entries(whole)) {
       expect(() => read(message), name).not.toThrow()

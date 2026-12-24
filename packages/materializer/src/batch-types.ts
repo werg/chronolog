@@ -66,6 +66,9 @@ export interface BatchState {
 
 /** The longest name of a topic, in bytes of UTF-8. */
 export const MAX_BATCH_NAME_BYTES = 160
+/** The most memory of a program that a batch program keeps in its state and asks (whole pages), and the longest answer of one. */
+export const ASKED_MEMORY_BYTES = 16 * 1024 * 1024
+export const MAX_ASKED_ANSWER_BYTES = 128 * 1024
 /** The most topics one fact may use. */
 export const MAX_BATCH_USES = 512
 
@@ -156,7 +159,7 @@ export interface BatchFact extends BatchBytes {
   /** The time that counts (ms): the one of its batch, for all its facts alike, where a log orders in batches; never the author's date there. */
   readonly atMs: number
   /**
-   * Content that its author declares, by hash: a log orders a fact once that is there. The fact may ask only these modules for a verdict. For any other there is
+   * Content that its author declares, by hash: a log orders a fact once that is there. Only these modules may the fact ask for a verdict. For any other there is
    * none, without anybody looking for it, so a name that leads nowhere holds up no log. The id has to cover the list.
    */
   readonly content?: readonly string[]
@@ -370,7 +373,7 @@ export interface BatchHost {
   /** The content node of this part of a topic, from memory, or null if it is not there. It is only read, never changed. */
   node(part: StatePart, topic: string): CasNode | null
   /**
-   * Another module of the log, by its content hash, for a step it has to judge (`judges`). Throws while it is not loaded. Null: this content is no program, on any
+   * Another module of the log, by its content hash, for a step it has to judge (`asks` without `instructions`). Throws while it is not loaded. Null: this content is no program, on any
    * device, so nothing is judged.
    */
   program?(module: string): BatchProgram | null
@@ -385,7 +388,7 @@ export interface BatchLimits {
   readonly maxGuard: number
   /** The most memory of an instance in company, in bytes (whole pages of 64 KiB). Alone it is twice as much. */
   readonly memoryBytes: number
-  /** The units of fuel that a step judged for another program (`judges`) counts as, whatever that step says. */
+  /** The units of fuel that a step judged for another program counts as, whatever that step says. */
   readonly judgeFuel: number
 }
 

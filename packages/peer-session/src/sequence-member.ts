@@ -13,13 +13,13 @@
  * like a stranger's. Its frames go over the session's links to other members; certificates reach
  * everyone, members that were away included, by the links' own certificate exchange.
  */
-import { assertKnownOptions, optionKeys, type StepName } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, sameStep, type StepName } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { LogSession } from './log-session.js'
 import type { CrashCommittee } from './crash-committee.js'
 import type { BatchVoter } from './batch-voter.js'
 import type { CommitteeClock, CommitteeTiming, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
-import { sequenceCommitteeId, type SequencePolicy } from './settled-sequence.js'
+import { certificateSigners, sequenceCommitteeId, type SequencePolicy } from './settled-sequence.js'
 
 export type CommitteeKind = 'bft-qc' | 'crash-quorum'
 
@@ -91,6 +91,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
       ...(options.timing !== undefined ? { timing: options.timing } : {}),
       host: {
         chain: side.chain, propose: side.propose, proposed: side.proposed, stateKeys: side.stateKeys, appState: side.appState, validate: side.validate, decided: side.decided, send: frames.send,
+        votedAfter: height => side.certificates().some(c => c.batch.height > height && sameStep(c.batch.step, step) && certificateSigners(policy, c.proof).includes(orderingKey.publicKeyHex)),
         ...(options.onEquivocation !== undefined ? { equivocation: options.onEquivocation } : {}),
       },
     })

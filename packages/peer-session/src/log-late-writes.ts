@@ -57,7 +57,7 @@ export function lateHoldEnds(following: readonly OwnWrite[], holdMs: number): nu
   return times.length === 0 ? null : Math.min(...times) + holdMs
 }
 
-/** When every window of the `out` writes is over, with room for a clock that is a little off: a statement from then on decides them. Null with none. */
+/** When every window of the `out` writes is over, with room for a clock that is a little off: a vote from then on decides them. Null with none. */
 export function lateAsksAt(following: readonly OwnWrite[], { slackMs, intervalMs }: Pick<ResolvedSettlement, 'slackMs' | 'intervalMs'>): number | null {
   const times = following.filter(w => w.standing === 'out').map(w => w.entry.head.at!)
   return times.length === 0 ? null : Math.max(...times) + slackMs + intervalMs / 2

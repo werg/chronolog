@@ -25,14 +25,8 @@ class Net extends Network<BatchVoter> {
   constructor(weights: readonly number[], options: Parameters<typeof bftPolicy>[1] = {}) { super(BFT, weights, options) }
 }
 
-/** Whether `member` voted since frame `since`, and only behind the batch with the entry it wrote after its loss. */
-function votedAfter(net: Net, member: Member, since: number): boolean {
-  const own = member.settled.find(b => b.ids.includes(member.number!))?.height
-  // It passes on what others signed as well
-  const at = (frame: Uint8Array, offset: number) => new DataView(frame.buffer, frame.byteOffset).getUint32(offset, true)
-  const heights = net.sent.slice(since).filter(s => s.frame[0]! < 4 && at(s.frame, 45) === member.index).map(s => at(s.frame, 33))
-  return own !== undefined && heights.length > 0 && heights.every(h => h > own)
-}
+/** What `member` said since frame `since`: the frames others sent of it are passed on, not said anew. */
+const saidSince = (net: Net, member: Member, since: number) => net.sent.slice(since).filter(s => s.from === member.index && s.frame[0]! < 4 && new DataView(s.frame.buffer, s.frame.byteOffset).getUint32(45, true) === member.index)
 
 /** The same numbers for the same seed. */
 function lottery(seed: number): () => number {
@@ -184,32 +178,30 @@ describe('a committee orders a domain', () => {
     net.close()
   })
 
-  it('without its journal it votes again behind an entry of its own, and not before', async () => {
-    const net = new Net([1, 1, 1, 1]), member = net.members[0]!
+  it.each([['by a settled batch with its vote', true], ['by its own messages, which the others show it', false]])('without its journal it says nothing any more, which it learns %s', async (_, settled) => {
+    const net = new Net([1, 1, 1, 1]), member = net.members[0]!, others = net.members.slice(1)
     for (const m of net.members) await net.start(m.index)
-    net.fact(1); await net.run(10_000, net.settledBy(1))
-    // Nobody hears what it said about the second batch
-    const said = net.sent.length
-    net.cut = (a, b) => (a === 0 || b === 0) && net.sent.slice(said).some(s => s.from === 0 && s.frame[0]! < 4)
-    net.fact(2)
-    await net.run(0)
+    // Its vote is needed for the first batch, or it gives one and that batch stays open: the others hear nobody but this one
+    net.cut = (a, b) => settled ? a === 3 || b === 3 : a !== 0 && b !== 0
+    net.fact(1)
+    if (settled) await net.run(30_000, net.settledBy(1, net.members.slice(0, 3)))
+    else { await net.run(30_000, () => saidSince(net, member, 0).length > 0); await net.run(500); expect(net.members.map(m => m.chain.height)).toEqual([0, 0, 0, 0]) }
     member.driver!.close()
     Object.assign(member, { store: new MemoryBytesStore() })
-    const before = net.sent.length
-    net.fact(9, [member])
-    // Alone with one other nothing settles, and it says why
-    for (const m of net.members.slice(2)) m.driver!.close()
-    for (const m of net.members) if (m.chain.height > 1) { m.chain = member.chain; m.settled.length = member.settled.length }
+    const before = net.sent.length, again = await net.start(0, { create: true })
+    if (!settled) await net.run(30_000, () => member.journal!.lost)
     net.cut = () => false
-    const again = await net.start(0, { create: 'lost' })
-    await net.run(60_000)
-    expect(again.status()).toMatchObject({ phase: 'silent', waiting: { state: 'journal-lost', until: 'next-batch' } })
-    expect(net.sent.slice(before).filter(s => s.from === 0 && s.frame[0]! < 4)).toEqual([])
-    for (const i of [2, 3]) await net.start(i, {})
-    net.fact(9)
-    await net.run(600_000, () => member.settled.length > 1 && member.settled.some(b => b.height > 1))
-    for (let n = 10; n < 14; n++) { net.fact(n); await net.run(60_000, net.settledBy(net.members[1]!.chain.height + 1)) }
-    expect(votedAfter(net, member, before)).toBe(true)
+    net.fact(2)
+    await net.run(600_000, net.settledBy(settled ? 2 : 1, others))
+    for (let n = 3; n < 6; n++) { net.fact(n); await net.run(60_000, net.settledBy(others[0]!.chain.height + 1, others)) }
+    expect(member.journal!.lost).toBe(true)
+    expect(saidSince(net, member, before)).toEqual([])
+    // It follows, and the others need nobody's step for that
+    expect(member.chain.height).toBe(others[0]!.chain.height)
+    net.fact(9, [member])
+    again.poke()
+    await net.run(5_000)
+    expect(again.status()).toMatchObject({ phase: 'silent', waiting: { state: 'journal-lost' }, error: null })
     for (const m of net.members) expect(signedTwice(net, m.index)).toEqual([])
     net.close()
   })
@@ -231,32 +223,12 @@ describe('a committee orders a domain', () => {
     const before = net.sent.length
     const again = await net.start(0, {})
     await net.run(30_000, () => again.status().waiting?.state === 'journal-lost')
-    expect(again.status().waiting).toEqual({ state: 'journal-lost', until: 'next-batch' })
+    expect(again.status().waiting).toEqual({ state: 'journal-lost' })
     net.fact(2)
     await net.run(600_000, net.settledBy(2))
     for (let n = 10; n < 14; n++) { net.fact(n); await net.run(60_000, net.settledBy(net.members[1]!.chain.height + 1)) }
-    expect(votedAfter(net, member, before)).toBe(true)
+    expect(saidSince(net, member, before)).toEqual([])
     for (const m of net.members) expect(signedTwice(net, m.index)).toEqual([])
-    net.close()
-  })
-
-  it('tells every member once too many journals are lost for a batch, and whose', async () => {
-    const net = new Net([1, 1, 1, 1])
-    for (const m of net.members) await net.start(m.index)
-    net.fact(1, net.members.slice(0, 2))
-    await net.run(10)
-    for (const m of net.members.slice(0, 2)) {
-      m.driver!.close()
-      Object.assign(m, { store: new MemoryBytesStore() })
-      await net.start(m.index, { create: 'lost' })
-    }
-    net.fact(1)
-    await net.run(60_000)
-    for (const m of net.members) {
-      expect(m.driver!.status().waiting).toMatchObject({ state: 'needs-step', needed: 3 })
-      expect([...(m.driver!.status().waiting as unknown as { readonly lost: readonly string[] }).lost].sort()).toEqual([keys[0]!.key, keys[1]!.key].sort())
-    }
-    expect(net.members.map(m => m.chain.height)).toEqual([0, 0, 0, 0])
     net.close()
   })
 

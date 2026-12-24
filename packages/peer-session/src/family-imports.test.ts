@@ -439,7 +439,7 @@ describe('following a parent after the copy has written', () => {
     // Imported now, both are the writer's guest writes in one window: the second is past the limit
     await child.session.syncWithHost()
     const results = await child.session.importFamilyFacts('board', family)
-    expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['ok', 'quota'])
+    expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['ok', 'GUEST_LIMIT'])
     await settleBoth()
     const by = writer.id.slice(0, 8)
     expect(await board(child.session)).toEqual([`${by}:first (as a guest)`])

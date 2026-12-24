@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { PAGE, type SignerChange } from '@chronolog/authority'
+import { PAGE, signMLDSA65Sync, type SignerChange } from '@chronolog/authority'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
-  admitAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
+  acceptMessage, admitAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
   type AuthorityAssertion,
 } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
@@ -212,6 +212,8 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   endorse: { atOnce: after(log => byQuorum(log).act(owner, [proposal]), log => by(second, { relation: 'endorse', proposalId: [...log.regs.proposals.keys()][0]! })(log)) },
   withdraw_proposal: { atOnce: after(log => byQuorum(log).act(owner, [proposal]), log => by(owner, { relation: 'withdraw_proposal', proposalId: [...log.regs.proposals.keys()][0]! })(log)) },
   admit: { atOnce: by(owner, { relation: 'admit', principalHex: stranger.id, accountId: 'carol' }) },
+  responsible: { atOnce: by(owner, { relation: 'responsible', job: 'job-7', person: 'ben' }) },
+  accept: { atOnce: log => by(owner, { relation: 'accept', job: 'job-7', keyHex: stranger.publicKeyHex, signatureHex: bytesToHex(signMLDSA65Sync(stranger.signingSeed, acceptMessage(log.genesis.logId, 'job-7', log.regs.accounts.get(owner.id)!, stranger.publicKeyHex))) })(log) },
   join: { atOnce: log => { log.act(stranger, [{ relation: 'join', accountId: 'ben', ...log.attest(stranger, 'ben') }]); return stranger } },
   open_join: { atOnce: after(log => log.act(owner, [{ relation: 'grant', subject: '@anyone', role: 'reader', target: PAGE }]), by(stranger, { relation: 'open_join' })) },
   revoke_invite: { atOnce: after(log => log.act(owner, [invite('owner')]), by(owner, { relation: 'revoke_invite', inviteId: inviteIdOf(inviteKey.publicKeyHex) })) },
@@ -219,7 +221,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   admission_mode: { atOnce: by(owner, { relation: 'admission_mode', mode: 'approval' }) },
   approval_scope: { atOnce: by(owner, { relation: 'approval_scope', scope: 'every' }) },
   default_role: { atOnce: by(owner, { relation: 'default_role', role: 'owner' }) },
-  guest_limits: { atOnce: by(owner, { relation: 'guest_limits', limits: { perKey: 1 } }) },
+  domain_guest_limits: { atOnce: by(owner, { relation: 'domain_guest_limits', domain: LEDGER, limits: { perKey: 1 } }) },
   recovery_request: { atOnce: after(withGuardian, async log => { await asksBack(log); return phone }) },
   recovery_share: { atOnce: after(asksBack, share) },
   cancel_recovery: { atOnce: after(asksBack, by(owner, { relation: 'cancel_recovery', principalHex: phone.id })) },

@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, equalBytes, utf8 } from '@chronolog/canonical'
 import { computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, contentListNodes, MemoryBytesStore, putBlobDag } from '@chronolog/records'
-import { QuickJsSandbox } from './quickjs-sandbox.js'
+import { buildProllyTree, getProllyValueHash } from '@chronolog/prolly'
+import { casRef, ContentAddressedStore, contentListNodes, MemoryBytesStore, parseCasRef, putBlobDag } from '@chronolog/records'
+import { HostFaultError, MissingDependencyError, QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { seedStandardModules } from './std-modules.js'
 import { driveFileList, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
@@ -417,6 +418,90 @@ it('reads what a directory holds once, also where files replace the directories 
     expect(await h.query('stat', { path: '/at/d-59' })).toMatchObject({ kind: 'file', ref: blob })
     expect(await h.query('stat', { path: '/at/d-59/x' })).toBeNull()
   } finally { h.sandbox.dispose() }
+})
+
+it('writes into a directory of many files a replica has only in storage, without starting over for each', async () => {
+  const store = new MemoryBytesStore()
+  const warm = await vfsHarness({ cas: new ContentAddressedStore({ store }), maxFuel: 4_000_000 })
+  const held: Files = await Promise.all(Array.from({ length: 1500 }, async (_, i) => {
+    const text = `held ${i}`
+    return [`held/${String(i).padStart(4, '0')}`, casRef(await warm.cas.put(utf8(text), [], 'public')), text.length] as const
+  }))
+  expect((await warm.run('writeTree', { path: '/app', tree: await putFileList(warm.cas, held) })).ok).toBe(true)
+  const added: Files = [['new', casRef(await warm.cas.put(utf8('new'), [], 'public')), 3]]
+  const tree = await putFileList(warm.cas, added)
+
+  const cold = await vfsHarness({ cas: new ContentAddressedStore({ store }), maxFuel: 4_000_000, state: warm.state() })
+  cold.cas.markPartial() // as a session that opens its store again
+  let loads = 0
+  const one = cold.cas.ensureLoaded.bind(cold.cas), many = cold.cas.ensureLoadedMany.bind(cold.cas)
+  cold.cas.ensureLoaded = (...args) => { loads++; return one(...args) }
+  cold.cas.ensureLoadedMany = (...args) => { loads++; return many(...args) }
+  const there = await cold.run('writeTree', { path: '/app', tree }, undefined, 2)
+  const here = await warm.run('writeTree', { path: '/app', tree }, undefined, 2)
+  expect(there).toEqual(here)
+  expect(there.ok).toBe(true)
+  expect(cold.state()).toEqual(warm.state())
+  expect(loads).toBeLessThan(30)
+})
+
+/** Reads ranges of a tree of `values` on replicas that have it only in storage, but for `lost`. */
+async function rangeReader(values: readonly string[], lost?: number) {
+  const full = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const key = (i: number) => `k${String(i).padStart(3, '0')}`
+  const root = await buildProllyTree(full, values.map((value, i) => ({ key: utf8(key(i)), value: utf8(value) })), { keyMode: 'order-keyed' })
+  const hashes = await Promise.all(values.map(async (_, i) => (await getProllyValueHash(full, root, utf8(key(i))))!))
+  const reducer = casRef(await full.put(utf8(`
+    import { range } from 'chronolog:prolly'
+    export default { query(_state, payload) { return range(payload.root, payload.options).map(e => e.key) } }
+  `), [], 'public'))
+  const nodes = await full.collectSubgraph([root, parseCasRef(reducer)], { maxNodes: 1000 })
+  const invoke = (cas: ContentAddressedStore, options: JsonValue): Promise<unknown> => new QuickJsSandbox().invoke({
+    imports: { r: reducer }, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'r', exportName: 'default', logId: LOG, topics: {}, config: {},
+    cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000, reportUsage: true,
+    method: 'query', state: casRef(root), payload: { root: casRef(root), options }, readOnly: true,
+  }).catch((error: unknown) => error)
+  const read = async (options: JsonValue, maxCacheBytes?: number) => {
+    const held = new MemoryBytesStore()
+    await new ContentAddressedStore({ store: held }).putManyVerified(nodes.filter(node => lost === undefined || node.hash !== hashes[lost]))
+    // Not declared partial, it reads nothing ahead: every load is one the read asked for
+    const cold = new ContentAddressedStore({ store: held, ...(maxCacheBytes === undefined ? {} : { maxCacheBytes }) })
+    const siblingsOf: string[] = [], requests: { readonly asked: readonly string[]; readonly slices: number[] }[] = []
+    const one = cold.ensureLoaded.bind(cold), many = cold.ensureLoadedMany.bind(cold), get = cold.getMany.bind(cold)
+    cold.ensureLoaded = (hash, partition, options) => { if (options?.siblingsOf !== undefined) siblingsOf.push(options.siblingsOf); return one(hash, partition, options) }
+    cold.ensureLoadedMany = (asked, ...rest) => { requests.push({ asked, slices: [] }); return many(asked, ...rest) }
+    cold.getMany = async (...args) => {
+      const out = await get(...args)
+      requests.at(-1)?.slices.push(out.reduce((sum, node) => sum + (node?.bytes.byteLength ?? 0), 0))
+      return out
+    }
+    return { result: await invoke(cold, options), requests, siblingsOf }
+  }
+  return { key, hashes, read, warm: (options: JsonValue) => invoke(full, options) }
+}
+
+it('ends a range read at a value no store holds, naming that value, and with a limit asks for nothing past it', async () => {
+  const { key, hashes, read } = await rangeReader(Array.from({ length: 300 }, (_, i) => `value ${i}`), 150)
+  const whole = await read({})
+  expect(whole.result).toBeInstanceOf(MissingDependencyError)
+  expect(whole.result).toMatchObject({ hash: hashes[150] })
+  const first = await read({ limit: 5 })
+  expect(first.result).toMatchObject({ ok: true, value: [0, 1, 2, 3, 4].map(key) })
+  expect([...new Set(first.requests.flatMap(request => request.asked))].sort()).toEqual(hashes.slice(0, 5).sort())
+  expect(first.siblingsOf).toEqual([])
+})
+
+it('reads a range of large values in requests of bounded size, and refuses one no device memory holds as the failure of the device', async () => {
+  const { read, warm } = await rangeReader(Array.from({ length: 100 }, (_, i) => String(i).padStart(20_000, 'v')))
+  const limit = 1024 * 1024, there = await read({}, 4 * limit)
+  expect(there.result).toMatchObject({ ok: true })
+  expect(there.result).toEqual(await warm({}))
+  expect(there.requests.length).toBeGreaterThan(1)
+  for (const { slices } of there.requests) expect(slices.reduce((sum, n) => sum + n, 0)).toBeLessThanOrEqual(limit + Math.max(...slices))
+  const small = await read({}, 256 * 1024)
+  expect(small.result).toBeInstanceOf(HostFaultError)
+  expect(String(small.result)).toContain('maxCacheBytes 262144')
+  expect(small.requests.length).toBeLessThan(50)
 })
 
 it('writes 1,200 files of different content within the default fuel', async () => {

@@ -8,7 +8,7 @@
  */
 import { principalIdSync, bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, MAX_ENTRY_PARTS, readVote, sealEntries, voteParts, type EntryHead, type EntryPart, type EntrySealing, type Vote } from '@chronolog/kernel'
-import type { LastSigned, ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
+import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { CommitteeClock } from './agreement.js'
 import { votesDomain } from './entry-log.js'
 
@@ -35,8 +35,6 @@ export interface OwnVotesHost {
    * signature was right, or anybody could stop this key.
    */
   heldFrom(atMs: number): readonly OwnVote[]
-  /** The last vote of this key that is linked: every one before it is here. */
-  tip(): OwnVote | null
   /** Whether the votes held prove that this key signed two after the same one. */
   forked(): boolean
   /** Store it and give it to the others: resolves once it is stored. The same vote may come again. `entry` is sealed where `seal` seals (`encodeSentEntry`), else open (`encodeEntry`). */
@@ -71,6 +69,11 @@ interface Asked { readonly say: SayVote; readonly done: (vote: OwnVote | null) =
 /** Codes after which this key signs nothing here any more: its journal can't answer for it. */
 const OVER = /^CONSENSUS_(FENCED|JOURNAL|SAFETY|SIGNED_ELSEWHERE)/u
 
+/** So long a vote waits for the clock to pass the date of the last one. A clock that was set back further says nothing for now, and holds nobody up. */
+const DATE_WAIT_MS = 1_000
+/** A timer may ring a little early, or stand still as its clock does. */
+const DATE_WAITS = 3
+
 export class OwnVotes {
   /** This key's id as an author, as votes name it. */
   readonly self: Uint8Array
@@ -103,7 +106,7 @@ export class OwnVotes {
   /** The last vote signed here; why no other ever will be (`error`); and why that one isn't stored yet (`trouble`). */
   status(): { readonly last: OwnVote | null; readonly error: string | null; readonly trouble: string | null } { return { last: this.#last, error: this.#error, trouble: this.#trouble } }
 
-  /** One vote with what `say` gives; the answer is that vote once it is stored and on its way, or null if there was nothing to say. */
+  /** One vote with what `say` gives; the answer is that vote once it is stored and on its way, or null if there was nothing to say, or the clock is behind the last one. */
   vote(say: SayVote): Promise<OwnVote | null> {
     return new Promise((done, failed) => {
       if (this.#closed || this.#error !== null) { failed(new Error(this.#error ?? 'OWN_VOTES_CLOSED')); return }
@@ -123,24 +126,19 @@ export class OwnVotes {
   async #look(): Promise<void> {
     const { journal, host, domain } = this.#options
     try {
-      if (host.forked()) throw new Error('CONSENSUS_SIGNED_ELSEWHERE: two votes of this key follow the same one')
-      let last: Pick<LastSigned, 'n' | 'id' | 'bytes'> | null = await journal.last(domain, 'entry')
-      const held = [...host.heldFrom(last?.n ?? 0)].sort((a, b) => a.atMs - b.atMs)
+      if (host.forked()) { await journal.lose(); throw new Error('CONSENSUS_SIGNED_ELSEWHERE: two votes of this key follow the same one') }
+      const signed = await journal.last(domain, 'entry'), held = [...host.heldFrom(signed?.n ?? 0)].sort((a, b) => a.atMs - b.atMs)
+      let last = signed === null ? null : { id: signed.id, atMs: signed.n }
       // Signed here, and not among the votes held: maybe nobody has it
-      if (last !== null && last.bytes !== null && !held.some(v => v.id === last!.id)) {
-        await host.give({ id: last.id, atMs: last.n, entry: last.bytes })
-        held.unshift({ id: last.id, atMs: last.n })
-      }
-      if (held.some(v => v.id !== last?.id) && journal.takesFromLog(domain, 'entry')) {
-        // Somebody vouches that nothing was signed beyond these. With one missing among them, or two of the same date, that can't be
-        const tip = host.tip()
-        if (tip === null || host.heldFrom(tip.atMs).some(v => v.id !== tip.id)) throw new Error('OWN_VOTES_INCOMPLETE: a vote of this key names one that nobody here has, so more was signed than is known')
+      if (signed !== null && !held.some(v => v.id === signed.id)) {
+        await host.give({ id: signed.id, atMs: signed.n, entry: signed.bytes })
+        held.unshift({ id: signed.id, atMs: signed.n })
       }
       for (const { id, atMs } of held) {
         await journal.settled({ domain, kind: 'entry', n: atMs }, id)
-        last = { n: atMs, id, bytes: null }
+        last = { id, atMs }
       }
-      this.#last = last === null ? null : { id: last.id, atMs: last.n }
+      this.#last = last
     } catch (err) { throw this.#over(err) }
   }
 
@@ -157,6 +155,7 @@ export class OwnVotes {
       let taken: readonly Asked[] = []
       try {
         const at = await this.#date()
+        if (at === null) { for (const { done } of this.#asked.splice(0)) done(null); continue }
         const { asked, parts } = this.#take(at)
         taken = asked
         const vote = parts === null ? null : await this.#sign(at, parts)
@@ -181,17 +180,18 @@ export class OwnVotes {
   }
 
   /**
-   * The next vote's date, right after a look at what is held. No vote is dated ahead of the clock, so with one
-   * that was set back this waits; and what came in meanwhile may show another process with this key, so it looks again.
+   * The next vote's date, right after a look at what is held, or null where the clock is behind the last one's: no two have the same,
+   * and none is dated ahead. After a short wait it looks again: what came in meanwhile may show another process with this key.
    */
-  async #date(): Promise<number> {
+  async #date(): Promise<number | null> {
     if (this.#closed) throw new Error('OWN_VOTES_CLOSED')
-    for (;;) {
+    for (let waits = 0; ; waits++) {
       await this.#options.host.ready?.()
       await this.#look()
       const now = Math.floor(this.#clock.now()), after = this.#last?.atMs ?? -1
       if (now > after) return now
-      await this.#pause(Math.min(after + 1 - now, 60_000))
+      if (after + 1 - now > DATE_WAIT_MS || waits === DATE_WAITS) return null
+      await this.#pause(after + 1 - now)
     }
   }
 

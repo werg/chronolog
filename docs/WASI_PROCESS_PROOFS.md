@@ -38,6 +38,14 @@ Both proving engines commit the same journal, a fixed-order JSON object:
 inputs (derivations); a private salt hides low-entropy arguments, input and reads from the
 receipt. `stableJson` sorts keys in UTF-16 order and writes strings as `JSON.stringify` does.
 
+A program that throws or catches is named, as `module` and in `executables`, by the plain Wasm that the
+runtime runs in its place: what `lowerWasmExceptions` makes of it (`wasiProcessProofModule`). Neither
+the runtime nor a guest runs exception instructions. The certificate says so in that executable's
+`lowering`, `chronolog-wasm-exception-lowering/v1`. A checker makes the module from the program's own bytes
+with that lowering again and refuses one that differs (`WASI_PROCESS_EXECUTABLE_MISMATCH`), or a lowering
+it does not have (`WASI_PROCESS_LOWERING_UNKNOWN`). `verifyWasiProcessProof` alone checks no program: it
+says what module ran. Every other program is named by its own bytes.
+
 The pre-state names everything a run may depend on besides the drive:
 - `env`: the sorted `K=V` list the guest sees, `PWD` included, after the root package's tool
   defaults;
@@ -71,8 +79,8 @@ proof must commit, the observed read set and the witness the guest opens
 - the recorded log and SQL answers;
 - the account lookups.
 
-It refuses (`WASI_PROCESS_NOT_PROVABLE`) a run that called an import outside the profile, used
-exception handling, or got a topic answer whose key order is not canonical. It meters the root
+It refuses (`WASI_PROCESS_NOT_PROVABLE`) a run that called an import outside the profile, started a
+dynamically linked program, or got a topic answer whose key order is not canonical. It meters the root
 instance of the last attempt, so fuel stays exact when the runtime restarts a run to fetch a
 topic answer.
 
@@ -367,7 +375,7 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
   `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, `fork`, `path_chmod` and
   `fd_chmod`, spawning a program by CAS
-  reference, non-integer JSON numbers in topic answers, and exception handling. A program may import
+  reference, and non-integer JSON numbers in topic answers. A program may import
   them: the guest refuses the run once one is called.
 - **POSIX processes.** A run whose descriptor sets `processes`, and a drive entry with a modification
   time a program set (`drive_entry`).

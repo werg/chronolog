@@ -1,5 +1,6 @@
 import { bytesToHex, compareBytes, equalBytes, hexToBytes, principalIdSync, type PrincipalId } from '@chronolog/canonical'
 import { approvalOf, commandId, commandsBase, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
+import { readShown, shownFits, shownPart, type ShownRows } from './shown.js'
 
 /** One command of an entry (`do/n`). */
 export interface EntryCommand {
@@ -31,6 +32,8 @@ export interface LogEntry {
   readonly expects: readonly EntryExpectation[]
   /** What its programs may read beside what its commands name: hex ids, ascending. */
   readonly content: readonly string[]
+  /** What it shows of other logs (docs/SHOWN.md), not checked yet. */
+  readonly shown: readonly ShownRows[]
   /**
    * The author was asked about exactly these commands, by an app that doesn't leave it to a page (part `approved`). It holds for this
    * log alone: one that takes the entry over asks for itself.
@@ -105,15 +108,18 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
   const { head, parts } = entry, id = known?.id ?? entryId(head, entryRoot(entry.seed, parts))
   const commands: EntryCommand[] = [], says: EntryStatement[] = [], notes: EntryStatement[] = []
   const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by) as PrincipalId, parts, request: readRequest(parts) }
-  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], approved: false, along: [], signers: [], family: null, takes: null }
+  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], shown: [], approved: false, along: [], signers: [], family: null, takes: null }
   let expects: EntryExpectation[] = [], content: string[] = [], approved = false, along: Uint8Array[] = [], signers: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
+  const shown: ShownRows[] = []
   if (base.request === null) return { ...base, ...nothing, wrong: 'request' }
+  if (!shownFits(parts)) return { ...base, ...nothing, wrong: 'shown' }
   for (const part of parts) {
     const [name] = part, kind = name.slice(0, name.indexOf('/') >>> 0)
     try {
       if (kind === 'do') commands.push(commandOf(part))
       else if (kind === 'say') says.push(statementOf(part))
       else if (kind === 'note') notes.push(statementOf(part))
+      else if (kind === 'shown') { const rows = readShown(part); must(rows !== null); shown.push(rows!) }
       else if (name === 'expects') expects = expectationsOf(part)
       else if (name === 'content') content = digestsOf(part, MAX_ENTRY_CONTENT).map(bytesToHex)
       else if (name === 'approved') {
@@ -131,7 +137,7 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
       return { ...base, ...nothing, wrong: name }
     }
   }
-  return { ...base, commands, says, notes, expects, content, approved, along, signers, family, takes, wrong: null }
+  return { ...base, commands, says, notes, expects, content, shown, approved, along, signers, family, takes, wrong: null }
 }
 
 /** What an author wants an entry to say. */
@@ -142,6 +148,7 @@ export interface EntryDraft {
   readonly says?: readonly EntryStatement[]
   readonly notes?: readonly EntryStatement[]
   readonly expects?: readonly EntryExpectation[]
+  readonly shown?: readonly ShownRows[]
   /** Hex ids, in any order. */
   readonly content?: Iterable<string>
   /** Its author was shown its commands and agreed to them. Never set for what a page alone asked for. */
@@ -187,6 +194,7 @@ export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
     ...(draft.commands ?? []).map((c, i) => [`do/${i}`, c.topic, c.command, c.input, ...(c.fuel === undefined ? [] : [c.fuel])] as const),
     ...(draft.says ?? []).map((s, i) => [`say/${i}`, s.relation, s.value] as const),
     ...(draft.notes ?? []).map((s, i) => [`note/${i}`, s.relation, s.value] as const),
+    ...(draft.shown ?? []).map((s, i) => shownPart(i, s)),
     ...((draft.expects?.length ?? 0) > 0 ? [['expects', draft.expects!.map(e => [e.topic, e.entry === null ? null : hexToBytes(e.entry)])] as const] : []),
     ...((draft.along?.length ?? 0) > 0 ? [['with', [...draft.along!].sort(compareBytes)] as const] : []),
     ...((draft.signers?.length ?? 0) > 0 ? [['signers', [...draft.signers!].sort(compareBytes)] as const] : []),

@@ -44,8 +44,8 @@ Its depth follows from its length. Appending touches only the right edge.
 canonical CBOR. A number that is no whole number, or too large for one, is a CBOR double of eight bytes, so nobody has to print numbers alike. There is no size limit below which an object stays whole: one rule, and a path
 to one member shows no other. A string or byte value over 4 KB is a list of 4 KB pieces.
 
-**`history`** is a list with one item for each entry that folded, in the order of the fold, those included that the program refused. Not in it: what the signers refused as
-late, what a guest's limit refused, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
+**`history`** is a list with one item for each entry that folded, in the order of the fold, those included that the program or a guest's limit refused. Not in it: what the signers refused as
+late, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
 ones would have two roots.
 
 - An item is a small map: the entry's id, who signed it, and the outcome of each part: topic, command, input, and the answer or why it was refused. So one field can be shown
@@ -259,7 +259,7 @@ A checkpoint is a header with the root of a domain's state at its final cut, sig
 - **The first parts travel with the header**, up to 96 KB: those that the page's first queries read, in that order (`firstQueries`), then from the top down. They are a hint. A useless one costs
   a new device another request, and changes nothing it shows.
 - **The next checkpoint** uploads the parts that are new.
-- **Nothing under a root changes by time alone.** The same entries give the same root, however late somebody makes it. What has to grow old, such as the statement that a quiet log is
+- **Nothing under a root changes by time alone.** The same entries give the same root, however late somebody makes it. What has to grow old, such as the word that a quiet log is
   still up to date, stands in the signed header and not under the root.
 - Beside the root the header has what a device needs to go on with the signers' votes (docs/FINALITY.md). It can differ between two devices, so it is not under the root.
 

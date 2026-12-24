@@ -1,0 +1,39 @@
+/** How a session's folds judge what an entry shows of another log (`@chronolog/state-tree/shown`, docs/SHOWN.md). */
+import { blake3Sync, bytesToHex } from '@chronolog/canonical'
+import { encodeKernelCbor, FoldInterruptedError, type KeyOf, type ShownCheck, type SourceOf } from '@chronolog/kernel'
+import { firstRecord, readSourceRule, readWord, ShownError, ShownKeyMissing, takeShown, type SourceRecord, type Word } from '@chronolog/state-tree/shown'
+
+/** So many words are remembered: entries of one time bring the same few. */
+const WORDS_KEPT = 256
+
+/** The signatures of a word are checked once here, whoever brings it and however often a fold runs again. */
+export function shownCheck(keyOf: KeyOf): ShownCheck {
+  const names = new WeakMap<object, string>(), known = new Map<string, Word | ShownError>()
+  const word = (of: SourceOf, root: Uint8Array, value: unknown): Word => {
+    let name = names.get(value as object)
+    if (name === undefined) names.set(value as object, name = bytesToHex(blake3Sync(encodeKernelCbor([of, root, value]))))
+    let found = known.get(name)
+    if (found === undefined) {
+      try { found = readWord(of, root, value, keyOf) } catch (error) { if (!(error instanceof ShownError)) throw error; found = error }
+      if (known.size >= WORDS_KEPT) known.delete(known.keys().next().value!)
+      known.set(name, found)
+    }
+    if (found instanceof ShownError) throw found
+    return found
+  }
+  return {
+    take: (shown, held, atMs) => {
+      try {
+        const { given, record, takes } = takeShown(shown, (held ?? null) as SourceRecord | null, atMs, word)
+        // One that had ended before is refused, so this part ended it
+        return { given, record, takes, ended: record !== null && record.ended !== null }
+      } catch (error) {
+        // The code alone: an outcome stands in the state, and the words of an error do not
+        if (error instanceof ShownError) return { refused: error.code }
+        if (error instanceof ShownKeyMissing) throw new FoldInterruptedError({ reason: 'host-fault', detail: error.message })
+        throw error
+      }
+    },
+    source: value => { const said = readSourceRule(value); return said === null ? null : { name: said.name, record: firstRecord(said.rule) } },
+  }
+}

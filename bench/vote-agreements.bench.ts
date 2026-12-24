@@ -36,7 +36,7 @@ const driver = new VoteAgreements({
   clock: { now: () => 0, after: (_, run) => { timers.add(run); return () => { timers.delete(run) } } },
   host: {
     votes: () => log.filter(v => v.by === ids[SELF]),
-    propose: () => ({ answer, votes: named, throughMs: null }),
+    propose: () => ({ answer, votes: named, span: null }),
     judge: () => 'valid',
     vote: said => { own.push([...said.agreements]); return Promise.resolve([{ id: idOf('own', own.length), by: ids[SELF]!, places: [], agreements: said.agreements }]) },
     askOwn: heard => { for (const id of ids) heard(id) },
@@ -51,7 +51,7 @@ async function others(step: AgreementStep['step'], round: number, say: Uint8Arra
   for (const [i, by] of ids.entries()) {
     if (i === SELF) continue
     const agreements = questions.filter(q => step !== 'propose' || (first.get(q)! + round) % n === i).map((q): AgreementStep => step === 'propose'
-      ? { ...q, try: round, step, answer, backed: null, votes: named, throughMs: null } : { ...q, try: round, step, answer: say })
+      ? { ...q, try: round, step, answer, backed: null, votes: named, span: null } : { ...q, try: round, step, answer: say })
     if (agreements.length === 0) continue
     driver.receive({ id: idOf(step, round, i), by, places: [], agreements })
     received++

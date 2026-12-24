@@ -1,6 +1,6 @@
 import { setOwn } from '@chronolog/canonical'
 import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
-import { HOST_BYTES_PER_FUEL } from './wasm-sandbox.js'
+import { HOST_BYTES_PER_FUEL } from './fuel.js'
 import { adoptJsonShape, entrySize, jsonShape, JSON_LIMITS_DETAIL, JSON_MAX_NODES, normalizeShared, withinJsonLimits } from './json-tree.js'
 
 /**

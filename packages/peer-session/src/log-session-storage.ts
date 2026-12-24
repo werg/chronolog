@@ -57,8 +57,6 @@ export const contentNamer = {
   genesis: 'g',
   entry: (factId: string) => `e/${factId}`,
   state: (domain: string) => `s/${seg(domain)}`,
-  /** What one signer offers as a domain's checkpoint, until enough of them signed the same. */
-  offered: (domain: string, by: string) => `co/${seg(domain)}/${by}`,
   checkpoints: (domain: string) => `cp/${seg(domain)}/`,
   checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,
 } as const
@@ -103,8 +101,8 @@ export interface StoredLogMeta extends StoredGenesis {
   readonly deleted: boolean
   /**
    * The log was given back by a device, or this service met a vote of its own that it doesn't know: more of it can
-   * be elsewhere. It signs nothing in such a log, since a vote it forgot may turn up at any time and two after the
-   * same one are a lie; and a device that governs adds what its copy has beyond this one (`beginRestore`).
+   * be elsewhere. A device that governs adds what its copy has beyond this one (`beginRestore`), and a key of this
+   * service that has no journal may have voted here before, so it does no more.
    */
   readonly restored?: true
 }

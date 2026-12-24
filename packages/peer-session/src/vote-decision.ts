@@ -237,8 +237,8 @@ export interface VoteQuestion {
   /** Everything through this time is settled, by a checkpoint or a decided closing (vote-closing.ts): it is final, and listings of it block nothing. */
   readonly floor?: number
   /**
-   * Copies this replica holds but decided itself, outside `facts` (past the guest
-   * limits, log-guest-quota.ts): a voter listing one does not block the cut.
+   * Copies this replica holds but decided itself, outside `facts` (what the log
+   * withdrew): a voter listing one does not block the cut.
    */
   readonly decidedElsewhere?: ReadonlySet<string>
   /** The log's genesis: a fact authored before it is refused (`before_genesis`) whatever its votes, and a listing of one blocks nothing. */
@@ -246,7 +246,7 @@ export interface VoteQuestion {
 }
 
 /** The greatest value that voters of `seg` weighing `need` together reach (-Infinity: they never weigh that much). */
-function reachedBy(seg: SignerSegment<string>, valueOf: (by: string) => number, need: number): number {
+export function reachedBy(seg: SignerSegment<string>, valueOf: (by: string) => number, need: number): number {
   let w = 0
   for (const [value, weight] of seg.signers.map((s, i) => [valueOf(s), voteWeight(seg, i)] as const).filter(([, weight]) => weight > 0).sort((a, b) => b[0] - a[0])) {
     w += weight
