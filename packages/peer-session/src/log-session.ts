@@ -32,7 +32,7 @@ import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import type { HeldNow } from './log-session-closings.js'
 import { SessionMembers, withSettled, type Settled } from './log-session-members.js'
 import type { UsedEntry } from './log-session-places.js'
-import type { SessionTags, TagLink } from './log-session-tags.js'
+import type { SessionTags, TagLink, TagRelay } from './log-session-tags.js'
 import type { SessionPresence } from './log-session-presence.js'
 import { holdsFromMs, settlingTimes, votersFixedMs, VOTING_PERIODS } from './periods.js'
 import type { OwnVote } from './own-votes.js'
@@ -1616,7 +1616,7 @@ export class LogSession {
       closings: voting,
       places: { ...voting, tags: domain => (domainLabel(this.#domainSpecs.get(domain)) === 'public' ? this.#members.on?.tags ?? null : null), tagsFrom: options.tagsFrom },
       tags: {
-        logId: this.logId, identity: this.identity, store: options.store ?? null, now: () => this.#now(), links: () => this.tagLinks, domains: () => this.#domainSpecs.keys(),
+        logId: this.logId, identity: this.identity, store: options.store ?? null, now: () => this.#now(), links: () => this.tagLinks, relay: () => this.tagRelay, domains: () => this.#domainSpecs.keys(),
         wrapKeyOf: id => this.#authorityView?.latest().registers.wrapKeys.get(id),
         companions: domain => this.#members.on?.places.companions(domain) ?? [], voters: () => this.#members.on?.places.voters() ?? new Set(),
         take: (domain, votes) => this.#takePeerVotes(domain, votes.map(entry => ({ entry, tagged: true as const }))),
@@ -9328,6 +9328,8 @@ export class LogSession {
 
   /** The links that carry votes by tag, and what the keys for them are made of. */
   readonly tagLinks = new Set<TagLink>()
+  /** The same through the service, for those whom no link leads to: an app brings it. */
+  tagRelay: TagRelay | null = null
   /** Votes by tag (log-session-tags.ts), once voting has loaded. */
   get tags(): SessionTags | null { return this.#members.on?.tags ?? null }
 

@@ -6,7 +6,7 @@ import { openEnds } from './authority-ends.js'
 import { AskBudget, CLOCK_NOISE_MS, closesThrough, type OpenDate, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
-import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
+import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
 import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
@@ -43,6 +43,7 @@ import { logOf } from './authority-sources.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { newsBetween, type SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
+import { decodeTagMail, isTagMail, packTagMail, placeOf, sortTagMail, type TagMail } from './tag-mail.js'
 import { keysChanged } from './layered-map.js'
 import { signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
@@ -76,7 +77,7 @@ import { contentRootOf } from './content-bytes.js'
 import { PICTURE_MAX_BYTES, type PictureSet } from './picture.js'
 import { signedPicture } from './published-picture.js'
 import {
-  LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, checkLogSignalFrame, decodeLogSignalFrame,
+  LogSignalAuthorUnknownError, atReceiverClock, checkSignalChain, decodePresenceTick, isPresenceTick, signalClockOffset, checkLogSignalFrame, decodeLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
 } from './log-signal-frame.js'
 
@@ -4361,6 +4362,7 @@ export class LogService {
    * frame and a request around it. Replays inside the freshness window are refused.
    */
   async relaySignalFrame(logId: string, frame: Uint8Array, to: string | null = null, keys: readonly WholeKey[] = []): Promise<{ readonly ring: string; readonly seq: number }> {
+    if (isTagMail(frame)) return this.#relayTagMail(logId, frame, to)
     const { author, topic, ring } = await this.#run(async () => {
       const log = await this.#getLog(logId)
       if (isPresenceTick(frame)) return this.#checkPresenceTick(log, frame, to)
@@ -4419,18 +4421,34 @@ export class LogService {
     try { tick = decodePresenceTick(bytes, log.genesis.logId) } catch (error) { throw new Error('SIGNAL_REQUEST_INVALID', { cause: error }) }
     if (to !== null) throw new Error('SIGNAL_RECIPIENT_INVALID')
     const ring = this.#ring(log.genesis.logId)
-    const key = `${tick.authorKeyId}:${tick.session}`
-    const chain = ring.chains.get(key)
-    const now = this.#now()
-    if (chain === undefined || chain.expiresAtMs <= now) throw new Error('SIGNAL_CHAIN_UNKNOWN')
-    if (tick.step <= chain.step) throw new Error('SIGNAL_REQUEST_REPLAYED')
-    const at = chain.issuedAtMs + tick.step * chain.stepMs
-    if (tick.step > chain.steps || Math.abs(now - at) > REQUEST_FRESHNESS_MS) throw new Error(`SIGNAL_REQUEST_STALE:${this.#now()}`)
-    if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) throw new Error('SIGNAL_REQUEST_INVALID')
+    return { author: await this.#onChain(log, ring, tick.authorKeyId, tick, true), topic: LOG_PRESENCE_TOPIC, ring }
+  }
+
+  /** The author of an unsigned frame, by the next step of the chain it anchored here. `dated`: a step has its time. */
+  async #onChain(log: HostLogState, ring: SignalRing, by: PrincipalId, { session, step, value }: { readonly session: string; readonly step: number; readonly value: Uint8Array }, dated: boolean): Promise<PrincipalId> {
+    const chain = ring.chains.get(`${by}:${session}`), now = this.#now()
+    if (chain === undefined || chain.expiresAtMs <= now || (chain.stepMs !== 0) !== dated) throw new Error('SIGNAL_CHAIN_UNKNOWN')
+    if (step <= chain.step) throw new Error('SIGNAL_REQUEST_REPLAYED')
+    if (step > chain.steps || (dated && Math.abs(now - (chain.issuedAtMs + step * chain.stepMs)) > REQUEST_FRESHNESS_MS)) throw new Error(`SIGNAL_REQUEST_STALE:${now}`)
+    if (!checkSignalChain(chain.value, chain.step, value, step)) throw new Error('SIGNAL_REQUEST_INVALID')
     if (!await this.#canUseSignals(log, chain.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
-    chain.step = tick.step
-    chain.value = tick.value
-    return { author: chain.author, topic: LOG_PRESENCE_TOPIC, ring }
+    chain.step = step
+    chain.value = value
+    return chain.author
+  }
+
+  /** Votes by tag, and halves of the keys for them (tag-mail.ts): each recipient who listens now gets its own part (`#signalFor`), and none is kept. */
+  async #relayTagMail(logId: string, bytes: Uint8Array, to: string | null): Promise<{ readonly ring: string; readonly seq: number }> {
+    const { ring, from, mail } = await this.#run(async () => {
+      const log = await this.#getLog(logId)
+      if (to !== null) throw new Error('SIGNAL_RECIPIENT_INVALID')
+      let frame: ReturnType<typeof decodeTagMail>
+      try { frame = decodeTagMail(logId, bytes) } catch (error) { throw new Error('SIGNAL_REQUEST_INVALID', { cause: error }) }
+      const ring = this.#ring(logId)
+      return { ring, from: await this.#onChain(log, ring, frame.author, frame, false), mail: frame.mail }
+    })
+    this.#emitSignal(logId, { seq: ring.seq, from, to: null, topic: LOG_VOTES_TOPIC, payload: { m: mail }, sentAtMs: this.#now() })
+    return { ring: ring.id, seq: ring.seq }
   }
 
   /** In-process signal streams (`watchSignals`): each hears what is relayed after its request for it. */
@@ -4447,12 +4465,23 @@ export class LogService {
     for (const w of this.#watchers) {
       if (w.logId !== logId || signal.from === w.signerHex || (signal.to !== null && signal.to !== w.signerHex)) continue
       // Who was removed since hears no more, also of that
-      if (log === undefined || log.state !== 'open') { if (signal.topic === LOG_CHANGED_SIGNAL) w.push(signal) } else if (this.#hearsSignals(log, w.signerHex)) w.push(this.#signalFor(log, w.signerHex, signal))
+      if (log === undefined || log.state !== 'open') { if (signal.topic === LOG_CHANGED_SIGNAL) w.push(signal) } else if (this.#hearsSignals(log, w.signerHex)) { const seen = this.#signalFor(log, w.signerHex, signal); if (seen !== null) w.push(seen) }
     }
   }
 
-  /** A change notice as `principalHex` may see it: whole for a reader of the log, `noticeForGuest` otherwise. */
-  #signalFor(log: HostLogState, principalHex: PrincipalId, signal: RelayedSignal): RelayedSignal {
+  /** By the mail as it came: who gets what of it. */
+  readonly #sorted = new WeakMap<object, ReturnType<typeof sortTagMail>>()
+  /** A signal as `principalHex` may see it. A change notice: whole for a reader of the log, `noticeForGuest` otherwise. Votes by tag: its own part, null if there is none. */
+  #signalFor(log: HostLogState, principalHex: PrincipalId, signal: RelayedSignal): RelayedSignal | null {
+    if (signal.topic === LOG_VOTES_TOPIC) {
+      const { m } = signal.payload as { readonly m?: readonly TagMail[] }
+      // The signed frame that begins a chain: nobody but its author has a use for it
+      if (m === undefined) return null
+      let sorted = this.#sorted.get(m)
+      if (sorted === undefined) this.#sorted.set(m, sorted = sortTagMail(m))
+      const own = sorted.get(placeOf(principalHex))
+      return own === undefined ? null : { ...signal, payload: { m: packTagMail(own) } }
+    }
     if (signal.topic !== LOG_CHANGED_SIGNAL || signal.payload === null || this.#allows(log, principalHex, 'read', log.genesis.logId)) return signal
     return { ...signal, payload: noticeForGuest(signal.payload as LogChangeNotice) }
   }
@@ -4525,7 +4554,8 @@ export class LogService {
   }
 
   async #pushedSignal(log: HostLogState, principalHex: PrincipalId, signal: RelayedSignal): Promise<RelayedSignal | null> {
-    return await this.#canUseSignals(log, principalHex, 'signal_poll') ? this.#signalFor(log, principalHex, signal) : null
+    const seen = this.#signalFor(log, principalHex, signal)
+    return seen !== null && await this.#canUseSignals(log, principalHex, 'signal_poll') ? seen : null
   }
 
   /**
@@ -4539,7 +4569,8 @@ export class LogService {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       const views = await Promise.all(listeners.map(key => this.#pushedSignal(log, key, signal).catch(() => null)))
-      // #signalFor has exactly two non-null views, the original and the
+      if (signal.topic === LOG_VOTES_TOPIC) return views
+      // Of any other signal #signalFor has exactly two non-null views, the original and the
       // public projection. Preserve object identity for one encoding per view.
       const guest = views.find(view => view !== null && view !== signal)
       return guest ? views.map(view => view === null || view === signal ? view : guest) : views

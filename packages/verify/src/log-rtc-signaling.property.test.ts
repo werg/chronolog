@@ -97,7 +97,7 @@ function relay(actions: readonly Action[], mallory: Identity) {
         isReader: key => readers.has(key),
         seal: (_topic, text) => Promise.resolve({ kind: 'clear', text }),
         open: (_topic, body) => Promise.resolve(body.kind === 'clear' ? body.text : null),
-        relay: (_topic, bytes, to) => { if (to !== null) send({ to, bytes }); return Promise.resolve() },
+        relay: (bytes, to) => { if (to !== null) send({ to, bytes }); return Promise.resolve() },
         wakeRelay: () => undefined,
       }
       // A fresh engine per attempt (a reopened page): replays of earlier attempts pass its dedupe

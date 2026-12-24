@@ -5,10 +5,9 @@
  * closest to. A device passes on only through one that is closer to the recipient than it is itself. So nothing goes in circles, also where
  * two devices don't see the same ones there, and nobody has to know who is linked to whom.
  */
+import { placeOf } from './tag-mail.js'
 
 const RING = 2n ** 64n
-/** What of an id says where it lies. */
-export const placeOf = (id: string): string => id.slice(0, 16)
 const at = (id: string): bigint => BigInt(`0x${placeOf(id)}`)
 const apart = (a: bigint, b: bigint): bigint => { const d = a < b ? b - a : a - b; return d * 2n > RING ? RING - d : d }
 

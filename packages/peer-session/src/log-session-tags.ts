@@ -5,8 +5,9 @@
 import { bytesToHex, concatBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import { decodeAnyEntry, entryCopy, entryId, entryRoot, type LogEntry } from '@chronolog/kernel'
 import { idBefore } from './entry-log.js'
-import { PairKeys, TAG_BYTES, type PairKeysHost, type PairMessage } from './pair-keys.js'
-import { passOn, placeOf } from './vote-spread.js'
+import { PairKeys, type PairKeysHost, type PairMessage } from './pair-keys.js'
+import { ONE_TAG, PLACE_BYTES, placeOf, type TagMail } from './tag-mail.js'
+import { passOn } from './vote-spread.js'
 
 /** A vote with the tags for some of those it is for: of each its place on the ring, 8 bytes, and the tag. */
 export interface TaggedVote { readonly domain: string; readonly entry: Uint8Array; readonly tags: Uint8Array }
@@ -18,9 +19,13 @@ export interface TagLink {
   sendTagged(vote: TaggedVote): void
   sendPair(half: PairHalf): void
 }
+/** The service's relay as votes by tag use it, for those whom no link leads to. */
+export interface TagRelay {
+  /** The devices that are there now. Whoever asks shows from then on that it is there as well. */
+  online(): ReadonlySet<PrincipalId>
+  send(mail: readonly TagMail[]): void
+}
 
-const PLACE_BYTES = 8
-export const ONE_TAG = PLACE_BYTES + TAG_BYTES
 /** A vote that names places and nothing else is far shorter. */
 export const MAX_TAGGED_BYTES = 16_384
 /** So long a device waits for the other half of a key before it sends its own, once more or at all. */
@@ -45,6 +50,7 @@ export interface SessionTagsHost extends Omit<PairKeysHost, 'wrapKeyOf'> {
   bytes(domain: string, copy: string): Uint8Array | undefined
   /** The links there are now. */
   links(): Iterable<TagLink>
+  relay(): TagRelay | null
 }
 
 interface Budget { fromMs: number; votes: number; halves: number }
@@ -52,7 +58,7 @@ interface Budget { fromMs: number; votes: number; halves: number }
 export class SessionTags {
   readonly #host: SessionTagsHost
   readonly #keys: PairKeys
-  readonly #budgets = new WeakMap<TagLink, Budget>()
+  readonly #budgets = new WeakMap<object, Budget>()
   /** When this device last sent somebody its half, or first left it to them to begin. */
   readonly #asked = new Map<PrincipalId, number>()
   /** Tags this device has passed on, by vote: in a mesh the same one may come by two links. Somebody's false tag keeps no right one back. */
@@ -66,6 +72,8 @@ export class SessionTags {
   /** Have keys with these, as soon as they can be reached. The one with the lower id begins. If it doesn't, it may believe that the two still have one. */
   async prepare(others: Iterable<PrincipalId>): Promise<void> {
     const { identity } = this.#host, now = this.#host.now(), all = [...others].filter(id => id !== identity.id)
+    // The others can begin only once they see that this device is there
+    if (all.length > 0) this.#host.relay()?.online()
     await this.#keys.open(all)
     for (const other of all) {
       if (this.#keys.has(other)) continue
@@ -80,7 +88,10 @@ export class SessionTags {
   /** Those of `domain`'s other voters whom a vote reaches by tag now. */
   reaches(domain: string): readonly PrincipalId[] {
     const keyed = this.#host.companions(domain).filter(id => this.#keys.has(id))
-    return [...passOn(this.#host.identity.id, this.#peers(), keyed).values()].flat() as PrincipalId[]
+    const linked = [...passOn(this.#host.identity.id, this.#peers(), keyed).values()].flat() as PrincipalId[]
+    if (linked.length === keyed.length) return linked
+    const over = new Set(linked), there = this.#host.relay()?.online()
+    return there === undefined ? linked : [...linked, ...keyed.filter(id => !over.has(id) && there.has(id))]
   }
 
   /** Give a vote of this device to those it decides with. */
@@ -89,8 +100,13 @@ export class SessionTags {
     this.#pass(domain, copy, entry, tags)
   }
 
+  /** What the relay brought, all of it for this device. */
+  async receiveMail(from: TagRelay, mail: readonly TagMail[]): Promise<void> {
+    for (const one of mail) if ('tags' in one) this.receive(from, one); else await this.receiveHalf(from, one)
+  }
+
   /** A vote a link brought: for this device, for others, or both. */
-  receive(from: TagLink, { domain, entry, tags }: TaggedVote): void {
+  receive(from: TagLink | TagRelay, { domain, entry, tags }: TaggedVote): void {
     if (!this.#within(from, 'votes', VOTES_EACH) || entry.length > MAX_TAGGED_BYTES || tags.length % ONE_TAG !== 0) return
     let read: ReturnType<typeof decodeAnyEntry>
     try { read = decodeAnyEntry(entry) } catch { return }
@@ -105,7 +121,7 @@ export class SessionTags {
   }
 
   /** Half of a key, for this device or for somebody further on. */
-  async receiveHalf(from: TagLink, half: PairHalf): Promise<void> {
+  async receiveHalf(from: TagLink | TagRelay, half: PairHalf): Promise<void> {
     const voters = this.#host.voters(), { id } = this.#host.identity
     if (!this.#within(from, 'halves', HALVES_EACH) || !voters.has(half.from) || !voters.has(half.to) || half.from === id) return
     if (half.to !== id) { this.#sendHalf(half); return }
@@ -156,8 +172,11 @@ export class SessionTags {
 
   #sendHalf(half: PairHalf): boolean {
     const [next] = passOn(this.#host.identity.id, this.#peers(), [half.to]).keys(), link = next === undefined ? undefined : this.#linkTo(next)
-    link?.sendPair(half)
-    return link !== undefined
+    if (link !== undefined) { link.sendPair(half); return true }
+    const relay = this.#host.relay()
+    if (relay?.online().has(half.to) !== true) return false
+    relay.send([half])
+    return true
   }
 
   #pass(domain: string, copy: Uint8Array, entry: Uint8Array, tags: ReadonlyMap<string, Uint8Array>): void {
@@ -167,13 +186,19 @@ export class SessionTags {
     this.#passed.delete(id)
     this.#passed.set(id, passed)
     if (this.#passed.size > 4_096) this.#passed.delete(this.#passed.keys().next().value!)
-    for (const [peer, places] of passOn(this.#host.identity.id, this.#peers(), to)) {
+    const mailTo = (places: readonly string[]): TaggedVote => {
       for (const place of places) passed.add(name(place))
-      this.#linkTo(peer)?.sendTagged({ domain, entry, tags: concatBytes(...places.flatMap(place => [hexToBytes(place), tags.get(place)!])) })
+      return { domain, entry, tags: concatBytes(...places.flatMap(place => [hexToBytes(place), tags.get(place)!])) }
     }
+    for (const [peer, places] of passOn(this.#host.identity.id, this.#peers(), to)) this.#linkTo(peer)?.sendTagged(mailTo(places))
+    // Nobody linked is closer to these: the relay takes the vote the rest of the way
+    const rest = to.filter(place => !passed.has(name(place))), relay = rest.length === 0 ? null : this.#host.relay()
+    if (relay === null) return
+    const there = new Set([...relay.online()].map(placeOf)), places = rest.filter(place => there.has(place))
+    if (places.length > 0) relay.send([mailTo(places)])
   }
 
-  #within(link: TagLink, what: 'votes' | 'halves', each: number): boolean {
+  #within(link: object, what: 'votes' | 'halves', each: number): boolean {
     const now = this.#host.now()
     let budget = this.#budgets.get(link)
     if (budget === undefined) this.#budgets.set(link, budget = { fromMs: now, votes: 0, halves: 0 })

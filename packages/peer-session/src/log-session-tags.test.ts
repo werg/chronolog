@@ -4,7 +4,8 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { wantedNeighbours } from './log-peer-mesh.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session-identity.js'
-import { MAX_TAGGED_BYTES, ONE_TAG, SessionTags, type PairHalf, type TagLink, type TaggedVote } from './log-session-tags.js'
+import { ONE_TAG } from './tag-mail.js'
+import { MAX_TAGGED_BYTES, SessionTags, type PairHalf, type TagLink, type TaggedVote } from './log-session-tags.js'
 import { signVote } from './own-votes.js'
 
 const LOG = 'ab'.repeat(32), PAY = 'pay'
@@ -17,7 +18,7 @@ function mesh(group: readonly LogPrincipalIdentity[], fanout: number, stores = g
   const links = group.map((): TagLink[] => [])
   const all = group.map((identity, i) => new SessionTags({
     logId: LOG, identity, store: stores[i]!, now: () => clock.t, wrapKeyOf: id => wrap.get(id), companions: domain => (domain === PAY ? [...ids].filter(id => id !== identity.id) : []), voters: () => ids,
-    take: async (domain, votes) => { got[i]!.push(...votes.map(entry => `${domain}/${bytesToHex(entry).slice(-16)}`)) }, domains: () => [PAY], vote: () => undefined, bytes: () => undefined, links: () => links[i]!,
+    take: async (domain, votes) => { got[i]!.push(...votes.map(entry => `${domain}/${bytesToHex(entry).slice(-16)}`)) }, domains: () => [PAY], vote: () => undefined, bytes: () => undefined, links: () => links[i]!, relay: () => null,
   }))
   const ends = new Map<string, ReturnType<typeof link>>()
   /** What `a` says to `b`. */

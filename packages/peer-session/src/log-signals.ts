@@ -44,8 +44,8 @@ import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import {
   LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalAuthorUnknownError, atReceiverClock, signalClockOffset, LogSignalFrameError, checkLogSignalFrame, decodeLinkSignalFrame, decodeLogSignalFrame, encodeLinkSignalFrame,
   isLinkSignalFrame, signLogSignalFrame,
-  MAX_PRESENCE_CHAIN_STEPS, checkPresenceChain, createPresenceChain, decodePresenceTick, encodePresenceTick, isPresenceTick,
-  type DecodedLogSignalFrame, type PresenceChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
+  MAX_PRESENCE_CHAIN_STEPS, checkSignalChain, createSignalChain, decodePresenceTick, encodePresenceTick, isPresenceTick,
+  type DecodedLogSignalFrame, type SignalChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
 } from './log-signal-frame.js'
 
 /** The record of the domain the genesis names for signals: who may listen, and which group they are sealed for. */
@@ -58,6 +58,8 @@ export function logSignalDomain(genesis: Pick<DomainLogGenesis, 'domains' | 'sig
 export const LOG_RTC_SIGNAL_TOPIC = 'rtc'
 /** The reserved presence topic. */
 export const LOG_PRESENCE_TOPIC = 'chronolog:presence'
+/** The topic under which the relay hands out votes by tag (tag-mail.ts). */
+export const LOG_VOTES_TOPIC = 'chronolog:votes'
 /** Topics under this prefix are the fabric's own: applications cannot send on them. */
 export const LOG_RESERVED_TOPIC_PREFIX = 'chronolog:'
 /** Joining this topic receives every topic. */
@@ -187,8 +189,8 @@ export interface LogSignalsHost {
   isReader(device: PrincipalId): boolean
   seal(topic: string, text: string): Promise<LogSignalBody>
   open(topic: string, body: LogSignalBody): Promise<string | null>
-  /** Hand a frame to the service relay (`to`: one recipient's key id; null for every reader; `withKey`: this device's key beside it). */
-  relay(topic: string, frame: Uint8Array, to: PrincipalId | null, withKey: boolean): Promise<void>
+  /** Hand a frame to the service relay (`to`: one recipient's key id; null for every reader). It may have nothing by this device yet: then with the key beside it. */
+  relay(frame: Uint8Array, to: PrincipalId | null): Promise<void>
   /** The relay loop must run (someone listens). */
   wakeRelay(): void
   /** Optional actively focused data topics (`session.interests.joined()`), merged into presence for peer group discovery. */
@@ -464,7 +466,7 @@ export class LogSignals {
    * presence in the session). While paused, it goes to the sibling sessions alone, and the frame
    * returned is the link frame nobody was sent (it anchors no chain).
    */
-  async sendReserved(topic: string, payload: unknown, ttlMs: number, options: { readonly announce?: boolean; readonly chain?: PresenceChain } = {}): Promise<LogSignalFrame> {
+  async sendReserved(topic: string, payload: unknown, ttlMs: number, options: { readonly announce?: boolean; readonly chain?: SignalChain } = {}): Promise<LogSignalFrame> {
     // A visitor's presence would only be refused: it publishes none (the refresh tries again once it may)
     if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')
     const chain = options.chain
@@ -647,11 +649,7 @@ export class LogSignals {
 
   async #relay(frame: LogSignalFrame, to: PrincipalId | null): Promise<void> {
     this.#diag.relayed += 1
-    try { await this.#host.relay(frame.topic, frame.bytes, to, false) } catch (error) {
-      // It has nothing by this device yet. With the key beside the frame it can check it, and has the key from then on
-      if (frame.author !== this.#self || !String((error as Error)?.message).includes('SIGNAL_AUTHOR_UNKNOWN')) throw error
-      await this.#host.relay(frame.topic, frame.bytes, to, true)
-    }
+    await this.#host.relay(frame.bytes, to)
   }
 
   /** Online sessions (per presence) in a topic's group, other than this device's (`signalMember`s). */
@@ -1013,7 +1011,7 @@ interface HeldPresence {
 /** A chain another session's signed presence anchored, and the newest step it revealed. */
 interface HeldChain {
   readonly member: string
-  readonly anchor: LogSignalFrame & { readonly chain: PresenceChain }
+  readonly anchor: LogSignalFrame & { readonly chain: SignalChain }
   /** How long presence lasts after a step's time. */
   readonly liveMs: number
   step: number
@@ -1150,7 +1148,7 @@ export class LogPresence {
         }
         try {
           const steps = this.#chainSteps()
-          const values = steps > 0 ? createPresenceChain(steps) : null
+          const values = steps > 0 ? createSignalChain(steps) : null
           const chain = values === null ? undefined : { head: bytesToHex(values[0]!), steps, stepMs: this.#stepMs() }
           const frame = await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, payload, this.#ttlMs, { announce: !this.#announced, ...(chain !== undefined ? { chain } : {}) })
           this.#last = frame
@@ -1224,7 +1222,7 @@ export class LogPresence {
       if (frame.chain === undefined) this.#chains.delete(key)
       else {
         this.#chains.set(key, {
-          member, anchor: frame as LogSignalFrame & { readonly chain: PresenceChain }, liveMs: entry.expiresAtMs - frame.issuedAtMs,
+          member, anchor: frame as LogSignalFrame & { readonly chain: SignalChain }, liveMs: entry.expiresAtMs - frame.issuedAtMs,
           step: 0, value: hexToBytes(frame.chain.head), tick: null,
         })
       }
@@ -1253,7 +1251,7 @@ export class LogPresence {
     const at = anchor.issuedAtMs + tick.step * anchor.chain.stepMs
     // A step revealed before its time would claim presence the device has not shown yet
     if (tick.step > anchor.chain.steps || at > now + LOG_SIGNAL_MAX_SKEW_MS) return 'forged'
-    if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) return 'forged'
+    if (!checkSignalChain(chain.value, chain.step, tick.value, tick.step)) return 'forged'
     chain.step = tick.step
     chain.value = tick.value
     const frame: LogSignalFrame = { ...anchor, bytes: tick.bytes, id: `${anchor.id}#${tick.step}`, tick: tick.step, signed: true }

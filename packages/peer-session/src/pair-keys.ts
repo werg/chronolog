@@ -10,9 +10,8 @@ import { hkdfSha256, hmacSha256Sync, hpkeReceiveExportBase, hpkeSendExportBase }
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { BytesStore } from '@chronolog/records'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
+import { TAG_BYTES } from './tag-mail.js'
 
-/** A tag's length: whoever can't look into it has to try, and each try is a message that a device sees fail. */
-export const TAG_BYTES = 16
 const BOX_BYTES = 1088
 const INFO = 'chronolog/pair/v1'
 

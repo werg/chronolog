@@ -92,7 +92,7 @@ export interface LogSignalFrame {
    */
   readonly signed: boolean
   /** The presence hash chain a signed presence frame anchors (`encodePresenceTick`), if any. */
-  readonly chain?: PresenceChain
+  readonly chain?: SignalChain
   /** For a presence tick: the chain step it reveals (`bytes` are the tick's). */
   readonly tick?: number
 }
@@ -101,9 +101,10 @@ export interface LogSignalFrame {
  * A presence hash chain: `head = H^steps(seed)` with `H(x) = SHA-256(tag ‖ x)`. Step `i` reveals
  * `H^(steps-i)(seed)` no earlier than `stepMs · i` after the anchoring frame was issued, and
  * authenticates "still here" until `liveMs` after that. A step is checked by hashing it back to the
- * newest step held (to the head at first), so lost and reordered ticks cost nothing.
+ * newest step held (to the head at first), so lost and reordered ticks cost nothing. With `stepMs` 0 its
+ * steps are at no time: each goes with one frame of votes by tag (tag-mail.ts).
  */
-export interface PresenceChain {
+export interface SignalChain {
   /** `H^steps(seed)`, hex. */
   readonly head: string
   readonly steps: number
@@ -156,19 +157,19 @@ export function signLogSignalFrame(signingSeed: Uint8Array, fields: LogSignalFra
 // ── Presence hash chains ──
 
 export const LOG_PRESENCE_TICK_DOMAIN = 'chronolog/log-presence-tick/v1'
-/** Steps one chain has at most; its life is bounded by its frame's (`LOG_SIGNAL_MAX_TTL_MS`). */
-export const MAX_PRESENCE_CHAIN_STEPS = 64
+/** Steps a chain of presence has at most, and one whose steps have no time (tag-mail.ts); its life is bounded by its frame's (`LOG_SIGNAL_MAX_TTL_MS`). */
+export const MAX_PRESENCE_CHAIN_STEPS = 64, MAX_CHAIN_STEPS = 1024
 const CHAIN_TAG = utf8('chronolog/presence-chain/v1')
 
-function assertChain(chain: PresenceChain, issuedAtMs: number, expiresAtMs: number): void {
-  if (!/^[0-9a-f]{64}$/u.test(chain.head) || !Number.isSafeInteger(chain.steps) || chain.steps < 1 || chain.steps > MAX_PRESENCE_CHAIN_STEPS ||
-    !Number.isSafeInteger(chain.stepMs) || chain.stepMs < 500 || chain.steps * chain.stepMs >= expiresAtMs - issuedAtMs) {
+function assertChain(chain: SignalChain, issuedAtMs: number, expiresAtMs: number): void {
+  if (!/^[0-9a-f]{64}$/u.test(chain.head) || !Number.isSafeInteger(chain.steps) || chain.steps < 1 || chain.steps > (chain.stepMs === 0 ? MAX_CHAIN_STEPS : MAX_PRESENCE_CHAIN_STEPS) ||
+    !Number.isSafeInteger(chain.stepMs) || (chain.stepMs !== 0 && chain.stepMs < 500) || chain.steps * chain.stepMs >= expiresAtMs - issuedAtMs) {
     throw new LogSignalFrameError('SIGNAL_CHAIN_INVALID')
   }
 }
 
 /** One step back along a chain: `H(x) = SHA-256(tag ‖ x)`. */
-export function presenceChainStep(value: Uint8Array): Uint8Array {
+export function signalChainStep(value: Uint8Array): Uint8Array {
   const input = new Uint8Array(CHAIN_TAG.length + value.length)
   input.set(CHAIN_TAG)
   input.set(value, CHAIN_TAG.length)
@@ -176,18 +177,18 @@ export function presenceChainStep(value: Uint8Array): Uint8Array {
 }
 
 /** A fresh chain: `values[i]` is what step `i` reveals, `values[0]` the head. */
-export function createPresenceChain(steps: number): Uint8Array[] {
+export function createSignalChain(steps: number): Uint8Array[] {
   const values: Uint8Array[] = new Array<Uint8Array>(steps + 1)
   values[steps] = globalThis.crypto.getRandomValues(new Uint8Array(32))
-  for (let i = steps - 1; i >= 0; i--) values[i] = presenceChainStep(values[i + 1]!)
+  for (let i = steps - 1; i >= 0; i--) values[i] = signalChainStep(values[i + 1]!)
   return values
 }
 
 /** Whether `value` at `step` hashes back to `known` at `knownStep` (`knownStep < step`). */
-export function checkPresenceChain(known: Uint8Array, knownStep: number, value: Uint8Array, step: number): boolean {
-  if (!Number.isSafeInteger(step) || step <= knownStep || step - knownStep > MAX_PRESENCE_CHAIN_STEPS) return false
+export function checkSignalChain(known: Uint8Array, knownStep: number, value: Uint8Array, step: number): boolean {
+  if (!Number.isSafeInteger(step) || step <= knownStep || step - knownStep > MAX_CHAIN_STEPS) return false
   let x = value
-  for (let i = step; i > knownStep; i--) x = presenceChainStep(x)
+  for (let i = step; i > knownStep; i--) x = signalChainStep(x)
   return bytesEqual(x, known)
 }
 
@@ -295,7 +296,7 @@ export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, keyOf: Ke
   const seq = safe(f[5]), issuedAtMs = safe(f[6]), expiresAtMs = safe(f[7])
   if (expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > LOG_SIGNAL_MAX_TTL_MS) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const decoded = decodeBody(body)
-  let chain: PresenceChain | undefined
+  let chain: SignalChain | undefined
   if (f.length === 13) {
     const c = f[11]
     if (!Array.isArray(c) || c.length !== 3) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')

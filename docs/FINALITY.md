@@ -409,6 +409,9 @@ with a key that only the two share. A tag proves nothing to a third, so a signat
   and one that lost it makes a new box.
 - **On its way** (`vote-spread.ts`) a vote goes from link to link, each time with the tags for those whom that link is closest to on the ring of all ids. In a group of 500 with the 14 links that the
   mesh makes, it reaches everybody once, after 3.8 hops on average and 7 at most, with some 60 bytes of tags each.
+- **Whom no link leads to** gets it through the service's relay (`tag-mail.ts`), from the voter that no other link is closer to them than. One frame holds the vote with a tag for each of them, and the relay
+  gives each its own part and keeps nothing. What is in it proves itself, so the frame isn't signed: it shows the relay by a [hash chain](PAGE_PEERS.md) whose it is, with one signature every two minutes. A relay
+  that drops such a vote, or changes it, does what it could do with a signed one: whoever misses it asks for it.
 
 - **Whoever isn't in a group** doesn't need its votes. Its members say in their votes which entries came in with each closing (`came`, [ENTRY_FORMAT.md §11](ENTRY_FORMAT.md)), and what more of them say than
   may lie is so. The device compares it with what it holds. If that comes to something else, it asks any of them for the list, which the digest checks. `PlaceVoter` says it with `saysCame`, and
