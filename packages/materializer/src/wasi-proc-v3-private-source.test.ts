@@ -76,14 +76,14 @@ async function page(program: Uint8Array, given: Tree | ((log: ReturnType<typeof 
     : { commits: [{ sha: HEAD, treeRef: root, files: count(files), bytes: 0 }] }
   const view = { topics: { source: {} }, imports: {}, topicBindings: { source: { module: 'source' } } } as unknown as DeriveView
   /** A run on this device, which gets content with `get`. */
-  const run = async (get: (id: string) => Uint8Array | null | Promise<Uint8Array | null> = id => log.held.get(id) ?? null, { seal, withoutNode }: { readonly seal?: (epoch: number | undefined) => void; readonly withoutNode?: string } = {}) => {
+  const run = async (get: (id: string) => Uint8Array | null | Promise<Uint8Array | null> = id => log.held.get(id) ?? null, { seal, withoutNode }: { readonly seal?: (epoch: string | undefined) => void; readonly withoutNode?: string } = {}) => {
     for (const [hash, node] of log.nodes) if (hash !== withoutNode) await d.cas.put(node.bytes, node.links, 'public')
     if (way.public === true) for (const [id, bytes] of log.held) if (await get(id) !== null) await putBlobDag(d.cas, bytes, 'public')
     const table = new DerivationTable({
-      cas: d.cas, allowed: new Set([fn]), policy: { mode: 'execute' }, partition, memoScope: 'default', logId: 'a'.repeat(64), epochForFact: () => 3,
+      cas: d.cas, allowed: new Set([fn]), policy: { mode: 'execute' }, partition, memoScope: 'default', logId: 'a'.repeat(64), epochForFact: () => '3'.repeat(64),
       sandbox: { invoke: ({ payload }: { payload: JsonValue }) => Promise.resolve({ ok: true, value: answers(payload) }) } as never,
       ...(way.public === true ? {} : { privateContent: {
-        get: async (ref: JsonValue) => get(idOf(ref as unknown as Ref)), seal: async (bytes: Uint8Array, mediaType: string, epoch: number | undefined) => { seal?.(epoch); return log.seal(bytes, mediaType) },
+        get: async (ref: JsonValue) => get(idOf(ref as unknown as Ref)), seal: async (bytes: Uint8Array, mediaType: string, epoch: string | undefined) => { seal?.(epoch); return log.seal(bytes, mediaType) },
         putList: async nodes => { for (const node of nodes) log.nodes.set(await d.cas.put(node.bytes, node.links, 'public'), node) },
       } }),
     })
@@ -169,10 +169,10 @@ describe('sealed content', () => {
   })
 
   it('is sealed under the epoch of the fact; a device that cannot seal has no outcome', async () => {
-    const p = await page(writes('/src/new'), FILES), epochs: (number | undefined)[] = []
+    const p = await page(writes('/src/new'), FILES), epochs: (string | undefined)[] = []
     expect(await p.run(undefined, { seal: epoch => { epochs.push(epoch) } })).toMatchObject({ outcome: 0 })
-    expect(new Set(epochs)).toEqual(new Set([3]))
-    await expect(p.run(undefined, { seal: () => { throw new Error('CONTENT_KEY_MISSING') } })).rejects.toMatchObject({ reason: 'key-missing', key: { group: 'default', epoch: 3 } })
+    expect(new Set(epochs)).toEqual(new Set(['3'.repeat(64)]))
+    await expect(p.run(undefined, { seal: () => { throw new Error('CONTENT_KEY_MISSING') } })).rejects.toMatchObject({ reason: 'key-missing', key: { group: 'default', epoch: '3'.repeat(64) } })
     await expect(p.run(undefined, { seal: () => { throw new TypeError('fetch failed') } })).rejects.toMatchObject({ reason: 'host-fault' })
   })
 

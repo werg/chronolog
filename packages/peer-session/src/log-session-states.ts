@@ -12,9 +12,9 @@ export interface DomainStatesAccess {
   logId(): string
   /** Where the device keeps this domain's parts; none for a session without a store. */
   keptParts(domain: string): KeptParts | undefined
-  /** The epoch of the group that reads `domain`, by the authority as of a time; null for a public one. */
+  /** The number of the epoch of the group that reads `domain`, by the authority as of a time; null for a public one. */
   epochAt(domain: string, atMs: number): number | null
-  /** All epochs of the group that reads `domain`, rising; null for a public one. */
+  /** The numbers of all epochs of the group that reads `domain`, rising; null for a public one. */
   epochs(domain: string): readonly number[] | null
   /** The group's key of this epoch, if it is here. */
   epochKey(domain: string, epoch: number): Uint8Array | undefined
@@ -127,9 +127,12 @@ export class DomainStates {
   #tree(domain: string, epoch: number): DomainTree {
     let trees = this.#trees.get(domain)
     if (trees === undefined) this.#trees.set(domain, trees = new Map<number, DomainTree>())
+    const key = epoch === PUBLIC ? undefined : this.key(domain, epoch)
     let tree = trees.get(epoch)
+    // An epoch that came to be known later may stand before this one, and take its number
+    if (tree !== undefined && tree.key !== key) { tree.close(); tree = undefined }
     if (tree === undefined) {
-      tree = new DomainTree(epoch === PUBLIC ? undefined : this.key(domain, epoch), { all: hashes => this.nodes(domain, hashes), here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain))
+      tree = new DomainTree(key, { all: hashes => this.nodes(domain, hashes), here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain))
       trees.set(epoch, tree)
       // The final state may still stand under the key before, and the one shown under this
       for (const old of [...trees.keys()].filter(e => e !== epoch).sort((a, b) => a - b).slice(0, -1)) { trees.get(old)!.close(); trees.delete(old) }

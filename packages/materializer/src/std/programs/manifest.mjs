@@ -28,7 +28,7 @@
 export const STANDARD_PROGRAMS = [
   { name: 'chronolog/reducer', release: 4, file: 'reducer.mjs', builtins: [] },
   { name: 'chronolog/schema', release: 1, file: 'schema.mjs', builtins: [] },
-  { name: 'chronolog/publications', release: 5, file: 'publications.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
+  { name: 'chronolog/publications', release: 6, file: 'publications.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/rls', release: 2, file: 'rls.mjs', builtins: [] },
   { name: 'chronolog/sql', release: 4, file: 'sql.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/sqlite-helpers', release: 2, file: 'sqlite-helpers.mjs', builtins: ['chronolog:sqlite'] },

@@ -46,7 +46,8 @@ export interface EntrySeal {
 /** What a private entry's contents were sealed into. */
 export interface EntrySealing {
   readonly group: Uint8Array
-  readonly epoch: number
+  /** The public commitment to its key (32 bytes): by it the log names an epoch. */
+  readonly epoch: Uint8Array
   readonly nonce: Uint8Array
   readonly ciphertext: Uint8Array
 }
@@ -494,8 +495,8 @@ function sentOf(value: unknown): Omit<SentEntry, 'seal'> {
   }
   if (!Array.isArray(sealing) || sealing.length !== 4) throw bad('a sealing has group, epoch, nonce and ciphertext')
   const [group, epoch, nonce, ciphertext] = sealing as unknown[]
-  if (!isDigest(group) || !Number.isSafeInteger(epoch) || (epoch as number) < 0 || !(nonce instanceof Uint8Array) || nonce.length !== 24 || !(ciphertext instanceof Uint8Array)) throw bad('a sealing has group, epoch, nonce and ciphertext')
-  return { head, root, content, sealing: { group, epoch: epoch as number, nonce, ciphertext } }
+  if (!isDigest(group) || !isDigest(epoch) || !(nonce instanceof Uint8Array) || nonce.length !== 24 || !(ciphertext instanceof Uint8Array)) throw bad('a sealing has group, epoch, nonce and ciphertext')
+  return { head, root, content, sealing: { group, epoch, nonce, ciphertext } }
 }
 
 /** An entry as it lies in a store or came from somebody: open, or sealed (`'sealing' in entry`). */

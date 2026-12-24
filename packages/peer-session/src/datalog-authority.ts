@@ -58,7 +58,7 @@ import {
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import type { GivenEntry } from './log-session-types.js'
-import { encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntryStatement, type LogEntry, type ShownCheck, type GuestLimits } from '@chronolog/kernel'
+import { encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type ShownCheck, type GuestLimits, type WholeKey } from '@chronolog/kernel'
 import {
   GENESIS_POSITION,
   hasOrder,
@@ -754,17 +754,20 @@ export type AuthorityAssertion =
   /** Join with an invitation: the invite key's signature over this log, the invite and the signing device. */
   | { readonly relation: 'redeem'; readonly inviteId: string; readonly signatureHex: string }
   /**
-   * Start epoch `epoch` of key group `group` (needs `courier` on `keys:<group>`, and `read` there). `epoch` is the next one (a new group
-   * may start at any epoch); writes under earlier epochs stop. Lockboxes of the epoch must carry
-   * `keyCommitment`. `pseudonyms` are the sorted hashes of the epoch's hidden-sender keys, one per
+   * Start an epoch of key group `group` (needs `courier` on `keys:<group>`, and `read` there). `epoch` is the commitment to its
+   * key, and its name. Which one is the newest, the order of the entries says, so that two devices that start one at once start two,
+   * and what is sealed under either can be read. Writes under earlier epochs stop. `left`: who had left the group, as far as its author
+   * knew (`GroupEpochRegister.left`; none: nobody). If that isn't how it was, the key may be somebody's who had left, and the group
+   * needs another one. `number`: which one it is, for the first one of a copy, which goes on with its parent's. `pseudonyms` are the sorted hashes of the epoch's hidden-sender keys, one per
    * member (plus spares): the service counts each one's writes without learning whose it is.
    */
   | {
       readonly relation: 'group_epoch'
       readonly group: string
-      readonly epoch: number
-      readonly keyCommitment: string
+      readonly epoch: string
       readonly pseudonyms: readonly string[]
+      readonly left?: string
+      readonly number?: number
     }
   | CircleAssertion
   /**
@@ -772,7 +775,7 @@ export type AuthorityAssertion =
    * service sees which admission they arrive with; hand out spares listed at the epoch's start instead
    * when that link matters.
    */
-  | { readonly relation: 'group_pseudonyms'; readonly group: string; readonly epoch: number; readonly pseudonyms: readonly string[] }
+  | { readonly relation: 'group_pseudonyms'; readonly group: string; readonly epoch: string; readonly pseudonyms: readonly string[] }
   /**
    * Bind `topics` in `domain` to a pinned program (needs `bind` on each; refused once `bind` on one is
    * sealed). A name like `account/*` binds every topic a command makes there, so none of those can be
@@ -1327,16 +1330,18 @@ export interface AuthoredEntry extends GivenEntry { readonly said: LogEntry }
 /** Author a signed entry of one log's authority. */
 export function createAuthorityEntry(params: {
   readonly logId: string
-  readonly author: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+  readonly author: EntrySigner
   readonly authorTimeMs: number
   readonly assertions: readonly AuthorityAssertion[]
   readonly request?: EntryRequest
   /** What it shows of the log's sources (`source`, `seated`). */
   readonly shown?: ShownWithKeys
+  /** Who signs it, too: a keyring that is let in, say (`KeyringOwner.agreed`). */
+  readonly along?: readonly EntrySigner[]
 }): AuthoredEntry {
-  const { logId, author, authorTimeMs: at, assertions, request, shown } = params
-  const [entry] = signDrafts(author, [{ log: hexToBytes(logId), domain: AUTHORITY_DOMAIN, at, says: assertions.map(said), ...(shown === undefined ? {} : { shown: shown.rows }), ...(request === undefined ? {} : { request }) }])
-  return { entry: encodeEntry(entry!), keys: [[KEY_SCHEME, author.publicKey], ...shown?.keys ?? []], said: readEntry(entry!) }
+  const { logId, author, authorTimeMs: at, assertions, request, shown, along = [] } = params
+  const [entry] = signDrafts(author, [{ log: hexToBytes(logId), domain: AUTHORITY_DOMAIN, at, says: assertions.map(said), ...(shown === undefined ? {} : { shown: shown.rows }), ...(request === undefined ? {} : { request }) }], along)
+  return { entry: encodeEntry(entry!), keys: [...[author, ...along].map(({ publicKey }): WholeKey => [KEY_SCHEME, publicKey]), ...shown?.keys ?? []], said: readEntry(entry!) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1355,13 +1360,37 @@ interface PendingJoin {
 }
 
 export interface GroupEpochRegister {
-  currentEpoch: number
-  minWriteEpoch: number
+  /** The newest one. A write is sealed under the one that is the newest at its time, or under a later one. */
+  currentEpoch: string
   /** The authority time of the fact that started the current epoch (`epochReaderExpired` counts expiries from it). */
   startedMs: number
-  readonly commitments: Map<number, string>
+  /**
+   * Who left the group, and by which entries: a digest over each of them in turn, after the one before. Whoever starts an epoch
+   * seals its key to the readers it knows of, and says what this was for it. Empty: nobody left.
+   */
+  left: string
+  /** Its epochs, each named by the commitment to its key, with its number: in the order of the entries that started them, rising by one. */
+  readonly epochs: Map<string, number>
   /** Pseudonym hashes of each epoch: the only keys hidden-author envelopes verify under. */
-  readonly pseudonyms: Map<number, ReadonlySet<string>>
+  readonly pseudonyms: Map<string, ReadonlySet<string>>
+}
+
+/**
+ * Whether what is sealed under `epoch` may be dated where `at` stands in the order: under the epoch that is the newest there, or a later one.
+ * `latest`: the group as it is now. An epoch that it hasn't got may still come.
+ */
+export function sealsAt(latest: GroupEpochRegister | undefined, at: GroupEpochRegister | undefined, epoch: string): boolean {
+  const number = latest?.epochs.get(epoch)
+  return number === undefined || at === undefined || number >= at.epochs.get(at.currentEpoch)!
+}
+
+const NUMBERED = new WeakMap<ReadonlyMap<string, number>, ReadonlyMap<number, string>>()
+
+/** A group's epochs by number. */
+export function epochsByNumber({ epochs }: Pick<GroupEpochRegister, 'epochs'> = { epochs: new Map() }): ReadonlyMap<number, string> {
+  let numbered = NUMBERED.get(epochs)
+  if (numbered?.size !== epochs.size) NUMBERED.set(epochs, numbered = new Map([...epochs].map(([epoch, number]) => [number, epoch])))
+  return numbered
 }
 
 /** `AuthorityRegisters` as plain maps and sets. */
@@ -1433,6 +1462,8 @@ export interface KeyringOwner {
   /** The device that enrolled it, and when (authority time). */
   readonly principalHex: PrincipalId
   readonly atMs: number
+  /** The keyring itself signed that it is one here. Whoever holds it knows by this that it was no service that named it: a new device finds its person's Home so. */
+  readonly agreed?: true
 }
 
 /** Somebody's keyring that is on the page no more: so its person sees that a code went, and by whom. */
@@ -1972,11 +2003,14 @@ export function quorumApproverAccounts(genesis: AuthorityGenesis, regs: Authorit
   return out
 }
 
+/** What a keyring is kept for, without what its scope says after a colon (`home:unconfirmed` is a `home`). */
+export const keyringKind = (regs: Pick<AuthorityRegistersRecord, 'keyringScopes'>, principalHex: PrincipalId): string | undefined => regs.keyringScopes.get(principalHex)?.split(':', 1)[0]
+
 /** Whether an entry by `authorHex` at `at` may remove `principalHex` (`revoke_device`, `revoke_keyring`). */
 export function mayRemove(genesis: AuthorityGenesis, regs: AuthorityRegisters, authorHex: string, principalHex: PrincipalId, at: number): boolean {
   const assertion: AuthorityAssertion = regs.keyringScopes.has(principalHex) ? { relation: 'revoke_keyring', principalHex, keeps: [] } : { relation: 'revoke_device', principalHex }
   // A question only, about whoever signed the request: nothing is written, so it has no id
-  const asked = { id: '0'.repeat(64), by: principalOf(authorHex), says: [said(assertion)], shown: [] }
+  const asked = { id: '0'.repeat(64), by: principalOf(authorHex), says: [said(assertion)], shown: [], along: [] }
   return applyStatements(genesis, regs, evaluationOf(genesis, regs), asked, [assertion as Said], Math.max(at, regs.timeMs)).ok
 }
 
@@ -2071,7 +2105,7 @@ export function inviteAccountDigest(logId: string, accountId: string): string {
   return bytesToHex(sha256Sync(utf8(`chronolog/invite-account/v1\u0000${logId}\u0000${accountId}`)))
 }
 
-const NO_SIGNERS: Signers = { step: { number: 0, hash: '0'.repeat(64), keys: { passkey: false, code: false, half: false } }, former: [], devices: {}, proofs: {}, helpers: null, by: null, waitMs: 0, need: null, handed: {} }
+const NO_SIGNERS: Signers = { step: { number: 0, hash: '0'.repeat(64), keys: { passkey: false, code: false, half: false } }, former: [], devices: {}, proofs: {}, helpers: null, by: [], waitMs: 0, need: null, handed: {} }
 /** Seats, cohorts and audiences that a genesis starts with. */
 const FIRST_SEATS = new WeakMap<AuthorityGenesis, Pick<AuthorityRegistersRecord, 'seats' | 'cohorts' | 'audiences'>>()
 
@@ -2110,7 +2144,7 @@ export class AuthorityRegisters {
    * don't show that: somebody let in and removed again leaves none.
    */
   history = NO_HISTORY
-  /** Key groups: current epoch, the oldest epoch still writable, and each epoch's key commitment. */
+  /** Key groups: each one's epochs and the current one. */
   readonly groups: Map<string, GroupEpochRegister>
   /** On-log program bindings, each by the first of its `topics` (`bindingOf`). */
   readonly bindings: Map<string, BindRegister>
@@ -2267,7 +2301,7 @@ export class AuthorityRegisters {
     this.history = src.history
     this.groups = new LayeredMap()
     for (const [k, v] of src.groups) {
-      this.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, startedMs: v.startedMs, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
+      this.groups.set(k, { currentEpoch: v.currentEpoch, startedMs: v.startedMs, left: v.left, epochs: new Map(v.epochs), pseudonyms: new Map(v.pseudonyms) })
     }
     this.bindings = cloneMap(src.bindings)
     this.seals = cloneSet(src.seals)
@@ -2980,15 +3014,15 @@ const EPOCH_EXPIRIES = new WeakMap<AuthorityRegisters, Map<string, number>>()
 /**
  * Whether content authored at `t` under `group`'s epoch `epoch` reaches a reader whose read on the
  * group's keys expired before `t`. `regs` are the registers in force at `t`, and `stateOf` gives
- * their authority state (built only when an expiry lies in range). Only the current epoch is judged (an older one is past `minWriteEpoch`, a newer
- * one started after `t`): it expired when some device that could read the keys when it started
+ * their authority state (built only when an expiry lies in range). Only the current epoch is judged (under an older one
+ * nothing is written any more, a newer one started after `t`): it expired when some device that could read the keys when it started
  * cannot after a grant's or a membership's `until` that came since, however quiet the log was
  * meanwhile. Revocations mark the group stale instead (`staleGroups`). A writer starts the next
  * epoch first (any writer may, `group_epoch`), so content sealed under an expired epoch comes only
  * from a stale client: the service and peers refuse it (`EPOCH_EXPIRED`) and the writer rewraps it.
  * Costs a search of the sorted expiries unless one lies in range; the roster check is memoized.
  */
-export function epochReaderExpired(stateOf: () => AuthorityState, regs: AuthorityRegisters, group: string, epoch: number, t: number): boolean {
+export function epochReaderExpired(stateOf: () => AuthorityState, regs: AuthorityRegisters, group: string, epoch: string, t: number): boolean {
   const g = regs.groups.get(group)
   if (g === undefined || g.currentEpoch !== epoch) return false
   const expiries = endsOf(regs)
@@ -3107,7 +3141,7 @@ function orderingKeyRefusal(genesis: AuthorityGenesis, regs: AuthorityRegisters)
 }
 
 /** What the authority goes by of an entry: its signatures and its log were checked when it was taken. */
-type Stated = Pick<LogEntry, 'id' | 'by' | 'says' | 'shown'>
+type Stated = Pick<LogEntry, 'id' | 'by' | 'says' | 'along' | 'shown'>
 
 /** Judge an entry of the authority, whose signatures hold, against the registers before it. */
 export function applyAuthorityEntry(
@@ -3181,7 +3215,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const creatorKey = genesis.creator, creator = deviceSubjectOf(creatorKey)
   const creatorSubjects = new Set([creator, ...(genesis.creatorAccountId !== undefined ? [`acct:${genesis.creatorAccountId}`] : [])])
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
-  const rotated = new Set<string>()
+  /** The groups that get a new key, and who had left each as far as its author knew (`GroupEpochRegister.left`). */
+  const rotated = new Map<string, string>()
   let narrowed = false
   let pendingJoin: PendingJoin | undefined
   /** An invitation redeemed together with the join before it: decided with that join, below. `given`: it gave the account its role before. */
@@ -3456,6 +3491,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const governs = (what: string): AuthorityRejected | null =>
       governSealed() ? reject('AUTHORITY_SEALED', 'the authority is sealed') : need('govern', PAGE, what)
     const removes = (device: PrincipalId, what: string): AuthorityRejected | null => need('admit', PAGE, what) ?? dominate(deviceSubjectOf(device), what)
+    const agrees = (keyring: PrincipalId): void => {
+      const owner = next.keyringOwners.get(keyring)
+      if (owner !== undefined && owner.agreed !== true) next.keyringOwners.set(keyring, { ...owner, agreed: true })
+    }
     /** Take a person off the page with all they have here. */
     const removePerson = (accountId: string): AuthorityRejected | null => {
       const who = accountSubject(accountId)
@@ -3599,6 +3638,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
               const accountId = approvedAccount(next, author) ?? next.keyringOwners.get(author)?.accountId
               next.keyringOwners.set(a.principalHex, { ...(accountId !== undefined ? { accountId } : {}), ...(a.hostHeld === false ? { hostHeld: false } : {}), principalHex: author, atMs: nowMs })
             }
+            if (entry.along.some(id => bytesToHex(id) === a.principalHex)) agrees(a.principalHex)
           }
           adoptRequestName(a.principalHex, request)
           break
@@ -3918,30 +3958,27 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           // Whoever starts an epoch knows its key: only a holder of the group's keys
           if (listed === undefined && !canOn(state, me, 'read', target, at)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
           const g = next.groups.get(a.group)
-          // An entry signed earlier started this epoch: the key named here is none, and the rest of
-          // this entry holds. Whoever it removes may hold the other key, so the group is marked for
-          // its next epoch below, as after any removal that starts none
-          if (g !== undefined && a.epoch <= g.currentEpoch && list.length > 1) break
-          rotated.add(a.group)
-          // A group's first epoch may be any (a fork continues its parent's numbering); after
-          // that, epochs advance one at a time.
-          const expected = g === undefined ? a.epoch : g.currentEpoch + 1
-          if (a.epoch !== expected) {
-            return reject('AUTHORITY_MALFORMED', `group ${a.group} is at epoch ${expected - 1}; the next epoch is ${expected}`)
+          if (rotated.has(a.group)) return reject('AUTHORITY_MALFORMED', `an entry starts one epoch of ${a.group}`)
+          if (g?.epochs.has(a.epoch) === true) {
+            // There is that key already, so this is no new one, and the rest of the entry holds. Whoever it removes leaves
+            // the group without a new key, as after any removal that starts none
+            if (list.length > 1) break
+            return reject('AUTHORITY_MALFORMED', `group ${a.group} has this epoch already`)
           }
+          if (g !== undefined && a.number !== undefined) return reject('AUTHORITY_MALFORMED', `only the first epoch of ${a.group} says its number`)
+          rotated.set(a.group, a.left ?? '')
           if (g === undefined) {
             next.groups.set(a.group, {
               currentEpoch: a.epoch,
-              minWriteEpoch: a.epoch,
               startedMs: at,
-              commitments: new Map([[a.epoch, a.keyCommitment]]),
+              left: '',
+              epochs: new Map([[a.epoch, a.number ?? 1]]),
               pseudonyms: new Map([[a.epoch, new Set(a.pseudonyms)]]),
             })
           } else {
+            g.epochs.set(a.epoch, g.epochs.get(g.currentEpoch)! + 1)
             g.currentEpoch = a.epoch
-            g.minWriteEpoch = a.epoch
             g.startedMs = at
-            g.commitments.set(a.epoch, a.keyCommitment)
             g.pseudonyms.set(a.epoch, new Set(a.pseudonyms))
           }
           break
@@ -4051,6 +4088,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const joinedHere = (selfAdmission || boundRedemption) && !next.revoked.has(author)
           if (!holds('read') && !joinedHere && !next.joinRequests.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key needs read')
           next.wrapKeys.set(author, a.wrapKeyHex)
+          agrees(author)
           break
         }
         case 'member_wrap_key': {
@@ -4626,7 +4664,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   /** Who is in through other logs, after what this entry shows of them (docs/SHOWN.md §4). */
   const settleSources = ({ sources, rows, ended }: TakenSources): AuthorityRejected | null => {
     // Whoever reads the page tells it what is new there, and so does its host; everybody shows their own seat
-    if (!(isJoined(regs, author) && canOn(before, me, 'read', PAGE, at)) && author !== regs.signers.by && issuerKey(genesis, author) === undefined && !shows.some(s => s.deviceHex === author)) {
+    if (!(isJoined(regs, author) && canOn(before, me, 'read', PAGE, at)) && !regs.signers.by.includes(author) && issuerKey(genesis, author) === undefined && !shows.some(s => s.deviceHex === author)) {
       return reject('AUTHORITY_UNAUTHORIZED', 'only who reads this page says what its sources say')
     }
     // A root alone changes nothing here, and nobody fills the log with them
@@ -4840,25 +4878,29 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         canOn(before, deviceSubjectOf(keyring), 'admit', PAGE, fromMs)
     }).map(keyring => ({ subject: deviceSubjectOf(keyring), fromMs, governs }))
   })
-  for (const group of rotated) next.staleGroups.delete(group)
+  // Whoever starts an epoch seals its key to those who read the group as far as it knows. Unless it knew exactly who had left, and by
+  // which entries, that key may be theirs too, and the group waits for another. One key too many does no harm
+  for (const [group, left] of rotated) if (left === (regs.groups.get(group)?.left ?? '')) next.staleGroups.delete(group); else next.staleGroups.add(group)
+  const nowLeft = (group: string, who: readonly PrincipalId[]): void => {
+    if (who.length === 0) return
+    const g = next.groups.get(group)!
+    g.left = bytesToHex(sha256Sync(encodeKernelCbor([g.left, entry.id, [...who].sort()])))
+    if (!rotated.has(group)) next.staleGroups.add(group)
+  }
   // Readers before this fact are judged at the authority time of the last accepted one: a grant or
   // membership whose `until` passed since then narrowed read as a revocation does, and the first
   // fact past it marks the group, the same on every replica
   const beforeAt = Math.min(regs.timeMs, at)
   const mayNarrow = narrowed || ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(endsOf(regs), beforeAt, at)
   const checkNarrowingGroups = next.groups.size > 0 && mayNarrow
-  let priorGroupReaders: Map<string, string[]> | undefined
+  let priorGroupReaders: Map<string, PrincipalId[]> | undefined
   if (checkNarrowingGroups && fold !== undefined) {
     priorGroupReaders = new Map()
     const principals = authorityPrincipals(regs)
     for (const group of next.groups.keys()) {
-      if (rotated.has(group) || next.staleGroups.has(group) || isCircle(group)) continue
+      if (isCircle(group)) continue
       const target = `keys:${group}`
-      const readers: string[] = []
-      for (const hex of principals) {
-        const subject = deviceSubjectOf(hex)
-        if (canOn(before, subject, 'read', target, beforeAt)) readers.push(subject)
-      }
+      const readers = [...principals].filter(id => canOn(before, deviceSubjectOf(id), 'read', target, beforeAt))
       if (readers.length > 0) priorGroupReaders.set(group, readers)
     }
   }
@@ -4894,7 +4936,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     if (settled.stranger !== undefined) return refuseAfter('AUTHORITY_UNAUTHORIZED', `${settled.stranger.slice(0, 16)} does not read this page, so it is in no circle`)
     next.circles = settled.circles
     // (a key its maker may not hold any more is no new one)
-    for (const id of settled.changed) if (next.groups.has(id) && (!rotated.has(id) || next.circles.get(id)?.has(author) !== true)) next.staleGroups.add(id)
+    for (const id of settled.changed) if (next.groups.has(id)) {
+      nowLeft(id, [...regs.circles.get(id)?.keys() ?? []].filter(who => next.circles.get(id)?.has(who) !== true))
+      if (!rotated.has(id) || next.circles.get(id)?.has(author) !== true) next.staleGroups.add(id)
+    }
   }
   // The non-bricking probe: a fact that leaves no one governing for good is refused (unless the
   // authority is sealed: then nothing changes it anyway)
@@ -4960,24 +5005,13 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     if (priorGroupReaders !== undefined) {
       for (const [group, readers] of priorGroupReaders) {
         const target = `keys:${group}`
-        for (const subject of readers) {
-          if (!canOn(after, subject, 'read', target, at)) {
-            next.staleGroups.add(group)
-            break
-          }
-        }
+        nowLeft(group, readers.filter(id => !canOn(after, deviceSubjectOf(id), 'read', target, at)))
       }
     } else {
       for (const group of next.groups.keys()) {
-        if (rotated.has(group) || next.staleGroups.has(group) || isCircle(group)) continue
+        if (isCircle(group)) continue
         const target = `keys:${group}`
-        for (const hex of authorityPrincipals(regs)) {
-          const subject = deviceSubjectOf(hex)
-          if (canOn(before, subject, 'read', target, beforeAt) && !canOn(after, subject, 'read', target, at)) {
-            next.staleGroups.add(group)
-            break
-          }
-        }
+        nowLeft(group, [...authorityPrincipals(regs)].filter(id => canOn(before, deviceSubjectOf(id), 'read', target, beforeAt) && !canOn(after, deviceSubjectOf(id), 'read', target, at)))
       }
     }
   }

@@ -7,13 +7,13 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
-import { epochKeyCommitment } from '@chronolog/crypto'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { LogEntrance } from './log-entrance.js'
 import { recoveryMatchCode } from './log-recovery.js'
-import { keptLockbox } from './log-testing.js'
+import { epochNo, newestNo, keyNo, keptLockbox } from './log-testing.js'
+import { decodeAnyEntry } from '@chronolog/kernel'
 
 /**
  * Every session a test opens is closed after it, also when an assertion stopped the test before its
@@ -68,7 +68,7 @@ describe('the application session over a log service', () => {
       return typeof value === 'function' ? value.bind(target) : value
     } })
     const app = await LogApplicationSession.open({ host: link, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    app.session.setGroupKey(group, 1, secret)
+    app.session.setGroupKey(group, secret)
     await app.caughtUp()
     const domains = [AUTHORITY_DOMAIN, 'os', 'tasks'].sort()
     expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual([])
@@ -642,8 +642,6 @@ describe('background sync scheduling', () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 1_000 })
     try {
       await app.sync()
-      // The first timer sync rebuilds the domain once (a change, which restarts the backoff)
-      await vi.advanceTimersByTimeAsync(1_000)
       const sync = vi.spyOn(app.session, 'syncWithHost')
       await vi.advanceTimersByTimeAsync(1_000)
       expect(sync).toHaveBeenCalledTimes(1)
@@ -952,7 +950,7 @@ describe('a new member\'s key on pushed notices alone', () => {
     // A timer far too slow to explain what follows
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000 })
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     await expect.poll(() => listeners.size, { timeout: 5_000 }).toBe(1)
     await (await a.write('notes', 'add', { text: 'before bob' })).finalized()
@@ -1009,7 +1007,7 @@ describe('a waiting session keeps its timer while pushed', () => {
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     const a = await LogApplicationSession.open({ genesis, identity: owner, host: hostFor('a'), store: new MemoryBytesStore(), syncIntervalMs: 60_000 })
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     await a.admitMember({ principalHex: bob.id, role: 'writer' })
     const b = await LogApplicationSession.open({ genesis, identity: bob, host: hostFor('b'), store: new MemoryBytesStore(), syncIntervalMs: 100 })
@@ -1050,7 +1048,7 @@ describe('keys of earlier epochs', () => {
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     await (await a.write('notes', 'add', { text: 'epoch one' })).finalized()
     await a.admitMember({ principalHex: carol.id, role: 'reader' })
@@ -1074,9 +1072,9 @@ describe('keys of earlier epochs', () => {
 
 describe('a key epoch this device starts', () => {
   /**
-   * A page with a private domain whose group's epoch 1 the owner and an admin hold, and a reader,
+   * A page with a private domain whose group's first epoch the owner and an admin hold, and a reader,
    * Carol, whose removal rotates the group. No device holds a lockbox of its own: each is given
-   * epoch 1's key, as its creator would hold it.
+   * the first epoch's key, as its creator would hold it.
    */
   async function rotationPage() {
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
@@ -1090,26 +1088,27 @@ describe('a key epoch this device starts', () => {
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: carol.id, role: 'reader' })
     const open = async (identity: ReturnType<typeof createLogIdentity>, options: { readonly host?: LogServiceApi; readonly store?: MemoryBytesStore } = {}) => {
       const app = await LogApplicationSession.open({ genesis, identity, host: options.host ?? host, store: options.store ?? new MemoryBytesStore(), syncIntervalMs: 0 })
-      app.session.setGroupKey(group, 1, key)
+      app.session.setGroupKey(group, key)
       await app.sync()
       return app
     }
-    /** The commitment `app`'s fold names for the group's epoch `epoch`, and the commitment of the key it holds for it. */
-    const onLog = (app: LogApplicationSession, epoch: number) => app.session.authority!.latest().registers.groups.get(group)?.commitments.get(epoch) ?? null
-    const held = (app: LogApplicationSession, epoch: number) => {
-      const k = app.session.getGroupKey(group, epoch)
-      return k === null ? null : epochKeyCommitment(k.key)
-    }
-    /** A competing authority fact `author` signed at `authorTimeMs` that reaches `app` from a peer, not from the service. */
+    const at = (app: LogApplicationSession) => app.session.authority!.latest().registers
+    /** The epochs of the group on `app`'s log, by name, and the newest of them. */
+    const epochs = (app: LogApplicationSession) => [...at(app).groups.get(group)!.epochs.keys()]
+    const newest = (app: LogApplicationSession) => at(app).groups.get(group)!.currentEpoch
+    const holds = (app: LogApplicationSession, epoch: string) => app.session.getGroupKey(group, epoch) !== null
+    const stale = (app: LogApplicationSession) => at(app).staleGroups.has(group)
+    /** An entry `author` signed at `authorTimeMs` that reaches `app` from a peer, not from the service. */
     const fromPeer = async (app: LogApplicationSession, author: ReturnType<typeof createLogIdentity>, authorTimeMs: number, assertions: Parameters<typeof createAuthorityEntry>[0]['assertions']) => {
       const fact = createAuthorityEntry({ logId: genesis.logId, author, authorTimeMs, assertions })
       expect(await give(app.session, AUTHORITY_DOMAIN, [fact])).toMatchObject({ rejected: 0 })
     }
-    return { host, store, genesis, owner, admin, carol, group, open, onLog, held, fromPeer }
+    return { host, store, genesis, owner, admin, carol, group, open, epochs, newest, holds, stale, fromPeer }
   }
+  type RotationPage = Awaited<ReturnType<typeof rotationPage>>
 
   it('an observer subscribed during a rotation this device starts never sees it wait for the new key, and a reopen holds it', async () => {
-    const { host, genesis, owner, carol, group, open, onLog, held } = await rotationPage()
+    const { host, genesis, owner, carol, open, epochs, newest, holds } = await rotationPage()
     const store = new MemoryBytesStore()
     const a = await open(owner, { store })
     expect(a.status.awaitingKeys).toBe(false)
@@ -1119,46 +1118,34 @@ describe('a key epoch this device starts', () => {
     a.onChange(() => look('change'))
     a.session.onChange(() => look('session change'))
     await a.removeDevice(carol.publicKeyHex)
-    expect(a.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    expect(epochs(a)).toHaveLength(2)
     expect(seen).toEqual([])
-    expect(held(a, 2)).toBe(onLog(a, 2))
+    expect(holds(a, newest(a))).toBe(true)
     expect(a.status.missingKeys).toEqual([])
     // The key was kept with the epoch: a reopen holds it without any lockbox
     await a.close()
     const again = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
     await again.sync()
-    expect(held(again, 2)).toBe(onLog(again, 2))
+    expect(newest(again)).toBe(newest(a))
+    expect(holds(again, newest(again))).toBe(true)
     expect(again.status.awaitingKeys).toBe(false)
   }, 60_000)
 
-  it('a rotation the log refuses leaves no key for its epoch: refused by the service, or refused in the fold after it', async () => {
-    const { owner, admin, carol, open, onLog, held } = await rotationPage()
-    // Refused by the service: the admin started epoch 2 first, so the owner's stale epoch 2 is refused
-    const a = await open(owner)
-    const b = await open(admin)
-    await b.removeDevice(carol.publicKeyHex)
-    await expect(a.removeDevice(carol.id)).rejects.toThrow(/AUTHORITY_/u)
-    expect(held(a, 2)).toBeNull()
-    // It then takes the admin's epoch 2 and its key (sealed to it), never its own key of it
-    await a.sync()
-    expect(onLog(a, 2)).toBe(held(b, 2))
-    expect(held(a, 2)).toBe(onLog(a, 2))
-    expect(a.status.awaitingKeys).toBe(false)
-
-    // Refused in the fold after the service took it: the owner, offline, had removed the admin's role
-    // before the admin's rotation; that fact reaches the admin from a peer, and its epoch is gone
+  it('a rotation refused in the fold after the service took it: nothing goes out under its key any more', async () => {
+    // The owner, offline, had removed the admin's role before the admin's rotation; that reaches the
+    // admin from a peer, and its epoch is no epoch of the log
     const p = await rotationPage()
-    const b2 = await p.open(p.admin)
+    const b = await p.open(p.admin), [first] = p.epochs(b)
     await new Promise(resolve => setTimeout(resolve, 5))
-    await b2.removeDevice(p.carol.publicKeyHex)
-    expect(p.held(b2, 2)).toBe(p.onLog(b2, 2))
-    const rotatedAt = b2.session.authority!.latest().timeMs
+    await b.removeDevice(p.carol.publicKeyHex)
+    const refused = p.newest(b)
+    expect(p.holds(b, refused)).toBe(true)
+    const rotatedAt = b.session.authority!.latest().timeMs
     const grant = admitAs(p.admin.publicKeyHex, 'admin').find(x => x.relation === 'grant')!
-    await p.fromPeer(b2, p.owner, rotatedAt - 1, [{ relation: 'revoke_grant', subject: grant.subject, role: grant.role, target: grant.target }])
-    expect(p.onLog(b2, 2)).toBeNull()
-    expect(p.held(b2, 2)).toBeNull()
-    // Its writes go out under no epoch the log does not name
-    expect(b2.session.getGroupKey(p.group)?.epoch).toBe(1)
+    await p.fromPeer(b, p.owner, rotatedAt - 1, [{ relation: 'revoke_grant', subject: grant.subject, role: grant.role, target: grant.target }])
+    expect(p.epochs(b)).toEqual([first])
+    expect(b.session.getGroupKey(p.group)?.epoch).toBe(first)
+    await b.close()
   }, 60_000)
 
   /** `p`'s service for a device whose authority entries are signed as usual and wait on the way from `hold()` until `arrive()`. */
@@ -1170,26 +1157,37 @@ describe('a key epoch this device starts', () => {
         const value = Reflect.get(target, key, target) as unknown
         if (typeof value !== 'function') return value
         const fn = (value as (...args: unknown[]) => unknown).bind(target)
-        return key === 'submitAuthorityEntry' ? async (...args: unknown[]) => { if (slow) { signed(); await late }; return fn(...args) } : fn
+        return key === 'submitEntries' ? async (...args: unknown[]) => { if (slow && (args[1] as { domain: string }).domain === AUTHORITY_DOMAIN) { signed(); await late }; return fn(...args) } : fn
       },
     }) as unknown as LogServiceApi
     return { host, hold: () => { slow = true }, signed: () => first, arrive: () => arrive() }
   }
   /** Admit a reader whose device was here once (the page knows its wrap key) and is away since. */
-  async function away(p: Awaited<ReturnType<typeof rotationPage>>) {
+  async function away(p: RotationPage) {
     const who = createLogIdentity()
     await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: who.id, role: 'reader' })
     await (await p.open(who)).close()
     return who
   }
   /** The device of `who`, new, with nothing but its identity. */
-  const comes = async (p: Awaited<ReturnType<typeof rotationPage>>, who: ReturnType<typeof createLogIdentity>) => {
+  const comes = async (p: RotationPage, who: ReturnType<typeof createLogIdentity>) => {
     const app = await LogApplicationSession.open({ genesis: p.genesis, identity: who, host: p.host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
     return app
   }
+  /** Both devices sync until nothing is left to do: one newest epoch, not stale, whose key both have. A key that nothing was written under is asked for by nobody. */
+  const settle = async (p: RotationPage, a: LogApplicationSession, b: LogApplicationSession) => {
+    for (let i = 0; i < 3; i++) for (const s of [a, b]) await s.sync()
+    expect(p.newest(a)).toBe(p.newest(b))
+    for (const s of [a, b]) {
+      expect(p.stale(s)).toBe(false)
+      expect(p.holds(s, p.newest(s))).toBe(true)
+      expect(s.status).toMatchObject({ awaitingKeys: false, syncError: null })
+    }
+    return p.newest(a)
+  }
 
-  it('two devices start an epoch at once: a member who was away opens it by the key the log names, whichever reached the service first', async () => {
+  it('two devices start an epoch at once: both count, and a member who was away opens what is written under either', async () => {
     const p = await rotationPage()
     const dave = await away(p)
     // The admin's removal is signed first and reaches the service last
@@ -1200,17 +1198,19 @@ describe('a key epoch this device starts', () => {
     await slow.signed()
     await new Promise(resolve => setTimeout(resolve, 5))
     await a.removeDevice(p.carol.id)
-    const lost = p.held(a, 2)
+    const owners = p.newest(a)
     slow.arrive()
     await removing
-    expect(p.held(b, 2)).toBe(p.onLog(b, 2))
-    expect(p.onLog(b, 2)).not.toBe(lost)
-    // Neither of them does anything more: Dave's device finds the right key at the service
+    const both = p.epochs(b)
+    expect(both).toHaveLength(3)
+    expect(both).toContain(owners)
+    // Neither of them does anything more: Dave's device finds both keys at the service
     const d = await comes(p, dave)
-    expect(p.held(d, 2)).toBe(p.onLog(b, 2))
-    // The device whose key lost takes the other one too
-    await a.sync()
-    expect(p.held(a, 2)).toBe(p.onLog(b, 2))
+    for (const epoch of both.slice(1)) expect(p.holds(d, epoch)).toBe(true)
+    const epoch = await settle(p, a, b)
+    await d.sync()
+    expect(p.holds(d, epoch)).toBe(true)
+    for (const name of p.epochs(a).slice(1)) expect(await keptLockbox(p.host, p.genesis.logId, p.group, name, p.carol.id, p.owner)).toBeNull()
     for (const s of [a, b, d]) await s.close()
   }, 60_000)
 
@@ -1227,17 +1227,36 @@ describe('a key epoch this device starts', () => {
     await a.removeDevice(p.carol.id)
     slow.arrive()
     await removing
-    for (let i = 0; i < 3; i++) for (const s of [a, b]) await s.sync()
-    const epoch = a.session.authority!.latest().registers.groups.get(p.group)!.currentEpoch
+    const epoch = await settle(p, a, b)
     const members = b.members().map(m => m.principalHex)
     expect(members).not.toContain(erin.id)
     expect(members).not.toContain(p.carol.id)
-    expect(p.held(a, epoch)).toBe(p.onLog(a, epoch))
-    expect(p.held(b, epoch)).toBe(p.onLog(a, epoch))
     for (const gone of [erin, p.carol]) expect(await keptLockbox(p.host, p.genesis.logId, p.group, epoch, gone.id, p.owner)).toBeNull()
     const d = await comes(p, dave)
-    expect(p.held(d, epoch)).toBe(p.onLog(a, epoch))
+    expect(p.holds(d, epoch)).toBe(true)
     for (const s of [a, b, d]) await s.close()
+  }, 60_000)
+
+  it('two keys are open and neither was made knowing of both removals: a device writes under the newest it has only after making a new one', async () => {
+    const p = await rotationPage()
+    const erin = await away(p)
+    const slow = slowEntries(p)
+    const a = await p.open(p.owner), b = await p.open(p.admin, { host: slow.host })
+    slow.hold()
+    const removing = b.removeDevice(erin.id)
+    await slow.signed()
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await a.removeDevice(p.carol.id)
+    slow.arrive()
+    await removing
+    const before = p.epochs(b)
+    expect(p.stale(b)).toBe(true)
+    await b.write('notes', 'add', { text: 'after both removals' })
+    expect(p.stale(b)).toBe(false)
+    expect(before).not.toContain(p.newest(b))
+    const [written] = b.session.heldEntries('notes')!.slice(-1), sent = decodeAnyEntry(written!.entry)
+    expect('sealing' in sent && bytesToHex(sent.sealing.epoch)).toBe(p.newest(b))
+    for (const s of [a, b]) await s.close()
   }, 60_000)
 
   it('a slot that holds a key the log does not name is none: no device hears that the member has theirs, and the next one that holds the key fills it', async () => {
@@ -1248,63 +1267,47 @@ describe('a key epoch this device starts', () => {
     await (await p.open(p.admin)).close()
     const a = await p.open(p.owner)
     await a.removeDevice(p.carol.id)
-    const other = await sealGroupLockbox({ logId: p.genesis.logId, group: p.group, epoch: 2, epochKey: generateEpochKey(), recipientHex: dave.id, recipientWrapPublicKey: dave.wrapPublicKey })
-    for (const key of [LogStoreKeys.lockbox(p.genesis.logId, p.group, 2, dave.id), LogStoreKeys.recipientLockbox(p.genesis.logId, dave.id, p.group, 2)]) await p.store.put(key, encodeRecord(other))
-    const asked = { group: p.group, epoch: 2, recipientHex: dave.id }
+    const epoch = p.newest(a)
+    const other = await sealGroupLockbox({ logId: p.genesis.logId, group: p.group, epochKey: generateEpochKey(), recipientHex: dave.id, recipientWrapPublicKey: dave.wrapPublicKey })
+    for (const key of [LogStoreKeys.lockbox(p.genesis.logId, p.group, epoch, dave.id), LogStoreKeys.recipientLockbox(p.genesis.logId, dave.id, p.group, epoch)]) await p.store.put(key, encodeRecord(other))
+    const asked = { group: p.group, epoch, recipientHex: dave.id }
     expect(await a.session.lockboxPresence([asked])).toEqual(new Set())
-    expect(await keptLockbox(p.host, p.genesis.logId, p.group, 2, dave.id, p.owner)).toBeNull()
+    expect(await keptLockbox(p.host, p.genesis.logId, p.group, epoch, dave.id, p.owner)).toBeNull()
     // The admin's device comes by, for whatever reason
     const b = await p.open(p.admin)
-    expect(await b.session.lockboxPresence([asked])).toEqual(new Set([`${p.group}@2:${dave.id}`]))
+    expect(await b.session.lockboxPresence([asked])).toEqual(new Set([`${p.group}@${epoch}:${dave.id}`]))
     const d = await comes(p, dave)
-    expect(p.held(d, 2)).toBe(p.onLog(a, 2))
+    expect(p.holds(d, epoch)).toBe(true)
     for (const s of [a, b, d]) await s.close()
   }, 60_000)
 
-  it('a key this device started for an epoch another device took first is gone after a reopen, and the winner\'s key replaces it', async () => {
-    const { sealGroupLockbox, generateEpochKey, groupEpoch } = await import('./log-session.js')
-    const p = await rotationPage()
-    let delivered: Awaited<ReturnType<typeof sealGroupLockbox>> | null = null
-    const ownerHost = new Proxy(p.host, {
-      get(target, key) {
-        const value = Reflect.get(target, key, target) as unknown
-        if (typeof value !== 'function') return value
-        const fn = (value as (...args: unknown[]) => unknown).bind(target)
-        if (key === 'fetchLockbox') return async (...args: Parameters<LogServiceApi['fetchLockbox']>) => delivered !== null && args[1].body.group === p.group && args[1].body.epoch === 2 && args[1].body.recipientHex === p.owner.id ? delivered : fn(...args)
-        return fn
-      },
-    }) as unknown as LogServiceApi
-    const store = new MemoryBytesStore()
-    const a = await p.open(p.owner, { host: ownerHost, store })
+  it('a key this device started stays its own beside an earlier one of another device, also after a reopen', async () => {
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const p = await rotationPage(), store = new MemoryBytesStore()
+    const a = await p.open(p.owner, { store })
     await new Promise(resolve => setTimeout(resolve, 5))
     await a.removeDevice(p.carol.publicKeyHex)
-    const mine = p.held(a, 2)
-    expect(mine).toBe(p.onLog(a, 2))
-    const rotatedAt = a.session.authority!.latest().timeMs
+    const mine = p.newest(a), rotatedAt = a.session.authority!.latest().timeMs
     await a.close()
-    // Reopened, it holds its own key of epoch 2 from the store
-    const again = await LogApplicationSession.open({ genesis: p.genesis, identity: p.owner, host: ownerHost, store, syncIntervalMs: 0 })
+    const again = await LogApplicationSession.open({ genesis: p.genesis, identity: p.owner, host: p.host, store, syncIntervalMs: 0 })
     await again.sync()
-    expect(p.held(again, 2)).toBe(mine)
-    // Only now the admin's earlier epoch 2 reaches it from a peer: the stored key is no epoch's
-    const theirs = generateEpochKey()
-    await p.fromPeer(again, p.admin, rotatedAt - 1, [
-      { relation: 'revoke_device', principalHex: p.carol.id },
-      { relation: 'group_epoch', ...groupEpoch(p.group, theirs, 2) },
-    ])
-    expect(p.onLog(again, 2)).toBe(epochKeyCommitment(theirs))
-    expect(p.held(again, 2)).toBeNull()
-    expect(again.status.awaitingKeys).toBe(true)
-    expect(again.status.missingKeys).toContainEqual({ group: p.group, epoch: 2 })
-    delivered = await sealGroupLockbox({ logId: again.logId, group: p.group, epoch: 2, epochKey: theirs, recipientHex: p.owner.id, recipientWrapPublicKey: p.owner.wrapPublicKey })
-    expect(await again.session.fetchGroupKeys()).toBe(1)
-    expect(p.held(again, 2)).toBe(epochKeyCommitment(theirs))
-    expect(again.status.awaitingKeys).toBe(false)
-    // The dropped key stays gone from the store: the next reopen holds the winner's
+    expect(p.holds(again, mine)).toBe(true)
+    // Only now the admin's earlier one reaches it from a peer. It is before this one in the order, so this one stays the newest
+    const theirs = generateEpochKey(), named = groupEpoch(p.group, theirs)
+    await p.fromPeer(again, p.admin, rotatedAt - 1, [{ relation: 'revoke_device', principalHex: p.carol.id }, { relation: 'group_epoch', ...named }])
+    expect(p.epochs(again)).toContain(named.epoch)
+    expect(p.newest(again)).toBe(mine)
+    expect(p.holds(again, mine)).toBe(true)
+    // It was made without knowing of the admin's removal: the next sync makes a new one
+    expect(p.stale(again)).toBe(true)
+    await again.sync()
+    expect(p.stale(again)).toBe(false)
+    expect(p.holds(again, p.newest(again))).toBe(true)
     await again.close()
-    const third = await LogApplicationSession.open({ genesis: p.genesis, identity: p.owner, host: ownerHost, store, syncIntervalMs: 0 })
-    expect(p.held(third, 2)).toBe(epochKeyCommitment(theirs))
-    expect(third.status.awaitingKeys).toBe(false)
+    const third = await LogApplicationSession.open({ genesis: p.genesis, identity: p.owner, host: p.host, store, syncIntervalMs: 0 })
+    expect(p.newest(third)).toBe(p.newest(again))
+    expect([mine, p.newest(third)].every(epoch => p.holds(third, epoch))).toBe(true)
+    await third.close()
   }, 60_000)
 })
 
@@ -1316,17 +1319,18 @@ describe('missing keys', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     // Bob's lockboxes of epoch 2 do not reach him while `withhold` (sealed, not yet delivered)
     let withhold = false
+    const second = new Set<string>()
     const bobHost = new Proxy(host, {
       get(target, key) {
         const value = Reflect.get(target, key, target) as unknown
         if (typeof value !== 'function') return value
         const fn = (value as (...args: unknown[]) => unknown).bind(target)
-        if (key === 'fetchLockbox') return async (...args: Parameters<LogServiceApi['fetchLockbox']>) => withhold && args[1].body.epoch === 2 ? null : fn(...args)
-        if (key === 'listLockboxes') return async (...args: unknown[]) => (await fn(...args) as { epoch: number }[]).filter(lb => !withhold || lb.epoch !== 2)
+        if (key === 'fetchLockbox') return async (...args: Parameters<LogServiceApi['fetchLockbox']>) => withhold && second.has(args[1].body.epoch!) ? null : fn(...args)
+        if (key === 'listLockboxes') return async (...args: unknown[]) => (await fn(...args) as { epoch: string }[]).filter(lb => !withhold || !second.has(lb.epoch))
         if (key === 'boot') {
           return async (...args: unknown[]) => {
-            const res = await fn(...args) as { lockboxes: readonly { epoch: number }[] }
-            return withhold ? { ...res, lockboxes: res.lockboxes.filter(lb => lb.epoch !== 2) } : res
+            const res = await fn(...args) as { lockboxes: readonly { epoch: string }[] }
+            return withhold ? { ...res, lockboxes: res.lockboxes.filter(lb => !second.has(lb.epoch)) } : res
           }
         }
         return fn
@@ -1343,7 +1347,7 @@ describe('missing keys', () => {
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     const open = (identity: typeof owner, via: LogServiceApi = host) => LogApplicationSession.open({ genesis, identity, host: via, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     expect(a.status).toMatchObject({ missingKeys: [], awaitingKeys: false })
     await a.admitMember({ principalHex: bob.id, role: 'writer' })
@@ -1351,7 +1355,7 @@ describe('missing keys', () => {
     const b = await open(bob, bobHost)
     await b.sync() // publishes Bob's wrap key
     expect(b.holdsGroup(group)).toBe(true)
-    expect(b.status.missingKeys).toEqual([{ group, epoch: 1 }])
+    expect(b.status.missingKeys).toEqual([{ group, epoch: epochNo(b.session, group, 1) }])
     await keysOut(a)
     await b.sync()
     expect(b.status).toMatchObject({ missingKeys: [], awaitingKeys: false })
@@ -1359,22 +1363,23 @@ describe('missing keys', () => {
     // Removing Carol starts epoch 2, sealed to Bob; its lockbox has not reached him yet
     withhold = true
     await a.removeDevice(carol.publicKeyHex)
+    second.add(epochNo(a.session, group, 2))
     await b.sync()
-    expect(b.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
-    expect(b.session.getGroupKey(group, 2)).toBeNull()
+    expect(newestNo(b.session, group)).toBe(2)
+    expect(keyNo(b.session, group, 2)).toBeNull()
     // No fact stopped his reading (nothing is written under epoch 2), yet he is entitled to it and lacks it
     expect(b.session.awaitingKeys.size).toBe(0)
-    expect(b.status.missingKeys).toEqual([{ group, epoch: 2 }])
+    expect(b.status.missingKeys).toEqual([{ group, epoch: epochNo(b.session, group, 2) }])
     expect(b.status.awaitingKeys).toBe(true)
     // His write is queued until he holds that key: the service wants epoch 2, named once
     await b.write('notes', 'add', { text: 'from bob' })
     await b.sync()
     expect(b.status.syncError ?? '').toMatch(/AWAITING_GROUP_KEY/)
     expect(b.status.pendingOperations).toBe(1)
-    expect(b.session.writesAwaitingKeys).toEqual([{ group, epoch: 2 }])
-    expect(b.status.missingKeys).toEqual([{ group, epoch: 2 }])
+    expect(b.session.writesAwaitingKeys).toEqual([{ group, epoch: epochNo(b.session, group, 2) }])
+    expect(b.status.missingKeys).toEqual([{ group, epoch: epochNo(b.session, group, 2) }])
     // He waits for the final state: nobody brings the key in a few tries, and he hears which
-    const lacks = expect(b.whenFinal('notes')).rejects.toMatchObject({ code: 'KEY_MISSING', missing: { group, epoch: 2 } })
+    const lacks = expect(b.whenFinal('notes')).rejects.toMatchObject({ code: 'KEY_MISSING', missing: { group, epoch: epochNo(b.session, group, 2) } })
     for (let i = 0; i < 8; i++) await b.sync()
     await lacks
 
@@ -1408,7 +1413,7 @@ describe('keyrings', () => {
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     await (await a.write('notes', 'add', { text: 'epoch one' })).finalized()
     const enrolled = createLogIdentity(keyringSeeds)
@@ -1452,7 +1457,7 @@ describe('keyrings', () => {
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     await a.enrollKeyring(keyring(), { scope: 'home', role: 'owner' })
     await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
@@ -1461,7 +1466,7 @@ describe('keyrings', () => {
     const one = await open(keyring())
     await one.caughtUp()
     await one.removeDevice(carol.publicKeyHex)
-    expect(one.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    expect(newestNo(one.session, group)).toBe(2)
     await (await one.write('notes', 'add', 'under the new key')).finalized()
     await one.close()
     const two = await open(keyring())
@@ -1497,7 +1502,7 @@ describe('keyrings', () => {
     const k = recovery()
     const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     // As session/log-home.mjs enrolls it: an owner on an approval-required Home
     await a.enrollKeyring(k, { scope: 'recovery', role: 'owner' })
@@ -1553,14 +1558,14 @@ describe('enrolling a keyring again', () => {
             return target.storeLockboxes(...args)
           }
         }
-        if (prop === 'submitAuthorityEntry') {
-          return async (...args: Parameters<LogService['submitAuthorityEntry']>) => { faults.authorityFacts += 1; return target.submitAuthorityEntry(...args) }
+        if (prop === 'submitEntries') {
+          return async (...args: Parameters<LogService['submitEntries']>) => { if (args[1].domain === AUTHORITY_DOMAIN) faults.authorityFacts += 1; return target.submitEntries(...args) }
         }
         return typeof value === 'function' ? value.bind(target) : value
       },
     }) as LogServiceApi
     const a = await LogApplicationSession.open({ genesis, identity: owner, host: wrapped, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     /** The keyring's lockbox of epoch 1, as the host keeps it. */
     const lockboxOf = (principalHex: string) => keptLockbox(host, genesis.logId, group, 1, principalHex, owner)
@@ -1581,7 +1586,7 @@ describe('enrolling a keyring again', () => {
     expect(a.members().find(m => m.principalHex === keyring.id)).toMatchObject({ role: 'reader', wrapKey: true })
     expect(await lockboxOf(keyring.id)).toBeNull()
     faults.failLockboxes = false
-    expect(await a.enrollKeyring(createLogIdentity(seeds(3)), { scope: 'recovery' })).toEqual({ created: false, repaired: true, accountId: null })
+    expect(await a.enrollKeyring(createLogIdentity(seeds(3)), { scope: 'recovery' })).toEqual({ created: false, repaired: true, sent: true, accountId: null })
     const { openGroupLockbox } = await import('./log-session.js')
     const lb = await lockboxOf(keyring.id)
     expect(lb).not.toBeNull()
@@ -1595,7 +1600,7 @@ describe('enrolling a keyring again', () => {
     // Admitted, then the tab closed before the wrap key was published
     await a.admitMember({ principalHex: keyring.id, role: 'reader', keyringScope: 'recovery' })
     expect(a.members().find(m => m.principalHex === keyring.id)?.wrapKey).toBe(false)
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true, accountId: null })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true, sent: true, accountId: null })
     expect(a.session.authority!.latest().registers.wrapKeys.get(keyring.id)).toBe(bytesToHex(keyring.wrapPublicKey))
     expect(await lockboxOf(keyring.id)).not.toBeNull()
     await a.close()
@@ -1604,12 +1609,43 @@ describe('enrolling a keyring again', () => {
   it('stores again a lockbox the host lost after this device delivered it', async () => {
     const { a, lockboxOf, loseLockboxes } = await keyringLog()
     const keyring = createLogIdentity(seeds(7))
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false, accountId: null })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false, sent: true, accountId: null })
     await loseLockboxes(keyring.id)
     expect(await lockboxOf(keyring.id)).toBeNull()
     // This device delivered it before, in this session: it asks the host again rather than trusting that
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true, accountId: null })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true, sent: true, accountId: null })
     expect(await lockboxOf(keyring.id)).not.toBeNull()
+    await a.close()
+  }, 60_000)
+
+  it('shows whether a keyring itself agreed to be one here: nobody can name it in its place', async () => {
+    const { a } = await keyringLog(), mine = createLogIdentity(seeds(21)), named = createLogIdentity(seeds(23))
+    await a.enrollKeyring(mine, { scope: 'home' })
+    await a.admitMember({ principalHex: named.id, role: 'reader', keyringScope: 'home', wrapKeyHex: bytesToHex(named.wrapPublicKey) })
+    const agreed = () => Object.fromEntries(a.keyrings({ scope: 'home' }).map(k => [k.principalHex, k.keyringOwner?.agreed === true]))
+    expect(agreed()).toEqual({ [mine.id]: true, [named.id]: false })
+    await a.close()
+  }, 60_000)
+
+  it('puts a keyring in the place of another in one entry: whoever that let in is out, and the page has new keys', async () => {
+    const { a, host, genesis, group } = await keyringLog()
+    const wrong = createLogIdentity(seeds(31)), theirs = createLogIdentity(), right = createLogIdentity(seeds(33))
+    await a.enrollKeyring(wrong, { scope: 'home:unconfirmed', role: 'owner' })
+    const store = new MemoryBytesStore(), through = await LogApplicationSession.open({ genesis, identity: wrong, host, store, syncIntervalMs: 0 })
+    await through.sync()
+    await through.admitMember({ principalHex: theirs.id, role: 'writer' })
+    await through.close()
+    await a.sync()
+    // Known to this device, and it goes all the same
+    expect(a.isWriter(theirs.id)).toBe(true)
+    const entries = () => a.session.authority!.entries().size, before = entries(), first = newestNo(a.session, group)
+    expect(await a.enrollKeyring(right, { scope: 'home', role: 'owner', insteadOf: wrong.id })).toMatchObject({ created: true, sent: true })
+    expect(entries() - before).toBe(1)
+    expect(a.members().map(m => m.principalHex).sort()).toEqual([a.id, right.id].sort())
+    expect(newestNo(a.session, group)).toBe(first + 1)
+    // The new one has every key, the old ones have none of the new
+    for (const [who, has] of [[right, true], [wrong, false], [theirs, false]] as const) expect(await keptLockbox(host, genesis.logId, group, first + 1, who.id, who).then(lb => lb !== null, () => false), who.id).toBe(has)
+    expect(await a.enrollKeyring(right, { scope: 'home', insteadOf: wrong.id })).toMatchObject({ created: false, repaired: false })
     await a.close()
   }, 60_000)
 
@@ -1627,7 +1663,7 @@ describe('enrolling a keyring again', () => {
     // A lockbox the host holds for the keyring that the keyring cannot open
     const k2 = createLogIdentity(seeds(13))
     await a.admitMember({ principalHex: k2.id, role: 'reader', keyringScope: 'recovery' })
-    const foreign = await sealGroupLockbox({ logId: a.logId, group, epoch: 1, epochKey: key, recipientHex: k2.id, recipientWrapPublicKey: other.wrapPublicKey })
+    const foreign = await sealGroupLockbox({ logId: a.logId, group, epochKey: key, recipientHex: k2.id, recipientWrapPublicKey: other.wrapPublicKey })
     await a.session.storeLockboxes([foreign])
     await expect(a.enrollKeyring(k2, { scope: 'recovery' })).rejects.toMatchObject({ code: 'KEYRING_LOCKBOX_CONFLICT' })
     expect(await lockboxOf(k2.id)).toEqual(foreign)
@@ -1668,7 +1704,7 @@ describe('guardian recovery', () => {
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const specs = guardians.map((g, i) => ({ publicKeyHex: g.id, wrapPublicKey: g.wrapPublicKey, label: `guardian ${i}` }))
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     await (await a.write('notes', 'add', { text: 'epoch one' })).finalized()
 
@@ -1744,9 +1780,9 @@ describe('members and keys over a log service', () => {
         if (!hideVotes) return answer
         const after = (args[3] as { votesAfter?: string } | undefined)?.votesAfter ?? ''
         if (method === 'pullAfter') return { ...answer, votes: [], nextVotes: after }
-        if (method === 'submitAuthorityEntry' && answer.authorityPage) {
-          const cursor = (args[2] as { catchUp?: { votes: string } } | undefined)?.catchUp?.votes ?? ''
-          return { ...answer, authorityPage: { ...answer.authorityPage, votes: [], nextVotes: cursor } }
+        if (method === 'submitEntries') {
+          const cursor = (args[1] as { after?: { votes: string } }).after?.votes ?? ''
+          return (answer as unknown as { page?: object }[]).map(one => one.page === undefined ? one : { ...one, page: { ...one.page, votes: [], nextVotes: cursor } })
         }
         return answer
       }
@@ -1770,11 +1806,11 @@ describe('members and keys over a log service', () => {
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     const lockboxes = async (epoch: number) => {
-      const held = await a.session.lockboxPresence([bob, carol].map(m => ({ group, epoch, recipientHex: m.id })))
-      return [bob, carol].filter(m => held.has(`${group}@${epoch}:${m.id}`)).map(m => m === bob ? 'bob' : 'carol')
+      const name = epochNo(a.session, group, epoch), held = await a.session.lockboxPresence([bob, carol].map(m => ({ group, epoch: name, recipientHex: m.id })))
+      return [bob, carol].filter(m => held.has(`${group}@${name}:${m.id}`)).map(m => m === bob ? 'bob' : 'carol')
     }
 
     // Bob is admitted and keyed at once: nothing is final yet, and nobody waits for it
@@ -1807,11 +1843,11 @@ describe('members and keys over a log service', () => {
     hideVotes = false
     await a.sync()
     expect(a.members().some(m => m.principalHex === carol.id)).toBe(false)
-    expect(a.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    expect(newestNo(a.session, group)).toBe(2)
     expect(await lockboxes(2)).toEqual(['bob'])
     // Once is enough: the next pass rotates nothing more
     await a.sync()
-    expect(a.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    expect(newestNo(a.session, group)).toBe(2)
     await b.close()
     await a.close()
   }, 60_000)
@@ -1841,7 +1877,7 @@ describe('members and keys over a log service', () => {
 
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     await a.admitMember({ principalHex: bob.id, role: 'writer' })
     await a.admitMember({ principalHex: carol.id, role: 'reader' })
@@ -2392,12 +2428,12 @@ describe('unsent writes of a closed tab', () => {
     const cas = new ContentAddressedStore({ store })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
-    if (privacy) setup.setGroupKey(privacy.group, 1, privacy.key)
+    if (privacy) setup.setGroupKey(privacy.group, privacy.key)
     const module = `cas:sha256-${await cas.put(utf8(`export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text].sort() } } }`), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     const open = async (over = store) => {
       const tab = await LogApplicationSession.open({ genesis, identity: owner, host, store: over, syncIntervalMs: 0 })
-      if (privacy) tab.session.setGroupKey(privacy.group, 1, privacy.key)
+      if (privacy) tab.session.setGroupKey(privacy.group, privacy.key)
       await tab.sync()
       return tab
     }
@@ -2501,7 +2537,7 @@ describe('live signals over the log service', () => {
     })
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const a = await open(owner)
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     await a.admitMember({ principalHex: bob.id, role: 'writer' })
     await a.admitMember({ principalHex: carol.id, role: 'reader' })
@@ -2586,7 +2622,7 @@ describe('history on the log', () => {
     for (const topic of ['notes', 'tags']) expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: [] })).ok).toBe(true)
 
     const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    a.session.setGroupKey(group, 1, key)
+    a.session.setGroupKey(group, key)
     await a.sync()
     await a.admitMember({ principalHex: reader.id, role: 'reader' })
     const r = await LogApplicationSession.open({ genesis, identity: reader, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -2712,8 +2748,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: creator, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-    setup.setGroupKey(shared, 1, sharedKey)
-    if (opts.keyPersonal) setup.setGroupKey(personal, 1, personalKey)
+    setup.setGroupKey(shared, sharedKey)
+    if (opts.keyPersonal) setup.setGroupKey(personal, personalKey)
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     for (const [domain, topic] of [['shared', 'notes'], ['personal', 'diary']] as const) {
@@ -2729,8 +2765,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     const owner = createLogIdentity()
     const { personal, personalKey, sharedKey, shared, open, attested } = await setupLog(owner, 'acct:owner', { keyPersonal: true })
     const a = await open(owner)
-    a.session.setGroupKey(shared, 1, sharedKey)
-    a.session.setGroupKey(personal, 1, personalKey)
+    a.session.setGroupKey(shared, sharedKey)
+    a.session.setGroupKey(personal, personalKey)
     await a.sync()
     const [w1, w2, admin] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const b1 = await open(w1), b2 = await open(w2)
@@ -2743,9 +2779,9 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     for (const w of ['acct:acct:w1', 'acct:acct:w2']) await a.grant({ subject: w, role: 'writer', target: `keys:${personal}` })
     await keysOut(a) // and the grants are final before the keys go to their new holders
     for (const s of [b1, b2, a]) await s.sync()
-    const epoch = () => a.session.authority!.latest().registers.groups.get(personal)!.currentEpoch
+    const epoch = () => newestNo(a.session, personal)
     const keyed = epoch()
-    expect(b2.session.getGroupKey(personal, keyed)).not.toBeNull()
+    expect(keyNo(b2.session, personal, keyed)).not.toBeNull()
     expect([a.holdsGroup(personal, admin.id), a.holdsGroup(personal, w1.id)]).toEqual([false, true])
     // The admin may not remove a holder of the group: removing a key needs everything it holds
     const ad = await open(admin)
@@ -2758,12 +2794,12 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     // The remaining writer gets the new epoch and writes there with no further rotation; w2 reads nothing new
     await keysOut(a)
     await b1.sync()
-    expect(b1.session.getGroupKey(personal, keyed + 1)).not.toBeNull()
+    expect(keyNo(b1.session, personal, keyed + 1)).not.toBeNull()
     await (await b1.write('diary', 'add', { text: 'after w2' })).finalized()
     await a.sync()
     expect(epoch()).toBe(keyed + 1)
     await b2.sync()
-    expect(b2.session.getGroupKey(personal, keyed + 1)).toBeNull()
+    expect(keyNo(b2.session, personal, keyed + 1)).toBeNull()
     for (const s of [a, b1, b2, ad]) await s.close()
   }, 120_000)
 
@@ -2771,8 +2807,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     const owner = createLogIdentity()
     const { personal, personalKey, sharedKey, shared, open, attested } = await setupLog(owner, 'acct:owner', { keyPersonal: true })
     const a = await open(owner)
-    a.session.setGroupKey(shared, 1, sharedKey)
-    a.session.setGroupKey(personal, 1, personalKey)
+    a.session.setGroupKey(shared, sharedKey)
+    a.session.setGroupKey(personal, personalKey)
     await a.sync()
     const [w1, w2, bare] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const b1 = await open(w1), b2 = await open(w2)
@@ -2787,9 +2823,9 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     expect(a.grants().filter(g => g.target === `keys:${personal}`)).toEqual([{ subject: 'acct:acct:w', role: 'reader', target: `keys:${personal}` }])
     // The owner governs, so it holds the group too
     expect([a.holdsGroup(personal, w1.id), a.holdsGroup(personal, w2.id), a.holdsGroup(personal)]).toEqual([true, true, true])
-    const epoch = a.session.authority!.latest().registers.groups.get(personal)!.currentEpoch
-    expect(b1.session.getGroupKey(personal, epoch)).not.toBeNull()
-    expect(b2.session.getGroupKey(personal, epoch)).not.toBeNull()
+    const epoch = newestNo(a.session, personal)
+    expect(keyNo(b1.session, personal, epoch)).not.toBeNull()
+    expect(keyNo(b2.session, personal, epoch)).not.toBeNull()
     // A key that acts for no account has what it is given by itself
     await a.admitMember({ principalHex: bare.id, role: 'writer' })
     expect(a.holdsGroup(personal, bare.id)).toBe(false)
@@ -2803,8 +2839,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     const owner = createLogIdentity()
     const { genesis, shared, personal, sharedKey, personalKey, open, attested } = await setupLog(owner, 'acct:owner', { keyPersonal: true })
     const a = await open(owner)
-    a.session.setGroupKey(shared, 1, sharedKey)
-    a.session.setGroupKey(personal, 1, personalKey)
+    a.session.setGroupKey(shared, sharedKey)
+    a.session.setGroupKey(personal, personalKey)
     await a.sync()
     await (await a.write('diary', 'add', { text: 'mine' })).finalized()
     await (await a.write('notes', 'add', { text: 'ours' })).finalized()
@@ -2827,8 +2863,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     expect(gu.topic('notes')).toEqual([{ text: 'ours' }])
     expect(ph.topic('diary')).toEqual([{ text: 'mine' }])
     expect(ag.topic('diary')).toEqual([])
-    expect(ag.session.getGroupKey(personal, 1)).toBeNull()
-    expect(gu.session.getGroupKey(personal, 1)).toBeNull()
+    expect(keyNo(ag.session, personal, 1)).toBeNull()
+    expect(keyNo(gu.session, personal, 1)).toBeNull()
     // Not entitled is not waiting: the agent and the guest are not stuck on the personal group
     expect(ag.status.awaitingKeys).toBe(false)
     expect(gu.status.awaitingKeys).toBe(false)
@@ -2836,14 +2872,14 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     expect(gu.status.missingKeys).toEqual([])
     await expect(gu.write('diary', 'add', { text: 'intrude' })).rejects.toMatchObject({ code: 'GROUP_NOT_HELD' })
     // An agent (an admin, not governing) may not key the personal group
-    const rotated = await ag.session.submitAuthority([{ relation: 'group_epoch', ...(await import('./log-session.js')).groupEpoch(personal, new Uint8Array(32), 2) }])
+    const rotated = await ag.session.submitAuthority([{ relation: 'group_epoch', ...(await import('./log-session.js')).groupEpoch(personal, new Uint8Array(32)) }])
     expect(rotated).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
 
     // Removing the phone rotates the personal group (the owner holds it) and the shared one
     await a.removeDevice(phone.publicKeyHex)
     const at = a.session.authority!.latest().registers
-    expect(at.groups.get(personal)!.currentEpoch).toBe(2)
-    expect(at.groups.get(shared)!.currentEpoch).toBe(2)
+    expect(newestNo(at, personal)).toBe(2)
+    expect(newestNo(at, shared)).toBe(2)
     expect(at.staleGroups.size).toBe(0)
 
     // A grant lets the guest's account in: it gets every epoch of the personal group
@@ -2853,10 +2889,10 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     expect(gu.topic('diary')).toEqual([{ text: 'mine' }])
     // Revoked again: the group rotates (granting did not), and the guest's later diary is closed to it
     await a.revokeGrant({ subject: 'acct:acct:guest', role: 'reader', target: `keys:${personal}` })
-    expect(a.session.authority!.latest().registers.groups.get(personal)!.currentEpoch).toBe(3)
+    expect(newestNo(a.session, personal)).toBe(3)
     await (await a.write('diary', 'add', { text: 'after' })).finalized()
     await gu.sync()
-    expect(gu.session.getGroupKey(personal, 3)).toBeNull()
+    expect(keyNo(gu.session, personal, 3)).toBeNull()
     expect(gu.status.awaitingKeys).toBe(false)
     expect(gu.topic('diary')).toEqual([{ text: 'mine' }])
     for (const s of [a, ag, gu, ph]) await s.close()
@@ -2867,7 +2903,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     const agent = createLogIdentity()
     const { personal, shared, sharedKey, open, attested } = await setupLog(agent, 'agent:maker', { keyPersonal: false, handOverTo: 'acct:owner' })
     const ag = await open(agent)
-    ag.session.setGroupKey(shared, 1, sharedKey)
+    ag.session.setGroupKey(shared, sharedKey)
     await ag.sync()
     expect(ag.session.authority!.latest().registers.groups.has(personal)).toBe(false)
     await ag.submit({ updates: [{ topic: 'notes', command: 'add', input: { text: 'from the agent' } }] })
@@ -2881,12 +2917,12 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     await o.join(attested(ownerDevice, 'acct:owner'))
     await ag.sync() // delivers the shared group
     await o.sync() // starts the personal group's first epoch
-    expect(o.session.authority!.latest().registers.groups.get(personal)?.currentEpoch).toBe(1)
+    expect(newestNo(o.session, personal)).toBe(1)
     expect(o.holdsGroup(personal)).toBe(true)
     await (await o.write('diary', 'add', { text: 'owner only' })).finalized()
     expect(o.topic('diary')).toEqual([{ text: 'owner only' }])
     await ag.sync()
-    expect(ag.session.getGroupKey(personal, 1)).toBeNull()
+    expect(keyNo(ag.session, personal, 1)).toBeNull()
     expect(ag.topic('diary')).toEqual([])
     expect(ag.status.awaitingKeys).toBe(false)
     await o.close()

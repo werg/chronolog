@@ -142,8 +142,8 @@ export interface DerivationPublicInput {
 
 /**
  * A private input, salted so a public node never lets anyone confirm a guessed private object:
- * `salted = sha256(salt ‖ hash)` with `salt` derived (HKDF) from key group `group`'s epoch
- * `epoch` key, and `sealed` the hash under the same key (deterministic AES-256-GCM, nonce from
+ * `salted = sha256(salt ‖ hash)` with `salt` derived (HKDF) from the key of epoch
+ * `epoch` of key group `group`, and `sealed` the hash under the same key (deterministic AES-256-GCM, nonce from
  * `salted`). Members open and check it; everyone else sees only `salted`. Not a CAS link.
  */
 export interface DerivationSaltedInput {
@@ -153,7 +153,7 @@ export interface DerivationSaltedInput {
   /** Hex AES-256-GCM ciphertext of the 32-byte input hash (48 bytes). */
   readonly sealed: string
   readonly group: string
-  readonly epoch: number
+  readonly epoch: string
 }
 
 export type DerivationInput = DerivationPublicInput | DerivationSaltedInput
@@ -216,7 +216,7 @@ export interface CasEncryptedBlobManifest {
   readonly releaseKey?: string
   readonly format: 'chronolog-enc-blob/v1'
   readonly applicationId: string
-  readonly epoch: number
+  readonly epoch: string
   readonly bytes: number
   readonly mediaType: string
   readonly stageId?: string
@@ -803,7 +803,7 @@ export function encodeEncBlobManifest(manifest: CasEncryptedBlobManifest): {
 } {
   if (manifest.format !== 'chronolog-enc-blob/v1') throw new Error('ENC_BLOB_FORMAT_INVALID')
   if (!HEX32.test(manifest.applicationId)) throw new Error('ENC_BLOB_APP_ID_INVALID')
-  if (!Number.isSafeInteger(manifest.epoch) || manifest.epoch < 0) throw new Error('ENC_BLOB_EPOCH_INVALID')
+  if (!HEX32.test(manifest.epoch)) throw new Error('ENC_BLOB_EPOCH_INVALID')
   if (!Number.isSafeInteger(manifest.bytes) || manifest.bytes < 0) throw new Error('ENC_BLOB_BYTES_INVALID')
   if (typeof manifest.mediaType !== 'string' || manifest.mediaType.length === 0 || manifest.mediaType.length > 256) {
     throw new Error('ENC_BLOB_MEDIA_TYPE_INVALID')
@@ -821,7 +821,7 @@ export function encodeEncBlobManifest(manifest: CasEncryptedBlobManifest): {
     ['applicationId', manifest.applicationId],
     ['bytes', BigInt(manifest.bytes)],
     ['chunks', chunkEntries],
-    ['epoch', BigInt(manifest.epoch)],
+    ['epoch', manifest.epoch],
     ['format', 'chronolog-enc-blob/v1'],
     ['mediaType', manifest.mediaType],
   ])
@@ -855,7 +855,7 @@ export function decodeEncBlobManifest(rawBytes: Uint8Array): CasEncryptedBlobMan
   const rawChunks = map.get('chunks')
   if (
     typeof applicationId !== 'string' || !HEX32.test(applicationId) ||
-    typeof epoch !== 'bigint' || epoch < 0n ||
+    typeof epoch !== 'string' || !HEX32.test(epoch) ||
     typeof bytes !== 'bigint' || bytes < 0n ||
     typeof mediaType !== 'string' || mediaType.length === 0 ||
     (group !== undefined && (typeof group !== 'string' || !HEX32.test(group))) ||
@@ -873,7 +873,7 @@ export function decodeEncBlobManifest(rawBytes: Uint8Array): CasEncryptedBlobMan
   return {
     format: 'chronolog-enc-blob/v1',
     applicationId,
-    epoch: Number(epoch),
+    epoch,
     bytes: Number(bytes),
     mediaType,
     ...(typeof releaseKey === 'string' ? { releaseKey } : {}),
@@ -1386,7 +1386,7 @@ export function encodeDerivationNode(drv: ChronologDerivationNode): {
   const inputs: CborValue[] = clean.inputs.map(input => {
     if (isSaltedDerivationInput(input)) {
       return new Map<CborMapKey, CborValue>([
-        ['epoch', BigInt(input.epoch)], ['group', input.group], ['name', input.name], ['salted', input.salted], ['sealed', input.sealed],
+        ['epoch', input.epoch], ['group', input.group], ['name', input.name], ['salted', input.salted], ['sealed', input.sealed],
       ])
     }
     linkSet.add(parseCasRef(input.ref))
@@ -1438,8 +1438,8 @@ export function decodeDerivationNode(rawBytes: Uint8Array, links?: readonly stri
     if (typeof name !== 'string') throw new Error('DRV_INPUT_INVALID')
     if (m.has('salted')) {
       const salted = m.get('salted'), sealed = m.get('sealed'), group = m.get('group'), epoch = m.get('epoch')
-      if (m.size !== 5 || typeof salted !== 'string' || typeof sealed !== 'string' || typeof group !== 'string' || typeof epoch !== 'bigint') throw new Error('DRV_INPUT_INVALID')
-      return { name, salted, sealed, group, epoch: Number(epoch) }
+      if (m.size !== 5 || typeof salted !== 'string' || typeof sealed !== 'string' || typeof group !== 'string' || typeof epoch !== 'string') throw new Error('DRV_INPUT_INVALID')
+      return { name, salted, sealed, group, epoch }
     }
     const ref = m.get('ref')
     if (m.size !== 2 || typeof ref !== 'string') throw new Error('DRV_INPUT_INVALID')

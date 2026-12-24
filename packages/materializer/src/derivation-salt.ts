@@ -20,9 +20,9 @@ import {
  */
 
 /** Key lookup for salted inputs: the epoch key of `group` at `epoch`, or null when not held. */
-export type DerivationSaltKeys = (group: string, epoch: number) => Uint8Array | null | undefined
+export type DerivationSaltKeys = (group: string, epoch: string) => Uint8Array | null | undefined
 
-async function hkdf(epochKey: Uint8Array, label: string, group: string, epoch: number): Promise<Uint8Array> {
+async function hkdf(epochKey: Uint8Array, label: string, group: string, epoch: string): Promise<Uint8Array> {
   if (epochKey.byteLength !== 32) throw new Error('DRV_SALT_KEY_INVALID')
   const base = await crypto.subtle.importKey('raw', new Uint8Array(epochKey), 'HKDF', false, ['deriveBits'])
   const bits = await crypto.subtle.deriveBits(
@@ -40,13 +40,13 @@ function saltedHash(salt: Uint8Array, hash: string): string {
   return bytesToHex(sha256Sync(joined))
 }
 
-async function aes(epochKey: Uint8Array, group: string, epoch: number): Promise<CryptoKey> {
+async function aes(epochKey: Uint8Array, group: string, epoch: string): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', new Uint8Array(await hkdf(epochKey, 'chronolog/drv-seal/v1', group, epoch)), 'AES-GCM', false, ['encrypt', 'decrypt'])
 }
 
 /** Salt and seal one private input under `(group, epoch)`'s key. */
 export async function saltDerivationInput(
-  name: string, ref: string, key: { readonly group: string; readonly epoch: number; readonly epochKey: Uint8Array },
+  name: string, ref: string, key: { readonly group: string; readonly epoch: string; readonly epochKey: Uint8Array },
 ): Promise<DerivationSaltedInput> {
   const hash = parseCasRef(ref)
   const salt = await hkdf(key.epochKey, 'chronolog/drv-salt/v1', key.group, key.epoch)
@@ -91,7 +91,7 @@ export async function resolveDerivationInputs(drv: ChronologDerivationNode, keys
 export interface DerivationInputSpec {
   readonly name: string
   readonly ref: string
-  readonly private?: { readonly group: string; readonly epoch: number; readonly epochKey: Uint8Array }
+  readonly private?: { readonly group: string; readonly epoch: string; readonly epochKey: Uint8Array }
 }
 
 /** Build a node's input list, salting each private input. */

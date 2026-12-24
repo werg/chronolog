@@ -108,7 +108,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
         const writer = await open(member)
         const replicaStore = new MemoryBytesStore()
         const replica = await open(owner, replicaStore)
-        for (const s of [writer, replica]) s.setGroupKey(group, 1, keys[0]!)
+        for (const s of [writer, replica]) s.setGroupKey(group, keys[0]!)
         // Each device holds its admission before it writes (it authors after the authority facts it holds)
         for (const s of [writer, replica]) await s.syncWithHost()
 
@@ -123,10 +123,10 @@ describe('restoring a log from a replica (Layer 3)', () => {
             await admitPrincipal(original, logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
           } else if (op.kind === 'rotate') {
             const key = generateEpochKey()
-            const epoch = keys.push(key)
-            const lockbox = await sealGroupLockbox({ logId, group, epoch, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
-            await rotateGroupEpoch(original, logId, { rotator: owner, next: groupEpoch(group, key, epoch), newLockboxes: [lockbox] })
-            for (const s of [writer, replica]) s.setGroupKey(group, epoch, key)
+            keys.push(key)
+            const lockbox = await sealGroupLockbox({ logId, group, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
+            await rotateGroupEpoch(original, logId, { rotator: owner, next: groupEpoch(group, key), newLockboxes: [lockbox] })
+            for (const s of [writer, replica]) s.setGroupKey(group, key)
           } else {
             clock.ms += 11 * 60_000
           }

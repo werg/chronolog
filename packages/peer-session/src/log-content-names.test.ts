@@ -1,4 +1,4 @@
-import { said, written, sealed } from './entries.fixture.js'
+import { handIn, said, written, sealed } from './entries.fixture.js'
 import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
 import { describe, expect, it } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
@@ -15,6 +15,7 @@ import { LogApplicationSession } from './log-application.js'
 import { LogStoreKeys } from './log-session-storage.js'
 import { createMemoryBucket } from './memory-bucket.fixture.js'
 import type { DomainLogGenesis, JointEntry } from './log-session-types.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 
 const DAY = 86_400_000
 /** The least history a log may ask its service to keep. */
@@ -66,12 +67,12 @@ async function setup(store: BytesStore, logs = 1) {
   }
   const write = async (roots: readonly Node[], logId = ids[0]!) => {
     const publicFact = naming(roots, logId)
-    expect(await host.submitEntry(logId, { domain: 'app', ...publicFact })).toMatchObject({ ok: true })
+    expect(await handIn(host, logId, { domain: 'app', ...publicFact })).toMatchObject({ ok: true })
     return publicFact.said.id
   }
   const withdraw = async (factIds: readonly string[], logId = ids[0]!) => {
     clock.ms++
-    expect(await host.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.ms, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [...factIds] }] }))).toMatchObject({ ok: true })
+    expect(await handIn(host, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.ms, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [...factIds] }] }) })).toMatchObject({ ok: true })
   }
   /** Which of `nodes` the service gives out: this one and one opened again say the same. */
   const served = async (nodes: readonly Node[], logId = ids[0]!) => {
@@ -106,7 +107,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await t.stored(all)).toEqual([true, false, false, false, true])
     expect(await t.host.holdsContent(t.ids[0]!, all.map(n => n.hash))).toEqual({ held: [shared.hash, other.hash] })
     // It can be sent and named again; until then an entry naming it is refused
-    expect(await t.host.submitEntry(t.ids[0]!, { domain: 'app', ...t.naming([root]) })).toMatchObject({ ok: false, code: 'CONTENT_UNAVAILABLE' })
+    expect(await handIn(t.host, t.ids[0]!, { domain: 'app', ...t.naming([root]) })).toMatchObject({ ok: false, code: 'CONTENT_UNAVAILABLE' })
     await t.host.putContent(t.put([own, middle, root], [root]))
     const again = await t.write([root])
     expect(await t.served(all)).toEqual([true, true, true, true, true])
@@ -139,14 +140,14 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect((await t.open().getContent(logId, all.map(n => n.hash))).absent).toEqual([])
     // Withdrawn, it all goes: nothing was counted twice
     t.clock.ms++
-    expect(await host.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: t.owner, authorTimeMs: t.clock.ms, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [first] }] }))).toMatchObject({ ok: true })
+    expect(await handIn(host, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: t.owner, authorTimeMs: t.clock.ms, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [first] }] }) })).toMatchObject({ ok: true })
     expect(await t.stored(all)).toEqual([false, false, false, false])
     expect(await store.get(LogStoreKeys.lostContent(logId))).toBeNull()
   })
 
   it('takes no entry whose content lacks a single node, and keeps what an entry it took names, whatever goes beside it and however late', async () => {
     const t = await setup(STORES[kind]!()), deep = node(), near = node(), middle = node([deep]), root = node([middle, near]), beside = node([near])
-    const refused = async () => { expect(await t.host.submitEntry(t.ids[0]!, { domain: 'app', ...t.naming([root]) })).toMatchObject({ ok: false, code: 'CONTENT_UNAVAILABLE' }) }
+    const refused = async () => { expect(await handIn(t.host, t.ids[0]!, { domain: 'app', ...t.naming([root]) })).toMatchObject({ ok: false, code: 'CONTENT_UNAVAILABLE' }) }
     await expect(t.host.putContent(t.put([near, middle, root], [root]))).rejects.toThrow(`CONTENT_UNAVAILABLE:${deep.hash}`)
     await refused()
     await t.host.putContent(t.put([near, beside], [beside]))
@@ -316,11 +317,11 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
       clock.ms++
       return createAuthorityEntry({ logId, author, authorTimeMs: clock.ms, assertions: [{ relation: 'group_epoch', ...groupEpoch(group, epochKey) }] })
     }
-    const box = (epochKey: Uint8Array) => sealGroupLockbox({ logId, group, epoch: 1, epochKey, recipientHex: t.owner.id, recipientWrapPublicKey: t.owner.wrapPublicKey })
+    const box = (epochKey: Uint8Array) => sealGroupLockbox({ logId, group, epochKey, recipientHex: t.owner.id, recipientWrapPublicKey: t.owner.wrapPublicKey })
     const inner = async (epochKey: Uint8Array): Promise<JointEntry> => {
       clock.ms++
       const fact = written(t.owner, { logId, domain: 'inner', at: clock.ms, commands: [{ topic: 'note', command: 'add', input: { n: 1 } }] })
-      return { domain: 'inner', ...await sealed(fact, t.owner, { group, epoch: 1, key: epochKey }) }
+      return { domain: 'inner', ...await sealed(fact, t.owner, { group, key: epochKey }) }
     }
     const file = node(), start = starts(key)
     const entries: JointEntry[] = [
@@ -349,7 +350,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await rows()).toEqual(after)
     for (const domain of ['app', 'inner']) expect((await t.open().entriesNamed(logId, domain, [], domain === 'app' ? undefined : {
       reader: signHostRequest({ to: t.host.address, action: 'read', logId, signer: t.owner, issuedAtMs: clock.ms, body: null }) }))).toBeDefined()
-    expect(await epochs(t.open())).toMatchObject({ [group]: { currentEpoch: 1 } })
+    expect(await epochs(t.open())).toEqual({ [group]: epochKeyCommitment(key) })
   })
 })
 
@@ -364,7 +365,7 @@ describe('two processes on one bucket', () => {
     t.clock.ms++
     const withdrawal = createAuthorityEntry({ logId, author: t.owner, authorTimeMs: t.clock.ms, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [old] }] })
     const calls = {
-      withdrawal: (host: LogServiceHost): Promise<unknown> => host.submitAuthorityEntry(logId, withdrawal),
+      withdrawal: (host: LogServiceHost): Promise<unknown> => handIn(host, logId, { domain: 'authority', ...withdrawal }),
       upload: (host: LogServiceHost): Promise<unknown> => host.submitTogether(logId, { entries: [{ domain: 'app', ...publicFact }], content: t.put(nodes, [root]) }),
     }
     let tries = 0
@@ -397,7 +398,7 @@ it('a withdrawal takes no content of entries whose bodies the history let go', a
   const logId = t.ids[0]!
   const authority = async (assertion: AuthorityAssertion) => {
     t.clock.ms++
-    expect(await t.host.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: t.owner, authorTimeMs: t.clock.ms, assertions: [assertion] }))).toMatchObject({ ok: true })
+    expect(await handIn(t.host, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: t.owner, authorTimeMs: t.clock.ms, assertions: [assertion] }) })).toMatchObject({ ok: true })
   }
   const publish = async (content: readonly Node[]) => {
     t.clock.ms++

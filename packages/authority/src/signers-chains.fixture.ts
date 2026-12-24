@@ -44,6 +44,9 @@ export function dice(seed: number): () => number {
   }
 }
 
+/** Who counts the days: one, either of two, or two of three. */
+const COUNTING: readonly (readonly string[])[] = [[SERVICES[0]!], [...SERVICES].sort(), [...SERVICES, STRANGER].sort()]
+
 export function randomChain(seed: number, facts = 40, deep = false): Chain {
   const next = dice(seed), below = (n: number) => Math.floor(next() * n), pick = <T>(all: readonly T[]): T => all[below(all.length)]!, chance = (p: number) => next() < p
   const some = <T>(all: readonly T[], p: number): T[] => all.filter(() => chance(p))
@@ -51,8 +54,8 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
   const state: SignersState = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
   const list = (keys: readonly string[], quorum: ListSettings['quorum'] = 'majority', weight = 1): SignerList =>
     signerList('rules', { ...USUAL_LIST, quorum }, Object.fromEntries(keys.map(k => [k, { weight, until: NO_END, since: 0 }]))) as SignerList
-  state.signers = firstSigners(group ? { devices: Object.fromEntries(first.map(d => [d, 0])), proofs: {}, helpers: null, by: null, waitMs: 3 * DAY, need: 3, handed: {} }
-    : { devices: Object.fromEntries(first.map(d => [d, 0])), proofs: chance(0.8) ? { [PROOFS[0]!]: 'passkey', [PROOFS[1]!]: 'code' } : {}, helpers: chance(0.3) ? { weights: { [HELPERS[0]!]: 1, [HELPERS[1]!]: 2 }, threshold: 2 } : null, by: chance(0.8) ? SERVICES[0]! : null, waitMs: 3 * DAY, need: null, handed: {} },
+  state.signers = firstSigners(group ? { devices: Object.fromEntries(first.map(d => [d, 0])), proofs: {}, helpers: null, by: [], waitMs: 3 * DAY, need: 3, handed: {} }
+    : { devices: Object.fromEntries(first.map(d => [d, 0])), proofs: chance(0.8) ? { [PROOFS[0]!]: 'passkey', [PROOFS[1]!]: 'code' } : {}, helpers: chance(0.3) ? { weights: { [HELPERS[0]!]: 1, [HELPERS[1]!]: 2 }, threshold: 2 } : null, by: pick(COUNTING), waitMs: 3 * DAY, need: null, handed: {} },
   [['roots', list(first, group ? 3 : 'any')], ['closings', list([...first, SERVICES[0]!])], ['closings:später', list(first, 'all', 0xffff_ffff)], ['list', list(first, group ? 3 : 'any')]], state)
   const start = structuredClone({ signers: (({ step: _step, former: _former, ...now }) => now)(state.signers), lists: Object.fromEntries(state.lists) })
 
@@ -64,7 +67,7 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
       case 0: if (stand.length > 1) return { remove: [pick(stand)] }; break
       case 1: case 2: if (off.length > 0) return { admit: pick(off), lists: { roots: 1, closings: 1, list: 1 } }; break
       case 3: if (need === null) return { proofs: { [pick([PROOFS[0]!, PROOFS[2]!])]: 'passkey', [pick([PROOFS[1]!, PROOFS[3]!])]: 'code' }, helpers: chance(0.6) ? null : { weights: { [HELPERS[0]!]: 1, [HELPERS[2]!]: 1 }, threshold: 2 } }; break
-      case 4: if (need === null) return { by: SERVICES[0]!, waitMs: (3 + below(2)) * DAY }; break
+      case 4: if (need === null) return { by: pick(COUNTING), waitMs: (3 + below(2)) * DAY }; break
       default: return { list: 'closings', settings: { ...USUAL_LIST, liars: below(2), spanMs: below(5) * DAY } }
     }
     const lists = Object.fromEntries(some(['roots', 'closings', 'closings:später', 'list'], 0.6).map(p => [p, chance(0.8) ? 1 : 1 + below(5)]))
@@ -73,7 +76,7 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
       case 2: case 3: return { admit: pick([...DEVICES, KEYRING, HELD, ...chance(0.2) ? [STRANGER, ORDERS] : []]), lists: chance(0.1) ? { ...lists, nobody: 1 } : lists, ...chance(0.2) ? { until: 30_000_000 } : {} }
       case 4: return { proofs: Object.fromEntries(some([...PROOFS, ...chance(0.1) ? [HELD, KEYRING, DEVICES[0]!] : []], 0.5).map((p, i) => [p, i % 2 === 0 ? 'passkey' : 'code'])), helpers: chance(0.5) ? null : { weights: Object.fromEntries(some(HELPERS, 0.7).map(h => [h, 1 + below(3)])), threshold: 1 + below(4) } }
       case 5: return { service: pick([...SERVICES, DEVICES[0]!]), with: chance(0.2) ? null : pick([...SERVICES, DEVICES[1]!]) }
-      case 6: return { by: pick([...SERVICES, null, DEVICES[0]!]), waitMs: pick([0, 1, 3, 5]) * DAY }
+      case 6: return { by: pick([...COUNTING, [], [DEVICES[0]!]]), waitMs: pick([0, 1, 3, 5]) * DAY }
       case 7: return chance(0.5) ? { need: pick([null, 1, 2, 3, 4]) } : { orders: { notes: 'a1616101', später: 'f6' } }
       default: return { list: pick(['roots', 'closings', 'list', 'nobody']), settings: settings() }
     }
@@ -95,8 +98,8 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
     if (pair) author = Object.keys(signers.proofs).find(p => waiting === null || !(p in waiting[1].yes)) ?? by
     if (pair && waiting !== null) say = { ask: waiting[0], word: { yes: {} } }
     else if (!pair && (waiting !== null || chance(0.03))) {
-      const [ask, about] = waiting ?? [id('no ask'), null], days = about !== null && about.since !== null && signers.by !== null && chance(0.4)
-      if (days) author = signers.by!
+      const [ask, about] = waiting ?? [id('no ask'), null], days = about !== null && about.since !== null && signers.by.length > 0 && chance(0.4)
+      if (days) author = pick(signers.by)
       if (days && chance(0.7)) at = Math.max(at, about.since + signers.waitMs)
       say = { ask, word: days ? { from: about.since + (chance(0.1) ? -1 : 0), to: at - (chance(0.1) ? 1 : 0) } : chance(0.15) ? { no: true } : { yes: {} } }
     } else if (!pair && chance(0.08)) {

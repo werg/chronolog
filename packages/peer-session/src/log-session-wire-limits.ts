@@ -139,7 +139,7 @@ export function noticeTag(logId: string, domain: string, entryId: string): strin
 }
 
 /** How a change notice names a stored lockbox: `noticeTag` of the epoch and the recipient it is for. */
-export function lockboxTag(logId: string, lockbox: { readonly group: string; readonly epoch: number; readonly recipientHex: string }): string {
+export function lockboxTag(logId: string, lockbox: { readonly group: string; readonly epoch: string; readonly recipientHex: string }): string {
   return noticeTag(logId, '$lockboxes', `${lockbox.group}@${lockbox.epoch}:${lockbox.recipientHex}`)
 }
 
@@ -191,14 +191,12 @@ export const LOG_SERVICE_METHODS = [
   'info',
   'openLog',
   'boot',
-  'submitAuthorityEntry',
   'selfAdmit',
   'storeLockboxes',
   'fetchLockbox',
   'listLockboxes',
   'lockboxPresence',
   'standing',
-  'submitEntry',
   'getLatestCheckpoint',
   'publishCheckpoint',
   'pullAfter',

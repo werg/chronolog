@@ -303,12 +303,12 @@ export interface DerivationTableOptions {
   /** Private content decryption/sealing bridge for private-domain `ChronologFs` (`/src`) and sealed claims. */
   readonly privateContent?: {
     readonly get: (ref: JsonValue) => Promise<Uint8Array | null>
-    readonly seal?: (bytes: Uint8Array, mediaType: string, epoch?: number) => Promise<JsonValue | null>
+    readonly seal?: (bytes: Uint8Array, mediaType: string, epoch?: string) => Promise<JsonValue | null>
     /** Store and publish the nodes of a content list, the root last. They are in clear. */
     readonly putList?: (nodes: readonly CasNode[]) => Promise<void>
   }
   /** Envelope epoch of a fact being folded (pins private convergent sealing across epoch rotations). */
-  readonly epochForFact?: (factId: string | undefined) => number | undefined
+  readonly epochForFact?: (factId: string | undefined) => string | undefined
   /**
    * RAM memoization scope (`'public'` or, on a private domain, its key-group id: `'default'` or
    * 64-hex) for pure WASI derivations. On a private domain it also bounds the `$content` bridge:
@@ -471,7 +471,7 @@ function contentFault(error: unknown, action: 'get' | 'seal', group: string, { i
   const code = error instanceof Error ? (error as { code?: unknown }).code ?? error.message : undefined
   const detail = `PRIVATE_CONTENT_${action.toUpperCase()}:${typeof code === 'string' ? code : 'UNKNOWN'}`
   if (typeof code === 'string' && KEY_CONTENT_ERRORS.has(code)) {
-    const key = Number.isSafeInteger(epoch) ? { key: { group, epoch: epoch as number } } : {}
+    const key = typeof epoch === 'string' ? { key: { group, epoch } } : {}
     return new FoldInterruptedError({ reason: 'key-missing', ...key, detail, cause: error })
   }
   if (typeof id === 'string' && typeof code === 'string' && CONTENT_MISSING.test(code)) return new FoldInterruptedError({ reason: 'missing-content', missing: [id], detail, cause: error })

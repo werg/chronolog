@@ -30,9 +30,9 @@ describe('the signed entry', () => {
     for (const other of [{ log: seedOf(9) }, { domain: 'other' }, { by: seedOf(9) }, { at: head.at! + 1 }, { at: null }]) expect(hex(entryId({ ...head, ...other }, root))).not.toBe(id)
     expect(hex(entryRoot(seedOf(4), parts(2)))).not.toBe(hex(root))
     expect(() => entryRoot(seedOf(3), [...parts(1), ['request', 'r-2']])).toThrow('ENTRY_PARTS')
-    const sealing = { group: seedOf(5), epoch: 1, nonce: new Uint8Array(24), ciphertext: utf8('sealed') }
+    const sealing = { group: seedOf(5), epoch: seedOf(7), nonce: new Uint8Array(24), ciphertext: utf8('sealed') }
     const copy = hex(entryCopy(hexToBytes(id), sealing))
-    for (const other of [{ group: seedOf(6) }, { epoch: 2 }, { nonce: new Uint8Array(24).fill(1) }, { ciphertext: utf8('Sealed') }]) expect(hex(entryCopy(hexToBytes(id), { ...sealing, ...other }))).not.toBe(copy)
+    for (const other of [{ group: seedOf(6) }, { epoch: seedOf(8) }, { nonce: new Uint8Array(24).fill(1) }, { ciphertext: utf8('Sealed') }]) expect(hex(entryCopy(hexToBytes(id), { ...sealing, ...other }))).not.toBe(copy)
   })
 
   it('signs up to 1,024 entries at once, each holding alone and none in another\'s place', () => {

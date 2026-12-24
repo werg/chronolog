@@ -2,7 +2,7 @@ import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
 import { AUTHORITY_DOMAIN, createAuthorityEntry, type AuthorityAssertion, admitAs, type AuthoredEntry } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
-import type { DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult } from './log-session-types.js'
+import type { DomainLogGenesis, CreateDomainLogOptions, EntryReceipt } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
@@ -19,9 +19,10 @@ async function settleAuthority(
   logId: string,
   { entry, keys }: AuthoredEntry,
   lockboxes?: readonly GroupLockbox[],
-): Promise<AuthorityFactResult & { readonly ok: true }> {
-  const res = await service.submitAuthorityEntry(logId, { entry, keys }, lockboxes !== undefined ? { lockboxes } : undefined)
-  if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
+): Promise<{ readonly entry: EntryReceipt }> {
+  const [res] = await service.submitEntries(logId, { domain: AUTHORITY_DOMAIN, items: [{ entry, keys, ...(lockboxes !== undefined ? { lockboxes } : {}) }] })
+  if (res === undefined) throw new Error('ENTRY_INVALID: the service gave no answer for it')
+  if (!res.ok) throw new Error(`${res.code}: ${'reason' in res ? res.reason : ''}`)
   return res
 }
 
@@ -184,7 +185,7 @@ export async function rotateGroupEpoch(
   logId: string,
   params: {
     readonly rotator: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-    /** The epoch to start (`groupEpoch(group, newKey, epoch, pseudonyms)`). */
+    /** The epoch to start (`groupEpoch(group, newKey, pseudonyms, before)`). */
     readonly next: GroupEpochSpec
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
@@ -200,7 +201,7 @@ export async function rotateGroupEpoch(
 
 /**
  * Remove a device and start the group's next epoch in one signed authority fact, so the removal
- * and the rotation settle together. Writes under earlier epochs stop (`minWriteEpoch`),.
+ * and the rotation settle together. Writes under earlier epochs stop.
  */
 export async function removeDeviceAndRotateGroup(
   service: LogServiceApi,
@@ -229,7 +230,7 @@ export async function addGroupPseudonyms(
   params: {
     readonly admitter: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
     readonly group: string
-    readonly epoch: number
+    readonly epoch: string
     readonly pseudonyms: readonly Uint8Array[]
     readonly lockboxes?: readonly GroupLockbox[]
     readonly authorTimeMs?: number

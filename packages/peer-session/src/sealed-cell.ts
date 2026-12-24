@@ -11,13 +11,13 @@ import type { SealedCell } from './circles.js'
 
 const placeOf = (circle: string, place: readonly string[]): Uint8Array => encodeCanonicalCbor(['chronolog/cell', circle, [...place]])
 
-export async function sealCell(circle: string, held: { readonly epoch: number; readonly key: Uint8Array }, value: JsonValue, place: readonly string[]): Promise<SealedCell> {
-  const { nonce, ciphertext } = await encryptEpochPayload(held.key, BigInt(held.epoch), utf8(canonicalJson(value)), placeOf(circle, place))
+export async function sealCell(circle: string, held: { readonly epoch: string; readonly key: Uint8Array }, value: JsonValue, place: readonly string[]): Promise<SealedCell> {
+  const { nonce, ciphertext } = await encryptEpochPayload(held.key, utf8(canonicalJson(value)), placeOf(circle, place))
   return { circle, epoch: held.epoch, nonce: bytesToBase64(nonce), sealed: bytesToBase64(ciphertext) }
 }
 
 /** What is in the cell; throws where it was changed or stood somewhere else. */
 export async function openCell(cell: SealedCell, key: Uint8Array, place: readonly string[]): Promise<JsonValue> {
-  const payload = { epoch: BigInt(cell.epoch), nonce: base64ToBytes(cell.nonce), ciphertext: base64ToBytes(cell.sealed) }
+  const payload = { nonce: base64ToBytes(cell.nonce), ciphertext: base64ToBytes(cell.sealed) }
   return JSON.parse(decodeUtf8(await decryptEpochPayload(key, payload, placeOf(cell.circle, place)))) as JsonValue
 }

@@ -1,4 +1,4 @@
-import { give, said, held } from './entries.fixture.js'
+import { handIn, give, said, held } from './entries.fixture.js'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
@@ -7,6 +7,7 @@ import {
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { StoredLogEntry } from './log-session-types.js'
+import { keyNo } from './log-testing.js'
 
 /**
  * A device starting from checkpoints against one replaying the log, where the authority's
@@ -46,7 +47,7 @@ async function log(byRoles = false) {
   const apps: LogApplicationSession[] = []
   const own = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
   apps.push(own)
-  own.session.setGroupKey(group, 1, key)
+  own.session.setGroupKey(group, key)
   await own.caughtUp()
   /** Bind `domain`'s topic to a version of the program. */
   const bind = async (domain: Domain, version: number) => {
@@ -76,7 +77,7 @@ async function log(byRoles = false) {
   /** Say what a helper may do, dated `agoMs` back: refused as late where the authority is final past that. */
   const helpers = async (mayWrite: boolean, agoMs = 0) => {
     const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: Math.max(genesis.createdAtMs, clock.ms - agoMs), assertions: [{ relation: 'role', name: 'helper', label: 'Helper', caps: mayWrite ? ['read', 'write'] : ['read'] }] })
-    expect(await host.submitAuthorityEntry(genesis.logId, fact)).toMatchObject({ ok: true })
+    expect(await handIn(host, genesis.logId, { domain: 'authority', ...fact })).toMatchObject({ ok: true })
     for (const app of apps) await app.caughtUp()
   }
   await helpers(true)
@@ -504,7 +505,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     })
     const app = await l.open(l.admin, { host: forgetful })
     // The removal made a second key
-    for (const epoch of [1, 2]) app.session.setGroupKey(l.group, epoch, l.own.session.getGroupKey(l.group, epoch)!.key)
+    for (const epoch of [1, 2]) app.session.setGroupKey(l.group, keyNo(l.own.session, l.group, epoch)!.key)
     await app.sync()
     await vi.waitFor(() => { expect(app.session.heldForCheckpoint('p')).toBe(false) })
     const stop = new AbortController(), [left, right] = memoryFrameLanePair()

@@ -13,9 +13,10 @@ import type { LogSession } from './log-session.js'
 
 /** Refusals a later sync may get past: the item stays in the outbox. */
 // A write dated ahead of the service's clock (FACT_FROM_FUTURE) stays queued: it goes out once due
+// EPOCH_UNKNOWN: the change that starts the epoch is still on its way there, or the write is sealed again
 // EPOCH_EXPIRED: kept until the application layer starts the group's next epoch (`#rotateStale`
 // after a sync), then sealed under the new key
-const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED'])
+const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED', 'EPOCH_UNKNOWN'])
 
 /** The code of a failed service request (`CODE:detail` messages), for the sync result. */
 function submitErrorCode(err: unknown): string {
@@ -66,7 +67,7 @@ export interface LogSessionSyncAccess {
   >
   noteHostHolds(hashes: readonly string[]): void
   clearHostHolds(): void
-  obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null>
+  obtainGroupKey(group: string, epoch: string): Promise<Uint8Array | null>
   refreshAuthority(): Promise<boolean>
   readonly outside: LogStanding | null
   readonly authorityView: LogAuthorityView | null
@@ -164,29 +165,26 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           }
           // Items the service wants under a newer epoch: open that key once, seal the same
           // entries for it and send them again as one batch
-          const rewrap = new Map<number, PendingOutboxItem[]>()
+          const rewrap = new Map<string, PendingOutboxItem[]>()
           for (const [i, res] of results.entries()) {
             const item = chunk[i]!
             if (res.ok) {
               await settle(domain, item, res)
             } else if (res.code === 'EPOCH_ROTATION_REQUIRED' && domainLabel(spec) !== 'public') {
-              const list = rewrap.get(res.minWriteEpoch) ?? []
+              const list = rewrap.get(res.currentEpoch) ?? []
               list.push(item)
-              rewrap.set(res.minWriteEpoch, list)
+              rewrap.set(res.currentEpoch, list)
             } else {
               refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
             }
           }
+          // The service only says that there is a newer one. Which it is, the log says, and the push runs before this sync's pull
+          if (rewrap.size > 0 && !authorityRefreshed) authorityRefreshed = await session.refreshAuthority()
           for (const [epoch, list] of rewrap) {
             const newKey = await session.obtainGroupKey(domainLabel(spec), epoch)
             if (newKey === null) {
               // Only a principal the log no longer lets write has lost these writes; anyone else
-              // waits for a member to seal the new key to it. Decide on the log's current authority
-              // (the push runs before this sync's authority pull)
-              if (!authorityRefreshed) {
-                authorityRefreshed = true
-                await session.refreshAuthority()
-              }
+              // waits for a member to seal the new key to it
               if (session.outside?.removed === true || session.authorityView !== null && !session.mayWriteIn(domain)) {
                 for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {

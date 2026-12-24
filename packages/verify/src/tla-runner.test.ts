@@ -20,6 +20,7 @@ import {
   runTlaTraceValidation,
   TraceRecorder,
 } from './tla.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 
 const source = `---- MODULE Counter ----
 EXTENDS Naturals
@@ -118,7 +119,7 @@ describe('TLA+ verifier evidence', () => {
     const recorder = new TraceRecorder('counter-schedule/v1', { x: 0 })
     recorder.record('Pause', {}, { x: 0 })
     const trace = await putTraceNode(cas, recorder.build(), 'private')
-    const key = { group: 'default', epoch: 0, epochKey: new Uint8Array(32).fill(7) }
+    const epochKey = new Uint8Array(32).fill(7), key = { group: 'default', epoch: epochKeyCommitment(epochKey), epochKey }
     const inputs = await derivationInputs([
       { name: 'spec', ref: spec.ref },
       { name: 'trace', ref: trace.ref, private: key },

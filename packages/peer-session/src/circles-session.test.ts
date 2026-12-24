@@ -5,6 +5,7 @@ import { admitAs } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, sealGroupLockbox, type LogPrincipalIdentity } from './log-session.js'
 import { circlesLeftWithoutKeeper, isSealedCell } from './circles.js'
+import { epochNo, newestNo, keyNo } from './log-testing.js'
 
 /** Keeps what it is given and answers with the words it asks for. */
 const ROWS = `
@@ -124,16 +125,16 @@ describe('circles on a page', () => {
     // Nothing more is sealed under the key Ben has: Cem's device makes the next one, with nobody else there
     await add(cem, id, 'later', 7)
     const { registers } = cem.session.authority!.latest()
-    expect([registers.staleGroups.has(id), registers.groups.get(id)!.currentEpoch]).toEqual([false, 2])
-    expect((await cell(cem, 'later') as { epoch: number }).epoch).toBe(2)
-    expect(ben.session.getGroupKey(id, 2)).toBeNull()
+    expect([registers.staleGroups.has(id), newestNo(registers, id)]).toEqual([false, 2])
+    expect((await cell(cem, 'later') as { epoch: string }).epoch).toBe(epochNo(cem.session, id, 2))
+    expect(keyNo(ben.session, id, 2)).toBeNull()
   })
 
   it('whoever removes a member makes the new key of the circles both were in, and of no other', async () => {
     const both = await owner.startCircle({ members: [ids.ben.publicKeyHex] }), alone = await owner.startCircle()
     await owner.removeDevice(ids.ben.publicKeyHex)
     const { registers } = owner.session.authority!.latest()
-    expect([both, alone].map(id => registers.groups.get(id)!.currentEpoch)).toEqual([2, 1])
+    expect([both, alone].map(id => newestNo(registers, id))).toEqual([2, 1])
     expect(registers.staleGroups.size).toBe(0)
   })
 
@@ -149,15 +150,19 @@ describe('circles on a page', () => {
     expect(await read(ben, 'x')).toEqual({ ok: true, value: 9 })
   })
 
-  it('offline nothing is sealed under a key somebody left with', async () => {
+  it('offline, too, nothing is sealed under a key somebody left with: whoever stays makes the next one there', async () => {
     const id = await ben.startCircle({ members: [ids.cem.publicKeyHex] })
     await settle(cem)
     await cem.changeCircle(id, { gone: [ids.cem.publicKeyHex] })
-    // Ben has heard of it and cannot reach the log to say what comes next
+    // Ben has heard of it, and no service answers him from then on
     refusing = true
     await ben.sync().catch(() => undefined)
-    expect(ben.session.authority!.latest().registers.staleGroups.has(id)).toBe(true)
-    await expect(ben.sealFor(id, 1, at('x'))).rejects.toThrow(/CIRCLE_KEY_DUE/)
+    await ben.sealFor(id, 1, at('x'))
+    const { registers } = ben.session.authority!.latest()
+    expect([registers.staleGroups.has(id), newestNo(registers, id), ben.ownChanges().at(-1)!.state]).toEqual([false, 2, 'here'])
+    refusing = false
+    await settle(ben, cem, owner)
+    expect([newestNo(owner.session, id), keyNo(cem.session, id, 2)]).toEqual([2, null])
   })
 
   it('a member opens the page on a second store with nobody else there', async () => {
@@ -174,7 +179,7 @@ describe('circles on a page', () => {
     const id = await ben.startCircle({ members: [ids.cem.publicKeyHex] })
     await settle(owner)
     const key = ben.session.getGroupKey(id)!
-    const box = await sealGroupLockbox({ logId: genesis.logId, group: id, epoch: key.epoch, epochKey: key.key, recipientHex: ids.owner.id, recipientWrapPublicKey: hexToBytes(owner.session.authority!.latest().registers.wrapKeys.get(ids.owner.id)!) })
+    const box = await sealGroupLockbox({ logId: genesis.logId, group: id, epochKey: key.key, recipientHex: ids.owner.id, recipientWrapPublicKey: hexToBytes(owner.session.authority!.latest().registers.wrapKeys.get(ids.owner.id)!) })
     await expect(owner.session.storeLockboxes([box])).rejects.toThrow(/LOCKBOX_UNAUTHORIZED/)
   })
 })

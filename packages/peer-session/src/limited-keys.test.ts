@@ -1,4 +1,5 @@
 /** Keys and jobs that work for a person, on a page whose content is encrypted. */
+import { epochNo, newestNo } from './log-testing.js'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -26,7 +27,7 @@ async function page(held: ReadonlySet<string> = new Set()) {
   const open = async (identity: LogPrincipalIdentity) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     all.push(app)
-    if (identity === owner) app.session.setGroupKey(TEAM, 1, key)
+    if (identity === owner) app.session.setGroupKey(TEAM, key)
     await app.sync()
     return app
   }
@@ -73,7 +74,7 @@ describe('a key that works for a person', () => {
     await p.sync(p.boss, ann)
     await p.sync(p.boss, ann)
     await write(ann, 'notes', 'unseen')
-    expect([epochOf(ann), app.session.getGroupKey(TEAM, epochOf(ann))]).toEqual([2, null])
+    expect([epochOf(ann), app.session.getGroupKey(TEAM, epochOf(ann))]).toEqual([epochNo(ann.session, TEAM, 2), null])
     await p.close()
   }, 120_000)
 
@@ -81,9 +82,9 @@ describe('a key that works for a person', () => {
     const p = await page()
     const app = await p.signIn(ANN, { grants: [{ role: 'reader', target: 'page' }], page: 'choir.example' })
     expect([app.isMember(), app.can('read'), app.can('write'), app.holdsGroup(TEAM)]).toEqual([true, true, false, true])
-    expect([app.session.getGroupKey(TEAM, 1), app.session.authority!.latest().registers.seats.has(`acct:${ANN}`)]).toEqual([null, false])
+    expect([app.session.getGroupKey(TEAM, epochNo(app.session, TEAM, 1)), app.session.authority!.latest().registers.seats.has(`acct:${ANN}`)]).toEqual([null, false])
     await p.sync(p.boss, app)
-    expect(app.session.getGroupKey(TEAM, 1)).not.toBe(null)
+    expect(app.session.getGroupKey(TEAM, epochNo(app.session, TEAM, 1))).not.toBe(null)
     await p.close()
   }, 120_000)
 
@@ -100,7 +101,7 @@ describe('a key that works for a person', () => {
     expect(await reads()).toBe(true)
     await p.boss.sync()
     await p.boss.removePerson(ANN)
-    expect([p.boss.members().some(m => m.principalHex === agent.id), epochOf(p.boss)]).toEqual([false, 2])
+    expect([p.boss.members().some(m => m.principalHex === agent.id), newestNo(p.boss.session, TEAM)]).toEqual([false, 2])
     await p.close()
   }, 120_000)
 })

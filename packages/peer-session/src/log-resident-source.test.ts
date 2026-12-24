@@ -72,7 +72,7 @@ async function page(sealed = false) {
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     cleanup.push(() => app.close())
-    if (sealed) app.session.setGroupKey(group, 1, key)
+    if (sealed) app.session.setGroupKey(group, key)
     await app.sync()
     return app
   }

@@ -223,7 +223,7 @@ describe('the votes of one key', () => {
   })
 
   it('seals a vote for the readers of a private domain before it signs', async () => {
-    const given: Uint8Array[] = [], sealing = { group: id(7), epoch: 3, nonce: new Uint8Array(24) }
+    const given: Uint8Array[] = [], sealing = { group: id(7), epoch: id(3), nonce: new Uint8Array(24) }
     const votes = await start(new Log(), new MemoryBytesStore(), { create: true, host: { heldFrom: () => [], give: ({ entry }) => { given.push(entry); return Promise.resolve() }, seal: contents => Promise.resolve({ ...sealing, ciphertext: contents.map(b => b ^ 1) }) } })
     const { id: vote } = (await votes.vote(() => place('secret topic')))!
     const sent = decodeSentEntry(given[0]!), own = entryId(sent.head, sent.root)

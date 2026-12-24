@@ -76,7 +76,7 @@ describe('circles in the log', () => {
   const ids = (...keys: LogPrincipalIdentity[]) => keys.map(pid).sort()
   const id = circleId(pid(ben), RANDOM), target = `keys:${id}`
   const circle = (l: Partial<CircleAssertion>, circle = id): AuthorityAssertion => ({ relation: 'circle', circle, ...lists(l) })
-  const epoch = (n: number, group = id): AuthorityAssertion => ({ relation: 'group_epoch', group, epoch: n, keyCommitment: 'a'.repeat(64), pseudonyms: [] })
+  const epoch = (n: number, group = id): AuthorityAssertion => ({ relation: 'group_epoch', group, epoch: n.toString(16).padStart(64, 'a'), pseudonyms: [] })
 
   /** A page with an owner, an administrator, and the writers Ben and Cem. Ben started a circle and is alone in it. */
   class Page {
@@ -95,7 +95,9 @@ describe('circles in the log', () => {
     /** 'ok', or the code and reason of the refusal. */
     try(by: LogPrincipalIdentity, ...assertions: AuthorityAssertion[]): string {
       this.time += 1
-      const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions })
+      // As a session does: who starts a key says whose leaving they know of
+      const said = assertions.map(a => { const left = a.relation === 'group_epoch' ? this.regs.groups.get(a.group)?.left : ''; return left ? { ...a, left } as AuthorityAssertion : a })
+      const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions: said })
       const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time)
       if (!result.ok) return `${result.code}: ${result.reason}`
       this.regs = result.registers
@@ -126,7 +128,7 @@ describe('circles in the log', () => {
       expect(capsOf(p.state, deviceSubjectOf(governs.publicKeyHex), target, p.time)).toEqual([])
       expect(p.try(governs, circle({ keepers: ids(governs) }))).toMatch(/UNAUTHORIZED.*only its members/)
       expect(p.try(governs, epoch(2))).toMatch(/UNAUTHORIZED/)
-      expect(p.try(governs, { relation: 'group_pseudonyms', group: id, epoch: 1, pseudonyms: ['b'.repeat(64)] })).toMatch(/UNAUTHORIZED/)
+      expect(p.try(governs, { relation: 'group_pseudonyms', group: id, epoch: 'a1'.padStart(64, 'a'), pseudonyms: ['b'.repeat(64)] })).toMatch(/UNAUTHORIZED/)
       // Nothing is granted on a circle's key, nor cut off or asked there
       expect(p.try(governs, { relation: 'grant', subject: deviceSubjectOf(governs.publicKeyHex), role: 'reader', target })).toMatch(/MALFORMED/)
       expect(p.try(governs, { relation: 'target_policy', target, inherit: true })).toMatch(/MALFORMED/)

@@ -30,7 +30,7 @@ export const hash = (step: StepName): Uint8Array => Uint8Array.from(step.hash.ma
 export const usual = (...on: readonly (readonly [Person, number])[]): SignerList => signerList('rules', USUAL_LIST, Object.fromEntries(on.map(([p, weight]) => [p.id, { weight, until: NO_END, since: 0 }]))) as SignerList
 export function logSigners(lists: readonly (readonly [string, SignerList])[], log = LOG): LogSigners {
   const into = new Map<string, SignerList>()
-  const signers = firstSigners({ devices: { [phone.id]: 0, [laptop.id]: 0 }, proofs: { [passkey.id]: 'passkey', [code.id]: 'code' }, helpers: null, by: service.id, waitMs: USUAL_WAIT_MS, need: null, handed: {} }, lists, { lists: into })
+  const signers = firstSigners({ devices: { [phone.id]: 0, [laptop.id]: 0 }, proofs: { [passkey.id]: 'passkey', [code.id]: 'code' }, helpers: null, by: [service.id], waitMs: USUAL_WAIT_MS, need: null, handed: {} }, lists, { lists: into })
   return { log: bytesToHex(log), signers, lists: into, before: new Map() }
 }
 export interface StepSaid { readonly asks?: Person; readonly says?: readonly Person[]; readonly kinds?: ShownStep['kinds']; readonly word?: SignersWord; readonly about?: Uint8Array; readonly log?: Uint8Array; readonly domain?: string; readonly at?: number }

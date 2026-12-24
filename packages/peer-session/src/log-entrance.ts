@@ -15,7 +15,7 @@ import { isGenesisOf } from './genesis-parts.js'
 import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.js'
 import type { NewSeatSecret } from './seat-secrets.js'
 import type { SaidWithRows } from './seats-between-logs.js'
-import type { AuthorityFactResult, DomainLogGenesis, GivenEntry, ShownWithKeys } from './log-session-types.js'
+import type { DomainLogGenesis, GivenEntry, SelfAdmitted, ShownWithKeys, SubmitRefusal } from './log-session-types.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 
 /** How a device not yet a member joins a log. */
@@ -62,6 +62,7 @@ export interface LogEntranceOptions {
 }
 
 const refused = (code: string, reason?: string): Error => Object.assign(new Error(reason === undefined || reason === code ? code : `${code}: ${reason}`), { code })
+const refusal = (res: SubmitRefusal): Error => refused(res.code, 'reason' in res ? res.reason : undefined)
 const OUT_OF_TIME = /\b(?:REQUEST_STALE|FACT_STALE|FACT_FROM_FUTURE)\b/u
 
 export class LogEntrance {
@@ -114,7 +115,7 @@ export class LogEntrance {
       ...(how.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: how.displayName }] : []),
     ]
     let signed!: { readonly given: GivenEntry; readonly id: string }
-    const res = await this.#inTime(() => host.selfAdmit(logId, { join: (signed = this.#entry(identity, assertions, issuedAt(how), said?.shown)).given, ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
+    const res = await this.#inTime(() => host.selfAdmit(logId, { ...(signed = this.#entry(identity, assertions, issuedAt(how), said?.shown)).given, ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
     return { res, signed }
   }
 
@@ -137,7 +138,7 @@ export class LogEntrance {
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean; readonly standing: LogStanding }> {
     const approve = { relation: 'approve_join', principalHex: this.#o.identity.id } as const
     const res = await this.#submit(keyring, () => [approve])
-    if (!res.ok && res.code !== 'AUTHORITY_QUORUM_REQUIRED') throw refused(res.code, res.reason)
+    if (!res.ok && res.code !== 'AUTHORITY_QUORUM_REQUIRED') throw refusal(res)
     if (!res.ok) await this.#endorse(keyring, approve)
     const standing = await this.standing()
     return { applied: !standing.waits, standing }
@@ -211,12 +212,12 @@ export class LogEntrance {
   /** How `author` stands after it, where it does not read the log. */
   async #settle(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<LogStanding | undefined> {
     const res = await this.#submit(author, assertions, notBefore)
-    if (!res.ok) throw refused(res.code, res.reason)
-    return res.standing
+    if (!res.ok) throw refusal(res)
+    return res.standing ?? undefined
   }
 
-  #submit(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<AuthorityFactResult> {
-    return this.#inTime(() => this.#o.host.submitAuthorityEntry(this.#o.logId, this.#entry(author, assertions(this.#hostNow()), notBefore).given))
+  #submit(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<SelfAdmitted | SubmitRefusal> {
+    return this.#inTime(() => this.#o.host.selfAdmit(this.#o.logId, this.#entry(author, assertions(this.#hostNow()), notBefore).given))
   }
 
   #entry(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0, shown?: ShownWithKeys): { readonly given: GivenEntry; readonly id: string } {

@@ -12,7 +12,7 @@ import { keysChanged } from './layered-map.js'
 
 /**
  * One register row: `m` a map entry, `s` a set member, `v` a scalar field, `g` a key group's head
- * (`currentEpoch`, `minWriteEpoch`, `startedMs`), `e` one epoch of a group (its key commitment and pseudonyms,
+ * (`currentEpoch`, `startedMs`, `left`), `e` one epoch of a group (its number and pseudonyms,
  * null when it lists none). `value` undefined: the row is gone.
  */
 export interface RegisterRow {
@@ -20,7 +20,7 @@ export interface RegisterRow {
   readonly field: string
   /** The map key or set member (`m`, `s`), the group (`g`, `e`). */
   readonly key?: string
-  readonly epoch?: number
+  readonly epoch?: string
   readonly value: unknown
 }
 
@@ -51,23 +51,23 @@ const NO_GROUPS: ReadonlyMap<string, GroupEpochRegister> = new Map()
 function groupRows(prev: ReadonlyMap<string, GroupEpochRegister>, next: ReadonlyMap<string, GroupEpochRegister>, out: RegisterRow[]): void {
   for (const [group, g] of next) {
     const p = prev.get(group)
-    if (p === undefined || p.currentEpoch !== g.currentEpoch || p.minWriteEpoch !== g.minWriteEpoch || p.startedMs !== g.startedMs) {
-      out.push({ kind: 'g', field: 'groups', key: group, value: { currentEpoch: g.currentEpoch, minWriteEpoch: g.minWriteEpoch, startedMs: g.startedMs } })
+    if (p === undefined || p.currentEpoch !== g.currentEpoch || p.startedMs !== g.startedMs || p.left !== g.left) {
+      out.push({ kind: 'g', field: 'groups', key: group, value: { currentEpoch: g.currentEpoch, startedMs: g.startedMs, left: g.left } })
     }
-    for (const [epoch, keyCommitment] of g.commitments) {
+    for (const [epoch, number] of g.epochs) {
       const pseudonyms = g.pseudonyms.get(epoch)
       // Pseudonym sets are copied on write: an unchanged epoch shares its set
-      if (p !== undefined && p.commitments.get(epoch) === keyCommitment && p.pseudonyms.get(epoch) === pseudonyms) continue
-      out.push({ kind: 'e', field: 'groups', key: group, epoch, value: { keyCommitment, pseudonyms: pseudonymList(pseudonyms) } })
+      if (p !== undefined && p.epochs.get(epoch) === number && p.pseudonyms.get(epoch) === pseudonyms) continue
+      out.push({ kind: 'e', field: 'groups', key: group, epoch, value: { number, pseudonyms: pseudonymList(pseudonyms) } })
     }
-    for (const epoch of p?.commitments.keys() ?? []) {
-      if (!g.commitments.has(epoch)) out.push({ kind: 'e', field: 'groups', key: group, epoch, value: undefined })
+    for (const epoch of p?.epochs.keys() ?? []) {
+      if (!g.epochs.has(epoch)) out.push({ kind: 'e', field: 'groups', key: group, epoch, value: undefined })
     }
   }
   for (const [group, p] of prev) {
     if (next.has(group)) continue
     out.push({ kind: 'g', field: 'groups', key: group, value: undefined })
-    for (const epoch of p.commitments.keys()) out.push({ kind: 'e', field: 'groups', key: group, epoch, value: undefined })
+    for (const epoch of p.epochs.keys()) out.push({ kind: 'e', field: 'groups', key: group, epoch, value: undefined })
   }
 }
 
@@ -120,7 +120,7 @@ export function registerRowAt(path: string, value: unknown): RegisterRow {
       if (parts.length === 2) return { kind, field: 'groups', key: parts[1]!, value }
       break
     case 'e':
-      if (parts.length === 3 && /^[0-9]+$/u.test(parts[2]!)) return { kind, field: 'groups', key: parts[1]!, epoch: Number(parts[2]), value }
+      if (parts.length === 3 && /^[0-9a-f]{64}$/u.test(parts[2]!)) return { kind, field: 'groups', key: parts[1]!, epoch: parts[2]!, value }
       break
     case 'm':
     case 's':
@@ -137,7 +137,7 @@ export function registersFromRows(rows: Iterable<RegisterRow>): AuthorityRegiste
   const group = (name: string): GroupEpochRegister => {
     let g = groups.get(name)
     if (g === undefined) {
-      g = { currentEpoch: 0, minWriteEpoch: 1, startedMs: 0, commitments: new Map(), pseudonyms: new Map() }
+      g = { currentEpoch: '', startedMs: 0, left: '', epochs: new Map(), pseudonyms: new Map() }
       groups.set(name, g)
     }
     return g
@@ -151,10 +151,10 @@ export function registersFromRows(rows: Iterable<RegisterRow>): AuthorityRegiste
         break
       case 'g': {
         const g = group(row.key!)
-        const head = row.value as { currentEpoch: number; minWriteEpoch: number; startedMs: number }
+        const head = row.value as { currentEpoch: string; startedMs: number; left: string }
         g.currentEpoch = head.currentEpoch
-        g.minWriteEpoch = head.minWriteEpoch
         g.startedMs = head.startedMs
+        g.left = head.left
         break
       }
       case 'e':
@@ -174,11 +174,12 @@ export function registersFromRows(rows: Iterable<RegisterRow>): AuthorityRegiste
       }
     }
   }
-  // Each group's epochs in ascending order, as the registers hold them
-  for (const row of epochs.sort((x, y) => x.epoch! - y.epoch!)) {
-    const e = row.value as { keyCommitment: string; pseudonyms: readonly string[] | null }
+  // Each group's epochs in their order, as the registers hold them
+  const epochOf = (row: RegisterRow) => row.value as { number: number; pseudonyms: readonly string[] | null }
+  for (const row of epochs.sort((x, y) => epochOf(x).number - epochOf(y).number)) {
+    const e = epochOf(row)
     const g = group(row.key!)
-    g.commitments.set(row.epoch!, e.keyCommitment)
+    g.epochs.set(row.epoch!, e.number)
     if (e.pseudonyms !== null) g.pseudonyms.set(row.epoch!, new Set(e.pseudonyms))
   }
   record['groups'] = groups

@@ -248,7 +248,7 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
-    app.session.setGroupKey(groupId, 1, key)
+    app.session.setGroupKey(groupId, key)
     await app.sync()
     for (let i = 0; i < 40; i++) await app.write('counter', 'inc', { i })
     await settle(() => app.sync())

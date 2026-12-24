@@ -10,7 +10,7 @@
  * content batches and clock moves run against it directly and over the HTTP wire (`createLogServiceHandler`, `connectLogService`): each answer, each node
  * stored and each root kept must match the model.
  */
-import { written } from '../../peer-session/src/entries.fixture.js'
+import { handIn, written } from '../../peer-session/src/entries.fixture.js'
 import { expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
@@ -120,11 +120,11 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   const genesis = await createLog(api, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
   const limits = { windowMs: s.windowMs, perKey: s.perKey, perAccount: s.perAccount, perDomain: s.perDomain }
-  const opened = await api.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.ms,
+  const opened = await handIn(api, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.ms,
     assertions: [
       { relation: 'grant', subject: s.who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' },
       { relation: 'domain_guest_limits', domain: 'app', limits },
-    ] }))
+    ] }) })
   expect(opened.ok, JSON.stringify(opened)).toBe(true)
 
   const keys: LogPrincipalIdentity[] = GUEST_ACCOUNTS.map(() => createLogIdentity())

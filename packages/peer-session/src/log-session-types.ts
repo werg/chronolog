@@ -31,7 +31,7 @@ import type {
   GroupLockbox,
 } from './log-session-identity.js'
 import type { FamilyRefusal, GroupEpochSpec } from './log-session-genesis.js'
-import type { LogServiceApi } from './log-service-runtime.js'
+import type { LogReader, LogServiceApi } from './log-service-runtime.js'
 import type { IdlePrefetchBudget } from './idle-prefetch.js'
 import type { TopicAffinityOptions } from './log-topic-affinity.js'
 
@@ -324,7 +324,8 @@ export interface BootResponse {
   readonly genesis: DomainLogGenesis
   /** The service's clock when it answered, so a device with a wrong clock signs requests it accepts. */
   readonly nowMs: number
-  readonly groupEpochs: Readonly<Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }>>
+  /** The current epoch of each key group. */
+  readonly groupEpochs: Readonly<Record<string, string>>
   readonly lockboxes: readonly GroupLockbox[]
   /**
    * Heavy builtins the hosting service expects this log's page to use (`chronolog:sqlite`,
@@ -347,15 +348,52 @@ export interface ContentUnavailable {
   readonly reason: string
 }
 
+/** An entry handed to a service. `lockboxes`: of the epochs that an entry of the authority starts or lists. They are kept with it, and it is taken only with all of them. */
+export interface SubmittedEntry extends GivenEntry {
+  readonly lockboxes?: readonly GroupLockbox[]
+}
+
+export interface SubmitEntriesParams {
+  readonly domain: string
+  readonly items: readonly SubmittedEntry[]
+  /** Small public content that they name, stored with them. */
+  readonly content?: PutContentRequest
+  /** Of the authority: what the log has past these cursors is answered along with the last one taken (`page`). */
+  readonly after?: { readonly entries: string; readonly votes: string } & LogReader
+}
+
+/** Why a service did not take an entry. */
+export type SubmitRefusal = Extract<SubmitEntryResult, { readonly ok: false }>
+/** Why the authority has none of a change. */
+export type AuthorityRefusal =
+  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'PRINCIPAL_SUSPENDED' | 'LOCKBOX_REJECTED' | 'BEFORE_GENESIS'; readonly reason: string }
+  | ContentUnavailable
+  | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
+  /** By a key that is not on the page, whose clock is behind (`LogService.selfAdmit`): it dates the entry by `nowMs` and sends it again. */
+  | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }
+
+/** What a device from outside gets for its change (`LogService.selfAdmit`). */
+export interface SelfAdmitted {
+  readonly ok: true
+  readonly entry: EntryReceipt
+  readonly lockboxes: readonly GroupLockbox[]
+  readonly genesis: DomainLogGenesis | null
+  readonly standing: LogStanding | null
+}
+
+/** `deduplicated`: the log says it already, in another entry, and this one was not stored. */
 export type SubmitEntryResult =
-  | { readonly ok: true; readonly entry: EntryReceipt }
+  | { readonly ok: true; readonly entry: EntryReceipt; readonly page?: PullAfterResponse; readonly deduplicated?: true }
+  | AuthorityRefusal
   | {
       readonly ok: false
       readonly code: 'EPOCH_ROTATION_REQUIRED'
       readonly group: string
-      readonly minWriteEpoch: number
-      readonly receivedEpoch: number
+      readonly currentEpoch: string
+      readonly epoch: string
     }
+  /** Sealed under an epoch that the service has not heard of (yet). */
+  | { readonly ok: false; readonly code: 'EPOCH_UNKNOWN'; readonly reason: string }
   | {
       readonly ok: false
       readonly code: 'INGRESS_RATE_LIMITED'
@@ -380,7 +418,7 @@ export type SubmitEntryResult =
    * (`epochReaderExpired`): the author's session keeps it queued, starts the next epoch and sends it
    * again under the new key.
    */
-  | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: number; readonly reason: string }
+  | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: string; readonly reason: string }
 
 /** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
 export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
@@ -471,33 +509,54 @@ export interface OpenLogParams {
 }
 
 /** One entry of a joint write (`LogService.submitTogether`), of any domain, `authority` too. */
-export interface JointEntry extends GivenEntry {
+export interface JointEntry extends SubmittedEntry {
   readonly domain: string
-  /** Lockboxes of the epochs an entry of the authority starts or lists. */
-  readonly lockboxes?: readonly GroupLockbox[]
 }
 
 /** The receipts of all entries of a joint write, in order; or which one was refused and why, and nothing is stored. */
 export type SubmitTogetherResult =
   | { readonly ok: true; readonly entries: readonly EntryReceipt[] }
-  | { readonly ok: false; readonly index: number; readonly refusal: Extract<SubmitEntryResult | AuthorityFactResult, { readonly ok: false }> }
+  | { readonly ok: false; readonly index: number; readonly refusal: SubmitRefusal }
 
 /** The key of an epoch a `group_epoch` assertion starts, with this member's pseudonym seed of it (`LogSession.submitAuthority`'s `epochKeys`). */
 export interface StartingEpochKey {
   readonly group: string
-  readonly epoch: number
   readonly key: Uint8Array
   readonly pseudonymSeed?: Uint8Array
 }
 
+/**
+ * What became of a change of the authority (`LogSession.submitAuthority`). `sent`: a service has it. Without that only this device does, and those linked
+ * to it: it goes on by itself (`LogSession.ownChanges`).
+ */
 export type AuthorityFactResult =
-  /** `standing`: how the author stands now, where it has no right to read the log (`LogService.standing`). */
-  | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean; readonly standing?: LogStanding }
-  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'PRINCIPAL_SUSPENDED' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'BEFORE_GENESIS'; readonly reason: string }
-  | ContentUnavailable
-  | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
-  /** By a key that is not on the page, whose clock is behind: it dates the fact by `nowMs` and sends it again. */
-  | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }
+  | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly sent: boolean; readonly deduplicated?: true }
+  | AuthorityRefusal
+
+/** A change of the authority made on this device that is not in force for everybody yet, or never will be (`LogSession.ownChanges`). */
+export interface OwnChange {
+  readonly id: string
+  readonly atMs: number
+  readonly says: readonly AuthorityAssertion[]
+  /**
+   * - `here`: this device has it, and who is linked to it. No service does;
+   * - `sent`: a service has it, and those who sign for the log haven't closed its time yet;
+   * - `late`: they closed it without this one. It is about to be written again;
+   * - `refused`: it has no effect, and isn't written again (`refusal`), until its person has seen that (`LogSession.dismissChange`).
+   */
+  readonly state: 'here' | 'sent' | 'late' | 'refused'
+  readonly refusal?: { readonly code: string; readonly reason?: string }
+}
+
+/** A change made here that came too late. `says`: what is to be said again; the keys of `groups` came with it. `moot`: nothing is, and why its person should hear. */
+export interface LateChange {
+  readonly id: string
+  readonly says: readonly AuthorityAssertion[]
+  readonly groups: readonly string[]
+  /** What it showed of other logs (docs/SHOWN.md): it goes along. */
+  readonly shown?: ShownWithKeys
+  readonly moot?: { readonly code: string; readonly reason?: string }
+}
 
 /**
  * What `LogSession.bindTopic` did: the `bind` fact it submitted, or for an upgrade of a bound topic
@@ -970,7 +1029,7 @@ export interface SessionForkResult {
   readonly engine: DomainFoldEngine
   readonly childLogId?: string
   readonly childGenesis?: DomainLogGenesis
-  readonly inheritedGroupKeys?: ReadonlyMap<string, ReadonlyMap<number, Uint8Array>>
+  readonly inheritedGroupKeys?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>
   /** This member's pseudonym seeds for the inherited epochs, by `${group}@${epoch}` (pass to `setGroupKey`). */
   readonly inheritedPseudonymSeeds?: ReadonlyMap<string, Uint8Array>
   readonly cleanForkResult?: CleanForkReconstructionResult

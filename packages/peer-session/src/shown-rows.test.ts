@@ -29,7 +29,7 @@ async function page(topic: string, sealed: boolean, both = false) {
   const device = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0 })
     open.push(app)
-    if (sealed) app.session.setGroupKey(TEAM, 1, key)
+    if (sealed) app.session.setGroupKey(TEAM, key)
     await app.sync()
     return app
   }
@@ -95,7 +95,7 @@ it.each([['the service, which can\'t read', false], ['the service and the owner,
   const shown = await shows(shop, [PRICE]), second = await here.device(reader)
   const write = async (key: string, change: (keys: readonly unknown[]) => unknown) => {
     const entry = written(here.owner, { logId: here.log, domain: 'app', at: Date.now(), commands: [{ topic: 'payments', command: 'pay', input: { key } }], shown: shown.rows })
-    const [sent] = await here.host.submitEntries(here.log, { domain: 'app', items: [await sealed({ ...entry, keys: [...entry.keys, ...shown.keys] }, here.owner, { group: TEAM, epoch: 1, key: here.key, inside: change(shown.keys) as readonly WholeKey[] })] })
+    const [sent] = await here.host.submitEntries(here.log, { domain: 'app', items: [await sealed({ ...entry, keys: [...entry.keys, ...shown.keys] }, here.owner, { group: TEAM, key: here.key, inside: change(shown.keys) as readonly WholeKey[] })] })
     // The service sees nothing wrong with any of them
     expect(sent).toMatchObject({ ok: true })
   }

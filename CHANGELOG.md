@@ -83,6 +83,27 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 
 ### Outer shell
 
+- **The rights of a page change without its service, too.** Breaking. A change of the authority (a removal, a role, a device let in, a program bound, a keyring) is kept on the device like any write, takes effect there and on the devices linked to it at once, and goes to the service when that answers. Until now it was refused while the service gave no answer.
+  - *Nobody is told that a removal holds before it does.* The calls answer with `sent`, `ownChanges()` lists each change with its state (`here`, `sent`, `late`, `refused`), and `status.ownChanges` counts them. A change that came too late is written again with a new date, a removal with a new key. If somebody changed the same thing since, the newer change stays and the old one is listed as `refused` until `dismissChange(id)`.
+  - *An invitation is shown once the service has it:* `createInvite` waits for that and takes a `signal` to give up.
+  - *A removed device is told by those linked to it,* by the entry that removed it and nothing else.
+  - *Signers go on without the service* once it has been silent for 30 s, and ask it again before each vote. One request that fails now and then changes nothing.
+- **A group's key is named by itself.** Breaking: the bytes of sealed entries, lockboxes, signals and the statements `group_epoch` and `group_pseudonyms` differ. An epoch was a number that the device counted up; two devices that removed somebody at once took the same one, and the second removal was refused. Now an epoch's name is the commitment to its key (32 bytes), the newest is the one whose entry stands last in the log's order, and both keys count. A `group_epoch` says which departures its author knew (`left`); if one is missing, the next device that may starts another key at once.
+- **A keyring signs that it wants to be one here.** The log shows it (`LogMember.keyringOwner.agreed`), so that Home knows a page that was linked to it from one that only names its key. `enrollKeyring(keyring, { insteadOf })` puts one in the place of another in one entry.
+- **More than one may count the days** that a change of who signs waits for. Breaking: `signers.by` is a list, and at least half of those named have to say that the days are over: one named, that one; two, either; three, two. Nobody named: nobody counts, and one key alone waits for ever.
+- **Two devices can show a short number to compare,** `@chronolog/peer-session/short-number`: four digits that are the same on both only if nobody in between changed what they told each other. One guess stays one: after a mismatch, or two exchanges in a row that broke off, it asks for a link or a picture code.
+- **What an app has to change:**
+  - `submitEntry`, `submitAuthorityEntry` (service): `submitEntries(logId, { domain, items: [{ entry, keys, lockboxes? }], content?, after? })`, the authority's entries included. An entry the service has already is `ok` like the first time.
+  - `selfAdmit(logId, entry, options)`: `selfAdmit(logId, { entry, keys, lockboxes? })`.
+  - `setGroupKey(group, epoch, key, seed?)`: `setGroupKey(group, key, seed?)`.
+  - `getGroupKey(group, epoch)`, `fetchLockbox`, `lockboxPresence`, `missingKeys`, `owedKeys`, `writesAwaitingKeys`, `onPeerKeys`: an epoch is the string `epochKeyCommitment(key)`, no number. Of `fetchLockbox`, `null` asks for the newest.
+  - `groupEpoch(group, key, epoch, pseudonyms)`: `groupEpoch(group, key, pseudonyms)`.
+  - `encryptEpochPayload(key, epoch, …)`: `encryptEpochPayload(key, plaintext, aad, nonce?, options?)`; `decryptEpochPayload(key, { nonce, ciphertext }, aad)`.
+  - `inheritedGroupKeys` of a copy: a map from the epoch's name to its key.
+  - `minWriteEpoch` and `isEpochKey` are gone: a write goes under the newest key.
+  - `signers.by` in a genesis and in a change of who signs: a list of key ids. `null` is `[]`, one id is `[id]`.
+  - `submitAuthority` answers with `sent`, `enrollKeyring` with `sent`. Where `sent` is false, say so: no other device can rely on it yet.
+  - An app that shows members reads `status.ownChanges` and marks what isn't in force for everybody yet.
 - **Nobody can pass off a write as another's by copying its request's name.** Breaking. Since 04a64a22a, in no release, `tx.opId` was the name an author gave their request. Several standard programs took the same id for proof that this very write had staged something, and what was staged stayed in the state. So whoever could write could read the name, use it themselves and have it applied again: move `main` or `production`, publish a package, write files or rows. Ids made from it could be made to collide.
   - *`tx.opId` is computed by the fold,* for each command: from its author, the log and domain, their request, and all the entry asks for (docs/ENTRY_FORMAT.md §3). Somebody else's is different, and so is the same author's for something else. A write signed again keeps it, so a late one keeps the names of what it made. Nothing is stored for it.
   - *A program sends commands to other topics with its answer* (`applies`), and nothing of them is left in the state. The target says whom it takes commands from, and `tx.from` tells it who sent them. See docs/PARALLEL_FOLDS.md, "Derived applies".
@@ -189,7 +210,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 - **The rights of a private page are for its readers only.** Breaking. Members, names, roles and helpers of a log without a public domain were given to anybody who asked for them. Now only its readers get them, from the service as well as from other devices, and a stranger gets the same refusal for everything. A log with one public domain still shows its rights to everybody. See `docs/AUTHORITY_MODEL.md`, chapter 11.
   - *First join, then read:* `new LogEntrance({ host, logId, identity }).join(how, seat)` brings the genesis and the keys, and `LogApplicationSession.open({ genesis, lockboxes, … })` opens the log with them. Recovery and a helper's answer are calls of `LogEntrance` too, so a helper needs no session.
   - *`standing`* tells a key what the log says about it: whether it reads, waits, was removed, and what lets it in. `app.status.standing` has it while the device isn't on the log. It replaces `getGroupEpochInfo`.
-  - *An answer says how its author stands:* `selfAdmit`, and `submitAuthorityEntry` for somebody who doesn't read the log, bring `standing` along. And a device asks for no box of keys that the answer to its opening didn't have. Joining by helpers or by a code takes 13 and 14 requests, and an open app joins with 5 instead of 9.
+  - *An answer says how its author stands:* `selfAdmit` brings `standing` along. And a device asks for no box of keys that the answer to its opening didn't have. Joining by helpers or by a code takes 13 and 14 requests, and an open app joins with 5 instead of 9.
   - *A device that was removed* gets the entries up to its removal, so its person hears which writes are not in the log.
   - *Gone from the wire:* `getGroupEpochInfo`, `hasCasNode`, unsigned `fetchLockbox`. `genesisOf` takes a reader. A host in the same process uses `heldGenesis(logId)`.
 

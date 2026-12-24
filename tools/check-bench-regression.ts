@@ -361,7 +361,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const admin = await open()
-  admin.session.setGroupKey(group, 1, key)
+  admin.session.setGroupKey(group, key)
   await admin.sync()
   const wrapKeyHex = bytesToHex(createLogIdentity().wrapPublicKey)
   const device = (i: number): string => {
@@ -382,7 +382,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   const deliver = take()
   await admin.close()
   const again = await open()
-  again.session.setGroupKey(group, 1, key)
+  again.session.setGroupKey(group, key)
   await again.sync()
   const fresh = take()
   // The removal's rotation seals to every remaining member

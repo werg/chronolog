@@ -66,7 +66,6 @@ assert.equal(host.canReadLabel(privateGroupId), false)
 const aliceBox = await sealGroupLockbox({
   logId: genesis.logId,
   group: privateGroupId,
-  epoch: 1,
   epochKey: epoch1Key,
   recipientHex: alice.id,
   recipientWrapPublicKey: alice.wrapPublicKey,
@@ -74,7 +73,6 @@ const aliceBox = await sealGroupLockbox({
 const bobBox = await sealGroupLockbox({
   logId: genesis.logId,
   group: privateGroupId,
-  epoch: 1,
   epochKey: epoch1Key,
   recipientHex: bob.id,
   recipientWrapPublicKey: bob.wrapPublicKey,
@@ -96,7 +94,7 @@ const aliceSession = new LogSession({
     { domain: 'private', topic: 'notes', programHash: notesProgram.hash, initialState: [] },
   ],
 })
-await aliceSession.setGroupKey(privateGroupId, 1, epoch1Key)
+await aliceSession.setGroupKey(privateGroupId, epoch1Key)
 await aliceSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'hello world' }, authorTimeMs: Date.now() })
 await aliceSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'classified-note' }, authorTimeMs: Date.now() })
 await aliceSession.syncWithHost()

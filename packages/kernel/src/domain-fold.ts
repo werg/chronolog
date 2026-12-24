@@ -594,7 +594,7 @@ export interface PendingStep {
 /** A private group's epoch key (`key-missing`). */
 export interface FoldInterruptionKey {
   readonly group: string
-  readonly epoch: number
+  readonly epoch: string
 }
 
 /** What stopped a domain's fold before a fact (as `LogSession.interruptedFolds` reports it). */
@@ -679,7 +679,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     for (const h of [...missing, ...trees, ...nodes]) if (!HEX64.test(h)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${h}`)
     if (init.derivation !== undefined && !HEX64.test(init.derivation)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${init.derivation}`)
     if ((init.reason === 'derivation-pending') !== (init.derivation !== undefined)) throw new Error('FOLD_INTERRUPTION_DERIVATION_MISMATCH')
-    if (init.key !== undefined && (init.reason !== 'key-missing' || typeof init.key.group !== 'string' || !Number.isSafeInteger(init.key.epoch))) throw new Error('FOLD_INTERRUPTION_KEY_MISMATCH')
+    if (init.key !== undefined && (init.reason !== 'key-missing' || typeof init.key.group !== 'string' || !HEX64.test(init.key.epoch))) throw new Error('FOLD_INTERRUPTION_KEY_MISMATCH')
     const what = init.reason === 'missing-content'
       ? `waiting for content ${missing.length > 0 ? missing.join(', ') : '(unnamed)'}`
       : init.reason === 'derivation-pending' ? `waiting for a claim of derivation ${init.derivation}`
