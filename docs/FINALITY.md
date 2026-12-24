@@ -141,8 +141,8 @@ a program's final state: an effect, a payment, a merge. So a neighbour who types
 where nobody waits.
 
 The request names a time, the entry's date, and goes to linked devices and to the log's service, which tells the signers it reaches in its
-notice. Of an entry that hides its date it says only that it lies before now. It only makes things faster. If it gets lost, the entry is final after `intervalMs` at most, and nobody hears back what became of it. Only whoever orders a domain by batches may hold an entry that the authority's voters
-never hear of, so it asks them again, each time after twice as long.
+notice. Of an entry that hides its date it says only that it lies before now. It only makes things faster: the signers vote without it too, `intervalMs` later at most, if they have the entry. Whoever asked and
+still waits asks again by itself, each time after twice as long, up to every ten minutes. That matters above all to whoever orders a domain by batches: they may hold an entry that the authority's signers never hear of.
 
 A signer closes that time also where it holds nothing dated then. So a device learns within a second that a write of its own can't count any more,
 also where nobody else writes ([the wait](#late-writes-keep-their-order)).
@@ -153,7 +153,8 @@ A busy domain then has at most as many votes as if each of its entries had come 
 and then once more each `intervalMs`, so whoever only asks and writes nothing at most doubles how often the signers vote.
 
 Where somebody in a domain waits without a pause for minutes, the votes for that domain come further apart, up to two seconds after five minutes (`askedPause`), and as fast as before once nobody
-has asked for `intervalMs`. Other domains don't notice.
+has asked for `intervalMs`. Other domains don't notice. While one person types without a pause, each of three signers stores 3.8 MB of votes an hour if nobody waits (measured), and
+about 14 MB if somebody waits all the time (worked out from the size of a vote, 3.7 kB, and two seconds between them).
 
 #### Deadlines
 

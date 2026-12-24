@@ -2,7 +2,7 @@
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { utf8 } from '@chronolog/canonical'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { decodePeerFactMessage, encodePeerFactMessage } from './log-peer-facts.js'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, notaryPolicy, signHostRequest, type LogPrincipalIdentity } from './index.js'
 
@@ -69,6 +69,27 @@ it('nothing depends on it: one that got lost leaves the entry to the next vote',
   const id = await p.write()
   await p.run(INTERVAL + QUIET)
   expect(await p.isFinal(id)).toBe(true)
+}, 120_000)
+
+it('whoever still waits asks again by itself, each time after twice as long, and stops once it is closed', async () => {
+  const p = await page(), id = await p.write(), at = p.dateOf(id)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  const asks: number[] = [], from = p.clock.t
+  onTestFinished(p.apps.one.session.onAsk((_, through, own) => { if (own) { expect(through).toBe(at); asks.push(p.clock.t - from) } }))
+  p.apps.one.session.askClosing('app', id)
+  const pass = async (ms: number) => { for (let i = 0; i < ms; i += 1_000) { p.clock.t += 1_000; await vi.advanceTimersByTimeAsync(1_000) } }
+  await pass(150_000)
+  expect(asks.map(ms => Math.round(ms / 10_000))).toEqual([0, 2, 6, 14])
+  vi.useRealTimers()
+  await p.run(1_000, false)
+  expect(await p.isFinal(id)).toBe(true)
+  const before = asks.length
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  p.clock.t += 600_000
+  await p.apps.one.session.syncWithHost()
+  await pass(5_000)
+  expect(asks).toHaveLength(before)
 }, 120_000)
 
 it('only who may write there can ask, for a time that is open and has come: anything else is dropped without a word', async () => {

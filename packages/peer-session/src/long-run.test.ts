@@ -22,7 +22,7 @@ export default {
   reduce(state, tx, ctx) {
     const rows = state ?? [];
     if (tx.intent === 'until') return { ok: true, state: [...rows, { what: ctx.deadline(tx.payload) }] };
-    if (tx.intent === 'use' && !ctx.before(rows.at(-1).what)) return { ok: false, code: 'TOO_LATE' };
+    if (tx.intent === 'use' && !ctx.before(rows[0].what)) return { ok: false, code: 'TOO_LATE' };
     if (tx.payload?.until <= tx.authorTimestampMs) return { ok: false, code: 'TOO_LATE' };
     if (tx.intent !== 'run') return { ok: true, state: [...rows, row(tx)] };
     const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['echo', String(rows.length), String(tx.payload)], intentId: tx.opId, timeMs: tx.clockMs }, context: null });

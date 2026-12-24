@@ -557,11 +557,16 @@ describe('batches and the authority', () => {
     // Once for one time, and again where nobody answered
     for (let i = 0; i < 3; i++) { clock.t += 1; await q.publishBatches() }
     expect([accepted(q), asked]).toEqual([['first'], [[AUTHORITY_DOMAIN, x.said.head.at]]])
-    const again = q.nextVoteDueAt()!
-    expect(again - clock.t).toBeLessThanOrEqual(2 * SLACK + 1)
-    clock.t = again
+    clock.t += 2 * SLACK + 1
+    for (let i = 0; i < 2; i++) await q.publishBatches()
+    expect(asked).toHaveLength(2)
+    // The next time after twice as long
+    clock.t += 2 * SLACK + 1
     await q.publishBatches()
-    expect([asked.length, q.nextVoteDueAt()! - clock.t]).toEqual([2, 4 * SLACK + 2])
+    expect(asked).toHaveLength(2)
+    clock.t += 2 * SLACK + 1
+    await q.publishBatches()
+    expect(asked).toHaveLength(3)
     // The voters never saw the entry
     clock.t += SLACK + 10
     await a.publishVotes()

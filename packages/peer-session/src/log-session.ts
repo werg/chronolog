@@ -665,6 +665,8 @@ const FAR_CLOCK_MS = 5_000
 /** Entries remembered that somebody waits for. */
 /** How long after a deadline a device waits for the voters to close it, before it asks them. */
 const DEADLINE_PATIENCE_MS = 2_000
+/** What nobody has closed yet a device asks for again at least this often. */
+const ASK_AGAIN_MAX_MS = 600_000
 const MAX_ASKED = 256
 /** The longest a timer can wait. */
 const MAX_TIMER_MS = 2 ** 31 - 1
@@ -6539,7 +6541,7 @@ export class LogSession {
     return this.#requested(async () => {
       const first = await this.#syncWithHostOnce(afterBoot === this.#at.lastBoot ? afterBoot : undefined)
       for (const domain of this.#ownUndecided.keys()) this.#tellDeadlines(domain)
-      this.#lookAtDeadlines()
+      this.#lookAtAsks()
       // Steps left pending past `deferUnclaimedMs` run here now
       await this.#resolveDuePending()
       // What the fold ran for others, attested and sent in the same sync
@@ -9926,8 +9928,8 @@ export class LogSession {
     this.#askBudget.came(domain)
   }
 
-  /** The times that somebody waits for to be closed (`askClosing`), by domain, and when this device heard it. `sent`: one of its own, and the service has it. */
-  readonly #asks = new Map<string, { readonly throughMs: number; readonly heardMs: number; readonly own: boolean; sent: boolean }[]>()
+  /** The times that somebody waits for to be closed (`askClosing`), by domain, and when this device heard it. */
+  readonly #asks = new Map<string, { readonly throughMs: number; readonly heardMs: number; readonly own: boolean }[]>()
   /** Those that a vote may still answer. Later each is asked anew by whoever still waits. */
   #asksOf(domain: string) {
     const lastsMs = 2 * this.#patience(domain)
@@ -10099,7 +10101,7 @@ export class LogSession {
 
   /**
    * Somebody here waits for the entry `factId` to be final: those who vote are asked to close its date soon, however busy the domain is (`onAsk`). That only
-   * makes it faster. An ask that is lost, or one too many, leaves the entry to their next vote, `intervalMs` later at most.
+   * makes it faster. An ask that is lost, or one too many, leaves the entry to their next vote, and is said again (`#askThrough`).
    */
   askClosing(domain: string, factId: string): void {
     const known = domain === AUTHORITY_DOMAIN ? this.#authorityView?.entries().get(factId) : this.#entries.known.get(domain)?.get(factId)
@@ -10113,17 +10115,31 @@ export class LogSession {
   /** Entries this device waits for that the service doesn't have yet, by copy: it asks as soon as they are there. */
   readonly #asksWaiting = new Map<string, string>()
 
-  /** Ask all who vote on `domain` to close `at` soon, the date of the entry `factId` or a deadline, whether they have anything of that date or not. */
+  /** By domain, the latest time this device asked for that nobody has closed yet, and when it asks for it again. `sent`: the service has it. */
+  readonly #unanswered = new Map<string, { readonly throughMs: number; readonly waitMs: number; readonly againMs: number; sent: boolean }>()
+
+  /**
+   * Ask all who vote on `domain` to close `at` soon, the date of the entry `factId` or a deadline, whether they have anything of that date or not. As long as nobody
+   * does this device asks again by itself, each time after twice as long: they may never have heard of it.
+   */
   #askThrough(domain: string, factId: string | null, at: number, service = true): void {
-    const mine = () => this.#asksOf(domain).find(a => a.own && (a.throughMs === at || (a.throughMs > at && a.throughMs <= this.#now())))
-    // Of one that hides its date the others hear only that it lies before now
-    const hidden = factId !== null && domain !== AUTHORITY_DOMAIN && this.#copiesOf(domain, [factId]).some(copy => this.#entries.row(domain, copy)?.at === 0)
-    if (mine() === undefined) this.heardAsk(domain, hidden ? Math.max(at, this.#now()) : at, this.identity.id)
-    const ask = mine()
+    const now = this.#now()
+    let ask = this.#unanswered.get(domain)
+    const before = ask !== undefined && (ask.throughMs === at || (ask.throughMs > at && ask.throughMs <= now)) ? ask : undefined
+    if (before === undefined || now >= before.againMs) {
+      // Of one that hides its date the others hear only that it lies before now
+      const hidden = factId !== null && domain !== AUTHORITY_DOMAIN && this.#copiesOf(domain, [factId]).some(copy => this.#entries.row(domain, copy)?.at === 0)
+      const throughMs = before?.throughMs ?? (hidden ? Math.max(at, now) : at)
+      if (!this.heardAsk(domain, throughMs, this.identity.id)) return
+      const waitMs = before === undefined ? 2 * this.#patience(domain) + 1 : Math.min(2 * before.waitMs, ASK_AGAIN_MAX_MS)
+      this.#unanswered.set(domain, ask = { throughMs, waitMs, againMs: now + waitMs, sent: false })
+      this.#wakeForAsks(ask.againMs)
+    }
     if (ask === undefined || ask.sent || !service || this.host === null || !this.#online) return
-    ask.sent = true
+    const asked = ask
+    asked.sent = true
     // One the service didn't hear is said again when this device next looks
-    void this.#askHost(domain, [ask.throughMs]).catch(() => { ask.sent = false })
+    void this.#askHost(domain, [asked.throughMs]).catch(() => { asked.sent = false })
   }
 
   /** Tell the service which times are to be closed: those that have come soon, the others once they have. */
@@ -10163,29 +10179,36 @@ export class LogSession {
 
   /** By domain, the last deadline this device asked for once it had passed. */
   readonly #deadlinesAsked = new Map<string, number>()
-  #deadlineTimer: ReturnType<typeof setTimeout> | null = null
   /**
-   * Where a deadline has passed and nobody closed the domain past it in the seconds after, this device asks for it: the voters may not have heard of it, or can't read the
-   * domain. Otherwise it looks again after the next one.
+   * Ask again for what nobody has closed yet. Where a deadline has passed and nobody closed the domain past it in the seconds after, this device asks for it too: the voters
+   * may not have heard of it, or can't read the domain. Then it looks again after the next one.
    */
-  #lookAtDeadlines(): void {
-    let next = Number.POSITIVE_INFINITY
-    const now = this.#now()
+  #lookAtAsks(): void {
+    const now = this.#now(), final = (domain: string) => this.#decisions.get(domain)?.finalThroughMs ?? Number.NEGATIVE_INFINITY
+    for (const [domain, { throughMs, againMs }] of this.#unanswered) {
+      if (throughMs <= final(domain) || this.#byTopic(domain)) this.#unanswered.delete(domain)
+      else if (againMs <= now) this.#askThrough(domain, null, throughMs)
+      else this.#wakeForAsks(againMs)
+    }
     for (const domain of this.#domainSpecs.keys()) {
       const times = this.#engines.get(domain)?.ahead.deadlines ?? []
       if (times.length === 0 || this.#settlement(domain) === null || this.#byTopic(domain)) continue
       const passed = times.findLast(t => t + DEADLINE_PATIENCE_MS <= now), coming = times.find(t => t + DEADLINE_PATIENCE_MS > now)
-      if (coming !== undefined) next = Math.min(next, coming)
-      if (passed === undefined || passed <= Math.max(this.#deadlinesAsked.get(domain) ?? Number.NEGATIVE_INFINITY, this.#decisions.get(domain)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) continue
+      // Not all who have the page open at the same moment
+      if (coming !== undefined) this.#wakeForAsks(coming + DEADLINE_PATIENCE_MS, DEADLINE_PATIENCE_MS * Math.random())
+      if (passed === undefined || passed <= Math.max(this.#deadlinesAsked.get(domain) ?? Number.NEGATIVE_INFINITY, final(domain))) continue
       this.#deadlinesAsked.set(domain, passed)
       this.#askThrough(domain, null, passed)
     }
-    if (this.#deadlineTimer !== null) clearTimeout(this.#deadlineTimer)
-    this.#deadlineTimer = null
-    if (!Number.isFinite(next) || this.#closing !== null) return
-    // Not all who have the page open at the same moment
-    this.#deadlineTimer = setTimeout(() => { this.#deadlineTimer = null; if (this.#closing === null) this.#lookAtDeadlines() }, Math.min(MAX_TIMER_MS, next + DEADLINE_PATIENCE_MS * (1 + Math.random()) - now))
-    ;(this.#deadlineTimer as { unref?: () => void }).unref?.()
+  }
+  #askTimer: { readonly at: number; readonly timer: ReturnType<typeof setTimeout> } | null = null
+  /** Look at `at`, or a moment later. */
+  #wakeForAsks(at: number, laterMs = 0): void {
+    if (this.#closing !== null || (this.#askTimer !== null && this.#askTimer.at <= at)) return
+    if (this.#askTimer !== null) clearTimeout(this.#askTimer.timer)
+    const timer = setTimeout(() => { this.#askTimer = null; if (this.#closing === null) this.#lookAtAsks() }, Math.min(MAX_TIMER_MS, Math.max(0, at + laterMs - this.#now())))
+    ;(timer as { unref?: () => void }).unref?.()
+    this.#askTimer = { at, timer }
   }
 
   /** `askClosing` for the newest entry of `topic` that isn't final yet: who acts on a program's final state waits for that one. */
@@ -10208,24 +10231,26 @@ export class LogSession {
   /**
    * `by` waits until `throughMs` is closed, or somebody the service has checked (null). Counts only for who may write in the domain, so often
    * (`AskBudget`), and for no later time than an entry could have now. The authority also for who only reads: whoever orders a domain waits for it.
-   * Whoever asks hears nothing back.
+   * Whoever asks hears nothing back. Returns whether it counts.
    */
-  heardAsk(domain: string, throughMs: number, by: PrincipalId | null): void {
-    if (this.#closing !== null || (domain !== AUTHORITY_DOMAIN && !this.#domainSpecs.has(domain))) return
+  heardAsk(domain: string, throughMs: number, by: PrincipalId | null): boolean {
+    if (this.#closing !== null || (domain !== AUTHORITY_DOMAIN && !this.#domainSpecs.has(domain))) return false
     const policy = this.#settlement(domain), now = this.#now(), own = by === this.identity.id
-    if (policy === null || throughMs > now + policy.maxFutureSkewMs) return
+    if (policy === null || throughMs > now + policy.maxFutureSkewMs) return false
     const asks = this.#asksOf(domain)
     this.#asks.set(domain, asks)
-    if (asks.some(a => (a.own || !own) && (a.throughMs === throughMs || (a.throughMs > throughMs && a.throughMs <= now)))) return
+    if (asks.some(a => (a.own || !own) && (a.throughMs === throughMs || (a.throughMs > throughMs && a.throughMs <= now)))) return false
     if (by !== null) {
       const registers = this.#authorityView?.latest().registers
-      if (registers === undefined || !(this.#authorityView!.can(by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', this.logId, now) || (domainLabel(this.#domainSpecs.get(domain)) === 'public' && opensWrites(registers)))) return
-      if (!this.#askBudget.take(domain, registers.accountOf(by) ?? by, policy.intervalMs, now)) return
+      if (registers === undefined || !(this.#authorityView!.can(by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', this.logId, now) || (domainLabel(this.#domainSpecs.get(domain)) === 'public' && opensWrites(registers)))) return false
+      // The others count what this device asks, and it votes on its own as often as it likes
+      if (!own && !this.#askBudget.take(domain, registers.accountOf(by) ?? by, policy.intervalMs, now)) return false
     }
     if (asks.length >= MAX_ASKED) asks.shift()
-    asks.push({ throughMs, heardMs: now, own, sent: false })
+    asks.push({ throughMs, heardMs: now, own })
     this.#rushes.set(domain, rushed(this.#rushes.get(domain), now, policy))
     for (const listener of this.#askListeners) listener(domain, throughMs, own)
+    return true
   }
 
   /**
@@ -13145,7 +13170,6 @@ export class LogSession {
       sameBindings: (domain, a, b) => this.#sameBindings(domain, a, b),
       resolveRegistry: (name, position) => this.#resolveRegistry(name, position),
       settlement: domain => this.#settlement(domain),
-      patience: domain => this.#patience(domain),
       pageTurns: () => this.#pageTurns(),
       writingNow: domain => this.#writingNow(domain),
       seatIn: policy => this.#seatIn(policy),

@@ -27,8 +27,6 @@ import { MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequencerMessage
 /** How long a device holds a new group key before it proposes to write a domain's state under it, and how long it waits after the first time in vain. */
 const STATE_KEY_SETTLE_MS = 60_000
 const STATE_KEY_RETRY_MAX_MS = 3_600_000
-/** Whoever orders asks the voters of the authority again at least this often, while an entry waits for them. */
-const ASK_AGAIN_MAX_MS = 600_000
 
 /** An entry of the authority that domains are closed past. `votesOnly`: because others vote from there on, and nothing else. */
 export interface PageTurn { readonly id: string; readonly t: number; readonly votesOnly: boolean }
@@ -74,7 +72,6 @@ export interface LogSessionOrderingAccess {
   sameBindings(domain: string, a: number, b: number): boolean
   readonly resolveRegistry: ResolveRegistry
   settlement(domain: string): ResolvedSettlement | null
-  patience(domain: string): number
   pageTurns(): readonly PageTurn[]
   writingNow(domain: string): readonly { readonly at: number }[]
   /** This device's place among a policy's members, and whether it certifies a domain blindly or alone. */
@@ -255,8 +252,9 @@ export class SessionOrdering {
     if (authorityMs < Math.max(0, view.startsAtMs)) return null
     // Those dated after a lane's end are for the next one, once this one ends
     const due = namingMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
-    if (waits !== undefined) this.#askAuthority(domain, this.#changeBefore(waits, reached))
-    else if (due.length === 0 && ready.length > 0 && ready[0]!.t > reached && ready[0]!.t <= this.#s.now()) this.#askAuthority(domain, ready[0]!)
+    // The voters of the authority may not know that an entry waits here: they may never hear of one that only this device has
+    const asks = waits !== undefined ? this.#changeBefore(waits, reached) : due.length === 0 && ready.length > 0 && ready[0]!.t > reached && ready[0]!.t <= this.#s.now() ? ready[0]! : null
+    if (asks !== null) this.#s.askThrough(AUTHORITY_DOMAIN, asks.id, asks.t)
     const atMs = due.length > 0 ? namingMs : latestMs
     if (due.length > 0 && authorityMs < atMs && this.#heldUntil(domain, chain.height + 1, due.map(f => f.entry), policy.windowMs, atMs, authorityMs) !== null) return null
     const returns = due.length === 0 ? due : this.#givenBack(domain, due)
@@ -275,23 +273,11 @@ export class SessionOrdering {
     return { height: chain.height + 1, prev: chain.head, atMs, authorityMs, ids }
   }
 
-  /** By domain, the entry whose date the authority isn't final near enough to for a batch, and when its voters are asked again. */
-  readonly #authorityAsked = new Map<string, { readonly t: number; readonly waitMs: number; readonly againMs: number }>()
-
   /** The latest change of the authority past `reached` that an entry which waits for one may wait for. */
   #changeBefore(waits: { readonly id: string; readonly t: number }, reached: number): { readonly id: string; readonly t: number } {
     let last: { readonly id: string; readonly t: number } | null = null
     for (const { id, head: { at } } of this.#s.authorityView!.entries().values()) if (at! > reached && at! <= waits.t && (last === null || at! > last.t)) last = { id, t: at! }
     return last ?? waits
-  }
-
-  /** The voters of the authority may not know that an entry waits here. They are asked for its date, and again if they don't answer, each time after twice as long. */
-  #askAuthority(domain: string, { id, t }: { readonly id: string; readonly t: number }): void {
-    const now = this.#s.now(), before = this.#authorityAsked.get(domain), again = before?.t === t
-    if (again && now < before.againMs) return
-    const waitMs = again ? Math.min(2 * before.waitMs, ASK_AGAIN_MAX_MS) : 2 * this.#s.patience(AUTHORITY_DOMAIN) + 1
-    this.#authorityAsked.set(domain, { t, waitMs, againMs: now + waitMs })
-    this.#s.askThrough(AUTHORITY_DOMAIN, id, t)
   }
 
   /** When this device first saw that it orders `domain` under a step, by both. */
@@ -679,7 +665,7 @@ export class SessionOrdering {
     const closes = Number.isFinite(last) && last >= chain.floorMs ? last + policy.windowMs + 1 : Number.POSITIVE_INFINITY
     const ceiling = this.#s.authorityFinal(this.#s.decisions.get(AUTHORITY_DOMAIN) ?? null)
     const shows = Number.isFinite(ceiling) && this.#owesState(domain, policy, chain, Math.max(chain.authorityMs, Math.min(ceiling, this.#s.now()))) ? chain.atMs + policy.quietMs : Number.POSITIVE_INFINITY
-    const asks = this.#authorityAsked.get(domain)?.againMs ?? 0, due = Math.min(closes, shows, asks > this.#s.now() ? asks : Number.POSITIVE_INFINITY)
+    const due = Math.min(closes, shows)
     return Number.isFinite(due) ? Math.max(earliest, due) : null
   }
 }
