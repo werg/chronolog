@@ -666,7 +666,7 @@ function bindContent(params: Omit<BindTopicParams, 'domain' | 'topic'>): readonl
   return contentResourceHashes([params.module, params.imports ?? {}, params.config ?? null, params.initialState ?? null])
 }
 
-/** How long the links wait for a change that a service is being asked about. */
+/** How long the links wait at most for a change that a service is being asked about. */
 const LINKS_WAIT_MS = 3_000
 
 /** A change made here that this device has nothing more to do with. */
@@ -4979,7 +4979,8 @@ export class LogSession {
         await this.#refold([AUTHORITY_DOMAIN])
         if (!asks) return { ok: true, entry: receiptOf(row), factId: id, sent: false }
         // An answer that takes long is waited for, but the links get it meanwhile
-        const letOut = setTimeout(() => this.#letOut(id), LINKS_WAIT_MS)
+        // Before it is late: then it would have to be said again first
+        const letOut = setTimeout(() => this.#letOut(id), Math.min(LINKS_WAIT_MS, (this.#authoritySlack() ?? Number.POSITIVE_INFINITY) / 2))
         let answer: SubmitEntryResult | null
         try { answer = await this.#handInChange(this.#entries.row(AUTHORITY_DOMAIN, id)!) } catch (err) {
           if (this.closed) throw err
@@ -5091,9 +5092,12 @@ export class LogSession {
     return rejected
   }
 
+  /** How long after an entry of the authority those who sign it leave its time open. */
+  #authoritySlack(): number | undefined { return this.#settlement(AUTHORITY_DOMAIN)?.slackMs ?? this.#sequencePolicy(AUTHORITY_DOMAIN)?.windowMs }
+
   /** Whether the time a change was made at may be closed for those who sign the authority. */
   #isPast(row: KeptEntry): boolean {
-    const slackMs = this.#settlement(AUTHORITY_DOMAIN)?.slackMs ?? this.#sequencePolicy(AUTHORITY_DOMAIN)?.windowMs
+    const slackMs = this.#authoritySlack()
     return slackMs !== undefined && row.at + slackMs <= this.#hostNow()
   }
 

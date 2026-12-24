@@ -87,6 +87,7 @@ import {
   type GroupLockbox,
   type LogPrincipalIdentity,
   type LogServiceApi,
+  type AuthorityFactResult,
   type SubmitAuthorityOptions,
   type SettledCommand,
   type FoldedCommand,
@@ -3803,7 +3804,7 @@ export class LogApplicationSession {
       if (at === undefined) throw Object.assign(new Error('SESSION_NOT_SYNCED'), { code: 'SESSION_NOT_SYNCED' })
       return at.registers
     },
-    submitAs: (author, assertions) => this.session.submitAuthorityAs(author, assertions),
+    submitAs: (author, assertions) => this.#submitAs(author, assertions),
   }
 
   /** Who signs for the log now: its last step, the owner's devices and proofs, and the lists of who signs what. */
@@ -3921,7 +3922,16 @@ export class LogApplicationSession {
     }
     // Linked members take their keys over the link, after the fact that commits them
     if (options.lockboxes !== undefined) this.#mesh?.pushLockboxes(options.lockboxes)
+    // The service gave no answer: a sync hands it in like a write, and says it again to the links if it took too long meanwhile
+    if (!res.sent) this.#kick(0)
     this.#emitStatus()
+    return res
+  }
+
+  /** The same by another key this device holds. */
+  async #submitAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
+    const res = await this.session.submitAuthorityAs(author, assertions)
+    if (res.ok && !res.sent) this.#kick(0)
     return res
   }
 
@@ -4723,7 +4733,7 @@ export class LogApplicationSession {
     }
     const onLog = this.session.authority?.latest().registers.wrapKeys.get(principalHex)
     if (onLog === undefined) {
-      const res = await this.session.submitAuthorityAs(keyring, [{ relation: 'wrap_key', wrapKeyHex: mine }])
+      const res = await this.#submitAs(keyring, [{ relation: 'wrap_key', wrapKeyHex: mine }])
       if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
       repaired = !created
     } else if (onLog !== mine) {
