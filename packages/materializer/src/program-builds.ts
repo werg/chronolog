@@ -62,16 +62,16 @@ export interface ProgramBuildClaim {
 }
 
 /** A Wasm continuation program (`compileWasmContinuation`): mains, jobs and side modules alike. */
-// v2: the program a key names is stored as `chronolog-wasm-continuation-program/v2` (its entries table its own blob)
-export const WASM_CONTINUATION_BUILD_FORMAT = 'chronolog-build/wasm-continuation/v2' as const
+// v3: the program a key names is stored as `chronolog-wasm-continuation-program/v3`
+export const WASM_CONTINUATION_BUILD_FORMAT = 'chronolog-build/wasm-continuation/v3' as const
 
 /** The key of the continuation program `compileWasmContinuation(source, options)` gives, for the source with hash `sourceHash`. */
 export function continuationBuildKey(sourceHash: string, options: WasmContinuationCompileOptions): string {
-  const { maxMemoryBytes, stackMemoryBytes, maxCounterBytes, allowWasi, side, polls, optimize, residency } = resolveContinuationCompileOptions(options)
+  const { maxMemoryBytes, stackMemoryBytes, maxCounterBytes, allowWasi, side, polls, residency } = resolveContinuationCompileOptions(options)
   return buildKey({
     format: WASM_CONTINUATION_BUILD_FORMAT, source: sourceHash,
     // A resident build (docs/LAZY_MEMORY.md, B) is another program: its transform names it.
-    profile: { transform: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, polls, optimize, allowWasi, side },
+    profile: { transform: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, compiler: WASM_CONTINUATION_COMPILER, polls, allowWasi, side },
     limits: { maxMemoryBytes, stackMemoryBytes, maxCounterBytes },
   })
 }
@@ -234,6 +234,6 @@ export function isContinuationBuildOf(program: WasmContinuationProgram, sourceHa
   return program.sourceHash === sourceHash && program.format === (o.residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM) &&
     program.maxMemoryBytes === o.maxMemoryBytes && program.stackMemoryBytes === o.stackMemoryBytes &&
     program.maxCounterBytes === o.maxCounterBytes && program.profile?.compiler === WASM_CONTINUATION_COMPILER &&
-    program.profile.polls === o.polls && program.profile.optimize === o.optimize &&
-    bytesToHex(sha256Sync(program.bytes)) === program.moduleHash
+    program.profile.polls === o.polls &&
+    bytesToHex(sha256Sync(program.bytes)) === program.moduleHash && bytesToHex(sha256Sync(program.prepared)) === program.preparedHash
 }

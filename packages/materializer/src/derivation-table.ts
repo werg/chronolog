@@ -24,10 +24,10 @@ export {
 export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export { readWasiProcV3Descriptor, wasiProcV3Needs, wasiProcV3Packages } from './wasi-proc-v3.js'
 export type { MissingContent } from './derivation-job.js'
-export { clearWarmContinuationInstances, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
+export { clearWarmContinuationInstances, continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
-import { WASM_MERKLE_CHECKPOINT_FORMAT, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
+import { continuationProgramRest, WASM_MERKLE_CHECKPOINT_FORMAT, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
@@ -990,12 +990,11 @@ export class DerivationTable implements DeriveHost {
         if (progNode !== null) {
           if (progNode.bytes[0] === 0x7b) {
             try {
-              const parsed = JSON.parse(new TextDecoder().decode(progNode.bytes)) as { format?: unknown; entriesRef?: unknown }
-              if (parsed.format === 'chronolog-wasm-continuation-program/v2' && typeof parsed.entriesRef === 'string' && CAS_REF.test(parsed.entriesRef)) {
-                const entriesHash = parseCasRef(parsed.entriesRef)
+              const rest = continuationProgramRest(progNode.bytes)
+              if (rest !== undefined) {
                 const [streamed] = await Promise.all([
                   warmWasiContinuationProgramFromStream(cas, d.program, fetchBlob, readPart).catch(() => null),
-                  unheld([entriesHash]).then(wantEntries => wantEntries.length > 0 ? fetch(wantEntries) : undefined),
+                  unheld(rest).then(wanted => wanted.length > 0 ? fetch(wanted) : undefined),
                 ])
                 if (streamed !== null) {
                   const sb = this.#options.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void }

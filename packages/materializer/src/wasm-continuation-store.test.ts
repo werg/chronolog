@@ -74,13 +74,13 @@ describe('a stored continuation program', () => {
     expect(builds.made).toEqual([])
   })
 
-  it('refuses a manifest whose entries blob is not its table, or that does not link it, and compiles instead', async () => {
+  it('refuses a manifest whose blobs are not its own, or that does not link them, and compiles instead', async () => {
     const compiled = await compileWasmContinuation(SOURCE, COMPILE)
     const cas = store()
     const ref = await putWasmContinuationProgram(cas, compiled, 'public')
     const node = (await cas.get(parseCasRef(ref), 'public'))!
     const manifest = JSON.parse(text(node.bytes)) as Record<string, JsonValue>
-    const moduleHash = parseCasRef(manifest.moduleRef as string)
+    const moduleHash = parseCasRef(manifest.moduleRef as string), prepared = parseCasRef(manifest.preparedRef as string)
     const blob = async (s: string) => (await putBlobDag(cas, bytes(s), 'public')).hash
     const entries = compiled.entries as unknown as JsonValue
     const forged = async (entriesHash: string, links: readonly string[]) =>
@@ -89,15 +89,16 @@ describe('a stored continuation program', () => {
     const extra = await blob(canonicalJson([{ name: '_start', params: [], results: [], extra: 1 }]))
     const wrongType = await blob(canonicalJson([{ name: '_start', params: ['v128'], results: [] }]))
     const good = await blob(canonicalJson(entries))
-    for (const bad of [await forged(pretty, [moduleHash, pretty]), await forged(extra, [moduleHash, extra]),
-      await forged(wrongType, [moduleHash, wrongType]), await forged(good, [moduleHash])]) {
+    const otherSource = casRef(await cas.put(bytes(canonicalJson({ ...manifest, preparedRef: casRef(good) })), [moduleHash, good], 'public'))
+    for (const bad of [await forged(pretty, [moduleHash, prepared, pretty]), await forged(extra, [moduleHash, prepared, extra]),
+      await forged(wrongType, [moduleHash, prepared, wrongType]), await forged(good, [moduleHash, prepared]), await forged(good, [moduleHash, good]), otherSource]) {
       const builds = buildsGiving(bad)
       const taken = await buildContinuationProgram({ cas, partition: 'public', source: SOURCE, compile: COMPILE, builds })
       expect(taken.compiled).toBe(true)
       expect(taken.programRef).toBe(ref)
     }
     // The same table, canonical and linked, is taken
-    const taken = await buildContinuationProgram({ cas, partition: 'public', source: SOURCE, compile: COMPILE, builds: buildsGiving(await forged(good, [moduleHash, good])) })
+    const taken = await buildContinuationProgram({ cas, partition: 'public', source: SOURCE, compile: COMPILE, builds: buildsGiving(await forged(good, [moduleHash, prepared, good])) })
     expect(taken.compiled).toBe(false)
   })
 

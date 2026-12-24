@@ -28,7 +28,7 @@ async function finish(program: WasmContinuationProgram, allowance: number) {
     const outcome = await runWasmContinuationQuantum(program, {
       entry: 'run', args: [9], fuelPolicy: 'lifetime', maxFuel: 100_000, quantumFuel: allowance,
     }, checkpoint)
-    expect(outcome.quantumFuelUsed).toBeLessThanOrEqual(allowance + program.maxFuelDebit - 1)
+    expect(outcome.quantumFuelUsed).toBeLessThanOrEqual(allowance + 63)
     if (outcome.status === 'returned') return { outcome, pauses }
     checkpoint = outcome.checkpoint
     pauses++
@@ -41,8 +41,8 @@ describe('isolated Wasm continuation compiler and codec', () => {
     ['start function', '(module (func $init (unreachable)) (start $init) (func (export "run")))', 'start_function'],
     ['imported memory', '(module (import "env" "memory" (memory 1)) (func (export "run")))', 'import_forbidden:env.memory'],
     ['shared memory', '(module (memory 1 1 shared) (func (export "run")))', 'shared_memory'],
-    ['external reference table', '(module (table 1 externref) (func (export "run")))', 'WASM_CONTINUATION_UNSUPPORTED:reference_table'],
-    ['passive element segment', '(module (table 1 funcref) (func $f) (elem func $f) (func (export "run") (call $f)))', 'WASM_CONTINUATION_UNSUPPORTED:passive_element_segment'],
+    ['external reference table', '(module (table 1 externref) (func (export "run")))', 'WASM_MODULE_REJECTED'],
+    ['passive element segment', '(module (table 1 funcref) (func $f) (elem func $f) (func (export "run") (call $f)))', 'WASM_MODULE_REJECTED'],
   ])('rejects %s before running any guest code', async (_label, wat, error) => {
     await expect(compileWasmContinuation(wasm(wat), { maxMemoryBytes: PAGE })).rejects.toThrow(error)
   })
@@ -62,25 +62,6 @@ describe('isolated Wasm continuation compiler and codec', () => {
     expect(new DataView(fine.outcome.memory.buffer).getInt32(0, true)).toBe(1)
   })
 
-  it('pins compiler settings and restores the caller settings without changing transformed bytes', async () => {
-    const bytes = wasm(LOOP)
-    const expected = await compileWasmContinuation(bytes, { maxMemoryBytes: 2 * PAGE, stackMemoryBytes: PAGE })
-    const previousIgnore = binaryen.getPassArgument('asyncify-ignore-indirect')
-    const previousLevel = binaryen.getOptimizeLevel()
-    const previousDebug = binaryen.getDebugInfo()
-    try {
-      binaryen.setPassArgument('asyncify-ignore-indirect', '1')
-      binaryen.setOptimizeLevel(3)
-      binaryen.setDebugInfo(true)
-      const actual = await compileWasmContinuation(bytes, { maxMemoryBytes: 2 * PAGE, stackMemoryBytes: PAGE })
-      expect(actual).toEqual(expected)
-    } finally {
-      binaryen.setPassArgument('asyncify-ignore-indirect', previousIgnore)
-      binaryen.setOptimizeLevel(previousLevel)
-      binaryen.setDebugInfo(previousDebug)
-    }
-  })
-
   it('ends a program whose calls need more memory for frames than it may have, leaving its checkpoint as it was', async () => {
     const locals = Array.from({ length: 128 }, (_, i) => `(local $v${i} i64)`).join(' ')
     const initialize = Array.from({ length: 128 }, (_, i) =>
@@ -93,7 +74,7 @@ describe('isolated Wasm continuation compiler and codec', () => {
         (if (i32.gt_u (local.get $n) (i32.const 0))
           (then (local.set $child (call $deep (i32.sub (local.get $n) (i32.const 1))))))
         ${result})
-      (func (export "run") (result i64) (call $deep (i32.const 80))))`)
+      (func (export "run") (result i64) (call $deep (i32.const 3000))))`)
     const program = await compileWasmContinuation(bytes, { maxMemoryBytes: PAGE, stackMemoryBytes: PAGE })
     let checkpoint: Uint8Array | undefined
     let failed = false
@@ -101,7 +82,7 @@ describe('isolated Wasm continuation compiler and codec', () => {
       const before = checkpoint?.slice()
       try {
         const outcome = await runWasmContinuationQuantum(program, {
-          entry: 'run', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel: 1,
+          entry: 'run', fuelPolicy: 'lifetime', maxFuel: 10_000_000, quantumFuel: 100_000,
         }, checkpoint)
         expect(outcome.status).toBe('suspended')
         if (outcome.status !== 'suspended') break

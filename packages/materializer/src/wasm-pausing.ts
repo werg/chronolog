@@ -56,6 +56,8 @@ export const pauseReturn = (results: readonly NumericType[]): string => own(`ret
 /** Frames begin here in their memory, and it has at least this many pages. */
 export const PAUSE_FRAMES_BASE = 16
 const FRAME_PAGES = 64, MOST_FRAME_PAGES = 1024
+/** The most bytes of frames of a full stack in any program. */
+export const PAUSE_MOST_FRAME_BYTES = MOST_FRAME_PAGES * 65_536
 /** What functions that do not look at the limit may use of the engine's stack above it, in units of depth. */
 const LEAF_DEPTH = 16
 /** The units of depth that are sure to fit on the engine's stack, but for those. */
@@ -76,14 +78,26 @@ export interface PausingOptions extends Pick<WasmInstrumentationOptions, 'allowW
   readonly pages?: 'checked' | 'proved'
   /** How deep calls may nest, in units of depth, from `WASM_MAX_CALL_DEPTH` (as the canonical program) on: past that the program ends. */
   readonly maxDepth?: number
+  /** In place of `maxDepth`: the most memory that the frames of nested calls may take. It ends at the depth where they might, up to 2^20. */
+  readonly stackBytes?: number
   /** The program of a dynamically linked process. Its libraries are not made here yet. */
   readonly linking?: 'main'
 }
 
-export interface PausingProgram {
+/** What `compilePausing` makes. */
+export interface PausingProgram extends PausingCode {
   readonly bytes: Uint8Array<ArrayBuffer>
   /** The canonical module (`instrumentWasmModule`), whose results and fuel the program has. */
   readonly canonical: Uint8Array
+  /** The source, with what is known of all of it in a section of its own: what `openPausing` reads. */
+  readonly source: Uint8Array<ArrayBuffer>
+  readonly pages: PausingOptions['pages'] | undefined
+}
+
+/** What a host needs beside the program to stop it and go on. It looks at a function when it first meets a frame of it. */
+export interface PausingCode {
+  /** The program's module, a few functions at a time. `openPausing` without `pages` gives one without page checks this way: its frames are the same. */
+  readonly emit: () => Generator<void, Uint8Array<ArrayBuffer>, void>
   /** By exported name: the types of its functions. */
   readonly entries: ReadonlyMap<string, FunctionType>
   /** The globals to keep at a stop, by their index; the counters are the last. */
@@ -180,7 +194,7 @@ interface Source {
   readonly imports: readonly Import[]
   /** Type index of every function, imports first. */
   readonly functions: readonly number[]
-  readonly memory: { readonly min: number; readonly max: number } | null
+  readonly memory: { readonly min: number; readonly max: number }
   readonly table: { readonly min: number; readonly max: number | null } | null
   readonly globals: readonly { readonly type: NumericType; readonly mutable: boolean; readonly init: Uint8Array }[]
   readonly exports: readonly { readonly name: string; readonly kind: number; readonly index: number }[]
@@ -226,7 +240,8 @@ function extend(source: Source): Extended {
     return kind === undefined || types[i.type]!.results.join() !== String(I32) ? [] : [{ index, type: i.type, kind }]
   })
   // Ours return an `i32`
-  const resultTypes = new Map([[I32], ...source.functions.slice(imported).map(t => types[t]!.results)].map(t => [t.join(), t]))
+  const allResults: (readonly NumericType[])[] = [[I32], ...source.functions.slice(imported).map(t => types[t]!.results)]
+  const resultTypes = new Map(allResults.map(t => [t.join(), t] as const))
   const total = imported + defined + (raise < 0 ? 0 : 2) + waiting.length + resultTypes.size, stop = total, signal = total + 1
   const add = (type: number, body: ByteWriter): number => { functions.push(type); return bodies.push(body.end().view()) - 1 }
   let interrupt = -1, raiseAll = -1
@@ -272,7 +287,7 @@ function readSource(bytes: Uint8Array, maxPages: number): Source {
   const types: FunctionType[] = [], imports: Import[] = [], functions: number[] = []
   const globals: { type: NumericType; mutable: boolean; init: Uint8Array }[] = [], exports: { name: string; kind: number; index: number }[] = []
   const elements: { offset: Uint8Array; functions: (number | null)[] }[] = [], bodies: Uint8Array[] = []
-  let memory: Source['memory'] = null, table: Source['table'] = null, data: Uint8Array | null = null
+  let memory: Source['memory'] | null = null, table: Source['table'] = null, data: Uint8Array | null = null
   const limits = (s: WasmReader): { min: number; max: number | null } => { const flags = s.byte(), min = s.u32(); return { min, max: (flags & 1) !== 0 ? s.u32() : null } }
   /** A constant expression with its `end`. */
   const constant = (s: WasmReader, body: Uint8Array): Uint8Array => {
@@ -326,7 +341,7 @@ function readSource(bytes: Uint8Array, maxPages: number): Source {
         }
         case 5: { const { min, max } = limits(s); memory = { min, max: Math.min(max ?? maxPages, maxPages) }; break }
         case 6: { const type = numeric(s.byte()), mutable = s.byte() === 1; globals.push({ type, mutable, init: constant(s, body) }); break }
-        case 7: { const name = s.name(), kind = s.byte(); exports.push({ name, kind, index: s.u32() }); break }
+        case 7: { const name = s.name(), kind = s.byte(); if (name.startsWith(PAUSE_MODULE)) reject('reserved_export'); exports.push({ name, kind, index: s.u32() }); break }
         case 9: {
           const flags = s.u32()
           if (flags > 7) reject('segment_flags')
@@ -349,7 +364,8 @@ function readSource(bytes: Uint8Array, maxPages: number): Source {
       }
     }
   }
-  return { types, imports, functions, memory, table, globals, exports, elements, bodies, data }
+  // One without a memory gets one that nothing of it can reach, so that every program has what a host saves and fills
+  return { types, imports, functions, memory: memory ?? { min: 1, max: 1 }, table, globals, exports, elements, bodies, data }
 }
 
 /** The types of one module: the source's keep their numbers. */
@@ -419,7 +435,7 @@ interface Names {
   readonly absent: number
   readonly signal: number
   readonly limit: number
-  readonly maxDepth: number
+  readonly deepest: number
 }
 
 interface FunctionPlan {
@@ -632,7 +648,7 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
     list.forEach(({ value }, i) => { emit(value, list.length - i); if (i < list.length - 1) w.end() })
     w.end()
   }
-  const memarg = (offset: number): void => { if (names.frames === 0) w.u32(0).u32(offset); else w.u32(0x40).u32(names.frames).u32(offset) }
+  const memarg = (offset: number): void => { w.u32(0x40).u32(names.frames).u32(offset) }
   const placeOf = (v: FrameValue): number => v.local >= 0 ? local(v.local) : slot(v.height, v.type)
   const saveFrame = (): void => {
     const { values, size } = plan.layout
@@ -689,10 +705,10 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   }
 
   /** Ends a program that nests too deep, which the host tells by the depth it leaves. */
-  const tooDeep = (): void => { w.get(depth).i32(plan.weight > HEAVY ? WASM_MAX_CALL_DEPTH : names.maxDepth).op(0x4b, 0x04, 0x40).i32(names.maxDepth + 1).setGlobal(names.depth).op(0x00, 0x0b) }
+  const tooDeep = (): void => { w.get(depth); if (plan.weight > HEAVY) w.i32(WASM_MAX_CALL_DEPTH); else w.global(names.deepest); w.op(0x4b, 0x04, 0x40).global(names.deepest).i32(1).op(0x6a).setGlobal(names.depth).op(0x00, 0x0b) }
   w.get(depth).i32(plan.weight).op(0x6a).set(depth)
-  // One comparison covers both where the function looks at the limit
-  if (resumed || !slices.entry || plan.weight > HEAVY) tooDeep()
+  // One comparison covers both where the function looks at the limit. Frames are never deeper (`unpackFrames`)
+  if (!resumed && (!slices.entry || plan.weight > HEAVY)) tooDeep()
   w.op(0x02).bytes(names.types.block(type.results))
   open = 1
   labels.push(open)
@@ -885,16 +901,13 @@ function resumesWithin({ walk, layout }: FunctionPlan, ordinary: { readonly loca
   return bytes <= WASM_ENGINE_LIMITS.function_size && locals <= WASM_ENGINE_LIMITS.locals && locals * bytes / 3 <= WASM_COMPILE_BUDGET
 }
 
-/** Which functions may stop: those that loop, call through the table, recurse or are long, and those that call one. */
-function findStops(source: Extended, summaries: readonly BodySummary[]): { readonly stops: (index: number) => boolean; readonly heightOf: (index: number) => number } {
-  const imported = source.imports.length
-  /** Units of depth a function that does not stop takes with all it calls. */
-  const heights = new Float64Array(summaries.length)
-  const heightOf = (fn: number): number => fn < imported ? 0 : heights[fn - imported]!
-  const lengths = new Float64Array(summaries.length).fill(-1)
+/** The units of depth that each of the source's functions takes with all it calls, or 0 when it may stop: when it loops, calls through the table, recurses, is long, or calls one that may. */
+function findHeights(source: Extended): number[] {
+  const imported = source.imports.length, summaries = source.bodies.slice(0, source.defined).map(summarizeBody)
+  const heights = new Array<number>(source.defined).fill(0), heightOf = (fn: number): number => fn < imported ? 0 : heights[fn - imported]!
+  const lengths = new Float64Array(source.defined).fill(-1)
   const lengthOf = (fn: number): number => {
     if (fn < imported) return source.waits.has(fn) ? Infinity : 0
-    if (fn >= imported + source.defined) return Infinity
     const known = lengths[fn - imported]!
     if (known >= 0) return known
     const { loops, indirect, calls, instructions } = summaries[fn - imported]!
@@ -902,25 +915,92 @@ function findStops(source: Extended, summaries: readonly BodySummary[]): { reado
     if (loops || indirect) return Infinity
     let length = instructions, height = 0
     for (const callee of calls) { length += lengthOf(callee); height = Math.max(height, heightOf(callee)) }
-    heights[fn - imported] = height += weightOf(source, summaries, fn)
-    return lengths[fn - imported] = length > SHORT || height > LEAF_DEPTH ? Infinity : length
+    height += weightOf(source, fn, summaries[fn - imported]!)
+    if (length > SHORT || height > LEAF_DEPTH) return Infinity
+    heights[fn - imported] = height
+    return lengths[fn - imported] = length
   }
-  return { stops: index => lengthOf(index) === Infinity, heightOf }
+  for (let i = 0; i < source.defined; i++) lengthOf(imported + i)
+  return heights
 }
 
-const weightOf = (source: Extended, summaries: readonly BodySummary[], fn: number): number =>
-  1 + Math.floor((source.types[source.functions[fn]!]!.params.length + summaries[fn - source.imports.length]!.locals + 3) / WASM_LOCALS_PER_DEPTH_UNIT)
+const weightOf = (source: Extended, fn: number, { locals }: BodySummary): number =>
+  1 + Math.floor((source.types[source.functions[fn]!]!.params.length + locals + 3) / WASM_LOCALS_PER_DEPTH_UNIT)
+
+/** The section `openPausing` reads, and the version of what the numbers in frames mean: which functions may stop, and where. */
+const SECTION = 'chronolog.pausing/v1'
+/** What only a look at the whole program tells. */
+interface Whole {
+  readonly heights: readonly number[]
+  /** The most pages of the program's memory. */
+  readonly pages: number
+  readonly maxDepth: number
+  /** Pages of the memory for frames: enough for those of a full stack. */
+  readonly framePages: number
+}
+
+function writeWhole(bytes: Uint8Array, { heights, pages, maxDepth, framePages }: Whole): Uint8Array<ArrayBuffer> {
+  const content = new ByteWriter().name(SECTION).u32(pages).u32(maxDepth).u32(framePages).u32(heights.length)
+  for (const h of heights) content.u32(h)
+  const out = new ByteWriter(bytes.length + content.length + 16).bytes(bytes)
+  section(out, 0, content)
+  return out.view().slice()
+}
+
+function readWhole(bytes: Uint8Array): Whole {
+  const top = new WasmReader(bytes)
+  let last: WasmReader | null = null
+  for (top.pos = 8; !top.done;) {
+    const id = top.byte(), size = top.u32()
+    if (id === 0) {
+      const s = new WasmReader(bytes.subarray(top.pos, top.pos + size))
+      if (s.name() === SECTION) last = s
+    }
+    top.skip(size)
+  }
+  // The source may have brought one of its own. Ours is the last
+  if (last === null) return reject('not_prepared')
+  const s = last, [pages, maxDepth, framePages] = [s.u32(), s.u32(), s.u32()] as const
+  return { pages, maxDepth, framePages, heights: Array.from({ length: s.u32() }, () => s.u32()) }
+}
 
 export function compilePausing(bytes: Uint8Array, options: PausingOptions): PausingProgram {
-  const canonical = instrumentWasmModule(bytes, options)
-  const source = extend(readSource(bytes, Math.floor(options.memoryMaxBytes / 65_536)))
-  const imported = source.imports.length
-  const summaries = source.bodies.map(summarizeBody)
-  const { stops, heightOf } = findStops(source, summaries), maxDepth = options.maxDepth ?? WASM_MAX_CALL_DEPTH
-  if (!Number.isSafeInteger(maxDepth) || maxDepth < WASM_MAX_CALL_DEPTH || maxDepth >= 2 ** 30) reject('max_depth')
+  const canonical = instrumentWasmModule(bytes, options), pages = Math.floor(options.memoryMaxBytes / 65_536)
+  const source = extend(readSource(bytes, pages)), heights = findHeights(source), deepest = options.maxDepth ?? WASM_MAX_CALL_DEPTH
+  if (!Number.isSafeInteger(deepest) || deepest < WASM_MAX_CALL_DEPTH || deepest >= 2 ** 30) reject('max_depth')
+  /** Known once every function is made. */
+  let whole: Whole = { heights, pages, maxDepth: deepest, framePages: 0 }
+  const measured = (framePages: number, widest: number): Whole => {
+    const maxDepth = options.stackBytes === undefined ? deepest : Math.min(2 ** 20, Math.max(WASM_MAX_CALL_DEPTH, Math.floor(options.stackBytes / Math.max(8, widest))))
+    return whole = { ...whole, maxDepth, framePages }
+  }
+  const made = finish(pausingCode(source, { heights, measured }, options.pages, bytes.length).emit())
+  return { ...pausingCode(source, whole, options.pages, bytes.length), bytes: made, pages: options.pages, canonical: canonical.bytes, source: writeWhole(bytes, whole) }
+}
+
+/** The host's half of a program from the `source` that `compilePausing` gave, without compiling it again. */
+export function openPausing(source: Uint8Array, pages?: PausingOptions['pages']): PausingCode {
+  const whole = readWhole(source), read = extend(readSource(source, whole.pages))
+  if (whole.heights.length !== read.defined) reject('not_prepared')
+  return pausingCode(read, whole, pages, source.length)
+}
+
+function finish<T>(steps: Generator<void, T, void>): T {
+  for (;;) { const step = steps.next(); if (step.done === true) return step.value }
+}
+
+function pausingCode(source: Extended, whole: Whole | { readonly heights: readonly number[]; readonly measured: (framePages: number, widest: number) => Whole }, pages: PausingOptions['pages'], size: number): PausingCode {
+  const imported = source.imports.length, { heights } = whole
+  let { maxDepth, framePages } = 'measured' in whole ? { maxDepth: WASM_MAX_CALL_DEPTH, framePages: FRAME_PAGES } : whole
+  const stops = (fn: number): boolean => fn < imported ? source.waits.has(fn) : fn >= imported + source.defined || heights[fn - imported] === 0
+  const heightOf = (fn: number): number => fn < imported ? 0 : heights[fn - imported]!
+  const summaries = new Map<number, BodySummary>()
+  const summaryOf = (number: number): BodySummary => {
+    let summary = summaries.get(number)
+    if (summary === undefined) summaries.set(number, summary = summarizeBody(source.bodies[number]!))
+    return summary
+  }
   const walkModule = { types: source.types, functions: source.functions, globals: source.globals.map(g => g.type) }
-  const { pages } = options
-  if (pages !== undefined && source.memory === null) reject('pages_without_memory')
   const planOf = (number: number, form: PageKnowledge = 'ordinary'): FunctionPlan => {
     const type = source.types[source.functions[imported + number]!]!, body = source.bodies[number]!, checks = pages === undefined ? null : { form, prove: pages === 'proved' }
     if (number >= source.defined) {
@@ -928,25 +1008,23 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
       const walk = walkBody(walkModule, type, body, callee => callee === source.stop || (callee !== null && callee >= imported && callee !== source.signal && stops(callee)), slices, checks)
       return { type, body, walk: { ...walk, entryCharge: 0, charge: walk.charge.map(() => 0) }, number, called: index => index, slices, layout: layoutOf(walk), weight: 0 }
     }
-    const { loops, indirect, calls } = summaries[number]!, pauses = stops(imported + number)
+    const summary = summaryOf(number), { loops, indirect, calls } = summary, pauses = stops(imported + number)
     // A function that only waits does not run long
-    const weight = weightOf(source, summaries, imported + number), height = weight + calls.reduce((n, c) => stops(c) ? n : Math.max(n, heightOf(c)), 0)
+    const weight = weightOf(source, imported + number, summary), height = weight + calls.reduce((n, c) => stops(c) ? n : Math.max(n, heightOf(c)), 0)
     const slices = { loops: loops && pauses, entry: pauses && (indirect || height > LEAF_DEPTH || calls.some(c => c >= imported && stops(c)) || (!loops && !calls.some(c => source.waits.has(c)))) }
     const walk = walkBody(walkModule, type, body, callee => callee === null || stops(callee), slices, checks)
     return { type, body, walk, number, called: index => source.waits.get(index) ?? index, slices, layout: layoutOf(walk), weight }
   }
   /** The functions a planned one calls, but for what only our own do. */
-  const callsOf = ({ number, called }: FunctionPlan): number[] => summaries[number]!.calls.map(called).filter(c => c < source.stop)
+  const callsOf = ({ number, called }: FunctionPlan): number[] => summaryOf(number).calls.map(called).filter(c => c < source.stop)
   const ownGlobals = source.globals.length
   const globals = [...source.globals.map(({ type, mutable }) => ({ type, mutable })),
     { type: I64, mutable: true }, { type: I32, mutable: true }, { type: I32, mutable: true }] as const
-  const [fuel, depth, grow, slice, framesEnd, limit] = [0, 1, 2, 3, 4, 5].map(i => ownGlobals + i) as [number, number, number, number, number, number]
-  /** Pages of the memory for frames: enough for those of a full stack. */
-  let framePages = FRAME_PAGES
-  const frames = source.memory === null ? 0 : 1, absent = frames + 1
+  const [fuel, depth, grow, slice, framesEnd, limit, deepest] = [0, 1, 2, 3, 4, 5, 6].map(i => ownGlobals + i) as [number, number, number, number, number, number, number]
+  const frames = 1, absent = 2
   /** Functions of ours that the program imports from the host. */
   const asked = ['poll', ...(pages === undefined ? [] : ['miss', 'stale']), ...(source.interrupt < 0 ? [] : ['signal'])], signalled = source.interrupt < 0 ? [] : [PAUSE_SIGNAL]
-  const maxPages = source.memory?.max ?? 0
+  const maxPages = source.memory.max
   const deepOf = (types: Types) => (type: FunctionType): number => types.of([...type.params, I32], type.results)
 
   const entries = new Map<string, FunctionType>()
@@ -959,13 +1037,13 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     return w.get(params).setGlobal(depth).global(fuel).i64(0).op(0x53, 0x04, 0x40, 0x00, 0x0b, 0x0b)
   }
 
-  const makeProgram = (): Uint8Array<ArrayBuffer> => {
+  const emit = function* (): Generator<void, Uint8Array<ArrayBuffer>, void> {
     const types = new Types(source.types), deep = deepOf(types), nothing = types.of([], [])
     // Imports, then what is asked of the host, then the source's functions, then what is added
     const shift = imported + asked.length
     const fn = (index: number): number => index < imported ? index : index + asked.length
     const stop = shift + source.bodies.length
-    const names: Names = { types, fn, global: index => index, deep, stop, tag: 0, fuel, depth, grow, slice, framesEnd, maxPages, frames, resumeTable: 0, miss: imported + 1, stale: imported + 2, range: stop + 1, absent, signal: imported + asked.indexOf('signal'), limit, maxDepth }
+    const names: Names = { types, fn, global: index => index, deep, stop, tag: 0, fuel, depth, grow, slice, framesEnd, maxPages, frames, resumeTable: 0, miss: imported + 1, stale: imported + 2, range: stop + 1, absent, signal: imported + asked.indexOf('signal'), limit, deepest }
     const functionTypes: number[] = [], code: ByteWriter[] = []
     const add = (type: number, body: ByteWriter): number => { functionTypes.push(type); code.push(body); return shift + functionTypes.length - 1 }
     const callees = new Set<number>()
@@ -977,10 +1055,13 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
       if (plan.walk.sites.length > 0 && !resumesWithin(plan, emitted)) resumeModule([i])
       add(emitted.type, emitted.code)
       if (plan.weight === 0) widestOwn = Math.max(widestOwn, plan.layout.size); else widest = Math.max(widest, plan.layout.size / plan.weight)
+      yield
     }
     // Between the calls of a handler and what it interrupts lie two of our own
-    framePages = Math.max(FRAME_PAGES, Math.ceil((widest + 2 * widestOwn) * (WASM_MAX_CALL_DEPTH + 2) / 65_536) + 1)
-    if (framePages > MOST_FRAME_PAGES) reject('frame_size')
+    const needed = Math.max(FRAME_PAGES, Math.ceil((widest + 2 * widestOwn) * (WASM_MAX_CALL_DEPTH + 2) / 65_536) + 1)
+    if (needed > MOST_FRAME_PAGES) reject('frame_size')
+    if ('measured' in whole) ({ maxDepth, framePages } = whole.measured(needed, widest))
+    else if (needed !== framePages) reject('not_prepared')
     // Past the slice's mark: the end of the fuel, or -1 for a stop if the host says so, or on with the fuel there is
     add(types.of([I64], [I64]), new ByteWriter().u32(0).get(0).setGlobal(fuel).get(0).i64(0).op(0x53, 0x04, 0x40, 0x00, 0x0b).call(imported).op(0x04, I64).i64(-1).op(0x05).global(fuel).end().end())
     if (pages !== undefined) add(types.of([I32, I32], []), rangeCheck(names))
@@ -1030,12 +1111,12 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
       if (ways.has(name)) continue
       ways.set(name, add(types.of([], results), outer(new ByteWriter(), 0, w => {
         w.get(0).global(framesEnd).i32(4).op(0x6b, 0x28)
-        if (frames === 0) w.u32(0).u32(0); else w.u32(0x40).u32(frames).u32(0)
+        w.u32(0x40).u32(frames).u32(0)
         w.op(0x11).u32(types.of([I32], results)).u32(guestTables + 1)
       })))
     }
     for (const number of source.returns.values()) {
-      const { type: { results }, layout } = planOf(number), n = results.length, at = (offset: number): void => { if (frames === 0) w.u32(0).u32(offset); else w.u32(0x40).u32(frames).u32(offset) }
+      const { type: { results }, layout } = planOf(number), n = results.length, at = (offset: number): void => { w.u32(0x40).u32(frames).u32(offset) }
       const w = new ByteWriter().u32(n + 1)
       for (const t of results) w.u32(1).op(t)
       w.u32(1).op(I32).global(depth).tee(n).global(framesEnd).i32(4).op(0x6b, 0x28)
@@ -1049,7 +1130,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
       ways.set(pauseReturn(results), add(nothing, w.i32(PAUSE_FRAMES_BASE + layout.size).setGlobal(framesEnd).end()))
     }
 
-    const out = new ByteWriter(bytes.length * 2)
+    const out = new ByteWriter(size * 2)
     section(out, 2, vector([
       ...source.imports.map(i => (w: ByteWriter) => { w.name(i.module).name(i.name).op(0).u32(i.type) }),
       ...asked.map(name => (w: ByteWriter) => { w.name(PAUSE_MODULE).name(name).op(0).u32(name === 'poll' || name === 'signal' ? types.of([], [I32]) : types.of(name === 'miss' ? [I32] : [I32, I32], [])) }),
@@ -1061,7 +1142,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
       (w: ByteWriter) => { w.op(0x70, 1).u32(source.bodies.length).u32(source.bodies.length) },
     ]))
     section(out, 5, vector([
-      ...(source.memory === null ? [] : [(w: ByteWriter) => { w.op(1).u32(source.memory!.min).u32(source.memory!.max) }]),
+      (w: ByteWriter) => { w.op(1).u32(source.memory.min).u32(source.memory.max) },
       (w: ByteWriter) => { w.op(1).u32(framePages).u32(framePages) },
       ...(pages === undefined ? [] : [(w: ByteWriter) => { w.op(1).u32(MAP_PAGES).u32(MAP_PAGES) }]),
     ]))
@@ -1069,14 +1150,14 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     section(out, 6, vector([
       ...source.globals.map(g => (w: ByteWriter) => { w.op(g.type, g.mutable ? 1 : 0).bytes(g.init) }),
       w => { w.op(I64, 1).i64(0).end() }, w => { w.op(I32, 1).i32(0).end() }, w => { w.op(I32, 1).i32(0).end() },
-      w => { w.op(I64, 1).i64(-1).end() }, w => { w.op(I32, 1).i32(PAUSE_FRAMES_BASE).end() }, w => { w.op(I32, 1).i32(PAUSE_STACK_DEPTH).end() },
+      w => { w.op(I64, 1).i64(-1).end() }, w => { w.op(I32, 1).i32(PAUSE_FRAMES_BASE).end() }, w => { w.op(I32, 1).i32(PAUSE_STACK_DEPTH).end() }, w => { w.op(I32, 0).i32(maxDepth).end() },
     ]))
     const share = (name: string, kind: number, index: number) => (w: ByteWriter): void => { w.name(name).op(kind).u32(index) }
     section(out, 7, vector([
       ...exportBytes.map(b => (w: ByteWriter) => { w.bytes(b.view()) }),
       share(WASM_FUEL_GLOBAL_EXPORT, 3, fuel), share(WASM_DEPTH_GLOBAL_EXPORT, 3, depth), share(WASM_GROW_REFUSED_GLOBAL_EXPORT, 3, grow),
       ...globals.map((_, i) => share(pauseGlobal(i), 3, i)), ...bits.map(b => share(b.name, 0, b.index)), share(PAUSE_SLICE, 3, slice), share(PAUSE_FRAMES_END, 3, framesEnd), share(PAUSE_LIMIT, 3, limit),
-      ...(source.memory === null ? [] : [share(PAUSE_MEMORY, 2, 0)]), share(PAUSE_FRAMES, 2, frames),
+      share(PAUSE_MEMORY, 2, 0), share(PAUSE_FRAMES, 2, frames),
       ...(pages === undefined ? [] : [share(PAUSE_ABSENT, 2, absent), share(PAUSE_MISS, 0, names.miss), share(PAUSE_STALE, 0, names.stale), share(PAUSE_RANGE, 0, names.range)]),
       ...(source.table === null ? [] : [share(PAUSE_TABLE, 1, 0)]), share(PAUSE_CALLEES, 1, guestTables), share(PAUSE_RESUMED, 1, guestTables + 1),
       ...[...ways].map(([name, index]) => share(name, 0, index)),
@@ -1115,7 +1196,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     const types = new Types(source.types), deep = deepOf(types), nothing = types.of([], [])
     const resumeTable = source.table === null ? 0 : 1
     const names: Names = {
-      types, deep, fn: index => functionIndex.get(index)!, global: index => globalIndex.get(index)!, stop, tag: 0, miss: stop + 1, stale: stop + 2, range: stop + 3, absent, signal: stop + ours.indexOf(PAUSE_SIGNAL), limit: -1, maxDepth,
+      types, deep, fn: index => functionIndex.get(index)!, global: index => globalIndex.get(index)!, stop, tag: 0, miss: stop + 1, stale: stop + 2, range: stop + 3, absent, signal: stop + ours.indexOf(PAUSE_SIGNAL), limit: -1, deepest: -1,
       fuel: n, depth: n + 1, grow: n + 2, slice: n + 3, framesEnd: n + 4, maxPages, frames, resumeTable,
     }
     const emitted = plans.map(p => emitFunction(source, p, names, true))
@@ -1128,7 +1209,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
       ...callees.map(c => (w: ByteWriter) => { w.name(PAUSE_FUNCTIONS).name(String(c)).op(0).u32(deep(source.types[source.functions[c]!]!)) }),
       ...(source.table === null ? [] : [importOwn(PAUSE_TABLE, 1, w => { const { min, max } = source.table!; w.op(0x70, max === null ? 0 : 1).u32(min); if (max !== null) w.u32(max) })]),
       importOwn(PAUSE_RESUMED, 1, w => { w.op(0x70, 1).u32(source.bodies.length).u32(source.bodies.length) }),
-      ...(source.memory === null ? [] : [importOwn(PAUSE_MEMORY, 2, w => { w.op(1).u32(source.memory!.min).u32(source.memory!.max) })]),
+      importOwn(PAUSE_MEMORY, 2, w => { w.op(1).u32(source.memory.min).u32(source.memory.max) }),
       importOwn(PAUSE_FRAMES, 2, w => { w.op(1).u32(framePages).u32(framePages) }),
       ...(pages === undefined ? [] : [importOwn(PAUSE_ABSENT, 2, w => { w.op(1).u32(MAP_PAGES).u32(MAP_PAGES) })]),
       ...[...kept, fuel, depth, grow].map(i => ({ i, g: globals[i]! })).map(({ i, g }) => importOwn(pauseGlobal(i), 3, w => { w.op(g.type, g.mutable ? 1 : 0) })),
@@ -1182,15 +1263,15 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     const view = new DataView(frames.buffer, frames.byteOffset, frames.length), functions = new Set<number>()
     const list: { readonly layout: FrameLayout; readonly values: readonly FrameValue[]; readonly start: number; readonly size: number }[] = []
     /** What the frame outside this one waits for. */
-    let between = false
+    let between = false, deep = 0
     let callee: SiteFrame['callee'] = { direct: true, index: source.exports.find(e => e.kind === 0 && e.name === entry)?.index ?? -1 }
     for (let end = frames.length; end > 0;) {
       if (end < 8) return null
       const number = view.getUint32(end - 4, true)
       if (returning.has(number)) return null
       if (callee === null ? !between || number !== source.interrupt : number >= source.bodies.length || !(callee.direct ? callee.index === imported + number : sameType(callee.index, source.functions[imported + number]!))) return null
-      const { layout, sites } = framesOf(number), found = sites.get(view.getUint32(end - 8, true))
-      if (found === undefined || found.size > end) return null
+      const { layout, weight, sites } = framesOf(number), found = sites.get(view.getUint32(end - 8, true))
+      if (found === undefined || found.size > end || (deep += weight) > maxDepth) return null
       ;({ callee, between } = found)
       functions.add(number)
       list.push({ layout, values: found.values, start: end - found.size, size: found.size })
@@ -1225,7 +1306,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     out.set(frames, 8)
     return out
   }
-  return { bytes: makeProgram(), canonical: canonical.bytes, entries, globals: globals.flatMap(({ type, mutable }, index) => mutable ? [{ index, type }] : []), functions: source.bodies.length, resumeModule, packFrames, unpackFrames, withSignals, maxDepth, frames: frameList }
+  return { emit, entries, globals: globals.flatMap(({ type, mutable }, index) => mutable ? [{ index, type }] : []), functions: source.bodies.length, resumeModule, packFrames, unpackFrames, withSignals, maxDepth, frames: frameList }
 }
 
 function runsOf(sorted: readonly number[]): [first: number, count: number][] {

@@ -3,7 +3,7 @@ import { parseCasRef, readBlobDag, type CasPartition, type ContentAddressedStore
 import { sideBuildKey, WASM_CONTINUATION_BUILD_FORMAT, type WasiProgramBuilds } from './program-builds.js'
 import { descriptorPins, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import { putWasmContinuationProgram, readContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { compileWasmContinuationSide, loadWasmContinuationCompiler } from './wasm-continuation-compiler.js'
+import { compileWasmContinuationSide } from './wasm-continuation-compiler.js'
 import { isDynamicMain, isModuleRefusal, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 
 /**
@@ -23,7 +23,6 @@ export async function buildSideModuleAhead(
   try { side = parseSideModule(bytes) } catch { return false } // the `dlopen` says why
   const key = sideBuildKey(main, side.hash)
   if (await builds.find(key, (await descriptorPins(cas, descriptor, readPart)).get(key)) !== undefined) return false
-  await loadWasmContinuationCompiler()
   try {
     perfCount('side-build.ahead')
     const built = compileWasmContinuationSide(main, side.bytes)

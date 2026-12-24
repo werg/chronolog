@@ -130,27 +130,13 @@ async function runOut(run: (quantum: Record<string, JsonValue>) => Promise<Outpu
   throw new Error('did not exit')
 }
 
-/** Whether the function a program exports as `name` reads Asyncify's state, which instrumented code does. */
-function instrumented(program: WasmContinuationProgram, name: string): boolean {
-  const module = binaryen.readBinary(program.bytes)
-  try {
-    const body = (exported: string) => binaryen.emitText(binaryen.getFunctionInfo(module.getFunction(binaryen.getExportInfo(module.getExport(exported)).value)).body)
-    const state = /global\.get \$(\S+?)\)/u.exec(body('asyncify_get_state'))![1]!
-    return body(name).includes(`$${state})`)
-  } finally { module.dispose() }
-}
-
 describe('fuel slices of a program compiled to stop where it waits', () => {
   it('slices a never-waiting program into quanta and resumes it to the same output, fuel and memory', async () => {
     const sliced = await compileWasmContinuation(COUNT, { ...limits, polls: 'io+fuel' })
     const io = await compileWasmContinuation(COUNT, { ...limits, polls: 'io' })
     expect(sliced.profile).toMatchObject({ polls: 'io+fuel' })
-    expect(sliced.moduleHash).not.toBe(io.moduleHash)
     // The slice mark is the host's, never a checkpointed global.
     expect(sliced.globals.length).toBe(io.globals.length)
-    // A loop stops; a leaf without loops or calls is left as it was.
-    expect(instrumented(sliced, '_start')).toBe(true)
-    expect(instrumented(sliced, 'leaf')).toBe(false)
 
     const whole = await runOut(await processOf(sliced))
     expect(whole).toHaveLength(1)

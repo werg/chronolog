@@ -3,7 +3,7 @@ import { F32, F64 } from './wasm-body-walk.js'
 import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
   PAUSE_ABSENT, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_SLICE,
-  PAUSE_STACK_DEPTH, PAUSE_TAG, pauseGlobal, pauseGlobalBits, pauseResume, pauseReturn, type PausingFrame, type PausingProgram,
+  PAUSE_STACK_DEPTH, PAUSE_TAG, pauseGlobal, pauseGlobalBits, pauseResume, pauseReturn, openPausing, type PausingCode, type PausingFrame, type PausingProgram,
 } from './wasm-pausing.js'
 
 /** Where a stopped program is: all that a fresh instance needs to go on. */
@@ -94,8 +94,11 @@ export class PausingRunner {
   /** How often frames were set aside, in all runs. */
   moves = 0
   /** `stack`: the units of depth on the engine's stack before they are. `signals`: those queued for the program, which takes them where it waits and where it goes on after a stop. */
-  constructor(readonly program: PausingProgram, readonly imports: WebAssembly.Imports = {}, readonly stopNow: () => boolean = () => false, readonly signals: number[] = [], readonly stack = PAUSE_STACK_DEPTH) {
+  /** What a device has that did not compile the program. */
+  readonly program: PausingCode
+  constructor(program: PausingProgram, readonly imports: WebAssembly.Imports = {}, readonly stopNow: () => boolean = () => false, readonly signals: number[] = [], readonly stack = PAUSE_STACK_DEPTH) {
     this.#module = new WebAssembly.Module(program.bytes)
+    this.program = openPausing(program.source, program.pages)
   }
 
   #instance(): Record<string, WebAssembly.ExportValue> {

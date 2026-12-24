@@ -92,7 +92,7 @@ function wasm(text: string): Uint8Array {
 
 const MAX_MEMORY = at(IMAGE_PAGES * 2)
 
-async function setup(polls: 'fuel' | 'io', residency = true, text = WAT) {
+async function setup(polls: 'io+fuel' | 'io', residency = true, text = WAT) {
   const store = new CountingStore()
   const cas = new ContentAddressedStore({ store })
   const compiled = await compileWasmContinuation(wasm(text), { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls, residency })
@@ -155,7 +155,7 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     })
 
   it('a page no device can supply stops the step as a missing node, never as an outcome', async () => {
-    const s = await setup('fuel')
+    const s = await setup('io+fuel')
     // A cold store that lost page 77's leaf
     const missing = await pageLeaf(s.cas, await checkpointMemoryRoot(s.cas, s.checkpoint), 77)
     s.store.lost.add(missing)

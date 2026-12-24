@@ -90,9 +90,9 @@ describe('the compile budget (locals × control constructs of one function)', ()
   it('retries failed precompilation and shares the successful retry across callers', async () => {
     const bytes = wideProgram(3, 1)
     const program: WasmContinuationProgram = {
-      format: WASM_CONTINUATION_TRANSFORM, sourceHash: bytesToHex(sha256Sync(bytes)), moduleHash: bytesToHex(sha256Sync(bytes)), bytes,
+      format: WASM_CONTINUATION_TRANSFORM, sourceHash: bytesToHex(sha256Sync(bytes)), moduleHash: bytesToHex(sha256Sync(bytes)), bytes, prepared: bytes, preparedHash: bytesToHex(sha256Sync(bytes)),
       maxMemoryBytes: 65_536, stackMemoryBytes: 65_536, globals: [], entries: [{ name: '_start', params: [], results: [] }],
-      maxStaticFuelDebit: 1, maxFuelDebit: 1, maxCounterBytes: 32,
+      maxCounterBytes: 32,
     }
     const compile = vi.spyOn(WebAssembly, 'compile').mockRejectedValueOnce(new Error('interrupted'))
     try {
@@ -107,9 +107,9 @@ describe('the compile budget (locals × control constructs of one function)', ()
   it('refuses a continuation program before compiling it', async () => {
     const bytes = wideProgram(40_000, 420)
     const program: WasmContinuationProgram = {
-      format: WASM_CONTINUATION_TRANSFORM, sourceHash: bytesToHex(sha256Sync(bytes)), moduleHash: bytesToHex(sha256Sync(bytes)), bytes,
+      format: WASM_CONTINUATION_TRANSFORM, sourceHash: bytesToHex(sha256Sync(bytes)), moduleHash: bytesToHex(sha256Sync(bytes)), bytes, prepared: bytes, preparedHash: bytesToHex(sha256Sync(bytes)),
       maxMemoryBytes: 65_536, stackMemoryBytes: 65_536, globals: [], entries: [{ name: '_start', params: [], results: [] }],
-      maxStaticFuelDebit: 1, maxFuelDebit: 1, maxCounterBytes: 32,
+      maxCounterBytes: 32,
     }
     await expect(precompileWasmContinuation(program)).rejects.toBeInstanceOf(WasmCompileBudgetError)
     const run = runWasmContinuationQuantum(program, { entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000, quantumFuel: 1_000 })

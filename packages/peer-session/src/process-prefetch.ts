@@ -1,5 +1,5 @@
 /** Fetching ahead what a process of `wasi-proc-v3` needs for its first step (docs/LAZY_MEMORY.md#idle-prefetch). Loaded with the first process. */
-import { prefetchVfsDrive, readWasiProcV3Descriptor, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream, wasiProcV3Packages } from '@chronolog/materializer/derivation-table'
+import { continuationProgramRest, prefetchVfsDrive, readWasiProcV3Descriptor, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream, wasiProcV3Packages } from '@chronolog/materializer/derivation-table'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { IdleFetch } from './idle-prefetch.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -40,10 +40,11 @@ export class ProcessPrefetch {
         let streamed = false
         if (host?.fetchBlob !== undefined && progNode !== null && progNode.bytes[0] === 0x7b) {
           try {
-            const parsed = JSON.parse(new TextDecoder().decode(progNode.bytes)) as { readonly format?: unknown; readonly entriesRef?: unknown }
-            const entriesHash = typeof parsed?.entriesRef === 'string' ? CAS_REF_HEX.exec(parsed.entriesRef)?.[1] : undefined
-            if (parsed?.format === 'chronolog-wasm-continuation-program/v2' && entriesHash !== undefined) {
-              const entriesFetch = await cas.get(entriesHash, 'public') === null ? fetch([entriesHash]) : Promise.resolve()
+            const rest = continuationProgramRest(progNode.bytes)
+            if (rest !== undefined) {
+              const wanted: string[] = []
+              for (const hash of rest) if (await cas.get(hash, 'public') === null) wanted.push(hash)
+              const restFetch = wanted.length > 0 ? fetch(wanted) : Promise.resolve()
               const [warm] = await Promise.all([
                 warmWasiContinuationProgramFromStream(
                   cas,
@@ -51,7 +52,7 @@ export class ProcessPrefetch {
                   (rootHash, opts) => this.#at.blob(host, rootHash, opts),
                   'public',
                 ),
-                entriesFetch,
+                restFetch,
               ])
               if (warm !== null) {
                 streamed = true

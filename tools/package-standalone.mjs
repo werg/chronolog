@@ -206,7 +206,7 @@ export const STANDALONE_SPECS = {
         assert.ok(driver.builtinId.startsWith('sqlite-cas@'))
         // Fuel from the materializer's fuel subpath alone: no sandbox, compiler or standard programs
         const source = await readFile(new URL(import.meta.resolve('chronolog-db')), 'utf8')
-        for (const heavy of ['QuickJsSandbox', 'loadWasmContinuationCompiler', 'STANDARD_MODULE_IMPORTS']) assert.ok(!source.includes(heavy), heavy)
+        for (const heavy of ['QuickJsSandbox', 'compileWasmContinuation', 'STANDARD_MODULE_IMPORTS']) assert.ok(!source.includes(heavy), heavy)
       `)
     },
   },
@@ -257,7 +257,7 @@ export const STANDALONE_SPECS = {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { readFile } from 'node:fs/promises'
-        import { QuickJsSandbox, loadWasmContinuationCompiler } from '@chronolog/materializer'
+        import { compileWasmFork, QuickJsSandbox } from '@chronolog/materializer'
         import { STANDARD_MODULE_IMPORTS, standardProgramSource } from '@chronolog/materializer/std-modules'
         import { typedReducer } from '@chronolog/materializer/reducer-types'
         import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
@@ -268,8 +268,8 @@ export const STANDALONE_SPECS = {
         meter.charge(2)
         assert.throws(() => meter.charge(1), FuelExhaustedError)
         assert.equal(HOST_BYTES_PER_FUEL, 32 * 1024)
-        // The compiler's binaryen is a dependency loaded only here, on first use.
-        await loadWasmContinuationCompiler()
+        // Its binaryen is a dependency loaded only here, on first use.
+        await assert.rejects(compileWasmFork(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])), /no_fork_import/)
         assert.ok(Object.hasOwn(STANDARD_MODULE_IMPORTS, 'chronolog/reducer'))
         assert.match(await standardProgramSource('chronolog/reducer'), /^\\/\\/ chronolog\\/reducer release /)
         assert.ok(!(await readFile(new URL(import.meta.resolve('@chronolog/materializer/std-modules')), 'utf8')).includes('release 1 '), 'the texts load on demand')

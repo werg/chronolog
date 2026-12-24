@@ -156,12 +156,13 @@ it('content beside what a step reads that is broken or missing changes nothing; 
   await expect(reads.startingAgain(holed)).rejects.toMatchObject({ hash: lost })
 })
 
-it('a read below more calls than the engine\'s stack holds at once starts the step again, with the same answer', async () => {
+it('a read below more calls than the engine\'s stack holds at once is waited for like any other', async () => {
   const d = await device()
   const step = await stepOf(d, paths(12), await d.drive(files(12)), {}, 5_000)
   const expected = await step.inMemory(), cold = await step.pausing()
   expect((expected.output as { exitCode?: number }).exitCode).toBe(0)
-  expect(cold.restarts).toBeGreaterThan(0)
+  expect(cold.pauses).toBeGreaterThan(0)
+  expect(cold.restarts).toBe(0)
   expect(cold.result).toEqual(expected)
 })
 

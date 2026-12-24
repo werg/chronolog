@@ -1391,7 +1391,7 @@ it('GET /getBlob streams single-leaf and multi-chunk blob-dag payloads with immu
   const prog = await compileWasmContinuation(minimalWasm, {
     maxMemoryBytes: 65536,
     stackMemoryBytes: 65536,
-    polls: 'fuel',
+    polls: 'io+fuel',
     allowWasi: false,
     residency: true,
   })

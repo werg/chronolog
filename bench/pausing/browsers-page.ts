@@ -8,8 +8,8 @@ export interface Row { readonly program: string; readonly form: string; readonly
 const FUEL = 1n << 50n
 const pause = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })
 
-/** The best of `rounds` runs of each form. `asyncified` and `plain` are the program's bytes, the rest is made here. */
-async function measure(program: string, plain: Uint8Array<ArrayBuffer>, asyncified: readonly (readonly [form: string, bytes: Uint8Array<ArrayBuffer>])[], rounds: number): Promise<Row[]> {
+/** The best of `rounds` runs of each form. `plain`: the program's bytes. */
+async function measure(program: string, plain: Uint8Array<ArrayBuffer>, rounds: number): Promise<Row[]> {
   const rows = new Map<string, Row>()
   const put = (form: string, ms: number, e: Record<string, WebAssembly.ExportValue>): void => {
     const fuel = e[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global | undefined
@@ -17,7 +17,7 @@ async function measure(program: string, plain: Uint8Array<ArrayBuffer>, asyncifi
     if (ms < (rows.get(form)?.ms ?? Infinity)) rows.set(form, row)
   }
   const options = { memoryMaxBytes: 4 << 16 }, checked = compilePausing(plain, { ...options, pages: 'checked' }), unchecked = compilePausing(plain, options)
-  const modules = [['plain', plain] as const, ['metered', checked.canonical as Uint8Array<ArrayBuffer>] as const, ...asyncified].map(([form, bytes]) => ({ form, module: new WebAssembly.Module(bytes) }))
+  const modules = [['plain', plain] as const, ['metered', checked.canonical as Uint8Array<ArrayBuffer>] as const].map(([form, bytes]) => ({ form, module: new WebAssembly.Module(bytes) }))
   const all = new PausingRunner(checked, {}, () => true), without = new PausingRunner(unchecked, {}, () => true)
   for (const runner of [all, without]) runner.lazy = false
   let used = 0n
@@ -48,7 +48,6 @@ async function measure(program: string, plain: Uint8Array<ArrayBuffer>, asyncifi
   return [...rows.values()]
 }
 
-Object.assign(globalThis, { measure: (program: string, plain: string, asyncified: readonly (readonly [string, string])[], rounds: number) => {
-  const bytes = (text: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(text), c => c.charCodeAt(0))
-  return measure(program, bytes(plain), asyncified.map(([form, b]) => [form, bytes(b)] as const), rounds)
+Object.assign(globalThis, { measure: (program: string, plain: string, rounds: number) => {
+  return measure(program, Uint8Array.from(atob(plain), c => c.charCodeAt(0)), rounds)
 } })

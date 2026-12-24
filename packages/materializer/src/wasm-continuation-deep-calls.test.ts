@@ -31,7 +31,7 @@ async function finish(program: WasmContinuationProgram, entry: string, args: Arg
 describe('calls nested deeply in a program that can be stopped', () => {
   it('give the plain program\'s results at every depth, for the same fuel wherever quanta end', { timeout: 60_000 }, async () => {
     const source = assemble(PROGRAM), plain = start(source)
-    for (const polls of ['fuel', 'io+fuel'] as const) {
+    for (const polls of ['io', 'io+fuel'] as const) {
       const program = await compileWasmContinuation(source, { maxMemoryBytes: 10 * PAGE, polls })
       for (const n of [0, 1, 335, 336, 337, 338, 671, 672, 673, 674, 1023, 1024, 1025, 5_000]) {
         for (const [entry, args] of [['sum', [n]], ['even', [BigInt(n)]], ['ping', [n, 1.5, 0.5]], ['mark', [n]]] as const) {
@@ -53,7 +53,7 @@ describe('calls nested deeply in a program that can be stopped', () => {
     let deepest = 0
     for (let seed = 1; seed <= 30; seed++) {
       const random = randomProgram(seed), source = assemble(random.text.replace('(global $fuel (mut i32) (i32.const 0))', '(global $fuel (mut i32) (i32.const 8000))'))
-      const program = await compileWasmContinuation(source, { maxMemoryBytes: PAGE, polls: seed % 2 === 0 ? 'fuel' : 'io+fuel', optimize: seed % 3 === 0 ? 'size' : 'fast' })
+      const program = await compileWasmContinuation(source, { maxMemoryBytes: PAGE, polls: 'io+fuel' })
       for (const depth of [30, 900, 3_000]) {
         const { name, args } = random.call(depth), plain = start(source), value = plain[name]!(...args)
         const words = (memory: Uint8Array): number[] => [...new Uint32Array(memory.slice(0, 32).buffer)]
@@ -94,8 +94,8 @@ describe('calls nested deeply in a program that can be stopped', () => {
     }
   })
 
-  it('run functions with frames of any size, those larger than a chunk too', async () => {
-    for (const locals of [300, 3_000, 5_330, 5_400, 16_000]) {
+  it('run functions with large frames, and those of more than 8,000 locals only as deep as a one-shot program goes', async () => {
+    for (const locals of [300, 3_000, 5_400, 8_000, 16_000]) {
       const large = `(local ${'i32 '.repeat(locals)})`
       const source = assemble(`(module (memory (export "memory") 1 1)
         (func $leaf (param i32) (result i32) ${large} (i32.add (local.get 0) (i32.const 1)))
@@ -103,8 +103,11 @@ describe('calls nested deeply in a program that can be stopped', () => {
         (func $big (param i32) (result i32) ${large} (i32.add (i32.const 1) (i32.add (call $leaf (i32.const 0)) (call $small (local.get 0)))))
         (func (export "run") (param i32) (result i32) (call $small (local.get 0))))`)
       const program = await compileWasmContinuation(source, { maxMemoryBytes: PAGE })
-      expect((await finish(program, 'run', [40])).value).toBe(81)
-      expect((await finish(program, 'run', [40], 20_000)).value).toBe(81)
+      for (const quantumFuel of [1e9, 20_000]) {
+        const run = finish(program, 'run', [40], quantumFuel)
+        if (locals > 8_064) await expect(run).rejects.toThrow('WASM_CONTINUATION_DEPTH_EXHAUSTED')
+        else expect((await run).value).toBe(81)
+      }
     }
   })
 

@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
-import { describe, expect, it, vi } from 'vitest'
-import * as compiler from './wasm-continuation-compiler.js'
+import { describe, expect, it } from 'vitest'
 import { JetRegistry } from '@chronolog/kernel'
 import { decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -334,7 +333,7 @@ describe('dynamic linking', () => {
     const cas = new ContentAddressedStore({ store })
     const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
     const main = await compileWasmContinuation(fixture('main.wasm'), { ...limits, allowWasi: true })
-    expect(main.profile).toEqual({ compiler: WASM_CONTINUATION_COMPILER, polls: 'fuel', optimize: 'fast' })
+    expect(main.profile).toEqual({ compiler: WASM_CONTINUATION_COMPILER, polls: 'io+fuel' })
     const lib = (await putTreeDag(cas, Object.fromEntries(LIBRARIES.map(n => [n, fixture(n)])), 'public')).ref
     const descriptor = {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib },
@@ -401,7 +400,7 @@ describe('dynamic linking', () => {
     const libb = compileWasmContinuationSide(main, fixture('libb.so'))
     const otherCode = await putWasmContinuationProgram(cas, { ...liba, sourceHash: libb.sourceHash }, 'public')
     expect(await resume([libraries[0]!, otherCode])).toEqual({ rejected: 'wasi:wasm_continuation_checkpoint_link' })
-    const otherProfile = await putWasmContinuationProgram(cas, compileWasmContinuationSync(fixture('libb.so'), { ...limits, side: true, optimize: 'none' }), 'public')
+    const otherProfile = await putWasmContinuationProgram(cas, compileWasmContinuationSync(fixture('libb.so'), { ...limits, side: true, polls: 'io' }), 'public')
     expect(await resume([libraries[0]!, otherProfile])).toEqual({ rejected: 'wasi:wasm_continuation_checkpoint_library' })
     // A main without a profile cannot build libraries: its dlopen fails, and the process goes on.
     const { profile: _, ...unprofiled } = main
@@ -440,35 +439,19 @@ describe('dynamic linking', () => {
     // The first device compiles liba and libb and keeps them, by key, as stored programs
     clearSideBuilds()
     const first = device()
-    const coldCompiler = vi.spyOn(compiler, 'wasmContinuationCompilerLoaded').mockReturnValueOnce(false)
-    const load = vi.spyOn(compiler, 'loadWasmContinuationCompiler')
-    try {
-      expect(await run(first.builds)).toMatchObject({ status: 'exited', stdout: done })
-      expect(load).toHaveBeenCalledTimes(1)
-    } finally { load.mockRestore(); coldCompiler.mockRestore() }
+    expect(await run(first.builds)).toMatchObject({ status: 'exited', stdout: done })
     const loaded = LIBRARIES.filter(name => first.compiled.has(keyOf(name)))
     expect(loaded).toContain('liba.so')
     expect(loaded).toContain('libb.so')
     expect(first.compiled).toEqual(new Map(await Promise.all(loaded.map(async name => [keyOf(name), await refOf(name)] as const))))
     // A key names the source, the main's transform, profile and limits
     expect(sideBuildKey({ ...main, maxMemoryBytes: main.maxMemoryBytes * 2 }, build('liba.so').sourceHash)).not.toBe(keyOf('liba.so'))
-    expect(sideBuildKey({ ...main, profile: { ...main.profile!, optimize: 'none' } }, build('liba.so').sourceHash)).not.toBe(keyOf('liba.so'))
+    expect(sideBuildKey({ ...main, profile: { ...main.profile!, polls: 'io' } }, build('liba.so').sourceHash)).not.toBe(keyOf('liba.so'))
 
     // Another device that finds those builds compiles nothing and runs alike
     clearSideBuilds()
     const second = device(first.compiled)
-    // A browser with the compiled programs ships without Binaryen.
-    const unavailable = vi.spyOn(compiler, 'loadWasmContinuationCompiler').mockRejectedValue(new Error('WASM_COMPILER_UNAVAILABLE'))
-    try {
-      expect(await run(second.builds)).toMatchObject({ status: 'exited', stdout: done })
-      expect(unavailable).not.toHaveBeenCalled()
-      clearSideBuilds()
-      const coldCompiler = vi.spyOn(compiler, 'wasmContinuationCompilerLoaded').mockReturnValue(false)
-      try {
-        await expect(run(device().builds)).rejects.toBeInstanceOf(HostFaultError)
-        expect(unavailable).toHaveBeenCalledTimes(1)
-      } finally { coldCompiler.mockRestore() }
-    } finally { unavailable.mockRestore() }
+    expect(await run(second.builds)).toMatchObject({ status: 'exited', stdout: done })
     expect(second.compiled.size).toBe(0)
 
     // A build under the wrong key (liba's program for libb) is not taken: libb is compiled here

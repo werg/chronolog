@@ -284,7 +284,7 @@ describe('Layer 3 — portable continuation prototype', () => {
     for (let quantum = 0; quantum < 512; quantum++) {
       let outcome: Awaited<ReturnType<typeof runWasmContinuationQuantum>>
       try {
-        outcome = await runWasmContinuationQuantum(program, { entry: 'run', fuelPolicy, maxFuel: 1_000_000_000, quantumFuel: 1_000_000 }, checkpoint)
+        outcome = await runWasmContinuationQuantum(program, { entry: 'run', fuelPolicy, maxFuel: 1_000_000_000, quantumFuel: 100 }, checkpoint)
       } catch (error) { failure = error; break }
       if (outcome.status !== 'suspended') throw new Error('infinite recursion returned')
       checkpoint = outcome.checkpoint

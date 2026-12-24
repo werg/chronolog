@@ -138,14 +138,16 @@ describe.each(['/db/notes/exec', '/sys/topics/wm/ctl'] as const)('%s', path => {
   it('sends any number of commands: a process with many goes on in a next step, and one that cannot is told', async () => {
     const many = [times(3000, write('a'), SYNC)]
     expect((await (await machine(path, [times(700, write('a'), SYNC)]))()).writes?.[topic]).toHaveLength(700)
-    const process = await machine(path, [...many, RESIDENT], 0, 'io+fuel')
-    const steps = [await process()]
-    while (steps.at(-1)!.status === 'suspended') steps.push(await process({ checkpointRoot: steps.at(-1)!.checkpointRoot! }))
-    expect(steps.length).toBeGreaterThan(1)
-    expect(steps.at(-1)).toMatchObject({ exitCode: 0 })
-    expect(steps.flatMap(s => s.writes?.[topic] ?? [])).toEqual(Array.from({ length: 3000 }, () => sent('a')))
-    // Without points to stop at, the call there is no room for says so; so does one no step has room for
-    const told = await (await machine(path, [...many, RESIDENT]))()
+    for (const polls of ['io', 'io+fuel'] as const) {
+      const process = await machine(path, [...many, RESIDENT], 0, polls)
+      const steps = [await process()]
+      while (steps.at(-1)!.status === 'suspended') steps.push(await process({ checkpointRoot: steps.at(-1)!.checkpointRoot! }))
+      expect(steps.length).toBeGreaterThan(1)
+      expect(steps.at(-1)).toMatchObject({ exitCode: 0 })
+      expect(steps.flatMap(s => s.writes?.[topic] ?? [])).toEqual(Array.from({ length: 3000 }, () => sent('a')))
+    }
+    // Where it cannot stop, in one long line of calls, the call there is no room for says so; so does one no step has room for
+    const told = await (await machine(path, [...Array.from({ length: 3000 }, () => [write('a'), SYNC]).flat(), RESIDENT]))()
     expect(told).toMatchObject({ exitCode: NOSPC })
     expect(told.writes![topic]!.length).toBeGreaterThan(64)
     const large = await (await machine(path, [times(4000, write('a')), SYNC, RESIDENT]))()

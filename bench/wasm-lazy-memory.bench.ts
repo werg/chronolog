@@ -134,7 +134,7 @@ const ms = (t: number) => `${t.toFixed(1)} ms`
 async function compile(source: Uint8Array, build: Build, maxMemoryBytes: number) {
   const start = performance.now()
   const compiled = await compileWasmContinuation(source, {
-    allowWasi: true, maxMemoryBytes, polls: build === 'io' ? 'io' : 'fuel', residency: build !== 'plain',
+    allowWasi: true, maxMemoryBytes, polls: build === 'io' ? 'io' : 'io+fuel', residency: build !== 'plain',
   })
   return { compiled, compileMs: performance.now() - start }
 }

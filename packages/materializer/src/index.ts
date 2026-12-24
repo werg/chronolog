@@ -33,7 +33,6 @@ export { compileWasmFork, importsFork, WASM_FORK_GLOBAL_PREFIX } from './wasm-fo
 export { compileDeepCalls, type DeepCallModule, type DeepCallOptions } from './wasm-deep-calls.js'
 export { assertImageable } from './wasm-image.js'
 export { WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
-export * from './wasm-strip-residency.js'
 export * from './program-builds.js'
 export { WASM_CONTINUATION_COMPILER, type ContinuationProfile, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 export * from './derivation.js'

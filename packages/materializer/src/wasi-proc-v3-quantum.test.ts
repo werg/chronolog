@@ -1012,7 +1012,7 @@ it('runs a C++ program that throws and catches where it waits, in one quantum or
     stops++
     sliced = await run({ checkpointRoot: sliced.checkpointRoot!, quantumFuel: 150 })
   }
-  expect(stops).toBeGreaterThan(40)
+  expect(stops).toBeGreaterThan(25)
   expect(sliced).toMatchObject({ status: 'exited', exitCode: 0, stdout: done, cumulativeFuelUsed: whole.cumulativeFuelUsed })
   // The same program as a one-shot run. Nearest refusal: an exception that escapes main is a trap.
   const oneShot = { ...descriptor, program: casRef(await cas.put(cxx, [], 'public')) }

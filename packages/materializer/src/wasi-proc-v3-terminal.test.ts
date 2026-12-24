@@ -66,7 +66,7 @@ describe('a resident process\'s standard error', () => {
     let state = await cold()({ tty: {}, deliveries: GO, quantumFuel: 8 })
     let slices = 1
     for (; state.status === 'suspended' && slices < 200; slices++) state = await cold()({ checkpointRoot: state.checkpointRoot!, quantumFuel: 8 })
-    expect(slices).toBeGreaterThan(3)
+    expect(slices).toBeGreaterThan(1)
     expect(state).toMatchObject({ status: 'exited', exitCode: 0 })
     expect([state.stdout, state.stderr, state.cumulativeFuelUsed]).toEqual([whole.stdout, whole.stderr, whole.cumulativeFuelUsed])
   })

@@ -15,7 +15,7 @@ import { device } from './wasi-proc-v3-test-fixture.js'
  * change here.
  */
 const RECORDED = {
-  metered: 'd7543aaacaec37a7', fast: 'a2f8af196171351b', slices: '12a09ad883c049db', size: 'c2d63ff58525a338', resident: '8c4a7754f134174d',
+  metered: 'd7543aaacaec37a7', io: '', slices: '', resident: '8c4a7754f134174d',
   library: '7f66932da0d95833',
   deep: { value: 450241.5000336001, fuel: 553_622n, saved: ['eba054a181163edf', 'e84c82b17da74dc6', '733d28cb1cb503fd'] },
   command: '44eb14073bf75f0a',
@@ -29,7 +29,7 @@ it('programs are compiled, run, charged and saved as in every patch of this vers
     metered: digest(instrumentWasmModule(source, { memoryMaxBytes: 10 * PAGE }).bytes),
   }
   for (const [name, options] of Object.entries({
-    fast: { polls: 'fuel' }, slices: { polls: 'io+fuel' }, size: { polls: 'io+fuel', optimize: 'size' }, resident: { polls: 'io+fuel', residency: true },
+    io: { polls: 'io' }, slices: { polls: 'io+fuel' }, resident: { polls: 'io+fuel', residency: true },
   } as const)) found[name] = digest((await compileWasmContinuation(source, { maxMemoryBytes: 10 * PAGE, ...options })).bytes)
 
   const library = assemble(`(module (import "env" "memory" (memory 1)) (import "env" "__indirect_function_table" (table 0 funcref))
