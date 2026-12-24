@@ -197,6 +197,11 @@ export { WASM_BUILTIN_ID }
 
 /** Demand-page faults on nodes already loaded once in the same invocation (cache thrash) before it gives up. */
 const MAX_REPEAT_FAULTS = 256
+/** Bytes one fault that names several nodes loads: little beside a page on a phone. The rest comes with the next run. */
+const FAULT_BYTES = 8 * 1024 * 1024
+/** A call that reads more than this device keeps in memory. The bound is the device's, so the failure is too. */
+const workingSetFault = (cas: ContentAddressedStore, cause: unknown): HostFaultError =>
+  new HostFaultError(`one call reads more content than this device keeps in memory at once (maxCacheBytes ${cas.maxCacheBytes})`, { cause })
 /** Distinct derivations one invocation may wait on (each resolved once, then answered from its host). */
 const MAX_DERIVATIONS_PER_INVOCATION = 64
 /**
@@ -1176,6 +1181,8 @@ export class QuickJsSandbox {
     // Nodes faulted in stay readable until the invocation ends (`retainReads`), even when the
     // working set exceeds the LRU cache.
     const faulted = new Set<string>()
+    /** Bytes loaded that `retainReads` had no room for: only the read cache holds them. */
+    let passing = 0
     let derivations = 0
     let hostReads = 0
     let provisions = 0
@@ -1248,10 +1255,21 @@ export class QuickJsSandbox {
             throw new MissingDependencyError(err.pageFileRoot, 'cas')
           }
           if (err instanceof MissingDependencyError && await (err instanceof MissingContentNodesError
-            ? input.cas.ensureLoadedMany(err.nodes, readPartition).then(held => held[err.nodes.indexOf(err.hash)] === true)
+            ? input.cas.ensureLoadedMany([err.hash, ...err.nodes], readPartition, { maxBytes: Math.min(FAULT_BYTES, input.cas.maxCacheBytes / 4) }).then(held => held[0] === true)
             : input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent }))) {
-            if (faulted.has(err.hash)) repeats++
-            faulted.add(err.hash)
+            if (faulted.has(err.hash)) {
+              repeats++
+              // More than the cache holds has passed through it: no further run holds all of it
+              if (passing > input.cas.maxCacheBytes) throw workingSetFault(input.cas, err)
+            }
+            for (const hash of err instanceof MissingContentNodesError ? err.nodes : [err.hash]) {
+              if (faulted.has(hash)) continue
+              const node = input.cas.getSyncView(hash, readPartition)
+              if (node === null && hash !== err.hash) continue
+              faulted.add(hash)
+              // Gone right after it was loaded: larger than the cache
+              if (!input.cas.retains(hash)) passing += node === null ? Infinity : node.bytes.byteLength
+            }
             continue
           }
           if (err instanceof UnsupportedReducerRuntimeError && provisions < PROVIDED_BUILTINS.length) {
@@ -1295,7 +1313,11 @@ export class QuickJsSandbox {
       const qjs = await loadQuickJsModule(this.#wasmModule)
       const fuel = this.#meterFor(input)
       meters.push(fuel)
-      const result = this.#invokeSync(qjs, input, 0, fuel)
+      let result: ReducerInvocationResult
+      try { result = this.#invokeSync(qjs, input, 0, fuel) } catch (err) {
+        // A node that was loaded and is gone again is no missing content
+        throw err instanceof MissingDependencyError && faulted.has(err.hash) ? workingSetFault(input.cas, err) : err
+      }
       if (fuel.stuck) throw new ReducerStuckError()
       return withUsage(input, result, fuel)
     } finally {

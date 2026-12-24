@@ -719,6 +719,8 @@ export class ContentAddressedStore {
 
   /** Bytes currently held by the in-memory read cache. */
   get cacheBytes(): number { return this.#cacheBytes }
+  /** The bound on the read cache, and on what `retainReads()` keeps beside it (`CasOptions.maxCacheBytes`). */
+  get maxCacheBytes(): number { return this.#maxCacheBytes }
 
   /** Record written hashes from now on, for `collectGarbage({ spareRecent: true })`. Idempotent. */
   trackRecentWrites(): void { this.#recent ??= new Set() }
@@ -1400,8 +1402,12 @@ export class ContentAddressedStore {
     return true
   }
 
-  /** Batched `ensureLoaded(..., { prefetch: false })`: faults all missing hashes via one store `getMany` per 128 keys. */
-  async ensureLoadedMany(hashes: readonly string[], allowedPartition: CasPartition | 'any' = 'any'): Promise<boolean[]> {
+  /**
+   * Batched `ensureLoaded(..., { prefetch: false })`: faults all missing hashes via one store `getMany` per 128 keys.
+   * With `maxBytes` the missing ones are read in order, in slices sized by the largest node so far, and
+   * none after that many bytes: the rest answers false, and the first is always read.
+   */
+  async ensureLoadedMany(hashes: readonly string[], allowedPartition: CasPartition | 'any' = 'any', options: { readonly maxBytes?: number } = {}): Promise<boolean[]> {
     const out = new Array<boolean>(hashes.length).fill(false)
     const missingHashes: string[] = []
     const missingPositions = new Map<string, number[]>()
@@ -1423,17 +1429,28 @@ export class ContentAddressedStore {
       positions.push(i)
     }
     if (missingHashes.length === 0) return out
-    perfCount('cas.fault', missingHashes.length)
-    const loaded = await this.getMany(missingHashes, allowedPartition, { view: true })
-    for (let i = 0; i < missingHashes.length; i++) {
-      const node = loaded[i]
-      if (node === null || node === undefined) continue
-      const hash = missingHashes[i]!
-      this.#retain(hash, node, this.#partitionOf(hash, allowedPartition))
-      for (const pos of missingPositions.get(hash)!) out[pos] = true
+    const maxBytes = options.maxBytes ?? Infinity
+    let bytes = 0, largest = 1
+    for (let at = 0, count = maxBytes === Infinity ? missingHashes.length : 1; at < missingHashes.length && (at === 0 || bytes < maxBytes);) {
+      const slice = missingHashes.slice(at, at + count)
+      perfCount('cas.fault', slice.length)
+      const loaded = await this.getMany(slice, allowedPartition, { view: true })
+      for (const [i, node] of loaded.entries()) {
+        if (node === null) continue
+        const hash = slice[i]!
+        bytes += node.bytes.byteLength
+        largest = Math.max(largest, node.bytes.byteLength)
+        this.#retain(hash, node, this.#partitionOf(hash, allowedPartition))
+        for (const pos of missingPositions.get(hash)!) out[pos] = true
+      }
+      at += slice.length
+      count = Math.max(1, Math.min(count * 4, CAS_GET_MANY_CHUNK, Math.floor((maxBytes - bytes) / largest)))
     }
     return out
   }
+
+  /** Whether the current readers keep `hash` until they are done, whatever else is read. */
+  retains(hash: string): boolean { return this.#retained.has(hash) }
 
   /** The partition a node read under `allowedPartition` is held in. */
   #partitionOf(hash: string, allowedPartition: CasPartition | 'any'): CasPartition {
