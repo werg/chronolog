@@ -80,9 +80,7 @@ it('a service with no voter there keeps nothing and says so; once one comes, it 
   for (let i = 0; i < 3; i++) await payer.sync()
   expect([submitted.mock.calls.length, payer.session.pendingCount, await stored()]).toEqual([1, 1, []])
 
-  const heard = vi.spyOn(payer.session, 'votersCame'), taken = vi.spyOn(host, 'takeOffers')
   const judge = await app(owner)
-  const offers = vi.spyOn(judge.session, 'ingestOffer')
   await vi.waitFor(async () => { clock.ahead += 100; expect(await stored()).toEqual([paid.factId]) }, { timeout: 30_000, interval: 100 })
   expect((await answers()).flat()).toContainEqual(expect.objectContaining({ code: 'VOTERS_JUDGE', voters: 1 }))
   const other = await session(createLogIdentity())
@@ -193,6 +191,31 @@ it('in a private domain nobody is tried: whoever reads it and may not write ther
   await judge.syncWithHost()
   expect([await stored(), judge.knownFact(DOMAIN, factId), await balance(judge, 'p2')]).toEqual([[], undefined, 1_000])
 }, 120_000)
+
+it('a member that names junk in its batch gets no more of it in than one sender may, and what another member names is looked at all the same', async () => {
+  const members = [1, 2, 3].map(() => createLogIdentity()), { owner, session } = await setUp({ factFuel: 20_000, members })
+  const judge = await session(owner), other = await session(members[0]!), junk = await session(createLogIdentity(), undefined), payer = await session(createLogIdentity(), undefined)
+  for (const s of [junk, payer]) await reconcilePeerSessions(judge, s)
+  const ids: string[] = [], known = (some: readonly string[]) => some.filter(id => judge.knownFact(DOMAIN, id) !== undefined)
+  for (let i = 0; i < 4 * TRIED.each; i++) ids.push((await send(junk, pay('nobody', 'p5', 2_000 + i))).factId)
+  const last = (await send(junk, pay('nobody', 'p6', 5_000))).factId
+  // A batch that is in order but for what it names
+  await send(payer, pay('p1', 'p2', 30))
+  await reconcilePeerSessions(payer, other)
+  const side = judge.sequenceHost(DOMAIN), batch = other.sequenceHost(DOMAIN).propose(side.chain())
+  if (batch === null || batch === 'app-state') throw new Error('no batch')
+  const naming = (some: readonly string[], by: string) => side.validate({ ...batch, ids: some }, side.chain(), false, by)
+  expect(naming(ids, orderingKeyOf(members[1]!).publicKeyHex)).toBe('wait')
+  await reconcilePeerSessions(junk, judge)
+  const first = known(ids).length
+  expect(first).toBeGreaterThan(0)
+  expect(first).toBeLessThan(2 * TRIED.each)
+  expect(naming([last], orderingKeyOf(members[2]!).publicKeyHex)).toBe('wait')
+  await reconcilePeerSessions(junk, judge)
+  expect([known(ids).length, known([last])]).toEqual([first, [last]])
+  // It votes for none of it, and nothing of it counts
+  expect(await balance(judge, 'p5')).toBe(1_000)
+}, 180_000)
 
 it('four who order together: two payments with the same money come in at two of them, and everybody counts the same one', async () => {
   const engine = await createWasiProtocolEngine({ bytes: readFileSync(new URL('../../materializer/wasm/engine.wasm', import.meta.url)), manifest: PROTOCOL_ENGINE_MANIFESTS.bft })

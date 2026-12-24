@@ -2858,7 +2858,7 @@ export class LogService {
     const entries = rest(page.entries), votesLeft = rest(votes.entries)
     const keys = await this.#keysBesides(log, [{ after: cursor, rows: entries }, { after: options?.votesAfter, rows: votesLeft }])
     // Where batches settle, the answer about certificates says it (`certificatesAfter`)
-    const { wants } = this.#hasPrograms(log, domain) && this.#laneSegmentsOf(log, domain) === null ? await this.#wanted(logId, domain) : { wants: [] }
+    const { wants } = this.#hasPrograms(log, domain) && this.#laneSegmentsOf(log, domain) === null ? await this.#wanted(log.genesis.logId, domain) : { wants: [] }
     return { entries, votes: votesLeft, keys, more: page.more || votes.more, next: page.next, nextVotes: votes.next, ...(wants.length > 0 ? { wants } : {}), ...(log.restored ? { restored: log.store } : {}) }
   }
 
