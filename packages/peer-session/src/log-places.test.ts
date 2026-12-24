@@ -5,7 +5,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { admitAs, AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { saidBy } from './checkpoint-state-fixture.js'
 import { give } from './entries.fixture.js'
-import { committeePolicy } from './log-anchors.js'
+import { committeePolicy, settlementPolicyProblem } from './log-anchors.js'
 import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
@@ -72,6 +72,15 @@ describe('domains that settle each topic by itself', () => {
     await until(clock, voters, final(voters, x, y), 5_000)
     await expect.poll(() => voters.map(states)).toEqual(voters.map(() => [['x'], ['y']]))
   }, 60_000)
+
+  it('keeps its calendar for good, while others can come to vote', async () => {
+    const { owner, k, open, entries } = await world(), s = await open(owner), ids = k.map(x => x.publicKeyHex)
+    await give(s, AUTHORITY_DOMAIN, entries)
+    const change = (options: Parameters<typeof committeePolicy>[2], voters = ids) => s.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'anchor-quorum', policy: committeePolicy(voters, 'majority', options) } }])
+    for (const other of [{}, { settles: 'topics', closingEveryMs: 30_000 }, { settles: 'topics', slackMs: 5_000 }] as const) expect(await change(other)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(await change({ settles: 'topics' }, ids.slice(1))).toMatchObject({ ok: true })
+    for (const wrong of [{ closingEveryMs: 1_000 }, { settles: 'topics', roundMs: 1_000 }, { settles: 'topics', closingEveryMs: 0 }] as const) expect(settlementPolicyProblem(committeePolicy(ids, 'majority', wrong))).toMatch('closingEveryMs')
+  })
 
   it('settles with one of four away, who finds the same once it is back', async () => {
     const { clock, voters } = await world(), here = voters.slice(0, 3)

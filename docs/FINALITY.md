@@ -363,6 +363,15 @@ The authority itself closes by windows, and so does a domain that takes entries 
   could vote by that, or fewer are present than the liars reckoned with allow, those of the period before go on.
 - **Whoever starts from a state starts at a closing,** and what a voter says of a topic counts only if it said it after the last closing there. So nobody who starts there lacks a word that others count. With the
   state it gets the votes of the last settlement before, and goes on from that one. Where signers have their say by role, a device whose authority starts within the period can't tell who they were, and counts from the next period on.
+- **A batch program says itself which topics an entry uses,** by its bytes alone, and in which turns ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md)). It alone says who may write. Of any other program an entry writes the
+  topics of its commands, and voters name it if its author may write in the log at its date.
+- **A program that takes the place of another does so with the next period** whose voters are fixed after the change was written, as `sinceMs` of the binding says. By then every voter knows it.
+  So no change that somebody hasn't heard of can alter what is in. A topic's first program holds from its own date on.
+- **`accepted` says that an entry counts, `lasts` that its effect stays** (`LogSession.lasts`, `lasts` of an app's operation). Show a payment as paid once it lasts, mostly after the same exchange. It doesn't last yet
+  while something earlier in a topic it uses is open, while it is refused here, or while a program is the first there and the authority isn't final past the entry. Where it reads or writes something that others may
+  still add to or change, it lasts once that time is closed, unless its program says that this can't make it fail (`fixed`, `spend`). An entry for any other program lasts once the authority is final past it. So with more
+  than the liars reckoned with, and only then, can what lasts still change.
+- **When topics close stays as it was chosen at the start** (`closingEveryMs`, `slackMs`, `maxFutureSkewMs`), since every place is named after it. Who votes can change.
 - **There is no finality certificate** for such a domain: a certificate names entries without their topics. What anybody can check is its signed root.
 
 ### The draw
@@ -999,6 +1008,7 @@ need the hold rule, and the rest is local.
 | Member | Meaning |
 | --- | --- |
 | `factStatus(domain, factId)` | `'provisional' \| 'accepted' \| 'final' \| 'refused' \| 'unknown'` |
+| `lasts(domain, factId)` | Whether its effect stays: it is final, or its domain settles each topic by itself and nothing it rests on is open |
 | `finality(domain)` | `{ policy, finalThroughMs, signers, waitingOn, refused, forks }`. `waitingOn` lists the signers whose votes would move the cut, `forks` the proofs that one lied |
 | `queryFinal(domain, topic, input)` | Query at the final cut. `cut.throughMs` is `F` |
 | `finalCommands(domain, { after, limit })` | Cursor `{ authorTimeMs, factId }` |

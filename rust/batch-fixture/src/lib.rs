@@ -129,7 +129,11 @@ struct Open {
 #[derive(Clone, Copy, PartialEq)]
 enum How {
     Read,
+    /// Read, and never anything else once it is there.
+    Fixed,
     Write,
+    /// Written, and nothing that is added before it can make it fail.
+    Spend,
     Add,
 }
 
@@ -193,11 +197,12 @@ fn names(fact: &Fact, split: u64) -> Vec<(String, Vec<u8>, How)> {
         "pay" | "give" => {
             let from = bytes(&args, 0);
             let to = if word == "pay" { How::Write } else { How::Add };
-            let beside = |key: Vec<u8>| (topic(&from, split), key, How::Write);
+            let beside = |key: Vec<u8>| (topic(&from, split), key, How::Spend);
             vec![beside(from.clone()), beside(prefixed(b'r', &fact.id)), beside(prefixed(b'q', &fact.request)), row(bytes(&args, 1), to)]
         }
         "set" | "del" => one(How::Write),
-        "get" | "chase" => one(How::Read),
+        "get" => one(How::Read),
+        "chase" => one(How::Fixed),
         "put" | "empty" => vec![row(ROUND.to_vec(), How::Write)],
         // Its fourth word is a row, so that it is handed nodes
         "judge" if args.len() > 2 => vec![row(bytes(&args, 2), How::Read)],
@@ -213,6 +218,13 @@ fn uses(fact: &Fact, split: u64) -> BTreeMap<String, How> {
         all.entry(name).and_modify(|was| *was = if *was == how { how } else { How::Write }).or_insert(how);
     }
     all
+}
+/// Whoever is paid comes after whoever pays: what can't be paid keeps nobody else waiting.
+fn turn(fact: &Fact, split: u64, name: &str) -> u64 {
+    match op(&fact.payload) {
+        Some((word, args)) if word == "pay" && name != topic(&bytes(&args, 0), split) => 1,
+        _ => 0,
+    }
 }
 /// The rows of `["many", name, how many]`.
 fn many(args: &[V]) -> impl Iterator<Item = Vec<u8>> {
@@ -425,8 +437,12 @@ impl Program {
                     let part = |name| f.get(name).and_then(|b| b.b()).map(|b| b.to_vec()).ok_or(MESSAGE);
                     let fact = Fact { at_ms: 0, id: Vec::new(), request: Vec::new(), payload: part("payload")?, seal: part("seal")? };
                     self.misbehave(&fact, "bound")?;
-                    let how = |h: How| match h { How::Read => "read", How::Write => "write", How::Add => "add" };
-                    let uses = uses(&fact, split).into_iter().map(|(name, h)| V::L(vec![V::T(name), V::T(how(h).into())])).collect();
+                    let how = |h: How| match h { How::Read => "read", How::Fixed => "fixed", How::Write => "write", How::Spend => "spend", How::Add => "add" };
+                    let uses = uses(&fact, split).into_iter().map(|(name, h)| {
+                            let turn = Some(turn(&fact, split, &name)).filter(|turn| *turn > 0).map(V::U);
+                            V::L([V::T(name), V::T(how(h).into())].into_iter().chain(turn).collect())
+                        })
+                        .collect();
                     let rows = names(&fact, split).len() + 1;
                     facts.push(map([("fuel", V::U(count(&fact.payload))), ("room", V::U(room(&fact.payload, rows))), ("uses", V::L(uses))].into_iter().chain(entry(&fact).map(|e| ("entry", e)))));
                 }

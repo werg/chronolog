@@ -399,6 +399,8 @@ export interface LogOperationInspection {
   readonly materialized: LogMaterialized | null
   /** Inside its domain's final cut and folded in the final prefix, or refused for good. */
   readonly finalized: boolean
+  /** Its effect stays: it is final, or its domain settles each topic by itself and nothing it rests on is open (`LogSession.lasts`). Show it as done from here on. */
+  readonly lasts: boolean
   /** `accepted`: its signers accepted it but the cut has not passed it yet; `refused`: refused by the service or as late. */
   readonly status: 'provisional' | 'accepted' | 'final' | 'refused'
   readonly excluded: boolean
@@ -2685,6 +2687,11 @@ export class LogApplicationSession {
     return this.session.factStatus(domain ?? this.#defaultDomain(), factId)
   }
 
+  /** Whether the effect a fact has here stays (`LogSession.lasts`); by default in the default domain. */
+  lasts(factId: string, domain?: string): boolean {
+    return this.session.lasts(domain ?? this.#defaultDomain(), factId)
+  }
+
   #defaultDomain(): string {
     return defaultDomainOf(this.genesis).domain
   }
@@ -2787,7 +2794,7 @@ export class LogApplicationSession {
     /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
     subscribe: (params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection> => {
       return observeOperation<LogOperationInspection>(this, params, {
-        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.pending]),
+        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.lasts, value.pending]),
         terminal: value => value.finalized,
       })
     },
@@ -2818,6 +2825,7 @@ export class LogApplicationSession {
       const { record, revisions } = this.#current(operationId, first)
       const withdrawal = this.session.withdrawal(record.domain, record.factId)
       const refused = withdrawal === 'none' ? this.#refused(record) : null, materialized = withdrawal === 'none' ? refused ?? this.#outcomes(record) : this.#withdrawnOutcome(record)
+      const finalized = refused !== null || (withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final')
       return {
         applicationId: this.applicationId,
         author: this.id,
@@ -2828,7 +2836,8 @@ export class LogApplicationSession {
         stored: true,
         pending: materialized !== null ? null : this.session.waitingAsGuest(record.factId) ?? this.#pendingOf(record.domain),
         materialized,
-        finalized: refused !== null || (withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final'),
+        finalized,
+        lasts: finalized || (withdrawal === 'none' && materialized !== null && this.session.lasts(record.domain, record.factId)),
         status: this.#status(record),
         excluded: false,
         revisions,

@@ -168,8 +168,8 @@ describe('topics', () => {
     const [a, b] = [peopleOf('t1', setting, 2), peopleOf('t10', setting, 1)]
     const uses = (payload: Uint8Array) => program.bound(setting, facts([payload]))[0]!.uses
     // As bytes, `t1` comes before `t10`, and that before `t2`
-    expect(uses(pay(b[0]!, a[0]!, 1))).toEqual([{ name: 't1', how: 'write' }, { name: 't10', how: 'write' }])
-    expect(uses(give(b[0]!, a[0]!, 1))).toEqual([{ name: 't1', how: 'add' }, { name: 't10', how: 'write' }])
+    expect(uses(pay(b[0]!, a[0]!, 1))).toEqual([{ name: 't1', how: 'write', turn: 1 }, { name: 't10', how: 'write', spends: true }])
+    expect(uses(give(b[0]!, a[0]!, 1))).toEqual([{ name: 't1', how: 'add' }, { name: 't10', how: 'write', spends: true }])
     // Written and added to is written
     expect(uses(give(a[0]!, a[1]!, 1))).toEqual([{ name: 't1', how: 'write' }])
     expect(uses(get(key(a[0]!)))).toEqual([{ name: 't1', how: 'read' }])

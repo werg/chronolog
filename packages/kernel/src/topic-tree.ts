@@ -102,8 +102,8 @@ export const EMPTY_TREE = new TopicTree(null)
 /** What follows from a command's bytes alone. */
 export interface BatchCommandBound {
   readonly fuel: number
-  /** The topics it uses, each once. None for bytes that are no command of the program. */
-  readonly uses: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add' }[]
+  /** The topics it uses, each once. None for bytes that are no command of the program. `fixed`, `spends` and `turn` are for members that agree topic by topic. */
+  readonly uses: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add'; readonly fixed?: true; readonly spends?: true; readonly turn?: number }[]
 }
 export interface BatchCommand {
   readonly entry: LogEntry

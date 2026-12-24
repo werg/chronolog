@@ -30,8 +30,7 @@ import type { AddedToRestored, ServiceCursor, StoredCertificate, StoredRefusal, 
 import { systemClock } from './agreement.js'
 import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import { SessionClosings, withSettled, type HeldNow, type Settled } from './log-session-closings.js'
-import { SessionPlaces } from './log-session-places.js'
-import type { TopicEntry } from './topic-histories.js'
+import { SessionPlaces, type UsedEntry } from './log-session-places.js'
 import { closingFrom, votersFixedMs, VOTING_PERIODS } from './voting-periods.js'
 import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
@@ -106,6 +105,7 @@ import { LogDemand, type DemandTarget } from './log-demand.js'
 import { FoldRetries } from './fold-retries.js'
 
 /** An entry's basis is the first of these its steps have (`factAttestation`). */
+const NO_BINDINGS: ReadonlyMap<string, BindRegister> = new Map()
 const FACT_BASIS_ORDER = ['overturned', 'pending', 'claimed', 'proven', 'verified'] as const
 
 /** The step bases a kept fold may name. */
@@ -2729,7 +2729,7 @@ export class LogSession {
    */
   async #syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number, programs = this.#modulePrograms, restoring = false): Promise<void> {
     if (this.#authorityView === null || programs === null) return
-    const bindingsAtCut = this.#authorityView.bindings(cutTimeMs)
+    const bindingsAtCut = this.#bindingsAt(cutTimeMs)
     const since = this.#authorityView.boundSince(domain)
     // Brought there before: only a topic that runs another program since can need anything
     const last = engine.broughtTo as BroughtTo | undefined
@@ -2765,7 +2765,7 @@ export class LogSession {
 
   /** Whether something was bound in `domain` by `atMs` that `engine` doesn't run yet: a fold does that at the next fact only. */
   #lagsBehind(engine: DomainFoldEngine, domain: string, atMs: number): boolean {
-    return [...this.#authorityView?.bindings(atMs).values() ?? []].some(b => b.domain === domain && needsTrackedBindingSync(engine, b))
+    return [...this.#bindingsAt(atMs).values()].some(b => b.domain === domain && needsTrackedBindingSync(engine, b))
   }
 
   /**
@@ -2795,6 +2795,9 @@ export class LogSession {
       throw cause instanceof FoldInterruptedError ? cause : new FoldInterruptedError({ reason: 'missing-content', missing: contentResourceHashes([b.module]), detail: 'BATCH_PROGRAM_MISSING:' + b.topics[0]!, cause })
     }
   }
+
+  /** What a fold runs for what is dated `atMs`; for `MAX_SAFE_INTEGER`, what is bound and holds now. */
+  #bindingsAt(atMs: number): ReadonlyMap<string, BindRegister> { return this.#authorityView?.bindings(atMs, atMs === Number.MAX_SAFE_INTEGER ? this.#now() : atMs) ?? NO_BINDINGS }
 
   /** The log's on-log bindings as this session's authority view holds them now (empty before it has one). */
   bindings(): readonly BindRegister[] {
@@ -4698,7 +4701,7 @@ export class LogSession {
   /** The bindings in force of `domain` whose program couldn't take over from the one before, which runs on (`runs`). Bind another that can. `reason` is `unknown` on a device that started from a state after that. */
   refusedPrograms(domain: string): readonly { readonly binding: BindRegister; readonly runs: string; readonly reason: string }[] {
     const engine = this.#engines.get(domain)
-    return [...this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []].flatMap(binding => {
+    return [...this.#bindingsAt(Number.MAX_SAFE_INTEGER).values()].flatMap(binding => {
       const at = binding.domain === domain ? engine?.followed.get(binding.topics[0]!) : undefined, runs = binding.topics.map(t => engine?.getBinding(t)).find(hash => hash !== undefined)
       return at?.revision === binding.revision && at.refused !== null && runs !== undefined ? [{ binding, runs, reason: at.refused }] : []
     })
@@ -5191,7 +5194,7 @@ export class LogSession {
 
   /** The programs an entry at `position` runs, by their hashes, and which of them this device lacks. */
   #programsAt(domain: string, position: number): string {
-    return [...this.#authorityView?.bindings(position).values() ?? []].flatMap(b => (b.domain === domain ? [`${bindingProgramHash(b)}${this.#engines.get(domain)?.hasProgram(bindingProgramHash(b)) === true ? '' : '?'}`] : [])).sort().join()
+    return [...this.#bindingsAt(position).values()].flatMap(b => (b.domain === domain ? [`${bindingProgramHash(b)}${this.#engines.get(domain)?.hasProgram(bindingProgramHash(b)) === true ? '' : '?'}`] : [])).sort().join()
   }
 
   /** Fold `domain` on, also where a step rests after it ended in a fault (`FoldInterruption.resting`): for somebody who asks for it. */
@@ -6957,7 +6960,7 @@ export class LogSession {
   async #startFrom(engine: DomainFoldEngine, domain: string, ref: StateRef, atMs: number): Promise<void> {
     await perfTimeAsync('checkpoint.import', async () => { engine.start((await this.#states.open(domain, ref)).rows) })
     // Each change until then was tried: what the state still runs is what goes on
-    engine.followed = new Map([...this.#authorityView?.bindings(atMs).values() ?? []].filter(b => b.domain === domain && runsBatch(b)).flatMap(b =>
+    engine.followed = new Map([...this.#bindingsAt(atMs).values()].filter(b => b.domain === domain && runsBatch(b)).flatMap(b =>
       b.topics.map(t => [t, { revision: b.revision, refused: engine.programAt(b.topics[0]!) === b.programHash ? null : 'unknown' }] as const)))
     if (this.#residentTopics === undefined) await this.#states.loadHere(domain, ref, engine.rows())
     else await engine.hydrateTopics([...this.#residentTopics].filter(topic => engine.hasTopic(topic)))
@@ -7293,22 +7296,61 @@ export class LogSession {
       mayComeNext: ({ id }, { last }) => {
         const entry = known?.get(id), before = known?.get(last.id)
         if (entry === undefined || view === null) return null
-        if (!view.can(entry.by, 'write', this.logId, entry.head.at!)) return false
+        const used = this.#topicEntry(domain, entry)
+        if (used === undefined) return null
+        // Of an entry for batch programs they alone say who may write it (`programsDecide`)
+        if (!view.latest().registers.programsDecide(domain, commandTopics(entry)) && !view.can(entry.by, 'write', this.logId, entry.head.at!)) return false
         // Where others write too, an earlier one may still be on its way
         return { waitMs: before === undefined || before.by === entry.by ? 0 : SHARED_TOPIC_WAIT_MS }
       },
     })
   }
 
-  readonly #topicEntries = new WeakMap<LogEntry, TopicEntry>()
-  /** `entry` with the topics it writes, or undefined while the program that says so isn't here. */
-  #topicEntry(domain: string, entry: LogEntry): TopicEntry | undefined {
-    let made = this.#topicEntries.get(entry)
-    if (made !== undefined) return made
-    const writes = new Set<string>()
-    for (const { topic } of commandsOf(entry)) writes.add(topic)
-    this.#topicEntries.set(entry, made = { id: entry.id, atMs: entry.head.at!, writes: [...writes].sort() })
+  readonly #topicEntries = new WeakMap<LogEntry, { readonly under: string; readonly entry: UsedEntry }>()
+  /** Programs that are being loaded because an entry needs one to say what it uses. */
+  readonly #loadingToRead = new Set<string>()
+  /** `entry` with the topics it uses, or undefined while the program that says so isn't here. */
+  #topicEntry(domain: string, entry: LogEntry): UsedEntry | undefined {
+    const atMs = entry.head.at!, commands = commandsOf(entry), topics = [...new Set(commands.map(c => c.topic))], bindings = [...this.#bindingsAt(atMs).values()].filter(b => b.domain === domain)
+    const bound = bindings.find(b => runsBatch(b) && topics.some(topic => b.topics.includes(topic) || b.topics.includes(templateOf(topic) ?? topic)))
+    // One that couldn't take over from the one before leaves that one running
+    const runs = bound === undefined ? undefined : this.#runsInstead(domain, bound) ?? bound, under = runs === undefined ? '' : `${runs.programHash}/${runs.sinceMs}`
+    const known = this.#topicEntries.get(entry)
+    if (known?.under === under) return known.entry
+    let made: UsedEntry
+    // The log's rights judge it as of its own date, and a program that is the first there may have come later than another: only a final authority can tell
+    if (runs === undefined) made = { id: entry.id, atMs, writes: topics.sort(), adds: [], reads: [], awaits: [], ruledMs: atMs }
+    else {
+      const program = this.#modulePrograms?.get(runs.programHash, domain), [command] = commands
+      if (!isBatch(program) || !program.loaded) { this.#loadToRead(domain, runs); return undefined }
+      const alone = commands.length === 1 && command!.input instanceof Uint8Array ? program.bound([command!.input])[0] : null, uses = alone?.uses.some(u => u.name === command!.topic) === true ? alone.uses : []
+      const writes = uses.filter(u => u.how === 'write'), turns = [...new Set(writes.map(u => u.turn ?? 0))].sort((a, b) => a - b).map(turn => writes.filter(u => (u.turn ?? 0) === turn).map(u => u.name))
+      made = {
+        id: entry.id, atMs, writes: writes.map(u => u.name), ...turns.length > 1 ? { turns } : {}, adds: uses.filter(u => u.how === 'add').map(u => u.name),
+        reads: uses.filter(u => u.how === 'read').map(u => u.name), awaits: uses.filter(u => u.how === 'read' ? u.fixed !== true : u.how === 'write' && u.spends !== true).map(u => u.name), ruledMs: runs.sinceMs <= votersFixedMs(VOTING_PERIODS, this.#genesis!.createdAtMs, atMs) || runs.revision > 0 ? Number.NEGATIVE_INFINITY : atMs,
+      }
+    }
+    this.#topicEntries.set(entry, { under, entry: made })
     return made
+  }
+
+  /** What still runs where the program of `bound` couldn't take over. */
+  #runsInstead(domain: string, bound: BindRegister): BindRegister | undefined {
+    const engine = this.#engines.get(domain), at = engine?.followed.get(bound.topics[0]!)
+    if (engine === undefined || at?.revision !== bound.revision || at.refused === null) return undefined
+    const runs = bound.topics.map(topic => engine.getBinding(topic)).find(hash => hash !== undefined)
+    return bound.earlier?.findLast(b => b.programHash === runs)
+  }
+
+  #loadToRead(domain: string, binding: BindRegister): void {
+    const key = `${domain}/${binding.programHash}`
+    if (this.#loadingToRead.has(key) || this.#modulePrograms === null) return
+    this.#loadingToRead.add(key)
+    void this.#whileOpen(async () => {
+      const program = await this.#programFor(binding)
+      if (isBatch(program)) await program.ready()
+      await this.#refold([domain])
+    }).catch(() => undefined).finally(() => { this.#loadingToRead.delete(key) })
   }
 
   /** The highest cut each domain reached in this session (`#ratchet`). */
@@ -8237,6 +8279,19 @@ export class LogSession {
     // Voted for, but the fold here stopped before it: its outcome isn't known, and nothing shows it
     if (decision === 'accepted' && this.#interrupted.has(domain) && this.#engines.get(domain)?.ahead.getOutcome(factId, 0) === undefined) return 'provisional'
     return decision === 'accepted' ? 'accepted' : 'provisional'
+  }
+
+  /**
+   * Whether the effect an entry has here stays, so that an app may say it is done. What is final lasts. In a domain that settles each topic by itself an
+   * entry often lasts long before that, about one exchange after it was written (`SessionPlaces.lasting`). Elsewhere `accepted` says only that it counts.
+   */
+  lasts(domain: string, factId: string): boolean {
+    const status = this.factStatus(domain, factId)
+    if (status !== 'accepted') return status === 'final'
+    return this.#byTopic(domain) && this.#places.lasting(domain, factId, this.#foldMoves.get(domain)?.count ?? 0, id => {
+      const engine = this.#engines.get(domain)?.ahead, entry = this.#entries.known.get(domain)?.get(id)
+      return engine !== undefined && entry !== undefined && entry.commands.every((_, i) => engine.getOutcome(id, i)?.status === 'accepted')
+    })
   }
 
   /** How many entries this device holds in `domain` that are neither final nor refused. */
@@ -10462,7 +10517,7 @@ export class LogSession {
   #bindingsStand(domain: string, t: number): boolean {
     const view = this.#authorityView
     if (view === null) return true
-    const then = view.bindings(t), now = view.bindings(Number.MAX_SAFE_INTEGER)
+    const then = this.#bindingsAt(t), now = this.#bindingsAt(Number.MAX_SAFE_INTEGER)
     if (then === now) return true
     for (const [key, b] of now) if (b.domain === domain && then.get(key) !== b) return false
     return true
@@ -10475,7 +10530,7 @@ export class LogSession {
   #liveStands(domain: string, last: FoldItem | undefined, next?: FoldItem): boolean {
     if (last !== undefined) return this.#bindingsStand(domain, positionOf(last))
     const since = this.#checkpointBases.get(domain)?.positionMs ?? Number.NEGATIVE_INFINITY, by = next === undefined ? Number.POSITIVE_INFINITY : positionOf(next)
-    return [...this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []].every(b => b.domain !== domain || b.sinceMs <= since || b.earlier === undefined && b.sinceMs <= by)
+    return [...this.#bindingsAt(Number.MAX_SAFE_INTEGER).values()].every(b => b.domain !== domain || b.sinceMs <= since || b.earlier === undefined && b.sinceMs <= by)
   }
 
   /**

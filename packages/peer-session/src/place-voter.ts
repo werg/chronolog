@@ -164,9 +164,9 @@ export interface Saying {
 
 /**
  * After which closing an entry dated `ms` comes, in a topic that is quiet until then: the first one that it needn't wait for
- * another behind. Everybody names it there.
+ * another behind, and no sooner than the one where its own voters begin. Everybody names it there.
  */
-const closingBefore = (times: PlaceTimes, ms: number): number => closingUpTo(times, ms - times.waitMs - 1)
+const closingBefore = ({ times, stretchAt }: Pick<PlaceVoterHost, 'times' | 'stretchAt'>, ms: number): number => Math.max(closingUpTo(times, ms - times.waitMs - 1), (stretchAt(ms)?.from ?? Number.NEGATIVE_INFINITY) - 1)
 
 /** What a voter says by what it holds. It changes nothing. */
 export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'times' | 'held' | 'mayComeNext' | 'stretchAt'>, book: VoteBook, nowMs: number): Saying {
@@ -194,7 +194,7 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
       const place = topics.get(topic)?.place ?? histories.place(topic)
       if (place === null) { keeps = true; continue }
       topics.set(topic, { place, held: [...topics.get(topic)?.held ?? [], entry] })
-      if (entry.atMs > place.closesMs && !mayStand(place, entry, times)) { wantsMs = Math.max(wantsMs, closingBefore(times, entry.atMs)); keeps = true; continue }
+      if (entry.atMs > place.closesMs && !mayStand(place, entry, times)) { wantsMs = Math.max(wantsMs, closingBefore(host, entry.atMs)); keeps = true; continue }
       const says = may(entry, place)
       if (says === false) never = true
       // One that nobody here can judge keeps the closing no longer than it keeps others from their place
@@ -212,6 +212,7 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
     if (wanted > closedMs) closed = wanted
     const nextMs = closingFrom(times, Math.max(oldestMs, closedMs + 1)) + times.waitMs
     if (nextMs > nowMs) againMs = Math.min(againMs, nextMs)
+    if (wantsMs > closedMs && wantsMs + times.waitMs > nowMs) againMs = Math.min(againMs, wantsMs + times.waitMs)
   }
 
   // --- A word for each place that has something to name ---
@@ -221,7 +222,7 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
     if (word === undefined && closed !== null && closed >= place.closesMs) word = { entry: CLOSES, atMs: nowMs }
     if (word?.entry === CLOSES && !waiting.has(topic)) {
       // It said that all before that closes: what comes after it can be named at once
-      const firstMs = held.reduce((ms, e) => e.atMs > place.closesMs ? Math.min(ms, e.atMs) : ms, Number.POSITIVE_INFINITY), afterMs = closingBefore(times, firstMs)
+      const firstMs = held.reduce((ms, e) => e.atMs > place.closesMs ? Math.min(ms, e.atMs) : ms, Number.POSITIVE_INFINITY), afterMs = Number.isFinite(firstMs) ? closingBefore(host, firstMs) : firstMs
       const ahead = Number.isFinite(firstMs) && afterMs >= place.closesMs && afterMs <= myClosedMs ? histories.placeAhead(place, afterMs) : null
       if (ahead !== null) { place = ahead; word = wordOn(book, place, self) }
     }

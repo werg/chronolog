@@ -30,6 +30,18 @@ export interface SessionPlacesHost {
   given(domain: string): void
 }
 
+/** An entry with all that its outcome rests on. */
+export interface UsedEntry extends TopicEntry {
+  /** What it adds to: others may add before it, and it counts there at once. */
+  readonly adds: readonly string[]
+  /** What it only reads. */
+  readonly reads: readonly string[]
+  /** Of all these the topics where something earlier that comes later could still make it fail: it lasts only once they are closed up to its date. */
+  readonly awaits: readonly string[]
+  /** Through which time the authority has to be final so that nothing it says can change this entry any more. */
+  readonly ruledMs: number
+}
+
 /** What a session holds of a domain when it decides it. */
 export interface PlacesNow {
   readonly genesisMs: number
@@ -42,7 +54,7 @@ export interface PlacesNow {
   votersAt(ms: number): VotersThen | null
   readonly facts: readonly HeldFact[]
   /** An entry held, with the topics it writes. One that writes none has no place anywhere, and is out. */
-  entryOf(id: string): TopicEntry | undefined
+  entryOf(id: string): UsedEntry | undefined
   mayComeNext(entry: TopicEntry, place: Place): ReturnType<MayComeNext>
 }
 
@@ -56,6 +68,10 @@ interface Line {
   readonly since: Map<string, number>
   /** What is in or out stays so. */
   readonly decided: Map<string, FactDecision>
+  /** Those that `lasting` found, and what it went by. */
+  lasts: { readonly by: string; readonly ids: ReadonlySet<string> }
+  /** How often it was decided. */
+  turn: number
 }
 
 /** A device's own pace: what can't be judged holds up a topic so long, and an exchange takes about so long. */
@@ -77,6 +93,7 @@ export class SessionPlaces {
     const line = this.#line(domain, now), decisions = new Map<string, FactDecision>()
     if (line === null) return { decisions, finalThroughMs: null, waitingOn: [] }
     line.now = now
+    line.turn++
     const { votes, clock } = this.#host, { histories, decided, since } = line
     histories.read(votes.book(domain), votes.agreeing(domain))
     for (const { id, t } of now.facts) {
@@ -95,6 +112,34 @@ export class SessionPlaces {
     return { decisions, finalThroughMs: finalMs < now.genesisMs ? null : finalMs, waitingOn: [] }
   }
 
+  /**
+   * Whether `id`, which is in, also keeps its effect. Its places are settled, so nothing comes before it in the topics it writes. What can still change it is
+   * something earlier that adds to one of them, what others write in a topic it only reads, or a rule its voters needn't have known. So it lasts once all of these are settled as well, and
+   * at the latest when its time is closed.
+   *
+   * `succeeded` says it of the fold here. A refusal can still turn into a success, by what somebody adds, and then those after it in its topics may come to something else.
+   * `moves` changes with that fold.
+   */
+  lasting(domain: string, id: string, moves: number, succeeded: (id: string) => boolean): boolean {
+    const line = this.#lines.get(domain)
+    if (line === undefined) return false
+    const { now, histories, decided } = line, by = `${line.turn}/${moves}`
+    if (line.lasts.by !== by) {
+      const ids = new Set<string>(), open = new Set<string>()
+      const facts = now.facts.filter(f => f.t > histories.closedMs && decided.get(f.id) !== 'refused').sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : 1))
+      for (const { id, t } of facts) {
+        const entry = now.entryOf(id)
+        // It may touch anything
+        if (entry === undefined) break
+        if (decided.get(id) === 'accepted' && entry.ruledMs <= now.authorityFinalMs && ![...entry.writes, ...entry.reads].some(topic => open.has(topic)) && entry.awaits.every(topic => histories.closedIn(topic) >= t) && succeeded(id)) ids.add(id)
+        else for (const topic of [...entry.writes, ...entry.adds]) open.add(topic)
+      }
+      line.lasts = { by, ids }
+    }
+    const fact = now.entryOf(id)
+    return line.lasts.ids.has(id) || (fact !== undefined && fact.atMs <= histories.closedMs && decided.get(id) === 'accepted')
+  }
+
   #line(domain: string, now: PlacesNow): Line | null {
     const known = this.#lines.get(domain)
     if (known !== undefined) return known
@@ -105,7 +150,7 @@ export class SessionPlaces {
     const stretchAt = (ms: number) => periods.at(ms), entryOf = (id: string) => at().entryOf(id)
     const histories = new PlaceHistories({ times, startsMs, stretchAt, entryOf })
     const line: Line = {
-      domain, now, periods, histories, decided: new Map(), since: new Map(),
+      domain, now, periods, histories, decided: new Map(), since: new Map(), lasts: { by: '', ids: new Set() }, turn: 0,
       voter: new PlaceVoter({
         domain, self: votes.self, clock, times, histories, book: () => votes.book(domain), stretchAt, entryOf,
         held: () => this.#open(line), mayComeNext: (entry, place) => at().mayComeNext(entry, place),

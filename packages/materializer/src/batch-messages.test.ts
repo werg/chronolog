@@ -35,7 +35,7 @@ const row = { table: 'accounts', key: B, value: B, labels: { all: [B] } }
 const rows = { kind: 'rows', emptied: ['notes'], rows: [row], last: true }
 const whole = {
   about, needs, judged, done, verdict, rows,
-  bounds: { kind: 'bounds', facts: [{ fuel: 0n, room: 0n, uses: [] }, { fuel: 5n, room: 7n, uses: [['a', 'read'], ['b', 'add']], entry }] }, topics: { kind: 'topics', names: ['a'] }, ready: { kind: 'ready' }, answer: { kind: 'answer', bytes: B },
+  bounds: { kind: 'bounds', facts: [{ fuel: 0n, room: 0n, uses: [] }, { fuel: 5n, room: 7n, uses: [['a', 'read'], ['b', 'add', 2n], ['c', 'fixed'], ['d', 'spend', 1n]], entry }] }, topics: { kind: 'topics', names: ['a'] }, ready: { kind: 'ready' }, answer: { kind: 'answer', bytes: B },
   refused: { kind: 'refused', code: 'x' }, fault: { kind: 'fault', code: 'state' }, faultOfKey: { kind: 'fault', code: 'key', digest: H }, faultOfTopic: { kind: 'fault', code: 'topics', name: 'a' },
 } satisfies Record<string, Record<string, Tree>>
 
@@ -69,7 +69,7 @@ describe('an answer of a module', () => {
     })
     expect(read({ kind: 'done', topics: [], nodes: [] })).toEqual({ kind: 'done', topics: [], nodes: [], adds: null, each: null, trace: null, next: null })
     expect(read(whole.bounds)).toEqual({ kind: 'bounds', facts: [{ fuel: 0, room: 0, uses: [] }, {
-      fuel: 5, room: 7, uses: [{ name: 'a', how: 'read' }, { name: 'b', how: 'add' }],
+      fuel: 5, room: 7, uses: [{ name: 'a', how: 'read' }, { name: 'b', how: 'add', turn: 2 }, { name: 'c', how: 'read', fixed: true }, { name: 'd', how: 'write', spends: true, turn: 1 }],
       entry: { id: H, request: H, by: H, datedMs: 5, fromMs: 1, untilMs: 9, seen: { recovery: 0, height: 3, digest: H }, chain: { card: H, after: H }, signatures: [{ key: B, message: B, signature: B }] },
     }] })
     expect(readAnswer(verdictMessage({ says: 'outcome', code: 'ok', stage: 'program', fuel: 7, answer: H, roots: [H, null] }))).toEqual(read(verdict))
@@ -131,6 +131,7 @@ describe('an answer of a module', () => {
       ['too many topics', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: Array.from({ length: MAX_BATCH_USES + 1 }, (_, i) => [String(i).padStart(4, '0'), 'read']) }] }],
       ['a topic twice', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['a', 'read'], ['a', 'write']] }] }],
       ['topics out of order', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['b', 'read'], ['a', 'read']] }] }],
+      ['a first turn that is said', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['a', 'write', 0n]] }] }],
       ['a use nobody knows', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['a', 'look']] }] }],
       ['two signatures of one entry', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [], entry: { ...entry, signatures: [entry.signatures[0]!, entry.signatures[0]!] } }] }],
       ['too many steps', { ...done, next: { at: B, left: BigInt(MAX_ADOPT_STEPS) + 1n } }],

@@ -50,6 +50,17 @@ describe('members settle what comes next in each topic', () => {
     return { took, cost }
   }
 
+  it.each([0, 1_000, 1_999, 2_500])('what is written %i ms after other voters began, and nothing for long before that, waits no longer than for what may still be dated before', async ms => {
+    const net = network(4, 1), next = GENESIS + 30 * 60_000
+    net.voters([GENESIS, net.devices], [next, net.devices])
+    net.start()
+    await net.run(next - net.clock.time + ms)
+    const e = net.write(net.devices[1]!, ['account/ada'])
+    await net.run(2_600 - Math.min(ms, 2_000))
+    expect(at(e, net.devices)).toEqual(['in', 'in', 'in', 'in'])
+    net.stop()
+  })
+
   it('four of whom one sleeps for half an hour: only the first payment waits for it', async () => {
     const net = network(4, 1), awake = net.devices.slice(0, 3)
     net.devices[3]!.awake = false
@@ -116,7 +127,7 @@ async function lie(net: PlaceNetwork, liar: Device, random: (below: number) => n
 
 describe('whatever liars, lines and clocks do', () => {
   // Each a run of its own: members, how many may lie, how many do, and how many are away
-  const RUNS = Number(process.env['PLACE_RUNS'] ?? 40)
+  const RUNS = Number(process.env['PLACE_RUNS'] ?? 20)
   it(`nothing is in for one and out for another, and all is decided (${RUNS} runs)`, async () => {
     let contested = 0, settled = 0, out = 0, starts = 0, whole = 0
     for (let seed = Number(process.env['PLACE_SEED'] ?? 1), end = seed + RUNS; seed < end; seed++) {

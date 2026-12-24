@@ -154,6 +154,11 @@ export class PlaceHistories {
     }
     return ms
   }
+  /** Through which time `topic` is closed: nothing dated up to then can still come in there. */
+  closedIn(topic: string): number {
+    const { last } = this.#named.has(topic) ? this.place(topic) ?? {} : {}
+    return last === undefined ? this.#quietMs : last.closes === true ? last.atMs : last.atMs - 1
+  }
   /** The last closing up to `ms` that every topic has behind it. Whoever starts there comes to the same as those who were there before. */
   closingBy(ms: number): number {
     const through = Math.min(ms, this.closedMs)

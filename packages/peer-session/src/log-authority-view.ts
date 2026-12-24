@@ -32,7 +32,8 @@ import { domainFactKey, factsNamedIn,
   type GuestEntry,
 } from './datalog-authority.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
-import { laneOfPolicy, RULE_SOURCE_MAX_BYTES } from './domain-records.js'
+import { laneOfPolicy, RULE_SOURCE_MAX_BYTES, settlesTopics } from './domain-records.js'
+import { holdsFromMs, VOTING_PERIODS } from './voting-periods.js'
 import { utf8 } from '@chronolog/canonical'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
 
@@ -495,8 +496,32 @@ export class LogAuthorityView {
     return this.atTime(cutTimeMs).registers.bindingOf(name) !== undefined || this.#genesis.domains.some(d => d.topics.includes(name))
   }
 
-  bindings(cutTimeMs: number): ReadonlyMap<string, BindRegister> {
-    return this.atTime(cutTimeMs).registers.bindings
+  /**
+   * The bindings as of `cutTimeMs`. In a domain that settles each topic by itself, a program that takes the place of another does so with the first
+   * period whose voters are fixed after that (`VOTING_PERIODS`), and `sinceMs` says when. By then every voter knows of it, so it changes nothing
+   * that is in already. `nowMs`: what holds then, of all that is said by `cutTimeMs`.
+   */
+  bindings(cutTimeMs: number, nowMs = cutTimeMs): ReadonlyMap<string, BindRegister> {
+    const { bindings, domainFinality } = this.atTime(cutTimeMs).registers
+    const singly = (domain: string) => { const first = domainFinality.get(domain)?.[0]; return first !== undefined && settlesTopics(first.verifier) }
+    if (![...bindings.values()].some(b => b.revision > 0 && singly(b.domain))) return bindings
+    const held = [...bindings.values()].map(b => b.revision > 0 && singly(b.domain) ? this.#heldBy(b, nowMs) : b), key = held.map(b => `${b.domain}/${b.topics[0]!}/${b.revision}`).join('\n')
+    const of = this.#holding.get(bindings) ?? new Map<string, ReadonlyMap<string, BindRegister>>()
+    this.#holding.set(bindings, of)
+    let out = of.get(key)
+    if (out === undefined) of.set(key, out = new Map(held.map(b => [b.topics[0]!, b])))
+    return out
+  }
+  readonly #holding = new WeakMap<object, Map<string, ReadonlyMap<string, BindRegister>>>()
+  readonly #held = new Map<string, BindRegister>()
+  /** Of `last` and all it replaced, the one that holds at `ms`. The first one holds from its own date on. */
+  #heldBy(last: BindRegister, ms: number): BindRegister {
+    const { earlier = [], ...bound } = last, all = [...earlier, bound].map((b, i) => i === 0 ? b : { ...b, sinceMs: holdsFromMs(VOTING_PERIODS, b.sinceMs) })
+    const at = Math.max(0, all.findLastIndex(b => b.sinceMs <= ms)), is = all[at]!, key = `${is.domain}/${is.topics.join()}/${is.revision}/${is.programHash}/${is.sinceMs}`
+    let out = this.#held.get(key)
+    // One object for each, as whoever compares two times goes by that
+    if (out === undefined) this.#held.set(key, out = at === 0 ? is : { ...is, earlier: all.slice(0, at) })
+    return out
   }
 
   /**

@@ -87,6 +87,7 @@ import {
   RULE_SOURCE_MAX_BYTES,
   segmentAt,
   orderingKeyProblem,
+  settlesTopics,
   topicTimes,
   whoOrders,
 } from './domain-records.js'
@@ -160,15 +161,15 @@ export interface BindRegister {
   /** When they got this program or initial state (the author time of their `bind`, or of the last change). */
   readonly sinceMs: number
   /**
-   * Where this or an earlier program is a batch program: what was bound before, in order. A program takes over the state of the one before it, or is refused and
+   * Where this or an earlier program is a batch program, or the domain settles each topic by itself: what was bound before, in order. A program takes over the state of the one before it, or is refused and
    * that one goes on, so whoever comes later has to go through all of them.
    */
   readonly earlier?: readonly BindRegister[]
 }
 
-/** `BindRegister.earlier` of what replaces `bound`. */
-export function earlierBindings(bound: BindRegister, interpreterRef: string): { readonly earlier?: readonly BindRegister[] } {
-  if (bound.earlier === undefined && bound.interpreterRef !== BATCH_INTERPRETER_REF && interpreterRef !== BATCH_INTERPRETER_REF) return {}
+/** `BindRegister.earlier` of what replaces `bound`. `singly`: in a domain that settles each topic by itself, where the one before goes on for a while. */
+export function earlierBindings(bound: BindRegister, interpreterRef: string, singly = false): { readonly earlier?: readonly BindRegister[] } {
+  if (!singly && bound.earlier === undefined && bound.interpreterRef !== BATCH_INTERPRETER_REF && interpreterRef !== BATCH_INTERPRETER_REF) return {}
   const { earlier = [], ...last } = bound
   return { earlier: [...earlier, last] }
 }
@@ -3155,6 +3156,8 @@ function usesRefusal(uses: readonly string[] | undefined, name: string, domain: 
   return uses?.includes(name) === true ? null : reject('REGISTRY_NAME_UNLISTED', `${domain} does not list ${name}`)
 }
 
+const settlesSingly = (regs: AuthorityRegisters, domain: string): boolean => { const first = regs.domainFinality.get(domain)?.[0]; return first !== undefined && settlesTopics(first.verifier) }
+
 /** Why `domain` cannot become final under `binding` from `position` on, or null. */
 function finalityRefusal(regs: AuthorityRegisters, domain: string, { verifier, policy }: VerifierBinding, position: number): AuthorityRejected | null {
   if (domain === AUTHORITY_DOMAIN && isSequencePolicy(policy)) return reject('AUTHORITY_MALFORMED', 'the authority domain stays in authored order')
@@ -3470,7 +3473,7 @@ function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: 
       imports: Object.hasOwn(bound.imports, spec) ? { ...bound.imports, [spec]: ref } : bound.imports,
     }
     const programHash = bindingProgramHash(updated)
-    if (programHash !== bound.programHash) regs.bindings.set(bound.topics[0]!, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now, ...earlierBindings(bound, bound.interpreterRef) })
+    if (programHash !== bound.programHash) regs.bindings.set(bound.topics[0]!, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now, ...earlierBindings(bound, bound.interpreterRef, settlesSingly(regs, bound.domain)) })
   }
   return true
 }
@@ -4627,7 +4630,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             revision: bound.revision + 1,
             boundMs: a.topics.map(t => bound.boundMs[bound.topics.indexOf(t)] ?? nowMs),
             sinceMs: nowMs,
-            ...earlierBindings(bound, interpreterRef),
+            ...earlierBindings(bound, interpreterRef, settlesSingly(next, bound.domain)),
           })
           // Local override auto-detaches these topics from any release track with `detachOnLocalOverride: true`.
           for (const [trackId, tr] of next.tracks) {

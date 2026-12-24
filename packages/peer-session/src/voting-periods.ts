@@ -1,7 +1,8 @@
 /**
  * Who votes in a domain that settles its topics singly (docs/FINALITY.md#histories-by-topic): the same ones for a whole
  * period. Whom the authority named by a set time before a period begins, they have the say in it. So nothing that is
- * written waits for the authority, and whoever holds its entries up to that time comes to the same voters.
+ * written waits for the authority, and whoever holds its entries up to that time comes to the same voters. The same goes for the
+ * programs that judge the entries: another one in place of the first takes over with the next period (`LogAuthorityView.bindings`).
  *
  * Where nobody could vote by what it says then, or fewer are present than it takes for the liars reckoned with, those of the period before go on.
  */
@@ -22,6 +23,9 @@ export const VOTING_PERIODS: PeriodTimes = { periodMs: 3_600_000, noticeMs: 300_
 
 /** As of when the authority names the voters of the period that `ms` lies in. */
 export const votersFixedMs = ({ periodMs, noticeMs }: PeriodTimes, genesisMs: number, ms: number): number => Math.max(genesisMs, Math.floor(ms / periodMs) * periodMs - noticeMs)
+
+/** From when on what the authority says at `saidMs` holds in such a domain: from the first period whose voters are fixed no earlier. */
+export const holdsFromMs = ({ periodMs, noticeMs }: PeriodTimes, saidMs: number): number => Math.ceil((saidMs + noticeMs) / periodMs) * periodMs
 
 export interface VotersThen { readonly policy: ResolvedSettlement; readonly voters: Omit<SignerSegment<string>, 'from'> }
 
