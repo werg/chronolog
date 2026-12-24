@@ -539,11 +539,3 @@ export class MachineCallLog {
     this.nextId = 1
   }
 }
-
-/** A replay that asked a different machine call than the attempt before: the log is reset; run again. */
-export class MachineReplayDivergedError extends Error {
-  constructor(detail: string) {
-    super(`MACHINE_REPLAY_DIVERGED:${detail}`)
-    this.name = 'MachineReplayDivergedError'
-  }
-}

@@ -28,9 +28,8 @@ export function isProvidedBuiltin(name: string): name is ProvidedBuiltin {
 }
 
 /**
- * The host half of `chronolog:machine` as a provider supplies it. Today the sandbox carries the
- * bridge itself and only needs the pinned id; the machine bridge's owner extends this when the
- * bridge moves behind the provider's lazy import.
+ * The host half of `chronolog:machine` as a provider supplies it: the id that is pinned. The bridge itself comes with the sandbox,
+ * which loads it before the first invocation that may open a machine.
  */
 export interface MachineBuiltinDriver {
   readonly builtinId: string
