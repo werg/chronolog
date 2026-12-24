@@ -12658,14 +12658,14 @@ export class LogSession {
 
   /** By domain, the entries missing here that a batch being voted on names, each with who answers for it: one object for each member. */
   readonly #proposedNames = new Map<string, Map<string, object>>()
-  readonly #members = new Map<string, object>()
+  readonly #answers = new Map<string, object>()
 
   /** A member put a batch to the vote with entries that this device doesn't hold. Perhaps it let them go because nothing came of them here. */
   #heedProposed(domain: string, missing: readonly string[], by = ''): void {
     const names = this.#proposedNames.get(domain) ?? new Map<string, object>(), news = missing.filter(id => !names.has(id))
     if (news.length === 0) return
-    const name = `${domain}/${by}`, member = this.#members.get(name) ?? {}
-    this.#members.set(name, member)
+    const name = `${domain}/${by}`, member = this.#answers.get(name) ?? {}
+    this.#answers.set(name, member)
     for (const id of news) names.set(id, member)
     this.#proposedNames.set(domain, names)
     void this.#whileRunning(async () => {

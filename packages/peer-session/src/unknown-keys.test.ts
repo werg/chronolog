@@ -2,17 +2,25 @@
 // voter, never the service. It hands them on, keeps what a batch names, and nothing is lost where it lies.
 import { readFileSync } from 'node:fs'
 import { utf8 } from '@chronolog/canonical'
+import { generateEpochKey } from './log-session-identity.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
+import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
+import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, expect, it, onTestFinished, vi } from 'vitest'
 import { config, genesis as rows, pay } from '../../materializer/src/batch-program.test-support.js'
 import { journalIn } from './committee-network.fixture.js'
 import { admitAs } from './datalog-authority.js'
+import { give, held, sealed } from './entries.fixture.js'
+import { votedOn } from './entry-log.js'
 import { TRIED } from './entry-trials.js'
+import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
+import { joinCommittee } from './sequence-member.js'
 import { LogApplicationSession } from './log-application.js'
-import { batchConfig, createLog, createLogIdentity, LogService, LogSession, putGenesis, reconcilePeerSessions, sequencerPolicy, type LogPrincipalIdentity } from './index.js'
+import { batchConfig, bftPolicy, createLog, createLogIdentity, groupEpoch, LogService, LogSession, putGenesis, reconcilePeerSessions, sequencerPolicy, type LogPrincipalIdentity } from './index.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 
+const TIMES = { windowMs: 1_000, intervalMs: 0 }
 const DOMAIN = 'bank', TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1', PEOPLE = Array.from({ length: 12 }, (_, i) => `p${i}`)
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
@@ -27,17 +35,18 @@ const send = async (s: LogSession, input: Uint8Array) => {
   return s.authorCommand({ domain: DOMAIN, topic: bound!.topics[0]!.name, command: 'entry', input })
 }
 
-/** A log whose payments the owner's device orders. The service has no part in that. Everybody has 1,000. */
-async function setUp(factFuel = 10_000_000) {
+const GROUP = 'a1'.repeat(32), KEY = generateEpochKey()
+/** A log whose payments the owner's device orders, or these members together. The service has no part in that. Everybody has 1,000. */
+async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }: { readonly factFuel?: number; readonly isPrivate?: boolean; readonly members?: readonly LogPrincipalIdentity[] } = {}) {
   const clock = { ahead: 0 }, now = () => Date.now() + clock.ahead, owner = createLogIdentity(), orderer = orderingKeyOf(owner), store = new MemoryBytesStore()
   const host = new LogService({ identity: createLogIdentity(), store, now })
   const genesis = await createLog(host, {
-    creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 100, intervalMs: 0, roundMs: 1 },
-    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel, finality: sequencerPolicy(orderer.publicKeyHex, { windowMs: 1_000, intervalMs: 0 }) }],
-    initialAuthority: admitAs(createLogIdentity().id, 'writer'),
+    creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 },
+    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel, finality: members.length === 0 ? sequencerPolicy(orderer.publicKeyHex, TIMES) : bftPolicy([owner, ...members].map(m => orderingKeyOf(m).publicKeyHex), TIMES), ...(isPrivate ? { privacy: { content: { group: GROUP } } } : {}) }],
+    initialAuthority: [createLogIdentity(), ...members].flatMap(m => admitAs(m.id, 'writer')), ...(isPrivate ? { initialGroups: [groupEpoch(GROUP, KEY)] } : {}),
   })
   const app = async (identity: LogPrincipalIdentity, service: LogService = host) => {
-    const own = identity === owner ? { orderingKey: orderer, signing: await journalIn(new MemoryBytesStore(), orderer.publicKeyHex, true, genesis.logId) } : {}
+    const key = orderingKeyOf(identity), own = identity === owner || members.includes(identity) ? { orderingKey: key, signing: await journalIn(new MemoryBytesStore(), key.publicKeyHex, true, genesis.logId) } : {}
     const a = await LogApplicationSession.open({ genesis, identity, store: new MemoryBytesStore(), checkpoints: { publishEvery: 0 }, cas, sandbox, host: service, now, ...own })
     onTestFinished(() => a.close())
     await a.caughtUp()
@@ -46,6 +55,7 @@ async function setUp(factFuel = 10_000_000) {
   const session = async (identity: LogPrincipalIdentity, service: LogService | undefined = host) => {
     const s = new LogSession({ logId: genesis.logId, genesis, identity, ...(service === undefined ? {} : { host: service }), domains: genesis.domains, modules: { cas, sandbox }, now, ...(identity === owner ? { orderingKey: orderer } : {}) })
     onTestFinished(() => s.close())
+    if (isPrivate) s.setGroupKey(GROUP, KEY)
     if (service !== undefined) { await s.bootFromHost(); await s.syncWithHost() }
     return s
   }
@@ -115,7 +125,7 @@ it.each([
 }, 120_000)
 
 it('of two payments with the same money a link brings one in, junk counts against the link, and what a batch names is taken anyway', async () => {
-  const { owner, session, clock } = await setUp(20_000), judge = await session(owner), payer = await session(createLogIdentity(), undefined)
+  const { owner, session, clock } = await setUp({ factFuel: 20_000 }), judge = await session(owner), payer = await session(createLogIdentity(), undefined)
   await reconcilePeerSessions(judge, payer)
   const one = await send(payer, pay('p1', 'p2', 1_000))
   clock.ahead += 5
@@ -135,3 +145,79 @@ it('of two payments with the same money a link brings one in, junk counts agains
   await reconcilePeerSessions(payer, judge)
   expect(judge.knownFact(DOMAIN, third.factId)).toBeDefined()
 }, 120_000)
+
+it('what a batch names is taken by a device that had let it go: there somebody else had spent the money first', async () => {
+  const { owner, session, clock } = await setUp(), judge = await session(owner), other = await session(createLogIdentity(), undefined), [ann, ben] = [await session(createLogIdentity(), undefined), await session(createLogIdentity(), undefined)]
+  for (const s of [other, ann, ben]) await reconcilePeerSessions(judge, s)
+  const one = await send(ann, pay('p1', 'p2', 1_000)), two = await send(ben, pay('p1', 'p3', 1_000))
+  await reconcilePeerSessions(ben, other)
+  await reconcilePeerSessions(ann, other)
+  expect([one, two].map(({ factId }) => other.knownFact(DOMAIN, factId) !== undefined)).toEqual([false, true])
+  await reconcilePeerSessions(ann, judge)
+  for (let i = 0; i < 3; i++) { clock.ahead += 1_100; await judge.syncWithHost() }
+  // The batch comes with the entry it names, or the link is asked for it
+  for (let i = 0; i < 2; i++) await reconcilePeerSessions(judge, other)
+  for (const s of [judge, other]) expect([s.factStatus(DOMAIN, one.factId), await balance(s, 'p1'), await balance(s, 'p2'), await balance(s, 'p3')]).toEqual(['final', 0, 2_000, 1_000])
+}, 120_000)
+
+it('somebody who hands in junk is handed on no more for a while, and everybody else is', async () => {
+  const { owner, app, host, genesis, session, stored } = await setUp({ factFuel: 20_000 }), judge = await app(owner), offered = vi.spyOn(judge.session, 'ingestOffer')
+  const junk = await session(createLogIdentity(), undefined), payer = await session(createLogIdentity(), undefined)
+  for (const s of [junk, payer]) await reconcilePeerSessions(judge.session, s)
+  const handIn = async (from: LogSession, id: string, caller: string) => {
+    const { entry, keys } = held(from, DOMAIN, id)!
+    return (await host.submitEntries(genesis.logId, { domain: DOMAIN, items: [{ entry, keys }] }, caller))[0]!
+  }
+  const voters: unknown[] = []
+  for (let i = 0; i < 3 * TRIED.each && voters.at(-1) !== 0; i++) {
+    const answer = await handIn(junk, (await send(junk, pay('nobody', 'p5', 2_000 + i))).factId, 'one place')
+    voters.push(!answer.ok && answer.code === 'VOTERS_JUDGE' ? answer.voters : answer)
+    await vi.waitFor(() => { expect(offered.mock.calls.length).toBeGreaterThanOrEqual(voters.filter(v => v === 1).length) }, { timeout: 30_000 })
+    await Promise.all(offered.mock.results.map(r => r.value as Promise<void>))
+  }
+  // It had some of them tried
+  expect([voters.length > TRIED.each / 2, voters.at(-1)]).toEqual([true, 0])
+  expect(await stored()).toEqual([])
+  const paid = await send(payer, pay('p6', 'p7', 1))
+  expect(await handIn(payer, paid.factId, 'another')).toMatchObject({ code: 'VOTERS_JUDGE', voters: 1 })
+  await vi.waitFor(async () => { expect(await stored()).toEqual([paid.factId]) }, { timeout: 30_000, interval: 100 })
+}, 120_000)
+
+it('in a private domain nobody is tried: whoever reads it and may not write there brings nothing in, by the service or a link', async () => {
+  const { owner, session, stored, host, genesis } = await setUp({ isPrivate: true }), judge = await session(owner), author = createLogIdentity(), reader = await session(author, undefined)
+  await reconcilePeerSessions(judge, reader)
+  await give(reader, 'authority', judge.heldEntries('authority')!)
+  const { factId } = await send(reader, pay('p1', 'p2', 30)), entry = await sealed(held(reader, DOMAIN, factId)!, author, { group: GROUP, key: KEY })
+  expect(await host.submitEntries(genesis.logId, { domain: DOMAIN, items: [entry] })).toEqual([expect.objectContaining({ ok: false, code: 'UNAUTHORIZED' })])
+  await give(judge, DOMAIN, [entry])
+  await judge.syncWithHost()
+  expect([await stored(), judge.knownFact(DOMAIN, factId), await balance(judge, 'p2')]).toEqual([[], undefined, 1_000])
+}, 120_000)
+
+it('four who order together: two payments with the same money come in at two of them, and everybody counts the same one', async () => {
+  const engine = await createWasiProtocolEngine({ bytes: readFileSync(new URL('../../materializer/wasm/engine.wasm', import.meta.url)), manifest: PROTOCOL_ENGINE_MANIFESTS.bft })
+  const members = [1, 2, 3].map(() => createLogIdentity()), { owner, app, session, stored } = await setUp({ members }), apps = [await app(owner)]
+  for (const m of members) apps.push(await app(m))
+  const reads = (a: LogApplicationSession) => (domain: string) => a.session.peerDomain(domain) !== undefined
+  for (const [i, a] of apps.entries()) for (const b of apps.slice(i + 1)) {
+    const [left, right] = memoryFrameLanePair(), stop = new AbortController(), first = a.publicKeyHex < b.publicKeyHex
+    onTestFinished(() => { stop.abort() })
+    for (const [me, link] of [
+      [a.session, new PeerFactLink({ session: a.session, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: first, signal: stop.signal, peer: b.id })],
+      [b.session, new PeerFactLink({ session: b.session, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.id })],
+    ] as const) {
+      link.start()
+      onTestFinished(me.onPeerFacts(({ domain, copies, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, copies) }))
+    }
+  }
+  for (const a of apps) { const member = await joinCommittee(a.session, { domain: DOMAIN, engine }); onTestFinished(() => member.close()) }
+  const [ann, ben] = [await session(createLogIdentity(), undefined), await session(createLogIdentity(), undefined)]
+  for (const s of [ann, ben]) await reconcilePeerSessions(apps[0]!.session, s)
+  const one = await send(ann, pay('p1', 'p2', 1_000)), two = await send(ben, pay('p1', 'p3', 1_000))
+  await Promise.all([reconcilePeerSessions(ann, apps[1]!.session), reconcilePeerSessions(ben, apps[2]!.session)])
+  await vi.waitFor(() => { for (const a of apps) expect([one, two].map(({ factId }) => a.session.factStatus(DOMAIN, factId))).toContain('final') }, { timeout: 60_000, interval: 100 })
+  await vi.waitFor(async () => { expect((await stored()).length).toBeGreaterThan(0) }, { timeout: 30_000, interval: 100 })
+  const cold = await session(createLogIdentity()), sums = await Promise.all([...apps.map(a => a.session), cold].map(async s => [await balance(s, 'p1'), await balance(s, 'p2'), await balance(s, 'p3')]))
+  expect(new Set(sums.map(String)).size).toBe(1)
+  expect([[0, 2_000, 1_000], [0, 1_000, 2_000]]).toContainEqual(sums[0])
+}, 180_000)
