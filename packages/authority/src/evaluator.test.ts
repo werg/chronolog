@@ -10,7 +10,6 @@ import {
   UNNAMED,
   directCohort,
   isSomebody,
-  listCohort,
   roleProblem,
   type RoleDefinition,
 } from './model.js'
@@ -447,7 +446,7 @@ describe('holders, explain, principal and the non-bricking probe', () => {
 describe('what works for somebody', () => {
   const key = pid(6), other = pid(7), GROUP = 'c'.repeat(64)
   const lentTo = (extra: Page): AuthorityState => stateOf({
-    grants: [['acct:ann', 'writer', PAGE, 100], [key, 'admin', PAGE], ['grp:bots', 'reader', 'topic:chat'], [listCohort('writer', 'home'), 'writer', PAGE], [SIGNED_IN, 'writer', PAGE]],
+    grants: [['acct:ann', 'writer', PAGE, 100], [key, 'admin', PAGE], ['grp:bots', 'reader', 'topic:chat'], [SIGNED_IN, 'writer', PAGE]],
     members: [['grp:bots', other]], accounts: [[writer, 'ann']], worksFor: { [key]: 'ann', [other]: 'ann', 'acct:job': 'ann' }, topics: { chat: 'social' }, ...extra,
   })
 
@@ -464,8 +463,8 @@ describe('what works for somebody', () => {
     expect(governable(stateOf({ grants: [['acct:ann', 'owner', PAGE, 100], [key, 'owner', PAGE]], worksFor: { [key]: 'ann' } }))).toBe(false)
   })
 
-  it('holds nothing for being signed in or on a list, and nothing once nobody answers for it', () => {
-    const none = lentTo({ grants: [[SIGNED_IN, 'writer', PAGE], [listCohort('writer', 'home'), 'writer', PAGE]] })
+  it('holds nothing for being signed in, and nothing once nobody answers for it', () => {
+    const none = lentTo({ grants: [[SIGNED_IN, 'writer', PAGE]] })
     expect([capsOf(none, writer, PAGE, 50), capsOf(none, key, PAGE, 50)]).toEqual([['decide', 'read', 'write'], []])
     expect(capsOf(lentTo({ worksFor: { [key]: null } }), key, PAGE, 50)).toEqual([])
   })

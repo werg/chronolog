@@ -1,28 +1,6 @@
-import type { TrackedMigration } from './release-migration.js'
-import {
-  isWellFormedObservationCut,
-  verifyExportedViewCutQuorum,
-  type ExportedViewCut,
-  type QuorumState,
-} from './log-signatures.js'
-import {
-  canonicalTrackRule,
-  checkTrackedSubscriptionCompleteness,
-  deriveInitialQuorumFromGenesis,
-  evaluateTrackedEntryActivation,
-  MAX_TRACK_RULES,
-  parseReleaseChannelEntry,
-  verifyImportProofBundle,
-  type ReleaseEvidence,
-  type ReleaseChannelEntry,
-  type ImportProofBundle,
-  type PendingImportAssembly,
-  type StagedImportChunk,
-  type TrackRegister,
-  type TrackRule,
-} from './release-track.js'
+import type { BoundMigration } from './binding-sync.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, concatBytes, decodeUtf8, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   accountSubject,
@@ -47,7 +25,6 @@ import {
   isUnboundedSubject,
   keyringSubject,
   keysTarget,
-  listCohort,
   MAX_AUDIENCES,
   MAX_GROUP_DEPTH,
   MAX_SLOTS,
@@ -81,8 +58,7 @@ import {
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import type { GivenEntry } from './log-session-types.js'
-import { decodeKernelCbor, encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntryStatement, type LogEntry, type ShownCheck } from '@chronolog/kernel'
-import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
+import { encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntryStatement, type LogEntry, type ShownCheck } from '@chronolog/kernel'
 import {
   GENESIS_POSITION,
   hasOrder,
@@ -91,13 +67,12 @@ import {
   orderingKeyProblem,
   whoOrders,
 } from './domain-records.js'
-import { REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
-import { isListed, workerOf, listedKeys, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
-import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, MAX_DELEGATION_GRANTS, canonicalChanges, canonicalGrants, delegationGrantKey, deviceSubjectOf, grantOf, principalOfSubject, validGrant, validSeal } from './authority-values.js'
-import { credential, guestName, keyLimit, isWritten, readStatement, isWritable, writeStatement, type Said } from './authority-relations.js'
+import { workerOf, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
+import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, deviceSubjectOf, principalOfSubject, validSeal } from './authority-values.js'
+import { credential, guestName, keyLimit, isWritten, readStatement, writeStatement, type Said } from './authority-relations.js'
 import { applySigners, ordersAfter, seedSigners, withSegment, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 import { isCircle } from '@chronolog/protocol'
 import { changeCircle, settleCircles, type CircleAssertion, type Circles } from './circles.js'
@@ -106,10 +81,9 @@ import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, typ
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
-import type { DomainLogGenesis, DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
-import { isGenesisOf } from './genesis-parts.js'
+import type { DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
 import { EVERY_ORG, gatedCaps, INVITED, isGatedSubject } from './authority-values.js'
-export { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, MAX_ATTESTED_GROUPS, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, deviceSubjectOf, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, principalOfSubject, validDisplayName, validOrgGroups, validSeal } from './authority-values.js'
+export { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, MAX_ATTESTED_GROUPS, MAX_BIND_TOPICS, canonicalOrgGroups, deviceSubjectOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, parseGuestLimits, parseHistoryRetention, parseQuorum, principalOfSubject, validDisplayName, validOrgGroups, validSeal } from './authority-values.js'
 
 /**
  * What a seal can freeze (docs/AUTHORITY_MODEL.md §2.7). `bind` and `release` seal a topic or branch;
@@ -120,7 +94,7 @@ export { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, MAX_ATTESTED_GROUPS, MAX_BIND_T
  * registry names a domain lists. Seals only accumulate: nothing lifts one.
  */
 export type SealableAction =
-  | 'bind' | 'release' | 'finality' | 'privacy' | 'uses' | 'authority_rules' | 'role' | 'grants' | 'govern' | 'track' | `registry:${string}`
+  | 'bind' | 'release' | 'finality' | 'privacy' | 'uses' | 'authority_rules' | 'role' | 'grants' | 'govern' | `registry:${string}`
 /** The target a seal's capability is checked on. */
 function sealTarget(action: string, resource: string): string {
   if (action === 'bind') return `topic:${resource}`
@@ -132,8 +106,7 @@ function sealTarget(action: string, resource: string): string {
 
 /** The on-log program binding of one topic, or of several that run one program and are bound together. */
 export interface BindRegister {
-  readonly tracked?: boolean
-  readonly migrations?: readonly TrackedMigration[]
+  readonly migrations?: readonly BoundMigration[]
   readonly migrationDepths?: Readonly<Record<string, number>>
   /** What it binds, in order: topics, and names like `account/*` for every topic a command makes there (`templateOf`). */
   readonly topics: readonly string[]
@@ -828,57 +801,6 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'group_pseudonyms'; readonly group: string; readonly epoch: number; readonly pseudonyms: readonly string[] }
   /**
-   * Declare an import of view `viewName` of `sourceLogId` under `alias` (needs `bind`), or move it
-   * to a later cut of the same view (needs `read`). A declaration carries the source's genesis,
-   * which must hash to `sourceLogId`; its sequencer is the key every cut must be signed by. The cut
-   * is `statement`, a source settlement statement that names the view.
-   */
-  | {
-      readonly relation: 'import'
-      readonly alias: string
-      readonly sourceLogId: string
-      readonly viewName: string
-      /** The source log's genesis (`{ logId, creator, ... }`); required to declare. */
-      readonly sourceGenesis?: DomainLogGenesis
-      readonly cut: ExportedViewCut
-      /**
-       * What changed in a `chronolog-delegation-view/v1` view since the cut the import holds (since
-       * an empty view when it holds none, or is declared afresh): applied to the held grants they
-       * must give the cut's view root. `partial` stages them for the same cut, to be completed by a
-       * later fact (a large first import spans several). An import a `delegate` rule names
-       * advances only with them.
-       */
-      readonly grants?: DelegationViewChanges
-      /**
-       * Selective Prolly inclusion/range proofs (`chronolog-release-view/v1`) and optional chunk
-       * metadata (`ImportChunkMeta`) or opaque private-channel commitment.
-       */
-      readonly proofs?: ImportProofBundle
-    }
-  /**
-   * Governed release-channel auto-update tracking rule (needs `govern`; individually sealable via
-   * `seal` on `track`). Pins `(alias, sourceLogId, sourceDomain, viewName, authPolicy)` so `bind`
-   * cannot redirect the tracked alias. `null` removes the rule.
-   */
-  | { readonly relation: 'track'; readonly id: string; readonly rule: TrackRule | null }
-  /**
-   * Deterministic soak-maturity activation for a previously imported tracked release entry once
-   * the authority fold's authenticated time reaches `readyAtMs` (needs `read`; idempotent).
-   */
-  | { readonly relation: 'track_activate'; readonly trackId: string; readonly key: string; readonly seq: number; readonly finality?: ReleaseEvidence }
-  /**
-   * Let the current cut of import `alias` (a delegation view, imported with its grants) grant roles
-   * on this page (needs `govern`): each device or account it lists holds `map[its source role]` on the
-   * page, while it stays listed, as long as that role is dominated by `max` (a role naming more is
-   * left out). `maxStalenessMs` lapses the delegation while the cut's source time is older than that
-   * at authority time. `null` removes the rule.
-   */
-  | {
-      readonly relation: 'delegate'
-      readonly alias: string
-      readonly delegation: { readonly map: Readonly<Record<string, string>>; readonly max: string; readonly maxStalenessMs?: number } | null
-    }
-  /**
    * Bind `topics` in `domain` to a pinned program (needs `bind` on each; refused once `bind` on one is
    * sealed). A name like `account/*` binds every topic a command makes there, so none of those can be
    * bound by itself any more (`AUTHORITY_BIND_EXISTS`). What is bound together changes together: a
@@ -1159,7 +1081,7 @@ export const displayNameKey = (principalHex: string, accountId: string | undefin
  * refused (`AUTHORITY_QUORUM_REQUIRED`) if a device becomes an approver, or counts for another
  * account, unless it counts for the account the sign-in service attested for that very device (not
  * on a page that holds every account back: there the approval is a proposal's), or
- * the delegated cuts the fact relays made it one (the source's decision, which the gated `delegate`
+ * another log's rows that the fact shows made it one (that log's decision, which the gated `source`
  * consented to).
  *
  * Residual trust: the quorum counts accounts as the sign-in service attests them. A host attesting
@@ -1469,176 +1391,6 @@ export interface GroupEpochRegister {
   readonly pseudonyms: Map<number, ReadonlySet<string>>
 }
 
-export interface ImportRegister {
-  readonly sourceLogId: string
-  readonly viewName: string
-  readonly sourceDomain?: string
-  /** Who signs the source's cuts: from its genesis on, and by their own steps (`QuorumRotationCert`). */
-  readonly quorum: QuorumState
-  /** Auth mode of the latest committed cut (`'quorum' | 'observation'`). */
-  readonly authKind?: 'quorum' | 'observation'
-  readonly cutTimeMs: number
-  readonly root: string
-  /** A delegation view's entries, by view key (imported with its `grants`). Expiry is compared at lookup. */
-  readonly grants?: ReadonlyMap<string, DelegationGrant>
-  /** Verified exact-key Prolly proof entries (`null` marks proven absence). */
-  readonly entries?: ReadonlyMap<string, Uint8Array | null>
-  /** Verified prefix Prolly range proofs (`prefix -> Map<key, value>`). */
-  readonly ranges?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>
-  /** Opaque source key-group id for a private encrypted Release Channel Log commitment (§4.1). */
-  readonly opaqueGroupId?: string
-  /**
-   * Changes `author` staged by `partial` delegation imports of the signed export cut (a removal is `null`).
-   * Another author's staging, or another cut's, replaces them: one relayer cannot spoil another's.
-   */
-  readonly staged?: { readonly viewRoot: string; readonly author: string; readonly changes: ReadonlyMap<string, DelegationGrant | null> }
-  /**
-   * Per-author pending chunked proof assemblies (`partial: true` chunks for `entries`/`ranges`).
-   * Incomplete assemblies NEVER alter the active cut (`cutTimeMs`, `root`, `entries`, `ranges`).
-   */
-  readonly pending?: ReadonlyMap<string, PendingImportAssembly>
-}
-
-// ---------------------------------------------------------------------------
-// Delegation views: one log's authority gives roles to devices another log lists
-// ---------------------------------------------------------------------------
-
-/*
- * `chronolog-delegation-view/v1`: an exported lookup view (`publishExportedView`, `order-keyed`)
- * listing who holds a role. An entry is keyed as a grant names somebody: `acct:<accountId>` (an account: its devices that
- * joined the target with the host's sign-in attestation for it) or `pid:<key id>` (a device keeping
- * one key across logs: a native app, an agent); its value is the
- * canonical CBOR map `{ role, expiresAtMs? }`. `delegationViewEntries` builds them. A target imports
- * what changed since the cut it holds (`import` with `grants`, `delegationViewChanges`) and keeps
- * the view's prolly tree, so it recomputes the new root in O(changed) and its roles never rest on
- * anything but the source notary's signature.
- */
-
-/** Delegations (`delegate` rules) a log keeps at most. */
-const MAX_DELEGATIONS = 16
-
-/**
- * One entry of a delegation view: an account (the primary form) or one device key. `expiresAtMs` is
- * compared with the target's authority time.
- */
-export type DelegationGrant =
-  | { readonly accountId: string; readonly deviceHex?: undefined; readonly role: string; readonly expiresAtMs?: number }
-  | { /** The key, or its id; the log keeps the id. */ readonly deviceHex: string; readonly accountId?: undefined; readonly role: string; readonly expiresAtMs?: number }
-
-/**
- * A `delegate` rule: each entry of the import's view holds `map[its source role]` on this page, a
- * role `max` dominates (an entry whose mapped role names more, or whose source role the map does not
- * name, holds nothing).
- */
-export interface DelegationRegister {
-  readonly map: Readonly<Record<string, string>>
-  readonly max: string
-  readonly maxStalenessMs?: number
-}
-
-/**
- * What changed in a delegation view between two cuts: the grants `set` (added or changed) and the
- * keys `removed`, each sorted and distinct, none in both. `partial` marks changes a later import
- * of the same cut completes.
- */
-export interface DelegationViewChanges {
-  readonly set: readonly DelegationGrant[]
-  readonly removed: readonly string[]
-  readonly partial?: true
-}
-
-/**
- * The changes that take a delegation view from the grants `from` (null: an empty view) to `to`
- * (`importExportedView` sends them; `parseDelegationViewEntries` reads either side).
- */
-export function delegationViewChanges(from: ReadonlyMap<string, DelegationGrant> | null, to: ReadonlyMap<string, DelegationGrant>): DelegationViewChanges {
-  const set: DelegationGrant[] = []
-  const removed: string[] = []
-  for (const [key, g] of to) {
-    const was = from?.get(key)
-    if (was === undefined || was.role !== g.role || was.expiresAtMs !== g.expiresAtMs) set.push(g)
-  }
-  for (const key of from?.keys() ?? []) if (!to.has(key)) removed.push(key)
-  return canonicalChanges({ set, removed })
-}
-
-const grantValue = (g: DelegationGrant): Uint8Array =>
-  encodeKernelCbor({ role: g.role, ...(g.expiresAtMs !== undefined ? { expiresAtMs: g.expiresAtMs } : {}) })
-
-// The prolly tree of each held cut, built once: an import's changes mutate it to the next cut's root
-const VIEW_TREES = new WeakMap<ReadonlyMap<string, DelegationGrant>, { readonly viewName: string; readonly tree: ProllyMemoryTree }>()
-const NO_GRANTS: ReadonlyMap<string, DelegationGrant> = new Map()
-
-function viewTree(viewName: string, grants: ReadonlyMap<string, DelegationGrant>): ProllyMemoryTree {
-  const held = VIEW_TREES.get(grants)
-  if (held !== undefined && held.viewName === viewName) return held.tree
-  const tree = ProllyMemoryTree.build([...grants].map(([key, g]) => ({ key: utf8(key), value: grantValue(g) })), { keyMode: 'order-keyed', domain: `export:${viewName}` })
-  VIEW_TREES.set(grants, { viewName, tree })
-  return tree
-}
-
-/**
- * Apply `changes` to the grants `base` of a view: the new grants, if they are the view whose root
- * is `root`, else null. Hashing is O(changes) against the held tree of `base`.
- */
-function applyViewChanges(
-  viewName: string,
-  base: ReadonlyMap<string, DelegationGrant>,
-  changes: ReadonlyMap<string, DelegationGrant | null>,
-  root: string,
-): Map<string, DelegationGrant> | null {
-  const tree = viewTree(viewName, base).mutate([...changes].map(([key, g]) =>
-    g === null ? { type: 'delete' as const, key: utf8(key) } : { type: 'set' as const, key: utf8(key), value: grantValue(g) }))
-  if (tree.root !== root) return null
-  const grants = new Map(base)
-  for (const [key, g] of changes) {
-    if (g === null) grants.delete(key)
-    else grants.set(key, g)
-  }
-  VIEW_TREES.set(grants, { viewName, tree })
-  return grants
-}
-
-/** The entries of a `chronolog-delegation-view/v1` view, for `publishExportedView` (with `keyMode: 'order-keyed'`). */
-export function delegationViewEntries(grants: readonly DelegationGrant[]): [string, Uint8Array][] {
-  return canonicalGrants(grants).map(g => [delegationGrantKey(g), grantValue(g)])
-}
-
-/** The view root a delegation view of `grants` published as `viewName` has. */
-export function delegationViewRoot(viewName: string, grants: readonly DelegationGrant[]): string {
-  return prollyTreeRoot(delegationViewEntries(grants).map(([k, v]) => ({ key: utf8(k), value: v })), { keyMode: 'order-keyed', domain: `export:${viewName}` })
-}
-
-/** The grant one delegation view entry holds; throws when it is not one (its value encoded canonically included). */
-export function parseDelegationViewEntry(key: Uint8Array | string, value: Uint8Array): DelegationGrant {
-  const k = typeof key === 'string' ? key : decodeUtf8(key)
-  let v: unknown
-  try {
-    v = decodeKernelCbor(value)
-  } catch {
-    throw new Error(`DELEGATION_VIEW_INVALID: the value for ${k.slice(0, 24)} is not CBOR`)
-  }
-  const r = (v ?? {}) as { role?: unknown; expiresAtMs?: unknown }
-  const g = grantOf(k, r.role as string, r.expiresAtMs as number | undefined)
-  if (!validGrant(g)) throw new Error(`DELEGATION_VIEW_INVALID: ${k.slice(0, 24)} is not a delegation grant`)
-  // The value must be the canonical encoding, or the root a target recomputes would differ
-  if (bytesToHex(grantValue(g)) !== bytesToHex(value)) throw new Error(`DELEGATION_VIEW_INVALID: the value for ${k.slice(0, 24)} is not canonical`)
-  return g
-}
-
-/** The grants of a delegation view's entries (as an exported view's cut lists them); throws when they are not one. */
-export function parseDelegationViewEntries(entries: Iterable<{ readonly key: Uint8Array | string; readonly value: Uint8Array }>): DelegationGrant[] {
-  return canonicalGrants([...entries].map(e => parseDelegationViewEntry(e.key, e.value)))
-}
-
-/** The account a device signed in as on this log (an attested join, or a join a delegation let in). */
-
-/** What the lists the page takes roles from give, a grant for each entry whose role counts here: `[subject, role, target, until]`. */
-export function delegatedGrants(regs: MemberRegisters): readonly (readonly [string, string, string, number])[] {
-  const { lists, members } = memberIndex(regs)
-  return lists.flatMap(([cohort, role, target, until]) => [...(members.get(cohort) ?? [])].map(([who, end]) => [who, role, target, Math.min(end, until)] as const))
-}
-
 /** `AuthorityRegisters` as plain maps and sets. */
 /** A grant (`grant`): `subject` holds `role` on `target` until `untilMs` (none: no expiry). */
 export interface GrantRegister {
@@ -1777,7 +1529,6 @@ export interface AuthorityRegistersRecord {
   /** Every fact applied, one after the other, as one digest (`historyAfter`, hex). */
   readonly history: string
   readonly groups: ReadonlyMap<string, GroupEpochRegister>
-  readonly imports: ReadonlyMap<string, ImportRegister>
   readonly bindings: ReadonlyMap<string, BindRegister>
   readonly seals: ReadonlySet<string>
   readonly wrapKeys: ReadonlyMap<PrincipalId, string>
@@ -1820,10 +1571,6 @@ export interface AuthorityRegistersRecord {
   readonly quorum: QuorumConfig | null
   /** Pending governance proposals by id. */
   readonly proposals: ReadonlyMap<string, ProposalRegister>
-  /** Delegation rules (`delegate`) by import alias. */
-  readonly delegations: ReadonlyMap<string, DelegationRegister>
-  /** Governed release-channel tracking rules (`track`) by track id. */
-  readonly tracks?: ReadonlyMap<string, TrackRegister>
   /** The page's recovery guardians (`guardians`); absent: none. */
   readonly guardians: LogGuardiansRegister | null
   /** Pending recovery requests by requesting device. */
@@ -1921,7 +1668,7 @@ const AGENT_ACCOUNT = /^(?:agent|mcp):/u
 
 const MEMBERS = new WeakMap<MemberRegisters, { readonly of: readonly unknown[]; readonly members: ReturnType<typeof nextMembers> }>()
 const memberSources = (r: MemberRegisters): readonly (ReadonlyMap<string, unknown> | ReadonlySet<string>)[] =>
-  [r.devices, r.accounts, r.keyringScopes, r.revoked, r.grants, r.groupMembers, r.banned, r.worksFor, r.joinGroups, r.imports, r.delegations, r.roleDefs, r.domainFinality]
+  [r.devices, r.accounts, r.keyringScopes, r.revoked, r.grants, r.groupMembers, r.banned, r.worksFor, r.joinGroups, r.roleDefs, r.domainFinality]
 
 /** Who is where under `regs` (`Members`), made from those it was cloned from where it was. */
 export function memberIndex(regs: MemberRegisters): ReturnType<typeof nextMembers> {
@@ -1983,7 +1730,7 @@ export const seatDevices = (regs: AuthorityRegisters, who: string): readonly str
 const seatSide = (regs: AuthorityRegisters) => {
   const members = memberIndex(regs)
   // A key that never came has a seat where it is given something by name
-  const known = (device: string): boolean => regs.devices.has(principalOfSubject(device)) || isListed(members, device) || members.memberOf.has(device)
+  const known = (device: string): boolean => regs.devices.has(principalOfSubject(device)) || members.memberOf.has(device)
   // A keyring is no member, nor is a key that works for somebody: with a seat of its own it would be its person's second vote
   return { state: keyFacts(regs), onSignIn: (device: string) => regs.settledJoins.get(principalOfSubject(device)) === false, knows: (device: string) => known(device) && !regs.worksFor.has(device) && !(regs.keyringScopes.size > 0 && regs.keyringScopes.has(principalOfSubject(device))) }
 }
@@ -2164,17 +1911,15 @@ export function admitAs(
 export function authorityPrincipals(regs: MemberRegisters): Set<PrincipalId> {
   const out = new Set<PrincipalId>()
   for (const key of regs.devices) if (!regs.revoked.has(key)) out.add(key)
-  for (const key of listedKeys(memberIndex(regs))) if (!regs.revoked.has(key)) out.add(key)
   return out
 }
 
 /**
- * Whether device `principalHex` has joined the page: admitted (or listed by a delegation) and not
- * removed. A key that has not joined writes only as a guest, even where `@anyone` holds `write`.
+ * Whether device `principalHex` has joined the page: admitted and not removed. A key that has not joined writes only as a guest, even where `@anyone` holds `write`.
  */
 export function isJoined(regs: MemberRegisters, principalHex: string): boolean {
   const key = principalOf(principalHex)
-  return !regs.revoked.has(key) && (regs.devices.has(key) || isListed(memberIndex(regs), `pid:${key}`))
+  return !regs.revoked.has(key) && regs.devices.has(key)
 }
 
 /**
@@ -2255,7 +2000,6 @@ function keyringVotes(genesis: AuthorityGenesis, regs: AuthorityRegisters, princ
 export function quorumApproves(genesis: AuthorityGenesis, regs: AuthorityRegisters, keyOrId: string): boolean {
   const principalHex = principalOf(keyOrId)
   const approvers = regs.quorum?.approvers
-  // Only a device the page itself admitted votes: a key a delegation lists would let its source mint votes
   if (approvers === undefined || regs.keyringScopes.has(principalHex) || !regs.devices.has(principalHex) || !isMember(genesis, regs, principalHex)) return false
   return isApprover(authorityStateOf(genesis, regs), regs, deviceSubjectOf(principalHex), approvers)
 }
@@ -2266,28 +2010,6 @@ export function quorumApproverAccounts(genesis: AuthorityGenesis, regs: Authorit
   if (regs.quorum === null) return out
   for (const p of membersOf(genesis, regs)) if (quorumApproves(genesis, regs, p)) out.add(approverKey(regs, p))
   return out
-}
-
-/**
- * The signers from whom the next cut of an import goes on: those the import `alias` holds where it follows
- * this very view, else those the source's genesis names (undefined without one).
- */
-export function importSigners(regs: Pick<AuthorityRegisters, 'imports'>, of: { readonly alias: string; readonly sourceLogId: string; readonly viewName: string },
-  genesis: Parameters<typeof deriveInitialQuorumFromGenesis>[0] | undefined): QuorumState | undefined {
-  const held = regs.imports.get(of.alias)
-  if (held !== undefined && held.sourceLogId === of.sourceLogId && held.viewName === of.viewName) return held.quorum
-  return genesis === undefined ? undefined : deriveInitialQuorumFromGenesis(genesis, of.viewName)
-}
-
-/**
- * Who signs this log's exported views (a Home's list): the owners' devices, recovery codes and passkeys
- * that hold `bind`, no keyring of a service (`central`) or of another log (`home`). Worked out from the registers alone, so that the service and every device find the same set.
- * A code counts even where its person left it with a service that can open it: without it, a Home whose
- * devices are all lost could never publish again.
- */
-export function viewSigners(genesis: AuthorityGenesis, regs: AuthorityRegisters): PrincipalId[] {
-  const state = authorityStateOf(genesis, regs)
-  return [...membersOf(genesis, regs)].filter(p => !['central', 'home'].includes(regs.keyringScopes.get(p) ?? '') && (['govern', 'bind'] as const).every(cap => canOn(state, deviceSubjectOf(p), cap, PAGE, regs.timeMs))).sort()
 }
 
 /** Whether an entry by `authorHex` at `at` may remove `principalHex` (`revoke_device`, `revoke_keyring`). */
@@ -2430,8 +2152,6 @@ export class AuthorityRegisters {
   history = NO_HISTORY
   /** Key groups: current epoch, the oldest epoch still writable, and each epoch's key commitment. */
   readonly groups: Map<string, GroupEpochRegister>
-  /** Active imports by alias. */
-  readonly imports: Map<string, ImportRegister>
   /** On-log program bindings, each by the first of its `topics` (`bindingOf`). */
   readonly bindings: Map<string, BindRegister>
   /** Seals, as `${action}:${resource}`; never removed. */
@@ -2479,10 +2199,6 @@ export class AuthorityRegisters {
   quorum: QuorumConfig | null = null
   /** Pending governance proposals by id, oldest first. */
   readonly proposals: Map<string, ProposalRegister>
-  /** Delegation rules (`delegate`) by import alias. */
-  readonly delegations: Map<string, DelegationRegister>
-  /** Governed release-channel tracking rules (`track`) by track id. */
-  readonly tracks: Map<string, TrackRegister>
   /** The log's recovery guardians (`guardians`); null: none. */
   guardians: LogGuardiansRegister | null = null
   /** Pending recovery requests by requesting device, oldest first. */
@@ -2532,7 +2248,6 @@ export class AuthorityRegisters {
       this.groupMembers = new LayeredMap()
       this.cuts = new LayeredSet()
       this.groups = new LayeredMap()
-      this.imports = new LayeredMap()
       this.bindings = new LayeredMap()
       this.seals = new LayeredSet()
       this.wrapKeys = new LayeredMap()
@@ -2557,8 +2272,6 @@ export class AuthorityRegisters {
       this.signersAsks = new LayeredMap()
       this.signersBefore = new LayeredMap()
       this.proposals = new LayeredMap()
-      this.delegations = new LayeredMap()
-      this.tracks = new LayeredMap()
       this.recoveryRequests = new LayeredMap()
       this.banned = new LayeredSet()
       this.withdrawn = new LayeredMap()
@@ -2597,7 +2310,6 @@ export class AuthorityRegisters {
     for (const [k, v] of src.groups) {
       this.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, startedMs: v.startedMs, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
     }
-    this.imports = cloneMap(src.imports)
     this.bindings = cloneMap(src.bindings)
     this.seals = cloneSet(src.seals)
     this.wrapKeys = cloneMap(src.wrapKeys)
@@ -2627,18 +2339,6 @@ export class AuthorityRegisters {
     this.signersBefore = cloneMap(src.signersBefore)
     this.quorum = src.quorum
     this.proposals = cloneMap(src.proposals)
-    this.delegations = cloneMap(src.delegations)
-    this.tracks = new LayeredMap()
-    for (const [k, v] of src.tracks) {
-      this.tracks.set(k, {
-        id: v.id,
-        rule: v.rule,
-        activeEntries: new Map(v.activeEntries),
-        activeSeqs: new Map(v.activeSeqs),
-        soaking: new Map(v.soaking),
-        detachedTargets: new Set(v.detachedTargets),
-      })
-    }
     this.guardians = src.guardians
     this.recoveryRequests = cloneMap(src.recoveryRequests)
     this.historyRetention = src.historyRetention
@@ -2741,7 +2441,6 @@ export class AuthorityRegisters {
       timeMs: this.timeMs,
       history: this.history,
       groups: this.groups,
-      imports: this.imports,
       bindings: this.bindings,
       seals: this.seals,
       wrapKeys: this.wrapKeys,
@@ -2771,8 +2470,6 @@ export class AuthorityRegisters {
       signersBefore: this.signersBefore,
       quorum: this.quorum,
       proposals: this.proposals,
-      delegations: this.delegations,
-      tracks: this.tracks,
       guardians: this.guardians,
       recoveryRequests: this.recoveryRequests,
       historyRetention: this.historyRetention,
@@ -2810,7 +2507,6 @@ export class AuthorityRegisters {
     r.timeMs = record.timeMs
     r.history = record.history
     for (const [k, v] of record.groups) r.groups.set(k, v)
-    for (const [k, v] of record.imports) r.imports.set(k, v)
     for (const [k, v] of record.bindings) r.bindings.set(k, v)
     for (const v of record.seals) r.seals.add(v)
     for (const [k, v] of record.wrapKeys) r.wrapKeys.set(k, v)
@@ -2840,19 +2536,6 @@ export class AuthorityRegisters {
     for (const [k, v] of record.signersBefore) r.signersBefore.set(k, v)
     r.quorum = record.quorum
     for (const [k, v] of record.proposals) r.proposals.set(k, v)
-    for (const [k, v] of record.delegations) r.delegations.set(k, v)
-    if (record.tracks !== undefined) {
-      for (const [k, v] of record.tracks) {
-        r.tracks.set(k, {
-          id: v.id,
-          rule: v.rule,
-          activeEntries: new Map(v.activeEntries),
-        activeSeqs: new Map(v.activeSeqs),
-          soaking: new Map(v.soaking),
-          detachedTargets: new Set(v.detachedTargets),
-        })
-      }
-    }
     r.guardians = record.guardians
     for (const [k, v] of record.recoveryRequests) r.recoveryRequests.set(k, v)
     r.historyRetention = record.historyRetention
@@ -3071,7 +2754,6 @@ function targetParentsOf(genesis: AuthorityGenesis, regs: AuthorityRegisters): (
   for (const b of regs.bindings.values()) for (const t of b.topics) add(topicTarget(t))
   // A right on one topic that a command made
   for (const g of regs.grants.values()) add(g.target)
-  for (const [, , target] of delegatedGrants(regs)) add(target)
   for (const target of regs.cuts) add(target)
   for (const g of regs.groups.keys()) add(keysTarget(g))
   for (const b of regs.releases.keys()) add(branchTarget(b))
@@ -3124,22 +2806,6 @@ export type AuthorityRejection =
   | 'AUTHORITY_READ_NOT_PRIVATE'
   /** A grant of `anchor` to an unbounded subject. */
   | 'AUTHORITY_ANCHOR_UNBOUNDED'
-  /** Attempt to redirect or alter a governed `track` alias without `govern`. */
-  | 'AUTHORITY_TRACK_PINNED'
-  /** Imported cut auth mode does not satisfy the track's `authPolicy`. */
-  | 'AUTHORITY_TRACK_AUTH_POLICY'
-  /** Public authority `import` attempted to carry decrypted private-channel proofs. */
-  | 'AUTHORITY_PRIVATE_CHANNEL_LEAK'
-  /** Private release channel import targeting a public destination without explicit `declassify: true`. */
-  | 'TRACK_PRIVATE_TO_PUBLIC_FORBIDDEN'
-  /** One or more Prolly inclusion/range proofs in `import` failed verification. */
-  | 'AUTHORITY_IMPORT_PROOF_INVALID'
-  /** Conflicting chunk digest for a staged partial `import`. */
-  | 'AUTHORITY_IMPORT_CHUNK_CONFLICT'
-  /** Import cut is missing chunks or required tracked key/prefix proofs. */
-  | 'AUTHORITY_IMPORT_INCOMPLETE'
-  /** `track_activate` submitted before the soaking entry's `readyAtMs` elapsed. */
-  | 'TRACK_SOAK_NOT_ELAPSED'
   /** A pinned hook of the rule set in force (`authorize` or `post`) answered anything but 1. */
   | 'AUTHORITY_HOOK_REFUSED'
   | 'AUTHORITY_SEALED'
@@ -3263,7 +2929,7 @@ function withQuorumCaps(state: AuthorityState, author: string, gated: readonly s
   }
 }
 /** What the approvers of a proposal hold together. No list gives a role without a name, so nobody is in it otherwise. */
-const QUORUM = listCohort('', 'quorum')
+const QUORUM = 'direct:quorum'
 
 const digestsOf = (a: { readonly changingHex: string; readonly lastingHex: string | null }): SeatDigests =>
   ({ changing: hexToBytes(a.changingHex), ...(a.lastingHex !== null ? { lasting: hexToBytes(a.lastingHex) } : {}) })
@@ -3420,7 +3086,7 @@ function expiryPassed(expiries: readonly number[], from: number, to: number): bo
 
 /** Assertions that can take `read` away from someone (then key groups may need a new epoch). */
 const NARROWING: ReadonlySet<string> = new Set([
-  'admit', 'revoke_device', 'revoke_keyring', 'grant', 'revoke_grant', 'role', 'group_member', 'target_policy', 'ban', 'delegate', 'import',
+  'admit', 'revoke_device', 'revoke_keyring', 'grant', 'revoke_grant', 'role', 'group_member', 'target_policy', 'ban',
   'guardians', 'authority_rules', 'recover', 'domain_privacy', 'propose', 'endorse', 'remove_person', 'responsible', 'accept', 'source',
 ])
 
@@ -3448,101 +3114,6 @@ const INVITEE = `pid:${'0'.repeat(64)}`
  * alike (docs/AUTHORITY_MODEL.md §3: one `can` check per assertion, plus dominance where marked).
  * Pure: `regs` is not modified.
  */
-// Both chunked and single-fact imports use the same transition. A delayed activation
-// rereads the latest authenticated entry and reevaluates every guard at this position.
-function applyTrackedCut(regs: AuthorityRegisters, tr: TrackRegister, now: number, author: string,
-  delayed?: { key: string; seq: number; through: number }): void {
-  const rule = tr.rule
-  const cut = regs.imports.get(rule.alias)
-  if (!cut || cut.sourceLogId !== rule.sourceLogId || cut.sourceDomain !== rule.sourceDomain || cut.viewName !== rule.viewName ||
-      rule.policy !== 'auto' || rule.targetPrivateDomain !== undefined || regs.isSealed('govern', PAGE)) return
-  const items = new Map(cut.entries)
-  for (const range of cut.ranges?.values() ?? []) for (const [key, bytes] of range) items.set(key, bytes)
-  const activeSeqs = new Map(tr.activeSeqs)
-  const activeEntries = new Map(tr.activeEntries)
-  const soaking = new Map(delayed ? tr.soaking : [])
-  for (const key of [...items.keys()].sort()) {
-    if (delayed && key !== delayed.key) continue
-    if (!rule.keys.some(k => k.endsWith('*') ? key.startsWith(k.slice(0, -1)) : key === k)) continue
-    const scope = rule.scopes.find(k => key.startsWith(k + '/'))
-    if (!scope) continue
-    const name = key.slice(scope.length + 1)
-    const raw = items.get(key)
-    const entry = raw && parseReleaseChannelEntry(raw)
-    if (!entry || (delayed && entry.seq !== delayed.seq)) continue
-    const bound = scope === 'std' ? regs.bindingOf(name) : undefined
-    const current = activeEntries.get(key)
-    const config = bound?.config as { version?: unknown; stateSchemaVersion?: unknown } | undefined
-    const currentVersion = current?.version ?? (typeof config?.version === 'string' ? config.version : undefined)
-    const currentSchemaVersion = current?.stateSchemaVersion ?? (typeof config?.stateSchemaVersion === 'string' ? config.stateSchemaVersion : undefined)
-    const target = scope === 'template' ? 'branch:' + name : 'topic:' + name
-    const decision = evaluateTrackedEntryActivation({
-      rule, entry, currentSeq: activeSeqs.get(key) ?? 0,
-      ...(currentVersion ? { currentVersion } : {}),
-      ...(currentSchemaVersion ? { currentSchemaVersion } : {}),
-      ...(bound ? { currentInterpreterRef: bound.interpreterRef } : {}),
-      authorityFinalThroughMs: delayed?.through ?? -1,
-      isSealed: regs.isSealed('track', tr.id) || regs.isSealed('track', PAGE) ||
-        (scope === 'std' && regs.isBindSealed(name)) || (scope === 'template' && regs.isSealed('release', name)),
-      isDetached: tr.detachedTargets.has(target) || tr.detachedTargets.has(key),
-    })
-    if (decision.action === 'soaking') {
-      soaking.set(key, { seq: entry.seq, publishedAtMs: entry.publishedAtMs, readyAtMs: decision.readyAtMs })
-      continue
-    }
-    if (decision.action !== 'activate') continue
-    if (decision.mode === 'auto-drv' && (!rule.scopes.includes('migration') || !bound || !currentSchemaVersion)) continue
-    if (!installTrackedEntry(regs, tr, name, scope, entry, now, author, currentSchemaVersion)) continue
-    activeSeqs.set(key, entry.seq)
-    activeEntries.set(key, entry)
-    soaking.delete(key)
-  }
-  regs.tracks.set(tr.id, { ...tr, activeEntries, activeSeqs, soaking })
-}
-
-function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: string, scope: string,
-  entry: ReleaseChannelEntry, now: number, author: string, currentSchema: string | undefined): boolean {
-  if (scope === 'advisory') return true
-  if (scope === 'template') {
-    const { treeRoot, entry: first, files } = entry
-    if (!first || !treeRoot || files === undefined || !isWritable({ relation: 'release', branch: name, treeRoot, entry: first, files })) return false
-    regs.releases.set(name, { treeRoot, entry: first, files, author })
-    return true
-  }
-  if (scope === 'verifier') {
-    const [kind, id, extra] = name.split('/')
-    if (!id || extra !== undefined || (kind !== 'proof' && kind !== 'finality') || !entry.ref || !entry.profile ||
-        !REGISTRY_NAME.test(id) || regs.isSealed(`registry:${id}`, AUTHORITY_DOMAIN)) return false
-    const old = registryAt(regs, id, now + 1)
-    if (!old || old.registry !== kind || old.profile !== entry.profile) return false
-    for (const [domain, segments] of regs.domainFinality) {
-      if (segments.at(-1)?.verifier.verifier === id && regs.isSealed('finality', domain)) return false
-    }
-    regs.registry.set(id, withSegment(regs.registry.get(id) ?? [], { from: now + 1, registry: kind, ref: entry.ref, profile: entry.profile }))
-    return true
-  }
-  if (!entry.pkgRef || (scope !== 'std' && scope !== 'pkg')) return false
-  const ref = entry.pkgRef
-  const spec = scope === 'pkg' ? '/pkg/' + name : name.startsWith('chronolog/') ? name : 'chronolog/' + name
-  const targets = [...regs.bindings.values()].filter(b => (scope === 'std' && b.topics.includes(name)) || Object.hasOwn(b.imports, spec))
-  if (!targets.length || targets.some(b => b.topics.some(t => regs.isBindSealed(t) || tr.detachedTargets.has(topicTarget(t))) ||
-      (entry.requiredInterpreter !== undefined && b.interpreterRef !== entry.requiredInterpreter))) return false
-  const migration = entry.migration === 'auto-drv' ? entry.migrationProgram : undefined
-  if (migration && (targets.length !== 1 || !currentSchema || !migration.fromSchemaVersions.includes(currentSchema) ||
-      migration.toSchemaVersion !== entry.stateSchemaVersion || (migration.exportName && migration.exportName !== 'default'))) return false
-  for (const bound of targets) {
-    const updated = { ...bound, tracked: true,
-      ...(migration && currentSchema ? { migrations: [...bound.migrations ?? [], { program: migration, from: currentSchema, config: bound.config ?? null }] } : {}),
-      ...(migration || bound.migrations ? { migrationDepths: { ...bound.migrationDepths, [bound.programHash]: bound.migrations?.length ?? 0 } } : {}),
-      module: scope === 'std' && bound.topics.includes(name) ? ref : bound.module,
-      imports: Object.hasOwn(bound.imports, spec) ? { ...bound.imports, [spec]: ref } : bound.imports,
-    }
-    const programHash = bindingProgramHash(updated)
-    if (programHash !== bound.programHash) regs.bindings.set(bound.topics[0]!, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now, ...earlierBindings(bound, bound.interpreterRef) })
-  }
-  return true
-}
-
 /** The keys that order a domain by these rules, or did. */
 export const orderingKeys = (segments: readonly FinalitySegment[]): readonly string[] =>
   segments.flatMap(({ verifier: { policy } }) => (isSequencePolicy(policy) ? sequenceMembers(policy).map(m => m.key) : []))
@@ -3561,12 +3132,12 @@ export function ordersDomain(regs: Pick<AuthorityRegistersRecord, 'domainFinalit
   return false
 }
 
-/** Refuse `regs`, which a fact made of `before`, where a key that orders a domain, or did, is or was a device, holds a role or a group, or signs anything else. */
-function orderingKeyRefusal(genesis: AuthorityGenesis, before: AuthorityRegisters, regs: AuthorityRegisters): AuthorityRejected | null {
+/** Refuse `regs` where a key that orders a domain, or did, is or was a device, holds a role or a group, or signs anything else. */
+function orderingKeyRefusal(genesis: AuthorityGenesis, regs: AuthorityRegisters): AuthorityRejected | null {
   const policies = [...regs.domainFinality.values()].flatMap(segments => segments.map(s => s.verifier.policy))
-  const { memberOf } = memberIndex(regs), was = memberIndex(before)
+  const { memberOf } = memberIndex(regs)
   const holds = (subject: string): boolean => (memberOf.get(subject) ?? []).some(([set]) => directGrant(set) !== null || !isOwnCohort(set))
-  const problem = orderingKeyProblem(policies, key => regs.devices.has(principalOf(key)) || isListed(was, deviceSubjectOf(key)) ? 'is or was a device of this log'
+  const problem = orderingKeyProblem(policies, key => regs.devices.has(principalOf(key)) ? 'is or was a device of this log'
     : genesis.trustedIssuers.includes(key) ? 'signs guests in' : holds(deviceSubjectOf(key)) ? 'holds a role or a group' : null)
   return problem === null ? null : reject('ORDERING_KEY_IN_USE', problem.slice('ORDERING_KEY_IN_USE: '.length))
 }
@@ -4432,257 +4003,6 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           next.groups.get(a.group)!.pseudonyms.set(a.epoch, new Set([...listed, ...a.pseudonyms]))
           break
         }
-        case 'import': {
-          // Declaring an alias, or pointing it at another source, is `bind`. Moving a declared alias
-          // to a later cut of the same source only relays newer data (`read`).
-          const declared = next.imports.get(a.alias)
-          const relay =
-            declared !== undefined && declared.sourceLogId === a.sourceLogId && declared.viewName === a.viewName
-          const delegated = next.delegations.has(a.alias)
-          const activeTracks = [...next.tracks.values()].filter(tr => tr.rule.alias === a.alias && tr.rule.policy !== 'off')
-          // Governed source pinning: neither `delegate` nor `track` aliases can be redirected by `bind`.
-          if (delegated && !relay) return reject('AUTHORITY_MALFORMED', `import ${a.alias} gives grants (delegate): remove its delegation before pointing it elsewhere`)
-          if (delegated && a.grants === undefined) return reject('AUTHORITY_MALFORMED', `import ${a.alias} gives grants (delegate): it advances only with its grants`)
-          for (const tr of activeTracks) {
-            if (tr.rule.sourceLogId !== a.sourceLogId || tr.rule.viewName !== a.viewName || tr.rule.sourceDomain !== a.cut.domain) {
-              return reject('AUTHORITY_TRACK_PINNED', `import ${a.alias} is pinned by governed track ${tr.id} to (${tr.rule.sourceLogId}, ${tr.rule.sourceDomain}, ${tr.rule.viewName})`)
-            }
-          }
-          const source = a.sourceGenesis
-          if (!relay && (source === undefined || !isGenesisOf(source, a.sourceLogId))) {
-            return reject('AUTHORITY_MALFORMED', 'the import genesis is not the source log genesis')
-          }
-          const cut = a.cut
-          if (cut.logId !== a.sourceLogId || cut.viewName !== a.viewName) {
-            return reject('AUTHORITY_MALFORMED', 'invalid exported view signature')
-          }
-          let quorum = importSigners(next, a, source)!
-          let authKind: 'quorum' | 'observation'
-          if (cut.v === 2 && cut.auth.kind === 'quorum') {
-            const qres = verifyExportedViewCutQuorum(cut, quorum)
-            if (!qres.ok) return reject('AUTHORITY_MALFORMED', `invalid exported view signature: ${qres.reason}`)
-            quorum = qres.state
-            authKind = 'quorum'
-          } else if (cut.v === 2 && cut.auth.kind === 'observation') {
-            if (!isWellFormedObservationCut(cut)) return reject('AUTHORITY_MALFORMED', 'malformed observation cut')
-            if (preparedCut(entry, cut.auth.certificateRef, cut) === undefined) return reject('AUTHORITY_TRACK_AUTH_POLICY', 'unverified release observation')
-            authKind = 'observation'
-          } else {
-            return reject('AUTHORITY_MALFORMED', 'invalid exported view signature')
-          }
-          // Check governed `authPolicy` for every active track rule on this alias
-          for (const tr of activeTracks) {
-            if (tr.rule.authPolicy === 'observation' && authKind !== 'observation') {
-              return reject('AUTHORITY_TRACK_AUTH_POLICY', `track ${tr.id} requires observation-authenticated cuts`)
-            }
-          }
-          if (relay && (cut.cutTimeMs < declared.cutTimeMs || (cut.cutTimeMs === declared.cutTimeMs && cut.viewRoot !== declared.root))) {
-            return reject('AUTHORITY_MALFORMED', 'stale or conflicting exported view')
-          }
-          // As the source's service does: a cut dated ahead would make every true one after it stale
-          if (cut.cutTimeMs > nowMs + REQUEST_FRESHNESS_MS) return reject('AUTHORITY_MALFORMED', 'the exported view is dated ahead')
-          const refused = need(relay ? 'read' : 'bind', PAGE, relay ? 'relaying an import cut' : 'declaring an import')
-          if (refused !== null) return refused
-
-          // Private-channel confidentiality boundary (§4.1):
-          const privateTracks = activeTracks.filter(tr => tr.rule.targetPrivateDomain !== undefined)
-          const publicTracks = activeTracks.filter(tr => tr.rule.targetPrivateDomain === undefined)
-          if (privateTracks.length > 0 && (a.proofs?.observation !== undefined || a.proofs?.entries !== undefined || a.proofs?.ranges !== undefined)) {
-            return reject('AUTHORITY_PRIVATE_CHANNEL_LEAK', `import ${a.alias} targets a private domain: entries/ranges must stay in encrypted chronolog.track.<group>, not public authority`)
-          }
-          if (a.proofs?.opaquePrivateCommitment !== undefined && privateTracks.length === 0) {
-            const declassified = publicTracks.some(tr => tr.rule.declassify === true)
-            if (!declassified) {
-              return reject('TRACK_PRIVATE_TO_PUBLIC_FORBIDDEN', `private channel import ${a.alias} requires targetPrivateDomain or explicit declassify: true`)
-            }
-          }
-
-          const baseRegister: ImportRegister = {
-            sourceLogId: a.sourceLogId,
-            viewName: a.viewName,
-            sourceDomain: cut.domain,
-            quorum,
-            authKind,
-            cutTimeMs: cut.cutTimeMs,
-            root: cut.viewRoot,
-            ...(a.proofs?.opaquePrivateCommitment !== undefined ? { opaqueGroupId: a.proofs.opaquePrivateCommitment.sourceGroupId } : {}),
-          }
-
-          if (privateTracks.length && (!a.proofs?.opaquePrivateCommitment || a.grants)) {
-            return reject('AUTHORITY_PRIVATE_CHANNEL_LEAK', 'private imports require a commitment only')
-          }
-          if (activeTracks.length && a.grants) return reject('AUTHORITY_MALFORMED', 'delegation and release proofs cannot share an alias')
-          // Path A: Selective Prolly inclusion/range proof bundle with chunked pending-import state machine (§5.2)
-          if (a.proofs !== undefined && a.proofs.opaquePrivateCommitment === undefined) {
-            const verified = verifyImportProofBundle(cut.viewRoot, a.viewName, a.proofs)
-            if (!verified.ok) return reject('AUTHORITY_IMPORT_PROOF_INVALID', verified.reason)
-            const chunk = a.proofs.chunk
-            const held = relay ? declared : undefined
-
-            if (chunk !== undefined && chunk.chunkCount > 1) {
-              const prevPendingMap = new Map(held?.pending ?? [])
-              const prevAuthor = prevPendingMap.get(author)
-              const sameTarget = prevAuthor !== undefined && prevAuthor.cutTimeMs === cut.cutTimeMs && prevAuthor.viewRoot === cut.viewRoot && prevAuthor.chunkCount === chunk.chunkCount
-              const chunks = new Map<number, StagedImportChunk>(sameTarget ? prevAuthor.chunks : [])
-              const existingChunk = chunks.get(chunk.chunkIndex)
-              if (existingChunk !== undefined) {
-                if (existingChunk.chunkDigest !== verified.chunkDigest) {
-                  return reject('AUTHORITY_IMPORT_CHUNK_CONFLICT', `conflicting digest for chunk ${chunk.chunkIndex} of import ${a.alias}`)
-                }
-              } else {
-                chunks.set(chunk.chunkIndex, { chunkDigest: verified.chunkDigest, entries: verified.entries, ranges: verified.ranges })
-              }
-              if (chunk.partial) {
-                prevPendingMap.set(author, { cutTimeMs: cut.cutTimeMs, viewRoot: cut.viewRoot, chunkCount: chunk.chunkCount, chunks })
-                // Incomplete import MUST leave the previous active cut completely intact!
-                if (held !== undefined) {
-                  next.imports.set(a.alias, { ...held, pending: prevPendingMap })
-                } else {
-                  next.imports.set(a.alias, { ...baseRegister, cutTimeMs: 0, root: '', pending: prevPendingMap })
-                }
-                break
-              }
-              // Final completing chunk: verify all 0..chunkCount-1 chunks exist before committing atomically
-              if (chunks.size !== chunk.chunkCount) {
-                return reject('AUTHORITY_IMPORT_INCOMPLETE', `completing chunk for ${a.alias} received with only ${chunks.size}/${chunk.chunkCount} chunks`)
-              }
-              const assembledEntries = new Map<string, Uint8Array | null>()
-              const assembledRanges = new Map<string, ReadonlyMap<string, Uint8Array>>()
-              for (let idx = 0; idx < chunk.chunkCount; idx++) {
-                const c = chunks.get(idx)
-                if (c === undefined) return reject('AUTHORITY_IMPORT_INCOMPLETE', `missing chunk ${idx} for ${a.alias}`)
-                for (const [k, v] of c.entries) assembledEntries.set(k, v)
-                for (const [p, m] of c.ranges) assembledRanges.set(p, m)
-              }
-              const complete = checkTrackedSubscriptionCompleteness(publicTracks.map(t => t.rule), assembledEntries, assembledRanges)
-              if (!complete.ok) return reject('AUTHORITY_IMPORT_INCOMPLETE', complete.reason)
-              next.imports.set(a.alias, { ...baseRegister, entries: assembledEntries, ranges: assembledRanges })
-              for (const tr of publicTracks) applyTrackedCut(next, tr, nowMs, author)
-              break
-            }
-
-            // Single-fact complete proof bundle
-            const complete = checkTrackedSubscriptionCompleteness(publicTracks.map(t => t.rule), verified.entries, verified.ranges)
-            if (!complete.ok) return reject('AUTHORITY_IMPORT_INCOMPLETE', complete.reason)
-            next.imports.set(a.alias, { ...baseRegister, entries: verified.entries, ranges: verified.ranges })
-            for (const tr of publicTracks) applyTrackedCut(next, tr, nowMs, author)
-            break
-          }
-
-          // Path B: Public tracked alias without required proofs must fail closed
-          if (publicTracks.length > 0) {
-            return reject('AUTHORITY_IMPORT_INCOMPLETE', `tracked public import ${a.alias} requires selective Prolly proofs`)
-          }
-
-          if (a.grants === undefined) {
-            next.imports.set(a.alias, baseRegister)
-            break
-          }
-          let changes: DelegationViewChanges
-          try {
-            changes = canonicalChanges(a.grants)
-          } catch (err) {
-            return reject('AUTHORITY_MALFORMED', String(err instanceof Error ? err.message : err))
-          }
-          // Changes this author staged for this same cut come first; any other staging is dropped
-          const held = relay ? declared : undefined
-          const own = held?.staged !== undefined && held.staged.viewRoot === cut.viewRoot && held.staged.author === author
-          const staged = new Map(own ? held.staged.changes : [])
-          for (const g of changes.set) staged.set(delegationGrantKey(g), g)
-          for (const key of changes.removed) staged.set(key, null)
-          if (staged.size > MAX_DELEGATION_GRANTS) return reject('AUTHORITY_MALFORMED', `an import stages at most ${MAX_DELEGATION_GRANTS} changes`)
-          if (changes.partial === true) {
-            // Nothing holds until the cut is complete: the import keeps the cut it has (a new one holds none yet)
-            next.imports.set(a.alias, { ...(held ?? baseRegister), staged: { viewRoot: cut.viewRoot, author, changes: staged } })
-            break
-          }
-          // The held cut and the changes must give the root the source notary signed
-          const grants = applyViewChanges(a.viewName, held?.grants ?? NO_GRANTS, staged, cut.viewRoot)
-          if (grants === null) return reject('AUTHORITY_MALFORMED', `the changes of import ${a.alias} do not give the delegation view the cut commits to`)
-          if (grants.size > MAX_DELEGATION_GRANTS) return reject('AUTHORITY_MALFORMED', `a delegation view holds at most ${MAX_DELEGATION_GRANTS} entries`)
-          next.imports.set(a.alias, { ...baseRegister, grants })
-          break
-        }
-        case 'track': {
-          const refused = governs(`configuring release track ${a.id}`)
-          if (refused !== null) return refused
-          if (next.isSealed('track', PAGE) || next.isSealed('track', a.id)) {
-            return reject('AUTHORITY_SEALED', `track ${a.id} is sealed`)
-          }
-          if (a.rule === null) {
-            next.tracks.delete(a.id)
-            break
-          }
-          const canonical = canonicalTrackRule(a.rule)
-          if (!next.tracks.has(a.id) && next.tracks.size >= MAX_TRACK_RULES) {
-            return reject('AUTHORITY_MALFORMED', `a log keeps at most ${MAX_TRACK_RULES} track rules`)
-          }
-          if (canonical.targetPrivateDomain !== undefined) {
-            // Confirm the target private domain exists in domainPrivacy (if seeded)
-            const privSegs = next.domainPrivacy.get(canonical.targetPrivateDomain)
-            const latestPriv = privSegs?.[privSegs.length - 1]?.privacy
-            if (!latestPriv || latestPriv.content === 'public') {
-              return reject('TRACK_PRIVATE_TO_PUBLIC_FORBIDDEN', `targetPrivateDomain ${canonical.targetPrivateDomain} is not a private domain`)
-            }
-          }
-          const existing = next.tracks.get(a.id)
-          next.tracks.set(a.id, {
-            id: a.id,
-            rule: canonical,
-            activeEntries: new Map(existing?.activeEntries),
-            activeSeqs: new Map(existing?.activeSeqs),
-            soaking: new Map(),
-            detachedTargets: existing ? new Set(existing.detachedTargets) : new Set(),
-          })
-          break
-        }
-        case 'track_activate': {
-          const refused = need('read', PAGE, `activating soaked release ${a.trackId}/${a.key}`)
-          if (refused !== null) return refused
-          if (next.isSealed('track', PAGE) || next.isSealed('track', a.trackId)) {
-            return reject('AUTHORITY_SEALED', `track ${a.trackId} is sealed`)
-          }
-          const tr = next.tracks.get(a.trackId)
-          if (tr === undefined) return reject('AUTHORITY_MALFORMED', `unknown track ${a.trackId}`)
-          const soaked = tr.soaking.get(a.key)
-          if (soaked === undefined || soaked.seq !== a.seq) {
-            // Idempotent no-op if already activated at >= seq; reject otherwise
-            if ((tr.activeSeqs.get(a.key) ?? 0) >= a.seq) break
-            return reject('AUTHORITY_MALFORMED', `no soaking release ${a.key}@${a.seq} on track ${a.trackId}`)
-          }
-          const through = a.finality && preparedCut(entry, a.finality.ref)
-          if (through === undefined || through < soaked.readyAtMs || through > nowMs) {
-            return reject('TRACK_SOAK_NOT_ELAPSED', `${a.key}@${a.seq} requires target finality through ${soaked.readyAtMs}`)
-          }
-          applyTrackedCut(next, tr, nowMs, author, { key: a.key, seq: a.seq, through })
-          if (next.tracks.get(tr.id)?.activeSeqs.get(a.key) !== a.seq) {
-            return reject('AUTHORITY_MALFORMED', 'release is no longer eligible')
-          }
-          break
-        }
-        case 'delegate': {
-          const refused = governs('delegating grants to another log')
-          if (refused !== null) return refused
-          if (a.delegation === null) {
-            next.delegations.delete(a.alias)
-            break
-          }
-          if (next.imports.get(a.alias)?.grants === undefined) {
-            return reject('AUTHORITY_MALFORMED', `import ${a.alias} is not a delegation view imported with its grants`)
-          }
-          if (!next.delegations.has(a.alias) && next.delegations.size >= MAX_DELEGATIONS) {
-            return reject('AUTHORITY_MALFORMED', `a log keeps at most ${MAX_DELEGATIONS} delegations`)
-          }
-          // The cap is a grant to whoever the source lists: the delegator holds all of it
-          const max = next.roleDefs.get(a.delegation.max)
-          if (max === undefined) return reject('AUTHORITY_MALFORMED', `no role ${a.delegation.max}`)
-          for (const cap of max.caps) {
-            const missing = need(cap, PAGE, `delegating up to ${a.delegation.max}`)
-            if (missing !== null) return missing
-          }
-          next.delegations.set(a.alias, a.delegation)
-          break
-        }
         case 'bind': {
           const refused = mayBind(a.topics)
           if (refused !== null) return refused
@@ -4759,11 +4079,6 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             sinceMs: nowMs,
             ...earlierBindings(bound, interpreterRef),
           })
-          // Local override auto-detaches these topics from any release track with `detachOnLocalOverride: true`.
-          for (const [trackId, tr] of next.tracks) {
-            if (!tr.rule.detachOnLocalOverride) continue
-            next.tracks.set(trackId, { ...tr, detachedTargets: new Set([...tr.detachedTargets, ...a.topics.map(topicTarget)]) })
-          }
           break
         }
         case 'wrap_key': {
@@ -4800,9 +4115,6 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const refused = need('bind', `branch:${a.branch}`, a.relation === 'release' ? 'publishing a release' : 'withdrawing a release')
           if (refused !== null) return refused
           if (next.isSealed('release', a.branch)) return reject('AUTHORITY_SEALED', `branch ${a.branch} is sealed`)
-          for (const [id, tr] of next.tracks) {
-            next.tracks.set(id, { ...tr, detachedTargets: new Set([...tr.detachedTargets, 'branch:' + a.branch]) })
-          }
           if (a.relation === 'release') next.releases.set(a.branch, { treeRoot: a.treeRoot, entry: a.entry, files: a.files, author })
           else next.releases.delete(a.branch)
           break
@@ -5301,7 +4613,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             return reject('AUTHORITY_MALFORMED', `hook: ${err.message}`)
           }
           // A rule set under which no one governs would brick the page for good. The probe reads a
-          // copy: the per-register caches (state, evaluation, indexes, delegations) must not keep
+          // copy: the per-register caches (state, evaluation, indexes) must not keep
           // `next` as it stands mid-fact, before the fact's later assertions change it
           const probeRegs = next.clone()
           const probe = evaluateProgram(rules.analyzed, { facts: authorityEvaluationInput(genesis, probeRegs, rules).facts })
@@ -5537,7 +4849,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     if (stray !== undefined) return reject('AUTHORITY_WORKS_FOR', `key ${stray.slice(0, 16)} works for somebody: it gets nothing more, and is nothing else here`)
   }
 
-  const shared = refinalized || [...enrolled, ...given].some(s => ordersDomain(next, s)) ? orderingKeyRefusal(genesis, regs, next) : null
+  const shared = refinalized || [...enrolled, ...given].some(s => ordersDomain(next, s)) ? orderingKeyRefusal(genesis, next) : null
   if (shared !== null) return shared
   // A passkey or recovery code that counts for who signs goes by a step only: else a stolen device would take both from the owner at once
   const gone = (r: AuthorityRegisters, key: string): boolean => r.revoked.has(principalOf(key)) || r.banned.has(`pid:${key}`)
@@ -5644,7 +4956,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     else offered.set(holderOf(me), digestsOf(joinSecret))
   }
   // A quorum its approvers cannot reach would lock governance for good. What other logs decide
-  // (delegated cuts this fact relays, grants that expired) is never this fact's to refuse: it is
+  // (whom their rows bring in or put out, grants that expired) is never this fact's to refuse: it is
   // refused only for approvers its own assertions take away.
   if (next.quorum !== null) {
     const approvers = quorumApproverAccounts(genesis, next).size, threshold = quorumThreshold(next, next.quorum)
@@ -5660,9 +4972,9 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   }
   // Making a device an approver is governance too (see QuorumConfig): outside a proposal, a device
   // becomes one, or counts for another account, only by an account the host attested for it (where
-  // the page takes its word), or by the delegated cuts this fact relays (their source's decision)
+  // the page takes its word), or by another log's rows that this fact shows (its decision)
   if (regs.quorum !== null && next.quorum !== null && !appliedProposal) {
-    const relayed = withRelayedCuts(regs, next, bySource)
+    const relayed = withSourced(regs, next, bySource)
     const counts = (r: AuthorityRegisters, d: PrincipalId, key: string): boolean => quorumApproves(genesis, r, d) && approverKey(r, d) === key
     for (const d of membersOf(genesis, next)) {
       if (!quorumApproves(genesis, next, d)) continue
@@ -5732,30 +5044,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
  * Compile, asynchronously, the hook bodies `entries` bind (`authority_rules`) and `registers` hold, so
  * the fold (synchronous) finds each compiled instead of compiling it there (docs/KERNEL_WORKER.md,
  * "Compiling WebAssembly"). Only a body that stands for its ref is compiled (the cache is keyed by
- * ref); one the fold would refuse is left to it, since the fold decides every outcome. Throws only when this device could not check a
- * release's evidence (`HostFaultError`): the fold would take it for evidence that grants nothing.
+ * ref); one the fold would refuse is left to it, since the fold decides every outcome.
  */
-const preparedReleases = new WeakMap<Stated, Map<string, number>>()
-
-const preparedCut = (entry: Stated, ref: string, cut?: ExportedViewCut): number | undefined => preparedReleases.get(entry)?.get(bytesToHex(encodeKernelCbor([ref, cut ?? null])))
-
-async function prepareRelease(entry: LogEntry, a: AuthorityAssertion): Promise<void> {
-  const cut = a.relation === 'import' && a.cut?.v === 2 && a.cut.auth?.kind === 'observation' ? a.cut : undefined
-  const evidence = a.relation === 'track_activate' ? a.finality : a.relation === 'import' && cut ? a.proofs?.observation : undefined
-  if (!evidence) return
-  const { verifyReleaseEvidence } = await import('./release-observation.js')
-  try {
-    const time = await verifyReleaseEvidence(evidence, bytesToHex(entry.head.log), cut)
-    if (time === null) return
-    const cuts = preparedReleases.get(entry) ?? new Map<string, number>()
-    cuts.set(bytesToHex(encodeKernelCbor([evidence.ref, cut ?? null])), time)
-    preparedReleases.set(entry, cuts)
-  } catch (error) {
-    // An incomplete or malformed bundle of evidence grants nothing. One that this device could not check decides nothing
-    throwHostFault(error)
-  }
-}
-
 export async function prepareAuthorityHooks(source: {
   readonly entries?: readonly LogEntry[]
   readonly registers?: Pick<AuthorityRegistersRecord, 'authorityRules'>
@@ -5767,10 +5057,8 @@ export async function prepareAuthorityHooks(source: {
   }
   for (const segment of source.registers?.authorityRules ?? []) take(segment.hooks)
   for (const entry of source.entries ?? []) for (const statement of entry.says) {
-    if (!['import', 'track_activate', 'authority_rules'].includes(statement.relation)) continue
-    const a = assertionOf(statement)
+    const a = statement.relation === 'authority_rules' ? assertionOf(statement) : null
     if (a?.relation === 'authority_rules') take(a.hooks)
-    else if (a !== null) await prepareRelease(entry, a)
   }
   await Promise.all(bodies.map(async ([kind, body]) => {
     if (AUTHORITY_HOOKS.has(`${kind}:${body.ref}`) || inlineBodyRefusal(body.ref, body.wasm, PROGRAM_INLINE_MAX_BYTES) !== null) return
@@ -5798,14 +5086,14 @@ function authorityHook(kind: AuthorityHookKind, body: AuthorityHookBody): Pinned
 
 /**
  * The fewest approver accounts the page had before a fact's own assertions: before it, or with only
- * the delegated cuts it relays (what their sources decided) applied.
+ * what other logs decided (`withSourced`) applied.
  */
 function sourcedApprovers(genesis: AuthorityGenesis, base: AuthorityRegisters, next: AuthorityRegisters, bySource: ReadonlySet<string>): number {
-  return Math.min(quorumApproverAccounts(genesis, base).size, quorumApproverAccounts(genesis, withRelayedCuts(base, next, bySource)).size)
+  return Math.min(quorumApproverAccounts(genesis, base).size, quorumApproverAccounts(genesis, withSourced(base, next, bySource)).size)
 }
 
-/** `base` with only what other logs decided: the delegated cuts `next` relays, and the memberships `bySource` that came or went with what it shows. */
-function withRelayedCuts(base: AuthorityRegisters, next: AuthorityRegisters, bySource: ReadonlySet<string>): AuthorityRegisters {
+/** `base` with only what other logs decided: the memberships `bySource` that came or went in `next` with what the fact shows. */
+function withSourced(base: AuthorityRegisters, next: AuthorityRegisters, bySource: ReadonlySet<string>): AuthorityRegisters {
   const sourced = base.clone()
   for (const key of bySource) {
     const m = next.groupMembers.get(key)
@@ -5816,15 +5104,11 @@ function withRelayedCuts(base: AuthorityRegisters, next: AuthorityRegisters, byS
       if (subjectKind(m.member) === 'device') sourced.devices.add(principalOfSubject(m.member))
     }
   }
-  for (const alias of base.delegations.keys()) {
-    const imp = next.imports.get(alias)
-    if (imp !== undefined) sourced.imports.set(alias, imp)
-  }
   return sourced
 }
 
 /** What a right can come to a set of people by: where none of it changed, none holds more. */
-const waysOf = (r: AuthorityRegisters) => [r.grants, r.groupMembers, r.roleDefs, r.cuts, r.imports, r.invites, r.bindings, r.domainPrivacy]
+const waysOf = (r: AuthorityRegisters) => [r.grants, r.groupMembers, r.roleDefs, r.cuts, r.invites, r.bindings, r.domainPrivacy]
 function sameWays(before: AuthorityRegisters, after: AuthorityRegisters): boolean {
   const was = waysOf(before)
   return before.authorityRules === after.authorityRules && before.admissionMode === after.admissionMode && before.approvalScope === after.approvalScope &&
@@ -5930,14 +5214,13 @@ export function replayAuthority(
 
 // ---------------------------------------------------------------------------
 // Signed service requests: actions that change what a service holds or sends, not what the log
-// means (lockbox storage, checkpoints, subscriptions, notice delivery, exported views, deletion).
+// means (lockbox storage, checkpoints, subscriptions, notice delivery, deletion).
 // The signer must hold the capability the action names; each nonce is accepted once.
 // ---------------------------------------------------------------------------
 
 export type HostRequestAction =
   | 'store_lockboxes'
   | 'read'
-  | 'publish_export'
   | 'publish_checkpoint'
   | 'delete_log'
   | 'restore_log'

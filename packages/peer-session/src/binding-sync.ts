@@ -2,10 +2,21 @@ import { CanonicalError, decodeUtf8, isTemplate, utf8 } from '@chronolog/canonic
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, putBlobDag, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import type { MigrationProgramSpec } from './release-track.js'
 import type { BindRegister } from './datalog-authority.js'
 import type { LogProgram, ModulePrograms } from './log-programs.js'
 import { BATCH_INTERPRETER_REF } from './program-registry.js'
+
+/** A program that converts a topic's state for the program a binding goes over to: its state in, `{ passed: true, state }` out. */
+export interface MigrationProgramSpec {
+  readonly pkgRef: string
+  readonly exportName?: string
+  readonly profile: 'quickjs-inline' | 'wasi-proc-v3'
+  readonly maxFuel?: number
+  readonly maxMemoryBytes?: number
+  readonly testPkgRef?: string
+  readonly fromSchemaVersions: readonly string[]
+  readonly toSchemaVersion: string
+}
 
 export interface LocalMigrationDerivation {
   readonly drvRef: string
@@ -22,7 +33,7 @@ const limitsOf = (program: MigrationProgramSpec) => ({ maxFuel: program.maxFuel 
 async function putCommandMigration(cas: ContentAddressedStore, program: MigrationProgramSpec, stateRef: string, versions: Readonly<Record<string, JsonValue>>, partition: 'public' | 'private') {
   const [{ readWasiProcV3Descriptor }, { putWasiProcV3Derivation }] = await Promise.all([import('@chronolog/materializer/wasi-proc-v3'), import('@chronolog/materializer/wasi-proc-v3-derivation')])
   const descriptor = await readWasiProcV3Descriptor(cas, program.pkgRef, partition), limits = limitsOf(program)
-  if (descriptor.queriesLog || descriptor.maxFuel > limits.maxFuel || descriptor.maxMemoryBytes > limits.maxMemoryBytes) throw new Error('TRACK_MIGRATION_LIMITS')
+  if (descriptor.queriesLog || descriptor.maxFuel > limits.maxFuel || descriptor.maxMemoryBytes > limits.maxMemoryBytes) throw new Error('BIND_MIGRATION_LIMITS')
   const state = await readJson(cas, stateRef, partition)
   const stdin = await putBlobDag(cas, utf8(canonicalJson({ ...versions, state }, STDIN_LIMITS)), partition)
   return putWasiProcV3Derivation(cas, { fn: program.pkgRef, inputs: { args: ['migrate'], stdinRef: casRef(stdin.hash) } }, partition)
@@ -32,7 +43,7 @@ const STDIN_LIMITS = { maxBytes: 4 * 65_536, maxNodes: 4 * 8192, maxDepth: 40 }
 
 async function readJson(cas: ContentAddressedStore, ref: string, partition: 'public' | 'private'): Promise<JsonValue> {
   const node = await cas.get(parseCasRef(ref), partition)
-  if (node === null) throw new Error(`TRACK_CONTENT_MISSING:${ref}`)
+  if (node === null) throw new Error(`BIND_CONTENT_MISSING:${ref}`)
   return JSON.parse(decodeUtf8(node.bytes)) as JsonValue
 }
 
@@ -87,14 +98,14 @@ export async function instantiateLocalMigrationDerivation(
 }
 
 
-export interface TrackedMigration {
+export interface BoundMigration {
   readonly program: MigrationProgramSpec
   readonly config: unknown
   readonly from: string
 }
 
 /** A migration returns JSON { passed: true, state }. No binding or state changes until all tests pass. */
-async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step: TrackedMigration, before: JsonValue): Promise<JsonValue> {
+async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step: BoundMigration, before: JsonValue): Promise<JsonValue> {
   const { cas: source, sandbox } = programs.options
   // Only pinned program dependencies and explicit inputs can affect migration output.
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -111,23 +122,23 @@ async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step:
     const descriptorNodes = await cas.collectSubgraph([drv.drvHash], { allowedPartition: partition, maxNodes: 32768, maxBytes: 64 * 1024 * 1024 })
     await source.putManyVerified(descriptorNodes)
     const { outputRef } = await evaluateDerivation({ cas, sandbox, partition, drvRefOrHash: drv.drvRef, skipMemo: true }).catch((error: unknown) => {
-      throw error instanceof DerivationRefusedError ? new Error('TRACK_MIGRATION_FAILED', { cause: error }) : error
+      throw error instanceof DerivationRefusedError ? new Error('BIND_MIGRATION_FAILED', { cause: error }) : error
     })
     const output = await readJson(cas, outputRef, partition)
     if (spec.profile !== 'wasi-proc-v3') return output as Record<string, JsonValue>
-    if ((output as { readonly exitCode: number }).exitCode !== 0) throw new Error('TRACK_MIGRATION_FAILED')
+    if ((output as { readonly exitCode: number }).exitCode !== 0) throw new Error('BIND_MIGRATION_FAILED')
     try { return JSON.parse(decodeUtf8(await wasiProcV3Stdout(cas, output, partition))) as Record<string, JsonValue> } catch (cause) {
-      throw cause instanceof SyntaxError || cause instanceof CanonicalError ? new Error('TRACK_MIGRATION_FAILED', { cause }) : cause
+      throw cause instanceof SyntaxError || cause instanceof CanonicalError ? new Error('BIND_MIGRATION_FAILED', { cause }) : cause
     }
   }
   const output = await run(program, stateRef)
-  if (output?.['passed'] !== true || !Object.hasOwn(output, 'state')) throw new Error('TRACK_MIGRATION_FAILED')
+  if (output?.['passed'] !== true || !Object.hasOwn(output, 'state')) throw new Error('BIND_MIGRATION_FAILED')
   const after = output['state']!
   const encoded = canonicalJson(after)
   if (program.testPkgRef) {
     const testInput = casRef(await cas.put(utf8(encoded), [], partition))
     const test = await run({ ...program, pkgRef: program.testPkgRef }, testInput)
-    if (test?.['passed'] !== true) throw new Error('TRACK_MIGRATION_FAILED')
+    if (test?.['passed'] !== true) throw new Error('BIND_MIGRATION_FAILED')
   }
   return after
 }
@@ -136,7 +147,7 @@ async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step:
 export const runsBatch = (binding: BindRegister): boolean => binding.interpreterRef === BATCH_INTERPRETER_REF || binding.earlier !== undefined
 
 /** Whether `engine` doesn't run `binding`'s program where it was bound. */
-export function needsTrackedBindingSync(engine: DomainFoldEngine, binding: BindRegister): boolean {
+export function needsBindingSync(engine: DomainFoldEngine, binding: BindRegister): boolean {
   if (runsBatch(binding)) return (engine.followed.get(binding.topics[0]!)?.revision ?? -1) < binding.revision
   return !engine.hasProgram(binding.programHash) || binding.topics.some(t => engine.getBinding(t) !== binding.programHash)
 }
@@ -147,7 +158,7 @@ export function exactNames(bindings: Iterable<BindRegister>): ReadonlySet<string
 }
 
 /** Run `binding`'s program where it was bound: on its topics, and, for `account/*`, on every topic made by it that no binding names (`exact`). States are converted on the way. */
-export async function syncTrackedBinding(
+export async function syncBinding(
   engine: DomainFoldEngine,
   binding: BindRegister,
   programs: ModulePrograms,

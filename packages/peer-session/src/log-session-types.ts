@@ -1,10 +1,8 @@
-import type { defaultTrackRule } from './release-track.js'
 import type { BlobReference } from './content-bytes.js'
 import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import type { EarlierVotes } from './log-session-checkpoint-format.js'
 import type { ShownEntry, ShownStep } from '@chronolog/state-tree/signers'
-import type { ExportedViewCut, QuorumState } from './log-signatures.js'
 import type { ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { VoteFork } from './vote-book.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
@@ -16,7 +14,6 @@ import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
 import type { GenesisSigners } from './authority-signers.js'
@@ -213,8 +210,6 @@ export interface CreateDomainLogOptions {
    * Authority assertions the creator states in its first fact, before its group epochs: who reads
    * each key group (`grant` on `keys:<group>`), say, so no group is ever without its holders.
    */
-  /** Standard updatable pages supply their pinned release channel at creation. */
-  readonly track?: 'none' | Parameters<typeof defaultTrackRule>[0]
   readonly initialAuthority?: readonly AuthorityAssertion[]
 }
 
@@ -336,26 +331,6 @@ export interface BootResponse {
   /** As in `PullAfterResponse`. */
   readonly restored?: string
 }
-
-export interface PublishedExportView {
-  readonly logId: string
-  readonly domain: string
-  readonly viewName: string
-  readonly cutTimeMs: number
-  readonly viewRoot: string
-  readonly keyMode: ProllyKeyMode
-  readonly cut: ExportedViewCut
-  /** Verified active quorum state after applying `cut` (for quorum-authenticated views). */
-  readonly quorumState?: QuorumState
-}
-export interface ExportedViewPage extends PublishedExportView {
-  /** The genesis of the log, which the cut is checked against. Whoever publishes a view of a private log shows it with the view. */
-  readonly genesis: DomainLogGenesis
-  readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
-  readonly next: Uint8Array | null
-}
-export interface ExportedViewLookupBundle extends PublishedExportView { readonly proof: ProllyProof }
-export interface ExportedViewRangeBundle extends PublishedExportView { readonly proof: ProllyRangeProof }
 
 /** What the service says of an entry it holds: enough to know it by. Whoever handed it in has the rest. */
 export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'>
@@ -555,7 +530,7 @@ export interface LogSessionSnapshot {
   readonly stateRoot: string
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
-  readonly importedViewRoots: Readonly<Record<string, string>>
+  readonly viewRoots: Readonly<Record<string, string>>
   /** The domain a topic is in. */
   domainOf(topic: string): string | undefined
   readonly domains: ReadonlyMap<string, {

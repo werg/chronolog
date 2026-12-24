@@ -103,8 +103,8 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `write` | domain, topic | authoring facts there | action `write` |
 | `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
 | `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
-| `bind` | page, domain, topic | `bind`, `release`, `unrelease`, `import` | action `bind` |
-| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain finality/privacy/registry declarations, admission widening, delegations, guardians, retention, `route`, `target_policy`, `guest_limits` | action `admin` (today held only by owner) |
+| `bind` | page, domain, topic | `bind`, `release`, `unrelease` | action `bind` |
+| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain finality/privacy/registry declarations, admission widening, sources, guardians, retention, `route`, `target_policy`, `guest_limits` | action `admin` (today held only by owner) |
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
 | `anchor` | domain | signing anchor, settlement and finality statements. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
@@ -191,7 +191,7 @@ when they are created.
 names it. From then on what `@signed-in` is granted *on the page* no longer counts for that account. It goes by the grant, not by the clock:
 whoever was let in until Friday is no mere visitor from Saturday on. Three things follow:
 
-- What `@signed-in` is granted on a topic, a branch or a domain is for every account, named or not. A group or an organization names nobody.
+- What `@signed-in` is granted on a topic, a branch or a domain is for every account, named or not. A group, an organization or another log (`from:…`) names nobody.
 - Naming an account that so far had more through `@signed-in` takes that away, so the granter has to hold it, as with a revocation.
 - Revoking an account's last role on the page makes it one like any other that signs in. To keep somebody out, ban the account in the same fact.
 
@@ -303,7 +303,7 @@ a seal on any of its names holds for all of it ([sovereign domains](SOVEREIGN_DO
 registry entries and seals. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
 any fact sequence.
 
-### 2.8 Admission, invites, delegation, quorum and recovery as data
+### 2.8 Admission, invites, quorum and recovery as data
 
 These stop naming roles in their own fields and become grants:
 
@@ -319,7 +319,6 @@ These stop naming roles in their own fields and become grants:
 | `branch_policy` read lists | Stay, evaluated by the host at delivery (§2.2). `read` grants on `branch:<b>` in a private domain are the way to also hide the content. `hidden` stays a branch display flag. |
 | `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
-| `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
 | `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `gated` may also name `@anyone`, `@signed-in`, organizations and `@invite` (below). Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
 | keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope, accountId })` lists them; `revokeKeyring` takes one back). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`). Grants and group memberships name a scope's keyrings as `keyring:<scope>`. `keyring:` names no account: an `admit` under a `keyring:<scope>` account is refused (`AUTHORITY_KEYRING_ACCOUNT`), and `enrollKeyring` with an account label throws `KEYRING_SCOPE_REQUIRED`. No log carries the old form (ledger-cr starts a fresh storage revision), so nothing migrates it. |
@@ -435,9 +434,6 @@ goes through every row with an act of each kind.
 | `rebind` | waits | the program of a topic, and its config |
 | `registry_entry` | waits if | the domain uses the name; otherwise no program of the domain names it |
 | `domain_uses` | waits | which interpreters and ways of finality the domain may use |
-| `track` | waits if | the rule follows programs or ways of finality; otherwise it follows pages or notes only |
-| `track_activate` | waits if | what it installs is a program or a way of finality; otherwise it installs a page |
-| `import` | waits if | a tracked channel installs a program with it, or it names somebody whom the page lets change the rules only as anybody signed in; otherwise a ledger's program reads no other log |
 | `domain_finality` | waits | who makes the domain final |
 | `signers_ask` | at once | it only asks: it takes another key, or days, to make a step of it |
 | `signers_say` | waits if | it makes the step that changes who closes the domain; otherwise it is one word of several, or the step changes who signs for something else |
@@ -453,7 +449,6 @@ goes through every row with an act of each kind.
 | `revoke_grant` | waits if | the role may change the rules, or the page names somebody no longer who may then change them as anybody signed in; otherwise it takes no say over the rules and gives none |
 | `group_member` | waits if | the group may change the rules; otherwise the group has no say over the rules |
 | `target_policy` | waits if | it cuts off a say over the rules, or lets it through; otherwise it cuts off no say over the rules |
-| `delegate` | waits if | the other log could name somebody who may change the rules, or names somebody who may as anybody signed in; otherwise the other log can give no say over the rules and takes none |
 | `source` | waits if | whom the other log names in an audience may change the rules; otherwise the page gives no audience of that log a say |
 | `seated` | at once | carries out what the page gave the other log's audience, which waited if it had to |
 | `invite` | waits if | whoever takes it may change the rules, or could before as anybody signed in; otherwise it gives no say over the rules and takes none |
@@ -627,7 +622,7 @@ has the page for a while and not for good. Between two with as many keys the fir
 - `former` names the steps without both proofs that can still be gone back over. There are at most four; a further one is refused (`SIGNERS_FULL`) and never pushes out an older.
 - **As long as one stands there no wait gets shorter,** whoever asks. A thief's first step names proofs of their own, and with these they would have "both" for the second. Otherwise a shorter wait takes both proofs, or an ask that waited.
 - **Whoever asks for the stronger step names the step before the weaker one,** and so do those who say yes. It goes by the devices, proofs and helpers of then. Until it has more keys behind it than the weaker step, that one stays in force.
-- **Then all is as if the weaker step had never been:** the lists, whose votes end, and who orders each domain. Steps that came after it go with it. Votes, batches and exported views that stand on one of them count no more.
+- **Then all is as if the weaker step had never been:** the lists, whose votes end, and who orders each domain. Steps that came after it go with it. Votes and batches that stand on one of them count no more.
   Everything else stays: a member who was let in meanwhile is still one, and has to be removed.
 - `signersBefore/<number>` keeps what a step changed, for as long as the log can go back over it. After going back an ask from before is not taken up again.
 - A reader who walks the chain from the genesis ends with the same step, by the same rule, if it is shown both (`walkSteps`). It is shown them in the order in which they were made.
@@ -737,11 +732,11 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `revoke_keyring`, and `revoke_device` of a keyring that is somebody's | None for its person; else `govern` (page). `admit` (page) + D for a keyring without `admit`, or one the author let in |
 | `ban`, and lifting one | `admit` or `moderate` (page) + D over the subject; for an account, over it and each of its devices not removed |
 | `group`, `group_member` | `admit` (page) + D over the group |
-| `role`, `capability`, `target_policy`, `quorum`, `delegate`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
+| `role`, `capability`, `target_policy`, `quorum`, `source`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
 | admission tightening | `admit` (page) |
 | `seal` | `seal` (T) + D |
-| `bind`, `release`, `unrelease`, `import` (non-relay) | `bind` (topic/branch/page) |
-| `import` (relay; its cut dated at most five minutes after the entry), `wrap_key`, `display_name`, `handle` (own) | `read` (page) |
+| `bind`, `release`, `unrelease` | `bind` (topic/branch/page) |
+| `wrap_key`, `display_name`, `handle` (own) | `read` (page) |
 | `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule). For a circle's key: being in it |
 | `circle` | being one of its keepers, or a member for itself and its own person's devices; to start one, `read` (page) (§2.12) |
 | `withdraw`, `hide` | `moderate` (page) |
@@ -1174,9 +1169,8 @@ helpers and names, and the signers' votes on all of that.
 `isOpen(genesis, domain)` decides this in every place: at the service for each call, and between devices. It goes by the
 domains as the genesis has them, so a log that starts closed stays closed. The votes on a domain are as open as it is.
 
-The service itself always reads the rights, since it checks writes against them. An exported view
-(`publishExportedView`) is for anybody, and its genesis comes along so that a reader can check it. So a private log
-that exports a view shows its genesis.
+The service itself always reads the rights, since it checks writes against them. Rows that a private log
+shows somebody (`show`) come with those parts of its genesis that say who signs for it.
 
 ### 11.2 First join, then read
 
@@ -1244,7 +1238,6 @@ by it, once.
 | GroupsBounded | acyclic, depth ≤ 4 |
 | InheritanceCut | below a cut, only grants at or below the target and `govern` holders count, for non-read capabilities. No read-only grant on a cut target in a public domain. |
 | QuorumGated | no gated capability is exercised without a threshold of distinct accounts |
-| DelegationCapped | imported grants ⊆ `max` |
 | Agreement | equal cuts give equal answers on every replica |
 
 Names and Unix: HandleUnique, UidStable (a rename never changes a uid), RetiredNotReassigned,
@@ -1255,9 +1248,8 @@ authority domain).
 **Specs.**
 
 - New `specs/tla/AuthorityModel.tla` with 2 principals, 1 group, 2 roles, 2 targets with one
-  cut, expiry, revoke and seal. It absorbs DelegatedRoles' `CappedAtMaxRole` (rank → subset) and
-  QuorumGovernance's `GatedRoles`/`ApproverRoles` (roles → gated caps, approver subject). Both
-  older specs are deleted once their invariants are covered.
+  cut, expiry, revoke and seal. It absorbs QuorumGovernance's
+  `GatedRoles`/`ApproverRoles` (roles → gated caps, approver subject), which is deleted once its invariants are covered.
 - `AuthorityRules.tla` keeps rule rotation and hooks, with NeverBricked restated.
 - New `specs/tla/PrincipalNames.tla` covers handle claims, renames, retirement and uid assignment
   across replicas with different arrival orders.
@@ -1271,7 +1263,6 @@ authority domain).
 - ignoring `target_policy`;
 - ignoring a role seal;
 - a quorum counting devices instead of accounts;
-- delegation without the `max` cap;
 - `ctx.can` answering false instead of throwing `capability:unknown`;
 - a handle de-duplicated by arrival order instead of log order;
 - a uid reassigned on rename;
@@ -1318,7 +1309,7 @@ authority domain).
   `createInvite`, `approveJoin`, `enrollKeyring`, `importFamilyFacts`). They become
   `grant(subject, role, target)`-shaped APIs with role names.
 - The authority jet (§10).
-- The rank-based specs DelegatedRoles and QuorumGovernance, once absorbed.
+- The rank-based spec QuorumGovernance, once absorbed.
 
 **Tendriller:**
 

@@ -13,15 +13,12 @@ import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import type { SeatShown } from './authority-sources.js'
 import {
-  canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
+  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
-import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit } from './datalog-authority.js'
-import { genesisBytes, readGenesis } from './genesis-parts.js'
+import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, GuestLimits, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit } from './datalog-authority.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
-import type { ExportedViewCut, ExportedViewCutObservationAuth, ExportedViewCutQuorumAuth, KeyedSignature, QuorumRotationCert } from './log-signatures.js'
-import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
+import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { DEFAULT_INTERPRETER, REGISTRY_NAME } from './program-registry.js'
-import { canonicalTrackRule, decodeImportProofBundleCbor, encodeImportProofBundleCbor, parseTrackRule, validTrackId, type ReleaseEvidence, type TrackRule } from './release-track.js'
 
 const MAX_PROPOSAL_ASSERTIONS = 32
 const MAX_GUARDIANS = 16
@@ -31,7 +28,6 @@ const MAX_RELEASE_FILES = 10_000
 /** Grants a key brings along that comes in to work for somebody. */
 export const MAX_LIMIT_GRANTS = 16
 const MAX_PROFILE = 256
-const MAX_VIEW_SIGNERS = 128
 /** Most entries one `withdraw` or `hide` names. */
 export const MAX_WITHDRAW_FACTS = 256
 /** Seats one `refresh` writes anew, and capabilities one audience asks for together. */
@@ -63,8 +59,6 @@ export const text = (most = Infinity, least = 1): Kind<string> => matching(v => 
 const count = (least = 0, most = Number.MAX_SAFE_INTEGER): Kind<number> => of((v): v is number => Number.isSafeInteger(v) && (v as number) >= least && (v as number) <= most)
 const yes: Kind<boolean> = of((v): v is boolean => typeof v === 'boolean')
 const one = <T extends string>(...words: readonly T[]): Kind<T> => of((v): v is T => (words as readonly unknown[]).includes(v))
-/** Bytes that are bytes in the assertion too. */
-const raw = (length: number): Kind<Uint8Array> => of((v): v is Uint8Array => v instanceof Uint8Array && v.length === length)
 /** Bytes, hex in the assertion. */
 const bytes = (length?: number): Kind<string> => ({
   write: hexToBytes,
@@ -161,7 +155,6 @@ const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[ -~]{0,200})?$/i
 const isReleasePath = (path: string): boolean => path.length >= 1 && path.length <= 512 && !path.startsWith('/') && !path.includes('\\')
   && [...path].every(c => c.charCodeAt(0) >= 0x20) && path.split('/').every(part => part !== '.' && part !== '..' && part !== '')
 const validRecoveryLabel = (v: string): boolean => v.length >= 1 && v.length <= 64 && [...v].every(c => c.charCodeAt(0) >= 0x20 && c.charCodeAt(0) !== 0x7f)
-const isObject = <T extends object>(v: unknown): v is T => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array)
 const IN_GROUPS: ReadonlySet<string> = new Set(['device', 'account', 'group', 'org', 'keyring'])
 
 const module = matching(v => MODULE_REF.test(v))
@@ -227,49 +220,6 @@ const program = {
 const caps = (most: number, least = 0) => set(matching(v => capabilityProblem(v) === null), most, least)
 const domainOf = name
 
-/** Who is in a list, by the words that grants use. */
-const listed = subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))
-const listEntry = record<{ readonly who: string; readonly role: string; readonly until?: number }>({ who: must('who', listed), role: must('role', role), until: may('until', time) })
-/** An exported view's cut: whoever signs the next ones by their ids, and each signature with its key. */
-const signatures = list(record<KeyedSignature>({ key: must('key', raw(1952)), signature: must('signature', raw(3309)) }), 1, MAX_VIEW_SIGNERS)
-const quorumCut = record<ExportedViewCutQuorumAuth>({
-  kind: must('kind', one('quorum')), authoritySeq: must('number', count()), signers: must('signatures', signatures),
-  rotationChain: must('steps', list(record<QuorumRotationCert>({
-    logId: must('log', hash), authoritySeq: must('number', count(1)), nextSigners: must('signers', set(key, MAX_VIEW_SIGNERS, 1) as unknown as Kind<readonly PrincipalId[]>), nextThreshold: must('threshold', count(1)),
-    effectiveAtMs: must('from', time), signatures: must('signatures', signatures),
-  }), 0, Infinity)),
-})
-const observedCut = record<ExportedViewCutObservationAuth>({
-  kind: must('kind', one('observation')), certificateRef: must('certificate', module), profile: must('profile', one('release-replay/v1')), finalityCertRef: must('finality', module),
-  projectionProgramRef: must('program', module), authorityCutThroughMs: must('authorityThrough', time), domainCutThroughMs: must('through', time), coverageCount: must('count', count()),
-})
-const viewCut = record<ExportedViewCut>({
-  v: must('v', of((v): v is 2 => v === 2)), logId: must('log', hash), domain: must('domain', name), viewName: must('view', name), cutTimeMs: must('at', time), viewRoot: must('root', hash),
-  auth: must('auth', { write: v => (v.kind === 'quorum' ? quorumCut.write(v) : observedCut.write(v)), read: v => quorumCut.read(v) ?? observedCut.read(v) }),
-})
-/** What changed in a list: written in the order of its keys, and nothing else is read. */
-const listChanges: Kind<DelegationViewChanges> = {
-  write: v => {
-    const { set: put, removed, partial } = canonicalChanges(v)
-    return {
-      set: put.map(g => listEntry.write({ who: delegationGrantKey(g), role: g.role, ...(g.expiresAtMs !== undefined ? { until: g.expiresAtMs } : {}) })),
-      removed: removed.map(listed.write), ...(partial === true ? { partial } : {}),
-    }
-  },
-  read: raw => {
-    const v = changes.read(raw)
-    if (v === undefined || v.partial === false) return undefined
-    const given = { set: v.set.map(g => grantOf(g.who, g.role, g.until)), removed: v.removed, ...(v.partial === true ? { partial: true as const } : {}) }
-    try {
-      const c = canonicalChanges(given)
-      return c.set.every((g, i) => delegationGrantKey(g) === v.set[i]!.who) && c.removed.every((key, i) => key === v.removed[i]) ? c : undefined
-    } catch { return undefined }
-  },
-}
-const changes = record<{ readonly set: readonly { readonly who: string; readonly role: string; readonly until?: number }[]; readonly removed: readonly string[]; readonly partial?: boolean }>({
-  set: must('set', list(listEntry, 0, MAX_DELEGATION_GRANTS)), removed: must('removed', list(listed, 0, MAX_DELEGATION_GRANTS)), partial: may('partial', yes),
-})
-
 const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   admit: record({
     principalHex: must('key', key), accountId: may('account', account), keyringScope: may('keyring', matching(isKeyringScope)), hostHeld: may('hostHeld', of((v): v is false => v === false)), hostKeyHex: may('hostKey', wholeKey),
@@ -316,13 +266,6 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   circle: record<Omit<CircleAssertion, 'relation'>>({
     circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
   }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
-  import: record({
-    alias: must('alias', name), sourceLogId: must('log', hash), viewName: must('view', name), sourceGenesis: may('genesis', own<DomainLogGenesis>(genesis => genesisBytes(genesis), v => (v instanceof Uint8Array ? readGenesis(v) : null))), cut: must('cut', viewCut),
-    grants: may('grants', listChanges), proofs: may('proofs', own(encodeImportProofBundleCbor, decodeImportProofBundleCbor)),
-  }),
-  track: record({ id: must('id', of(validTrackId)), rule: orNull('rule', own<TrackRule>(canonicalTrackRule, parseTrackRule)) }),
-  track_activate: record({ trackId: must('id', of(validTrackId)), key: must('key', name), seq: must('seq', count(1)), finality: may('finality', of(isObject<ReleaseEvidence>)) }),
-  delegate: record({ alias: must('alias', name), delegation: orNull('delegation', own<DelegationRegister>(canonicalDelegation, parseDelegation)) }),
   bind: record({ topics, domain: must('domain', domainOf), ...program, initialState: orNull('state', any) }),
   rebind: record({
     topics, ...program, initialState: may('state', any),

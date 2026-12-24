@@ -3,7 +3,7 @@ import { hexToBytes, KEY_SCHEME, utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, shownPart, type ShownRow } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { sealed, written } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
@@ -44,8 +44,7 @@ type Page = Awaited<ReturnType<typeof page>>
 
 /** Rows of `page` as somebody else gets them. */
 async function shows({ app }: Page, rows: readonly ShownRow[], as?: string, neighbours = false): Promise<ShownWithKeys> {
-  const { base } = (await app.session.exportCheckpoint('app'))!, checkpoint = (await app.session.signCheckpoint(base))!
-  return app.session.showRows(checkpoint, base, rows, { ...(as === undefined ? {} : { as }), neighbours })
+  return (await app.show('app', rows, { ...(as === undefined ? {} : { as }), neighbours }))!
 }
 const rule = (log: string, more: Partial<SourceRule> = {}): SourceRule =>
   ({ of: [log, 'app'], at: [['topic', 'prices']], need: null, who: null, sample: null, old: 60_000, age: null, stronger: 'follow', from: null, ...more })
@@ -121,6 +120,28 @@ it.each([['the service, which can\'t read', false], ['the service and the owner,
   const roots = await Promise.all(apps.map(async app => (await app.session.exportCheckpoint('app', { throughMs: last }))!.base.stateRoot))
   expect(new Set(roots).size).toBe(1)
 }, 90_000)
+
+it('a page shows its poll to another one by one call, whoever is there: who signs its states, or who only reads what they published', async () => {
+  const poll = await page('votes', false), here = await page('board', false), reader = createLogIdentity(), TALLY: ShownRow[] = ['no', 'yes'].map(vote => ({ path: ['topic', 'votes', 'tally', vote], taker: null }))
+  await poll.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+  await poll.app.write('votes', 'set', { key: 'tally', value: { yes: 3, no: 1 } })
+  await poll.final(1)
+  // Nothing is signed yet, and a reader's own word counts for nobody
+  const guest = await poll.device(reader)
+  expect(await guest.show('app', TALLY)).toBeNull()
+
+  const votes = vi.spyOn(poll.app.session, 'signCheckpoint'), mine = (await poll.app.show('app', TALLY))!
+  expect((await poll.app.show('app', TALLY))!.rows).toEqual(mine.rows)
+  expect(votes).toHaveBeenCalledTimes(1)
+  await poll.app.publishCheckpoint('app')
+  const theirs = (await guest.show('app', TALLY))!, roles = (await poll.app.show('authority', [{ path: ['audience'], taker: null }]))!
+  for (const [key, shown] of Object.entries({ mine, theirs, roles })) {
+    expect(await (await here.app.submit({ updates: [{ topic: 'board', command: 'pin', input: { key } }], shown })).materialized()).toMatchObject({ outcome: 'accepted' })
+  }
+  const board = await here.app.query<Record<string, unknown[]>>('board', null)
+  for (const key of ['mine', 'theirs']) expect(board[key]![0]).toMatchObject({ of: [poll.log, 'app'], rows: [{ found: 'value', value: 1 }, { found: 'value', value: 3 }] })
+  expect(board['roles']![0]).toMatchObject({ of: [poll.log, 'authority'], rows: [{ path: ['audience'], found: 'map' }] })
+}, 60_000)
 
 it('the rule of a source is said by whoever may bind, and its record stands in the state', async () => {
   const shop = await page('prices', false), here = await page('payments', false)

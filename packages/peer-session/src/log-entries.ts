@@ -7,7 +7,12 @@ import type { ReferenceResult } from '@chronolog/datalog'
 import { authorityGenesisOf, familyAdmission } from './log-session-genesis.js'
 import type { DomainLogGenesis, DomainRecord, StoredLogEntry, PullAfterResponse } from './log-session-types.js'
 
-export * from './log-signatures.js'
+
+/** Fixed-width millisecond coordinates sort lexicographically in both storage backends. */
+export function logTimeKey(ms: number): string {
+  if (!Number.isSafeInteger(ms) || ms < 0 || ms >= 1e15) throw new Error('LOG_TIME_INVALID')
+  return String(ms).padStart(15, '0')
+}
 
 // Pages of entries and votes share one more flag. Each cursor can advance alone.
 export function checkPullProgress(page: PullAfterResponse, cursor: string, votesAfter: string): void {

@@ -1,5 +1,4 @@
 import { give } from './entries.fixture.js'
-import { putReleaseObservationCertificate, RELEASE_OBSERVATION_FORMAT, verifyReleaseObservation } from './release-observation.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, principalOf, sha256Sync, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
@@ -86,25 +85,6 @@ async function closure(cas: ContentAddressedStore, ref: string): Promise<Content
 }
 
 describe('finality certificates (chronolog-finality-certificate/v3)', () => {
-  it('checks a release against the stored finality chain before reading its observation', async () => {
-    const { genesis, replica } = await finalLog()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const { notes } = await certify(genesis, replica, cas)
-    const missing = 'cas:sha256-' + '0'.repeat(64)
-    const check = async (domain: string) => {
-      const { certificateRef } = await putReleaseObservationCertificate(cas, {
-        format: RELEASE_OBSERVATION_FORMAT, sourceLogId: genesis.logId, domain,
-        viewName: 'channel/production', viewRoot: '1'.repeat(64), cutTimeMs: replica.finality('notes').finalThroughMs!,
-        profile: 'release-replay/v1', finalityCertRef: notes.ref, observationCertRef: missing,
-        projectionProgramRef: notes.certificate.genesis, authorityCutThroughMs: replica.finality(AUTHORITY_DOMAIN).finalThroughMs!,
-        domainCutThroughMs: replica.finality('notes').finalThroughMs!, coverageCount: notes.accepted.size,
-        acceptedFactsRoot: notes.certificate.decided.accepted,
-      })
-      return verifyReleaseObservation(cas, certificateRef)
-    }
-    expect(await check('other')).toMatchObject({ valid: false, reason: 'finality certificate source/domain mismatch' })
-    expect(await check('notes')).toMatchObject({ valid: false, reason: 'observation certificate missing from CAS' })
-  })
 
   it('decides what the replicas decided, and verifies from its closure alone', async () => {
     const { genesis, replica, written } = await finalLog()

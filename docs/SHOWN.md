@@ -136,12 +136,16 @@ rows in it. **A program has to look at `of` and `path`,** since whoever writes t
 ## 7. In a session
 
 ```ts
-// In the log that is shown: rows under a checkpoint that enough of its signers signed
-const shown = await session.showRows(checkpoint, hints, [{ path: ['topic', 'prices', 'tea'], taker: null }], { as: 'shop' })
+// In the log that is shown
+const shown = await shop.show('app', [{ path: ['topic', 'prices', 'tea'], taker: null }], { as: 'shop' })
 // In the log that goes by it
-await session.authorSource('app', { rule: sourceValue('shop', rule) })
+await app.session.authorSource('app', { rule: sourceValue('shop', rule) })
 await app.submit({ updates: [{ topic: 'payments', command: 'pay', input }], shown })
 ```
+
+`show` takes the newest state that enough of the log's signers signed. A device that signs states signs the one it has, once, however often it is shown.
+Any other member that may read the domain shows the last one published. Null: nothing signed can be shown yet, so ask again after the next sync.
+`session.showRows(checkpoint, hints, rows)` does the same for a checkpoint of one's own choice.
 
 Bytes that came another way are checked with `checkShown(bytes, record, at)`, where the bytes are CBOR `[part, keys]` and `at` is the date they are judged for. Rust has
 the same in `rust/core/shown`.

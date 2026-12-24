@@ -633,10 +633,6 @@ enters it in the authority first.
 | `group_epoch` | `group`, `epoch`, `commitment`, `pseudonyms` |
 | `group_pseudonyms` | `group`, `epoch`, `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
-| `import` | `alias`, `log`, `view`, `cut`, `genesis?`, `grants?`, `proofs?` |
-| `track` | `id`, `rule?` (*none*: it goes) |
-| `track_activate` | `id`, `key`, `seq`, `finality?` |
-| `delegate` | `alias`, `delegation?` (*none*: it goes) |
 | `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?` |
 | `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` } |
 | `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §8) |

@@ -1,4 +1,3 @@
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 /**
  * Typed client for a canonical Chronolog Source + Release Channel Log
  * (docs/SOVEREIGN_UPDATES.md §3–§4, §8).
@@ -7,17 +6,13 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
  * public on public channels or one shared private key-group domain on private org channels) so
  * multi-topic `applyFrom` promotions transact atomically.
  */
-import { bytesToHex, sha256Sync, utf8, principalOf } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, principalOf } from '@chronolog/canonical'
 import type {
   DomainLogGenesis,
-  ExportedViewCut,
   LogApplicationSession,
   LogPrincipalIdentity,
   LogServiceApi,
   MigrationProgramSpec,
-  PublishedExportView,
-  QuorumRotationCert,
-  ReleaseChannelEntry,
   SettlementPolicy,
 } from '@chronolog/peer-session'
 
@@ -60,6 +55,33 @@ export async function createReleaseChannelLog(
       },
     ],
   })
+}
+
+/** A release as it stands in the state, at `['topic', 'releases', 'streams', stream, key]`: what others show of the log (docs/SHOWN.md). */
+export interface ReleaseChannelEntry {
+  readonly version: string
+  readonly seq: number
+  readonly commitSha?: string
+  readonly pkgRef?: string
+  readonly libRoot?: string
+  readonly treeRoot?: string
+  readonly drvRef?: string
+  readonly ref?: string
+  readonly profile?: string
+  readonly entry?: string
+  readonly sha256?: string
+  readonly manifestHash?: string
+  readonly urls?: readonly string[]
+  readonly files?: Readonly<Record<string, { readonly hash: string; readonly size: number; readonly type: string }>>
+  readonly requiredInterpreter?: string
+  readonly stateSchemaVersion?: string
+  readonly compatibleSchemaVersions?: readonly string[]
+  readonly migration?: 'none' | 'auto-drv' | 'manual'
+  readonly migrationProgram?: MigrationProgramSpec
+  readonly security: 'normal' | 'critical'
+  readonly publishedAtMs: number
+  readonly revoked: boolean
+  readonly mirrorHints?: readonly string[]
 }
 
 export interface StageEntryInput {
@@ -274,52 +296,49 @@ export class ReleaseChannelClient {
   async advisories(stream: string = RELEASE_STREAMS.production): Promise<readonly Record<string, unknown>[]> {
     return this.session.query<readonly Record<string, unknown>[]>('releases', { kind: 'advisories', stream })
   }
+}
 
-  /**
-   * Publish the current state of `stream` as an `order-keyed` `chronolog-release-view/v1` Prolly
-   * tree signed by M-of-N quorum approvers (`ExportedViewCut`).
-   */
-  async publishStreamCutQuorum(
-    host: LogServiceApi,
-    options: {
-      readonly stream?: string
-      readonly publisher: LogPrincipalIdentity
-      readonly approvers: readonly LogPrincipalIdentity[]
-      readonly authoritySeq?: number
-      readonly rotationChain?: readonly QuorumRotationCert[]
-      readonly cutTimeMs?: number
-    },
-  ): Promise<{ readonly published: PublishedExportView; readonly cut: ExportedViewCut }> {
-    const stream = options.stream ?? RELEASE_STREAMS.production
-    const { signExportedViewCutQuorum, signHostRequest } = await import('@chronolog/peer-session')
-    const items = await this.streamEntries(stream)
-    const entries: [string, Uint8Array][] = items.map(([k, v]) => [k, utf8(canonicalJson(v as unknown as JsonValue))])
-    const nowMs = options.cutTimeMs ?? (await host.info()).nowMs
-    const body = { domain: this.domain, viewName: stream, keyMode: 'order-keyed' as const, entries }
-    const draft = await host.draftExportedView(
-      this.session.logId,
-      signHostRequest({ logId: this.session.logId, to: host.address, action: 'publish_export', body, signer: options.publisher, issuedAtMs: nowMs }),
-    )
-    const cut = signExportedViewCutQuorum(options.approvers, {
-      logId: this.session.logId,
-      domain: this.domain,
-      viewName: stream,
-      cutTimeMs: nowMs,
-      viewRoot: draft.viewRoot,
-      authoritySeq: options.authoritySeq ?? 0,
-      ...(options.rotationChain !== undefined ? { rotationChain: options.rotationChain } : {}),
-    })
-    const published = await host.publishExportedView(
-      this.session.logId,
-      signHostRequest({ logId: this.session.logId, to: host.address, action: 'publish_export', body: { ...body, cut }, signer: options.publisher, issuedAtMs: nowMs }),
-    )
-    return { published, cut }
+const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/u
+
+/** A release from its JSON, or null where it is none. */
+export function parseReleaseChannelEntry(bytes: Uint8Array): ReleaseChannelEntry | null {
+  try {
+    const raw = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+    if (typeof raw['version'] !== 'string' || !Number.isSafeInteger(raw['seq']) || (raw['seq'] as number) < 1) return null
+    if (!Number.isSafeInteger(raw['publishedAtMs']) || (raw['publishedAtMs'] as number) < 0) return null
+    if (raw['security'] !== 'normal' && raw['security'] !== 'critical') return null
+    if (typeof raw['revoked'] !== 'boolean') return null
+    for (const field of ['pkgRef', 'ref', 'treeRoot', 'libRoot']) {
+      if (raw[field] !== undefined && (typeof raw[field] !== 'string' || !CAS_REF.test(raw[field]))) return null
+    }
+    for (const field of ['stateSchemaVersion', 'requiredInterpreter', 'entry', 'profile']) {
+      if (raw[field] !== undefined && typeof raw[field] !== 'string') return null
+    }
+    if (raw['compatibleSchemaVersions'] !== undefined && (!Array.isArray(raw['compatibleSchemaVersions']) || raw['compatibleSchemaVersions'].some(v => typeof v !== 'string'))) return null
+    if (raw['migration'] !== undefined && raw['migration'] !== 'none' && raw['migration'] !== 'auto-drv' && raw['migration'] !== 'manual') return null
+    if (raw['migrationProgram'] !== undefined) {
+      const mp = raw['migrationProgram'] as Record<string, unknown>
+      if (
+        mp === null || typeof mp !== 'object'
+        || typeof mp['pkgRef'] !== 'string' || !CAS_REF.test(mp['pkgRef'])
+        || (mp['profile'] !== 'quickjs-inline' && mp['profile'] !== 'wasi-proc-v3')
+        || !Array.isArray(mp['fromSchemaVersions']) || mp['fromSchemaVersions'].some(v => typeof v !== 'string')
+        || (mp['testPkgRef'] !== undefined && (typeof mp['testPkgRef'] !== 'string' || !CAS_REF.test(mp['testPkgRef'])))
+        || (mp['exportName'] !== undefined && mp['exportName'] !== 'default')
+        || ['maxFuel', 'maxMemoryBytes'].some(k => mp[k] !== undefined && (!Number.isSafeInteger(mp[k]) || (mp[k] as number) < 1))
+        || typeof mp['toSchemaVersion'] !== 'string'
+      ) return null
+    }
+    return raw as unknown as ReleaseChannelEntry
+  } catch {
+    return null
   }
 }
 
 /**
- * Verify an outer-shell binary or kit archive against a quorum-verified `shell/<product>/<platform>`
- * entry from the Release Channel Log (replaces raw HTTPS `SHA256SUMS` trust in `tendril upgrade`).
+ * Verify an outer-shell binary or kit archive against a `shell/<product>/<platform>`
+ * entry of the Release Channel Log (replaces raw HTTPS `SHA256SUMS` trust in `tendril upgrade`).
  */
 export function verifyOuterShellArtifact(
   bytes: Uint8Array,

@@ -182,18 +182,11 @@ export type {
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
 export * from './program-registry.js'
-export * from './delegation-import.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 
-export * from './release-track.js'
 export {
 
-  type ExportedViewCut, type ExportedViewCutAuth, type ExportedViewCutQuorumAuth, type ExportedViewCutObservationAuth,
-  type QuorumState, type QuorumRotationCert,
-  signExportedViewCut, verifyExportedViewCut,
-  canonicalQuorumState, signQuorumRotationCert, verifyQuorumRotationCert, verifyQuorumRotationChain,
-  signExportedViewCutQuorum, createExportedViewCutObservation, verifyExportedViewCutQuorum, isWellFormedObservationCut,
   evaluateLogAuthority, compareAuthored,
 } from './log-entries.js'
 export * from './log-anchors.js'
@@ -220,6 +213,5 @@ export { OwnVotes, type OwnVote, type OwnVotesHost, type OwnVotesOptions, type S
 export { ProtocolStepJournal, type LastSigned, type SigningPlace } from '@chronolog/materializer/protocol-step-journal'
 export { joinCommittee, createCommitteeEngine, type CommitteeKind, type CommitteeMember, type CommitteeMemberOptions } from './sequence-member.js'
 export type { AppStateMismatch, CommitteeClock, CommitteeTiming, CommitteeWaiting, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
-export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
 
-export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation } from './release-migration.js'
+export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation, type MigrationProgramSpec } from './binding-sync.js'

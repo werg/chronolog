@@ -372,8 +372,7 @@ without touching anybody's device.
 - `ORDERING_KEY_IN_USE` refuses a genesis or an authority fact that would mix the two: a policy that names
   a device of the log (also a removed one), a key with a role or in a group, a trusted issuer, or a key
   that makes a domain in authored order final. It also refuses to admit a key that orders or has ordered,
-  to give it a role, or to remove it as a device: replace it in the policy instead. A delegation from another
-  log that lists such a key gives it nothing.
+  to give it a role, or to remove it as a device: replace it in the policy instead.
 - It protects against a stolen key, not against a stolen machine: there both keys are gone, and the
   device has to be removed too.
 
@@ -468,8 +467,7 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   `vm:module_rejected`, on every replica of this build.
 - **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned receipt verifier
   (`RECEIPT_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
-  Observations, finality verifiers (zk validity, fraud proofs) and the
-  evidence framework call a verifier only through the registry.
+  Finality verifiers (zk validity, fraud proofs) and process proofs call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
 `finality`, `rules`, `hook`) for the log's whole life. The genesis seeds every log's registry with
@@ -552,11 +550,8 @@ interface DomainPrivacy {
   readonly authorTime: 'shown' | 'sealed'                   // sealed: sync items carry time 0, entries seal the time
   readonly author: 'shown' | 'pseudonym'                    // pseudonym: the epoch's hidden-sender pseudonyms
   readonly hostView: 'store-and-relay' | 'opaque'           // what the hosting service may do with the data
-  readonly disclosure: { readonly exports: 'none' | 'consented' | 'public' }  // page observations
 }
 ```
-
-Exports and consent live in the page outbox program.
 
 ### What each party sees
 
@@ -594,8 +589,7 @@ A privacy change applies to facts authored after the governance cut. It never ap
 - **public → group:** future facts are sealed. Past facts stay public; they were already
   disclosed.
 - **group → public:** future facts are public. Past facts stay sealed unless someone discloses them
-  explicitly with an export or observation under the domain's disclosure rule. No automatic
-  re-publication happens.
+  explicitly (`show`, an export). Nothing is published again by itself.
 - **group A → group B, or member removal:** a new epoch (rotation and rewrap). Old epochs
   stay readable to their holders, and the next epoch excludes removed members.
 - **time shown → sealed:** future facts only. The time of already-shown facts is public history.
@@ -716,8 +710,6 @@ come from the authority domain's final cut:
   Carol replays the authority facts, checks each binding, runs the pinned verifiers from `start`, and
   requires a cut at least `cut` with the same accepted and refused sets. One codec and
   `verifyFinalityCertificate(cert, cas)` live in `packages/peer-session/src/finality-certificate.ts`.
-  Page observations (docs/PAGE_OBSERVATIONS.md) carry this certificate to say "complete
-  through cut".
 - **Checkpoints (`chronolog-checkpoint/v4`).** In addition to the state, the header records:
   - the decision record at the checkpoint: the cut or height, plus segment refs and verifier state
     roots;

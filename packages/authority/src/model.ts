@@ -108,13 +108,8 @@ export function directGrant(cohort: string): { readonly role: string; readonly t
   const at = cohort.indexOf('@')
   return cohort.startsWith('direct:') && at > 0 ? { role: cohort.slice(7, at), target: cohort.slice(at + 1) } : null
 }
-/**
- * The cohort of everybody whom the list imported as `alias` gives `role` (the list's word for it). What
- * that gives here is a grant to the cohort, so another rule for the list, or one gone stale, changes nobody in it.
- */
-export const listCohort = (role: string, alias: string): string => `list:${role}@${alias}`
-/** Whether people are in `cohort` by a grant of their own or a list's (`directCohort`, `listCohort`), not in a set that facts name. */
-export const isOwnCohort = (cohort: string): boolean => /^(?:direct|list):/u.test(cohort)
+/** Whether people are in `cohort` by a grant of their own (`directCohort`), not in a set that facts name. */
+export const isOwnCohort = (cohort: string): boolean => cohort.startsWith('direct:')
 /**
  * The one cohort of a job, whose account this is. Until when it leads somewhere is worked out from what the job was granted and from what the
  * person who answers for it may do (`cohortUntil`), so whoever asks needs to know nothing about jobs.

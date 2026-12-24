@@ -1,7 +1,6 @@
 import { give, given } from '../../peer-session/src/entries.fixture.js'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { verifyProllyProof } from '@chronolog/prolly'
 import { createSqliteCasDriver } from 'chronolog-db'
 import {
   createLogIdentity,
@@ -12,7 +11,6 @@ import {
   sealGroupLockbox,
   signHostRequest,
   signJoinAttestation,
-  activateForeignImport,
   admitAs,
   admitPrincipal,
   deviceSubjectOf,
@@ -20,8 +18,6 @@ import {
   createLog,
   removeDeviceAndRotateGroup,
   rotateGroupEpoch,
-  publishExportedView,
-  notaryPolicy,
   ProgramRejectedError,
   stateRootOf,
 } from '@chronolog/peer-session'
@@ -485,86 +481,6 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect([taken.rejected, taken.accepted]).toEqual([0, fresh.map(e => e.copy)])
     const notes = aliceSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>
     expect(notes.map(n => n.text)).toEqual(['before-rotation', 'after-rotation'])
-  })
-
-  // =========================================================================
-  // 5. Cross-log export and import at exact committed cuts
-  // =========================================================================
-  it('5. Cross-log export and import: a later source revocation is seen from its cut on and rewrites nothing before it', async () => {
-    // The service signs the project's anchors: it finalizes the commands once their window closes
-    const host = new LogService({ now: clock.now, autoVote: false })
-    const orgAdmin = createLogIdentity()
-    const alice = createLogIdentity()
-    const guardedNotesProg = createNotesProgram({ requireCanWrite: true })
-
-    // Source log: TeamHome exporting `members` lookup view
-    const teamHomeGenesis = await createLog(host, {
-      creator: orgAdmin, creatorAccountId: 'acct:org-admin',
-      domains: [{ domain: 'directory', isDefaultDomain: true, topics: ['members'] }],
-    })
-
-    // Target log: ProjectLog, whose log names the imported `team` view's exact committed cut at each time
-    const projectGenesis = await createLog(host, {
-      creator: orgAdmin, creatorAccountId: 'acct:org-admin',
-      finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 100, intervalMs: 0 }),
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
-    })
-    await admitPrincipal(host, projectGenesis.logId, { admitter: orgAdmin, principalHex: alice.id, role: 'writer' })
-
-    const projectSession = new LogSession({
-      now: clock.now,
-      logId: projectGenesis.logId,
-      identity: alice,
-      host,
-      domains: projectGenesis.domains,
-      programs: [guardedNotesProg],
-      initialBindings: [{ domain: 'app', topic: 'notes', programHash: guardedNotesProg.hash, initialState: [] }],
-    })
-
-    // Whether the view says at `cutTimeMs` that Alice is a member, by the source's proof against the root the cut names
-    const included = async (cut: { readonly cutTimeMs: number; readonly root: string }) => {
-      const { proof } = await host.proveExportedViewLookup(teamHomeGenesis.logId, 'members', utf8(alice.publicKeyHex), cut.cutTimeMs)
-      expect(verifyProllyProof(cut.root, proof, { expectedKey: utf8(alice.publicKeyHex), expectedDomain: 'export:members' }).valid).toBe(true)
-      return proof.kind === 'inclusion'
-    }
-
-    // Cut #1: TeamHome includes Alice
-    clock.set(1000)
-    const exportCut1 = await publishExportedView(host, teamHomeGenesis.logId, orgAdmin, {
-      domain: 'directory',
-      viewName: 'members',
-      entries: [
-        [alice.publicKeyHex, utf8('role:member')],
-        [orgAdmin.publicKeyHex, utf8('role:admin')],
-      ] as const,
-    })
-    // The project's owner declares the import; members then relay newer cuts of it
-    await activateForeignImport(host, projectGenesis.logId, {
-      activator: orgAdmin,
-      alias: 'team',
-      sourceLogId: teamHomeGenesis.logId,
-      viewName: 'members',
-      sourceGenesis: teamHomeGenesis,
-      held: null,
-      cut: exportCut1.cut,
-    })
-    await projectSession.syncWithHost()
-
-    // Cut #2: TeamHome takes Alice out (only orgAdmin remains), and Alice's own device passes that on
-    clock.set(2000)
-    const exportCut2 = await publishExportedView(host, teamHomeGenesis.logId, orgAdmin, {
-      domain: 'directory',
-      viewName: 'members',
-      entries: [[orgAdmin.publicKeyHex, utf8('role:admin')]] as const,
-    })
-    expect((await projectSession.importExportedView({ sourceHost: host, alias: 'team' })).cutTimeMs).toBe(exportCut2.cutTimeMs)
-
-    // Each time of the log has the cut it named then: the earlier one still includes Alice
-    await projectSession.syncWithHost()
-    const cutAt = (timeMs: number) => projectSession.authority!.atTime(timeMs).registers.imports.get('team')
-    expect(cutAt(999)).toBeUndefined()
-    expect(await included(cutAt(1100)!)).toBe(true)
-    expect(await included(cutAt(2100)!)).toBe(false)
   })
 
   // =========================================================================

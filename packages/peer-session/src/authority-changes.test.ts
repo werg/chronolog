@@ -18,7 +18,6 @@ import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from '.
 import type { ShownWithKeys } from './log-session-types.js'
 import { programRef } from './program-bodies.js'
 import { REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
-import { defaultTrackRule } from './release-track.js'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 
 const T0 = 1_000_000
@@ -100,16 +99,6 @@ const asks = (...changes: SignerChange[]): AuthorityAssertion => ({ relation: 's
 const agrees: Act = log => by(passkey, { relation: 'signers_say', ask: [...log.regs.signersAsks.keys()][0]!, word: { yes: {} }, step: { number: 0, hash: '0'.repeat(64) } })(log)
 const byQuorum = (log: Log) => log.act(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }])
 const proposal = { relation: 'propose' as const, nonce: 'a'.repeat(32), expiresAtMs: T0 + 100_000, assertions: [{ relation: 'default_role' as const, role: 'reader' }] }
-const track = (scopes: readonly ('std' | 'template' | 'verifier')[]): AuthorityAssertion =>
-  ({ relation: 'track', id: 'main', rule: defaultTrackRule({ sourceLogId: hex, scopes }) })
-const installs = (log: Log): LogPrincipalIdentity => {
-  log.as(regs => regs.bindings.set('ledger', { ...regs.bindings.get('ledger')!, module: OTHER, programHash: hex, revision: 1 }))
-  return writer
-}
-const publishes = (log: Log): LogPrincipalIdentity => {
-  log.as(regs => regs.releases.set('main', { treeRoot: hex, entry: 'index.html', files: {}, author: owner.publicKeyHex }))
-  return writer
-}
 const releases: AuthorityAssertion = { relation: 'release', branch: 'main', treeRoot: `cas:sha256-${hex}`, entry: 'index.html', files: { 'index.html': { hash: hex, size: 1, type: 'text/html' } } }
 
 async function withGuardian(log: Log): Promise<Log> {
@@ -141,12 +130,6 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
     waits: after(log => log.act(owner, [{ relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }]),
       by(owner, { relation: 'domain_uses', domain: LEDGER, uses: [...STANDARD_USES, 'other-js'].sort() })),
   },
-  track: { waits: by(owner, track(['std'])), atOnce: by(owner, track(['template'])) },
-  track_activate: { waits: installs, atOnce: publishes },
-  import: {
-    waits: installs,
-    atOnce: log => { log.as(regs => regs.imports.set('news', { sourceLogId: hex, viewName: 'v', quorum: { authoritySeq: 0, signers: [owner.id], threshold: 1 }, cutTimeMs: T0, root: hex })); return owner },
-  },
   domain_finality: { waits: by(owner, { relation: 'domain_finality', domain: LEDGER, verifier: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
   domain_privacy: { waits: by(owner, { relation: 'domain_privacy', domain: LEDGER, privacy: { ...DEFAULT_DOMAIN_PRIVACY, disclosure: { exports: 'public' } } }) },
   history_retention: { waits: by(owner, { relation: 'history_retention', retention: { keep: 'auto', minAgeMs: 86_400_000 } }) },
@@ -175,10 +158,6 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   target_policy: {
     waits: by(owner, { relation: 'target_policy', target: 'topic:ledger', inherit: false }),
     atOnce: by(owner, { relation: 'target_policy', target: 'topic:list', inherit: false }),
-  },
-  delegate: {
-    waits: delegateBy({ boss: 'owner' }, 'owner'),
-    atOnce: delegateBy({ staff: 'reader' }, 'reader'),
   },
   source: { waits: after(gives('owner'), by(owner, goesBy)), atOnce: after(gives('writer'), by(owner, goesBy)) },
   seated: {
@@ -258,10 +237,6 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
 }
 function keyringOf(who: LogPrincipalIdentity) { return (log: Log) => log.act(who, [{ relation: 'admit', principalHex: phone.id, keyringScope: 'recovery' }]) }
 function withGuardianBy(): Act { return async log => { await withGuardian(log); return owner } }
-function delegateBy(map: Record<string, string>, max: string): Case {
-  return after(log => log.as(regs => regs.imports.set('staff', { sourceLogId: hex, viewName: 'v', quorum: { authoritySeq: 0, signers: [owner.id], threshold: 1 }, cutTimeMs: T0, root: hex, grants: new Map() })),
-    by(owner, { relation: 'delegate', alias: 'staff', delegation: { map, max } }))
-}
 
 async function changedBy(c: Case): Promise<{ readonly changed: readonly string[]; readonly did: boolean }> {
   const log = new Log()

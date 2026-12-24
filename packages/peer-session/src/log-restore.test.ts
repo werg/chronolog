@@ -19,7 +19,6 @@ import {
   createLogIdentity,
   generateEpochKey,
   groupEpoch,
-  publishExportedView,
   rotateGroupEpoch,
   sealGroupLockbox,
   type DomainLogGenesis,
@@ -155,8 +154,6 @@ beforeAll(async () => {
   await rotateGroupEpoch(original, logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: [await seal(member, 2, key2), await seal(owner, 2, key2)] })
   ownerSession.setGroupKey(group, 2, key2)
   memberSession.setGroupKey(group, 2, key2)
-  // An exported view, mid-history
-  await publishExportedView(original, logId, owner, { domain: 'feed', viewName: 'v', entries: [['k', new Uint8Array([1])]] }, { nowMs: now })
   clock.ms += LINK_LAG_MS
   await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'team-3' } })
   await ownerSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'feed-3' } })

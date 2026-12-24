@@ -6,7 +6,7 @@ import { openSealedContent, sealContent } from './log-sealed-content.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { TopicAffinityController } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
-import { exactNames, needsTrackedBindingSync, runsBatch, syncTrackedBinding } from './release-migration.js'
+import { exactNames, needsBindingSync, runsBatch, syncBinding } from './binding-sync.js'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
@@ -72,7 +72,7 @@ import { bringsSource, prewarmSignatures, DomainFoldEngine, FoldInterruptedError
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { ASKED_ANEW_MS, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
+import { ASKED_ANEW_MS, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
@@ -194,7 +194,7 @@ import {
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
 import type { LogSessionRecoveryAccess } from './log-session-recovery.js'
-import type { FamilyEntry, FamilyImportResult, LogSessionForeignAccess } from './log-session-foreign.js'
+import type { FamilyEntry, FamilyImportResult, LogSessionFamilyAccess } from './log-session-family.js'
 import { type GivenRoot, MAX_ROOTS } from './vote-book.js'
 import { laterSigners, type LogSigners, rootNamed, rootsList, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
 import type { RootAnswer } from '@chronolog/state-tree/signers'
@@ -237,7 +237,6 @@ import type {
   BootCheckpoint,
   BootResponse,
   PullAfterResponse,
-  PublishedExportView,
   TransferredCasNode,
   PutContentRequest,
   RelayedSignal,
@@ -425,9 +424,6 @@ export {
   type BootRequest,
   type BootCheckpoint,
   type BootResponse,
-  type PublishedExportView,
-  type ExportedViewPage,
-  type ExportedViewLookupBundle,
   type SubmitEntryResult,
   type RestoreStep,
   type RestoreProgress,
@@ -477,7 +473,7 @@ export {
   createPseudonym,
   pseudonymHash,
 } from './log-session-identity.js'
-export type { FamilyImportResult } from './log-session-foreign.js'
+export type { FamilyImportResult } from './log-session-family.js'
 export {
   familyRootOf,
   familyAdmission,
@@ -502,10 +498,7 @@ export {
   factFuelOf,
 } from './domain-records.js'
 export {
-  DEFAULT_DELEGATION_VIEW,
   MAX_LOCKBOX_PRESENCE,
-  MAX_EXPORTED_VIEW_READ,
-  EXPORTED_VIEW_PAGE_BYTES,
   RESTORE_PAGE_ENTRIES,
   DEFAULT_INGRESS_WINDOW_MS,
   REQUEST_FRESHNESS_MS,
@@ -547,14 +540,12 @@ export {
 } from './log-service-runtime.js'
 export {
   createLog,
-  publishExportedView,
   buildLogGenesis,
   admitPrincipal,
   rotateGroupEpoch,
   removeDeviceAndRotateGroup,
   addGroupPseudonyms,
-  activateForeignImport,
-} from './log-session-authority-commands.js'
+  } from './log-session-authority-commands.js'
 export {
   LOG_HISTORY_MAX_ENTRIES,
   LOG_HISTORY_FORMAT,
@@ -574,7 +565,7 @@ export type { ContentFetchLimits } from './content-fetch.js'
 const branches = () => import('./log-session-branches.js')
 const recovery = () => import('./log-session-recovery.js')
 /** What goes between logs: loaded with the first. */
-const foreign = () => import('./log-session-foreign.js')
+const family = () => import('./log-session-family.js')
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
 /** The log's answer to a content request (`LogServiceApi.getContent`). */
 type ContentAnswer = Awaited<ReturnType<LogServiceApi['getContent']>>
@@ -827,7 +818,7 @@ export class LogSession {
   readonly #domainSpecs = new Map<string, DomainRecord>()
   readonly #engines = new Map<string, DomainFoldEngine>()
   readonly #viewEngines = new Map<string, IncrementalDatalogViews>()
-  readonly #pinnedSnapshots = new Map<number, { readonly stateRoot: string; readonly importedViewRoots: Readonly<Record<string, string>> }>()
+  readonly #pinnedSnapshots = new Map<number, { readonly stateRoot: string; readonly viewRoots: Readonly<Record<string, string>> }>()
   #nextSnapshotPinId = 1
   /** Each domain's settled prefix, applied once: a sync applies only the records it added. `withdrawn`: the withdrawals it was folded under. */
   readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number; readonly withdrawn: ReadonlySet<string> }>()
@@ -1436,7 +1427,6 @@ export class LogSession {
   readonly #writers: OutboxWriters | null
   /** Claims this device disproved by running them, kept in the store: never taken again. */
   readonly #disproved = new Set<string>()
-  /** Verified foreign lookup results indexed by `${alias}@${cutTimeMs}:${keyHex}` -> boolean. */
   #rewrappedTotal = 0
   #online = true
   #lastBootResponse: BootResponse | null = null
@@ -1881,7 +1871,7 @@ export class LogSession {
     domain: string,
     options: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
   ): Promise<readonly FamilyEntry[]> {
-    return this.#whileOpen(async () => (await foreign()).fetchFamilyFacts(this.#foreignAccess, domain, options))
+    return this.#whileOpen(async () => (await family()).fetchFamilyFacts(this.#familyAccess, domain, options))
   }
 
   /**
@@ -1891,7 +1881,7 @@ export class LogSession {
    * log's rules for the command's author, once, on every replica alike; so a command final in its
    * own log is never refused here as late. Only `family`-targeted public command entries of this
    * family qualify. An entry this log already holds is admitted once (`known`). An entry is `ok` only
-   * when this log keeps it (log-session-foreign.ts `importFamilyFacts`).
+   * when this log keeps it (log-session-family.ts `importFamilyFacts`).
    */
   importFamilyFacts(
     domain: string,
@@ -1904,7 +1894,7 @@ export class LogSession {
       readonly admitAuthors?: string
     },
   ): Promise<readonly FamilyImportResult[]> {
-    return this.#whileOpen(async () => (await foreign()).importFamilyFacts(this.#foreignAccess, domain, entries, options))
+    return this.#whileOpen(async () => (await family()).importFamilyFacts(this.#familyAccess, domain, entries, options))
   }
 
   #describeSettled(domain: string, history: readonly SettledCommandRecord[], i: number): SettledCommand {
@@ -2638,8 +2628,7 @@ export class LogSession {
    * Every entry this device holds for `domain`, in clear and with its signers' whole keys (the
    * authority domain's entries too), or `null` when the device lacks the domain's earlier history:
    * it started the domain from a checkpoint, fell behind pruned history, or has not read the
-   * earlier entries from its store yet (`holdEarlier`). Observations
-   * (`log-observations.ts`) cover these entries.
+   * earlier entries from its store yet (`holdEarlier`).
    */
   heldEntries(domain: string): readonly WholeEntry[] | null {
     this.#assertOpen()
@@ -2705,7 +2694,7 @@ export class LogSession {
     const asBefore = last !== undefined && last.bindings === bindingsAtCut && last.programs === programs
     const exact = exactNames(bindingsAtCut.values())
     const pending = [...asBefore ? bindingsOf(engine.topicPrograms().changedSince(last.ran), bindingsAtCut) : bindingsAtCut.values()].filter(b =>
-      b.domain === domain && needsTrackedBindingSync(engine, b))
+      b.domain === domain && needsBindingSync(engine, b))
     // Coalesce cold module reads. Registration and migrations still run in binding order.
     // On partial availability let programFor attribute the interruption to the right topic.
     if (pending.length > 1) {
@@ -2718,10 +2707,10 @@ export class LogSession {
       if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       // What each topic and each name with a star runs comes with the state
       if (restoring) continue
-      try { await syncTrackedBinding(engine, b, programs, exact, binding => this.#programFor(binding, programs)) }
+      try { await syncBinding(engine, b, programs, exact, binding => this.#programFor(binding, programs)) }
       catch (cause) {
         if (!b.migrations?.length || cause instanceof FoldInterruptedError) throw cause
-        throw new FoldInterruptedError({ reason: 'host-fault', detail: 'TRACK_MIGRATION_FAILED:' + b.topics[0]!, cause })
+        throw new FoldInterruptedError({ reason: 'host-fault', detail: 'BIND_MIGRATION_FAILED:' + b.topics[0]!, cause })
       }
     }
     // When each topic is first bound, bound by `cutTimeMs` or later: a command dated before it is
@@ -2734,7 +2723,7 @@ export class LogSession {
 
   /** Whether something was bound in `domain` by `atMs` that `engine` doesn't run yet: a fold does that at the next fact only. */
   #lagsBehind(engine: DomainFoldEngine, domain: string, atMs: number): boolean {
-    return [...this.#authorityView?.bindings(atMs).values() ?? []].some(b => b.domain === domain && needsTrackedBindingSync(engine, b))
+    return [...this.#authorityView?.bindings(atMs).values() ?? []].some(b => b.domain === domain && needsBindingSync(engine, b))
   }
 
   /**
@@ -2754,11 +2743,11 @@ export class LogSession {
     if (missing.length > 0) {
       try { await this.fetchContent(missing) }
       catch (cause) {
-        if (!b.tracked && !b.migrations?.length) throw cause
-        throw new FoldInterruptedError({ reason: 'missing-content', missing, detail: 'TRACK_CONTENT_MISSING:' + b.topics[0]!, cause })
+        if (!b.migrations?.length) throw cause
+        throw new FoldInterruptedError({ reason: 'missing-content', missing, detail: 'BIND_CONTENT_MISSING:' + b.topics[0]!, cause })
       }
       const absent = await programs.missing(b)
-      if (absent.length) throw new FoldInterruptedError({ reason: 'missing-content', missing: absent, detail: 'TRACK_CONTENT_MISSING:' + b.topics[0]! })
+      if (absent.length) throw new FoldInterruptedError({ reason: 'missing-content', missing: absent, detail: 'BIND_CONTENT_MISSING:' + b.topics[0]! })
     }
     try { return await programs.prepare(b) } catch (cause) {
       throw cause instanceof FoldInterruptedError ? cause : new FoldInterruptedError({ reason: 'missing-content', missing: contentResourceHashes([b.module]), detail: 'BATCH_PROGRAM_MISSING:' + b.topics[0]!, cause })
@@ -2830,7 +2819,7 @@ export class LogSession {
   #computeCommitmentParts(engines: ReadonlyMap<string, DomainFoldEngine> = this.#engines, grantsAtMs = Number.MAX_SAFE_INTEGER, withViews = true): {
     readonly authorityRoot: string | null
     readonly bindingsRoot: string
-    readonly importedViewRoots: Readonly<Record<string, string>>
+    readonly viewRoots: Readonly<Record<string, string>>
     readonly stateRoot: string
   } {
     const rootEntries: Array<[string, string]> = []
@@ -2850,13 +2839,13 @@ export class LogSession {
             .map(([p, caps]) => [p, [...caps].sort()]),
         ])))
     const viewRootEntries: Array<[string, string]> = []
-    const importedViewRoots: Record<string, string> = {}
+    const viewRoots: Record<string, string> = {}
     for (const [domain, views] of [...(withViews ? this.#viewEngines : new Map<string, IncrementalDatalogViews>()).entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       for (const rel of [...views.analyzed.relations.keys()].sort()) {
         const r = views.rootOf(rel)
         if (r !== null) {
           const k = `${domain}:${rel}`
-          importedViewRoots[k] = r
+          viewRoots[k] = r
           viewRootEntries.push([k, r])
         }
       }
@@ -2871,7 +2860,7 @@ export class LogSession {
     return {
       authorityRoot,
       bindingsRoot,
-      importedViewRoots: Object.freeze(importedViewRoots),
+      viewRoots: Object.freeze(viewRoots),
       stateRoot,
     }
   }
@@ -3131,13 +3120,13 @@ export class LogSession {
       : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])])))
     const parts = this.#computeCommitmentParts()
     const pinId = this.#nextSnapshotPinId++
-    this.#pinnedSnapshots.set(pinId, { stateRoot: parts.stateRoot, importedViewRoots: parts.importedViewRoots })
+    this.#pinnedSnapshots.set(pinId, { stateRoot: parts.stateRoot, viewRoots: parts.viewRoots })
     return {
       pinId,
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
-      importedViewRoots: parts.importedViewRoots,
+      viewRoots: parts.viewRoots,
       domainOf: topic => domainOf(domains, topic),
       domains,
       authorityGrants,
@@ -5240,7 +5229,7 @@ export class LogSession {
       ...(err.factId !== undefined ? { factId: err.factId } : {}),
       ...(err.derivation !== undefined ? { derivation: err.derivation } : {}),
       ...(err.key !== undefined ? { key: err.key } : {}),
-      message: err.reason === 'missing-content' && err.detail?.startsWith('TRACK_CONTENT_MISSING:')
+      message: err.reason === 'missing-content' && err.detail?.startsWith('BIND_CONTENT_MISSING:')
         ? err.detail + ' ' + err.message : err.message,
     })
   }
@@ -11323,7 +11312,7 @@ export class LogSession {
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
-      importedViewRoots: parts.importedViewRoots,
+      viewRoots: parts.viewRoots,
       domainOf: topic => domainOf(domains, topic),
       domains,
       authorityGrants: rawGrants === undefined ? undefined : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])]))),
@@ -12014,41 +12003,6 @@ export class LogSession {
     if (took && this.#online && this.host !== null) await this.publishPending().catch(() => {})
   }
 
-  /**
-   * Publish this log's delegation view (`chronolog-delegation-view/v1`, needs `bind`): the accounts
-   * and device keys that hold roles on logs delegating to it (`delegate`). Each publication is a new
-   * cut: `grants`, the full set, replaces the last one; or `{ set, removed }` changes the latest one
-   * (O(changed) for the service, and for the logs that follow it).
-   */
-  publishDelegationView(
-    grants: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>,
-    options: { readonly viewName?: string; readonly domain?: string } = {},
-  ): Promise<PublishedExportView> {
-    return this.#whileOpen(async () => (await foreign()).publishDelegationView(this.#foreignAccess, grants, options))
-  }
-
-  /** Bring the signers of view `viewName` up to date with this log (`updateViewSigners` in log-session-foreign.ts). */
-  updateViewSigners(viewName: string, options: { readonly without?: string; readonly signer?: LogPrincipalIdentity; readonly domain?: string } = {}): Promise<{ readonly changed: boolean; readonly signers: readonly string[] }> {
-    return this.#whileOpen(async () => (await foreign()).updateViewSigners(this.#foreignAccess, viewName, options))
-  }
-
-  /**
-   * Import view `viewName` of `sourceLogId` (served by `sourceHost`) under `alias`, or move a declared
-   * import to the source's latest cut (or `cutTimeMs`). A new alias is declared (needs `bind`, the
-   * source genesis checked against its id); a declared one is relayed (needs `read`). A delegation
-   * view brings what changed in its grants since the cut held (`readDelegationImport`, in as many
-   * entries as that takes), so a delegation (`delegate`) can give roles from it.
-   */
-  importExportedView(params: {
-    readonly sourceHost: LogServiceApi
-    readonly alias: string
-    readonly sourceLogId?: string
-    readonly viewName?: string
-    readonly cutTimeMs?: number
-  }): Promise<{ readonly cutTimeMs: number; readonly viewRoot: string; readonly grants: number | null }> {
-    return this.#whileOpen(async () => (await foreign()).importExportedView(this.#foreignAccess, params))
-  }
-
   fork(options: SessionForkOptions): Promise<SessionForkResult> {
     return this.#whileOpen(async () => (await branches()).fork(this.#branchesAccess, options))
   }
@@ -12298,19 +12252,17 @@ export class LogSession {
     }
   }
 
-  #foreignAccessView?: LogSessionForeignAccess
+  #familyAccessView?: LogSessionFamilyAccess
 
-  get #foreignAccess(): LogSessionForeignAccess {
-    if (this.#foreignAccessView !== undefined) return this.#foreignAccessView
+  get #familyAccess(): LogSessionFamilyAccess {
+    if (this.#familyAccessView !== undefined) return this.#familyAccessView
     const session = this
-    return this.#foreignAccessView = {
-      request: (...args) => this.#request(...args),
+    return this.#familyAccessView = {
       get host() { return session.host },
       get authority() { return session.authority },
       logId: this.logId,
       identity: this.identity,
       domainSpecs: this.#domainSpecs,
-      withHostClock: (...args) => this.#withHostClock(...args),
       submitAuthority: (...args) => this.submitAuthority(...args),
       authorNow: domain => this.#authorNow(domain),
       hostNow: () => this.#hostNow(),

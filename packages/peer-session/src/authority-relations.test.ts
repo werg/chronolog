@@ -7,8 +7,6 @@ import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
 import { acceptMessage, joinAttestationMessage, type AuthorityAssertion } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
-import { genesisLogId } from './genesis-parts.js'
-import { buildLogGenesis, createLogIdentity } from './log-session.js'
 
 /**
  * One statement and more of each relation, for readers in other languages: `fields` with bytes as { hex }, and `bytes`, the canonical CBOR
@@ -24,15 +22,6 @@ const MODULE = `cas:sha256-${hash('program')}`, T0 = 1_800_000_000_000
 const program = { module: MODULE, exportName: 'default', imports: { 'app/more': MODULE }, builtins: {} }
 const attested = { issuerHex: whole, issuedAtMs: T0, expiresAtMs: T0 + 1, signatureHex: some(3309, 9) }
 const step = { number: 2, hash: hash('step') }
-const signed = { key: new Uint8Array(1952).fill(7), signature: new Uint8Array(3309).fill(9) }
-const home = (() => {
-  const body = {
-    ...buildLogGenesis({ creator: createLogIdentity({ signingSeed: new Uint8Array(32).fill(1), wrapSeed: new Uint8Array(64).fill(1) }), creatorAccountId: 'ann', createdAtMs: T0, domains: [{ domain: 'app', topics: ['list'], isDefaultDomain: true }] }).genesis,
-    seed: hash('seed'),
-  }
-  return { ...body, logId: genesisLogId(body) }
-})()
-const cut = { v: 2 as const, logId: log, domain: 'app', viewName: 'list', cutTimeMs: T0, viewRoot: hash('root') }
 const share = { encapsulatedKeyHex: some(1088, 1), ciphertextHex: some(48, 2) }
 
 type Relation = AuthorityAssertion['relation']
@@ -69,34 +58,8 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   redeem: [{ inviteId: hash('invite'), signatureHex: some(3309, 3) }],
   group_epoch: [{ group: 'team', epoch: 1, keyCommitment: hash('key'), pseudonyms: [] }],
   group_pseudonyms: [{ group: 'team', epoch: 1, pseudonyms: [hash('p')] }],
-  import: [
-    {
-      alias: 'home', sourceLogId: log, viewName: 'list', sourceGenesis: home,
-      cut: {
-        ...cut, auth: {
-          kind: 'quorum', authoritySeq: 1, signers: [signed],
-          rotationChain: [{ logId: log, authoritySeq: 1, nextSigners: [id], nextThreshold: 1, effectiveAtMs: T0, signatures: [signed] }],
-        },
-      },
-      grants: { set: [{ accountId: 'ann', role: 'writer' }, { deviceHex: ann, role: 'reader', expiresAtMs: T0 }], removed: [`pid:${ben}`] },
-    },
-    {
-      alias: 'home', sourceLogId: log, viewName: 'list', cut: {
-        ...cut, auth: {
-          kind: 'observation', certificateRef: MODULE, profile: 'release-replay/v1', finalityCertRef: MODULE, projectionProgramRef: MODULE, authorityCutThroughMs: 1, domainCutThroughMs: 2, coverageCount: 3,
-        },
-      },
-    },
-  ],
-  track: [{
-    id: 'main', rule: {
-      alias: 'home', sourceLogId: log, sourceDomain: 'app', viewName: 'list', authPolicy: 'quorum', policy: 'auto', delayMs: 0, expediteCritical: true, pinMajor: false, detachOnLocalOverride: true, keys: ['stable*'], scopes: ['template'],
-    },
-  }, { id: 'main', rule: null }],
-  track_activate: [{ trackId: 'main', key: 'stable', seq: 1 }],
   source: [{ name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'], at: [['seats'], ['audience']], stronger: 'stop' } }, { name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'] } }, { name: 'home', rule: null }],
   seated: [{ source: 'home', audience: 'admins', people: [{ deviceHex: ann, seat: 7, cohort: 12, until: 29_000_000, slots: new Uint8Array(80).fill(4) }] }],
-  delegate: [{ alias: 'home', delegation: { map: { admin: 'writer' }, max: 'writer' } }, { alias: 'home', delegation: null }],
   bind: [{ topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null }],
   rebind: [
     { topics: ['notes'], ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 } },

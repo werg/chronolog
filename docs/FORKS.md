@@ -121,7 +121,7 @@ import them. Importing syncs with the service; nothing waits for finality.
 - A fork confers no authority in its parent, and the parent's later grants, revocations and seals
   do not reach the child.
 - Entries not offered to the family stay in their log. To use another log's result without importing its entries,
-  share it as a verified [observation](PAGE_OBSERVATIONS.md).
+  show the row it stands in ([SHOWN](SHOWN.md)).
 
 For short-lived work over the real fold, `LogApplicationSession.branch()` opens a local or shared
 branch whose entries reach the parent only when `branch.publish()` promotes them.

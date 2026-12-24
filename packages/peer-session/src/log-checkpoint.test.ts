@@ -14,7 +14,7 @@ import { checkpointWhole, rootNamed } from './signed-root.js'
 import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
 import {
-  LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey, publishExportedView,
+  LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey,
   type DomainLogGenesis, type LogPrincipalIdentity,
 } from './log-session.js'
 
@@ -333,8 +333,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     await writer.caughtUp()
     for (const topic of ['counter', 'a', 'b']) await writer.write(topic, 'inc', {})
     await writer.caughtUp()
-    // The answer lost the entries of 'a', which has an exported view, and of 'b'
-    await publishExportedView(host, genesis.logId, owner, { domain: 'a', viewName: 'items', entries: [] }, { nowMs: now })
+    // The answer lost the entries of 'a' and of 'b'
     const boot = await host.boot({ logId: genesis.logId })
     vi.spyOn(host, 'boot').mockResolvedValueOnce({ ...boot, deltaEntries: { ...boot.deltaEntries, a: [], b: [] }, cursors: { ...boot.cursors, a: '', b: '' } })
     const pull = host.pullAfter.bind(host)

@@ -27,7 +27,6 @@ import {
   capable,
   createAuthorityEntry,
   credentialNote,
-  delegatedGrants,
   deviceSubjectOf,
   evaluationOf,
   grantKey,
@@ -44,10 +43,9 @@ import {
   signJoinAttestation,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
-import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, delegationViewChanges, delegationViewEntries, delegationViewRoot, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
+import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
 import { writeStatement } from './authority-relations.js'
-import { delegationGrantKey } from './authority-values.js'
-import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, DelegationViewChanges, HostRequestAction, QuorumConfig } from './datalog-authority.js'
+import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction, QuorumConfig } from './datalog-authority.js'
 import { programRef } from './program-bodies.js'
 import { domainRecordOf } from './domain-records.js'
 import { authorityRecordOf } from './log-session-genesis.js'
@@ -63,16 +61,12 @@ import {
   LogSession,
   REQUEST_FRESHNESS_MS,
   sealGroupLockbox,
-  activateForeignImport,
   addGroupPseudonyms,
   admitPrincipal,
-  buildLogGenesis,
   createLog,
-  publishExportedView,
   rotateGroupEpoch,
 } from './log-session.js'
 import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-session.js'
-import { LogAuthorityView } from './log-authority-view.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
 import type { DomainProgram } from '@chronolog/kernel'
 import { recoveryOf, type StandingRecovery } from './authority-standing.js'
@@ -91,15 +85,6 @@ const revokeGrant = (subject: string, role: string, target: string = PAGE): Auth
 const pidOf = (who: LogPrincipalIdentity): string => deviceSubjectOf(who.publicKeyHex)
 /** The subject an account acts as (`acct:<account id>`; this file's account ids start `acct:` too). */
 const account = (accountId: string): string => `acct:${accountId}`
-
-/** The changes from the grants `base` holds (null: none) to the cut `grants`, unchecked (a test may send a bad cut). */
-function changesOf(base: ReadonlyMap<string, DelegationGrant> | null, grants: readonly DelegationGrant[]): DelegationViewChanges {
-  try {
-    return delegationViewChanges(base, new Map(grants.map(g => [delegationGrantKey(g), g])))
-  } catch {
-    return { set: grants, removed: [] }
-  }
-}
 
 /** A page under the standard rule set and roles: the creator (account `acct:owner`) owns it, and `writer` goes to every sign-in. */
 function setup(overrides?: Partial<AuthorityGenesis>) {
@@ -903,53 +888,6 @@ describe('host actions need signed facts or signed requests', () => {
     expect((await host.standing(genesis.logId, req(writer, 'standing', {}))).epochs).toEqual({ [group]: { currentEpoch: 2, minWriteEpoch: 2 } })
   })
 
-  it('needs bind to publish exports or declare imports, read to relay an import, govern to delete', async () => {
-    const { host, clock, owner, writer, genesis } = await teamLog()
-    const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
-    const publish = (signer: LogPrincipalIdentity) => publishExportedView(host, genesis.logId, signer, body, { nowMs: () => clock.ms })
-    await expect(publish(writer)).rejects.toThrow(/bind/u)
-    const cut = await publish(owner)
-
-    clock.ms++
-    const later = await publish(owner)
-
-    const imp = { alias: 'self', sourceLogId: genesis.logId, viewName: 'v' }
-    const declare = { ...imp, sourceGenesis: genesis }
-    const held = async () => (await host.authorityRegisters(genesis.logId)).imports.get('self')!
-    await expect(activateForeignImport(host, genesis.logId, { activator: writer, held: null, ...declare, cut: cut.cut })).rejects.toThrow(/bind/u)
-    await activateForeignImport(host, genesis.logId, { activator: owner, held: null, ...declare, cut: cut.cut })
-    clock.ms++ // The relay depends on the declaration at an earlier author time.
-    await activateForeignImport(host, genesis.logId, { activator: writer, held: await held(), ...imp, cut: later.cut })
-    clock.ms++ // Authored after the relay of the later cut
-    await expect(activateForeignImport(host, genesis.logId, { activator: writer, held: await held(), ...imp, cut: cut.cut })).rejects.toThrow(
-      /stale or conflicting exported view/u,
-    )
-  })
-
-  it('takes an import source\'s exporter only from a genesis that hashes to the source log id', async () => {
-    const { host, clock, owner, outsider, genesis } = await teamLog()
-    const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
-    const cut = await publishExportedView(host, genesis.logId, owner, body, { nowMs: () => clock.ms })
-    const imp = { activator: owner, held: null, alias: 'self', sourceLogId: genesis.logId, viewName: 'v', cut: cut.cut }
-    await expect(activateForeignImport(host, genesis.logId, imp)).rejects.toThrow(/not the source log genesis/u)
-    // A genesis naming another creator (who signs the cuts) no longer hashes to the source log id
-    const swapped = { ...genesis, creator: outsider.id }
-    await expect(activateForeignImport(host, genesis.logId, { ...imp, sourceGenesis: swapped })).rejects.toThrow(
-      /not the source log genesis/u,
-    )
-    const forgedRoot = {
-      ...cut.cut,
-      viewRoot: 'e'.repeat(64),
-    }
-    await expect(
-      activateForeignImport(host, genesis.logId, { ...imp, sourceGenesis: genesis, cut: forgedRoot }),
-    ).rejects.toThrow(/invalid exported view signature/u)
-    await expect(
-      activateForeignImport(host, genesis.logId, { ...imp, viewName: 'other', sourceGenesis: genesis }),
-    ).rejects.toThrow(/invalid exported view signature/u)
-    await activateForeignImport(host, genesis.logId, { ...imp, sourceGenesis: genesis })
-  })
-
   it('deletes a log only for a holder of govern', async () => {
     const { host, owner, writer, outsider, genesis, req } = await teamLog()
 
@@ -1490,270 +1428,6 @@ describe('quorum governance', () => {
     expect(s.endorse(s.b, bind.id).ok).toBe(true)
     expect(s.regs().accounts.get(ky.id)).toBe('acct:y')
     expectReplayAgrees(s)
-  })
-})
-
-describe('delegation: grants a source log (a Home) lists', () => {
-  /** A Home log on its own service, publishing delegation views (each a new cut its creator signs). */
-  async function home() {
-    // On the clock of the pages below, whose entries are dated from 1,000 ms on
-    const clock = { ms: 500 }
-    const host = new LogService({ now: () => clock.ms })
-    const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, creatorAccountId: 'acct:home' })
-    const publish = (grants: DelegationGrant[], viewName = 'delegation') => {
-      clock.ms++
-      return publishExportedView(host, genesis.logId, owner, { domain: 'public', viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }, { nowMs: () => clock.ms })
-    }
-    return { host, owner, genesis, publish, clock }
-  }
-  type Cut = Awaited<ReturnType<Awaited<ReturnType<typeof home>>['publish']>>
-
-  // The cut `grants` as the changes from the cut the import holds (its whole grants when it holds none)
-  const importOf = (s: ReturnType<typeof setup>, h: Awaited<ReturnType<typeof home>>, cut: Cut, grants: DelegationGrant[] | undefined, declare = true): Extract<AuthorityAssertion, { relation: 'import' }> => {
-    const held = s.regs().imports.get('home')
-    const base = held?.sourceLogId === h.genesis.logId && held.viewName === cut.viewName ? held.grants ?? null : null
-    return {
-      relation: 'import', alias: 'home', sourceLogId: h.genesis.logId, viewName: cut.viewName,
-      ...(declare ? { sourceGenesis: h.genesis } : {}),
-      cut: cut.cut, ...(grants !== undefined ? { grants: changesOf(base, grants) } : {}),
-    }
-  }
-  const delegate = (delegation: { map: Record<string, string>; max: string; maxStalenessMs?: number } | null): AuthorityAssertion => ({ relation: 'delegate', alias: 'home', delegation })
-  const SAME = { owner: 'owner', admin: 'admin', courier: 'courier', writer: 'writer', reader: 'reader' }
-  const roleCan = (s: ReturnType<typeof setup>, d: LogPrincipalIdentity, at?: number) =>
-    (['govern', 'admit', 'courier', 'write', 'read'] as const).filter(c => s.can(d, c, PAGE, at))
-
-  it('gives each listed device the role the map names, while max dominates it and the current cut lists it', async () => {
-    const h = await home()
-    const s = setup()
-    const [laptop, agent, other] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const first: DelegationGrant[] = [{ deviceHex: laptop.id, role: 'admin' }, { deviceHex: agent.id, role: 'writer' }]
-    const cut1 = await h.publish(first)
-    expect(cut1.viewRoot).toBe(delegationViewRoot('delegation', first))
-
-    // Declaring the import needs bind; the delegation needs govern, and the import's grants
-    expect(s.submit(laptop, [importOf(s, h, cut1, first)])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect(s.submit(s.owner, [importOf(s, h, cut1, undefined)]).ok).toBe(true)
-    expect(s.submit(s.owner, [delegate({ map: SAME, max: 'writer' })])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    expect(s.submit(s.owner, [importOf(s, h, cut1, first)]).ok).toBe(true)
-    // Imported but not delegated: nothing yet
-    expect(roleCan(s, laptop)).toEqual([])
-    // The Home's admins carry keys here; max writer does not dominate courier, so they hold nothing yet
-    expect(s.submit(s.owner, [delegate({ map: { admin: 'courier', writer: 'writer' }, max: 'writer' })]).ok).toBe(true)
-    expect(roleCan(s, laptop)).toEqual([])
-    expect(roleCan(s, agent)).toEqual(['write', 'read'])
-    expect(delegatedGrants(s.regs())).toEqual([[pidOf(agent), 'writer', PAGE, expect.any(Number)]])
-    expect(s.submit(s.owner, [delegate({ map: { admin: 'courier', writer: 'writer' }, max: 'admin' })]).ok).toBe(true)
-    expect(roleCan(s, laptop)).toEqual(['courier', 'read'])
-    expect(s.role(laptop.id)).toBe('courier')
-    expect(roleCan(s, other)).toEqual([])
-
-    // Any reader relays a later cut, with its grants; a cut without the agent takes its grant away
-    const second: DelegationGrant[] = [{ deviceHex: laptop.id, role: 'admin' }, { deviceHex: other.id, role: 'writer' }]
-    const cut2 = await h.publish(second)
-    expect(s.submit(agent, [importOf(s, h, cut2, undefined, false)])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    expect(s.submit(agent, [importOf(s, h, cut2, second, false)]).ok).toBe(true)
-    expect(roleCan(s, agent)).toEqual([])
-    expect(roleCan(s, other)).toEqual(['write', 'read'])
-    // An earlier cut never comes back
-    expect(s.submit(other, [importOf(s, h, cut1, first, false)])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-
-    // Removing the delegation (govern) takes every delegated grant away
-    expect(s.submit(laptop, [delegate(null)])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect(s.submit(s.owner, [delegate(null)]).ok).toBe(true)
-    expect(roleCan(s, laptop)).toEqual([])
-    expect(delegatedGrants(s.regs())).toEqual([])
-    expectReplayAgrees(s)
-  })
-
-  it('gives a listed account to the devices that sign in as it, past approval, and only while listed', async () => {
-    const h = await home()
-    // An invitation-only page: a sign-in alone gives nothing
-    const s = setup({ grants: [] })
-    const grants: DelegationGrant[] = [{ accountId: 'acct:ada', role: 'writer' }]
-    const cut1 = await h.publish(grants)
-    expect(s.submit(s.owner, [importOf(s, h, cut1, grants), delegate({ map: SAME, max: 'admin' })]).ok).toBe(true)
-    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }]).ok).toBe(true)
-
-    // A page device of ada's (its own key on this log) signs in: the page names its account, so no approval
-    const page = createLogIdentity()
-    expect(s.join(page, 'acct:ada', 1_000, 1_000).ok).toBe(true)
-    expect(s.regs().joinRequests.has(page.id)).toBe(false)
-    expect([s.regs().settledJoins.get(page.id), s.regs().accounts.get(page.id)]).toEqual([false, 'acct:ada'])
-    expect(s.role(page)).toBe('writer')
-    expect(roleCan(s, page)).toEqual(['write', 'read'])
-    // An account the cut does not list waits for approval
-    const eve = createLogIdentity()
-    expect(s.join(eve, 'acct:eve', 1_000, 1_000).ok).toBe(true)
-    expect(s.regs().joinRequests.has(eve.id)).toBe(true)
-    expect(roleCan(s, eve)).toEqual([])
-
-    // The Home drops ada: her devices that held something only through it hold nothing
-    const cut2 = await h.publish([])
-    expect(s.submit(s.owner, [importOf(s, h, cut2, [], false)]).ok).toBe(true)
-    expect([roleCan(s, page), s.member(page)]).toEqual([[], false])
-    // Listed again, the same device is back without signing in again
-    const cut3 = await h.publish(grants)
-    expect(s.submit(s.owner, [importOf(s, h, cut3, grants, false)]).ok).toBe(true)
-    expect(roleCan(s, page)).toEqual(['write', 'read'])
-
-    // A page holding every account back (approval scope every) admits no one on a sign-in alone;
-    // approved with no role, the device follows the Home's list
-    expect(s.submit(s.owner, [{ relation: 'approval_scope', scope: 'every' }]).ok).toBe(true)
-    const tablet = createLogIdentity()
-    expect(s.join(tablet, 'acct:ada', 1_000, 1_000).ok).toBe(true)
-    expect(s.regs().joinRequests.has(tablet.id)).toBe(true)
-    expect([roleCan(s, tablet), s.member(tablet)]).toEqual([[], false])
-    expect(s.submit(s.owner, [{ relation: 'approve_join', principalHex: tablet.id }]).ok).toBe(true)
-    expect([roleCan(s, tablet), s.member(tablet)]).toEqual([['write', 'read'], true])
-    const cut4 = await h.publish([])
-    expect(s.submit(s.owner, [importOf(s, h, cut4, [], false)]).ok).toBe(true)
-    expect([s.member(tablet), s.role(tablet)]).toEqual([false, null])
-    expectReplayAgrees(s)
-  })
-
-  it("keeps this page's removals: a removed device holds no delegated grant, whatever the source lists", async () => {
-    const h = await home()
-    const s = setup()
-    const device = createLogIdentity()
-    const grants: DelegationGrant[] = [{ deviceHex: device.id, role: 'writer' }]
-    const cut1 = await h.publish(grants)
-    expect(s.submit(s.owner, [importOf(s, h, cut1, grants), delegate({ map: SAME, max: 'writer' })]).ok).toBe(true)
-    expect(roleCan(s, device)).toEqual(['write', 'read'])
-    expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: device.id }]).ok).toBe(true)
-    expect([roleCan(s, device), s.role(device)]).toEqual([[], null])
-    // A later cut still listing it changes nothing
-    const cut2 = await h.publish(grants)
-    expect(s.submit(s.owner, [importOf(s, h, cut2, grants, false)]).ok).toBe(true)
-    expect(roleCan(s, device)).toEqual([])
-  })
-
-  it('refuses grants that are not the cut, a delegated alias pointed elsewhere, a forged source, and an unknown max', async () => {
-    const h = await home()
-    const s = setup()
-    const device = createLogIdentity()
-    const grants: DelegationGrant[] = [{ deviceHex: device.id, role: 'reader' }]
-    const cut = await h.publish(grants)
-    // Grants the root does not commit to (a stronger role, an extra account)
-    expect(s.submit(s.owner, [importOf(s, h, cut, [{ deviceHex: device.id, role: 'admin' }])])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    expect(s.submit(s.owner, [importOf(s, h, cut, [...grants, { accountId: 'acct:x', role: 'reader' }])])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    // A view names accounts or device keys; a source's owner is a source role like any other (the map and max decide)
-    expect(() => delegationViewEntries([{ deviceHex: 'not hex', role: 'reader' }])).toThrow(/AUTHORITY_MALFORMED/u)
-    expect(delegationViewEntries([{ deviceHex: device.id, role: 'owner' }])).toHaveLength(1)
-    // A genesis that does not hash to the source log id, a cut the source creator did not sign
-    expect(s.submit(s.owner, [{ ...importOf(s, h, cut, grants), sourceGenesis: { ...h.genesis, creator: s.owner.id } }]))
-      .toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    const forged = { ...cut.cut, viewRoot: delegationViewRoot('delegation', [{ deviceHex: device.id, role: 'admin' }]) }
-    expect(s.submit(s.owner, [{ ...importOf(s, h, cut, [{ deviceHex: device.id, role: 'admin' }]), cut: forged }]))
-      .toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-
-    expect(s.submit(s.owner, [importOf(s, h, cut, grants), delegate({ map: SAME, max: 'nobody' })])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    expect(s.submit(s.owner, [importOf(s, h, cut, grants), delegate({ map: SAME, max: 'reader' })]).ok).toBe(true)
-    // While delegated, the alias's source is the delegation's: re-declaring it elsewhere is refused
-    const other = await home()
-    const otherCut = await other.publish([{ deviceHex: device.id, role: 'admin' }])
-    expect(s.submit(s.owner, [{ ...importOf(s, other, otherCut, [{ deviceHex: device.id, role: 'admin' }]) }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    expect(s.submit(s.owner, [{ relation: 'delegate', alias: 'nothing', delegation: { map: SAME, max: 'reader' } }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-  })
-
-  it('lapses expired grants and stale cuts at authority time', async () => {
-    const h = await home()
-    const s = setup()
-    const [a, b] = [createLogIdentity(), createLogIdentity()]
-    const grants: DelegationGrant[] = [{ deviceHex: a.id, role: 'writer', expiresAtMs: 5_000 }, { deviceHex: b.id, role: 'writer' }]
-    const cut = await h.publish(grants)
-    const t0 = cut.cutTimeMs
-    expect(s.submit(s.owner, [importOf(s, h, cut, grants), delegate({ map: SAME, max: 'writer' })], 1_000).ok).toBe(true)
-    expect(roleCan(s, a)).toEqual(['write', 'read'])
-    // Past its expiry, a's grant holds nothing; expiry is compared at lookup, no fact needed
-    expect(roleCan(s, a, 6_000)).toEqual([])
-    expect(roleCan(s, b, 6_000)).toEqual(['write', 'read'])
-    // A staleness bound lapses the whole cut once it is older than that
-    expect(s.submit(s.owner, [delegate({ map: SAME, max: 'writer', maxStalenessMs: 60_000 })], t0 + 1_000).ok).toBe(true)
-    expect(roleCan(s, b, t0 + 1_000)).toEqual(['write', 'read'])
-    expect(roleCan(s, b, t0 + 61_000)).toEqual([])
-    // A fresh cut brings it back
-    h.clock.ms = t0 + 61_000
-    const fresh = await h.publish(grants)
-    expect(s.submit(s.owner, [importOf(s, h, fresh, grants, false)], fresh.cutTimeMs + 1_000).ok).toBe(true)
-    expect(roleCan(s, b, fresh.cutTimeMs + 1_000)).toEqual(['write', 'read'])
-    expectReplayAgrees(s)
-  })
-
-  it('the table programs read ends imported grants too: by their own end, and by the age of the cut', async () => {
-    const h = await home()
-    const owner = createLogIdentity(), [a, b] = [createLogIdentity(), createLogIdentity()]
-    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: 1_000, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
-    const grants: DelegationGrant[] = [{ deviceHex: a.publicKeyHex, role: 'admin', expiresAtMs: 5_000 }, { deviceHex: b.publicKeyHex, role: 'writer' }]
-    const cut = await h.publish(grants)
-    const stale = cut.cutTimeMs + 60_000
-    const facts = [
-      { relation: 'import' as const, alias: 'home', sourceLogId: h.genesis.logId, viewName: cut.viewName, sourceGenesis: h.genesis, cut: cut.cut, grants: changesOf(null, grants) },
-      delegate({ map: SAME, max: 'admin', maxStalenessMs: 60_000 }),
-    ].map((assertion, i) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: 2_000 + i, assertions: [assertion] }).said)
-    const times: readonly (readonly [number, boolean, boolean])[] = [[3_000, true, true], [5_000, true, true], [5_001, false, true], [stale, false, true], [stale + 1, false, false]]
-    for (const asked of [times, [...times].reverse()]) {
-      const view = new LogAuthorityView(genesis)
-      view.ingest(facts)
-      for (const [at, first, second] of [...asked, ...asked]) {
-        const table = view.grants(at)
-        expect([at, table[a.id]?.includes('administrator') ?? false, table[b.id]?.includes('writer') ?? false]).toEqual([at, first, second])
-      }
-    }
-  })
-
-  it('is governance under a quorum, and a source dropping an approver is never refused as a lockout', async () => {
-    const h = await home()
-    const s = setup()
-    const [d1, d2] = [createLogIdentity(), createLogIdentity()]
-    const grants: DelegationGrant[] = [{ accountId: 'acct:d1', role: 'admin' }, { accountId: 'acct:d2', role: 'admin' }]
-    const cut = await h.publish(grants)
-    expect(s.submit(s.owner, [importOf(s, h, cut, grants), delegate({ map: SAME, max: 'admin' })]).ok).toBe(true)
-    expect(s.join(d1, 'acct:d1', 1_000, 1_000).ok).toBe(true)
-    expect(s.join(d2, 'acct:d2', 1_000, 1_000).ok).toBe(true)
-    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 3, approvers: 'holders:admit' } }]).ok).toBe(true)
-    // Delegated admins approve as the accounts they signed in as
-    expect([...quorumApproverAccounts(s.genesis, s.regs())].sort()).toEqual(['acct:acct:d1', 'acct:acct:d2', 'acct:acct:owner'])
-    expect(s.submit(s.owner, [delegate({ map: SAME, max: 'writer' })])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
-    // The Home drops d2: relaying the cut is not this page's to refuse
-    const cut2 = await h.publish([grants[0]!])
-    expect(s.submit(d1, [importOf(s, h, cut2, [grants[0]!], false)]).ok).toBe(true)
-    // Nor is the Home listing d2 again: the delegation consented to its source naming admins
-    const cut3 = await h.publish(grants)
-    expect(s.submit(d1, [importOf(s, h, cut3, grants, false)]).ok).toBe(true)
-    expect(quorumApproverAccounts(s.genesis, s.regs()).size).toBe(3)
-    const cut4 = await h.publish([grants[0]!])
-    expect(s.submit(d1, [importOf(s, h, cut4, [grants[0]!], false)]).ok).toBe(true)
-    expect(quorumApproverAccounts(s.genesis, s.regs()).size).toBe(2)
-    // But a fact removing an approver itself still is
-    expect(s.submit(d1, [{ relation: 'revoke_device', principalHex: d1.id }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
-    expectReplayAgrees(s)
-  })
-})
-
-describe('delegation and quorum votes', () => {
-  // Delegated device keys are members, but only a device the page itself admitted votes: otherwise a
-  // source would mint votes by listing keys
-  it('casts no vote for a device key a source lists: it holds the grant, not a vote', async () => {
-    const host = new LogService({ now: () => 500 }) // on the page's clock
-    const homeOwner = createLogIdentity()
-    const homeGenesis = await createLog(host, { creator: homeOwner, creatorAccountId: 'acct:home' })
-    const s = setup()
-    const [a, keyed] = [createLogIdentity(), createLogIdentity()]
-    const grants: DelegationGrant[] = [{ deviceHex: keyed.id, role: 'admin' }]
-    const cut = await publishExportedView(host, homeGenesis.logId, homeOwner, { domain: 'public', viewName: 'delegation', entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }, { nowMs: () => 500 })
-    expect(s.submit(s.owner, [
-      ...admitAs(a.publicKeyHex, 'admin', 'acct:a'),
-      {
-        relation: 'import', alias: 'home', sourceLogId: homeGenesis.logId, viewName: 'delegation', sourceGenesis: homeGenesis,
-        cut: cut.cut, grants: changesOf(null, grants),
-      },
-      { relation: 'delegate', alias: 'home', delegation: { map: { admin: 'admin' }, max: 'admin' } },
-      { relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:admit' } },
-    ]).ok).toBe(true)
-    expect(s.can(keyed, 'admit')).toBe(true)
-    expect([...quorumApproverAccounts(s.genesis, s.regs())].sort()).toEqual(['acct:acct:a', 'acct:acct:owner'])
   })
 })
 

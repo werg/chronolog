@@ -1,5 +1,4 @@
 import { bytesToHex, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
-import type { DelegationGrant, DelegationViewChanges } from './datalog-authority.js'
 import { encodeLogWire } from './log-wire.js'
 import type { LogService } from './log-service-runtime.js'
 import type { GroupLockbox } from './log-session-identity.js'
@@ -8,17 +7,8 @@ export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-/** The view name a log publishes its delegation view as, unless told otherwise. */
-export const DEFAULT_DELEGATION_VIEW = 'delegation'
-
 /** Recipients one `lockboxPresence` request asks about at most. */
 export const MAX_LOCKBOX_PRESENCE = 4096
-
-/** Entries one `readExportedView` page holds at most. */
-export const MAX_EXPORTED_VIEW_READ = 4096
-
-/** Bytes of keys and values one `readExportedView` page holds at most (beyond its first entry). */
-export const EXPORTED_VIEW_PAGE_BYTES = 1024 * 1024
 
 /** Maximum entries per restore request. */
 export const RESTORE_PAGE_ENTRIES = 1024
@@ -110,7 +100,6 @@ export function lockboxChunks(lockboxes: readonly GroupLockbox[], maxBytes: numb
   return out
 }
 
-export const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>): g is readonly DelegationGrant[] => Array.isArray(g)
 
 /** A final command as `LogSession.finalCommands` reads it. */
 /** The topic of the service's notice that a log settled new facts (see `LogService.signalListener`). */
@@ -213,11 +202,6 @@ export const LOG_SERVICE_METHODS = [
   'reconcileUnsequenced',
   'entriesNamed',
   'keys',
-  'publishExportedView',
-  'draftExportedView',
-  'proveExportedViewLookup',
-  'proveExportedViewRange',
-  'readExportedView',
   'genesisOf',
   'beginRestore',
   'restoreRecords',
