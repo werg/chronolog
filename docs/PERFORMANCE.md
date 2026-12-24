@@ -515,7 +515,8 @@ anchor-quorum program compiles once per process in the background (`WebAssembly.
 the first binding on. Meanwhile its jet answers. A session's open costs that one load, and later
 work costs none.
 
-**The authority-cut latency.** An application domain's cut never passes the authority domain's
+**The authority-cut latency.** This is about domains ordered by the authors' dates. One with an orderer doesn't
+wait for the authority (docs/SOVEREIGN_DOMAINS.md §2). Such a domain's cut never passes the authority domain's
 final cut (§7), and its signer sets and bindings are known only that far. A fact a committee
 domain's quorum lists in time is therefore accepted only once the authority domain is final past
 it. The authority's signers close it past the entries of every domain, at the same pace as those: `quietMs` after the last one, or for one that somebody waits

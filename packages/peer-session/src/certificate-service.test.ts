@@ -22,8 +22,10 @@ async function service() {
   })
   const chain = (by: typeof owner, heights: number, from: { height: number; head: string }, step: StepName = NO_STEP, salt = 0): SequenceCertificate[] => {
     let { height, head } = from
+    // A step's first batch goes by the authority as of the step at least
+    const since = step === NO_STEP ? T0 : now
     return Array.from({ length: heights }, () => {
-      const batch: SequenceBatch = { height: ++height, prev: head, step, programs: '0'.repeat(64), atMs: T0 + 10 * height + salt, authorityMs: T0 + 10 * height, ids: [] }
+      const batch: SequenceBatch = { height: ++height, prev: head, step, programs: '0'.repeat(64), atMs: since + 10 * height + salt, authorityMs: since + 10 * height, ids: [] }
       head = sequenceBatchDigest(logId, 'notes', batch)
       return signSequencerCertificate(orderingKeyOf(by), logId, 'notes', batch)
     })
@@ -50,7 +52,7 @@ async function service() {
 
 it('names the end of the chain under the last step, however far an earlier one went on', async () => {
   const { first, second, chain, end, put, page, step, genesis } = await service()
-  expect(await page(0)).toEqual({ certificates: [], evidence: [], more: false, tip: null })
+  expect(await page(0)).toEqual({ certificates: [], evidence: [], more: false, tip: null, wants: [] })
   const old = chain(first, 6, genesis)
   expect(await put(...old)).toEqual({ accepted: 6, lacks: null, rejected: [] })
   expect((await page(4)).tip).toEqual(end(old[5]!))

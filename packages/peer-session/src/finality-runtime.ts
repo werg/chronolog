@@ -107,7 +107,7 @@ export function verifierJet<S, E, C>(program: VerifierProgram<S, E, C>, jetId: s
 
 export type FinalityViolationRule = 'cut-monotone' | 'cut-ceiling' | 'past-ceiling' | 'decided-changed' | 'not-held' | 'fuel' | 'evidence-size' | 'malformed'
 /** What the `settled-sequence` guard refuses beyond them (`sequenceViolation`). */
-export type SequenceViolationRule = 'height' | 'chain' | 'order' | 'decided-changed' | 'not-held' | 'past-ceiling'
+export type SequenceViolationRule = 'height' | 'chain' | 'order' | 'decided-changed' | 'not-held'
 
 export interface FinalityVerifierReport {
   /**

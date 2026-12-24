@@ -384,7 +384,8 @@ export class CrashCommittee {
     return [...this.#keysOf.values()].some(keys => keys.some(key => !own.includes(key) && this.#hold(key) >= this.#quorum))
   }
 
-  #verdict(d: Deciding, batch: SequenceBatch) { return batchVerdict(this.#options, this.#clock.now(), d.chain, batch, { mismatch: m => { this.#mismatch = m } }) }
+  // Its members don't lie: the leader held back for what it knew, and what is in its log is not given up for what came since
+  #verdict(d: Deciding, batch: SequenceBatch) { return batchVerdict(this.#options, this.#clock.now(), d.chain, batch, true, { mismatch: m => { this.#mismatch = m } }) }
 
   #armTick(d: Deciding): void {
     d.tickTimer = this.#clock.after(this.#timing.tickMs, () => {

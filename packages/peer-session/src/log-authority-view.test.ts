@@ -81,7 +81,7 @@ describe('the authority view', () => {
     const owner = createLogIdentity(), added = createLogIdentity(), member = added.publicKeyHex, other = createLogIdentity().publicKeyHex
     const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
     const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => said(e.entry) ?? [])
-    const at = Math.max(...base.map(f => f.head.at ?? 0)) + 1
+    const at = Math.max(Date.now(), ...base.map(f => f.head.at ?? 0)) + 1
     const act = (assertions: Parameters<typeof createAuthorityEntry>[0]['assertions']) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: at, assertions }).said
     // Two that concern one member differently, and two that have nothing to do with each other
     for (const [one, two] of [

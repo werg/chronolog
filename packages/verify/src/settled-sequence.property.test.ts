@@ -7,8 +7,8 @@ import { DstCluster } from './dst.js'
 
 /**
  * A `settled-sequence` domain under a lossy, reordering network with crashes (docs/SOVEREIGN_DOMAINS.md
- * §2, §3), against an oracle that shares no code with the session: it reads the certificates and the
- * facts' author times and settles the batches by the lane's rule.
+ * §2, §3), against an oracle that shares no code with the session: it reads the certificates, the
+ * facts' author times and when a writer was removed, and settles the batches by the lane's rule.
  */
 
 const clusters: DstCluster[] = []
@@ -20,26 +20,30 @@ const LIST: DomainProgram = {
 }
 const WINDOW = 2_000
 
-/** The settled order the certificates state, given each fact's author time. */
-function oracle(logId: string, certificates: readonly SequenceCertificate[], times: ReadonlyMap<string, number>): { readonly order: string[]; readonly head: string; readonly floor: number } {
-  const order: string[] = [], done = new Set<string>()
+/** The settled order the certificates state, given each fact's author time, and which of them count: `removed` says from when on whose do not. */
+function oracle(logId: string, certificates: readonly SequenceCertificate[], times: ReadonlyMap<string, number>, removed: { readonly atMs: number; readonly ids: ReadonlySet<string> }): { readonly order: string[]; readonly counts: string[]; readonly head: string; readonly floor: number } {
+  const order: string[] = [], counts: string[] = [], done = new Set<string>()
   let head = sequenceGenesisHead(logId, 'app'), floor = Number.NEGATIVE_INFINITY, height = 0, last = Number.NEGATIVE_INFINITY
   for (const { batch } of [...certificates].sort((a, b) => a.batch.height - b.batch.height)) {
     if (batch.height !== ++height || batch.prev !== head) throw new Error(`certificates break at height ${height}`)
     if (batch.atMs <= last) throw new Error(`height ${height} is dated no later than the one before it`)
     last = batch.atMs
+    if (batch.ids.length > 0 && batch.authorityMs < batch.atMs - WINDOW) throw new Error(`height ${height} goes by an authority from too long ago`)
     floor = Math.max(floor, batch.atMs - WINDOW)
     for (const id of batch.ids) {
       const t = times.get(id)!
-      if (done.has(id) || t < floor || t > batch.authorityMs) continue
+      if (done.has(id) || t < floor || t > batch.atMs) continue
       done.add(id)
       order.push(id)
+      // By the place of its batch, whatever its own date says
+      if (!removed.ids.has(id) || batch.authorityMs < removed.atMs) counts.push(id)
     }
     head = sequenceBatchDigest(logId, 'app', batch)
   }
-  return { order, head, floor }
+  return { order, counts, head, floor }
 }
 const settled = (s: LogSession): string[] => s.finalCommands('app', { limit: 10_000 }).map(c => c.factId)
+const counted = (s: LogSession): string[] => s.finalCommands('app', { limit: 10_000 }).filter(c => c.parts.every(p => p.outcome === 'accepted')).map(c => c.factId)
 
 describe('a sequenced domain over a faulty network', () => {
   it.each([7, 424])('settles one order everywhere, never takes back what it settled, and equals the oracle (seed=%i)', async seed => {
@@ -60,6 +64,7 @@ describe('a sequenced domain over a faulty network', () => {
     for (const p of cluster.peers.values()) await p.session.syncWithHost()
     cluster.setOnline(false)
 
+    const removed = { atMs: Number.POSITIVE_INFINITY, ids: new Set<string>() }
     const times = new Map<string, number>(), shown = new Map<string, string[]>()
     const check = () => {
       for (const p of cluster.peers.values()) {
@@ -72,13 +77,21 @@ describe('a sequenced domain over a faulty network', () => {
     }
     for (let step = 0; step < 30; step++) {
       cluster.advanceTime(rng.int(50, 400))
+      if (step >= 12 && removed.atMs === Number.POSITIVE_INFINITY && !cluster.peers.get('owner')!.crashed) {
+        // It may hear of that late, and dates some entries back
+        const { session } = cluster.peers.get('owner')!, done = await session.submitAuthority([{ relation: 'revoke_device', principalHex: writers[1]!.id }])
+        if (!done.ok) throw new Error(done.code)
+        removed.atMs = session.authority!.latestTimeMs
+      }
       const writer = rng.pick(['owner', 'w0', 'w1'])
-      if (!cluster.peers.get(writer)!.crashed && rng.chance(0.6)) {
+      const heard = writer === 'w1' && cluster.peers.get(writer)!.session.authority?.latest().registers.devices.has(writers[1]!.id) === false
+      if (!cluster.peers.get(writer)!.crashed && !heard && rng.chance(0.6)) {
         const s = cluster.peers.get(writer)!.session
         // Some writes are dated back, a few behind a window that may have closed
         const authorTimeMs = cluster.virtualTimeMs - (rng.chance(0.3) ? rng.int(0, 3_000) : 0)
         const { factId } = await s.authorCommand({ domain: 'app', topic: 'list', command: 'add', input: `${step}`, authorTimeMs: Math.max(authorTimeMs, genesis.createdAtMs) })
         times.set(factId, Math.max(authorTimeMs, genesis.createdAtMs))
+        if (writer === 'w1') removed.ids.add(factId)
       }
       if (rng.chance(0.15)) cluster.network.partition(rng.pick(ids), rng.pick(ids))
       if (rng.chance(0.2)) cluster.network.healAll()
@@ -108,10 +121,11 @@ describe('a sequenced domain over a faulty network', () => {
     cluster.assertPartitionParity()
 
     const { session } = cluster.peers.get('owner')!
-    const expected = oracle(genesis.logId, session.sequenceCertificates('app'), times)
+    const expected = oracle(genesis.logId, session.sequenceCertificates('app'), times, removed)
     expect(expected.order.length).toBeGreaterThan(3)
     for (const p of cluster.peers.values()) {
       expect(settled(p.session)).toEqual(expected.order)
+      expect(counted(p.session)).toEqual(expected.counts)
       expect(p.session.finality('app').sequence).toMatchObject({ head: expected.head, conflicts: [] })
       for (const [id, t] of times) if (!expected.order.includes(id) && t < expected.floor) expect(p.session.factStatus('app', id)).toBe('refused')
     }

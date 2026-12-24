@@ -68,7 +68,7 @@ import {
 } from './log-session-identity.js'
 import { assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
-import { MAX_LOCKBOX_PRESENCE, COPY_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod, lockboxTag } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, COPY_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod, lockboxTag } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
 import { LogStoreKeys, ofThisBuild, type OfThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import { genesisBytes, isGenesisOf, readGenesis } from './genesis-parts.js'
@@ -163,7 +163,7 @@ type DateMark = readonly [t: number, fromMs: number, untilMs: number]
 /** When the first and the last of the entries came that `vote` hasn't looked at. */
 interface Came { readonly fromMs: number; readonly untilMs: number }
 /** A domain of a log this service votes in: the policy it votes by (null: others do), whether a batch settles its entries, and how often its topics close where they are settled singly. */
-interface VotedDomain { readonly domain: string; readonly signs: ResolvedSettlement | null; readonly ordered: boolean; readonly topics: Pick<ResolvedSettlement, 'closingEveryMs' | 'oneLiarIn'> | null }
+interface VotedDomain { readonly domain: string; readonly signs: ResolvedSettlement | null; readonly topics: Pick<ResolvedSettlement, 'closingEveryMs' | 'oneLiarIn'> | null }
 const NO_DUTY: Omit<VoteDuty, 'by'> = { closed: -1, cursor: '', seen: '', deferred: [], hidden: [], open: [], asked: [] }
 /** A vote this service gave (`vote`). */
 export interface ServiceVote extends OwnVote { readonly domain: string }
@@ -221,6 +221,8 @@ const EntryKeys = {
   certificateFirsts: (logId: string, domain: string, step: string) => `${LogStoreKeys.domain(logId, domain)}/qf/${step}`,
   /** `CertificateTip`. */
   certificateTip: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qt`,
+  /** An entry that a certificate names and that wasn't here when it came: it is taken whoever wrote it. */
+  named: (logId: string, domain: string, id: string) => `${LogStoreKeys.domain(logId, domain)}/nm/${id}`,
   /** The certificates that contradict another one (evidence), by their keys. */
   contested: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qe/`,
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
@@ -2539,6 +2541,9 @@ export class LogService {
     const read = spec === undefined ? { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${on === null ? '' : 'of the votes on '}${on ?? ''} not found` } as const : this.#readGiven(log.genesis.logId, spec, given, signers)
     if ('ok' in read) return signers?.needsKey() === true ? KEY_NEEDED : await this.#tells(log, on, signers) ? read : STRANGER
     const { row, outer, said, keys } = read, { genesis } = log, { logId, createdAtMs } = genesis, { domain, label } = row
+    // A batch names it, so it has its place in the order: nobody's rights at its date, nor a key that was replaced since, change that. Asked only where it would be refused
+    let noted: boolean | undefined
+    const isNamed = async (): Promise<boolean> => (noted ??= on === null && (await this.#get(EntryKeys.named(logId, domain, row.id))) !== null)
     // A withdrawn entry is never sequenced again, however it is sealed
     if (log.authority.withdrawn.has(domainFactKey(domain, row.id))) return refuse('UNAUTHORIZED', 'FACT_WITHDRAWN: a moderator withdrew this entry')
     // A retry of an entry this log holds is answered with the one it holds, before anything that can
@@ -2576,12 +2581,12 @@ export class LogService {
       const epoch = bytesToHex(outer.entry.sealing.epoch), epochs = log.authority.groups.get(label)
       if (epochs?.epochs.has(epoch) !== true) return { ok: false, code: 'EPOCH_UNKNOWN', reason: `Group ${label} has no epoch ${epoch} on the log` }
       // Sealed under a key from before the last change of it
-      if (epoch !== epochs.currentEpoch) return { ok: false, code: 'EPOCH_ROTATION_REQUIRED', group: label, currentEpoch: epochs.currentEpoch, epoch }
+      if (epoch !== epochs.currentEpoch && !await isNamed()) return { ok: false, code: 'EPOCH_ROTATION_REQUIRED', group: label, currentEpoch: epochs.currentEpoch, epoch }
       // Sealed under an epoch a reader's `until` passed before the entry's date (a hidden one: before
       // now), it would reach that reader: the writer keeps it queued and seals it again once it has started
       // the group's next epoch (`epochReaderExpired`)
       const judgedAt = shown ?? this.#now()
-      if (await this.#epochOver(log, label, epoch, judgedAt, evaluations)) return { ok: false, code: 'EPOCH_EXPIRED', group: label, epoch, reason: `EPOCH_EXPIRED: a reader of ${label}@${epoch} lost read before ${judgedAt}; start the next epoch and seal it again` }
+      if (await this.#epochOver(log, label, epoch, judgedAt, evaluations) && !await isNamed()) return { ok: false, code: 'EPOCH_EXPIRED', group: label, epoch, reason: `EPOCH_EXPIRED: a reader of ${label}@${epoch} lost read before ${judgedAt}; start the next epoch and seal it again` }
       // Who hides signs as one of the epoch's listed pseudonyms, so holds its key
       if (hidden && !keys.some(([, whole]) => epochs.pseudonyms.get(epoch)?.has(pseudonymHash(whole)) === true)) return refuse('INVALID_SIGNATURE', `ENTRY_PSEUDONYM: its signer is none of the hidden authors of ${label}@${epoch}`)
     }
@@ -2605,6 +2610,7 @@ export class LogService {
         if (free && writer.entry === said) continue
         if (isJoined(registers, writer.by) && this.#writesIn(log, registers, writer.by, row.at, domain)) continue
         const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
+        if (standing === undefined && await isNamed()) continue
         if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)
         if (standing.joins === undefined) guest = standing
       }
@@ -2621,7 +2627,7 @@ export class LogService {
     // Claims that a guest makes later (`attest: 'deferred'`) are not counted: each names a command of the same guest, which was
     if (guest !== undefined && commandTopics(said!).length > 0) {
       const { by: key, parts } = writingOf(said!), refused = this.#countGuest(log, [domain], { key, account: guest.account, bytes: encodeKernelCbor(parts).length })
-      if (refused !== null) return refused
+      if (refused !== null && !await isNamed()) return refused
     }
 
     // At most so many writes in each window, votes aside. A hidden sender is counted by its pseudonym, under
@@ -2810,7 +2816,7 @@ export class LogService {
    * `accepted` counts those kept or held already. `lacks` is the lowest height whose batch the ones
    * given here go on from and this service does not hold; null if there is none.
    */
-  putCertificates(logId: string, domain: string, certificates: readonly PackedCertificate[]): Promise<{ readonly accepted: number; readonly lacks: number | null; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
+  putCertificates(logId: string, domain: string, certificates: readonly PackedCertificate[]): Promise<{ readonly accepted: number; readonly lacks: number | null; readonly wants: readonly string[]; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
     return this.#run(async () => {
       if (!Array.isArray(certificates) || certificates.length > PUT_CERTIFICATES_BATCH) throw new Error(`CERTIFICATES_BATCH_INVALID: at most ${PUT_CERTIFICATES_BATCH} certificates`)
       const log = await this.#getLog(logId)
@@ -2818,9 +2824,9 @@ export class LogService {
       const telling = isOpen(log.genesis)
       if (segments === null && telling) throw new Error(`DOMAIN_LANE_AUTHORED: ${domain} settles no batches`)
       const accepted: PackedCertificate[] = []
-      const rejected: { index: number; reason: string }[] = []
+      const rejected: { index: number; reason: string }[] = [], wants: string[] = []
       for (const [index, packed] of (certificates as readonly PackedCertificate[]).entries()) {
-        const reason = segments === null ? 'CERTIFICATE_UNVERIFIED' : await this.#putCertificate(log, domain, segments, packed)
+        const reason = segments === null ? 'CERTIFICATE_UNVERIFIED' : await this.#putCertificate(log, domain, segments, packed, wants)
         if (reason === null) accepted.push(packed)
         // Anybody may bring one, so of a private log the answer tells nothing but that
         else rejected.push({ index, reason: telling ? reason : 'CERTIFICATE_UNVERIFIED' })
@@ -2829,8 +2835,15 @@ export class LogService {
       for (const { height, prev } of accepted) {
         if (height > 1 && height - 1 < (lacks ?? height) && (await this.#getBytes(EntryKeys.certificate(logId, domain, height - 1, prev))) === null) lacks = height - 1
       }
-      return { accepted: accepted.length, rejected, lacks }
+      return { accepted: accepted.length, rejected, lacks, wants: wants.slice(0, MAX_WANTED) }
     })
+  }
+
+  /** Those of `ids`, entries of `domain`, that aren't here. */
+  async #absentEntries(logId: string, domain: string, ids: readonly string[]): Promise<string[]> {
+    const found = await this.#getMany<string>(ids.map(id => LogStoreKeys.fact(logId, domain, id)))
+    const left = ids.filter((_, i) => found[i] === null), isHere = await Promise.all(left.map(async id => (await this.#stored(logId, domain, id)).length > 0))
+    return left.filter((_, i) => !isHere[i])
   }
 
   /** Null where the domain settles no batches, or there is none of this name. */
@@ -2839,7 +2852,7 @@ export class LogService {
     return segments.some(s => s.lane === 'settled-sequence') ? segments : null
   }
 
-  async #putCertificate(log: HostLogState, domain: string, segments: readonly LaneSegment[], packed: PackedCertificate): Promise<string | null> {
+  async #putCertificate(log: HostLogState, domain: string, segments: readonly LaneSegment[], packed: PackedCertificate, wants: string[]): Promise<string | null> {
     const { logId } = log.genesis
     let c: SequenceCertificate
     try { c = unpackCertificate(logId, domain, packed) } catch { return 'CERTIFICATE_INVALID' }
@@ -2854,6 +2867,7 @@ export class LogService {
     if ((await lanes.runtime.take(c, bindings)) !== 'added') return 'CERTIFICATE_UNVERIFIED'
     if (!(await this.#noteCertificate(EntryKeys.certificateSlot(logId, domain, step.hash, height), logId, domain, key))) return 'CERTIFICATE_HEIGHT_FULL'
     this.#put(key, packCertificate(c))
+    for (const id of await this.#absentEntries(logId, domain, c.batch.ids)) { this.#put(EntryKeys.named(logId, domain, id), 1); wants.push(id) }
     // One that goes on from another step's batch is the first of its own, whichever of the two came sooner
     const below = height === 1 ? null : await this.#get<PackedCertificate>(EntryKeys.certificate(logId, domain, height - 1, prev))
     const firsts = height === 1 || (below !== null && !sameStep(below.step, step)) ? [{ key, step }] : []
@@ -2915,8 +2929,12 @@ export class LogService {
         const held = await this.#get<PackedCertificate>(prefix + row.key.slice(contested.length))
         if (held) evidence.push(held)
       }
+      const named = EntryKeys.named(logId, domain, ''), noted: string[] = []
+      for await (const row of this.store.iteratePrefix(named, { limit: MAX_WANTED })) noted.push(row.key.slice(named.length))
+      const wants = noted.length === 0 ? [] : await this.#absentEntries(logId, domain, noted), wanted = new Set(wants)
+      for (const id of noted) if (!wanted.has(id)) this.#del(named + id)
       const tip = await this.#get<CertificateTip>(EntryKeys.certificateTip(logId, domain))
-      return { certificates, evidence, more, tip: tip === null ? null : { height: tip.height, head: tip.head } }
+      return { certificates, evidence, more, wants, tip: tip === null ? null : { height: tip.height, head: tip.head } }
     })
   }
 
@@ -3051,15 +3069,15 @@ export class LogService {
   }
 
   /**
-   * Entries came that this service may owe a vote for. It looks once that is due (`quietMs`), so many of them cost one look, and at once where a batch
-   * waits for the authority or a calendar says when to vote. When is kept with the entry: a service that stops before then still owes it.
+   * Entries came that this service may owe a vote for. It looks once that is due (`quietMs`), so many of them cost one look, and at once where a
+   * calendar says when to vote. When is kept with the entry: a service that stops before then still owes it.
    */
   async #cameNow(log: HostLogState): Promise<void> {
     if (!this.#signsFor(log)) return
     const { logId } = log.genesis, now = this.#now()
     const came = this.#came.get(logId), domains = this.#votedDomains(log)
     this.#came.set(logId, { fromMs: came?.fromMs ?? now, untilMs: now })
-    if (came === undefined) await this.#voteBy(logId, log.authority.signersAsks.size > 0 || domains.some(d => d.ordered || d.topics !== null) ? now : now + Math.min(...domains.flatMap(d => d.signs?.quietMs ?? [])))
+    if (came === undefined) await this.#voteBy(logId, log.authority.signersAsks.size > 0 || domains.some(d => d.topics !== null) ? now : now + Math.min(...domains.flatMap(d => d.signs?.quietMs ?? [])))
   }
 
   /** `vote` runs at `at` at the latest. */
@@ -3184,7 +3202,7 @@ export class LogService {
     const domains = [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].flatMap((domain): VotedDomain[] => {
       const policies = this.#policiesOf(log, domain), topics = policies.find(p => p.closingEveryMs !== null) ?? null
       const signs = topics === null ? this.#dutyPolicy(log, domain) : null, ordered = isSequencePolicy(domainFinalityAt(log.authority, domain, Number.MAX_SAFE_INTEGER)?.policy)
-      return ordered || policies.length > 0 ? [{ domain, signs, ordered, topics }] : []
+      return ordered || policies.length > 0 ? [{ domain, signs, topics }] : []
     })
     return domains.some(d => d.signs !== null) ? domains : []
   }
@@ -3266,9 +3284,9 @@ export class LogService {
     const now = this.#now(), from = closesFrom(duty, policy), lastAt = async () => (await voter.journal.last(domain, 'entry'))?.n ?? null, unlisted = duty.cursor !== duty.seen || duty.deferred.some(c => c[1]! <= now)
     const openIn = (d: VoteDuty): OpenDate[] => [
       // Whoever had a right until then could still date something before that
-      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(({ domain: of, ordered, topics, duty: { open, asked } }) => open.flatMap(([t, , untilMs]) =>
-      // A batch settles an entry only once the authority is final past it: that asks for it at once. The times of a calendar everybody has known for long
-      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t) - (ordered && of !== domain ? policy.quietMs : 0), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t) }] : []))]
+      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(({ domain: of, topics, duty: { open, asked } }) => open.flatMap(([t, , untilMs]) =>
+      // The times of a calendar everybody has known for long
+      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t) }] : []))]
     if (openIn(duty).length === 0) return { duty, nextAt: null }
     const last = await lastAt(), due = voteDueAt(policy, openIn(duty), last, now)
     if (due === null || due > now) return { duty, nextAt: due }

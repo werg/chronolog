@@ -1202,6 +1202,8 @@ export interface CertificatePage {
   readonly more: boolean
   /** The end of the longest chain the service holds, under the log's last step if it has a batch of it; null: none. */
   readonly tip: { readonly height: number; readonly head: string } | null
+  /** Entries that the certificates here name and that the service doesn't hold, at most `MAX_WANTED`: whoever has one gives it. */
+  readonly wants: readonly string[]
 }
 
 /** Whether anything can make the domain final: signers who vote, or a verifier that certifies its batches. */
