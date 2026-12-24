@@ -8608,6 +8608,23 @@ export class LogSession {
   }
 
   /**
+   * How often the voters left out this device's write `factId`, counting all its entries with that command id, and which of them did so every time. It is written
+   * again each time (`writeLateAgain`). One that was only slow gets in soon. Voters who are enough to decide can keep it out for good, and
+   * then its writer has to know who they are: nobody else will tell them.
+   */
+  leftOut(domain: string, factId: string): { readonly times: number; readonly by: readonly PrincipalId[] } {
+    const command = this.#entries.known.get(domain)?.get(factId)?.request?.id, book = this.#votes.held(domain)
+    let times = 0, by: PrincipalId[] = []
+    if (command === undefined || book === undefined) return { times, by }
+    for (const { factId: id, t } of this.#ownEntriesOf(command, domain)) {
+      if (this.#decisions.get(domain)?.decisions.get(id) !== 'refused') continue
+      const copies = this.#copiesOf(domain, [id]), without = book.voters().filter(voter => copies.some(copy => book.vote(voter, copy, t) === 'veto')) as PrincipalId[]
+      by = times++ === 0 ? without : by.filter(voter => without.includes(voter))
+    }
+    return { times, by: by.sort() }
+  }
+
+  /**
    * The write that stands for this device's write `factId` now: one refused as late is written again as a new entry with
    * the same command id; the newest one, or undefined when it was not.
    */

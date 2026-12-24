@@ -165,6 +165,11 @@ outcome follows the new entry (`LogSession.revisedWrite`). Only the signers' vot
 device gives one up because time passed. Not written again are one whose date the caller asked for (`authorTimeMs`), and one that would undo something newer
 ([below](#late-writes-keep-their-order)). Such a write reads as refused with its reason (`refusalOf`, `operations.subscribe`), and is counted as `session.ownWrite.refused:<code>`.
 
+**Voters who are enough to decide can keep a write out for good.** They close each date without listing it, however often it is written again, and it stays provisional
+where it was made. Votes alone can't prevent that, and `leftOut(factId)` tells the writer: how often it was left out, and which voters did so
+every time. Voters who sign for the authority as well also decide whether anybody takes their vote away. Where that worries people, see
+[one device with several votes](#a-person-with-most-of-the-devices).
+
 **A device dates by what it has learnt**, or a slow one would come too late for ever where others write all the time. A signer that gets an entry
 whose date is off by more than a quarter of a second says what its clock was. So does the service. The device takes how far that is
 from when it sent the entry, and dates the next ones by it. So a slow line, a clock that is behind and one that is ahead are one thing. It goes by as many
@@ -677,6 +682,16 @@ the authority state just before `t`. The authority domain is decided in time ord
 at `t` is decided with `S(t)` from the accepted authority facts before it. Signer sets therefore
 change as admins are admitted and removed, and every replica derives the same set for every `t` up to
 the authority domain's final cut. A numeric quorum larger than `n` is capped at `n`.
+
+### A person with most of the devices
+
+By `roles` each device of an owner or administrator has a vote, not each person. A proposal's approvals count people
+([AUTHORITY_MODEL](AUTHORITY_MODEL.md)), but someone with three of five devices decides alone what becomes final. They can't
+write in anybody's name, or change what is final. They can leave out what somebody writes for as long as they like, and also the entry that would remove them.
+
+With [`present`](#members-who-validate-while-present) each person has one vote, whatever number of devices they have. It is worth it where several people hold something in common
+and don't rely on each other: a group's money, a ledger. It costs a vote an hour by one device of each person, two more files to load, and nothing becomes final
+while too many are away. No service breaks ties.
 
 ### With or without a service
 

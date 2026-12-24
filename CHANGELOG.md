@@ -121,6 +121,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 ### Outer shell
 
+- **`leftOut(factId)` says which voters keep a write out.** Voters who are enough to decide can close every date without it. The writer sees how often, and who did so every time.
 - **With `present` only accounts vote.** A device that belongs to none isn't enrolled, or somebody with many of them would count as many people.
 - **A page loads what only voting members need when its log asks for it.** Closings, histories by topic, presence and groups are a file of their own (`log-session-members.ts`), and a worker starts with 7.7 kB (gzip) less.
 - **The rights of a page change without its service, too.** Breaking. A change of the authority (a removal, a role, a device let in, a program bound, a keyring) is kept on the device like any write, takes effect there and on the devices linked to it at once, and goes to the service when that answers. Until now it was refused while the service gave no answer.

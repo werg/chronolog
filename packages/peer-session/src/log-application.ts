@@ -2398,6 +2398,9 @@ export class LogApplicationSession {
 
   onGivenUp(listener: (entries: readonly GivenUp[]) => void): () => void { return this.session.onGivenUp(listener) }
 
+  /** How often the voters left out this device's write `factId`, and which of them did so every time (`LogSession.leftOut`). */
+  leftOut(factId: string, domain?: string): ReturnType<LogSession['leftOut']> { return this.session.leftOut(domain ?? this.#defaultDomain(), factId) }
+
   /** The question this device's person has to answer before `domain` goes on (`LogSession.ordererToFollow`); null while there is none. */
   ordererToFollow(domain?: string): ReturnType<LogSession['ordererToFollow']> { return this.session.ordererToFollow(domain ?? this.#defaultDomain()) }
 
