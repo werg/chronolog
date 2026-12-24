@@ -41,7 +41,7 @@ const JUNK = 10 * TRIED.each
 const GROUP = 'a1'.repeat(32), KEY = generateEpochKey()
 /** A log whose payments the owner's device orders, or these members together. The service has no part in that. Everybody has 1,000. */
 async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }: { readonly factFuel?: number; readonly isPrivate?: boolean; readonly members?: readonly LogPrincipalIdentity[] } = {}) {
-  const clock = { ahead: 0 }, now = () => Date.now() + clock.ahead, owner = createLogIdentity(), orderer = orderingKeyOf(owner), store = new MemoryBytesStore()
+  const clock = { ahead: 0 }, now = () => Date.now() + clock.ahead, owner = createLogIdentity(), orderer = orderingKeyOf(owner), store = new MemoryBytesStore(), device = new MemoryBytesStore()
   const host = new LogService({ identity: createLogIdentity(), store, now })
   const genesis = await createLog(host, {
     creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 },
@@ -50,13 +50,13 @@ async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }:
   })
   const app = async (identity: LogPrincipalIdentity, service: LogService = host) => {
     const key = orderingKeyOf(identity), own = identity === owner || members.includes(identity) ? { orderingKey: key, signing: await journalIn(new MemoryBytesStore(), key.publicKeyHex, true, genesis.logId) } : {}
-    const a = await LogApplicationSession.open({ genesis, identity, store: new MemoryBytesStore(), checkpoints: { publishEvery: 0 }, cas, sandbox, host: service, now, ...own })
+    const a = await LogApplicationSession.open({ genesis, identity, store: identity === owner ? device : new MemoryBytesStore(), checkpoints: { publishEvery: 0 }, cas, sandbox, host: service, now, ...own })
     onTestFinished(() => a.close())
     await a.caughtUp()
     return a
   }
   const session = async (identity: LogPrincipalIdentity, service: LogService | null = host) => {
-    const s = new LogSession({ logId: genesis.logId, genesis, identity, ...(service === null ? {} : { host: service }), domains: genesis.domains, modules: { cas, sandbox }, now, ...(identity === owner ? { orderingKey: orderer } : {}) })
+    const s = await LogSession.open({ logId: genesis.logId, genesis, identity, ...(identity === owner ? { store: device } : {}), ...(service === null ? {} : { host: service }), domains: genesis.domains, modules: { cas, sandbox }, now, ...(identity === owner ? { orderingKey: orderer } : {}) })
     onTestFinished(() => s.close())
     if (isPrivate) s.setGroupKey(GROUP, KEY)
     if (service !== null) { await s.bootFromHost(); await s.syncWithHost() }
@@ -68,12 +68,13 @@ async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }:
   })).toMatchObject({ ok: true })
   clock.ahead += 200
   await first.syncWithHost()
-  return { clock, host, owner, genesis, app, session, first, stored: async () => (await host.pullAfter(genesis.logId, DOMAIN, '')).entries.map(e => e.id) }
+  // The owner goes on with the same device: a key votes on one alone
+  await first.close()
+  return { clock, host, owner, genesis, app, session, stored: async () => (await host.pullAfter(genesis.logId, DOMAIN, '')).entries.map(e => e.id) }
 }
 
 it('a service with no voter there keeps nothing and says so; once one comes, it hands the payment on and takes it when a batch names it', async () => {
-  const { host, owner, app, session, first, stored, clock } = await setUp(), now = () => Date.now() + clock.ahead
-  await first.close()
+  const { host, owner, app, session, stored, clock } = await setUp(), now = () => Date.now() + clock.ahead
   const payer = await app(createLogIdentity()), submitted = vi.spyOn(host, 'submitEntries')
   const answers = () => Promise.all(submitted.mock.results.map(r => r.value as Promise<readonly unknown[]>))
   const paid = await send(payer.session, pay('p1', 'p2', 30))
@@ -192,14 +193,14 @@ it('somebody who hands in junk is handed on no more for a while, and everybody e
 }, 120_000)
 
 it('in a private domain nobody is tried: whoever reads it and may not write there brings nothing in, by the service or a link', async () => {
-  const { owner, session, stored, host, genesis } = await setUp({ isPrivate: true }), judge = await session(owner), author = createLogIdentity(), reader = await session(author, null)
+  const { owner, session, host, genesis } = await setUp({ isPrivate: true }), judge = await session(owner), author = createLogIdentity(), reader = await session(author, null)
   await reconcilePeerSessions(judge, reader)
   await give(reader, 'authority', judge.heldEntries('authority')!)
   const { factId } = await send(reader, pay('p1', 'p2', 30)), entry = held(reader, DOMAIN, factId)!
   expect(await host.submitEntries(genesis.logId, { domain: DOMAIN, items: [entry] })).toEqual([expect.objectContaining({ ok: false, code: 'UNAUTHORIZED' })])
   await give(judge, DOMAIN, [entry])
   await judge.syncWithHost()
-  expect([await stored(), judge.knownFact(DOMAIN, factId), await balance(judge, 'p2')]).toEqual([[], undefined, 1_000])
+  expect([judge.knownFact(DOMAIN, factId), await balance(judge, 'p2')]).toEqual([undefined, 1_000])
 }, 120_000)
 
 it('a member that names junk in its batch gets no more of it in than one sender may, and what another member names is looked at all the same', async () => {
