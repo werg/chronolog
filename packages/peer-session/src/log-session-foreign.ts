@@ -380,7 +380,7 @@ async function admitImportedAuthors(
   for (const { index, entry } of entries) {
     const authorHex = entry.by
     const asWritten = { ...entry, head: { ...entry.head, log: hexToBytes(session.logId) }, family: null }
-    const member = view !== null && entry.commands.every(({ topic }) => view.guest(asWritten, topic, t, t) === undefined && view.can(authorHex, 'write', topic, t))
+    const member = view !== null && entry.commands.every(({ topic }) => view.guest(asWritten, topic, session.domainOfTopic(topic) ?? '', t, t) === undefined && view.can(authorHex, 'write', topic, t))
     if (member) continue
     pending.set(authorHex, [...(pending.get(authorHex) ?? []), index])
   }

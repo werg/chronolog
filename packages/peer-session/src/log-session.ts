@@ -5786,7 +5786,7 @@ export class LogSession {
         grants: (position: number) => this.#authorityView!.grants(position),
         declaredCapabilities: (position: number) => this.#authorityView!.declaredCapabilities(position),
         guest: (entry: LogEntry, topic: string, position: number, timeMs: number) => {
-          const standing = this.#authorityView!.guest(entry, topic, position, timeMs)
+          const standing = this.#authorityView!.guest(entry, topic, this.domainOfTopic(topic) ?? domain, position, timeMs)
           if (standing?.account != null) this.#noteSignedInGuest(entry)
           return standing
         },
@@ -6201,7 +6201,7 @@ export class LogSession {
     const lane = this.#laneRecord(domain), at = new Map(lane?.order.map((id, i) => [id, i]))
     const rows = logRowsAfter(on?.rows ?? from, fresh.map(({ factId, entry }): FoldedEntry => {
       const t = entry.head.at!, place = at.get(factId), floorMs = place === undefined ? null : lane!.floors[place]!
-      return { id: factId, t, batch: floorMs === null ? null : { reachedMs: Math.min(floorMs - 1, lane!.cuts[place!]!) } }
+      return { id: factId, t, ...(floorMs === null ? {} : { batch: { reachedMs: Math.min(floorMs - 1, lane!.cuts[place!]!) } }) }
     }), now)
     this.#logRowsMade.set(domain, { from, ids: history.map(r => r.factId), rows })
     return rows
