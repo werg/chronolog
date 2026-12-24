@@ -24,7 +24,7 @@ const PAGE: Readonly<Record<'tab' | 'worker', Readonly<Record<string, readonly s
 }
 
 /** Loads with its first use. */
-const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|tree-check-wasm|log-service-runtime\.ts|quickjs-sandbox|quickjs-emscripten-core|log-session-recovery\.ts|protocol-step-journal\.ts|sequence-member\.ts|log-session-(?:closings|places|presence)\.ts|place-(?:histories|voter)\.ts|agreement\.ts)/u
+const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|tree-check-wasm|log-service-runtime\.ts|quickjs-sandbox|quickjs-emscripten-core|log-session-recovery\.ts|protocol-step-journal\.ts|sequence-member\.ts|log-session-(?:closings|places|presence)\.ts|place-(?:histories|voter)\.ts|agreement\.ts|session-approvals\.ts|log-approver\.ts|approver-port\.ts)/u
 /** What a session loads as it opens, side by side (`LogApplicationSession.open`): it is on no first list, and still comes before the page's first program call. */
 const ON_OPEN = ['packages/materializer/src/reducer-host-local.ts', 'packages/peer-session/src/content.ts', 'packages/peer-session/src/content-mirror.ts', 'packages/peer-session/src/machine-provider.ts']
 

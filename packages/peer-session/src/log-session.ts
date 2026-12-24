@@ -10251,7 +10251,7 @@ export class LogSession {
     let next = Number.POSITIVE_INFINITY
     if (this.#votes.error === null) {
       for (const duty of this.#duties()) next = Math.min(next, this.#voteDueOn(duty) ?? Number.POSITIVE_INFINITY)
-      next = Math.min(Math.max(next, this.#votes.leftUntil), this.#members.on?.closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#members.on?.places.dueAt() ?? Number.POSITIVE_INFINITY)
+      next = Math.max(Math.min(next, this.#members.on?.closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#members.on?.places.dueAt() ?? Number.POSITIVE_INFINITY), this.#votes.leftUntil)
     }
     next = Math.min(next, this.#nextBatchDueAt() ?? Number.POSITIVE_INFINITY, this.#presence()?.dueAt() ?? Number.POSITIVE_INFINITY)
     return Number.isFinite(next) ? next : null

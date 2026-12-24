@@ -71,6 +71,8 @@ const OVER = /^CONSENSUS_(FENCED|JOURNAL|SAFETY|SIGNED_ELSEWHERE)/u
 
 /** So long a vote waits for the clock to pass the date of the last one. A clock that was set back further says nothing for now, and holds nobody up. */
 const DATE_WAIT_MS = 1_000
+/** So long after a vote that couldn't be given somebody tries again. */
+export const VOTE_AGAIN_MS = 1_000
 /** A timer may ring a little early, or stand still as its clock does. */
 const DATE_WAITS = 3
 
