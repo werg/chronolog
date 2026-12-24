@@ -14,7 +14,9 @@ import {
   encodeProllyLeafNode,
   encodeProllyRootHeader,
   isHex32,
+  isLeafBoundary,
   isProllyBoundary,
+  keepDecodedNode,
   prollyValueLinks,
   toStorageKey,
   validateChunkerConfig,
@@ -96,13 +98,16 @@ function getCasSync(
   return node
 }
 
+/** `keep`: the next change of the tree likely reads it again. */
 function putLeafNodeSync(
   store: ContentAddressedStore,
   entries: readonly ProllyLeafEntry[],
   partition: CasPartition,
+  keep = false,
 ): ProllyBranchChild {
   const { bytes, links, merkleHash } = encodeProllyLeafNode(entries)
   const casHash = store.putSync(bytes, links, partition)
+  if (keep) keepDecodedNode(store, casHash, bytes, { kind: 'leaf', level: 0, entries, merkleHash })
   return {
     maxKey: copyBytes(entries[entries.length - 1]!.storageKey),
     casHash,
@@ -116,9 +121,11 @@ function putBranchNodeSync(
   level: number,
   children: readonly ProllyBranchChild[],
   partition: CasPartition,
+  keep = false,
 ): ProllyBranchChild {
   const { bytes, links, merkleHash, count } = encodeProllyBranchNode(level, children)
   const casHash = store.putSync(bytes, links, partition)
+  if (keep) keepDecodedNode(store, casHash, bytes, { kind: 'branch', level, children, merkleHash })
   return {
     maxKey: copyBytes(children[children.length - 1]!.maxKey),
     casHash,
@@ -466,9 +473,9 @@ export function mutateProllyTreeSync(
       buf.push(entry)
       if (
         buf.length >= header.chunker.maxSize ||
-        (buf.length >= header.chunker.minSize && isProllyBoundary(entry.storageKey, 0, header.chunker))
+        (buf.length >= header.chunker.minSize && isLeafBoundary(entry, header.chunker))
       ) {
-        emitted.push(putLeafNodeSync(store, buf, writePartition))
+        emitted.push(putLeafNodeSync(store, buf, writePartition, true))
         buf = []
       }
     }
@@ -510,12 +517,12 @@ export function mutateProllyTreeSync(
       }
 
       if (isLast) {
-        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition)); buf = [] }
+        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition, true)); buf = [] }
         break
       }
       if (buf.length === 0) break
       if (!leafCursor.advanceNext()) {
-        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition)); buf = [] }
+        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition, true)); buf = [] }
         break
       }
     }
@@ -541,7 +548,7 @@ export function mutateProllyTreeSync(
           buf.length >= header.chunker.maxSize ||
           (buf.length >= header.chunker.minSize && isProllyBoundary(child.maxKey, level, header.chunker))
         ) {
-          emitted.push(putBranchNodeSync(store, level, buf, writePartition))
+          emitted.push(putBranchNodeSync(store, level, buf, writePartition, true))
           buf = []
         }
       }
@@ -571,12 +578,12 @@ export function mutateProllyTreeSync(
 
         const spanStillOpen = sIdx < spans.length && compareBytes(spans[sIdx]!.oldStartMaxKey, oldEndMaxKey) <= 0
         if (isLast) {
-          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition)); buf = [] }
+          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition, true)); buf = [] }
           break
         }
         if (!spanStillOpen && buf.length === 0) break
         if (!branchCursor.advanceNext()) {
-          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition)); buf = [] }
+          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition, true)); buf = [] }
           break
         }
       }
