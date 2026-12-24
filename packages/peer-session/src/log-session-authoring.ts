@@ -361,7 +361,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
       const writer = session.outboxWriter
       if (writer !== undefined) group.splice(0, group.length, ...group.map(item => ({ ...item, writer })))
       // Decided before it is stored: a mark missing there can never be given it later
-      seqs = session.store?.putAuthored(group.map(({ row, entry }) => ({ domain, entry, row: session.writesUnsent(domain, entry) ? { ...row, unsent: true } : row })), origin)
+      seqs = session.store?.putAuthored(group.map(item => session.writesUnsent(domain, item.entry) ? { ...item, row: { ...item.row, unsent: true } } : item), origin)
       await session.store?.flush()
     } catch (error) {
       if (group.length > 0) {

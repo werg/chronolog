@@ -716,7 +716,11 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 - **Signer sets** come from the accepted facts before each `t` (see [Policies](#policies)).
 - **Key rotation.** A `group_epoch` fact at `t` sets `minWriteEpoch` from `t` on. A write sealed under
   an older epoch and dated after `t` is rejected by the fold. A write dated before the rotation stays
-  valid only while its window is open. Key delivery to a new member never waits for finality: a
+  valid only while its window is open. A copy under the older epoch that a link brings too late, from a
+  device that hadn't heard of the rotation, breaks no rule: it waits, shown nowhere, until a vote lists
+  it, its writer seals the entry again under the new key, or the domain is final past its date. At most
+  1,024 entries or 8 MiB of one link wait like that, and 4,096 or 32 MiB of all; the oldest go first, and
+  are asked for again when a vote lists them. Key delivery to a new member never waits for finality: a
   device that may deliver keys seals them as soon as it folds the admission and wrap key, and keeps
   a list of the keys it sealed on admissions not final yet (in its store). Once such an admission is
   final the entry is dropped. Should the log refuse the admission (late), the recipient is no member

@@ -24,7 +24,7 @@ function device() {
   const known = new Set<number>(), store = new Map<string, KeptEntry>(), state = { key: false, now: 0 }, told: string[] = []
   const start = () => {
     const logs = new EntryLogs({
-      logId: LOG, record: () => record, learn: () => undefined, again: () => undefined, held: () => undefined, unreadable: () => undefined, coming: () => Promise.resolve(), judge: () => Promise.resolve('take'), behind: () => false,
+      logId: LOG, record: () => record, learn: () => undefined, again: () => undefined, held: () => undefined, unreadable: () => undefined, coming: () => Promise.resolve(), judge: () => Promise.resolve('take'), behind: () => false, settled: () => false,
       keyOf: by => authors.find((a, i) => known.has(i) && bytesToHex(principalIdSync(a.key)) === (typeof by === 'string' ? by : bytesToHex(by)))?.key ?? null,
       seedOf: () => null, groupKey: () => Promise.resolve(state.key ? KEY : null), newestKey: () => null, isFuture: (_, at) => at > state.now,
       keep: row => { store.set(row.copy, row) }, drop: row => { store.delete(row.copy) }, stored: () => Promise.resolve(), taken: () => Promise.resolve(),
