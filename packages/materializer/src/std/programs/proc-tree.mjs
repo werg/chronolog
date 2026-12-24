@@ -1016,6 +1016,11 @@ function wakePipes(cur, changed, except, tx, ctx, events, chain) {
   return { ok: true };
 }
 
+// What one changed drive path costs at most: its entry, its leaf of the tree and its share of the
+// branches written (512 each), what is read for them (64 each), and the command that names it.
+const PATH_FUEL = 1600;
+const MAX_STEP_PATHS = 5000;
+
 // The inputs of a process's next step, without what waits in its inbox.
 function stepInputs(cur, proc, quantumFuel, tx) {
   const { capabilities } = proc;
@@ -1040,6 +1045,8 @@ function stepInputs(cur, proc, quantumFuel, tx) {
       fuelPolicy: proc.halt.fuelPolicy,
       maxFuel: proc.halt.maxFuel,
       quantumFuel,
+      // The drive takes a step's changes in this command's part, which must be able to pay for them.
+      paths: Math.max(1, Math.min(MAX_STEP_PATHS, Math.floor(tx.factFuel / PATH_FUEL))),
       ...(proc.checkpointRoot !== null ? { checkpointRoot: proc.checkpointRoot } : {}),
       // What the process it is a fork of had written and not sent yet, that one sends.
       ...(proc.forked ? { forked: true } : {}),

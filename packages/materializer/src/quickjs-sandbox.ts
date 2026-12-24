@@ -11,7 +11,7 @@ import {
   type QuickJSWASMModule,
 } from 'quickjs-emscripten-core'
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, setOwn, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, setOwn, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { effectId } from '@chronolog/kernel'
 import { isCircle, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
@@ -26,6 +26,8 @@ import {
 import {
   createEmptyProllyTreeSync,
   getProllyEntrySync,
+  prollyValueHashesSync,
+  rangeProllyKeysSync,
   getProllyRootInfoSync,
   missingBesideSync,
   missingRangeValuesSync,
@@ -792,7 +794,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
 function txJson(input: ReducerInvocationInput): JsonValue {
-  return input.tx === undefined ? null : { ...input.tx, clockMs: input.tx.clockMs ?? input.tx.authorTimestampMs, payload: input.payload }
+  return input.tx === undefined ? null : { ...input.tx, clockMs: input.tx.clockMs ?? input.tx.authorTimestampMs, factFuel: input.maxFuel, payload: input.payload }
 }
 
 /**
@@ -2676,58 +2678,49 @@ export class QuickJsSandbox {
                 }
               }
 
+              const pathPrefix = basePath === '/' ? '/' : basePath + '/'
+              const parentOf = (p: string): string | null => {
+                if (p === '/') return null
+                const slash = p.lastIndexOf('/')
+                return slash <= 0 ? '/' : p.slice(0, slash)
+              }
+              // The entries at the files' paths and at the directories above them are looked up together:
+              // what else a directory holds, however much, is not read.
+              const targets = files.map(([rel]) => pathPrefix + rel)
+              const paths = new Set(targets)
+              for (const p of [basePath, ...targets.map(target => parentOf(target)!)]) {
+                for (let dir: string | null = p; dir !== null && !paths.has(dir); dir = parentOf(dir)) paths.add(dir)
+              }
+              const lacks = (missing: readonly string[]): never => {
+                const absent = new MissingContentNodesError(missing[0]!, missing)
+                interruption ??= absent
+                throw absent
+              }
+              const valueHashes = metered.run(meterNodes, () => prollyValueHashesSync(metered.cas, root, [...paths].map(utf8), { partition: readPartition, onMissingCas: lacks }))
+              const valueHashAt = new Map<string, string>()
+              ;[...paths].forEach((p, i) => { const hash = valueHashes[i]; if (typeof hash === 'string') valueHashAt.set(p, hash) })
+              {
+                const read = new Set(targets.flatMap(target => valueHashAt.get(target) ?? []))
+                for (const p of [basePath, ...targets.map(target => parentOf(target)!)]) {
+                  let dir: string | null = p
+                  while (dir !== null && !valueHashAt.has(dir)) dir = parentOf(dir)
+                  if (dir !== null) read.add(valueHashAt.get(dir)!)
+                }
+                const missing = [...read].filter(hash => cas.getSyncView(hash, readPartition) === null)
+                if (missing.length > 0) lacks(missing)
+              }
               const getEntry = (p: string): Record<string, unknown> | null => {
-                const raw = metered.run(meterNodes, () => getProllyEntrySync(metered.cas, root, utf8(p), {
-                  partition: readPartition,
-                  onMissingCas: h => tripMissing(h, 'cas'),
-                }))
-                if (raw === null) return null
+                const hash = valueHashAt.get(p)
+                if (hash === undefined) return null
+                const raw = (metered.run(meterNodes, () => metered.cas.getSyncView(hash, readPartition)) ?? lacks([hash])).bytes
                 noteValueRefs(raw)
                 return JSON.parse(decodeUtf8(raw)) as Record<string, unknown>
               }
-
-              const rangeFrom = (start: Uint8Array, bounds: { readonly end?: Uint8Array | undefined; readonly limit?: number }) => {
-                const entries = rangeEntries(root, {
-                  partition: readPartition,
-                  start,
-                  ...(bounds.end !== undefined ? { end: bounds.end } : {}),
-                  ...(bounds.limit !== undefined ? { limit: bounds.limit } : {}),
-                })
-                for (const entry of entries) noteValueRefs(entry.value)
-                return entries
-              }
-              const entriesBelow = (dir: string) => {
-                const prefix = utf8(dir + '/')
-                return rangeFrom(prefix, { end: nextPrefixEnd(prefix) })
-              }
-
-              // What a directory holds is read at once. The whole drive may be too much for that: at the
-              // root, the first entry from a file's path on, which also answers for the files up to it.
-              const atRoot = basePath === '/'
-              const pathPrefix = atRoot ? '/' : basePath + '/'
-              const rootExisting = getEntry(basePath)
-              const existingRaw = new Map<string, string>()
-              if (!atRoot && rootExisting !== null && rootExisting.kind === 'dir') {
-                for (const entry of entriesBelow(basePath)) existingRaw.set(decodeUtf8(entry.key), decodeUtf8(entry.value))
-              }
-              let seen: { readonly from: Uint8Array; readonly next: { readonly key: Uint8Array; readonly value: Uint8Array } | undefined } | null = null
-              const seekEntry = (p: string): Record<string, unknown> | null => {
-                const key = utf8(p)
-                if (seen === null || compareBytes(key, seen.from) < 0 || (seen.next !== undefined && compareBytes(key, seen.next.key) > 0)) {
-                  seen = { from: key, next: rangeFrom(key, { limit: 1 })[0] }
-                }
-                return seen.next !== undefined && compareBytes(seen.next.key, key) === 0
-                  ? JSON.parse(decodeUtf8(seen.next.value)) as Record<string, unknown>
-                  : null
-              }
-              const heldEntry = (p: string): Record<string, unknown> | null => {
-                const raw = existingRaw.get(p)
-                return raw === undefined ? null : JSON.parse(raw) as Record<string, unknown>
-              }
-
-              const lookupEntry = (p: string): Record<string, unknown> | null => {
-                if (p === basePath) return rootExisting
-                return !atRoot && p.startsWith(pathPrefix) ? heldEntry(p) : getEntry(p)
+              const keysBelow = (dir: string): readonly Uint8Array[] => {
+                const start = utf8(dir + '/'), end = nextPrefixEnd(start)
+                return metered.run(meterNodes, () => rangeProllyKeysSync(metered.cas, root, {
+                  partition: readPartition, start, ...(end !== undefined ? { end } : {}), onMissingCas: (h, parent) => tripMissing(h, 'cas', parent),
+                }))
               }
 
               let nextIno = typeof spec.nextIno === 'number' && Number.isSafeInteger(spec.nextIno) ? spec.nextIno : 1
@@ -2736,15 +2729,10 @@ export class QuickJsSandbox {
               const nowMs = typeof spec.nowMs === 'number' ? spec.nowMs : 0
               const muts: ProllyMutation[] = []
               const dirs = new Set<string>()
-              const parentOf = (p: string): string | null => {
-                if (p === '/') return null
-                const slash = p.lastIndexOf('/')
-                return slash <= 0 ? '/' : p.slice(0, slash)
-              }
               const dirAt = (dirPath: string): void => {
                 const missing: string[] = []
                 for (let p: string | null = dirPath; p !== null && !dirs.has(p); p = parentOf(p)) {
-                  const existing = lookupEntry(p)
+                  const existing = getEntry(p)
                   if (existing !== null && existing.kind === 'dir') break
                   missing.push(p)
                 }
@@ -2766,15 +2754,13 @@ export class QuickJsSandbox {
               dirAt(basePath)
               for (const [rel, blobRef, size] of files) {
                 const target = pathPrefix + rel
-                let existing = atRoot ? seekEntry(target) : heldEntry(target)
+                let existing = getEntry(target)
                 if (existing !== null && existing.kind === 'dir') {
                   if (hasSubtreeRule) {
                     const code = checkDenial(target, true)
                     if (code !== null) return ctx.newString(JSON.stringify({ ok: false, code }))
                   }
-                  const below = atRoot ? entriesBelow(target).map(e => e.key)
-                    : [...existingRaw.keys()].filter(key => key.startsWith(target + '/')).map(utf8)
-                  for (const key of below) muts.push({ type: 'delete', key })
+                  for (const key of keysBelow(target)) muts.push({ type: 'delete', key })
                   existing = null
                 } else if (hasSubtreeRule) {
                   const code = checkDenial(target, false)

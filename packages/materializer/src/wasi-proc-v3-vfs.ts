@@ -330,6 +330,15 @@ export function recordedRead<T, D extends string | null>(read: () => T, digest: 
   return found
 }
 
+/** How many entries stand below `vfsDir`, counted up to `most`. */
+export function countCommittedVfsBelow(
+  cas: ContentAddressedStore, treeRoot: string, vfsDir: string, most: number,
+  partition: CasPartition | 'any', onMissingCas: (hash: string) => never,
+): number {
+  const start = utf8(vfsDir + '/'), end = nextPrefixEnd(start)
+  return rangeProllyKeysSync(cas, treeRoot, { partition, start, ...(end !== undefined ? { end } : {}), limit: most, onMissingCas }).length
+}
+
 export function getCommittedVfsChildren(
   cas: ContentAddressedStore, treeRoot: string, vfsDir: string,
   partition: CasPartition | 'any', onMissingCas: (hash: string) => never,

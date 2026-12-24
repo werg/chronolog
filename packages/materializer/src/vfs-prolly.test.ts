@@ -419,7 +419,7 @@ it('writes 3,000 new files at the root within the fuel a fact has by default', a
   } finally { h.sandbox.dispose() }
 })
 
-it('reads what a directory holds once, also where files replace the directories in it', async () => {
+it('reads a few nodes for each directory a file replaces, not all beside them', async () => {
   const h = await vfsHarness({ maxFuel: 2_000_000 })
   try {
     const blob = casRef((await putBlobDag(h.cas, utf8('payload'), 'public')).hash)
@@ -428,10 +428,31 @@ it('reads what a directory holds once, also where files replace the directories 
     expect(await h.run('writeTree', { path: '/at', tree: await list(names.map(name => name + '/x')) })).toMatchObject({ ok: true })
     const out = await h.run('writeTree', { path: '/at', tree: await list(names) })
     expect(out).toMatchObject({ ok: true })
-    expect(out.usage!.pageReads).toBeLessThan(200)
+    expect(out.usage!.pageReads).toBeLessThan(300)
     expect(await h.query('stat', { path: '/at/d-59' })).toMatchObject({ kind: 'file', ref: blob })
     expect(await h.query('stat', { path: '/at/d-59/x' })).toBeNull()
   } finally { h.sandbox.dispose() }
+})
+
+it('reads of a directory what is on the way to the files written, however much it holds', async () => {
+  const reads = async (held: number) => {
+    const h = await vfsHarness({ maxFuel: 16_000_000 })
+    try {
+      const blob = casRef((await putBlobDag(h.cas, utf8('payload'), 'public')).hash)
+      const list = async (names: readonly string[]) => putFileList(h.cas, names.map(name => [name, blob, 7] as const))
+      expect(await h.run('writeTree', { path: '/at', tree: await list(Array.from({ length: held }, (_, i) => `f-${String(i).padStart(4, '0')}`)) })).toMatchObject({ ok: true })
+      const before = await h.query<Record<string, JsonValue>>('stat', { path: '/at/f-0100' })
+      const out = await h.run('writeTree', { path: '/at', tree: await list(['f-0100', 'f-0100.new', 'sub/x']) })
+      expect(out).toMatchObject({ ok: true })
+      // The entry there keeps its number, and what stands beside it stays
+      expect(await h.query('stat', { path: '/at/f-0100' })).toMatchObject({ kind: 'file', ino: before['ino'], version: 2 })
+      expect(await h.query('stat', { path: '/at/f-0101' })).toMatchObject({ version: 1 })
+      expect(await h.query('stat', { path: '/at/sub/x' })).toMatchObject({ kind: 'file' })
+      return out.usage!.pageReads
+    } finally { h.sandbox.dispose() }
+  }
+  expect(await reads(200)).toBeLessThan(60)
+  expect(await reads(3000)).toBeLessThan(60)
 })
 
 it('writes into a directory of many files a replica has only in storage, without starting over for each', async () => {
@@ -517,6 +538,28 @@ it('reads a range of large values in requests of bounded size, and refuses one n
   expect(String(small.result)).toContain('maxCacheBytes 262144')
   expect(small.requests.length).toBeLessThan(50)
 })
+
+it('takes as many scattered changes as a step may send, on a large drive, within the default fuel', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), full = await vfsHarness({ cas, maxFuel: 100_000_000 })
+  const blob = casRef((await putBlobDag(cas, utf8('payload'), 'public')).hash)
+  const name = (i: number) => `d${String(i % 150).padStart(3, '0')}/f${String(i).padStart(5, '0')}`
+  for (let at = 0; at < 20_000; at += 5000) {
+    expect(await full.run('writeTree', { path: '/', tree: await putFileList(cas, Array.from({ length: 5000 }, (_, i) => [name(at + i), blob, 7] as const).sort(([a], [b]) => (a < b ? -1 : 1))) })).toMatchObject({ ok: true })
+  }
+  const most = 1_000_000 / 1600, scattered = Array.from({ length: most }, (_, i) => name(i * 32))
+  const spent = async (commands: readonly { readonly command: string; readonly arguments: Record<string, JsonValue> }[]) => {
+    const h = await vfsHarness({ cas, state: full.state() })
+    try {
+      const out = await h.run('applyFrom', { commands: [...commands] })
+      expect(out).toMatchObject({ ok: true })
+      return computeTotalFuel(out.usage!, DEFAULT_COST_SCHEDULE)
+    } finally { h.sandbox.dispose() }
+  }
+  expect(await spent([{ command: 'writeTree', arguments: { path: '/', tree: await putFileList(cas, scattered.map(path => [path, blob, 7] as const).sort(([a], [b]) => (a < b ? -1 : 1))) } }])).toBeLessThan(1_000_000)
+  expect(await spent(scattered.map(path => ({ command: 'delete', arguments: { path: '/' + path } })))).toBeLessThan(1_000_000)
+  // A move changes two paths
+  expect(await spent(scattered.slice(0, most / 2).map(path => ({ command: 'move', arguments: { from: '/' + path, to: `/${path}.moved` } })))).toBeLessThan(1_000_000)
+}, 60_000)
 
 it('writes 1,200 files of different content within the default fuel', async () => {
   const h = await vfsHarness()
