@@ -22,7 +22,7 @@ import '@chronolog/materializer'
 import { createWorkerReducerHost, type ReducerSandbox, type ReducerWorkerEndpoint, type ToWorker, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import type { DeriveScheduling } from '@chronolog/materializer'
 import {
-  ComputeSkippedError, decodeEntry, encodeEntry, entryId, entryRoot, JetRegistry, kernelComputeTasks, PREWARM_MIN_CHECKS, prewarmSignatures, runComputeTask, sameComputeValue, sealChecks, SIGNATURE_RECEIPTS_TASK,
+  ComputeSkippedError, decodeAnyEntry, decodeEntry, encodeEntry, entryId, entryRoot, JetRegistry, kernelComputeTasks, PREWARM_MIN_CHECKS, prewarmSignatures, runComputeTask, sameComputeValue, sealChecks, SIGNATURE_RECEIPTS_TASK,
   type ChronologJet, type ComputePriority, type DomainFoldContext, type DomainProgram, type SignatureCheck, type WireJetReport,
 } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
@@ -531,6 +531,7 @@ const LIST: DomainProgram = {
 const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'] }
 const POLICY = { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } as const satisfies SettlementPolicy
 const NOTES = 12
+const signed = (vote: Uint8Array): boolean => decodeAnyEntry(vote).seal !== null
 
 function sessionOptions(genesis: DomainLogGenesis, identity: ReturnType<typeof createLogIdentity>, clock: { t: number }, computePool?: WorkerReducerHost) {
   return {
@@ -545,7 +546,9 @@ describe('one pool: compute tasks on worker threads', () => {
   let genesis: DomainLogGenesis
   let authorityFacts: readonly AuthoredEntry[]
   let notes: AuthoredEntry[]
+  /** Its votes on the authority, whose signatures stand for those on the notes too. */
   let votes: Uint8Array[]
+  let votesOnNotes: Uint8Array[]
   let readAt: number
 
   beforeAll(async () => {
@@ -563,11 +566,14 @@ describe('one pool: compute tasks on worker threads', () => {
     }
     clock.t += 5_000
     await writer.publishVotes()
-    votes = votesOf(writer, 'notes')
+    votes = votesOf(writer, 'authority')
+    votesOnNotes = votesOf(writer, 'notes')
     notes = await given(writer, 'notes', ids)
     readAt = clock.t
     expect(notes).toHaveLength(NOTES)
     expect(votes.length).toBeGreaterThan(0)
+    expect(votesOnNotes.length).toBeGreaterThan(0)
+    expect(votesOnNotes.filter(signed)).toEqual([])
   })
 
   /** A Node worker host with `n` workers allowed and its first listening. */
@@ -611,11 +617,12 @@ describe('one pool: compute tasks on worker threads', () => {
       ['2 workers', () => workerHost(2)],
     ]
     const outcomes: unknown[] = []
-    const real = decodeEntry(votes[0]!), forgedVote = encodeEntry({ ...real, seal: { signatures: real.seal.signatures.map(s => s.map((b, i) => i === 7 ? b ^ 1 : b)) } })
+    const real = decodeEntry(votes.filter(signed).at(-1)!), forgedVote = encodeEntry({ ...real, seal: { signatures: real.seal.signatures.map(s => s.map((b, i) => i === 7 ? b ^ 1 : b)) } })
     const verifies: Record<string, number> = {}
     // A batch of fewer than PREWARM_MIN_CHECKS checks is not prewarmed: the session checks it itself
     const prewarmed = (valid: number, batch: number): number => batch >= PREWARM_MIN_CHECKS ? valid : 0
-    const warmed = prewarmed(authorityFacts.length, authorityFacts.length) + prewarmed(NOTES, NOTES + 1) + prewarmed(votes.length, votes.length + 1)
+    const seals = votes.filter(signed).length
+    const warmed = prewarmed(authorityFacts.length, authorityFacts.length) + prewarmed(NOTES, NOTES + 1) + prewarmed(seals, seals + 1)
     for (const [name, make] of configs) {
       const pool = await make()
       clearMLDSA65Memo()
@@ -623,7 +630,8 @@ describe('one pool: compute tasks on worker threads', () => {
       const reader = new LogSession(sessionOptions(genesis, createLogIdentity(), { t: readAt }, pool))
       const authority = await give(reader, 'authority', authorityFacts)
       const facts = await give(reader, 'notes', [...notes, badlySigned(notes[3]!)])
-      const voted = await reader.ingestPeerVotes('notes', [forgedVote, ...votes])
+      const voted = await reader.ingestPeerVotes('authority', [forgedVote, ...votes])
+      await reader.ingestPeerVotes('notes', votesOnNotes)
       outcomes.push({
         authority, facts, voted,
         state: reader.getEngine('notes').getTopicState('list'),
@@ -642,7 +650,7 @@ describe('one pool: compute tasks on worker threads', () => {
     expect((outcomes[0] as { state: unknown[] }).state).toHaveLength(NOTES)
     // Without workers every signature is checked once on the session thread; with them, only the two
     // forgeries and the batches too small to prewarm
-    const all = authorityFacts.length + NOTES + votes.length
+    const all = authorityFacts.length + NOTES + seals
     expect(warmed).toBeGreaterThanOrEqual(NOTES)
     expect(verifies['none']).toBe(all + 2)
     expect(verifies['in-process']).toBe(verifies['none'])

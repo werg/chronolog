@@ -195,7 +195,7 @@ describe('vectors/entry-v2.json', () => {
     const settled = said[1]!.agreements[2]!
     expect(hex(settled.after)).toBe(file.votes.settlements[0]!.digest)
     expect(settled).toMatchObject({ span: null, settles: { number: 1, places: [{ topic: 'account/ada', answer: hexToBytes('82'.repeat(32)) }, { topic: 'account/ben', answer: NEXT_CLOSING }] } })
-    expect(said[5]).toEqual({ under: NO_STEP, list: [], also: [], closed: null, root: null, seen: [new Uint8Array(32).fill(0x96)], came: null, places: [], agreements: [] })
+    expect(said[5]).toEqual({ under: NO_STEP, list: [], also: [], closed: null, root: null, seen: [new Uint8Array(32).fill(0x96)], came: null, signs: [], places: [], agreements: [] })
     const at = 1_766_500_000_000, span = { afterMs: at - 1_001, throughMs: at - 5 }
     expect(said.at(-1)!.came).toEqual({ from: at - 1_000, group: 3, span, digest: closingDigest(span, [0x81, 0x82].map(n => new Uint8Array(32).fill(n))) })
     // A root at a cut, and two early ones: they close nothing
