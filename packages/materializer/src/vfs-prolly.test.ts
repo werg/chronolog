@@ -460,7 +460,7 @@ async function rangeReader(values: readonly string[], lost?: number) {
   const nodes = await full.collectSubgraph([root, parseCasRef(reducer)], { maxNodes: 1000 })
   const invoke = (cas: ContentAddressedStore, options: JsonValue): Promise<unknown> => new QuickJsSandbox().invoke({
     imports: { r: reducer }, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'r', exportName: 'default', logId: LOG, topics: {}, config: {},
-    executionState: null, publicOnly: false, cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000, reportUsage: true,
+    cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000, reportUsage: true,
     method: 'query', state: casRef(root), payload: { root: casRef(root), options }, readOnly: true,
   }).catch((error: unknown) => error)
   const read = async (options: JsonValue, maxCacheBytes?: number) => {
