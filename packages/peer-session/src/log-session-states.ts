@@ -252,7 +252,7 @@ export class DomainStates {
       if (this.#at.epochKey(domain, epoch) === undefined) continue
       const { places, nodes } = await this.sealContent(domain, this.key(domain, epoch), names.filter((_, i) => own[i] !== null))
       this.parts(domain).put(nodes)
-      this.places(domain).tell(places)
+      this.places(domain).tell(places, nodes.map(node => node.hash))
     }
     this.#older.delete(domain)
   }
@@ -305,7 +305,7 @@ export class DomainStates {
         if (lacking !== undefined) throw new Error(`CONTENT_MISSING:${lacking}`, { cause: error })
         // With nothing in between: a copy that no part names yet is one to throw away (`sweep`)
         this.parts(domain).put(nodes)
-        this.places(domain).tell(places)
+        this.places(domain).tell(places, nodes.map(node => node.hash))
       }
     }
   }

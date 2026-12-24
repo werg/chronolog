@@ -267,7 +267,6 @@ export interface HostReadPayloads {
   readonly topicList: Record<string, never>
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string } | { readonly key: string; readonly programRef: string; readonly format: string }
-  readonly zkVerifier: Record<string, never>
   readonly builtin: { readonly builtin: 'chronolog:machine' | 'chronolog:sqlite' }
 }
 export type HostReadKind = keyof HostReadPayloads
@@ -370,13 +369,6 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
       if (!('programRef' in payload)) return (await builds.find(payload.key, payload.pinned)) ?? null
       await builds.built(payload.key, payload.programRef, payload.format)
       return null
-    },
-  },
-  zkVerifier: {
-    offered: (context: HostReadContext): boolean => context.job?.zkVerifier !== undefined,
-    async serve({ job }: HostReadContext): Promise<unknown> {
-      if (job?.zkVerifier === undefined) throw new Error('WASI_ZK_VERIFIER_UNAVAILABLE')
-      return job.zkVerifier()
     },
   },
   builtin: {

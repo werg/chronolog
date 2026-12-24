@@ -10,7 +10,6 @@ import type { JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import type { QuantumObservations, QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
-import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import type { WasiProgramBuilds } from './program-builds.js'
 
 /** One derivation run: plain data (it is posted to a reducer worker as it is). */
@@ -24,8 +23,6 @@ export type DerivationJob =
     readonly drvHash?: string
     readonly memoScope?: string
     readonly auditMode?: boolean
-    /** The pinned receipt verifier's bytes (`chronolog_proc.zk_verify`). */
-    readonly zkVerifier?: WasiProcessVerifierSource
   }
   | {
     readonly kind: 'warm-wasi-program'
@@ -53,8 +50,6 @@ export interface DerivationJobEnv {
   readonly nested?: boolean
   /** Nobody waits on this run: a pooled host runs it on a worker or not at all (`ComputeSkippedError`). */
   readonly background?: boolean
-  /** On this thread only: the verifier's loader, for a job that names none (loaded on its first `zk_verify`). */
-  readonly zkVerifier?: () => Promise<WasiProcessVerifierSource>
   /** Builds kept beyond one run (`WasiProgramBuilds`; host reads on a reducer worker). */
   readonly programBuilds?: WasiProgramBuilds
   /** On this thread only: fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
@@ -87,7 +82,6 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(env.queryTopic === undefined ? {} : { queryTopic: env.queryTopic }),
       ...(env.jetRegistry === undefined ? {} : { jetRegistry: env.jetRegistry }),
       ...(job.auditMode === undefined ? {} : { auditMode: job.auditMode }),
-      ...(job.zkVerifier !== undefined ? { zkVerifier: job.zkVerifier } : env.zkVerifier !== undefined ? { zkVerifier: env.zkVerifier } : {}),
       ...(env.programBuilds === undefined ? {} : { programBuilds: env.programBuilds }),
       ...(env.fetchNodes === undefined ? {} : { fetchNodes: env.fetchNodes }),
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),

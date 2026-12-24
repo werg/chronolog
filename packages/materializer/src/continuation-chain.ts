@@ -212,62 +212,8 @@ export function continuationRequest(definition: ContinuationDefinition, predeces
   }
 }
 
-/**
- * Internal adapter gate. Reconstruct the entire request from the actual public records.
- * A seed still needs the adapter's explicit authority check. Subsequent steps require
- * execution by this table, including when a peer has supplied a signed candidate tail.
- */
-export async function prepareContinuation(
-  cas: ContentAddressedStore, request: DeriveRequest, logId: string | null | undefined, executedSteps: ReadonlySet<string>,
-  maxReplaySteps = 0,
-): Promise<{
-  readonly definition: string
-  readonly predecessor: ContinuationFrontier
-  readonly inputs: JsonValue
-  readonly replay: readonly { readonly ref: string; readonly request: DeriveRequest }[]
-}> {
-  if (request.context !== null) invalid('CONTEXT')
-  const v = record(request.inputs, ['format', 'definition', 'revision', 'inputs', 'incarnation', 'predecessor', 'stateRef',
-    'sequence', 'workFrom', 'workTo', 'logicalTimeNanoseconds'])
-  if (v.format !== 'chronolog-continuation-request/v1') invalid('REQUEST')
-  const definition = ref(v.definition), predecessorRef = ref(v.predecessor)
-  const d = validateContinuationDefinition(await read(cas, definition, true))
-  if (d.fn !== request.fn || (logId != null && d.logId !== logId)) invalid('REQUEST_BINDING')
-  const parent = await read(cas, predecessorRef) as ContinuationSeed | ContinuationStep
-  if (parent.definition !== definition) invalid('PREDECESSOR_BINDING')
-  const predecessor = { ref: predecessorRef, sequence: parent.sequence, status: parent.status, stateRef: parent.stateRef }
-  const expected = continuationRequest(d, predecessor)
-  if (canonicalJson(expected.inputs) !== canonicalJson(request.inputs)) invalid('REQUEST_BINDING')
-  // A checkpoint restores the application state, not this table's execution history.
-  // Bound the entire missing tail and check its shape before starting any guest.
-  const replay: { ref: string; request: DeriveRequest }[] = []
-  let cursor = predecessorRef, step = parent
-  while (step.format === CONTINUATION_STEP_FORMAT && !executedSteps.has(cursor)) {
-    if (maxReplaySteps === 0) invalid('PREDECESSOR_UNVERIFIED')
-    if (replay.length >= maxReplaySteps) invalid('TAIL_LIMIT')
-    const prev = await read(cas, step.predecessor) as ContinuationSeed | ContinuationStep
-    if (prev.definition !== definition || prev.sequence + 1 !== step.sequence) invalid('PREDECESSOR_BINDING')
-    replay.push({ ref: cursor, request: continuationRequest(d, { ref: step.predecessor, sequence: prev.sequence,
-      status: prev.status, stateRef: prev.stateRef }) })
-    cursor = step.predecessor
-    step = prev
-  }
-  await requirePublicNodes(cas, [d.revision, ...d.inputs.map(i => i.ref), parent.stateRef,
-    ...(parent.format === CONTINUATION_SEED_FORMAT ? [parent.authorityRef] : [])])
-  return { definition, predecessor, inputs: Object.freeze(expected.inputs), replay: replay.reverse() }
-}
-
-/** The pinned implementation returns an exact bound answer with locally available public roots. */
-export async function checkedContinuationOutput(
-  cas: ContentAddressedStore, value: JsonValue, prepared: Awaited<ReturnType<typeof prepareContinuation>>,
-): Promise<JsonValue> {
-  const result = output(value, prepared.predecessor, prepared.definition)
-  await requirePublicNodes(cas, [result.stateRef, ...(result.intentionsRef === null ? [] : [result.intentionsRef])])
-  return Object.freeze(result)
-}
-
-/** Shared byte identity for local execution admission and the step actually published by the chain. */
-export function continuationStepNode(result: ContinuationOutput, answer: DerivationAnswer): { bytes: Uint8Array; links: string[] } {
+/** The step as the chain keeps it. */
+function continuationStepNode(result: ContinuationOutput, answer: DerivationAnswer): { bytes: Uint8Array; links: string[] } {
   const step: ContinuationStep = { ...result, format: CONTINUATION_STEP_FORMAT,
     derivationHash: answer.keys.drvHash, outputRef: answer.outputRoot, readsRef: answer.readsRoot }
   const value = json(step)
@@ -329,12 +275,8 @@ export class ContinuationChain {
     const result = output(answer.output, predecessor, this.definitionRef)
     await requirePublicNodes(this.#cas, [answer.outputRoot, answer.readsRoot, result.stateRef,
       ...(result.intentionsRef === null ? [] : [result.intentionsRef])])
-    let root = answer.continuationStepRef
-    if (root === undefined || await this.#cas.get(parseCasRef(root), 'public') === null) {
-      const node = continuationStepNode(result, answer)
-      root = casRef(await this.#cas.put(node.bytes, node.links, 'public'))
-    }
-    return Object.freeze({ ref: root, sequence: result.sequence, stateRef: result.stateRef, status: result.status })
+    const node = continuationStepNode(result, answer)
+    return Object.freeze({ ref: casRef(await this.#cas.put(node.bytes, node.links, 'public')), sequence: result.sequence, stateRef: result.stateRef, status: result.status })
   }
 
   /** A finite view. A waiting/terminal machine stops immediately; an endless one returns pending. */

@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { BuiltinRuntime, QuickJsSandbox, seedStandardModules, type BuiltinProvider } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
-import { SQLITE_PROVIDER_ID } from './builtin-providers.js'
+import { createBuiltinRuntime, SQLITE_PROVIDER_ID } from './builtin-providers.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { machineProvider } from './machine-provider.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -40,6 +41,13 @@ async function page(module: 'chronolog/sql' | 'chronolog/crdt', service?: Constr
 }
 
 describe('heavy builtins of a page log', () => {
+  it('SQLite is there whatever other providers an app names, and once if it names its own', async () => {
+    expect(createBuiltinRuntime({ providers: [machineProvider()] }).provides('chronolog:sqlite', SQLITE_PROVIDER_ID)).toBe(true)
+    const own = countingSqlite()
+    await createBuiltinRuntime({ providers: [own.provider] }).load('chronolog:sqlite')
+    expect(own.loads()).toBe(1)
+  })
+
   it('a page whose programs use no SQL never loads SQLite', async () => {
     const { open } = await page('chronolog/crdt')
     const sqlite = countingSqlite()

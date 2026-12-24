@@ -138,7 +138,7 @@ export class TopicNodes {
     const said = names.map(hash => concatBytes(Uint8Array.of(content.indexOf(this.places.sure(hash)!)), hexToBytes(hash)))
     const bytes = sealBody(this.#keys.of(epoch!), concatBytes(Uint8Array.of(names.length & 255, names.length >> 8), ...said, part.bytes))
     const { prepared: { hash }, ...sealed } = encodeStateNode({ bytes, links: part.links.map(link => ({ ...link, hash: this.#place(link.hash) })), content })
-    this.places.tell([[node.hash, hash]])
+    this.places.tell([[node.hash, hash]], [hash])
     return { ...sealed, hash }
   }
 

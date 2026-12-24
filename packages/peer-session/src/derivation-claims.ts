@@ -20,7 +20,7 @@ async function claimable(session: Claiming, domain: string, roots: readonly stri
       const made = await session.claimed.states.sealContent(domain, session.claimed.states.key(domain, session.claimed.states.epochOf(domain, atMs)!), roots, most)
       if (made === null) return null
       session.claimed.states.parts(domain).put(made.nodes)
-      session.claimed.states.places(domain).tell(made.places)
+      session.claimed.states.places(domain).tell(made.places, made.nodes.map(node => node.hash))
       return roots.map(root => made.places.get(root)!)
     } catch (error) {
       // Without it the write goes without a claim

@@ -185,7 +185,7 @@ export interface FactAttestation {
 /** How long a simulation's author time stays reusable by its submit (`authorTimeStillNext`). */
 const SIMULATION_REUSE_MS = 10_000
 import { previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
-import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
+import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
 import type { NamedContent } from './named-content.js'
@@ -613,7 +613,6 @@ const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
   'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'after', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
-const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane'])
 
 /** Idle prefetch of recent content: the latest entries of a fold batch, the references of each, those kept per topic, and the topics. */
 const IDLE_RECENT_FACTS = 8
@@ -629,8 +628,7 @@ const CONTENT_SOURCE_HASHES = 64
 function assertLogSessionOptions(options: LogSessionOptions): void {
   assertKnownOptions(options, LOG_SESSION_OPTIONS, 'LogSession')
   assertKnownOptions(options.modules, SESSION_MODULES_OPTIONS, 'LogSession modules')
-  assertKnownOptions(options.modules?.derive, SESSION_DERIVE_OPTIONS, 'LogSession modules.derive')
-  assertProcessProofOptions(options.modules?.derive?.processProofs, 'LogSession modules.derive.processProofs')
+  assertDeriveOptions(options.modules?.derive, 'LogSession modules.derive')
 }
 
 /** Whether two JSON values are the same (canonical CBOR; absent reads as `null`), as the authority compares initial states. */
@@ -1700,8 +1698,6 @@ export class LogSession {
           // Private domains honor configured derive policy (e.g. `derive: 'submitters'` adopts sealed
           // private execution claims inside encrypted entries and falls back to local execution otherwise).
           policy: derive?.policy ?? { mode: 'execute' },
-          ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
-          ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
           claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
           // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`)

@@ -309,7 +309,6 @@ Status:
 
 | Site | What happens | Status |
 |---|---|---|
-| `materializer/src/derivation-table.ts:394-405` | A `wasm-continuation-v1` step runs under every policy except `claims-only`; continuation claims are provenance only | planned (step 3): needs `ContinuationConsent`/`ContinuationPrefixes` changes so a claimed step and its checkpoint can be taken, and the next step resumes from it |
 | `peer-session/src/log-session.ts:422-476` | Tables never receive `proofs`, so a log session cannot take a process proof instead of executing | planned (step 2): a `proof` part or claim context carries the certificate; the table's `#fromProofs` takes it |
 | `materializer/src/wasi-proc-v3.ts:1879-1892` | A run reads the whole program before looking up the compile cache, which is keyed by hash | kept: reading the program proves this log holds it. The compile cache is shared across logs, so a hit there must not skip the read. The bytes are local after the first run |
 | `materializer/src/wasm-continuation-prototype.ts:329-335` | Every quantum copies and hashes the program again (24 MiB per CPython step) | kept for now: the copy and hash stop a caller from changing the bytes during a quantum. Step 3 removes the cost where it matters: a trusting replica takes claimed steps and runs no quantum |
@@ -341,7 +340,5 @@ Status:
    Wasm options behind a measured gate: one notebook cell with and without, comparing run time,
    code size and nodes fetched.
 2. Proofs carried by facts and given to the derivation tables.
-3. Claimed continuation steps (`ContinuationConsent` and `ContinuationPrefixes` change, with
-   mutations).
-4. Later: builds as claimed derivations, domains folded on observation, an on-log verification
+3. Later: builds as claimed derivations, domains folded on observation, an on-log verification
    floor.

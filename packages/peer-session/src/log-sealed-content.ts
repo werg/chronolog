@@ -58,9 +58,11 @@ export class ContentPlaces {
   find(hash: string): string | undefined { return (this.#sure.get(hash) ?? this.#heard.get(hash))?.at }
   /** Where it lay before, for what isn't here itself: whoever wrote it may still name it so. */
   before(hash: string): string | undefined { return this.#before.get(hash) }
-  tell(places: Iterable<readonly [string, string]>): void {
+  /** `read`: copies whose own names are told or heard as well, as of those made here. Nobody has to open them to look. */
+  tell(places: Iterable<readonly [string, string]>, read?: Iterable<string>): void {
+    const looked = new Set(read)
     for (const [hash, at] of places) {
-      this.#later(hash, at)
+      if (!looked.has(at)) this.#later(hash, at)
       this.#sure.set(hash, { at })
       this.#heard.delete(hash)
     }

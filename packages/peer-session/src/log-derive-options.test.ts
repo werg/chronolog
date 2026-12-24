@@ -1,0 +1,31 @@
+import { expect, it } from 'vitest'
+import { assertDeriveOptions, captureLogDeriveOptions, DERIVE_OPTIONS, PROCESS_PROOF_OPTIONS } from './log-derive-options.js'
+
+type Options = NonNullable<Parameters<typeof captureLogDeriveOptions>[0]>
+const signer = 'a'.repeat(64), images = new Set(['b'.repeat(64)]), signers = new Set([signer]), verify = { default: { sample: 3 }, topics: { calc: 'always' as const } }
+/** One of each: a new option doesn't compile without a value here. */
+const all: { readonly [name in keyof Options]-?: NonNullable<Options[name]> } = {
+  policy: { mode: 'trust', trustedSigners: signers, threshold: 1 }, attest: 'own', processProofs: { trustedJetImages: images }, verify,
+  deferUnclaimedMs: 5, claimAnySize: true, runLane: { run: () => Promise.reject(new Error('not called')), close: () => undefined },
+}
+
+it('no option gets lost on the way into a session', () => {
+  expect(Object.keys(all).sort()).toEqual([...DERIVE_OPTIONS].sort())
+  expect(Object.keys(all.processProofs).sort()).toEqual([...PROCESS_PROOF_OPTIONS].sort())
+  expect(captureLogDeriveOptions(all)).toEqual(all)
+  expect(captureLogDeriveOptions({ policy: { mode: 'execute' } })).toEqual({ policy: { mode: 'execute' } })
+  expect(captureLogDeriveOptions(undefined)).toBeUndefined()
+})
+
+it('what the caller changes afterwards changes nothing', () => {
+  const own = captureLogDeriveOptions(all)!
+  signers.clear()
+  images.clear()
+  verify.default.sample = 9
+  expect(own).toMatchObject({ policy: { trustedSigners: new Set([signer]) }, processProofs: { trustedJetImages: new Set(['b'.repeat(64)]) }, verify: { default: { sample: 3 } } })
+})
+
+it('an unknown one is refused by its name', () => {
+  expect(() => { assertDeriveOptions({ ...all, claimAnysize: true } as Options, 'here') }).toThrow('OPTION_UNKNOWN:claimAnysize (here)')
+  expect(() => { assertDeriveOptions({ ...all, processProofs: { fuel: 1 } } as unknown as Options, 'here') }).toThrow('OPTION_UNKNOWN:fuel (here.processProofs)')
+})
