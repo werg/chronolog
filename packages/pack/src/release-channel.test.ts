@@ -64,7 +64,7 @@ describe('Chronolog-as-Git release channels', () => {
 
     // A proposal that both signers see later than this is refused, and with it all that builds on it: on a busy
     // machine half a second was too short
-    const channelFinality = { signers: { keys: [m1.publicKeyHex, m2.publicKeyHex] }, quorum: 2, slackMs: 30_000, intervalMs: 0 }
+    const channelFinality = { signers: { keys: [m1.id, m2.id] }, quorum: 2, slackMs: 30_000, intervalMs: 0 }
     const channelGenesis = await createReleaseChannelLog(host, { creator: m1, finality: channelFinality })
     await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: m2.id, role: 'admin' })
     await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: builder1.id, role: 'writer' })

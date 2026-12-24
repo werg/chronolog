@@ -5,7 +5,7 @@
  *
  *   pnpm tsx bench/page-load-host.ts [--port 0] [--delay-ms 0]
  *
- * Prints one line, `READY <port> <voterKeyHex>`, once it serves. `--delay-ms` holds each answer
+ * Prints one line, `READY <port> <voterId>`, once it serves. `--delay-ms` holds each answer
  * that long (a round trip to an edge, say). `GET /control/counters` answers the service's perf
  * counters; `POST /control/vote` votes on every log it holds now.
  */
@@ -76,5 +76,5 @@ server.keepAliveTimeout = 60_000
 server.listen(Number(arg('port') ?? 0), '127.0.0.1', () => {
   const address = server.address()
   const port = typeof address === 'object' && address !== null ? address.port : 0
-  console.log(`READY ${port} ${host.info().voterKeyHex}`)
+  console.log(`READY ${port} ${host.info().voterId}`)
 })

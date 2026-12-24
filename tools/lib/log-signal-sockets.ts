@@ -81,8 +81,7 @@ export function serveLogSignalSockets(server: Server, path: string, host: LogSer
         return
       }
       stats.relayed++
-      const [logId, frame, to] = message.args!
-      void host.relaySignalFrame(logId, frame, to).then(
+      void host.relaySignalFrame(...message.args!).then(
         result => reply({ relayed: message.relay, result }),
         (error: unknown) => reply({ relayed: message.relay, error: error instanceof Error ? error.message : String(error) }),
       )

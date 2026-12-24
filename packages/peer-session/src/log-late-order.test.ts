@@ -39,7 +39,7 @@ async function page({ slackMs = SLACK, intervalMs = 0, module: source = LIST, se
   const [owner, writer] = writerAway ? [second, creator] : [creator, second]
   const group = '7'.repeat(64), key = generateEpochKey()
   const genesis = await createLog(host, {
-    creator, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterKeyHex, { slackMs, intervalMs }),
+    creator, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { slackMs, intervalMs }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list', 'other'], ...(sealed ? { privacy: { content: { group } } } : {}) }],
     ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
@@ -720,7 +720,7 @@ describe('what entries that come too late cost a service that signs', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const owner = createLogIdentity(), names = Array.from({ length: 20 }, (_, i) => `d${i}`)
     const genesis = await createLog(host, {
-      creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 10 * MINUTE, intervalMs: MINUTE }),
+      creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { slackMs: 10 * MINUTE, intervalMs: MINUTE }),
       domains: names.map((domain, i) => ({ domain, topics: [domain], ...(i === 0 ? { isDefaultDomain: true } : {}) })),
     })
     /** The service's statements until it owes none, or up to `until`, by domain. */

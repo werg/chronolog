@@ -133,14 +133,9 @@ export class SessionVotes {
    * The journal of this key in this log. Where there is none, the key is new here, or its journal is gone: then the
    * votes held of it end it (`OwnVotes`), and the session votes only once it has asked for them.
    */
-  async #openJournal(): Promise<ProtocolStepJournal> {
-    const who = { store: this.#host.store ?? new MemoryBytesStore(), logId: this.#host.logId, signer: this.#host.identity.publicKeyHex, owner: bytesToHex(crypto.getRandomValues(new Uint8Array(16))) }
-    try {
-      return await ProtocolStepJournal.open(who)
-    } catch (err) {
-      if (!(err instanceof Error) || err.message !== 'CONSENSUS_SAFETY_STATE_MISSING') throw err
-      return ProtocolStepJournal.open({ ...who, create: true })
-    }
+  #openJournal(): Promise<ProtocolStepJournal> {
+    const { store, logId, identity } = this.#host
+    return ProtocolStepJournal.openOrBegin({ store: store ?? new MemoryBytesStore(), logId, signer: identity.publicKeyHex, owner: bytesToHex(crypto.getRandomValues(new Uint8Array(16))) })
   }
 
   #mine(domain: string): readonly OwnVote[] {

@@ -335,9 +335,10 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     })
     onTestFinished(() => { spy.mockRestore() })
     const { a, clock, open } = await setUp(sealed), input = asking(utf8('no program'), ABOUT, 1_000_000)
-    const ask = async (approved: boolean) => {
+    const topic = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name
+    const ask = (approved: boolean) => {
       clock.t += 10
-      return a.authorCommand({ domain: DOMAIN, topic: (await a.boundOf(DOMAIN, 't0', input))!.topics[0]!.name, command: 'entry', input, approved })
+      return a.authorCommand({ domain: DOMAIN, topic, command: 'entry', input, approved })
     }
     await expect(ask(false)).rejects.toThrow('ENTRY_NEEDS_APPROVAL:')
     await ask(true)

@@ -633,6 +633,28 @@ the two votes meet on a device, it keeps both, counts nothing that signer said f
 (`finality(domain).forks`; `onEvidence` tells when votes came). `notaryPolicy` trusts the
 service with more: its key alone decides everything.
 
+### A voter that lost its votes
+
+Two votes of a key after the same one are a lie and cost it its voice. So each voter, a device, a service or a member of a
+committee, writes down what it signs before anybody sees it, in one journal for the key and the log
+(`ProtocolStepJournal`). A journal that is gone, or older than what the log shows, can't say what else the key signed. Such a
+key is `lost`: it signs nothing new in that log, in any domain, for good. Its earlier votes stay valid.
+
+Another key takes its place by an ordinary step of the signers ([who signs](AUTHORITY_MODEL.md#211-who-signs-for-the-log)).
+A device that lost its store is let in again like any new device. A service does it without anybody noticing:
+
+1. It knows by itself. In a log that was given back, or where a vote of its own arrives that it doesn't have, it compares its
+   journal with the log. `LogServiceOptions.voteStore` puts the journal into a store that isn't lost or set back together with the
+   logs. If all it signed is back, it goes on under the same key. A vote that was written down and not stored goes out
+   first, as it was. In every other case, and wherever it isn't sure, the key counts as lost.
+2. The lost key signs one thing more: it asks for its successor (`{ service: old, with: new }`). The new key comes of the service's own and
+   of the step before, so the service keeps no list of keys.
+3. The first device of the owner that syncs gives the service what it lacks, and then says yes by itself. Nobody has to click.
+4. The new key lists what is not settled yet and closes nothing for one window (`slackMs`), so that whoever has more of the log, or
+   votes of the old key, can bring it.
+
+A vote of the old key that turns up later is one more vote in its chain. It proves no lie, since that key signed nothing beside it.
+
 ### Weighted signers
 
 A policy may weigh its keys: `committeePolicy([{ key: a, weight: 4 }, b, c, d], q)` names four
@@ -643,7 +665,7 @@ and any two others accept, `a` and one other refuse (`v = 5`), and the three lig
 Counted in members, the three light signers (three of four) could refuse a fact that `a` and a
 lying light signer accepted on another replica.
 
-- A weight is a positive integer. A weight of 1 is written as the bare key, so each policy has one
+- A key is named by its id, and a weight is a positive integer. A weight of 1 is written as the bare id, so each policy has one
   encoding (`committeePolicy` writes it so). A role holder whom `keys` doesn't name weighs `roleWeight`, or 1.
 - Keys are distinct and weigh at most `MAX_SETTLEMENT_WEIGHT` (2^52) together: weights are JSON
   numbers in the genesis and the authority registers, and the sums stay exact. The verifier's byte
@@ -651,8 +673,8 @@ lying light signer accepted on another replica.
 - `committeePolicy` tolerates `floor((W - 1) / 3)` of lying weight unless told otherwise.
 
 A key listed in the policy needs no membership. It only votes. The genesis names no
-service's key by itself. A service that votes publishes its key (`LogService.info().voterKeyHex`),
-and a log creator who wants it puts that key in the policy.
+service by itself. A service that votes says who it is (`LogService.info().voterId`), and a log's
+creator who wants it puts that id in the policy. The whole key comes with its first vote.
 
 ### Offline signers, writers, joins and clocks
 
@@ -738,7 +760,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen |
 | Persistence | Facts, votes, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). The service signs nothing in that log with the key it had, since it can't know its last vote. A device with a service votes only once it has read the votes there (a boot or a pull), so its own key goes on with its chain on an emptied store |
+| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). What becomes of the service's votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
 | Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
 | Guest attestation clock | Author time in both. Expiry is bounded by the open window |

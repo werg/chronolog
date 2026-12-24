@@ -6,6 +6,7 @@ import type { DomainDecisions } from './log-anchors.js'
 import type { PictureQuestion } from './picture.js'
 import type { DomainFoldEngine, LogEntry } from '@chronolog/kernel'
 import type { EntryLogs } from './entry-log.js'
+import type { KeyOf, LogKeys } from './log-keys.js'
 import type { StateRef } from './domain-tree.js'
 import { type LogRows, NO_LOG_ROWS } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
@@ -26,6 +27,8 @@ import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
   readonly prunedBehind: Set<string>
+  readonly keyOf: KeyOf
+  readonly keys: LogKeys
   readonly checkpointBases: Map<string, LogBase>
   readonly serviceCursors: Map<string, string>
   readonly settledHistory: Map<string, readonly { readonly factId: string }[]>
@@ -192,6 +195,13 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
 /** A published checkpoint with its hints as they were fetched. `steps`: the log's steps up to those who signed it, as the authority's comes with. */
 export interface CheckpointCandidate { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }
 
+/** Who signed a root that a domain here starts from: their keys stay, since this device offers the root to others. */
+function keepSigners(session: LogSessionCheckpointsAccess, { signedBy: { keys } }: RootAnswer): string[] {
+  const ids = Object.keys(keys)
+  for (const id of ids) session.keys.add(session.keyOf(id)!)
+  return ids
+}
+
 /**
  * What enough of the log's signers signed as a domain's state (`checkRoot`): its root, and the hints that came along. The authority is final here
  * through the position its rights are read at, and nothing was withdrawn since. Throws the reason otherwise.
@@ -204,7 +214,7 @@ function checkPublished(session: LogSessionCheckpointsAccess, { checkpoint, bund
   // Before the signatures, which take the time
   if (authorityFinal === null || named.cut.authorityMs > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
   if (view.atTime(named.cut.authorityMs).registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
-  const signedBy = Object.keys(checkRoot(session.signers(), domain, votes).signedBy.keys)
+  const signedBy = keepSigners(session, checkRoot(session.signers(), domain, votes, session.keyOf))
   const hints = decodeCheckpointBundle(bundle), { state } = hints, isPublic = domainLabel(session.domainSpecs.get(domain)!) === 'public'
   if (state === undefined || state.root !== named.stateRoot || !HASH.test(state.hash) || (isPublic ? state.epoch !== undefined : !Number.isSafeInteger(state.epoch))) throw new Error('CHECKPOINT_STATE_INVALID')
   return { domain, named, signedBy, hints, state }
@@ -261,7 +271,7 @@ export async function installCheckpoints(...args: Parameters<typeof installCheck
 
 /** The steps of the log that came along lead from its genesis to those who sign now, unless this device knows later ones. */
 const takeSteps = (session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, steps: readonly ShownStep[] = []): void => {
-  if (steps.length > 0) session.takeSigners(walkSteps(signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis))), steps))
+  if (steps.length > 0) session.takeSigners(walkSteps(signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis))), steps, session.keyOf))
 }
 
 /**
@@ -270,7 +280,7 @@ const takeSteps = (session: LogSessionCheckpointsAccess, genesis: DomainLogGenes
  */
 export async function signedRoot(session: LogSessionCheckpointsAccess, { domain, votes }: BootCheckpoint, steps: readonly ShownStep[] = []): Promise<RootAnswer> {
   const genesis = await session.logGenesis(), first = signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis)))
-  return checkRoot(laterSigners(session.signers(), walkSteps(first, steps)), domain, votes, session.checkpointBases.get(domain)?.cut.throughMs)
+  return checkRoot(laterSigners(session.signers(), walkSteps(first, steps, session.keyOf)), domain, votes, session.keyOf, session.checkpointBases.get(domain)?.cut.throughMs)
 }
 
 /** Start the authority from the root that enough of the log's signers signed. The registers are whole beside it, and come to that root or are not taken. */
@@ -280,7 +290,7 @@ function installAuthority(session: LogSessionCheckpointsAccess, genesis: DomainL
   if (authority === undefined || state !== undefined || first.length > 0 || !Number.isSafeInteger(authority.entryCount) || authority.entryCount < 0) throw new Error('CHECKPOINT_STATE_INVALID')
   if (throughMs > named.cut.throughMs || named.cut.authorityMs !== named.cut.throughMs) throw new Error('CHECKPOINT_CUT_INVALID')
   takeSteps(session, genesis, steps)
-  const signedBy = Object.keys(checkRoot(session.signers(), AUTHORITY_DOMAIN, votes).signedBy.keys)
+  const signedBy = keepSigners(session, checkRoot(session.signers(), AUTHORITY_DOMAIN, votes, session.keyOf))
   const registers = AuthorityRegisters.fromRecord(authority.registers)
   if (session.authorityRoots.rootOf(registers) !== named.stateRoot) throw new Error('CHECKPOINT_STATE_INVALID')
   if (registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')

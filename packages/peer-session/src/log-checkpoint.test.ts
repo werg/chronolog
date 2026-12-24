@@ -10,7 +10,7 @@ import { stateRootOf } from './domain-tree.js'
 import * as checkpointInstaller from './log-session-checkpoints.js'
 import { LogApplicationSession } from './log-application.js'
 import type { StoredLogEntry } from './log-session-types.js'
-import { rootNamed } from './signed-root.js'
+import { checkpointWhole, rootNamed } from './signed-root.js'
 import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
 import {
@@ -313,11 +313,11 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     await app.publishCheckpoint('app')
     const boot = await host.boot({ logId: genesis.logId })
     const cp = boot.bestCheckpoints.app!
-    const reader = await open()
+    const whole = checkpointWhole(cp, boot.votes.app!), reader = await open()
     expect(reader.session.checkpointBaseOf('app')?.throughMs).toBe(cp.throughMs)
     // A fact under the checkpoint is not held here: no badge (the checkpoint's attestation is the topic's)
     expect(reader.attestation({ factId: written.id })).toBeNull()
-    vi.spyOn(host,'boot').mockResolvedValueOnce({...boot,bestCheckpoints:{app:{...cp,votes:cp.votes.map(v=>({...v,head:{...v.head,at:v.head.at!+1}}))}}})
+    vi.spyOn(host,'boot').mockResolvedValueOnce({...boot,bestCheckpoints:{app:{...whole,votes:whole.votes.map(v=>({...v,head:{...v.head,at:v.head.at!+1}}))}}})
     const refused = await open()
     expect(refused.checkpointNotes.get('app')).toMatch(/^PATH_ENTRY/u)
     expect(refused.session.checkpointBaseOf('app')).toBeUndefined()
@@ -1033,20 +1033,21 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
 
   it('a private domain: what its programs wrote lies sealed at the service, and whoever starts from a checkpoint reads it', async context => {
     const { host, now, settlement, settle } = anchoringService()
-    const owner = createLogIdentity(), groupId = 'a1'.repeat(32), key = generateEpochKey()
+    const owner = createLogIdentity(), second = createLogIdentity(), groupId = 'a1'.repeat(32), key = generateEpochKey()
     const genesis = await createLog(host, {
-      creator: owner, finality: settlement,
+      creator: owner, finality: settlement, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } },
       domains: [{ domain: 'app', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['files'] }],
       initialGroups: [groupEpoch(groupId, key)],
     })
-    const open = async () => {
-      const session = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.id, role: 'writer' })
+    const open = async (identity: LogPrincipalIdentity) => {
+      const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
       context.onTestFinished(() => session.close())
       session.session.setGroupKey(groupId, 1, key)
       await session.caughtUp()
       return session
     }
-    const author = await open()
+    const author = await open(owner)
     // A tree of two levels, of which the state names the top
     const code = `import { get, put } from 'chronolog:cas';
       export default {
@@ -1071,7 +1072,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     expect(nodes.map(node => node.hash)).toEqual(expect.arrayContaining([...top]))
     for (const node of nodes) expect(new TextDecoder().decode(node.encoded)).not.toContain('aaaaaaaa')
 
-    const reader = await open()
+    const reader = await open(second)
     expect(reader.session.checkpointBaseOf('app')).toBeDefined()
     expect(await reader.query('files', null)).toEqual({ files })
     // Nothing of it is loaded before somebody reads it
@@ -1083,7 +1084,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     await reader.write('files', 'add', 'c')
     await settle(reader)
     expect(await reader.publishCheckpoint('app')).toHaveLength(1)
-    const next = await open()
+    const next = await open(owner)
     for (const n of [0, 2]) expect(await next.query('files', n)).toBe(await author.query('files', 0))
   }, 60_000)
 

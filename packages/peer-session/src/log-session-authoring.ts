@@ -37,7 +37,7 @@ export interface LogSessionAuthoringAccess {
   /** The lowest epoch of a group that the log takes a write of `atMs` under. */
   readonly lowestEpochAt: (group: string, atMs: number) => number
   readonly authorityView: LogAuthorityView | null
-  authorityAllowsMe(action: string): boolean
+  mayWriteIn(domain?: string): boolean
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
@@ -173,7 +173,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
 
   // A device that holds no write here writes as a guest where the page opens writes (`opensWrites`):
   // to this log only, with its sign-in credential when it has one (`writeAsGuest`)
-  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.authorityAllowsMe('write') &&
+  const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.mayWriteIn(spec.domain) &&
     opensWrites(session.authorityView.latest().registers)
   const previews = (params.previews ?? []).map(p => {
     // Preview content is public: a private domain's would show what its readers alone may see

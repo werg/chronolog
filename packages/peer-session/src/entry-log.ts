@@ -15,7 +15,7 @@ import {
 } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
-import { idOfKey, type WholeKey } from './log-keys.js'
+import { keysBeside, type KeyOf, wholeKeys, type WholeKey } from './log-keys.js'
 import type { ResultNode } from './log-result-nodes.js'
 import type { DomainRecord, GivenEntry, JointEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
 
@@ -29,13 +29,13 @@ export const votesRecord = (record: DomainRecord): DomainRecord =>
   ({ ...record, domain: votesDomain(record.domain), topics: [], isDefaultDomain: false, privacy: { ...record.privacy, author: 'shown', authorTime: 'shown' }, uses: [] })
 
 /**
- * An entry opened for somebody who lacks the group's key and may not know its author: its encoding in clear, its author's whole
- * key, and for one that was sealed the digest of its sealing, which leads to the copy that its author signed and lists name.
+ * An entry opened for somebody who lacks the group's key: its encoding in clear, and for one that was sealed the digest of its
+ * sealing, which leads to the copy that its author signed and lists name.
  */
-export interface OpenedEntry { readonly entry: Uint8Array; readonly sealing: Uint8Array | null; readonly key: Uint8Array }
+export interface OpenedEntry { readonly entry: Uint8Array; readonly sealing: Uint8Array | null }
 
 /** What an opened entry is known by. Throws where it is none of this domain. The signature is not looked at. */
-export function readOpened(logId: string, domain: string, { entry: bytes, sealing }: Omit<OpenedEntry, 'key'>): OuterEntry & { readonly entry: Entry } {
+export function readOpened(logId: string, domain: string, { entry: bytes, sealing }: OpenedEntry): OuterEntry & { readonly entry: Entry } {
   const entry = decodeEntry(bytes), { head } = entry
   if (bytesToHex(head.log) !== logId || head.domain !== domain) throw new Error('ENTRY_ELSEWHERE: it names another log or domain')
   const id = entryId(head, entryRoot(entry.seed, entry.parts))
@@ -55,20 +55,22 @@ function entryIds(entry: Entry | SentEntry): { readonly id: Uint8Array; readonly
   return { id, copy: entryCopy(id, sealed ? entry.sealing : null) }
 }
 
+/** What `checksOf` found of entries that are about to be taken: `entryRow` hashes them no second time. */
+const AHEAD = new WeakMap<Uint8Array, OuterEntry>()
+
 /** The row of an entry in `record`'s domain, and what everybody can read of it. Throws where it doesn't belong there. The signature is not looked at. */
 export function entryRow(logId: string, record: DomainRecord, bytes: Uint8Array): { readonly row: StoredLogEntry; readonly outer: OuterEntry } {
-  const entry = decodeAnyEntry(bytes), sealing = 'sealing' in entry ? entry.sealing : null, label = domainLabel(record), { head } = entry
+  const outer = AHEAD.get(bytes) ?? outerEntry(bytes), { entry } = outer, sealing = 'sealing' in entry ? entry.sealing : null, label = domainLabel(record), { head } = entry
   if (bytesToHex(head.log) !== logId || head.domain !== record.domain) throw new Error('ENTRY_ELSEWHERE: it names another log or domain')
   if (head.at === null && (sealing === null || votedOn(record.domain) !== null)) throw new Error('ENTRY_HIDDEN: this domain shows who writes and when')
   // A voter that can't read the domain votes openly: it only knows what everybody may see
   if (sealing === null ? label !== 'public' && votedOn(record.domain) === null : label === 'public' || !equalBytes(sealing.group, groupOf(label))) throw new Error(`ENTRY_GROUP: this domain holds entries for ${label}`)
-  const { id, copy } = entryIds(entry)
-  return { row: { domain: record.domain, label, id: bytesToHex(id), copy: bytesToHex(copy), at: head.at ?? 0, entry: bytes }, outer: { entry, id, copy } }
+  AHEAD.delete(bytes)
+  return { row: { domain: record.domain, label, id: bytesToHex(outer.id), copy: bytesToHex(outer.copy), at: head.at ?? 0, entry: bytes }, outer }
 }
 
 /** What has to hold of an entry's signatures: null where none could, `missing` where a signer's key isn't known here. */
 export type Checks = readonly SignatureCheck[] | { readonly missing: Uint8Array } | null
-export type KeyOf = (by: Uint8Array) => Uint8Array | null
 
 /** The signatures of an entry that is open: its author's, of those who sign along, and the same of an entry it takes over. */
 function sealsOf(entry: LogEntry, seal: EntrySeal, ids: { readonly id: Uint8Array; readonly copy: Uint8Array }, keyOf: KeyOf): Checks {
@@ -94,10 +96,11 @@ export function outerChecks({ entry, id, copy }: OuterEntry, keyOf: KeyOf): Chec
 
 /** The signatures of `entries` that can be checked ahead, with whole keys that came along. */
 export function checksOf(logId: string, record: DomainRecord, entries: readonly Uint8Array[], keys: readonly WholeKey[]): SignatureCheck[] {
-  const keyOf = keysById(keys)
+  const keyOf = keysBeside(keys)
   return entries.flatMap(bytes => {
     try {
-      const checks = outerChecks(entryRow(logId, record, bytes).outer, keyOf)
+      const { outer } = entryRow(logId, record, bytes), checks = outerChecks(outer, keyOf)
+      AHEAD.set(bytes, outer)
       return checks === null || 'missing' in checks ? [] : checks
     } catch (err) { throwHostFault(err); return [] }
   })
@@ -105,17 +108,11 @@ export function checksOf(logId: string, record: DomainRecord, entries: readonly 
 
 /** The signatures of an entry as somebody gave it, wherever it belongs. None where a key is missing. */
 export function checksGiven({ entry: bytes, keys }: GivenEntry): SignatureCheck[] {
-  const entry = decodeAnyEntry(bytes), checks = outerChecks({ entry, ...entryIds(entry) }, keysById(keys))
+  const entry = decodeAnyEntry(bytes), checks = outerChecks({ entry, ...entryIds(entry) }, keysBeside(keys))
   return checks === null || 'missing' in checks ? [] : [...checks]
 }
 
 const hold = (checks: Checks): boolean => checks !== null && !('missing' in checks) && checks.every(signatureHolds)
-
-/** Whole keys by the ids that entries name them by. */
-export function keysById(keys: readonly WholeKey[]): KeyOf {
-  const byId = new Map(keys.map(key => [idOfKey(key) as string | null, key[1]]))
-  return by => byId.get(bytesToHex(by)) ?? null
-}
 
 /** Whether they hold with `keys`: each has to be the whole key of whom the entry names. */
 export const entryHolds = (outer: OuterEntry, keyOf: KeyOf): boolean => hold(outerChecks(outer, keyOf))
@@ -213,7 +210,6 @@ export function signersOf(entries: readonly Uint8Array[]): Uint8Array[] {
 
 /** Those keys, as far as they are here. */
 export const signerKeys = (entries: readonly Uint8Array[], keyOf: KeyOf): WholeKey[] => wholeKeys(signersOf(entries), keyOf)
-export const wholeKeys = (ids: readonly Uint8Array[], keyOf: KeyOf): WholeKey[] => ids.flatMap(id => { const key = keyOf(id); return key === null ? [] : [[KEY_SCHEME, key] as const] })
 
 /** Everybody who signed something in an entry that was read, its author first. */
 export const signersIn = ({ head, along, takes }: LogEntry): Uint8Array[] =>
@@ -231,19 +227,20 @@ export function shownOpenly(row: KeptEntry): { readonly entry: Uint8Array; reado
   return entry.head.at === null ? { entry: encodeEntry(entryFromPart(readContents(entry, row.contents!)!.parts.at(-1)!)) } : { entry: row.entry!, contents: row.contents! }
 }
 
-/** An entry with all that somebody without this log needs to read and check it: the whole keys of those who signed it, and what a private domain's copy has sealed. */
+/** An entry with all that somebody without this log needs to read and check it: whose keys it takes, and what a private domain's copy has sealed. */
 export interface WholeEntry extends AuthoredEntry { readonly contents?: Uint8Array }
 
-export const encodeWholeEntry = ({ entry, keys, contents }: WholeEntry): Uint8Array => encodeKernelCbor([entry, keys, contents ?? null])
+/** As content to show others. The keys go beside all of it (`putKeys`). */
+export const encodeWholeEntry = ({ entry, contents }: WholeEntry): Uint8Array => encodeKernelCbor([entry, contents ?? null])
 
-/** One of `domain` that was handed over whole, checked: null where it is none. */
-export async function decodeWholeEntry(whole: Uint8Array, logId: string, domain: string): Promise<WholeEntry | null> {
+/** One of `domain` that was handed over whole, checked with the keys beside it: null where it is none. */
+export async function decodeWholeEntry(whole: Uint8Array, logId: string, domain: string, keyOf: KeyOf): Promise<WholeEntry | null> {
   try {
-    const [bytes, keys, contents, ...more] = decodeKernelCbor(whole) as [Uint8Array, WholeKey[], Uint8Array | null, ...unknown[]]
-    const entry = decodeAnyEntry(bytes), outer = { entry, ...entryIds(entry) }, keyOf = keysById(keys), sealed = 'sealing' in entry
+    const [bytes, contents, ...more] = decodeKernelCbor(whole) as [Uint8Array, Uint8Array | null, ...unknown[]]
+    const entry = decodeAnyEntry(bytes), outer = { entry, ...entryIds(entry) }, sealed = 'sealing' in entry
     if (more.length > 0 || sealed !== (contents !== null) || entry.head.at === null || entry.head.domain !== domain || bytesToHex(entry.head.log) !== logId || !hold(outerChecks(outer, keyOf))) return null
     const opened = await openEntry(outer, async () => null, keyOf, contents)
-    return typeof opened === 'string' || 'missing' in opened ? null : { said: opened.entry, entry: bytes, keys, ...(contents === null ? {} : { contents }) }
+    return typeof opened === 'string' || 'missing' in opened ? null : { said: opened.entry, entry: bytes, keys: signerKeys([bytes], keyOf), ...(contents === null ? {} : { contents }) }
   } catch (err) { throwHostFault(err); return null }
 }
 
@@ -264,8 +261,8 @@ export interface EntryLogHost {
   record(domain: string): DomainRecord
   /** The whole key behind an author's id, or null where this device doesn't know it (yet). */
   readonly keyOf: KeyOf
-  /** A signature held with this whole key, which came beside what it signed. */
-  learn(key: Uint8Array): void
+  /** What these signed is held from now on, and their signatures held with the keys of `keyOf`. `there`: the service has it too. */
+  learn(ids: readonly Uint8Array[], keyOf: KeyOf, there: boolean): void
   /** The signing seed for one of this device's own keys. */
   seedOf(by: Uint8Array): Uint8Array | null
   /** The key of a group's epoch, or null where nobody gave it to this device yet. `ask`: also the service. */
@@ -431,11 +428,10 @@ export class EntryLogs {
     const record = this.#host.record(domain), keyOf = this.#keysOf(record, false), out: OpenedEntry[] = []
     for (const { row, entry } of this.#held.get(domain)?.values() ?? []) {
       if (entry === null || only?.has(entry.id) === false) continue
-      const { entry: sent, id } = entryRow(this.#host.logId, record, row.entry!).outer, key = this.#host.keyOf(sent.head.by)
-      if (key === null) continue
-      if (!('sealing' in sent)) { out.push({ entry: row.entry!, sealing: null, key }); continue }
+      const { entry: sent, id } = entryRow(this.#host.logId, record, row.entry!).outer
+      if (!('sealing' in sent)) { out.push({ entry: row.entry!, sealing: null }); continue }
       const secret = await keyOf(sent.sealing.epoch), contents = secret === null ? null : await openSealing(sent, id, secret), inside = contents === null ? null : readContents(sent, contents)
-      if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, ...inside, seal: sent.seal }), sealing: sealingDigest(sent.sealing), key })
+      if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, ...inside, seal: sent.seal }), sealing: sealingDigest(sent.sealing) })
     }
     return out
   }
@@ -458,7 +454,7 @@ export class EntryLogs {
    */
   async take(domain: string, given: readonly IncomingEntry[], source: EntrySource, options: TakeOptions = {}): Promise<TakenEntries> {
     const { keys = [] } = options, { logId } = this.#host, record = this.#host.record(domain), held = this.#of(domain), accepted: string[] = [], added: string[] = [], readable: LogEntry[] = []
-    const groupKey = this.#keysOf(record, source !== 'store'), beside = keysById(keys), keyOf = (by: Uint8Array) => this.#host.keyOf(by) ?? beside(by)
+    const groupKey = this.#keysOf(record, source !== 'store'), keyOf = keysBeside(keys, this.#host.keyOf)
     const coming: { readonly one: IncomingEntry; readonly row: StoredLogEntry; readonly outer: OuterEntry; readonly checks: Checks | 'stored' }[] = []
     let rejected = 0, broken = 0
     for (const one of given) {
@@ -481,7 +477,6 @@ export class EntryLogs {
           const keyMissing = checks !== null && 'missing' in checks
           if (!keyMissing && !hold(checks)) { refuse(); continue }
           if (keyMissing || this.#host.isFuture(domain, row.at)) { this.#wait({ ...row, ...unsent, unchecked: true }, source); continue }
-          if (keys.length > 0) for (const [, key] of signerKeys([one.entry!], by => this.#host.keyOf(by) === null ? beside(by) : null)) this.#host.learn(key)
         }
         const opened = await openEntry(outer, groupKey, keyOf, one.contents)
         if (typeof opened === 'string') { this.#host.unreadable(row, opened); broken++; refuse(); continue }
@@ -498,6 +493,7 @@ export class EntryLogs {
         // It may have come twice while it was opened
         if (held.has(copy)) continue
         const kept = { ...row, ...unsent, ...contents }
+        this.#host.learn([...signersOf([one.entry!]), ...entry === null ? [] : signersIn(entry)], keyOf, source === 'service' || (stored && one.unsent !== true))
         this.hold(domain, kept, entry)
         if (!('entry' in opened)) this.#unread.set(copy, { domain, missing: missingIn(opened) })
         if (one.unsent === true) this.#unsent.set(copy, kept)

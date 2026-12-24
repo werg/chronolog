@@ -38,7 +38,7 @@ const refBytes = (ref: string): Uint8Array => {
 function partsOf(genesis: Omit<DomainLogGenesis, 'logId'>): GenesisParts {
   const { proofs, helpers, ...signers } = genesis.signers
   const values: Record<typeof GENESIS_PARTS[number], unknown> = {
-    creator: genesis.creatorPublicKeyHex,
+    creator: genesis.creator,
     account: genesis.creatorAccountId ?? null,
     created: genesis.createdAtMs,
     rules: refBytes(genesis.authorityRules),
@@ -91,7 +91,7 @@ export function readGenesis(bytes: Uint8Array): DomainLogGenesis {
     record = {
       logId: bytesToHex(genesisId(genesis)),
       seed: bytesToHex(genesis.seed),
-      creatorPublicKeyHex: at('creator'),
+      creator: at('creator'),
       ...(account !== null ? { creatorAccountId: account } : {}),
       createdAtMs: at('created'),
       authorityRules: REF + at<string>('rules'),

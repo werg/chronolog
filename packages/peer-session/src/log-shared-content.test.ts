@@ -204,12 +204,12 @@ export default {
 describe('a run of a descriptor that names an image', () => {
   it('a device that votes opens the page with the requests and the bytes of one that does not', async () => {
     const { img, source } = await sharedImage()
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: source }), owner = createLogIdentity(), reader = createLogIdentity(), seen = traffic()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: source }), owner = createLogIdentity(), reader = createLogIdentity(), voter = createLogIdentity(), seen = traffic()
     const finality = { signers: { roles: ['owner'] }, slackMs: 600_000, intervalMs: 0 } as const
     const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['os'], finality }] })
     const { session, cas } = await device(host, genesis, owner, seen)
     await bindOs(session, cas, img.root)
-    expect((await session.submitAuthority(admitAs(reader.publicKeyHex, 'writer'))).ok).toBe(true)
+    for (const [who, role] of [[reader, 'writer'], [voter, 'owner']] as const) expect((await session.submitAuthority(admitAs(who.publicKeyHex, role))).ok).toBe(true)
     await session.syncWithHost()
     const open = async (who: LogPrincipalIdentity) => {
       const calls: { readonly name: string; readonly bytes: number }[] = []
@@ -234,7 +234,7 @@ describe('a run of a descriptor that names an image', () => {
       await opened.close()
       return { votes, names: calls.map(c => c.name).sort(), bytes: calls.reduce((n, c) => n + c.bytes, 0) }
     }
-    const without = await open(reader), votes = await open(owner)
+    const without = await open(reader), votes = await open(voter)
     expect([votes.votes > 0, without.votes]).toEqual([true, 0])
     expect(votes.names).toEqual(without.names)
     expect(Math.abs(votes.bytes - without.bytes)).toBeLessThan(without.bytes / 20)

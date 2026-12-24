@@ -82,6 +82,13 @@ export class ProtocolStepJournal {
     if (!await options.store.conditionalBatch({ key, expected: before }, [{ key, value: bytes }], { durability: 'strict' })) throw new Error('CONSENSUS_FENCED')
     return new ProtocolStepJournal(options.store, prefix, head, bytes, before !== null && await options.store.get(prefix + 'record:' + LOST) !== null)
   }
+  /** `open`, or a new journal where there is none. `known`: this key may have signed here before, so without its journal it is `lost`. */
+  static async openOrBegin(options: Omit<Parameters<typeof ProtocolStepJournal.open>[0], 'create'>, known = false): Promise<ProtocolStepJournal> {
+    try { return await ProtocolStepJournal.open(options) } catch (err) { if (!(err instanceof Error) || err.message !== 'CONSENSUS_SAFETY_STATE_MISSING') throw err }
+    const journal = await ProtocolStepJournal.open({ ...options, create: true })
+    if (known) await journal.lose()
+    return journal
+  }
   /** These go with the next write, whatever it is: what a step rests on is there as soon as the step is, and costs no write of its own. */
   stage(changes: readonly { readonly key: string; readonly value: unknown }[]): void {
     for (const { key, value } of changes) this.#staged.set(key, value)

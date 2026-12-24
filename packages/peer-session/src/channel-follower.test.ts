@@ -83,7 +83,7 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
     const m2 = createLogIdentity()
     const channelGenesis = await createLog(host, {
       creator: m1,
-      finality: { signers: { keys: [m1.publicKeyHex, m2.publicKeyHex] }, quorum: 2, slackMs: 5_000, intervalMs: 0 },
+      finality: { signers: { keys: [m1.id, m2.id] }, quorum: 2, slackMs: 5_000, intervalMs: 0 },
       domains: [{ domain: 'release', isDefaultDomain: true, topics: ['source', 'builders', 'packages', 'releases'] }],
     })
 

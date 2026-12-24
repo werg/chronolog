@@ -25,9 +25,10 @@ import {
   type SignersState,
   type SignersWord,
 } from '@chronolog/authority'
-import { bytesToHex, principalOf, hexToBytes, type StepName } from '@chronolog/canonical'
+import { bytesToHex, principalOf, hexToBytes, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
+import { workerOf } from './authority-members.js'
 import type { VerifierBinding } from './log-session-types.js'
 import { hasOrder, verifierBindingProblem, whoOrders } from './domain-records.js'
 import { settlementOf } from './log-anchors.js'
@@ -111,8 +112,8 @@ function firstClosers(finality: VerifierBinding, creator: string): SignerList | 
  * and with a service on the list the service could show it anything. Others come in by steps. The list counts for every domain, also one
  * with an order: whether a batch counts is for those who order, and what the state is after it for this list.
  */
-export function seedSigners(regs: AuthorityRegisters, genesis: { readonly creatorPublicKeyHex: string; readonly signers: GenesisSigners; readonly domains?: readonly { readonly domain: string; readonly finality: VerifierBinding }[] }): void {
-  const { devices, proofs, helpers, by, waitMs, need, roots, list } = genesis.signers, creator = principalOf(genesis.creatorPublicKeyHex)
+export function seedSigners(regs: AuthorityRegisters, genesis: { readonly creator: PrincipalId; readonly signers: GenesisSigners; readonly domains?: readonly { readonly domain: string; readonly finality: VerifierBinding }[] }): void {
+  const { devices, proofs, helpers, by, waitMs, need, roots, list } = genesis.signers, creator = genesis.creator
   const lists: [string, SignerList][] = [['roots', equals('roots', roots.keys, roots.quorum)]]
   const [first, ...rest] = genesis.domains ?? []
   for (const { domain, finality } of first === undefined ? [] : [first, ...rest]) {
@@ -130,7 +131,7 @@ export function applySigners(log: string, regs: AuthorityRegisters, id: string, 
   const orders = orderingIds(regs)
   const kindOf: KeyKind = (key, beside = []) => {
     const id = principalOf(key), account = regs.accounts.get(id)
-    return orders.has(id) ? 'orders' : !regs.devices.has(id) || regs.revoked.has(id) ? null : regs.keyringScopes.has(id) ? 'keyring'
+    return orders.has(id) ? 'orders' : !regs.devices.has(id) || regs.revoked.has(id) ? null : regs.keyringScopes.has(id) ? (regs.keyringOwners.get(id)?.hostHeld === false ? 'keyring' : 'held') : workerOf(regs, id) !== undefined ? null
       : account !== undefined && beside.some(other => regs.accounts.get(principalOf(other)) === account) ? 'again' : 'device'
   }
   const out = a.relation === 'signers_ask'

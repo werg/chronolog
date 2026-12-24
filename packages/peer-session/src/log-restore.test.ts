@@ -307,7 +307,7 @@ describe('restoring a log onto its service', () => {
     expect([its(fresh).at(-1)!.id, follows(its(fresh))]).toEqual([last, true])
   })
 
-  it('a signing device that lost its store signs nothing before it read its votes back', async () => {
+  it('a signing device that lost its store signs no more: what else it signed nobody can say', async () => {
     const service = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     const g = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
@@ -330,10 +330,9 @@ describe('restoring a log onto its service', () => {
     await again.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'two' })
     expect(await again.publishVotes()).toEqual([])
     await again.syncWithHost()
-    const mine = votesBy(again, 'feed', owner.publicKeyHex)
-    expect(mine.map(v => v.id).slice(0, -1)).toEqual(before.map(v => v.id))
-    expect(follows(mine)).toBe(true)
+    expect(votesBy(again, 'feed', owner.publicKeyHex).map(v => v.id)).toEqual(before.map(v => v.id))
     expect(again.finality('feed').forks).toEqual([])
+    expect(again.votingError).toMatch(/^CONSENSUS_JOURNAL_BEHIND/)
   })
 
   it('a fresh reader can execute a restored binding using only the replacement service', async () => {

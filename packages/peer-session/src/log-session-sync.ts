@@ -3,8 +3,8 @@ import { isReadRefused } from './datalog-authority.js'
 import type { LogStanding } from './authority-standing.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogEntry } from '@chronolog/kernel'
-import { signerKeys, type EntryLogs, type KeyOf, type TakenEntries } from './entry-log.js'
-import type { WholeKey } from './log-keys.js'
+import { signerKeys, type EntryLogs, type TakenEntries } from './entry-log.js'
+import type { KeyOf, WholeKey } from './log-keys.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { BootResponse, DomainRecord, GivenEntry, SubmitEntryResult, SessionSyncResult, PendingOutboxItem, PutContentRequest } from './log-session-types.js'
@@ -72,6 +72,7 @@ export interface LogSessionSyncAccess {
   readonly outside: LogStanding | null
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
+  mayWriteIn(domain?: string): boolean
   rewrappedTotal: number
   rebuildDomainEngine(domain: string): Promise<void>
 }
@@ -205,7 +206,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
                 authorityRefreshed = true
                 await session.refreshAuthority()
               }
-              if (session.outside?.removed === true || session.authorityView !== null && !session.authorityAllowsMe('write')) {
+              if (session.outside?.removed === true || session.authorityView !== null && !session.mayWriteIn(domain)) {
                 for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {
                 for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${domainLabel(spec)}@${epoch}` })

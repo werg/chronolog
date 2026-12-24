@@ -156,7 +156,7 @@ describe('finality certificates (chronolog-finality-certificate/v3)', () => {
   }, 120_000)
 
   it('binds what a role holder weighs, and decides by it', async () => {
-    const service = createLogIdentity().publicKeyHex, policy = sharedPolicy(service, { slackMs: SLACK, intervalMs: 0 })
+    const service = createLogIdentity().id, policy = sharedPolicy(service, { slackMs: SLACK, intervalMs: 0 })
     const { genesis, replica, written } = await finalLog(policy)
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const { notes: { certificate: c } } = await certify(genesis, replica, cas)
