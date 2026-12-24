@@ -616,6 +616,7 @@ enters it in the authority first.
 | `signers_ask` | `changes`, `step` { `number`, `hash` } |
 | `signers_say` | `ask`, `word`, `step` |
 | `refresh` | `people` |
+| `present` | `from`, `came`, `gone` (two sets of key ids) |
 | `seat_secret` | `changing`, `lasting?` |
 | `new_seat` | `who` |
 | `withdraw`, `hide` | `domain`, `entries`; `hide` also `height` |

@@ -461,6 +461,7 @@ goes through every row with an act of each kind.
 | `remove_person` | waits if | the person has a say over the rules, or would have one as anybody signed in; otherwise a ledger's entries go by the ledger's own list of devices |
 | `revoke_keyring` | waits if | one alone takes back a keyring of another governor, or one that is nobody's and has a say itself; its own person or the governors' quorum does it at once; otherwise nobody loses a way back to a say over the rules |
 | `recover` | at once | carries out the guardians, whom the log named, give back what the lost device held |
+| `present` | at once | carries out the way the finality names: whoever may vote does while they are there |
 | `redeem` | at once | carries out the invitation, which waited if it had to |
 | `propose` | at once | carries out nothing by itself: what it proposes has rows of its own |
 | `endorse` | at once | carries out nothing by itself: what was proposed has rows of its own |

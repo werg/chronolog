@@ -310,13 +310,27 @@ goes on from there, then votes again. Where the policy reckons with nobody who l
 
 ### Members who validate while present
 
-`presentSegments` (`member-presence.ts`) says who signs in each period, from the authority's final
-entries alone. Each member present signs one list a period of everybody who answered it. Whoever is
-on more lists than may lie is present in the next one, so the liars alone bring nobody in and keep
-nobody out. How many may lie (`L`) is a share of all enrolled, since those who lie may always be
-awake. More than `3 L` must be present; if fewer would be, those of the period before go on. A
-segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than
-`(n + L) / 2` of them. **Not wired yet:** no policy names it, and nobody signs such lists.
+With `signers: { keys, present: { oneLiarIn } }` whoever holds `anchor` on the page votes while they are there, one key a person
+(`member-presence.ts`). `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
+with the same number: it settles who is there, by its own votes, for every domain of the log that goes by it. No service has a part in it.
+
+Who votes stays the same for a period of an hour and is fixed five minutes before it begins.
+
+1. **The call,** a minute before that. Whoever is there closes the authority's votes through this time, as a voter does anyway. One who may vote and
+   doesn't yet gives this one vote and no other. That is all that anybody does to be there, and nobody can do it for somebody else.
+2. **The entry.** From ten seconds after the call on one of those who vote now writes `present`: from when, who comes and who goes. The first in turn does it, and the
+   next one five seconds later if no right one has come; each period another one begins. Where nobody comes or goes nothing is written.
+3. **The voters judge it.** They list it only if they heard everybody who comes, and if nobody is left out whom they heard more than two seconds before its date.
+   So as long as no more lie than reckoned with, nobody who was there is kept out, and nobody who wasn't is brought in. An entry that isn't right falls away
+   like any other that voters didn't list. It gets in nobody's way: the last one dated in time counts.
+
+How many may lie (`L`) is one in `oneLiarIn` of all enrolled, and at least one from four on, since those who lie may always be awake. More than `3 L` must be there;
+if fewer would be, those of the period before go on, as they do when no entry becomes final. So the smaller part of a split network never goes on by itself with a few.
+A segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than `(n + L) / 2` of them.
+Whoever loses `anchor` stops counting at once, but still weighs in what a decision takes until the period ends.
+
+Somebody who comes in the middle of a period reads, writes and pays as always, and votes from the next one on. Somebody who leaves without a word is waited for until
+the period ends. Everybody enrolled who is there gives one vote an hour even if nothing else happens, and that vote reaches everybody.
 
 ### Histories by topic
 

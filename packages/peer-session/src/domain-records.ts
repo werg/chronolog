@@ -90,7 +90,7 @@ export function verifierBindingProblem(binding: unknown): string | null {
   if (isSequencePolicy(policy)) return sequencePolicyProblem(policy)
   if (policy !== 'none') {
     if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'slackMs', 'intervalMs', 'roundMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])) return 'malformed policy'
-    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'roleWeight', 'keys'])) return 'malformed policy signers'
+    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'roleWeight', 'keys', 'present'])) return 'malformed policy signers'
   }
   return settlementPolicyProblem(policy as SettlementPolicy)
 }
@@ -224,6 +224,8 @@ export function genesisRecordsProblem(genesis: {
     const r = record as DomainRecord
     const binding = genesisBindingProblem(r.finality, r.uses)
     if (binding !== null) return binding
+    const present = resolveSettlement(r.finality.policy)?.oneLiarIn ?? null
+    if (present !== null && resolveSettlement((genesis.authorityFinality as VerifierBinding).policy)?.oneLiarIn !== present) return `DOMAIN_FINALITY_INVALID: ${r.domain}: members vote while they are there only where they do so in ${authorityDomain} too`
     if (names.has(r.domain)) return `DOMAIN_RECORD_INVALID: domain ${r.domain} is named twice or is reserved`
     names.add(r.domain)
     if (r.isDefaultDomain === true) {

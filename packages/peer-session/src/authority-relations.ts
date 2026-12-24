@@ -35,6 +35,8 @@ const MAX_VIEW_SIGNERS = 128
 export const MAX_WITHDRAW_FACTS = 256
 /** Seats one `refresh` writes anew, and capabilities one audience asks for together. */
 export const MAX_REFRESH = 256
+/** How many can come, and how many go, in one `present`. */
+const MAX_PRESENT = 4_096
 const MAX_AUDIENCE_CAPS = 8
 /** Principals one `revoke_keyring` keeps at most. */
 export const MAX_KEYRING_KEEPS = 4096
@@ -166,7 +168,8 @@ const time = count()
 const wrapKey = bytes(1184)
 /** What one binding names. */
 const topics = must('topics', set(matching(isBindName), MAX_BIND_TOPICS, 1))
-const inCircle = set<PrincipalId>({ write: key.write, read: key.read as Kind<PrincipalId>['read'] }, CIRCLE_MAX_MEMBERS)
+const member: Kind<PrincipalId> = { write: key.write, read: key.read as Kind<PrincipalId>['read'] }
+const inCircle = set(member, CIRCLE_MAX_MEMBERS)
 const names: Kind<Readonly<Record<string, string>>> = of(isStringRecord)
 /** The page a key is for, by its address: at most 255 bytes, and compared byte by byte. */
 const page = matching(v => { const length = utf8(v).length; return length > 0 && length <= 255 })
@@ -289,6 +292,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   signers_ask: record({ changes: must('changes', of(areSignerChanges)), step: must('step', step) }),
   signers_say: record({ ask: must('ask', hash), word: must('word', of(isSignersWord)), step: must('step', step) }),
   refresh: record({ people: must('people', set(subject(isSomebody), MAX_REFRESH)) }),
+  present: record({ from: must('from', time), came: must('came', set(member, MAX_PRESENT)), gone: must('gone', set(member, MAX_PRESENT)) }),
   seat_secret: record({ changingHex: must('changing', hash), lastingHex: orNull('lasting', hash) }),
   new_seat: record({ person: must('who', subject(isSomebody)) }),
   withdraw: record({ domain: must('domain', domainOf), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)) }),
