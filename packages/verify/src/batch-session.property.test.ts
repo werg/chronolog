@@ -328,7 +328,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
 
   it('asks a program that it brings along only where the author agreed to the command', async () => {
     // The program of the tests, but one that wants to have its commands approved
-    const load = BatchModules.prototype.load, spy = vi.spyOn(BatchModules.prototype, 'load').mockImplementation(async function (this: BatchModules, ...args) {
+    const load = Reflect.get(BatchModules.prototype, 'load') as BatchModules['load'], spy = vi.spyOn(BatchModules.prototype, 'load').mockImplementation(async function (this: BatchModules, ...args) {
       const program = await load.apply(this, args)
       if (program !== null) Object.assign(program, { about: { ...program.about, approves: true } })
       return program
@@ -340,7 +340,8 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
       return a.authorCommand({ domain: DOMAIN, topic: (await a.boundOf(DOMAIN, 't0', input))!.topics[0]!.name, command: 'entry', input, approved })
     }
     await expect(ask(false)).rejects.toThrow('ENTRY_NEEDS_APPROVAL:')
-    expect((await ask(true)).foldedFact).toMatchObject({ status: 'rejected', reason: 'no_answer' })
+    await ask(true)
+    expect(a.provisionalCommands(DOMAIN).map(c => c.parts[0]!.reason)).toEqual(['no_answer'])
     const cold = await coldCopy(a, open)
     expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
     for (const s of [a, cold]) await s.close()

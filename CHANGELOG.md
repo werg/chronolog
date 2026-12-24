@@ -6,6 +6,32 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+### What an app has to change
+
+A log of an earlier version isn't opened. Make it anew. Each line: what is gone, and what does it now.
+
+| Before | Now |
+| --- | --- |
+| A key's hex as the name of a person or device; `signalKeyId`, `keyFingerprint`, `signalRecipientDigest` | The key's id: `identity.id`, or `principalOf(key)` from `@chronolog/canonical`. Whole keys stay in a genesis, in policies and in an `invite` |
+| `LogApplicationSession.removeMember` | `removeDevice`, or `removePerson` for all that a person has. Both take `views` as before, and `proofs` |
+| `LogApplicationSession.approveRecovery` | `LogEntrance.approveRecovery`: a helper need not be on the log |
+| `getGroupEpochInfo`, and opening a session to join a private page | `LogEntrance`: a new device joins first and then reads. `standing` says what the log holds of a key |
+| `status.authorityCheckpointWarnings`, `onAuthorityCheckpointChecked` | `LogSession.wrongRoots` and `onWrongRoot`: each state that signers of roots said wrongly, of any domain |
+| `createLiveView({ persistKey, profileId, storage })`, `createIndexedDbSnapshotStorage` | `createLiveView({ pictures: openPictures({ profileId, logId, account }) })` |
+| `LogService({ autoAnchor })`, `anchor`, `nextAnchorAt`, `info().anchorKeyHex` | `autoVote`, `vote`, `nextVoteAt`, `info().voterKeyHex` |
+| `LogService({ casStore, sweepContent })`, `createObjectLogStore`, `sweepUnretainedRoots`, `retainRoot` | One `store`. Content goes with the last entry that names it |
+| `LogService.submitAuthorityFact`, `getEntriesByFactIds`, `anchorsAfter`, `putAnchors` | `submitAuthorityEntry`, `entriesNamed`; votes are entries, given by `submitEntries` and `pullAfter` |
+| `signAnchorStatement`, `signCheckpointClaim`, `publishCheckpointClaim` | `LogSession.giveVote`, `signCheckpoint`, `publishCheckpoint`: a checkpoint is a vote for a root |
+| `ingestPeerFacts`, `ingestPeerEnvelopes`, `ingestPeerAnchors`, `peerFacts` | `ingestPeerEntries`, `ingestPeerVotes`, `peerEntries` |
+| `reconcileWithHost` | Nothing to call: a sync does it. `status.hostRestored` and `status.onlyHere` tell |
+| Exports with `evidence: 'proof'`, `attestPageSequence`, `decodePageObservationPacket`, `verifyPageObservation` and the page proofs | `share` with `evidence: 'replay'`, or the path of a value to the signed root (`checkPath`) |
+| `registerSubscription`, `subscribeNotices`, `subscribeToForeignExport` and the bad-notice calls | `watchSignals` tells of news, `importExportedView` and `followDelegation` move an import on |
+| `STANDARD_MODULE_SOURCES`, `supersededStandardModule`, `EFFECTS_PROGRAM_SOURCE` | `seedStandardModules(cas, names)`, `standardProgramStanding` |
+| `sequence-verifier.wasm`, `SEQUENCE_VERIFIER_SHA256` | `receipt-verifier.wasm`, for process proofs alone |
+| `WasiProcessDescriptor`, `putWasiProcessDescriptor` and the one-shot process of version 1 | `wasi-proc-v3` |
+| `judges` in a batch program's `needs` and `more` | `asks`, and `modules` for programs it brings along |
+| `create`, `owner` and `store` of a committee's member, `ProtocolStepJournal.open({ fromLog })` | One journal for the key, opened by the session. `create: true` only for a key that never signed in the log |
+
 ### Outer shell
 
 - **Breaking: every one-shot run takes programs that throw and catch.** The descriptor field `exceptions` and `WASI_PROC_V3_EXCEPTIONS_V1` are gone, and the format is `chronolog-wasi-process-descriptor/v4`: a program with exceptions, refused without the field until now, runs, so results of older versions are not found again and descriptors of the older format are refused. A program without exceptions runs as before, with the same fuel. Its proof makes the same statement. A program that throws or catches can be proven too: the statement names the plain module the runtime runs in its place, which a checker makes from the program's bytes again, with the lowering the certificate names (`chronolog-wasm-exception-lowering/v1`). `WasiProcV3Lowering` has no `none` any more, so an image makes its pinned builds again.

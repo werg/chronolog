@@ -84,9 +84,7 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
 - **Duplicates before signatures.** `LogSignals` decodes a frame and drops its own echo, a replay,
   an expired frame and one for another device before checking its signature, and remembers a frame
   as seen only after the signature holds (a forged copy cannot shadow the genuine frame).
-  `ingestPeerFacts`, entries from the service and `ingestPeerEnvelopes` skip the check for a fact
-  already held (its id hashes the fact with its signature); `AnchorBook.add` answers `known` for a
-  byte-identical copy and verifies before anything changes.
+  Entries from a service or a peer skip the check where the same copy is already held.
 - **The own store is not verified again.** The store holds only what the device verified before
   writing it. On `LogSession.open` and `syncFromStore` the integrity check is structural: entries
   are well formed and their bodies hash to their ids, a fact record's `computeFactId` equals its

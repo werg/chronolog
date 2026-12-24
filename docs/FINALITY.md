@@ -1017,8 +1017,8 @@ was never folded), and a live view takes a revision with new evidence as new, at
 A trusting reader and a replica of the whole history count the same final facts.
 
 A session opens without a service: `LogSession.open({ genesis, identity, store, … })` takes the
-genesis directly (`buildLogGenesis` makes one), and `host` is optional. Facts and votes come from `ingestPeerFacts`,
-`ingestPeerEnvelopes` and `ingestPeerVotes`, which is what the peer fabric calls.
+genesis directly (`buildLogGenesis` makes one), and `host` is optional. Entries and votes come from `ingestPeerEntries`
+and `ingestPeerVotes`, which is what the peer fabric calls.
 
 ## Observation coverage and votes
 
