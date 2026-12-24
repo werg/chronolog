@@ -216,7 +216,7 @@ it('a member that names junk in its batch gets no more of it in than one sender 
   // Payments go by an authority that is final around their time
   clock.ahead += 200
   for (const s of [judge, other]) await s.syncWithHost()
-  const side = judge.sequenceHost(DOMAIN), batch = other.sequenceHost(DOMAIN).propose(side.chain())
+  const side = await judge.sequenceHost(DOMAIN), batch = (await other.sequenceHost(DOMAIN)).propose(side.chain())
   if (batch === null || batch === 'app-state') throw new Error('no batch')
   const naming = (some: readonly string[], by: string) => side.validate({ ...batch, ids: some }, side.chain(), false, by)
   expect(naming(ids, orderingKeyOf(members[1]!).publicKeyHex)).toBe('wait')
