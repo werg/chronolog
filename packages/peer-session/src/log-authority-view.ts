@@ -72,11 +72,12 @@ const PROGRAM_ACTIONS: Readonly<Record<string, string>> = { read: 'read', write:
  * A member's program words (`LOG_CAPABILITIES`): its capabilities on the page as actions, the words
  * they grant (`logCapabilitiesOf`), and `agent` for a device signed in as an agent account (`agent:…`,
  * issued by a trusted issuer): programs keep people's decisions from agents (`ctx.can('agent')`).
- * The capabilities the log declares follow under their own names.
+ * `confirmed` stands for a key of which more than a sign-in says whose it is. The capabilities the log declares follow under their own names.
  */
-function wordsOf(caps: readonly string[], account: string | undefined, declared: AuthorityRegisters['capabilities']): string[] {
+function wordsOf(caps: readonly string[], account: string | undefined, declared: AuthorityRegisters['capabilities'], confirmed: boolean): string[] {
   const words = logCapabilitiesOf(caps.flatMap(c => (PROGRAM_ACTIONS[c] !== undefined ? [PROGRAM_ACTIONS[c]] : [])))
   if (words.length > 0 && /^agent:./u.test(account ?? '')) words.push('agent')
+  if (words.length > 0 && confirmed) words.push('confirmed')
   return [...words, ...caps.filter(c => declared.has(c))]
 }
 
@@ -555,7 +556,7 @@ export class LogAuthorityView {
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const subject = deviceSubjectOf(p)
-      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities)
+      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities, at.state.withheld(subject) === null)
       if (caps.includes('read')) caps.push(...(circlesOf.get(subject.slice(4)) ?? []))
       if (caps.length > 0) table[p] = caps
     }
@@ -575,7 +576,7 @@ export class LogAuthorityView {
     const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, entry, topic, timeMs)
     if (standing === undefined) return undefined
     const { joins, ...guest } = standing
-    return joins === undefined ? { ...guest, limits: guestLimitsOf(at.registers, domain) } : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
+    return joins === undefined ? { ...guest, limits: guestLimitsOf(at.registers, domain) } : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities, false) } }
   }
 
   /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its entry carries). */

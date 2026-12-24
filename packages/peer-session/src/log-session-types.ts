@@ -320,7 +320,7 @@ export interface BootResponse {
    * carries of them (an answer cut short on its way is not taken for the page), and whether more
    * follow `cursors` and `voteCursors`.
    */
-  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly votes: number; readonly more: boolean }>>
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly votes: number; readonly more: boolean; readonly since?: number }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
@@ -349,6 +349,8 @@ export interface BootResponse {
    * A hint, never a grant: what programs may use is what their bindings say.
    */
   readonly prefetch?: readonly string[]
+  /** Domains that this copy has from a signed state on (`CopiesCompared.since`), with no such state here that a new device could start from: who signs states makes the next at once. */
+  readonly startless?: readonly string[]
   /** The service has public content that belongs to no log, and gives it to whoever asks without naming one (`getContent`). */
   readonly givesContent?: true
   /** As in `PullAfterResponse`. */
@@ -457,12 +459,19 @@ export interface CopiesCompared {
   readonly next: string
   /** Content that the log names and that isn't there, some of it where that is much (`MAX_LACKS_NAMED`). */
   readonly lacks: readonly string[]
+  /**
+   * The domains that aren't there from their beginning, since whoever gave the log there started from a signed state: what is
+   * dated later than this is there, and the state stands for the rest. All of the authority is there always.
+   */
+  readonly since?: Readonly<Record<string, number>>
 }
 
 /** What a `give_copy` request says of the page beside it: its domain, and what ends with it. `domain`: the giver has no more entries of it; `log`: it has given all. */
 export interface CopyStep {
   readonly domain: string
   readonly end: 'page' | 'domain' | 'log'
+  /** With the end of a domain: now all is there that is dated later than this (`CopiesCompared.since`), or simply all (-1). */
+  readonly since?: number
 }
 
 /** Some of what one copy of a log has of a domain, for another (`LogService.giveCopy`). */
@@ -884,6 +893,12 @@ export interface LogSessionOptions {
    * one it is otherwise read from the service's boot answer.
    */
   readonly genesis?: DomainLogGenesis
+  /**
+   * The first entries of a log that this device made itself (`buildLogGenesis`), with nobody asked. It works on it at once. The first
+   * time its host answers and doesn't have the log, the session opens it there with these and hands over what was written since. A
+   * session over a store that has the log already pays no attention to them.
+   */
+  readonly begins?: readonly GivenEntry[]
   readonly domains: readonly DomainRecord[]
   readonly programs?: readonly DomainProgram[]
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
@@ -1171,6 +1186,8 @@ export interface PullAfterResponse {
   readonly nextBoxes?: string
   /** Where the service has the log back from a device, and signs nothing in it (`StoredLogMeta.restored`): the name of its store. */
   readonly restored?: string
+  /** For whoever comes with no cursor of this store: `CopiesCompared.since` of this domain. */
+  readonly since?: number
 }
 
 /** A domain's finality as this replica sees it (`LogSession.finality`). */

@@ -42,6 +42,15 @@ export async function showPlace(there: ShowRowsAccess, { vote, registers, throug
   return { says: seat.says, shown: await show(there, { votes: { vote, opens: [] }, registers }, source, from, [...seat.rows, ...barred.map(id => ({ path: removedPath(id), taker: null }))]) }
 }
 
+/**
+ * The same for a device that took this log over by its person's sign-in alone. No log goes by that step, so with this it asks there to be let in, in the place of its
+ * person's lost devices (`JoinRequest.signIn`). It is shown the whole way: `signed` is this device's own word.
+ */
+export async function showSignIn(there: ShowRowsAccess, signed: SignedAuthority, source: string, audiences: readonly string[], device: PrincipalId): Promise<SaidWithRows | null> {
+  const seat = ownSeat(source, audiences, there.treeOf(signed.registers), device, signed.throughMs), vote = signed.votes.find(v => bytesToHex(v.head.by) === device)
+  return seat === null || vote === undefined ? null : { says: seat.says, shown: await show(there, { votes: { vote, opens: [] }, registers: signed.registers }, source, NO_STEP, seat.rows) }
+}
+
 /** The names under which a log goes by the authority of `log`. */
 export const namesOf = (here: AuthorityRegisters, log: string): readonly string[] =>
   [...here.sources].filter(([, { record }]) => logOf(record) === `${log}/${AUTHORITY_DOMAIN}`).map(([name]) => name).sort()

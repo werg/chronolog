@@ -275,6 +275,7 @@ describe('the only device is lost', () => {
     const N = await p.signIn()
     await p.settle(A, N)
     const asked = await A.changeSigners([{ remove: [p.laptop.id] }, { admit: N.id, lists: { roots: 1, closings: 1, list: 1 } }], { with: [p.passkey] })
+    await N.sync()
     expect([asked.step, N.signersWaiting().length]).toEqual([null, 1])
     expect(N.signersWaiting()[0]!.changes.some(c => 'goesOn' in c)).toBe(false)
     await p.host.vote()

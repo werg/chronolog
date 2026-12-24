@@ -88,7 +88,7 @@ export interface SeatSide {
   readonly state: Pick<AuthorityFacts, 'accountOf' | 'devicesOf' | 'isRevoked' | 'isBanned'>
   /** Whether a key belongs to the page: it joined, or a list names it. */
   readonly knows: (device: string) => boolean
-  /** Whether a key is here on a sign-in's word alone. Its seat says so. */
+  /** Whether nothing but a host's word stands behind a key. Its seat says so. */
   readonly onSignIn: (device: string) => boolean
 }
 

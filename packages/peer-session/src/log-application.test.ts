@@ -1540,7 +1540,7 @@ describe('keyrings', () => {
     a.session.setGroupKey(group, key)
     await a.sync()
     // As session/log-home.mjs enrolls it: an owner on an approval-required Home
-    await a.enrollKeyring(k, { scope: 'recovery', role: 'owner' })
+    await a.enrollKeyring(k, { scope: 'recovery', role: 'owner', hostHeld: false })
     expect(a.keyrings({ scope: 'recovery' })).toMatchObject([{ principalHex: k.id, role: 'owner' }])
     await a.setAdmissionMode('approval')
     await a.setApprovalScope('every')
@@ -1705,7 +1705,7 @@ describe('enrolling a keyring again', () => {
 
     // A keyring may be enrolled with another role, an owner's included (the owner enrolls it)
     const k4 = createLogIdentity(seeds(16))
-    expect((await a.enrollKeyring(k4, { scope: 'recovery', role: 'owner' })).created).toBe(true)
+    expect((await a.enrollKeyring(k4, { scope: 'recovery', role: 'owner', hostHeld: false })).created).toBe(true)
     expect(a.members().find(m => m.principalHex === k4.id)).toMatchObject({ role: 'owner', keyringScope: 'recovery' })
     // Its scope is write-once: enrolling it for another is refused, and so is a plain member's key
     await expect(a.enrollKeyring(k4, { scope: 'account' })).rejects.toMatchObject({ code: 'KEYRING_SCOPE_CONFLICT' })
@@ -2146,13 +2146,17 @@ describe('approval mode and the owner account', () => {
     await bh.sync()
     expect(bh.isMember()).toBe(false)
 
-    // An account the log names joins on its attestation alone: an owner who lost every device
-    // signs in on a new one and is back, with no admitter left to approve it
+    // An account the log names joins on its attestation alone, with no admitter left to approve it. It
+    // reads and writes; what else its person may do waits for one of their other keys
     const laptop = createLogIdentity()
     const bl = await open(laptop)
     await bl.join(attested(laptop, 'acct:owner'))
-    expect(bl.isAdministrator()).toBe(true)
+    expect([bl.isWriter(), bl.isAdministrator()]).toEqual([true, false])
+    await expect.poll(() => bl.status.confirm).toEqual({ by: ['device', 'days'] })
     await a.sync()
+    await a.confirmDevice(laptop.id)
+    await bl.sync()
+    expect([bl.isAdministrator(), bl.status.confirm]).toEqual([true, null])
     expect(a.joinRequests()).toEqual([])
     await bl.close()
 
@@ -2198,6 +2202,7 @@ describe('approval mode and the owner account', () => {
     await bs.grant({ subject: 'acct:acct:owner', role: 'owner' })
     await a.sync()
     expect(a.isAdministrator()).toBe(true)
+    await a.confirmDevice(phone.id)
     await bp.sync()
     expect(bp.isAdministrator()).toBe(true)
     // A writer can change neither
@@ -2221,6 +2226,9 @@ describe('approval mode and the owner account', () => {
     const agent = createLogIdentity()
     const b = await open(agent)
     await b.join({ accountId: 'agent:helper', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: agent.publicKeyHex, accountId: 'agent:helper', issuedAtMs: Date.now() }) })
+    await a.sync()
+    await a.confirmDevice(agent.id)
+    await b.sync()
     expect(b.can('admit')).toBe(true)
     await b.setAdmissionMode('approval')
     await expect(b.setAdmissionMode('attested')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')

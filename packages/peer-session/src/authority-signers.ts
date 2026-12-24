@@ -12,6 +12,7 @@ import {
   MAX_SIGNERS,
   NO_END,
   saySigners,
+  type Vouched,
   signerList,
   signersProblem,
   USUAL_LIST,
@@ -138,8 +139,8 @@ export function seedSigners(regs: AuthorityRegisters, genesis: FirstOfLog): void
 /** What the genesis says of all that in one hash (its part `start`), so somebody elsewhere who is shown a list needs nothing else of it. */
 export const startHash = (genesis: FirstOfLog): string => { const { now, lists } = firstOf(genesis); return firstListsHash(listHashes(now, lists)) }
 
-/** `author` (a key's id) asks or answers in the fact `id`, on the caller's own copy of the registers. */
-export function applySigners(log: string, regs: AuthorityRegisters, id: string, author: string, a: SignersAssertion, at: number): SignersOutcome | SignersRefusal {
+/** `author` (a key's id) asks or answers in the fact `id`, on the caller's own copy of the registers. `vouched`, `older`: `askSigners`; `confirms`: `saySigners`. */
+export function applySigners(log: string, regs: AuthorityRegisters, id: string, author: string, a: SignersAssertion, at: number, vouched: Vouched | null = null, older?: ReadonlySet<string>, confirms?: boolean): SignersOutcome | SignersRefusal {
   const state: SignersState = { signers: regs.signers, lists: regs.signerLists, steps: regs.signerSteps, asks: regs.signersAsks, before: regs.signersBefore }
   const orders = orderingIds(regs)
   const kindOf: KeyKind = (key, beside = []) => {
@@ -148,8 +149,8 @@ export function applySigners(log: string, regs: AuthorityRegisters, id: string, 
       : account !== undefined && beside.some(other => regs.accounts.get(principalOf(other)) === account) ? 'again' : 'device'
   }
   const out = a.relation === 'signers_ask'
-    ? askSigners(log, state, id, author, a.changes, a.step, at, kindOf)
-    : saySigners(log, state, a.ask, id, author, a.word, a.step, at, kindOf)
+    ? askSigners(log, state, id, author, a.changes, a.step, at, kindOf, vouched, older)
+    : saySigners(log, state, a.ask, id, author, a.word, a.step, at, kindOf, vouched, confirms)
   regs.signers = state.signers
   return out
 }

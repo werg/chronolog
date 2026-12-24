@@ -375,7 +375,8 @@ describe('restoring a log onto its service', () => {
 
       const replacement = new LogService({ origins: [HERE], identity: sequencer, now })
       host.use(replacement)
-      expect((await app.restoreHost()).restored).toBe(true)
+      await app.addHost()
+      expect(app.status.hostMissing).toBe(false)
       const content = await replacement.getContent(g.logId, [module, dep, config, leaf, initial, unrelated, withdrawn])
       expect(content.absent).toEqual([unrelated, withdrawn])
       const fresh = await open(createLogIdentity())
@@ -459,7 +460,8 @@ describe('restoring a log onto its service', () => {
     host.use(new LogService({ origins: [HERE], identity: sequencer, store: new MemoryBytesStore(), now }))
     await app.sync()
     expect(app.status.hostMissing).toBe(true)
-    expect((await app.restoreHost()).restored).toBe(true)
+    await app.addHost()
+    expect(app.status.hostMissing).toBe(false)
     expect(app.status).toMatchObject({ syncError: null, hostMissing: false })
     // The writer goes on where it was
     await writer.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'two' } })

@@ -154,7 +154,7 @@ export type LogOwnerAccess = 'read' | 'write' | 'admin'
 const asksSomebody = (arg: unknown): boolean => typeof ((arg as { readonly approved?: unknown } | null | undefined)?.approved ?? undefined) === 'object'
 const approverPort = () => import(/*! @chronolog-lazy */ './approver-port.js')
 
-const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signersWaiting',
+const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signersWaiting', 'takenOver',
   'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'circles', 'openSealed', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
@@ -567,6 +567,12 @@ export function serveLogApplication(
     approvalObject: (what: ApprovalObject) => session.approvalObject(what),
     whoSigns: () => ({ ...session.whoSigns(), creator: session.genesis.creator }),
     signersWaiting: () => session.signersWaiting(),
+    takenOver: () => session.takenOver(),
+    compareDevice: (principalHex: string) => session.compareDevice(principalHex),
+    deviceDiffers: (principalHex: string) => session.deviceDiffers(principalHex),
+    takeBack: () => session.takeBack(),
+    confirmDevice: (principalHex?: string, { approved, lost }: ApprovedBy & { readonly lost?: readonly string[] } = {}) =>
+      session.confirmDevice(principalHex, { ...(approved === undefined ? {} : { with: approved }), ...(lost === undefined ? {} : { lost }) }),
     changeSigners: (changes: readonly SignerChange[], how: SignersBy & { readonly insteadOf?: StepName } = {}) =>
       session.changeSigners(changes, { with: signersOf(session, how), ...(how.insteadOf === undefined ? {} : { insteadOf: how.insteadOf }) }),
     answerSigners: (ask: string, how: SignersBy & { readonly no?: boolean } = {}) => session.answerSigners(ask, { with: signersOf(session, how), ...(how.no === undefined ? {} : { no: how.no }) }),
@@ -814,6 +820,14 @@ export interface RemoteLogApplication {
   /** Who signs for the log (`LogApplicationSession.whoSigns`), and who began it: an approval window has a key for each (`ApprovalWindow.key`). */
   whoSigns(): Promise<WhoSigns & { readonly creator: PrincipalId }>
   signersWaiting(): Promise<readonly SignersWaiting[]>
+  /** `LogApplicationSession.compareDevice`, `deviceDiffers` and `deviceNumbers`: the number that two devices show. */
+  compareDevice(principalHex: string): Promise<string>
+  deviceDiffers(principalHex: string): Promise<void>
+  deviceNumbers(options?: { readonly signal?: AbortSignal }): ReturnType<LogApplicationSession['deviceNumbers']>
+  takenOver(): Promise<ReturnType<LogApplicationSession['takenOver']>>
+  takeBack(): Promise<void>
+  /** `LogApplicationSession.confirmDevice`, with the passkey that `approved` stands for. */
+  confirmDevice(principalHex?: string, how?: ApprovedBy & { readonly lost?: readonly string[] }): ReturnType<LogApplicationSession['confirmDevice']>
   /** `LogApplicationSession.changeSigners` with the session's device, `approved`, or both: the device first. */
   changeSigners(changes: readonly SignerChange[], how?: SignersBy & { readonly insteadOf?: StepName }): Promise<SignersAnswer>
   answerSigners(ask: string, how?: SignersBy & { readonly no?: boolean }): Promise<SignersAnswer>
@@ -1421,6 +1435,14 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     approvalObject: what => call('approvalObject', what),
     whoSigns: () => call('whoSigns'),
     signersWaiting: () => call('signersWaiting'),
+    takenOver: () => call('takenOver'),
+    compareDevice: principalHex => call('compareDevice', principalHex),
+    deviceDiffers: principalHex => call('deviceDiffers', principalHex),
+    async *deviceNumbers(options) {
+      yield* (await import(/*! @chronolog-lazy */ './device-number.js')).deviceNumbers({ logId: first.logId, id: first.publicKeyHex, signals: client.signals }, options)
+    },
+    takeBack: () => call('takeBack'),
+    confirmDevice: (principalHex, how) => call('confirmDevice', principalHex, how),
     changeSigners: (changes, how) => call('changeSigners', changes, ...(how === undefined ? [] : [how])),
     answerSigners: (ask, how) => call('answerSigners', ask, ...(how === undefined ? [] : [how])),
     createInvite: params => call('createInvite', params),

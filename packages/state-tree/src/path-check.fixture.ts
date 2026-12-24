@@ -4,7 +4,7 @@ import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { copyBySealing, entryId, entryRoot, keysBeside, sealEntries, showPart, voteParts, type EntryPart, type VoteOut } from '@chronolog/kernel'
 import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList, type SignersState, type SignersWord } from '@chronolog/authority/signers'
 import { NO_END } from '@chronolog/authority/seats'
-import type { LogSigners, ShownEntry, ShownStep } from './signers.js'
+import { walkSteps, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
 export const fill = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 export const LOG = fill(0x11), OTHER_LOG = fill(0x12), AT = 1_766_500_000_000, F = AT - 5, A = AT - 7
@@ -55,4 +55,22 @@ export function took(start: LogSigners, changes: readonly SignerChange[], kind: 
   const out = saySigners(start.log, state, 'ask', 'word', code.id, { yes: true }, start.signers.step, AT, () => kind)
   if (typeof out === 'string' || !('step' in out) || out.step.number !== start.signers.step.number + 1) throw new Error('that makes no step')
   return { log: start.log, signers: state.signers, lists: state.lists, before: state.before }
+}
+
+/**
+ * A log whose owner has neither passkey nor code any more (`bare`), and the tablet that came by a sign-in alone and puts the laptop out (`alone`). Then the phone says yes to that step
+ * (`late`), or takes everything back (`back`).
+ */
+export function claimedSteps(start: LogSigners): Readonly<Record<'bare' | 'alone' | 'late' | 'back', ShownStep>> & { readonly wait: LogSigners } {
+  const log = Uint8Array.from(start.log.match(/../gu)!, h => parseInt(h, 16)), bare = madeStep([{ proofs: {}, helpers: null }], start.signers.step, { log }), wait = walkSteps(start, [bare], keyOf), { step } = wait.signers
+  const changes: readonly SignerChange[] = [{ admit: tablet.id, lists: { roots: 1 } }, { remove: [laptop.id] }], kinds = { [tablet.id]: 'device' } as const, over = AT + USUAL_WAIT_MS
+  const { ask } = madeStep(changes, step, { asks: tablet, says: [], log }), about = idOf(ask, ask.parts.map(p => p.part))
+  const days = [said(service, about, { from: AT, to: over }, over)], yes = said(phone, about, { yes: true }, over + 1)
+  function said(by: Person, about: Uint8Array, word: SignersWord, at: number): ShownEntry {
+    return shown(by, [['say/0', 'signers_say', { ask: about, step: { number: step.number, hash: hash(step) }, word }]], { log, at })
+  }
+  return {
+    wait, bare, alone: { ask, words: days, kinds }, late: { ask, words: [...days, yes], kinds },
+    back: madeStep([{ by: [service.id], waitMs: USUAL_WAIT_MS }], step, { asks: phone, says: [], log, at: over + 2 }),
+  }
 }

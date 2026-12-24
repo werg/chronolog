@@ -34,11 +34,11 @@ export const accept = (key: LogPrincipalIdentity, job: string, person: string): 
 export const responsible = (job: string, person?: string): AuthorityAssertion => ({ relation: 'responsible', job, ...(person !== undefined ? { person } : {}) })
 export const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
 
-/** `check`: for a page that goes by another log. */
-export function page(overrides?: Partial<AuthorityGenesis>, check?: AuthorityCheck) {
+/** `check`: for a page that goes by another log. `service`: who counts the days of a change of who signs. */
+export function page(overrides?: Partial<AuthorityGenesis>, check?: AuthorityCheck, service?: LogPrincipalIdentity) {
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
   const genesis: AuthorityGenesis = {
-    logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+    logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex, service?.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
     grants: [], trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000, ...overrides,
   }
   let regs = AuthorityRegisters.initial(genesis)
@@ -56,10 +56,10 @@ export function page(overrides?: Partial<AuthorityGenesis>, check?: AuthorityChe
     expect(res.ok ? '' : `${res.code}: ${res.reason}`).toBe('')
     return now
   }
-  const join = (device: LogPrincipalIdentity, accountId: string, rest: AuthorityAssertion[] = [], groups?: readonly string[], limit?: KeyLimit) => {
+  const join = (device: LogPrincipalIdentity, accountId: string, rest: AuthorityAssertion[] = [], groups?: readonly string[], limit?: KeyLimit, inviteId?: string) => {
     const at = now + MIN
-    const body = { logId: LOG, deviceHex: device.publicKeyHex, accountId, issuedAtMs: at, expiresAtMs: at + HOUR, ...(groups !== undefined ? { groups } : {}), ...(limit !== undefined ? { limit } : {}) }
-    return submit(device, [{ relation: 'join', accountId, issuerHex: issuer.publicKeyHex, issuedAtMs: at, expiresAtMs: at + HOUR, ...(groups !== undefined ? { groups } : {}), ...(limit !== undefined ? { limit } : {}), signatureHex: signJoinAttestation(issuer.signingSeed, body) }, ...rest])
+    const body = { logId: LOG, deviceHex: device.publicKeyHex, accountId, issuedAtMs: at, expiresAtMs: at + HOUR, ...(groups !== undefined ? { groups } : {}), ...(limit !== undefined ? { limit } : {}), ...(inviteId !== undefined ? { inviteId } : {}) }
+    return submit(device, [{ relation: 'join', accountId, issuerHex: issuer.publicKeyHex, issuedAtMs: at, expiresAtMs: at + HOUR, ...(groups !== undefined ? { groups } : {}), ...(limit !== undefined ? { limit } : {}), ...(inviteId !== undefined ? { inviteId } : {}), signatureHex: signJoinAttestation(issuer.signingSeed, body) }, ...rest])
   }
   const state = (r = regs) => authorityStateOf(genesis, r)
   const seat = (who: string) => regs.seats.get(who)

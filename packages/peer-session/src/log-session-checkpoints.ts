@@ -272,9 +272,15 @@ export async function installCheckpoints(...args: Parameters<typeof installCheck
   return perfTimeAsync('checkpoint.install', () => installCheckpointsNow(...args))
 }
 
+/**
+ * Whether this device knows nothing of the authority yet. Then it takes a step that nothing but a sign-in stands behind (`walkSteps`): the log's own rule let that in, and from
+ * this answer it learns that it was so (`takeovers`). One that follows the authority saw for itself whose days were counted, and is told of no such step.
+ */
+const isNew = (session: LogSessionCheckpointsAccess): boolean => !session.checkpointBases.has(AUTHORITY_DOMAIN) && (session.authorityView?.entries().size ?? 0) === 0
+
 /** The steps of the log that came along lead from its genesis to those who sign now, unless this device knows later ones. */
 const takeSteps = (session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, steps: readonly ShownStep[] = []): void => {
-  if (steps.length > 0) session.takeSigners(walkSteps(signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis))), steps, session.keyOf))
+  if (steps.length > 0) session.takeSigners(walkSteps(signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis))), steps, session.keyOf, undefined, isNew(session)))
 }
 
 /**
@@ -283,7 +289,7 @@ const takeSteps = (session: LogSessionCheckpointsAccess, genesis: DomainLogGenes
  */
 export async function signedRoot(session: LogSessionCheckpointsAccess, { domain, votes }: BootCheckpoint, steps: readonly ShownStep[] = []): Promise<RootAnswer> {
   const genesis = await session.logGenesis(), first = signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis)))
-  return checkRoot(laterSigners(session.signers(), walkSteps(first, steps, session.keyOf)), domain, votes, session.keyOf, session.checkpointBases.get(domain)?.cut.throughMs)
+  return checkRoot(laterSigners(session.signers(), walkSteps(first, steps, session.keyOf, undefined, isNew(session))), domain, votes, session.keyOf, session.checkpointBases.get(domain)?.cut.throughMs)
 }
 
 /** Start the authority from the root that enough of the log's signers signed. The registers are whole beside it, and come to that root or are not taken. */

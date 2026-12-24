@@ -93,6 +93,8 @@ describe('an accepted invitation is the account\'s', () => {
       expect(p.caps(phone)).toEqual(roleCaps(role))
       // from here on nobody but the person signs anything
       expect(p.submit(laptop, [p.join(laptop, 'ann')])).toBe('ok')
+      expect(p.caps(laptop)).toEqual(role === 'admin' ? ['decide', 'read', 'write'] : roleCaps(role))
+      if (role === 'admin') expect(p.submit(phone, [{ relation: 'admit', principalHex: laptop.id, accountId: 'ann' }])).toBe('ok')
       expect(p.caps(laptop)).toEqual(roleCaps(role))
       expect([p.member(phone), p.member(laptop)]).toEqual([true, true])
       expect(link.uses()).toBe(1)
@@ -111,6 +113,7 @@ describe('an accepted invitation is the account\'s', () => {
     const p = page(), [phone, laptop] = two()
     expect(p.invite('writer').accept(phone, 'ann')).toBe('ok')
     expect(p.submit(laptop, [p.join(laptop, 'ann')])).toBe('ok')
+    for (const device of [phone, laptop]) expect(p.submit(p.owner, [{ relation: 'admit', principalHex: device.id, accountId: 'ann' }])).toBe('ok')
     for (const [from, to] of [['writer', 'reader'], ['reader', 'admin'], ['admin', 'reader']] as const) {
       expect(p.submit(p.owner, [taken('acct:ann', from), grant('acct:ann', to)])).toBe('ok')
       expect([p.caps(phone), p.caps(laptop)], `${from} to ${to}`).toEqual([roleCaps(to), roleCaps(to)])
@@ -158,6 +161,7 @@ describe('an accepted invitation is the account\'s', () => {
   it('it takes nothing away from who is in already', () => {
     const p = page(), [laptop, visitor] = two(), link = p.invite('reader')
     expect(p.submit(laptop, [p.join(laptop, 'owner')])).toBe('ok')
+    expect(p.submit(p.owner, [{ relation: 'admit', principalHex: laptop.id, accountId: 'owner' }])).toBe('ok')
     expect(p.submit(visitor, [p.join(visitor, 'vic')])).toBe('ok')
     expect([link.accept(laptop, 'owner'), link.accept(visitor, 'vic')]).toEqual(['ok', 'ok'])
     expect([p.caps(laptop), p.caps(visitor), link.uses()]).toEqual([roleCaps('owner'), roleCaps('writer'), 0])

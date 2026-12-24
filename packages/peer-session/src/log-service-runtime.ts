@@ -107,6 +107,8 @@ interface HostLogState {
   restored: boolean
   /** `StoredLogMeta.lacks`. */
   lacks: boolean
+  /** `StoredLogMeta.since`. */
+  since: Readonly<Record<string, number>>
   /** Whom this service votes as (`#voterOf`). */
   voter?: Voter
 }
@@ -325,6 +327,8 @@ const BOX_CURSOR = /^([0-9a-f]{8})\.(?:s(\d{15})|b(\d{15})\.(.*))$/u
 const BOX_PAGE = 128
 /** The place in the store up to which the holder of a cursor has everything. None for one of another store, or who started from a signed state. */
 const readUpTo = ({ store }: Pick<HostLogState, 'store'>, cursor = ''): string => { const at = CURSOR.exec(cursor); return at?.[1] === store ? at[2] ?? '' : '' }
+/** From when on this copy has the domain, for an answer, where that isn't from its beginning. */
+const sinceOf = ({ since }: Pick<HostLogState, 'since'>, domain: string): { readonly since?: number } => (since[domain] === undefined ? {} : { since: since[domain] })
 const newStoreName = (): string => bytesToHex(crypto.getRandomValues(new Uint8Array(4)))
 /** The requests that change nothing when they come again. */
 const READS: Readonly<Record<HostRequestAction, boolean>> = {
@@ -743,7 +747,7 @@ export class LogService {
   }
 
   #saveMeta(log: HostLogState): void {
-    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(log.genesis), store: log.store, state: log.state, ...(log.restored ? { restored: true } : {}), ...(log.lacks ? { lacks: true } : {}) }
+    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(log.genesis), store: log.store, state: log.state, ...(log.restored ? { restored: true } : {}), ...(log.lacks ? { lacks: true } : {}), ...(Object.keys(log.since).length > 0 ? { since: log.since } : {}) }
     this.#put(LogStoreKeys.meta(log.genesis.logId), meta)
   }
 
@@ -1022,7 +1026,7 @@ export class LogService {
     }
   }
 
-  /** A log, loaded from the store on first use, that anybody finds here. `by`: another host of the log, which fills it while nobody else does. */
+  /** A log, loaded from the store on first use, that anybody finds here. `by`: who may give it, and fills it while nobody else finds it. */
   async #getLog(logId: string, by?: PrincipalId): Promise<HostLogState> {
     const log = await this.#findLog(logId, by)
     if (log === null) throw new Error(`LOG_NOT_FOUND:${logId}`)
@@ -1032,7 +1036,7 @@ export class LogService {
   async #findLog(logId: string, by?: PrincipalId): Promise<HostLogState | null> {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
-    if (log === null || !(log.state === 'open' || (log.state === 'filling' && by !== undefined && isLogHost(log.authority.hosts, by)))) return null
+    if (log === null || !(log.state === 'open' || (log.state === 'filling' && by !== undefined && this.#mayGive(log, by)))) return null
     if (log.authorityEvalFor !== log.authority) {
       log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
       log.authorityEvalFor = log.authority
@@ -1115,6 +1119,7 @@ export class LogService {
       state: meta.state,
       restored: meta.restored === true,
       lacks: meta.lacks === true,
+      since: meta.since ?? {},
     }
     this.#storedRegisters.set(log, authority)
     this.#touched.add(logId)
@@ -1202,7 +1207,7 @@ export class LogService {
     const initialEval = evaluateAuthority(authorityGenesisOf(genesis), registers)
     const log: HostLogState = {
       genesis, store: newStoreName(), authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
-      authorityVersion: '', ingressEvents: [], state: 'open', restored: false, lacks: false,
+      authorityVersion: '', ingressEvents: [], state: 'open', restored: false, lacks: false, since: {},
     }
     this.#touched.add(logId)
     this.#logs.set(logId, log)
@@ -2266,14 +2271,15 @@ export class LogService {
         // Completeness belongs to a domain. A partial sibling must not force another
         // authority read, or another pull of a complete application history.
         if (known === undefined && best === null) {
-          firstPages[domain] = { entries: page.entries.length, votes: voted.entries.length, more: page.more || voted.more }
+          firstPages[domain] = { entries: page.entries.length, votes: voted.entries.length, more: page.more || voted.more, ...sinceOf(log, domain) }
         }
       }
       // Who goes on from a cursor has the keys that came first before it. Those of the roots go to who starts from one
       const keys = await this.#keysBesides(log, domainResults.map(({ domain, known, page }) => ({ after: known, rows: [...page.entries, ...signed[domain] ?? []] })), offered.flatMap(cp => cp.votes))
+      const startless = request.checkpoints === false ? [] : domainResults.flatMap(({ domain, best }) => (best === null && log.since[domain] !== undefined ? [domain] : []))
       return {
         authenticated, principalHex, genesis: log.genesis, keys,
-        firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(this.#sharedWithAll === null ? {} : { givesContent: true as const }), ...(log.restored ? { restored: log.store } : {}),
+        firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(this.#sharedWithAll === null ? {} : { givesContent: true as const }), ...(startless.length > 0 ? { startless } : {}), ...(log.restored ? { restored: log.store } : {}),
         lockboxes,
       }
     })()
@@ -2824,8 +2830,8 @@ export class LogService {
     const entries = rest(page.entries), { rows: votesLeft, signed } = votesTogether(rest(votes.entries))
     const keys = await this.#keysBesides(log, [{ after: cursor, rows: entries }, { after: options?.votesAfter, rows: signed }])
     const boxes = options?.boxesAfter === undefined ? null : await this.#boxPage(log, options.boxesAfter)
-    if (boxes !== null) return { entries, votes: votesLeft, keys, lockboxes: boxes.lockboxes, nextBoxes: boxes.next, more: page.more || votes.more || boxes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}) }
-    return { entries, votes: votesLeft, keys, more: page.more || votes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}) }
+    if (boxes !== null) return { entries, votes: votesLeft, keys, lockboxes: boxes.lockboxes, nextBoxes: boxes.next, more: page.more || votes.more || boxes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}), ...sinceOf(log, domain) }
+    return { entries, votes: votesLeft, keys, more: page.more || votes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}), ...(readUpTo(log, cursor) === '' ? sinceOf(log, domain) : {}) }
   }
 
   /** The votes on `domain` after a cursor of their own. Nothing is read where nobody was asked for them, or nobody ever votes. */
@@ -3450,7 +3456,7 @@ export class LogService {
       for (const domain of domains) await this.#checkDomainRead(log, domain, options?.reader)
       const seq = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0, out: Record<string, CopyCompared> = {}
       for (const domain of domains) out[domain] = await this.#negentropy(logId, domain).reconcile(given[domain]!)
-      return { domains: out, next: `${log.store}.s${String(seq).padStart(15, '0')}`, lacks: await this.#lacking(log) }
+      return { domains: out, next: `${log.store}.s${String(seq).padStart(15, '0')}`, lacks: await this.#lacking(log), ...(Object.keys(log.since).length > 0 ? { since: log.since } : {}) }
     })
   }
 
@@ -3502,7 +3508,7 @@ export class LogService {
    */
   async giveCopy(logId: string, page: CopyPage, request: SignedHostRequest<CopyStep>): Promise<void> {
     const refused = await this.#run(async () => {
-      const by = await this.#checkCopyRequest(logId, page, request), { end } = request.body
+      const by = await this.#checkCopyRequest(logId, page, request), { end, since } = request.body
       this.#touched.add(logId)
       const there = async () => { const log = this.#logs.get(logId) ?? await this.#load(logId); return log === null || log.state === 'deleted' ? null : log }
       let held = await there()
@@ -3533,6 +3539,12 @@ export class LogService {
         const fresh = await this.#storeCopies(genesis, bare)
         for (const entry of fresh) await this.#noteGuest(log, entry)
         await this.#noteGiven(logId, fresh)
+        // What is given twice counts once: of two givers the one whose copy goes further back says how far
+        if (since !== undefined && since < (log.since[page.domain] ?? (log.state === 'open' ? -1 : Number.POSITIVE_INFINITY))) {
+          const { [page.domain]: _, ...rest } = log.since
+          log.since = log.state === 'open' && since < 0 ? rest : { ...rest, [page.domain]: since }
+          this.#saveMeta(log)
+        }
       }
       const added = await this.#storeCopies(genesis, votes), key = this.#voterKey(log)
       if (log.state === 'open') {
@@ -3540,6 +3552,7 @@ export class LogService {
         if (added.some(({ entry }) => bytesToHex(outerEntry(entry!).entry.head.by) === key.id)) await this.#forgot(log, await this.#voterOf(log))
       } else if (end === 'log') {
         log.state = 'open'
+        log.since = Object.fromEntries(Object.entries(log.since).filter(([, since]) => since >= 0))
         this.#saveMeta(log)
         this.#appended.add(logId)
         const opened = this.#announce(logId)
@@ -3557,7 +3570,8 @@ export class LogService {
 
   async #checkCopyRequest(logId: string, page: CopyPage, request: SignedHostRequest<CopyStep> | undefined): Promise<PrincipalId> {
     if (request === undefined) throw new Error('COPY_UNAUTHORIZED: a signed give_copy request is required')
-    const problem = request.body?.domain !== page?.domain || !['page', 'domain', 'log'].includes(request.body.end) ? 'REQUEST_MISMATCH' : this.#requestProblem(request, 'give_copy', logId)
+    const problem = request.body?.domain !== page?.domain || !['page', 'domain', 'log'].includes(request.body.end)
+      || (request.body.since !== undefined && (request.body.end !== 'domain' || page.domain === AUTHORITY_DOMAIN || !Number.isSafeInteger(request.body.since) || request.body.since < -1)) ? 'REQUEST_MISMATCH' : this.#requestProblem(request, 'give_copy', logId)
     if (problem !== null) throw new Error(`COPY_UNAUTHORIZED: ${problem}`)
     const by = idOf(request.signer), nonceKey = `copy:${logId}:${by}:${request.nonce}`
     const refused = await this.#checkFresh(request.issuedAtMs, nonceKey)

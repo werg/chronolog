@@ -38,6 +38,7 @@ interface Page {
   agents?: string[]
   /** What works for somebody: a key or a job, and the person's account (null: nobody answers for it). */
   worksFor?: Record<string, string | null>
+  withheld?: Record<string, ReadonlySet<string>>
   /** The other logs it goes by. */
   sources?: readonly string[]
   /** The private domains of a key group. */
@@ -66,6 +67,7 @@ function stateOf(page: Page): AuthorityState {
     ...derivedFromResult(result),
     accountOf: d => accounts.get(d),
     worksFor: s => page.worksFor?.[s],
+    withheld: d => page.withheld?.[d] ?? null,
     domainsOf: group => page.keyDomains?.[group] ?? [],
     devicesOf: a => [...accounts].filter(([, acct]) => acct === a).map(([d]) => d).sort(),
     keyringScopeOf: d => page.keyrings?.find(([k]) => k === d)?.[1],

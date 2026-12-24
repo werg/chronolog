@@ -15,6 +15,8 @@ export type ReducerCapability =
   | 'publisher'
   | 'member'
   | 'guardian'
+  /** More than a sign-in says that the device is its person's. */
+  | 'confirmed'
   | 'agent'
   | `scope:${string}`
   /** A capability the log declares (`capability`), such as `escrow.arbiter`. */

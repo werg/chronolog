@@ -14,6 +14,7 @@ import {
   checkGrant,
   cohortsOf,
   cohortUntil,
+  CONFIRMED_CAPABILITIES,
   derivedFromResult,
   domainTarget,
   directGrant,
@@ -25,6 +26,7 @@ import {
   isUnboundedSubject,
   keyringSubject,
   keysTarget,
+  KEPT_CAPABILITIES,
   MAX_AUDIENCES,
   MAX_GROUP_DEPTH,
   MAX_SLOTS,
@@ -34,6 +36,7 @@ import {
   orgSubject,
   PAGE,
   reachedFromPage,
+  RUNTIME_CAPABILITIES,
   SIGNED_IN,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES,
@@ -43,6 +46,8 @@ import {
   sv,
   targetParent,
   asksForItself,
+  standsAlone,
+  takesOver,
   topicTarget,
   undominated,
   type AuthorityInputData,
@@ -54,6 +59,7 @@ import {
   type SignersAsk, type SignersBefore,
   type SignersRefusal,
   type StepRecord,
+  type Vouched,
   namedIn,
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
@@ -1323,6 +1329,11 @@ export interface JoinRequest {
   readonly groups?: readonly string[]
   /** The audiences of other logs it showed its person's seat for: it is in them once it is let in. */
   readonly seats?: readonly GroupMemberRegister[]
+  /**
+   * Its person has lost their devices and has no other key: only their sign-in at the log `source` says who this is, and nobody there said no in all the days. Whoever lets it
+   * in puts these out in the same act, and it has what they had. `step`: who signs there from then on (`LogSourceRule.from`), for whoever wants this log to go by that.
+   */
+  readonly signIn?: { readonly source: string; readonly lost: readonly PrincipalId[]; readonly step: StepName }
   /** It comes in to work for the account, with this and nothing more. */
   readonly limit?: KeyLimit
   /** The digests its join carried (`seat_secret`), which count once it is let in. */
@@ -1592,6 +1603,32 @@ export function cameInThrough(returned: ReadonlyMap<PrincipalId, ReturnRegister>
   return found
 }
 
+/**
+ * A device that took the page over by its person's sign-in alone (docs/AUTHORITY_MODEL.md §2.15). A service that lies can do that too, so it
+ * never stands above who was there before: until one of these says yes to the device, any of them takes the page back with one act, however late,
+ * those included that it put out.
+ */
+export interface Takeover {
+  readonly device: PrincipalId
+  readonly atMs: number
+  /** Whose word undoes it: every confirmed key of the person and of whoever else could let people in. Nobody that came by it lessens what these may do. */
+  readonly older: readonly PrincipalId[]
+  /**
+   * Those of them that are out, since the new device said that its person lost them. Each reads and writes nothing, and still has the one act that takes
+   * the page back: with it all of them are in again, with what they had. That stays on the log until then, or until one of the others says yes.
+   */
+  readonly out: readonly PrincipalId[]
+  /** What came by it since, and goes with it: keys that it let in or confirmed, and all that came by those; … */
+  readonly came: readonly PrincipalId[]
+  /** … what they gave, as rows of `grants` and `groupMembers`; and their invitations. */
+  readonly grants: readonly string[]
+  readonly members: readonly string[]
+  readonly invites: readonly string[]
+  /** What was sealed and who had to agree before it, as it is again afterwards. */
+  readonly seals: readonly string[]
+  readonly quorum: QuorumConfig | null
+}
+
 export interface AuthorityRegistersRecord {
   /** Every device key the page knows, by subject (`pid:<principal id>`): admitted, joined, recovered or removed. */
   readonly devices: ReadonlySet<PrincipalId>
@@ -1670,6 +1707,8 @@ export interface AuthorityRegistersRecord {
   readonly signerSteps: ReadonlyMap<string, StepRecord>
   readonly signersAsks: ReadonlyMap<string, SignersAsk>
   readonly signersBefore: ReadonlyMap<string, SignersBefore>
+  /** By the number of the step: the page was taken over by a sign-in alone, and somebody who was there before can take it back. */
+  readonly takeovers: ReadonlyMap<string, Takeover>
   /** The page's governance quorum (`quorum`); none: holders act alone. */
   readonly quorum: QuorumConfig | null
   /** Pending governance proposals by id. */
@@ -1842,7 +1881,54 @@ const seatSide = (regs: AuthorityRegisters) => {
   // A key that never came has a seat where it is given something by name
   const known = (device: string): boolean => regs.devices.has(principalOfSubject(device)) || members.memberOf.has(device)
   // A keyring is no member, nor is a key that works for somebody: with a seat of its own it would be its person's second vote
-  return { state: keyFacts(regs), onSignIn: (device: string) => regs.settledJoins.get(principalOfSubject(device)) === false, knows: (device: string) => known(device) && !regs.worksFor.has(device) && !(regs.keyringScopes.size > 0 && regs.keyringScopes.has(principalOfSubject(device))) }
+  return { state: keyFacts(regs), onSignIn: (device: string) => withheldFrom(regs, device) !== null, knows: (device: string) => known(device) && !regs.worksFor.has(device) && !(regs.keyringScopes.size > 0 && regs.keyringScopes.has(principalOfSubject(device))) }
+}
+
+/** Whether this keyring's secret was never with a host: its person's passkey or recovery code, as far as the log says. */
+const isOwnKeyring = (regs: Pick<AuthorityRegisters, 'keyringOwners'>, id: PrincipalId): boolean => regs.keyringOwners.get(id)?.hostHeld === false
+
+/** What a key doesn't have until more than a host's word says whose it is (`AuthorityFacts.withheld`). */
+export function withheldFrom(regs: AuthorityRegisters, subject: string): ReadonlySet<string> | null {
+  if (!subject.startsWith('pid:')) return null
+  const id = principalOfSubject(subject)
+  if (regs.keyringScopes.has(id)) return isOwnKeyring(regs, id) ? null : KEPT_CAPABILITIES
+  return regs.settledJoins.get(id) === false ? CONFIRMED_CAPABILITIES : null
+}
+
+/** The person whose confirmed device, or own keyring, this key is. */
+const ownerOfKey = (regs: AuthorityRegisters, key: PrincipalId): string | undefined => approvedAccount(regs, key) ?? (isOwnKeyring(regs, key) ? regs.keyringOwners.get(key)?.accountId : undefined)
+
+/** Who can say of a device that it is its person's, where so far only a sign-in does (docs/AUTHORITY_MODEL.md §2.15). */
+export interface Confirmers {
+  /** That person's own keyrings: a passkey, a recovery code. And, where they govern the page, the owner's proofs. */
+  readonly keys: readonly PrincipalId[]
+  /** Their confirmed devices. */
+  readonly devices: readonly PrincipalId[]
+  /** Confirmed devices of others who may let people in. */
+  readonly others: readonly PrincipalId[]
+  /**
+   * Whether the days do it too (`signers_ask`): that person governs the page and set up neither passkey, code nor helpers. Not where no
+   * service has the page's keys, since nobody could give them to the device.
+   */
+  readonly alone: boolean
+}
+
+/** Null: nobody has to say so. */
+export function confirmersOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, state: AuthorityState, device: PrincipalId, at: number): Confirmers | null {
+  const subject = deviceSubjectOf(device), who = actsAs(state, subject), { proofs, helpers, need } = regs.signers
+  if (regs.keyringScopes.has(device) || state.withheld(subject) === null || who === null || who === subject) return null
+  const governs = canOn(state, who, 'govern', PAGE, at), hostKeeps = [...regs.keyringScopes.keys()].some(k => !isOwnKeyring(regs, k) && !regs.revoked.has(k))
+  const keys = new Set<PrincipalId>(governs ? Object.keys(proofs).map(principalOf) : []), devices: PrincipalId[] = [], others: PrincipalId[] = []
+  for (const key of regs.devices) {
+    const other = deviceSubjectOf(key), keyring = regs.keyringScopes.has(key)
+    if (key === device || regs.revoked.has(key) || regs.banned.has(other) || regs.worksFor.has(other) || state.withheld(other) !== null) continue
+    if (accountSubject(ownerOfKey(regs, key) ?? '') === who) { if (keyring) keys.add(key); else devices.push(key) }
+    else if (!keyring && canOn(state, other, 'admit', PAGE, at)) others.push(key)
+  }
+  return {
+    keys: [...keys], devices, others,
+    alone: governs && Object.keys(proofs).length === 0 && helpers === null && need === null && !regs.seals.has(`govern:${PAGE}`) && (regs.groups.size === 0 || hostKeeps),
+  }
 }
 
 /** The private domains of each key group. */
@@ -1870,6 +1956,7 @@ function buildAuthorityState(
     ...derived,
     ...keyFacts(regs),
     worksFor: subject => { const w = regs.worksFor.get(subject); return w && (w.person ?? null) },
+    withheld: subject => withheldFrom(regs, subject),
     domainsOf: group => (groupDomains ??= domainsByGroup(regs)).get(group) ?? [],
     keyringScopeOf: device => regs.keyringScopes.get(principalOfSubject(device)),
     keyringsOf: scope => facts().keyringsOf(scope),
@@ -1925,12 +2012,17 @@ export function capable(
  * that an owner's device comes with still adds to the log what this one lacks.
  */
 export function mayRestore(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: PrincipalId, at: number = regs.timeMs): boolean {
-  const state = authorityStateOf(genesis, regs), governs = (subject: string): boolean => canOn(state, subject, 'govern', PAGE, at)
-  if (governs(deviceSubjectOf(principalHex))) return true
-  if (principalHex !== genesis.creator || regs.revoked.has(principalHex) || actsAs(state, deviceSubjectOf(principalHex)) === null) return false
-  return [...regs.devices].every(device => {
+  const state = authorityStateOf(genesis, regs), own = deviceSubjectOf(principalHex)
+  if (canOn(state, own, 'govern', PAGE, at)) return true
+  return principalHex === genesis.creator && !regs.revoked.has(principalHex) && actsAs(state, own) !== null && !everGoverned(state, regs, at)
+}
+
+/** Whether a device was ever let in here of somebody who governs the page now: one that was removed since counts too, and a keyring doesn't. */
+function everGoverned(state: AuthorityState, regs: AuthorityRegisters, at: number = regs.timeMs): boolean {
+  const governs = (subject: string): boolean => canOn(state, subject, 'govern', PAGE, at)
+  return [...regs.devices].some(device => {
     const account = regs.accounts.get(device)
-    return device === principalHex || regs.keyringScopes.has(device) || !(governs(deviceSubjectOf(device)) || (account !== undefined && governs(accountSubject(account))))
+    return !regs.keyringScopes.has(device) && (governs(deviceSubjectOf(device)) || (account !== undefined && governs(accountSubject(account))))
   })
 }
 
@@ -2157,9 +2249,9 @@ const endorses = (genesis: AuthorityGenesis, regs: AuthorityRegisters, proposal:
 /** What a device waiting for approval needs, where only the page's quorum can let it in (`approvalByProposal`). */
 export interface ApprovalByProposal {
   readonly code: 'APPROVAL_BY_PROPOSAL'
-  /** The waiting device, and the account it signed in as. */
+  /** The waiting device, and the account it signed in as; null: it shows a seat in another log. */
   readonly principalHex: PrincipalId
-  readonly accountId: string
+  readonly accountId: string | null
   /** The pending proposal to let it in, once somebody made one. */
   readonly proposalId: string | null
   /** Approvers' accounts that confirmed it, that have to, and that are missing. */
@@ -2176,18 +2268,18 @@ export interface ApprovalByProposal {
 export function approvalByProposal(genesis: AuthorityGenesis, regs: AuthorityRegisters, keyOrId: string): ApprovalByProposal | null {
   const principalHex = principalOf(keyOrId)
   const request = regs.joinRequests.get(principalHex)
-  if (regs.quorum === null || request?.accountId === undefined) return null
+  if (regs.quorum === null || (request?.accountId === undefined && request?.signIn === undefined)) return null
   const { approvers } = regs.quorum, gated = gatedCaps(regs.quorum), threshold = quorumThreshold(regs, regs.quorum)
   const state = authorityStateOf(genesis, regs)
-  const subject = `acct:${request.accountId}`
-  const role = request.role ?? regs.defaultRole
-  const approver = !trustsSignIn(regs) && isApprover(state, regs, subject, approvers)
-  if (!approver && !gated.some(cap => canOn(state, subject, cap, PAGE, regs.timeMs) || (role !== null && state.roleCaps(role)?.includes(cap) === true))) return null
+  const subjects = request.accountId !== undefined ? [accountSubject(request.accountId)] : request.signIn!.lost.map(deviceSubjectOf)
+  const role = request.accountId === undefined ? null : request.role ?? regs.defaultRole
+  const approver = !trustsSignIn(regs) && subjects.some(subject => isApprover(state, regs, subject, approvers))
+  if (!approver && !gated.some(cap => subjects.some(subject => canOn(state, subject, cap, PAGE, regs.timeMs)) || (role !== null && state.roleCaps(role)?.includes(cap) === true))) return null
   const pending = oldestFirst(regs.proposals, p => p.proposedAtMs).filter(([, p]) => p.assertions.some(a => a.relation === 'approve_join' && a.principalHex === principalHex))
     .map(([id, p]) => [id, proposalEndorsements(genesis, regs, p)] as const).sort(([, a], [, b]) => b - a)[0]
   const endorsements = pending?.[1] ?? 0
   return {
-    code: 'APPROVAL_BY_PROPOSAL', principalHex, accountId: request.accountId, proposalId: pending?.[0] ?? null,
+    code: 'APPROVAL_BY_PROPOSAL', principalHex, accountId: request.accountId ?? null, proposalId: pending?.[0] ?? null,
     endorsements, threshold, missing: Math.max(0, threshold - endorsements),
   }
 }
@@ -2323,6 +2415,7 @@ export class AuthorityRegisters {
   readonly signerSteps: Map<string, StepRecord>
   readonly signersAsks: Map<string, SignersAsk>
   readonly signersBefore: Map<string, SignersBefore>
+  readonly takeovers: Map<string, Takeover>
   /** The page's governance quorum (`quorum`); null: holders act alone. */
   quorum: QuorumConfig | null = null
   /** Pending governance proposals by id, oldest first. */
@@ -2405,6 +2498,7 @@ export class AuthorityRegisters {
       this.signerSteps = new LayeredMap()
       this.signersAsks = new LayeredMap()
       this.signersBefore = new LayeredMap()
+      this.takeovers = new LayeredMap()
       this.proposals = new LayeredMap()
       this.recoveryRequests = new LayeredMap()
       this.banned = new LayeredSet()
@@ -2475,6 +2569,7 @@ export class AuthorityRegisters {
     this.signerSteps = cloneMap(src.signerSteps)
     this.signersAsks = cloneMap(src.signersAsks)
     this.signersBefore = cloneMap(src.signersBefore)
+    this.takeovers = cloneMap(src.takeovers)
     this.quorum = src.quorum
     this.proposals = cloneMap(src.proposals)
     this.guardians = src.guardians
@@ -2619,6 +2714,7 @@ export class AuthorityRegisters {
       signerSteps: this.signerSteps,
       signersAsks: this.signersAsks,
       signersBefore: this.signersBefore,
+      takeovers: this.takeovers,
       quorum: this.quorum,
       proposals: this.proposals,
       guardians: this.guardians,
@@ -2690,6 +2786,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.signerSteps) r.signerSteps.set(k, v)
     for (const [k, v] of record.signersAsks) r.signersAsks.set(k, v)
     for (const [k, v] of record.signersBefore) r.signersBefore.set(k, v)
+    for (const [k, v] of record.takeovers) r.takeovers.set(k, v)
     r.quorum = record.quorum
     for (const [k, v] of record.proposals) r.proposals.set(k, v)
     r.guardians = record.guardians
@@ -2947,6 +3044,10 @@ export type AuthorityRejection =
   | 'AUTHORITY_WRONG_TARGET'
   | 'AUTHORITY_MALFORMED'
   | 'AUTHORITY_UNAUTHORIZED'
+  /** Its person may, and this device can't yet: only a host's word says that it is theirs (`AuthorityFacts.withheld`). */
+  | 'AUTHORITY_UNCONFIRMED'
+  /** A device that took the page over by a sign-in alone would take something from whoever was there before (`Takeover`). */
+  | 'AUTHORITY_OLDER_KEY'
   /** Somebody would have more devices, groups and roles of their own than a seat has room for (`MAX_SLOTS`). */
   | 'AUTHORITY_SEAT_FULL'
   | 'AUTHORITY_SEAT_SECRET'
@@ -3478,6 +3579,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   // Which keys came in by this fact, and whether it changed a finality: no key that orders may be among them
   const enrolled = new Set<string>()
   let refinalized = false
+  /** Whether this fact took the page back from a sign-in (`Takeover`): no rule that was made meanwhile stands in its way. */
+  let wentBack = false
   const enrol = (device: PrincipalId): void => {
     next.devices.add(device)
     enrolled.add(deviceSubjectOf(device))
@@ -3496,6 +3599,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const holderOf = (subject: string): string => (subjectKind(subject) === 'device' ? personOf(next, subject) : subject)
   /** Whoever was removed is back once they are granted something, or put into a group, by name. */
   const welcome = (subject: string): void => { if (subjectKind(subject) === 'account') next.removedPeople.delete(subject.slice('acct:'.length)) }
+  /** The person whose confirmed device, or own keyring, this key is. */
+  const ownerOf = (key: PrincipalId): string | undefined => ownerOfKey(next, key)
   /** The account whose devices the author is one of, as far as the page takes anybody's word for that. */
   const accountOfAuthor = (): string | undefined => (next.revoked.has(author) ? undefined : trustsSignIn(next) ? next.accounts.get(author) : approvedAccount(next, author))
   /** What works for the author's account: they give it what they have themselves, and take it back. */
@@ -3549,8 +3654,18 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       }
     }
   }
+  /** Put out somebody who was there before the takeover of this step: what they have stays on the log, since they can still take the page back. */
+  const putOut = (step: string, device: PrincipalId): void => {
+    const taken = next.takeovers.get(step)!
+    next.revoked.set(device, { byHex: author, atMs: nowMs, keys: 0 })
+    next.takeovers.set(step, { ...taken, out: [...new Set([...taken.out, device])].sort() })
+  }
   const removeDevice = (device: PrincipalId): void => {
     const subject = deviceSubjectOf(device)
+    for (const [step, taken] of next.takeovers) if (taken.older.includes(device)) {
+      if (!taken.older.includes(author)) { putOut(step, device); return }
+      next.takeovers.set(step, { ...taken, older: taken.older.filter(key => key !== device), out: taken.out.filter(key => key !== device) })
+    }
     // A removed key counts as one that was a device, so a key that orders cannot be removed this way: its rule is replaced
     enrol(device)
     next.revoked.set(device, { byHex: author, atMs: nowMs, keys: 1 })
@@ -3688,8 +3803,12 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const me = deviceSubjectOf(author)
     const { state, holds, byQuorum, asks } = judge
     /** Domains whose lane or finality this run changed. */
+    // What a key can't do yet because only a host's word says whose it is, though its person may: it asks them to confirm it
+    const withheld = state.withheld(me), person = actsAs(state, me)
+    const refusal = (cap: string, target: string): 'AUTHORITY_UNCONFIRMED' | 'AUTHORITY_UNAUTHORIZED' =>
+      withheld?.has(cap) === true && person !== null && person !== me && canOn(state, person, cap, target, at) ? 'AUTHORITY_UNCONFIRMED' : 'AUTHORITY_UNAUTHORIZED'
     const need = (cap: string, target: string, what: string): AuthorityRejected | null =>
-      holds(cap, target) ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`}`)
+      holds(cap, target) ? null : reject(refusal(cap, target), `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`}`)
     const mayBind = (topics: readonly string[]): AuthorityRejected | null => {
       for (const t of topics) {
         const refused = need('bind', topicTarget(t), `binding ${t}`)
@@ -3708,10 +3827,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     // Dominance counts only what the author may exercise now: under a quorum, a gated capability
     // is a proposal's (`holds` says so), even for a holder
     const gated = regs.quorum === null ? [] : gatedCaps(regs.quorum)
-    const dominate = (subject: string, what: string, judged: AuthorityState = state): AuthorityRejected | null => {
-      const missing = undominated(judged, me, subject, at)
-      if (missing !== null) return reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${missing.cap}${missing.target === PAGE ? '' : ` on ${missing.target}`}, which ${subject} holds`)
-      for (const cap of gated) if (canOn(judged, subject, cap, PAGE, at)) { const r = need(cap, PAGE, what); if (r !== null) return r }
+    const dominate = (subject: string, what: string, judged: AuthorityState = state, but?: ReadonlySet<string> | null): AuthorityRejected | null => {
+      const missing = undominated(judged, me, subject, at, but)
+      if (missing !== null) return reject(refusal(missing.cap, missing.target), `${what} needs ${missing.cap}${missing.target === PAGE ? '' : ` on ${missing.target}`}, which ${subject} holds`)
+      for (const cap of gated) if (but?.has(cap) !== true && canOn(judged, subject, cap, PAGE, at)) { const r = need(cap, PAGE, what); if (r !== null) return r }
       return null
     }
     /** A grant's dominance verdict, with `admit` and each capability of the role judged by `holds` where they are gated. */
@@ -3719,7 +3838,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       // To what works for them somebody gives what they have themselves, with no right to let people in
       const lending = works(grant.subject)
       const verdict = checkGrant(state, me, grant, at, { revoke, lent: lending })
-      if (!verdict.ok) return reject(verdict.code === 'AUTHORITY_ROLE_UNKNOWN' ? 'AUTHORITY_MALFORMED' : verdict.code, verdict.reason)
+      if (!verdict.ok) return reject(verdict.code === 'AUTHORITY_ROLE_UNKNOWN' ? 'AUTHORITY_MALFORMED' : verdict.code === 'AUTHORITY_UNAUTHORIZED' ? refusal('admit', grant.target) : verdict.code, verdict.reason)
       for (const cap of [...(lending ? [] : ['admit']), ...state.roleCaps(grant.role) ?? []]) if (gated.includes(cap)) { const r = need(cap, grant.target, what); if (r !== null) return r }
       return null
     }
@@ -3736,9 +3855,42 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       }
       return null
     }
+    /** Who has a word where `device` takes the page over by its person's sign-in alone; null where it can't (`Confirmers.alone`). */
+    const vouchedFor = (device: PrincipalId): Vouched | null => {
+      const by = confirmersOf(genesis, next, state, device, at)
+      return by?.alone === true ? { stops: new Set([...by.keys, ...by.devices, ...by.others]), counts: new Set(by.others), own: new Set(by.devices) } : null
+    }
+    /** The takeover of this step never was: all that came by it goes, and what it sealed or let others decide is as before. */
+    const takeBack = (step: string): void => {
+      const taken = next.takeovers.get(step)
+      if (taken === undefined) return
+      next.takeovers.delete(step)
+      for (const key of taken.out) next.revoked.delete(key)
+      for (const key of [taken.device, ...taken.came]) if (!next.revoked.has(key)) removeDevice(key)
+      for (const key of taken.grants) next.grants.delete(key)
+      for (const key of taken.members) next.groupMembers.delete(key)
+      for (const id of taken.invites) { const invite = next.invites.get(id); if (invite !== undefined) next.invites.set(id, { ...invite, revoked: true }) }
+      next.seals.clear()
+      for (const seal of taken.seals) next.seals.add(seal)
+      next.quorum = taken.quorum
+      wentBack = narrowed = true
+    }
     const governs = (what: string): AuthorityRejected | null =>
       governSealed() ? reject('AUTHORITY_SEALED', 'the authority is sealed') : need('govern', PAGE, what)
     const removes = (device: PrincipalId, what: string): AuthorityRejected | null => need('admit', PAGE, what) ?? dominate(deviceSubjectOf(device), what)
+    /** Why the author can't remove this key; null: they can. */
+    const mayPutOut = (key: PrincipalId): AuthorityRejected | null => {
+      if (isKeyring(key)) return reject('AUTHORITY_RECOVERY_KEYRING', 'clearing the guardians removes the recovery keyring')
+      if (outranked(author, key)) return refuseOutranked(key)
+      // One's own devices are one's own to remove, with no proposal: it only takes something away
+      const account = approvedAccount(next, author)
+      // Where only sign-ins say whose both are, neither is more than the other
+      const alike = next.settledJoins.get(key) === false && accountOfAuthor() !== undefined && next.accounts.get(key) === accountOfAuthor()
+      if (key === author || alike || (account !== undefined && next.accounts.get(key) === account) || works(deviceSubjectOf(key))) return null
+      // Nor does a keyring of theirs: one that a host has could take the page's first device away, and with it the last one that could say no
+      if (key === creatorKey) return reject(refusal('admit', PAGE), 'only a confirmed device of whoever made the page removes the one that made it')
+      return next.keyringScopes.has(key) ? takesKeyring(key) : removes(key, 'removing this key')
+    }
     const agrees = (keyring: PrincipalId): void => {
       const owner = next.keyringOwners.get(keyring)
       if (owner !== undefined && owner.agreed !== true) next.keyringOwners.set(keyring, { ...owner, agreed: true })
@@ -3789,18 +3941,6 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       }
       return removes(keyring, 'removing this key')
     }
-    /**
-     * Whether the author may remove the key that made the page as its person: where a sign-in lets devices
-     * in, any admitting device signed in as the creator's account, or that account's Home keyring. The
-     * account keeps its owner grant, and nobody else brings the key back (`admit`).
-     */
-    const creatorsOwn = (): boolean => {
-      if (genesis.creatorAccountId === undefined || !trustsSignIn(next) || !holds('admit')) return false
-      if (next.accounts.get(author) === genesis.creatorAccountId) return true
-      const home = next.keyringScopes.get(author) === 'home' ? next.keyringOwners.get(author) : undefined
-      // One that a device here by sign-in alone enrolled is nobody's; the sign-in's word for that device counts here as for a device itself
-      return home !== undefined && (home.accountId ?? next.accounts.get(home.principalHex)) === genesis.creatorAccountId
-    }
     for (const a of list) {
       switch (a.relation) {
         case 'admit': {
@@ -3818,6 +3958,12 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             if (met(a.principalHex) || next.joinRequests.has(a.principalHex)) return reject('AUTHORITY_WORKS_FOR', 'a key that works for somebody is new here: this log has met this one')
             const full = letWork(a.principalHex, a.worksFor, a.page)
             if (full !== null) return full
+            break
+          }
+          // A person's own confirmed key says of a device that signed in as them that it is theirs. That lets nobody in, so it takes no right to
+          if (a.accountId !== undefined && next.settledJoins.get(a.principalHex) === false && next.accounts.get(a.principalHex) === a.accountId &&
+            (a.accountId === ownerOf(author) || (author in next.signers.proofs && canOn(state, accountSubject(a.accountId), 'govern', PAGE, at)))) {
+            next.settledJoins.set(a.principalHex, true)
             break
           }
           const refused = need('admit', PAGE, 'admitting a key')
@@ -3853,7 +3999,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             if (undom !== null) return undom
           }
           if (a.accountId !== undefined && a.accountId !== verified) {
-            const undom = dominate(`acct:${a.accountId}`, `binding a key to account ${a.accountId}`)
+            // Whom a host's keyring lets in holds none of what waits for more than a host's word
+            const undom = dominate(`acct:${a.accountId}`, `binding a key to account ${a.accountId}`, state, withheld === null ? null : CONFIRMED_CAPABILITIES)
             if (undom !== null) return undom
             // What the key holds itself goes to all the account's devices, and here the key did not ask for that
             const theirs = removed ? null : dominate(deviceSubjectOf(a.principalHex), `binding this key to account ${a.accountId}`)
@@ -3867,7 +4014,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           next.joinRequests.delete(a.principalHex)
           if (a.accountId !== undefined) {
             // Approved by somebody who holds what the account holds; else it still rests on the sign-in's word
-            const approved = (!removed && approvedAccount(next, a.principalHex) === a.accountId) || undominated(state, me, `acct:${a.accountId}`, at) === null
+            const approved = (!removed && approvedAccount(next, a.principalHex) === a.accountId) || (withheld === null && undominated(state, me, `acct:${a.accountId}`, at) === null)
             // Bound to another account than it signed in as, it is no longer the service's to vouch for
             if (!approved || (next.settledJoins.has(a.principalHex) && next.accounts.get(a.principalHex) === a.accountId)) next.settledJoins.set(a.principalHex, approved)
             else next.settledJoins.delete(a.principalHex)
@@ -3884,7 +4031,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             // It is its enroller's; one that is nobody's may be enrolled again by somebody the page approved
             if (next.keyringOwners.get(a.principalHex)?.accountId === undefined) {
               const accountId = approvedAccount(next, author) ?? next.keyringOwners.get(author)?.accountId
-              next.keyringOwners.set(a.principalHex, { ...(accountId !== undefined ? { accountId } : {}), ...(a.hostHeld === false ? { hostHeld: false } : {}), principalHex: author, atMs: nowMs })
+              next.keyringOwners.set(a.principalHex, { ...(accountId !== undefined ? { accountId } : {}), ...(a.hostHeld === false && withheld === null ? { hostHeld: false } : {}), principalHex: author, atMs: nowMs })
             }
             if (entry.along.some(id => bytesToHex(id) === a.principalHex)) agrees(a.principalHex)
           }
@@ -3935,16 +4082,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           break
         }
         case 'revoke_device': {
-          if (isKeyring(a.principalHex)) return reject('AUTHORITY_RECOVERY_KEYRING', 'clearing the guardians removes the recovery keyring')
-          if (outranked(author, a.principalHex)) return refuseOutranked(a.principalHex)
-          // One's own devices are one's own to remove, with no proposal: it only takes something away
-          const account = approvedAccount(next, author)
-          const own = a.principalHex === author || (account !== undefined && next.accounts.get(a.principalHex) === account) || works(deviceSubjectOf(a.principalHex))
-          if (!own && !(a.principalHex === creatorKey && creatorsOwn())) {
-            if (a.principalHex === creatorKey) return reject('AUTHORITY_UNAUTHORIZED', 'only the creator removes the creator')
-            const refused = next.keyringScopes.has(a.principalHex) ? takesKeyring(a.principalHex) : removes(a.principalHex, 'removing this key')
-            if (refused !== null) return refused
-          }
+          const refused = mayPutOut(a.principalHex)
+          if (refused !== null) return refused
           removeDevice(a.principalHex)
           break
         }
@@ -4090,15 +4229,20 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           // An account that has a role here keeps it: another device of a reader does not make it what newcomers are by default
           const named = namedOnPage(state, subject)
           const had = request.inviteId !== undefined && next.invites.get(request.inviteId)?.redeemers.includes(subject) === true
-          const role = a.role ?? (named && had ? undefined : request.role) ?? (named ? undefined : next.defaultRole ?? undefined)
+          // In the place of lost devices it has what they had, and no more
+          const lost = request.signIn?.lost.filter(id => next.devices.has(id) && !next.revoked.has(id)) ?? [], held = lost.flatMap(id => [...memberIndex(next).memberOf.get(deviceSubjectOf(id)) ?? []])
+          if (request.signIn !== undefined && (lost.length === 0 || a.role !== undefined)) return reject('AUTHORITY_MALFORMED', 'it takes the place of a device that is here, with what that one has')
+          const role = request.signIn !== undefined ? undefined : a.role ?? (named && had ? undefined : request.role) ?? (named ? undefined : next.defaultRole ?? undefined)
           if (role === undefined && request.accountId === undefined && request.seats === undefined) return reject('AUTHORITY_MALFORMED', 'approving a key that signed in as no account names a role')
           let refused = need('admit', PAGE, 'approving a join')
           // What it inherits through its account, and the role it is granted, are the approver's to give
-          if (refused === null && request.accountId !== undefined) refused = dominate(`acct:${request.accountId}`, `letting in a device of ${request.accountId}`)
+          if (refused === null && request.accountId !== undefined) refused = dominate(`acct:${request.accountId}`, `letting in a device of ${request.accountId}`, state, withheld === null ? null : CONFIRMED_CAPABILITIES)
           if (refused === null && role !== undefined) refused = grantable({ subject, role, target: PAGE }, `approving a join as ${role}`) ?? naming(subject, role)
           for (const { group } of request.seats ?? []) {
             refused ??= dominate(group, `letting in somebody of ${group}`)
           }
+          for (const id of lost) refused ??= mayPutOut(id) ?? dominate(deviceSubjectOf(id), 'giving a new device what the lost one had')
+          for (const [set] of held) { const grant = directGrant(set); if (grant !== null) refused ??= grantable({ subject, ...grant }, `giving a new device the role ${grant.role} of the lost one`) }
           if (refused !== null) return refused
           if (asks) break
           next.joinRequests.delete(a.principalHex)
@@ -4107,14 +4251,30 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (request.accountId !== undefined) {
             next.removedPeople.delete(request.accountId)
             bind(a.principalHex, request.accountId)
-            next.settledJoins.set(a.principalHex, true)
+            next.settledJoins.set(a.principalHex, withheld === null)
             setOrganizations(request.accountId, request.groups ?? [])
           }
           if (role !== undefined && request.inviteId !== undefined) giveInvited(request.inviteId, subject, role)
           else if (role !== undefined) putGrant(subject, role, PAGE)
+          for (const id of lost) removeDevice(id)
+          for (const [set, until] of held) {
+            const grant = directGrant(set), key = groupMemberKey(set, device), had = grant === null ? next.groupMembers.get(key) : next.grants.get(grantKey(device, grant.role, grant.target))
+            const ends = Math.max(until, had === undefined ? 0 : had.untilMs ?? NEVER), untilMs = ends === NEVER ? undefined : ends
+            if (grant !== null) putGrant(device, grant.role, grant.target, untilMs)
+            else if (fromOf(set) === null && !isOwnCohort(set)) next.groupMembers.set(key, { group: set, member: device, ...(untilMs === undefined ? {} : { untilMs }) })
+          }
+          if (request.signIn !== undefined) {
+            // Their word counts here no more, though the other log's chain, as far as this one goes it, still has them among those who sign
+            const { source } = request.signIn, from = next.sources.get(source)!, seat = request.seats![0]!.seen!.seat
+            next.sources.set(source, { ...from, barred: { ...Object.fromEntries(lost.map(id => [id, { atMs: 0, seat, held: {}, place: a.principalHex }])), ...from.barred } })
+          }
           for (const m of request.seats ?? []) {
+            // Nothing of what they lost here meanwhile
+            const ends = request.signIn === undefined ? [NEVER] : held.flatMap(([set, until]) => (set === m.group ? [until] : []))
+            if (ends.length === 0) continue
             const member = holderOf(device), key = groupMemberKey(m.group, member), { source } = fromOf(m.group)!
-            next.groupMembers.set(key, { ...m, member })
+            const { untilMs = NEVER, ...rest } = m, until = Math.min(untilMs, Math.max(...ends))
+            next.groupMembers.set(key, { ...rest, member, ...(until === NEVER ? {} : { untilMs: until }) })
             given.add(device).add(member)
             // By this seat they are welcome again, also where they had been removed
             const from = next.sources.get(source)!
@@ -4767,11 +4927,23 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         case 'seated': break
         case 'signers_ask':
         case 'signers_say': {
-          if (a.relation === 'signers_ask' && !(author in next.signers.devices) && asksForItself(a.changes, author)) {
+          const back = a.relation === 'signers_ask' ? next.takeovers.get(String(a.step.number + 1))?.older ?? [] : []
+          const asks = a.relation === 'signers_ask' ? author : next.signersAsks.get(a.ask)?.author, vouched = asks === undefined ? null : vouchedFor(principalOf(asks))
+          const changes = a.relation === 'signers_ask' ? a.changes : next.signersAsks.get(a.ask)?.changes ?? []
+          if (a.relation === 'signers_ask' && !(author in next.signers.devices) && !back.includes(author) && (vouched === null ? asksForItself(a.changes, author) : !takesOver(a.changes, author, vouched.own))) {
             const refused = need('govern', PAGE, 'signing for the log')
             if (refused !== null) return refused
           }
-          const out = applySigners(genesis.logId, next, entry.id, me.slice(4), a, nowMs)
+          // Whoever says yes to a takeover was there before, isn't out, and is that person or has no fewer rights
+          const taken = next.takeovers.get(String(a.step.number + 1)), whose = taken === undefined ? undefined : next.accounts.get(taken.device)
+          const confirms = taken && taken.older.includes(author) && !taken.out.includes(author) && whose !== undefined && (ownerOf(author) === whose || undominated(before, me, accountSubject(whose), at) === null)
+          const out = applySigners(genesis.logId, next, entry.id, me.slice(4), a, nowMs, vouched, new Set(back), confirms)
+          if (out === 'confirmed' && taken !== undefined) {
+            next.takeovers.delete(String(a.step.number + 1))
+            // The ones it put out are gone for good
+            for (const key of taken.out) removeDevice(key)
+            narrowed = true
+          }
           if (typeof out === 'string') {
             // What can never be done waits for nobody
             const ends = a.relation === 'signers_ask' && sameStep(a.step, next.signers.step) ? endsAfter(next, namedIn(a.changes), a.step, nowMs) : null
@@ -4779,6 +4951,16 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             break
           }
           if ('code' in out) return reject(out.code, out.reason)
+          for (const { number } of out.gone) takeBack(String(number))
+          // Whoever may sign for the log is somebody's device by more than a sign-in
+          for (const key of Object.keys(next.signers.devices).map(principalOf)) if (!(key in regs.signers.devices) && next.settledJoins.get(key) === false) next.settledJoins.set(key, true)
+          if (vouched !== null && standsAlone(next.signers, out.step.number)) {
+            const device = principalOf(asks!)
+            next.takeovers.set(String(out.step.number), {
+              device, atMs: nowMs, older: [...vouched.stops].map(principalOf).sort(), out: [], came: [], grants: [], members: [], invites: [], seals: [...next.seals].sort(), quorum: next.quorum,
+            })
+            for (const change of changes) if ('remove' in change) for (const key of change.remove) { putOut(String(out.step.number), principalOf(key)); narrowed = true }
+          }
           // Who orders goes back too, to what stood before the steps that are gone
           if (out.gone.length > 0) for (const [domain, segments] of [...next.domainFinality]) {
             const stands = segments.filter(({ step }) => !out.gone.some(gone => sameStep(gone, step)))
@@ -5049,6 +5231,17 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const seatReads = ({ source, audience }: { readonly source: string; readonly audience: string }): boolean =>
     before.subjectCapsOn(fromSubject(source, audience), PAGE).some(([cap, until]) => cap === 'read' && until >= at)
 
+  /**
+   * Whether a device of `who` needs nobody to confirm it, though it comes in on a sign-in's word. Whoever holds an invitation to more than reading
+   * and writing was let in by its author, if that person had nothing of the kind before: a host could say of any link that the owner holds it.
+   * And the first device of whoever governs a page that was made for them, where nobody ever did: nobody could confirm them.
+   */
+  const standsForItself = (who: string, role: string | undefined): boolean => {
+    const invited = role !== undefined && [...CONFIRMED_CAPABILITIES].some(cap => next.roleDefs.get(role)?.caps.includes(cap) === true)
+    return invited ? undominated(before, ANYONE, who, at, new Set(RUNTIME_CAPABILITIES.filter(cap => !CONFIRMED_CAPABILITIES.has(cap)))) === null
+      : (memberIndex(regs).devices.get(who)?.size ?? 0) === 0 && canOn(before, who, 'govern', PAGE, at) && !everGoverned(before, regs, at)
+  }
+
   if (pendingJoin !== undefined) {
     const join = pendingJoin
     // What the device would hold once signed in as its account (its organization groups included)
@@ -5080,7 +5273,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       setOrganizations(join.account, join.groups)
     } else {
       enrol(author)
-      if (!settled) next.settledJoins.set(author, false)
+      const stands = standsForItself(who, gives ? redeemed!.role : undefined)
+      if (!settled || (stands && next.settledJoins.get(author) === false)) next.settledJoins.set(author, stands)
       next.removedPeople.delete(join.account)
       bind(author, join.account)
       setOrganizations(join.account, join.groups)
@@ -5093,6 +5287,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const refused = check!.rules.settleSources({
       regs, next, author, nowMs, given, bySource, saysMore: assertions.some(a => a.relation !== 'seated'), seatReads, holderOf, welcome, enrol, narrows: () => { narrowed = true },
       tells: () => (isJoined(regs, author) && canOn(before, me, 'read', PAGE, at)) || issuerKey(genesis, author) !== undefined,
+      confirms: (group, account) => undominated(before, group, accountSubject(account), at) === null,
       keysOf: member => (subjectKind(member) === 'device' ? [principalOfSubject(member)] : devicesOf(member)),
       letsIn: group => direct('admit') && undominated(before, me, group, at) === null,
       queue: (device, request) => { queueJoinRequest(next.joinRequests, device, request) },
@@ -5118,7 +5313,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
 
   // Whoever holds a device could otherwise put another program under what it can't write itself
   // (where a group has the log, its proposal decides without the window: how else would it replace an approver who is gone).
-  const changed = regs.approval === null || approvedHere(regs, entry) || asGroup ? null
+  const changed = regs.approval === null || wentBack || approvedHere(regs, entry) || asGroup ? null
     : guardedChange(regs.approval, regs, next, entry.says)
   if (changed !== null) return reject('APPROVAL_REQUIRED', `${changed} changes only with an approval, given in the window that asks for it`)
 
@@ -5129,7 +5324,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   if (Object.keys(next.signers.proofs).some(key => gone(next, key) && !gone(regs, key))) return reject('SIGNERS_BY_STEP', "one of the owner's proofs goes by a step of who signs, and by nothing else")
 
   // What nobody lists gets more only by the quorum (see QuorumConfig). Most facts change nothing a right comes by
-  const guarded = regs.quorum !== null && next.quorum !== null && !appliedProposal && regs.quorum.gated.some(isGatedSubject) && !sameWays(regs, next)
+  const guarded = regs.quorum !== null && next.quorum !== null && !appliedProposal && !wentBack && regs.quorum.gated.some(isGatedSubject) && !sameWays(regs, next)
     ? unlisted(regs.quorum, regs, before, next) : null
   // Precompute pre-advance `before` queries while `fold.liveLookup` still reflects `regs`.
   const heldBefore = guarded === null ? null : heldBySubjects(before, guarded)
@@ -5173,6 +5368,19 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       if (readers.length > 0) priorGroupReaders.set(group, readers)
     }
   }
+
+  // Whoever was there before a sign-in took the page over says of what came by it that it is somebody's: then it stays, whatever becomes of the new device
+  for (const [step, taken] of [...next.takeovers]) if (taken.older.includes(author)) {
+    const said = new Set(ruled.flatMap(a => (a.relation === 'admit' || a.relation === 'approve_join' ? [principalOf(a.principalHex)] : [])))
+    if (taken.came.some(key => said.has(key))) next.takeovers.set(step, { ...taken, came: taken.came.filter(key => !said.has(key)) })
+  }
+
+  /** What whoever was there before a takeover had until now: they lose nothing by who came with it. Their person's own devices may be put out, which the one act undoes: then it is that person's that counts. */
+  const heldByOlder = ruled.every(a => a.relation === 'seated') ? [] : [...next.takeovers].flatMap(([step, taken]) => (!regs.takeovers.has(step) || taken.older.includes(author) ? [] : taken.older.map(key => {
+    const account = regs.accounts.get(key), own = account !== undefined && account === regs.accounts.get(taken.device) && !regs.keyringScopes.has(key)
+    const who = own && next.revoked.has(key) ? accountSubject(account) : deviceSubjectOf(key)
+    return { key, who, caps: capsOn(before, who, PAGE, at), bound: account === next.accounts.get(key) }
+  })))
 
   const fresh = numberCohorts(next.cohorts, memberIndex(next).changes.named)
 
@@ -5220,6 +5428,19 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   // authority is sealed: then nothing changes it anyway)
   if (wasGovernable && !governable(after)) {
     return refuseAfter('AUTHORITY_UNGOVERNABLE', 'this would leave no one governing the page')
+  }
+  for (const { key, who, caps, bound } of heldByOlder) if (!bound || caps.some(cap => !canOn(after, who, cap, PAGE, at))) {
+    return refuseAfter('AUTHORITY_OLDER_KEY', `${key.slice(0, 16)} was here before a sign-in took this page over, and loses nothing by it`)
+  }
+  for (const [step, taken] of next.takeovers) if (regs.takeovers.has(step) && !taken.older.includes(author)) {
+    if (next.authorityRules !== regs.authorityRules) return refuseAfter('AUTHORITY_OLDER_KEY', 'the rules stay while somebody who was here before a sign-in took this page over can take it back')
+    if (author !== taken.device && !taken.came.includes(author) && !assertions.some(a => a.relation === 'redeem' && taken.invites.includes(a.inviteId))) continue
+    const added = (now: ReadonlyMap<string, unknown>, was: ReadonlyMap<string, unknown>, had: readonly string[]): readonly string[] => [...new Set([...had, ...[...keysChanged(was, now)].filter(k => now.has(k) && !was.has(k))])]
+    const confirmed = [...keysChanged(regs.settledJoins, next.settledJoins)].filter(key => regs.settledJoins.get(key) === false && next.settledJoins.get(key) !== false && !next.revoked.has(key))
+    next.takeovers.set(step, {
+      ...taken, out: taken.out.filter(key => next.revoked.has(key)), came: [...new Set([...taken.came, ...[...enrolled].map(principalOfSubject).filter(key => !regs.devices.has(key) || regs.revoked.has(key)), ...confirmed])].filter(key => key !== taken.device && !next.revoked.has(key)),
+      grants: added(next.grants, regs.grants, taken.grants), members: added(next.groupMembers, regs.groupMembers, taken.members), invites: added(next.invites, regs.invites, taken.invites),
+    })
   }
   const shut = lettingIn.find(k => !canOn(after, k.subject, 'admit', PAGE, k.fromMs))
   if (shut !== undefined) {

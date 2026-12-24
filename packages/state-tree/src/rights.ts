@@ -20,7 +20,10 @@ export interface HeldRight {
   readonly until: number
   /** `AudienceRow.lost` under this root. */
   readonly lost: number
-  /** Whether the log let this device in by more than a sign-in's word. */
+  /**
+   * Whether more than a host's word stands behind this device. Where it is false, the person has the right and the device only reads and writes for
+   * them: an audience about letting people in, removing them or governing takes `true` (docs/AUTHORITY_MODEL.md §2.15).
+   */
   readonly confirmed: boolean
 }
 

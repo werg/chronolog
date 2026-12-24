@@ -209,8 +209,10 @@ describe('authority as signed facts', () => {
     const s = setup()
     const laptop = createLogIdentity()
     const admin = createLogIdentity()
-    // The owner's second device signs in as the owner's account: it holds owner through it
+    // The owner's second device signs in as the owner's account: once the first one confirmed it, it holds owner through it
     expect(s.join(laptop, 'acct:owner', 1_000, 1_000).ok).toBe(true)
+    expect(s.can(laptop, 'govern')).toBe(false)
+    expect(s.submit(s.owner, admitAs(laptop.id, null, 'acct:owner')).ok).toBe(true)
     expect(s.can(laptop, 'govern')).toBe(true)
     expect(s.submit(s.owner, admitAs(admin.id, 'admin')).ok).toBe(true)
     expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: laptop.id }]).ok).toBe(true)
@@ -439,6 +441,9 @@ describe('authority as signed facts', () => {
     // A grant to an account reaches every device that signs in as it
     expect(submit(owner, [grant(account('acct:carol'), 'admin')]).ok).toBe(true)
     expect(join(laptop, 'acct:carol', 2_000, 2_000).ok).toBe(true)
+    // It reads and writes. The rest waits until somebody says that the device is Carol's
+    expect([can(laptop, 'write'), can(laptop, 'admit')]).toEqual([true, false])
+    expect(submit(owner, admitAs(laptop.id, null, 'acct:carol')).ok).toBe(true)
     expect(can(laptop, 'admit')).toBe(true)
 
     // A removed device cannot rejoin by itself
@@ -582,13 +587,12 @@ describe('a page that holds every account back', () => {
     expect(s.submit(s.owner, [{ relation: 'grant', subject: 'acct:acct:bea', role: 'owner', target: PAGE }]).ok).toBe(true)
     // On a page that takes the sign-in's word an admitter may let it in as that account, and approves nothing by it
     expect(s.submit(admin, admitAs(phone.id, null, 'acct:bea')).ok).toBe(true)
-    expect([s.role(phone), s.regs().settledJoins.get(phone.id)]).toEqual(['owner', false])
+    expect([s.role(phone), s.can(phone, 'govern'), s.regs().settledJoins.get(phone.id)]).toEqual(['writer', false, false])
     expect(s.submit(s.owner, admitAs(tablet.id, null, 'acct:bea')).ok).toBe(true)
     expect(s.regs().settledJoins.get(tablet.id)).not.toBe(false)
-    // So a keyring the phone enrolls is nobody's, until a device the page approved enrolls it
+    // So the phone enrolls no keyring: a device the page approved does
     const enroll: AuthorityAssertion = { relation: 'admit', principalHex: code.id, keyringScope: 'recovery' }
-    expect(s.submit(phone, [enroll]).ok).toBe(true)
-    expect(s.regs().keyringOwners.get(code.id)?.accountId).toBeUndefined()
+    expect(s.submit(phone, [enroll])).toMatchObject({ ok: false, code: 'AUTHORITY_UNCONFIRMED' })
     expect(s.submit(tablet, [enroll], 2_000).ok).toBe(true)
     expect(s.regs().keyringOwners.get(code.id)).toEqual({ accountId: 'acct:bea', principalHex: tablet.id, atMs: 2_000 })
     // Then nobody enrolls it away
@@ -1049,7 +1053,7 @@ describe('open grants, organization groups and join requests', () => {
     expect(s.member(stranger)).toBe(false)
     const ownerTablet = createLogIdentity()
     expect(s.join(ownerTablet, 'acct:owner', 1_000, 1_000).ok).toBe(true)
-    expect(s.role(ownerTablet)).toBe('owner')
+    expect([s.role(ownerTablet), s.can(ownerTablet, 'write'), s.can(ownerTablet, 'govern')]).toEqual(['writer', true, false])
     expect(s.submit(s.owner, [grant('org:github-org:acme', 'writer')]).ok).toBe(true)
     const colleague = createLogIdentity()
     expect(groupJoin(s, colleague, 'acct:colleague', ['github-org:acme']).ok).toBe(true)
@@ -1510,14 +1514,18 @@ describe('keyrings', () => {
     expect(s.submit(s.owner, [...admitAs(admin.id, 'admin', 'acct:admin')]).ok).toBe(true)
     expect(s.submit(admin, admitKeyringAs(keyring.id, 'owner', 'recovery')).ok).toBe(false)
     expect(s.regs().devices.has(keyring.id)).toBe(false)
-    expect(s.submit(admin, admitKeyringAs(keyring.id, 'reader', 'recovery')).ok).toBe(true)
+    expect(s.submit(admin, admitKeyringAs(keyring.id, 'reader', 'recovery', false)).ok).toBe(true)
     expect(s.submit(s.owner, [grant(deviceSubjectOf(keyring.id), 'owner')]).ok).toBe(true)
     expect(s.role(keyring)).toBe('owner')
     // A new keyring of a scope holds what the scope holds: an admin cannot add one to an owning scope
     expect(s.submit(s.owner, [grant('keyring:central', 'owner')]).ok).toBe(true)
     expect(s.submit(admin, admitKeyringAs(device.id, 'reader', 'central'))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect(s.submit(s.owner, admitKeyringAs(device.id, 'reader', 'central')).ok).toBe(true)
+    expect(s.submit(s.owner, admitKeyringAs(device.id, 'reader', 'central', false)).ok).toBe(true)
     expect(s.role(device)).toBe('owner')
+    // One that a host has too owns nothing by it
+    const held = createLogIdentity()
+    expect(s.submit(s.owner, admitKeyringAs(held.id, 'reader', 'central')).ok).toBe(true)
+    expect([s.can(held, 'admit'), s.can(held, 'govern')]).toEqual([true, false])
     expectReplayAgrees(s)
   })
 
@@ -1880,7 +1888,7 @@ describe('grants, cuts and seals', () => {
     const s = setup()
     const co = createLogIdentity()
     expect(s.submit(s.owner, [grant(account('acct:co'), 'owner')]).ok).toBe(true)
-    expect(s.join(co, 'acct:co', 1_000, 1_000).ok).toBe(true)
+    expect(s.submit(s.owner, admitAs(co.id, null, 'acct:co')).ok).toBe(true)
     expect(s.can(co, 'govern')).toBe(true)
     expect(s.submit(co, [revokeGrant(account('acct:owner'), 'owner')])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(s.can(s.owner, 'govern')).toBe(true)

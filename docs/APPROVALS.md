@@ -71,7 +71,7 @@ button.onclick = async () => {
 }
 ```
 
-`submit`, `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic`, `rebindTopic`, `setSource` and `setApproval` take `approved`. It works from a page whose session runs in a Worker too.
+`confirmDevice`, `letSign` and `removeDevice` take the window as `with` or in `proofs`. `submit`, `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic`, `rebindTopic`, `setSource` and `setApproval` take `approved`. It works from a page whose session runs in a Worker too.
 
 - `removeDevice(device, { approved })` locks a lost device out ([shown rows](SHOWN.md) §1). It asks for two entries under one yes: a vote for the state in which that device is gone, and what the passkey says of who
   signs for the log. The vote names whom it puts out and which device takes the place of the one that signs (`draft.vote.out`), and does nothing else elsewhere. So the window can show all of it without asking the page.
@@ -100,6 +100,8 @@ Give it an **origin of its own**, with nothing else on it that others can change
 
 - **What stands there comes from what it signs.** A merge names two commits. The window gets their directories and files from the page and checks each against its hash, then compares them itself. All changed files are listed and each opens, however many there are.
 - **What others wrote stands as theirs**, with characters shown that would hide something: the commit's message, its author's name.
+- **A device to confirm** ([authority](AUTHORITY_MODEL.md) §2.15) is shown with the four digits that it shows itself, if it is there. The window works them out with that device. The page only passes the messages on (`app.approvalObject`), and
+  has one guess in 10,000. On the new device itself there is nothing to compare, and the window says so.
 - **What it can't show, it doesn't sign.** An unknown field, a second command beside the first or a missing directory: there is no button.
 - Its key comes out of the passkey for one yes, signs that, and is wiped. It is another key for the logs of each device that began one. No page gets it.
 - The button works after a moment in front, so a double click on the page agrees to nothing.
