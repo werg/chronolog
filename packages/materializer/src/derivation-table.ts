@@ -11,7 +11,7 @@ import {
   describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
-import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
+import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult, type FetchMissing } from './derivation-job.js'
 export { runDerivationJob }
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
@@ -23,6 +23,7 @@ export {
 } from './program-builds.js'
 export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export { readWasiProcV3Descriptor, wasiProcV3Needs, wasiProcV3Packages } from './wasi-proc-v3.js'
+export type { MissingContent } from './derivation-job.js'
 export { clearWarmContinuationInstances, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
@@ -240,6 +241,8 @@ export interface DerivationTableOptions {
    * eligible claims in `trust` mode. `sealed`: in a private domain, where copies of them lie, by one claimer or several.
    */
   readonly fetchClaimNodes?: (hashes: readonly string[], sealed?: readonly (readonly [hash: string, at: string])[]) => Promise<void>
+  /** Fetch from the log what a run lacks, while it waits (`DerivationJobEnv.fetchMissing`). */
+  readonly fetchMissing?: FetchMissing
   /** A program names this image: the image and all it links belong to no log, and are asked for without naming one. */
   readonly imageNamed?: (hash: string) => Promise<void>
   /**
@@ -1711,7 +1714,8 @@ export class DerivationTable implements DeriveHost {
     const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry; readonly jetRunsOnWorkers?: (jet: ChronologJet) => boolean }
     // Builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
-      ...(this.#options.builds === undefined ? {} : { programBuilds: this.#ahead.forRun(this.#runBuilds(this.#options.builds)) }) }
+      ...(this.#options.builds === undefined ? {} : { programBuilds: this.#ahead.forRun(this.#runBuilds(this.#options.builds)) }),
+      ...(this.#options.fetchMissing === undefined ? {} : { fetchMissing: this.#options.fetchMissing }) }
     if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)
     return runDerivationJob(job, {
       ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),

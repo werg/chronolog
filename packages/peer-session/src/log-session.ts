@@ -115,6 +115,7 @@ import type {
   WasmContinuationCompileOptions,
   DerivationStep,
   VerifyTally,
+  MissingContent,
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
 import { IDLE_CONTENT_LIMIT, IdlePrefetcher, contentRefsIn, deviceSavesData, pageVisible, storageFree, type IdleHandle, type IdleJob } from './idle-prefetch.js'
@@ -997,6 +998,14 @@ export class LogSession {
     await this.fetchContent(hashes, undefined, { links: false, isPublic })
   }
 
+  /** What a run in `domain` lacks: the run waits for it. What nobody gives, or the service may not be asked for, its fold asks for once more. */
+  async #fetchForRun(cas: ContentAddressedStore, domain: string, missing: MissingContent, signal?: AbortSignal): Promise<void> {
+    const isPublic = domainLabel(this.#domainSpecs.get(domain)) === 'public', hashes = 'tree' in missing ? [missing.tree] : missing.nodes
+    // The run may be a trial's, which may have the name from a private domain
+    if (isPublic) await this.#states.refuseForeign(hashes)
+    await this.#fetchContentInto(cas, hashes, { isPublic, ...('tree' in missing ? {} : { links: false }), ...(signal === undefined ? {} : { signal }) })
+  }
+
   /** Index an entry's execution claims (kept until the derivation module loads). */
   #ingestClaims(domain: string, entry: LogEntry): void {
     ingestClaims(this.#derivationAccess, domain, entry)
@@ -1739,6 +1748,7 @@ export class LogSession {
               !this.demand.actsOn(binding.domain, this.#tableTopics(table, binding.domain)),
           } }),
           fetchClaimNodes: (hashes, sealed) => this.#fetchClaimNodes(binding.domain, hashes, sealed),
+          fetchMissing: missing => this.#fetchForRun(modules.cas, binding.domain, missing),
           imageNamed: hash => this.imageNamed(hash),
           builds: this.#buildsFor(binding.domain, binding.topics),
           fetchProgram: async ref => {
@@ -13079,6 +13089,7 @@ export class LogSession {
       deriveOptions: this.#deriveOptions,
       get derivations() { return session.#derivations },
       fetchContentInto: (...args) => this.#fetchContentInto(...args),
+      fetchForRun: (...asked) => this.#fetchForRun(...asked),
       blobOf: (...args) => this.#blobOf(...args),
       latestAnswer: fn => this.#latestAnswer(fn),
       buildsFor: (domain, names) => this.#buildsFor(domain, names),

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
   clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
@@ -255,6 +255,35 @@ describe('a run\'s package faults', () => {
     for (const [name, nodes] of libraries) if (name !== 'lib3') expect(overlap(got, nodes).filter(h => !indexes.has(h))).toEqual([])
     expect(overlap(got, unread)).toEqual([])
     expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
+  }, 60_000)
+
+  it('a cold run waits for each drive file the device lacks: its write is not folded again for each, in the log or in a scratchpad', async context => {
+    const files = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`/f${i}.txt`, `file ${i}\n`.repeat(900)]))
+    const { writer, cold, drive } = await packageLog(context, () => ['tool', ...Object.keys(files).flatMap((path, i) => [...(i > 0 ? [';;'] : []), 'cat', `/mnt${path}`])],
+      { write: false, drives: { many: files } })
+    const submission = { updates: [{ topic: 'tool', command: 'run', input: { drive: 'many' } }] }
+    const trial = await cold()
+    expect(await (await writer.submit(submission)).finalized()).toMatchObject({ outcome: 'accepted' })
+    const expected = await writer.query('tool', null)
+    expect(expected).toMatchObject({ exitCode: 0 })
+    const once = (work: () => Promise<unknown>) => async () => {
+      clearPureWasiProcV3Memo()
+      resetPerfCounters()
+      await work()
+      const counters = perfCounters()
+      // Once more for what the run needs before it starts, never once per file
+      expect(counters['vm.reduce']).toBeLessThanOrEqual(2)
+      expect(counters['wasi-proc-v3.fault-fetch']).toBeGreaterThanOrEqual(1)
+    }
+    await once(async () => {
+      const scratch = await trial.branch({ domain: 'os', follow: false, scratchpad: true })
+      context.onTestFinished(() => scratch.close())
+      expect(await scratch.submit(submission)).toMatchObject({ accepted: true })
+      expect(await scratch.query('tool', null)).toEqual(expected)
+      // Into the scratchpad, as all it fetches
+      for (const file of Object.values(drive.many!.pageRoots)) expect(await trial.cas.get(file, 'public')).toBeNull()
+    })()
+    await once(async () => { expect(await (await cold()).query('tool', null)).toEqual(expected) })()
   }, 60_000)
 
   it('a run\'s fetch of package roots joins an idle prefetch of one already in flight, which goes on afterwards', async context => {

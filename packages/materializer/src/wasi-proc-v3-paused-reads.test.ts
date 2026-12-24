@@ -6,6 +6,9 @@ import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@
 import { CAS_BLOB_CHUNK_BYTES, ContentAddressedStore, computeBlobDagHash, MemoryBytesStore, parseCasRef, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { afterEach, expect, it } from 'vitest'
+import type { FetchMissing } from './derivation-job.js'
+import { HOST_READS } from './reducer-host.js'
+import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
 import { HostFaultError } from './sandbox-errors.js'
 import { compileWasmContinuation, compileWasmContinuationSide } from './wasm-continuation-compiler.js'
 import { sideBuildKey } from './program-builds.js'
@@ -70,12 +73,12 @@ async function stepOf(d: Device, paths: readonly string[], context: JsonValue, m
   const all = new MemoryBytesStore()
   await new ContentAddressedStore({ store: all }).putManyVerified(await d.cas.collectSubgraph(roots, { maxNodes: 10_000, maxBytes: 1 << 28 }))
   let runs = 0
-  const run = async (cas: ContentAddressedStore) => {
+  const run = async (cas: ContentAddressedStore, fetchMissing?: FetchMissing) => {
     // A step run again loads what it stopped for before it begins: each run here is another step's, by a package it does not look at
     const packages = { ...mounted, [`run${++runs}`]: program }
     clearPureWasiProcV3Memo()
     resetPerfCounters()
-    const result = await executeWasiProcV3({ cas, partition: 'public', context, inputs: { quantum: { entry: '_start' } },
+    const result = await executeWasiProcV3({ cas, partition: 'public', context, inputs: { quantum: { entry: '_start' } }, ...(fetchMissing === undefined ? {} : { fetchMissing }),
       descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages, program, maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 500_000_000 } })
     return { result, pauses: perfCounters()['wasi-proc-v3.fault-pause'] ?? 0, restarts: perfCounters()['wasi-proc-v3.fault-restart'] ?? 0 }
   }
@@ -83,6 +86,7 @@ async function stepOf(d: Device, paths: readonly string[], context: JsonValue, m
     all,
     inMemory: async () => (await run(d.cas)).result,
     pausing: (store: BytesStore = all) => run(new ContentAddressedStore({ store })),
+    fetching: (store: BytesStore, fetchMissing: FetchMissing) => run(new ContentAddressedStore({ store }), fetchMissing),
     startingAgain: async (store: BytesStore = all) => {
       delete engine.Suspending
       try { return await run(new ContentAddressedStore({ store })) } finally { engine.Suspending = Suspending }
@@ -220,6 +224,40 @@ it('an answer from the web whose body is not loaded yet is read once it is, and 
   expect(cold).toMatchObject({ status: 'exited', exitCode: 0 })
   expect(cold.stdout).toContain(new TextDecoder().decode(body))
   expect(cold).toEqual(await step(d.cas, next))
+})
+
+it('a step pauses for what the device\'s store lacks while the session asks the log for it, from a worker too, and ends for it only where nobody gives it', async () => {
+  const d = await device()
+  const step = await stepOf(d, paths(20), await d.drive(files(20)))
+  const expected = await step.inMemory()
+  const everything = new ContentAddressedStore({ store: step.all })
+  // The device holds the program and the drive's index, and none of the files' contents
+  const contents = new Set(Array.from({ length: 20 }, (_, i) => computeBlobDagHash(text(i))))
+  const lacking = async () => {
+    const store = new MemoryBytesStore()
+    for (const { key, value } of await step.all.entries()) if (![...contents].some(hash => key.endsWith(hash))) await store.put(key, value)
+    return store
+  }
+  const asked: string[] = []
+  const log = (store: MemoryBytesStore, given = (_hash: string) => true): FetchMissing => async missing => {
+    for (const hash of 'tree' in missing ? [missing.tree] : missing.nodes) {
+      asked.push(hash)
+      if (given(hash)) await new ContentAddressedStore({ store }).putManyVerified(await everything.collectSubgraph([hash], { maxNodes: 100, maxBytes: 1 << 24 }))
+    }
+  }
+  const store = await lacking(), onWorker = await lacking()
+  const here = await step.fetching(store, log(store))
+  expect(here.result).toEqual(expected)
+  expect(here.pauses).toBeGreaterThanOrEqual(20)
+  expect(here.restarts).toBe(0)
+  expect([...asked].sort()).toEqual([...contents].sort())
+  const job = { cas: d.cas, fetchMissing: log(onWorker) }
+  const reads = new HostReads(async read => ({ value: read.kind === 'missing' ? await HOST_READS.missing.serve({ job }, read.payload) : null }))
+  expect(await step.fetching(onWorker, JOB_READ_PROXIES.missing(reads).fetchMissing!)).toEqual(here)
+  // One of them nobody gives, or the way there fails: the step ends for it, as where it cannot ask
+  const [never] = contents, without = await lacking()
+  await expect(step.fetching(without, log(without, hash => hash !== never))).rejects.toMatchObject({ hash: never })
+  await expect(step.fetching(await lacking(), () => Promise.reject(new Error('offline')))).rejects.toThrow('MISSING_DEPENDENCY')
 })
 
 it('a program that loads libraries pauses in each dlopen for a build it lacks, and answers as with all of them compiled', async () => {

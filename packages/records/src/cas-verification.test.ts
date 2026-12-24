@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, encodeCanonicalCbor, hashDomainSync, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hashDomainSync, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from './bytes-store.js'
-import { ContentAddressedStore, computeCasHash, encodeCasNode, hashCasNode } from './cas.js'
+import { ContentAddressedStore, computeCasHash, decodeCasNode, encodeCasNode, hashCasNode } from './cas.js'
 
 describe('exact-byte CAS verification reuse', () => {
   it('checks a bare leaf once, reuses verified bytes and refuses a changed payload', async () => {
@@ -112,5 +112,51 @@ describe('exact-byte CAS verification reuse', () => {
     expect(cas.hasSync(hash)).toBe(false)
     expect(cas.getSync(hash)).toBeNull()
     expect(await store.get(`cas/priv/${hash}`)).toBeNull()
+  })
+})
+
+describe('a node\'s encoding', () => {
+  const link = (i: number) => bytesToHex(hashDomainSync('cas', utf8(String(i))))
+  const written = (data: Uint8Array, links: readonly string[]) => encodeCanonicalCbor([data, links.map(hexToBytes)])
+  /** What the general decoder makes of `encoded`: the node, or the error it names. */
+  const general = (encoded: Uint8Array) => {
+    try {
+      const value = assertCanonicalCbor(encoded, DEFAULT_DECODE_LIMITS)
+      if (!Array.isArray(value) || value.length !== 2 || !(value[0] instanceof Uint8Array) || !Array.isArray(value[1])) return 'CAS_NODE_INVALID'
+      if (value[1].some(item => !(item instanceof Uint8Array) || item.length !== 32)) return 'CAS_NODE_LINK_INVALID'
+      return { bytes: value[0], links: (value[1] as Uint8Array[]).map(bytesToHex) }
+    } catch (error) { return (error as Error).message }
+  }
+  const decoded = (encoded: Uint8Array) => { try { return decodeCasNode(encoded) } catch (error) { return (error as Error).message } }
+
+  it('is canonical CBOR at every length of a head, and read back as written', () => {
+    for (const size of [0, 1, 23, 24, 255, 256, 4096, 65_535, 65_536, 70_000]) {
+      for (const count of [0, 1, 23, 24, 300]) {
+        const data = Uint8Array.from({ length: size }, (_, i) => i * 7), links = Array.from({ length: count }, (_, i) => link(i)).sort()
+        const encoded = encodeCasNode(data, links)
+        expect(encoded).toEqual(written(data, links))
+        expect(decodeCasNode(encoded)).toEqual({ bytes: data, links })
+      }
+    }
+  })
+
+  it('is refused, with the same error, wherever canonical CBOR of a node is changed, cut, extended or written longer', () => {
+    const samples = [encodeCasNode(utf8('ab')), encodeCasNode(new Uint8Array(30), [link(1)]), encodeCasNode(new Uint8Array(300), [link(1), link(2)].sort())]
+    let refused = 0
+    const check = (encoded: Uint8Array) => { const want = general(encoded); expect(decoded(encoded)).toEqual(want); if (typeof want === 'string') refused++ }
+    for (const sample of samples) {
+      const heads = [...sample.keys()].filter(i => i < 6 || i > sample.length - 72)
+      for (const i of heads) for (const value of [0, 1, 0x18, 0x20, 0x40, 0x57, 0x58, 0x59, 0x5b, 0x5f, 0x80, 0x82, 0x83, 0x98, 0x9f, 0xff]) check(sample.map((b, at) => at === i ? value : b))
+      for (let i = 0; i < sample.length; i += 1 + (sample.length >> 6)) check(sample.slice(0, i))
+      check(Uint8Array.of(...sample, 0))
+    }
+    // Heads longer than they need be: of the array, the data, the list and a link
+    const body = utf8('ab'), id = hexToBytes(link(1))
+    for (const [array, data, list, name] of [[[0x98, 2], [0x42], [0x81], [0x58, 32]], [[0x82], [0x58, 2], [0x81], [0x58, 32]], [[0x82], [0x59, 0, 2], [0x81], [0x58, 32]], [[0x82], [0x42], [0x98, 1], [0x58, 32]], [[0x82], [0x42], [0x81], [0x59, 0, 32]]] as const) {
+      const longer = Uint8Array.of(...array, ...data, ...body, ...list, ...name, ...id)
+      expect(general(longer)).toMatch(/shortest/u)
+      check(longer)
+    }
+    expect(refused).toBeGreaterThan(300)
   })
 })

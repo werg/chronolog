@@ -597,7 +597,7 @@ const isFunction = (value: unknown): value is GuestFunction => typeof value === 
 /** Resolves and loads side modules for one process. */
 export class DynamicLinker {
   readonly state: DynamicLinkState
-  readonly #host: DynamicLinkHost
+  #serving: DynamicLinkHost | null
   readonly #main: Readonly<Record<string, unknown>>
   readonly #table: WebAssembly.Table
   readonly #memory: WebAssembly.Memory
@@ -609,7 +609,7 @@ export class DynamicLinker {
   readonly #mainTableEnd: number
 
   constructor(host: DynamicLinkHost, main: { readonly exports: Readonly<Record<string, unknown>> }, state: DynamicLinkState = emptyDynamicLinkState()) {
-    this.#host = host
+    this.#serving = host
     this.#main = main.exports
     const table = this.#main.__indirect_function_table
     const memory = this.#main.memory
@@ -621,6 +621,14 @@ export class DynamicLinker {
     this.#mainTableEnd = table.length
     if (this.state.tableSize === 0) this.state.tableSize = table.length
   }
+
+  get #host(): DynamicLinkHost {
+    if (this.#serving === null) throw new Error('WASM_DYNAMIC_LINK_UNBOUND')
+    return this.#serving
+  }
+
+  /** Who answers from here on: the next step, over the same instances, or nobody between two steps. */
+  serve(host: DynamicLinkHost | null): void { this.#serving = host }
 
   /** Guest code run from a host call. An exception that escapes it is a trap, as at the entry. */
   #call(call: () => number): number {

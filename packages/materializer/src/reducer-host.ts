@@ -17,7 +17,7 @@ import { TopicPage, applyWorkerJetReport, topicSource, COMPUTE_PRIORITIES, compu
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
-import type { DerivationJob, DerivationJobEnv, DerivationJobResult } from './derivation-job.js'
+import type { DerivationJob, DerivationJobEnv, DerivationJobResult, MissingContent } from './derivation-job.js'
 import { programOf, programStart, type ProgramStart } from './program-start.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { MissingContentNodesError, MissingContentTreeError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
@@ -253,6 +253,8 @@ export type FromWorker =
  *   the build the run's packages pin for it, `pinned`), the session's `find(key, pinned)`; with `programRef` and its `format` too, `built(key, programRef, format)`. The build's bytes
  *   are among the job's durable writes, stored when it answers; a build whose bytes never arrived
  *   cannot be read, so it is not taken but built again.
+ * - `missing`: content a WASI derivation job lacks and the session's store too (`fetchMissing`): the session asks
+ *   the log for it, and the job reads it from the store.
  * - `builtin`: the worker loads `chronolog:machine` through the session's runtime
  *   (`builtins.load`), so its state and load progress show where the application looks; and
  *   `chronolog:sqlite`, whose compiled module the session posts to the worker before it answers
@@ -267,6 +269,7 @@ export interface HostReadPayloads {
   readonly topicList: Record<string, never>
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string } | { readonly key: string; readonly programRef: string; readonly format: string }
+  readonly missing: MissingContent
   readonly builtin: { readonly builtin: 'chronolog:machine' | 'chronolog:sqlite' }
 }
 export type HostReadKind = keyof HostReadPayloads
@@ -368,6 +371,13 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
       if (builds === undefined) return undefined
       if (!('programRef' in payload)) return (await builds.find(payload.key, payload.pinned)) ?? null
       await builds.built(payload.key, payload.programRef, payload.format)
+      return null
+    },
+  },
+  missing: {
+    offered: (context: HostReadContext): boolean => context.job?.fetchMissing !== undefined,
+    async serve({ job }: HostReadContext, missing: HostReadPayloads['missing']): Promise<unknown> {
+      await job?.fetchMissing?.(missing)
       return null
     },
   },

@@ -29,6 +29,7 @@ import {
 import { packageNodeOf } from './decoded-nodes.js'
 import { DESCRIPTOR_CONTENT, WASI_PROC_V3_DESCRIPTOR_FORMAT } from './named-content.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
+import type { FetchMissing } from './derivation-job.js'
 import { loadedReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
@@ -2091,6 +2092,8 @@ export interface ExecuteWasiProcV3Options {
   readonly memory?: 'lazy' | 'eager'
   /** Fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
+  /** Fetch from the log what this device lacks for the run, which waits for it. */
+  readonly fetchMissing?: FetchMissing
 }
 
 /** Remember what a child may change: the drive and `/tmp`, writes staged for topics, its open files, and the output held. */
@@ -3641,6 +3644,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       ...(typeof inputs.intentId === 'string' ? { intentId: inputs.intentId } : {}),
       ...(options.memory !== undefined ? { memory: options.memory } : {}),
       ...(options.fetchNodes !== undefined ? { fetchNodes: options.fetchNodes } : {}),
+      ...(options.fetchMissing !== undefined ? { fetchMissing: options.fetchMissing } : {}),
       partition,
       ...(options.programBuilds !== undefined ? { builds: options.programBuilds } : {}),
       ...(builds !== undefined ? { pinnedBuilds: builds.pinned } : {}),
@@ -3734,7 +3738,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     }
     const prepare = async (stop: PendingWasmCompileError | MissingDependencyError, ref: string, bin?: string): Promise<void> => {
       const done = async (wait: typeof stop): Promise<boolean> => {
-        if (!(wait instanceof PendingWasmCompileError)) return loadWasiFault(cas, wait, readPart, hydrated)
+        if (!(wait instanceof PendingWasmCompileError)) return loadWasiFault(cas, wait, readPart, hydrated, options.fetchMissing)
         await wait.compile()
         return true
       }
@@ -3920,7 +3924,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (err instanceof PendingContentError) { await err.fetch(); continue }
           if (err instanceof MissingDependencyError) {
             lost = { hash: err.hash, times: err.hash === lost.hash ? lost.times + 1 : 1 }
-            if (lost.times > MAX_LOSSES || !await loadWasiFault(cas, err, readPart, hydrated)) throw err
+            if (lost.times > MAX_LOSSES || !await loadWasiFault(cas, err, readPart, hydrated, options.fetchMissing)) throw err
             perfCount('wasi-proc-v3.fault-restart')
             await faults.after(err)
             continue

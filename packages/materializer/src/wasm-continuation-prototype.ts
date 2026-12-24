@@ -18,7 +18,7 @@ import { ContinuationFrames, WASM_CONTINUATION_FRAME_MEMORY_BYTES, WASM_CONTINUA
 import { stripResidencyGuards } from './wasm-strip-residency.js'
 import {
   completeWasiImports, deferredDynamicLinkImports, DYNAMIC_LINK_FUNCTIONS, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isDynamicMain, isModuleRefusal,
-  type DynamicLinkState, type LinkedModule, type SideModule, MAX_CACHED_LIBRARIES,
+  type DynamicLinkHost, type DynamicLinkState, type LinkedModule, type SideModule, MAX_CACHED_LIBRARIES,
 } from './wasm-dynamic-linking.js'
 
 export const WASM_CONTINUATION_TRANSFORM = 'chronolog-asyncify-secondary-memory-prototype/v2' as const
@@ -513,9 +513,16 @@ interface WarmHostSlot {
     readonly extraImports: WebAssembly.Imports | undefined
     readonly poll: () => void
     readonly miss: (address: number) => void
-    readonly nest: (fn: number, weight: number) => void
+    readonly nest: (module: number, fn: number, weight: number) => void
     readonly reads: PausedReads
   } | null
+}
+
+/** The libraries of a kept instance, and the loaded set (`encodeLinkRow`) its checkpoint names. */
+interface LinkedLibraries {
+  readonly linker: DynamicLinker
+  readonly programs: ReadonlyMap<string, WasmContinuationProgram>
+  readonly row: Uint8Array
 }
 
 interface WarmContinuationInstance {
@@ -539,6 +546,7 @@ interface WarmContinuationInstance {
   readonly slot: WarmHostSlot
   readonly dl: ReturnType<typeof deferredDynamicLinkImports>
   readonly hasDynamicLinking: boolean
+  readonly libraries?: LinkedLibraries
   readonly parkedAtMs: number
 }
 
@@ -598,6 +606,8 @@ function isFullyResident(residentPages: Uint8Array): boolean {
   return true
 }
 
+const NO_LINK = new Uint8Array(0)
+
 function takeWarmInstance(
   key: string,
   commitment: string,
@@ -607,6 +617,7 @@ function takeWarmInstance(
   maxFuel: number,
   imageBytes: number,
   hasDynamicLinking: boolean,
+  link: Uint8Array | undefined,
   allowedModules: readonly WebAssembly.Module[],
 ): WarmContinuationInstance | undefined {
   const entry = warmInstances.get(key)
@@ -623,32 +634,54 @@ function takeWarmInstance(
     entry.maxFuel !== maxFuel ||
     entry.imageBytes !== imageBytes ||
     entry.memory.buffer.byteLength !== imageBytes ||
-    entry.hasDynamicLinking !== hasDynamicLinking
+    entry.hasDynamicLinking !== hasDynamicLinking ||
+    !equalBytes(entry.libraries?.row ?? NO_LINK, link ?? NO_LINK)
   ) {
     return undefined
   }
   return entry
 }
 
-function parkWarmInstanceEntry(entry: WarmContinuationInstance): void {
+/** Let go of the oldest kept instances until no more than `limit` instances and `bytes` are left. */
+function shrinkWarmInstances(limit: number, bytes: number): void {
+  for (const [key, entry] of warmInstances) {
+    if (warmInstances.size <= limit && warmInstanceBytes <= bytes) return
+    warmInstances.delete(key)
+    warmInstanceBytes -= entry.accountingBytes
+  }
+}
+
+/** What instances are kept now, and how much memory they hold. */
+export function warmContinuationInstances(): { readonly count: number; readonly bytes: number } {
+  return { count: warmInstances.size, bytes: warmInstanceBytes }
+}
+
+function parkWarmInstanceEntry(parked: WarmContinuationInstance): void {
+  // The snapshot only saves the next step the work of finding what changed: a large program goes without it
+  const { snapshotMemory: _, ...bare } = parked
+  const entry = parked.accountingBytes > MAX_WARM_MEMORY_BYTES ? { ...bare, accountingBytes: parked.imageBytes } : parked
   if (entry.accountingBytes > MAX_WARM_MEMORY_BYTES) return
   const existing = warmInstances.get(entry.key)
   if (existing !== undefined) {
     warmInstances.delete(entry.key)
     warmInstanceBytes -= existing.accountingBytes
   }
-  while (warmInstances.size >= MAX_WARM_INSTANCES || (warmInstanceBytes + entry.accountingBytes > MAX_WARM_MEMORY_BYTES && warmInstances.size > 0)) {
-    const oldest = warmInstances.entries().next().value
-    if (oldest === undefined) break
-    warmInstances.delete(oldest[0])
-    warmInstanceBytes -= oldest[1].accountingBytes
-  }
+  shrinkWarmInstances(MAX_WARM_INSTANCES - 1, MAX_WARM_MEMORY_BYTES - entry.accountingBytes)
   warmInstances.set(entry.key, entry)
   warmInstanceBytes += entry.accountingBytes
   scheduleWarmEviction()
 }
 
 const ERRNO_NOSYS_WARM = 52
+
+/** The stop points of `module` (-1 the main, else a library's number) in an instance that may be kept: they go to the step that runs. */
+function slotStops(slot: WarmHostSlot, module: number): Record<string, WebAssembly.ImportValue> {
+  return {
+    [WASM_CONTINUATION_IMPORT_NAME]: () => { slot.current!.poll() },
+    [WASM_CONTINUATION_MISS_NAME]: (address: number) => { slot.current!.miss(address) },
+    [WASM_CONTINUATION_NEST_NAME]: (fn: number, weight: number) => { slot.current!.nest(module, fn, weight) },
+  }
+}
 
 function hasRequiredSlotImports(importInfo: ModuleImportInfo, extraImports: WebAssembly.Imports | undefined): boolean {
   for (const desc of importInfo.imports) {
@@ -670,25 +703,16 @@ function buildSlotImports(
   dl: ReturnType<typeof deferredDynamicLinkImports>,
 ): WebAssembly.Imports {
   const out: Record<string, Record<string, WebAssembly.ImportValue>> = {}
+  const stops = slotStops(slot, -1)
   for (const desc of importInfo.imports) {
     let modObj = out[desc.module]
     if (modObj === undefined) {
       modObj = {}
       out[desc.module] = modObj
     }
-    if (desc.module === WASM_CONTINUATION_IMPORT_MODULE) {
-      if (desc.name === WASM_CONTINUATION_IMPORT_NAME) {
-        modObj[desc.name] = () => { slot.current!.poll() }
-        continue
-      }
-      if (desc.name === WASM_CONTINUATION_MISS_NAME) {
-        modObj[desc.name] = (address: number) => { slot.current!.miss(address) }
-        continue
-      }
-      if (desc.name === WASM_CONTINUATION_NEST_NAME) {
-        modObj[desc.name] = (fn: number, weight: number) => { slot.current!.nest(fn, weight) }
-        continue
-      }
+    if (desc.module === WASM_CONTINUATION_IMPORT_MODULE && Object.hasOwn(stops, desc.name)) {
+      modObj[desc.name] = stops[desc.name]!
+      continue
     }
     if (importInfo.hasDynamicLinking && desc.module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, desc.name)) {
       modObj[desc.name] = dl.env[desc.name]!
@@ -719,7 +743,13 @@ function assertImportsGiven(module: WebAssembly.Module, imports: WebAssembly.Imp
 
 /** Instantiates a module nothing of which can fail here (`assertContinuationAdmitted`, `assertImportsGiven`): what fails is the device. */
 function instantiateAdmitted(module: WebAssembly.Module, imports: WebAssembly.Imports): WebAssembly.Instance {
-  try { return new WebAssembly.Instance(module, imports) } catch (error) {
+  try { return new WebAssembly.Instance(module, imports) } catch (first) {
+    // What is kept for later steps gives way to the one that runs
+    let error = first
+    if (warmInstances.size > 0) {
+      clearWarmContinuationInstances()
+      try { return new WebAssembly.Instance(module, imports) } catch (again) { error = again }
+    }
     throw new HostFaultError('wasm continuation: the engine could not instantiate a program', { cause: error })
   }
 }
@@ -1083,7 +1113,6 @@ export async function runContinuationParts(
   const linking = importInfo.hasDynamicLinking ? options.linking : undefined
   const previous = checkpoint === undefined ? undefined
     : readCheckpoint(Array.isArray(checkpoint) ? checkpoint : new Uint8Array(checkpoint as Uint8Array), program, commitment, entryName, argsImage, fuelPolicy, maxFuel, linking !== undefined)
-  const restored = (linking !== undefined && previous?.link !== undefined) ? decodeLinkRow(previous.link) : undefined
   let threshold = 0n
   /** Guest code the host runs inside a host call (a constructor in `dlopen`) cannot stop. */
   let nested = 0
@@ -1112,14 +1141,13 @@ export async function runContinuationParts(
   const imagePages = Math.ceil(imageBytes / WASM_CONTINUATION_RESIDENT_PAGE)
   const canUseWarmCache = importInfo.allFunctionImports && options.borrowMemory === true
     && hasRequiredSlotImports(importInfo, options.extraImports)
-    && (restored === undefined || (restored.state.modules.length === 0 && restored.state.slots.length === 0))
   const allowedWarmModules = unguardedReady !== null && unguardedReady !== module
     ? [activeModule, module, unguardedReady]
     : [activeModule]
   const rawWarmHit = (canUseWarmCache && previous !== undefined && options.warmCheckpointKey !== undefined)
     ? takeWarmInstance(
         `${commitment}:${options.warmCheckpointKey}`,
-        commitment, entryName, argsImage, fuelPolicy, maxFuel, imageBytes, linking !== undefined,
+        commitment, entryName, argsImage, fuelPolicy, maxFuel, imageBytes, linking !== undefined, previous.link,
         allowedWarmModules,
       )
     : undefined
@@ -1218,7 +1246,7 @@ export async function runContinuationParts(
     [WASM_CONTINUATION_IMPORT_NAME]: poll, [WASM_CONTINUATION_NEST_NAME]: (fn: number, weight: number) => { frames.nest(module, fn, weight) },
     ...(residentProgram ? { [WASM_CONTINUATION_MISS_NAME]: miss } : {}),
   })
-  const nest = (fn: number, weight: number): void => { frames.nest(-1, fn, weight) }
+  const nest = (module: number, fn: number, weight: number): void => { frames.nest(module, fn, weight) }
   const pausing = options.loadMissing !== undefined && canPause()
   let loading: Promise<void> | null = null
   const reads: PausedReads = {
@@ -1249,6 +1277,8 @@ export async function runContinuationParts(
     dl = deferredDynamicLinkImports()
     instance = instantiateAdmitted(activeModule, buildSlotImports(inspectModuleImports(activeModule), slot, dl))
     memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
+    // The kept ones and this one together stay within the bound, or this one is alone
+    shrinkWarmInstances(MAX_WARM_INSTANCES, Math.max(0, MAX_WARM_MEMORY_BYTES - Math.max(imageBytes, memory.buffer.byteLength)))
   } else {
     dl = deferredDynamicLinkImports()
     const called: WebAssembly.Imports = { ...options.extraImports, ...(linking === undefined ? {} : { env: dl.env }) }
@@ -1269,7 +1299,10 @@ export async function runContinuationParts(
   let fuelGlobal: WebAssembly.Global
   let startingFuel: bigint
   let linker: DynamicLinker | undefined
-  const sidePrograms = new Map<string, WasmContinuationProgram>()
+  /** The libraries a kept instance still has loaded: neither the loaded set nor their globals are restored. */
+  const kept = promotedFromWarm === undefined ? warmHit?.libraries : undefined
+  const restored = kept === undefined && linking !== undefined && previous?.link !== undefined ? decodeLinkRow(previous.link) : undefined
+  const sidePrograms = new Map<string, WasmContinuationProgram>(kept?.programs)
   const loaded = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   try {
     options.onMemory?.(memory, globalExport(instance, WASM_FUEL_GLOBAL_EXPORT), residency, () => {
@@ -1339,7 +1372,7 @@ export async function runContinuationParts(
       return side
     }
     if (linking !== undefined) {
-      linker = new DynamicLinker({
+      const host: DynamicLinkHost = {
         readFile: linking.readFile, cwd: linking.cwd, libraryPath: linking.libraryPath,
         charge: bytes => {
           fuelGlobal.value = (fuelGlobal.value as bigint) - BigInt(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
@@ -1359,13 +1392,15 @@ export async function runContinuationParts(
           return compileSide(sideProgram(side.hash, built))
         },
         compiled: hash => compileSide(loaded(hash)),
-        extraImports: side => ({ [WASM_CONTINUATION_IMPORT_MODULE]: continuationImports(side) }),
+        extraImports: side => ({ [WASM_CONTINUATION_IMPORT_MODULE]: slot === undefined ? continuationImports(side) : slotStops(slot, side) }),
         ...(residency !== undefined ? { touch: residency.touch } : {}),
         callGuest: call => {
           nested++
           try { return call() } finally { nested-- }
         },
-      }, instance, restored?.state ?? emptyDynamicLinkState())
+      }
+      linker = kept?.linker ?? new DynamicLinker(host, instance, restored?.state ?? emptyDynamicLinkState())
+      if (kept !== undefined) linker.serve(host)
       dl.bind(linker)
       if (restored !== undefined) {
         // Each module's stored build must be the one the checkpoint committed to, before any runs.
@@ -1430,6 +1465,7 @@ export async function runContinuationParts(
     // Always release per-quantum closures so a parked instance holds no reference to wasiHost/CAS.
     if (slot !== undefined) slot.current = null
     dl.unbind()
+    linker?.serve(null)
   }
   const memoryImage = options.borrowMemory === true
     ? new Uint8Array(memory.buffer)
@@ -1465,7 +1501,6 @@ export async function runContinuationParts(
     )]),
   ]
   const canPark = slot !== undefined && signal === undefined
-    && (linker === undefined || (linker.state.modules.length === 0 && linker.state.slots.length === 0))
   let parked = false
   const parkWarmInstance = canPark ? (nextCheckpointKey: string, snapshotMemory?: Uint8Array): void => {
     if (parked) return
@@ -1504,6 +1539,7 @@ export async function runContinuationParts(
       slot: slot!,
       dl,
       hasDynamicLinking: linking !== undefined,
+      ...(linker === undefined ? {} : { libraries: { linker, programs: sidePrograms, row: row[12] as Uint8Array } }),
       parkedAtMs: Date.now(),
     })
   } : undefined

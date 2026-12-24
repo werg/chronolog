@@ -38,6 +38,7 @@ import { BLOB_FILE_MAX_BYTES, PagedFile, putStagedContent, type PagedFileStore, 
 import { answering, type GuestCallError, GuestMemory, leastFuel, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
+import type { FetchMissing } from './derivation-job.js'
 import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
@@ -1353,8 +1354,14 @@ async function writeDirtyMerkleMemory(
         return { rootRef: casRef(pf.commit()), dirty }
       } catch (err) {
         if (err instanceof MissingDependencyError) {
-          const loaded = await cas.ensureLoaded(err.hash, partition === 'public' ? 'public' : 'any')
+          const readPart = partition === 'public' ? 'public' : 'any'
+          const loaded = await cas.ensureLoaded(err.hash, readPart)
           if (!loaded) throw err
+          // An instance that was kept has not read the image it went on from, so all that names its pages may be missing
+          if (attempt === 0 && prevRootHash !== null) {
+            await prefetchMerklePages(cas, prevRootHash, Array.from({ length: Math.ceil((prevMemory?.byteLength ?? 0) / CHECKPOINT_PAGE_SIZE) }, (_, i) => i),
+              { partition, leaves: false, fetch: hashes => cas.ensureLoadedMany(hashes, readPart) })
+          }
           continue
         }
         throw err
@@ -3759,6 +3766,8 @@ interface ExecuteWasiProcV3QuantumOptions {
    * pages it misses through it, one request per tree level, without ending the attempt.
    */
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
+  /** Fetch from the log what this device lacks for the step, which waits for it. */
+  readonly fetchMissing?: FetchMissing
 }
 
 /**
@@ -3835,7 +3844,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   const faults = new FaultReadAhead(cas, readPart, treeRoot, options.packages ?? {})
   const stopsKey = JSON.stringify([readPart, options.programRef, treeRoot, options.quantum.checkpointRoot ?? null, options.packages ?? {}])
   const load = async (error: MissingDependencyError): Promise<boolean> => {
-    if (!await loadWasiFault(cas, error, readPart, hydrated)) return false
+    if (!await loadWasiFault(cas, error, readPart, hydrated, options.fetchMissing)) return false
     await faults.after(error)
     return true
   }
@@ -3855,7 +3864,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       // What was loaded and is missing again is for the loop below, which gives up at some point
       if (!(error instanceof MissingDependencyError) || error.hash === paused) return null
       paused = error.hash
-      return loadWasiFault(cas, error, readPart, hydrated).catch(() => false).then(loaded => {
+      return loadWasiFault(cas, error, readPart, hydrated, options.fetchMissing).catch(() => false).then(loaded => {
         // Why it could not be loaded is this device's matter and never the program's: the attempt ends
         // for the missing content, and the loop meets the failure itself
         if (!loaded) throw error

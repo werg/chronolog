@@ -7,6 +7,7 @@ import {
   diffMerklePageRoots,
   MERKLE_PAGE_SIZE,
   MerklePageFile,
+  prefetchMerklePages,
   reconstructMerklePageTree,
   tryDecodeMerklePageManifest,
 } from './merkle-pages.js'
@@ -281,4 +282,22 @@ it('reconstructMerklePageTree matches MerklePageFile.commit bit-for-bit across d
   expect(childRead.readRange(70 * MERKLE_PAGE_SIZE, MERKLE_PAGE_SIZE)).toEqual(uniquePage)
   expect(childRead.readRange(2 * MERKLE_PAGE_SIZE, MERKLE_PAGE_SIZE)).toEqual(patch)
   expect(childRead.readRange(130 * MERKLE_PAGE_SIZE, 5)).toEqual(new Uint8Array([1, 2, 3, 4, 5]))
+})
+
+it('compares a page that the store no longer holds in memory by its hash, without asking for it', async () => {
+  const store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store }), batch = writer.beginBatch()
+  const first = new MerklePageFile({ dbRoot: null, cas: writer, partition: 'public', onMissingCas: throwMissing })
+  const page = (n: number) => new Uint8Array(MERKLE_PAGE_SIZE).fill(n), COUNT = 200
+  for (let i = 0; i < COUNT; i++) first.writeFrom(i * MERKLE_PAGE_SIZE, page(i))
+  const root = first.commit(), read = new Set<string>()
+  await writer.flushBatch(batch)
+  const counted = { get: async (key: string) => { read.add(key); return store.get(key) }, put: (key: string, value: Uint8Array) => store.put(key, value) }
+  const cas = new ContentAddressedStore({ store: counted })
+  await prefetchMerklePages(cas, root, Array.from({ length: COUNT }, (_, i) => i), { partition: 'public', leaves: false, fetch: hashes => cas.ensureLoadedMany(hashes, 'public') })
+  // The manifest, the root and its four children
+  expect(read.size).toBe(6)
+  const file = new MerklePageFile({ dbRoot: root, cas, partition: 'public', onMissingCas: throwMissing })
+  for (let i = 0; i < COUNT; i++) expect([file.matchesPage(i, page(i)), file.matchesPage(i, page(i + 1))]).toEqual([true, false])
+  expect(read.size).toBe(6)
+  expect(() => file.readRange(MERKLE_PAGE_SIZE, 1)).toThrow()
 })

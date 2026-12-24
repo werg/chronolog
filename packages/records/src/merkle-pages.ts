@@ -1,5 +1,5 @@
 import { equalBytes, bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
-import { encodeCasNode, hashCasNodes, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
+import { computeCasHash, encodeCasNode, hashCasNodes, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
 import { CasContentInvalidError, CasMissingNodeError } from './cas-errors.js'
 
 export const MERKLE_PAGE_SIZE = 4096
@@ -453,11 +453,15 @@ export class MerklePageFile {
   }
 
   #getNode(hash: string, parent?: string): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
+    return this.#heldNode(hash) ?? this.#onMissingCas(hash, parent)
+  }
+
+  #heldNode(hash: string): { readonly bytes: Uint8Array; readonly links: readonly string[] } | null {
     for (const p of this.#allowedReadPartitions) {
       const node = this.#cas.getSyncView !== undefined ? this.#cas.getSyncView(hash, p) : this.#cas.getSync(hash, p)
       if (node !== null) return node
     }
-    this.#onMissingCas(hash, parent)
+    return null
   }
 
   /**
@@ -495,6 +499,17 @@ export class MerklePageFile {
     this.#cleanPageCache.set(pageIndex, page)
   }
 
+  /** The leaf of a live page of the base, null for a hole, and the node that names it. */
+  #leafOf(pageIndex: number): { readonly hash: string | null; readonly parent: string | undefined } {
+    let hash = this.#baseTreeRoot, parent: string | undefined
+    for (let depth = this.#baseDepth; depth > 0 && hash !== null; depth--) {
+      const child = childAt(this.#interior(hash, parent), Math.floor(pageIndex / MERKLE_FANOUT ** (depth - 1)) % MERKLE_FANOUT)
+      parent = hash
+      hash = child
+    }
+    return { hash, parent }
+  }
+
   #readCleanPage(pageIndex: number): Uint8Array {
     if (this.#baseTreeRoot === null || pageIndex >= this.#baseLivePages) {
       return new Uint8Array(this.#pageSize)
@@ -504,20 +519,10 @@ export class MerklePageFile {
       this.#cacheCleanPage(pageIndex, cached)
       return cached
     }
-    let currentHash: string | null = this.#baseTreeRoot
-    let parentHash: string | undefined
-    let depth = this.#baseDepth
-    while (depth > 0 && currentHash !== null) {
-      const stride = MERKLE_FANOUT ** (depth - 1)
-      const slot = Math.floor(pageIndex / stride) % MERKLE_FANOUT
-      const child = childAt(this.#interior(currentHash, parentHash), slot)
-      parentHash = currentHash
-      currentHash = child
-      depth--
-    }
+    const { hash, parent } = this.#leafOf(pageIndex)
     // A hole takes no room here either: callers copy a page before they change it
-    if (currentHash === null) return zeroPage(this.#pageSize)
-    const page = this.#readLeaf?.(currentHash) ?? this.#getNode(currentHash, parentHash).bytes
+    if (hash === null) return zeroPage(this.#pageSize)
+    const page = this.#readLeaf?.(hash) ?? this.#getNode(hash, parent).bytes
     if (page.byteLength !== this.#pageSize) throw new CasContentInvalidError('MERKLE_PAGE_LEAF_CORRUPT')
     this.#cacheCleanPage(pageIndex, page)
     return page
@@ -530,11 +535,18 @@ export class MerklePageFile {
     return this.#readCleanPage(pageIndex)
   }
 
-  /** Compare in place without exposing the cached page or allocating a read buffer. */
+  /**
+   * Compare in place without exposing the cached page or allocating a read buffer. A whole page that
+   * the store does not hold in memory is compared by its hash: it is not loaded for this.
+   */
   matchesPage(index: number, bytes: Uint8Array): boolean {
     assertNonNegativeSafeInt(index, 'MERKLE_PAGE_INVALID_OFFSET')
     const left = this.#byteLength - index * this.#pageSize
     if (left <= 0 || bytes.length !== Math.min(left, this.#pageSize)) return false
+    if (bytes.length === this.#pageSize && index < this.#baseLivePages && !this.#dirtyPages.has(index) && !this.#cleanPageCache.has(index)) {
+      const { hash } = this.#leafOf(index)
+      if (hash !== null && (this.#readLeaf?.(hash) ?? this.#heldNode(hash)) === null) return computeCasHash(bytes) === hash
+    }
     const page = this.#getPage(index)
     return equalBytes(bytes, bytes.length === page.length ? page : page.subarray(0, bytes.length))
   }
@@ -937,6 +949,7 @@ export async function readMerklePageFile(
  * the tree in requests instead of one per node. Nothing else is fetched: no sibling, no subtree.
  * Best effort: a node `fetch` does not bring is skipped, and a reader that needs it faults on it as
  * before. Fetching changes what the store holds, never what a read of the file returns or charges.
+ * Without `leaves` it stops at the nodes above them: all that writing or comparing whole pages needs.
  * Returns how many nodes were missing and asked for.
  */
 export async function prefetchMerklePages(
@@ -946,6 +959,7 @@ export async function prefetchMerklePages(
   options: {
     readonly partition: CasPartition
     readonly fetch: (hashes: readonly string[]) => Promise<unknown>
+    readonly leaves?: boolean
   },
 ): Promise<number> {
   if (!HEX32.test(rootHash)) return 0
@@ -1001,7 +1015,7 @@ export async function prefetchMerklePages(
     frontier = next
   }
   // The leaves: what they are is all a reader needs of them
-  if (frontier.size > 0) await level([...frontier.keys()])
+  if (frontier.size > 0 && options.leaves !== false) await level([...frontier.keys()])
   return asked
 }
 
