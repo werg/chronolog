@@ -2261,13 +2261,12 @@ export function mayRemove(genesis: AuthorityGenesis, regs: AuthorityRegisters, a
 
 /** The distinct accounts among a proposal's endorsers that are approvers now: it applies once they reach the threshold. */
 export function proposalEndorsements(genesis: AuthorityGenesis, regs: AuthorityRegisters, proposal: Pick<ProposalRegister, 'endorsers' | 'assertions'>): number {
-  return endorsing(genesis, regs, proposal).size
+  return new Set(proposal.endorsers.filter(d => endorses(genesis, regs, proposal, d)).map(d => approverKey(regs, d))).size
 }
 
-/** The accounts (`approverKey`) that endorse a proposal now. */
-function endorsing(genesis: AuthorityGenesis, regs: AuthorityRegisters, proposal: Pick<ProposalRegister, 'endorsers' | 'assertions'>): Set<string> {
-  return new Set(proposal.endorsers.filter(d => quorumApproves(genesis, regs, d) || keyringVotes(genesis, regs, d, proposal.assertions)).map(d => approverKey(regs, d)))
-}
+/** Whether the word of a proposal's endorser `d` counts now. */
+const endorses = (genesis: AuthorityGenesis, regs: AuthorityRegisters, proposal: Pick<ProposalRegister, 'assertions'>, d: PrincipalId): boolean =>
+  quorumApproves(genesis, regs, d) || keyringVotes(genesis, regs, d, proposal.assertions)
 
 /** What a device waiting for approval needs, where only the page's quorum can let it in (`approvalByProposal`). */
 export interface ApprovalByProposal {
@@ -3789,12 +3788,14 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     readonly holds: (cap: string, target?: string) => boolean
     /** Whether the page's quorum decided this: a proposal that reached it. */
     readonly byQuorum: boolean
+    /** Only whether the author may, where the list lets people in and does nothing else: nothing changes. */
+    readonly asks?: true
   }
   // Apply `list` as `author` under `judge`: the fact's own assertions, or a proposal's once its
   // quorum is reached (then every gated capability counts as held)
   const run = (list: readonly Said[], author: PrincipalId, judge: Judge): AuthorityRejected | null => {
     const me = deviceSubjectOf(author)
-    const { state, holds, byQuorum } = judge
+    const { state, holds, byQuorum, asks } = judge
     /** Domains whose lane or finality this run changed. */
     const need = (cap: string, target: string, what: string): AuthorityRejected | null =>
       holds(cap, target) ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`}`)
@@ -4152,8 +4153,9 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (request === undefined) return reject('AUTHORITY_MALFORMED', 'no such join request')
           if (request.limit !== undefined) {
             if (a.role !== undefined) return reject('AUTHORITY_MALFORMED', 'a key that works for somebody is let in with what it asked for')
-            const refused = need('admit', PAGE, 'approving a join') ?? dominate(accountSubject(request.accountId!), `letting in a key that works for ${request.accountId}`) ?? letLimited(a.principalHex, request.accountId!, request.limit, state)
+            const refused = need('admit', PAGE, 'approving a join') ?? dominate(accountSubject(request.accountId!), `letting in a key that works for ${request.accountId}`) ?? (asks ? null : letLimited(a.principalHex, request.accountId!, request.limit, state))
             if (refused !== null) return refused
+            if (asks) break
             adoptRequestName(a.principalHex, request)
             break
           }
@@ -4170,6 +4172,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (refused === null && request.accountId !== undefined) refused = dominate(`acct:${request.accountId}`, `letting in a device of ${request.accountId}`)
           if (refused === null && role !== undefined) refused = grantable({ subject, role, target: PAGE }, `approving a join as ${role}`) ?? naming(subject, role)
           if (refused !== null) return refused
+          if (asks) break
           next.joinRequests.delete(a.principalHex)
           enrol(a.principalHex)
           letIn(a.principalHex, author)
@@ -4834,7 +4837,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         }
         case 'propose': {
           if (next.quorum === null) return reject('AUTHORITY_MALFORMED', 'this page has no quorum: its holders act directly')
-          if (!quorumApproves(genesis, regs, author) && !keyringVotes(genesis, regs, author, a.assertions)) return reject('AUTHORITY_UNAUTHORIZED', "only an approver of the page's quorum proposes")
+          if (!endorses(genesis, regs, a, author)) return reject('AUTHORITY_UNAUTHORIZED', "only an approver of the page's quorum proposes")
           if (a.expiresAtMs <= nowMs || a.expiresAtMs > nowMs + MAX_PROPOSAL_TTL_MS) {
             return reject('AUTHORITY_MALFORMED', `a proposal lapses after now and within ${MAX_PROPOSAL_TTL_MS} ms`)
           }
@@ -4852,7 +4855,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const p = next.proposals.get(a.proposalId)
           if (p === undefined) return reject('AUTHORITY_PROPOSAL_UNKNOWN', 'no such pending proposal')
           if (nowMs > p.expiresAtMs) return reject('AUTHORITY_PROPOSAL_EXPIRED', 'the proposal lapsed')
-          if (!quorumApproves(genesis, regs, author) && !keyringVotes(genesis, regs, author, p.assertions)) return reject('AUTHORITY_UNAUTHORIZED', "only an approver of the page's quorum endorses")
+          if (!endorses(genesis, regs, p, author)) return reject('AUTHORITY_UNAUTHORIZED', "only an approver of the page's quorum endorses")
           if (!p.endorsers.includes(author)) next.proposals.set(a.proposalId, { ...p, endorsers: [...p.endorsers, author] })
           const failed = settle(a.proposalId)
           if (failed !== null) return failed
@@ -5177,17 +5180,21 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const settle = (id: string): AuthorityRejected | null => {
     const p = next.proposals.get(id)!
     if (next.quorum === null) return null
-    const accounts = endorsing(genesis, regs, p)
+    const gated = gatedCaps(next.quorum), voting = p.endorsers.filter(d => endorses(genesis, regs, p, d)), accounts = new Set(voting.map(d => approverKey(regs, d)))
     if (accounts.size < quorumThreshold(next, next.quorum)) return null
+    const as = (actor: PrincipalId, asks?: true): AuthorityRejected | null => {
+      const me = deviceSubjectOf(actor), state = withQuorumCaps(before, me, gated)
+      return run(p.assertions, actor, { state, holds: (cap, target = PAGE) => canOn(state, me, cap, target, at), byQuorum: true, ...(asks ? { asks } : {}) })
+    }
+    // Letting somebody in is the same act whoever does it: it takes one among those who agreed who may do all of it, whether or not they proposed it.
+    // Of several it is the one with the lowest id. All else may say something about whoever says it, so it stays the proposer's; for one who has
+    // left since, it is the approver's whose endorsement reached the threshold
+    const lets = p.assertions.every(a => a.relation === 'approve_join') ? [...voting].sort().find(d => as(d, true) === null) : undefined
+    const actor = lets ?? (isJoined(regs, p.proposer) ? p.proposer : author)
     next.proposals.delete(id)
     votedKeyring = p.endorsers.find(d => keyringVotes(genesis, regs, d, p.assertions))
-    agreed = [...accounts].some(k => k !== approverKey(regs, p.proposer))
-    // The quorum's consent is what applies it: a proposer that has since left acts through the
-    // approver whose endorsement reached the threshold
-    const actor = isJoined(regs, p.proposer) ? p.proposer : author
-    const proposer = deviceSubjectOf(actor)
-    const state = withQuorumCaps(before, proposer, gatedCaps(next.quorum))
-    const failed = run(p.assertions, actor, { state, holds: (cap, target = PAGE) => canOn(state, proposer, cap, target, at), byQuorum: true })
+    agreed = [...accounts].some(k => k !== approverKey(regs, actor))
+    const failed = as(actor)
     votedKeyring = undefined
     agreed = false
     if (failed !== null) return reject(failed.code, `proposal ${id}: ${failed.reason}`)
