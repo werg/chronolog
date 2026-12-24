@@ -245,7 +245,7 @@ export class SessionOrdering {
     const view = this.#s.authorityView!, reached = Math.max(chain.authorityMs, bound, ceiling), latest = view.registersAt(Number.MAX_SAFE_INTEGER)
     // Only a change that isn't final gives its author the right, or its topic a program: it waits for that, and nothing else for it
     const early = (f: { readonly t: number; readonly entry: LogEntry }) => view.registersAt(reached) !== latest && this.#standingAt(f.entry, f.t, reached) === null && this.#standingAt(f.entry, f.t, Number.MAX_SAFE_INTEGER) !== null
-    const ready = reached < view.startsAtMs ? open : open.filter(f => !early(f))
+    const ready = reached < view.startsAtMs ? open : open.filter(f => !early(f)), waits = ready.length < open.length ? open.find((f, i) => ready[i] !== f) : undefined
     ready.sort(compareAuthored)
     // The latest it can be dated with nobody who is in time left behind, and the latest where it names entries: those go by an authority from within the window
     const latestMs = Math.max(last + 1, open.reduce((ms, f) => Math.min(ms, f.t + policy.windowMs), this.#s.now()))
@@ -255,7 +255,8 @@ export class SessionOrdering {
     if (authorityMs < Math.max(0, view.startsAtMs)) return null
     // Those dated after a lane's end are for the next one, once this one ends
     const due = namingMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
-    if (due.length === 0 && ready.length > 0 && ready[0]!.t > reached && ready[0]!.t <= this.#s.now()) this.#askAuthority(domain, ready[0]!)
+    if (waits !== undefined) this.#askAuthority(domain, this.#changeBefore(waits, reached))
+    else if (due.length === 0 && ready.length > 0 && ready[0]!.t > reached && ready[0]!.t <= this.#s.now()) this.#askAuthority(domain, ready[0]!)
     const atMs = due.length > 0 ? namingMs : latestMs
     if (due.length > 0 && authorityMs < atMs && this.#heldUntil(domain, chain.height + 1, due.map(f => f.entry), policy.windowMs, atMs, authorityMs) !== null) return null
     const returns = due.length === 0 ? due : this.#givenBack(domain, due)
@@ -276,6 +277,13 @@ export class SessionOrdering {
 
   /** By domain, the entry whose date the authority isn't final near enough to for a batch, and when its voters are asked again. */
   readonly #authorityAsked = new Map<string, { readonly t: number; readonly waitMs: number; readonly againMs: number }>()
+
+  /** The latest change of the authority past `reached` that an entry which waits for one may wait for. */
+  #changeBefore(waits: { readonly id: string; readonly t: number }, reached: number): { readonly id: string; readonly t: number } {
+    let last: { readonly id: string; readonly t: number } | null = null
+    for (const { id, head: { at } } of this.#s.authorityView!.entries().values()) if (at! > reached && at! <= waits.t && (last === null || at! > last.t)) last = { id, t: at! }
+    return last ?? waits
+  }
 
   /** The voters of the authority may not know that an entry waits here. They are asked for its date, and again if they don't answer, each time after twice as long. */
   #askAuthority(domain: string, { id, t }: { readonly id: string; readonly t: number }): void {
