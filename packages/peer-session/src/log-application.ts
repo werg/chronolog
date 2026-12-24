@@ -4344,6 +4344,18 @@ export class LogApplicationSession {
   }
 
   /**
+   * What this device has to do about keys that others may owe as well, by name. All that one member is
+   * owed is one work: a device that goes offline between two turns leaves nobody with the newest key alone.
+   */
+  #keyWorks(): string[] {
+    return [...new Set(this.#keysOwed().map(t => this.#keyWork(t))), ...this.#groupsToRotate().map(g => this.#epochWork(g))]
+  }
+
+  #keyWork(owed: OwedKey): string {
+    return `keys:${owed.member.principalHex}`
+  }
+
+  /**
    * When it is this device's turn to do `work` that others online may owe as well: at once for the
    * first of them, later for each next. Whoever made the change (`own`) is always first. The order is that
    * of the device keys, the same for everybody; presence says who is online. Without presence nobody
@@ -4370,7 +4382,7 @@ export class LogApplicationSession {
    */
   #lookAtKeys(own = false): void {
     if (this.#closed || this.#deliveryAhead || this.#needsBoot) return
-    const works = new Set([...this.#keysOwed().map(t => t.id), ...this.#groupsToRotate().map(g => this.#epochWork(g))])
+    const works = new Set(this.#keyWorks())
     for (const work of this.#keyTurns.keys()) if (!works.has(work)) this.#keyTurns.delete(work)
     for (const work of works) this.#keyTurn(work, own)
     void this.#deliverKeysNow(null, false).catch(() => {})
@@ -4402,14 +4414,14 @@ export class LogApplicationSession {
   async #keysDue(): Promise<number | null> {
     await Promise.all([this.#delivering, this.#rotating].map(work => within(KEY_WORK_PATIENCE_MS, work).catch(() => undefined)))
     if (this.#closed || this.#deliveryAhead || this.#needsBoot) return null
-    const now = Date.now(), owed = this.#keysOwed(), mine = owed.filter(t => this.#keyTurn(t.id) <= now)
+    const now = Date.now(), mine = this.#keysOwed().filter(t => this.#keyTurn(this.#keyWork(t)) <= now)
     if (mine.length > 0 || this.#owedKeys.length > 0) {
       this.#owedKeys = mine
       this.#emitStatus()
     }
     const missing = this.#missingKeys().map(k => `${k.group}@${k.epoch}`).join()
     if (this.#wrapKeyDue() || (missing !== '' && missing !== this.#keysAsked) || ((this.can('admit') || this.can('deliver_keys')) && this.#judgeProvisional(await this.#provisionalKeys()).length > 0)) return now
-    const turns = [...owed.map(t => t.id), ...this.#groupsToRotate().map(g => this.#epochWork(g))].map(work => this.#keyTurn(work))
+    const turns = this.#keyWorks().map(work => this.#keyTurn(work))
     return turns.length === 0 ? null : Math.min(...turns)
   }
 
@@ -4441,8 +4453,9 @@ export class LogApplicationSession {
     if (service) await this.#keysToProvisional()
     const linked = new Set(this.#mesh?.list().map(info => info.peer))
     if (!service && linked.size === 0) return
+    const now = Date.now()
     const owed = this.#keysOwed(explicitRecipient).filter(t => (service || (linked.has(t.member.principalHex) && !t.pseudonym && !this.#handed.has(t.id))) &&
-      (!inTurnOnly || this.#keyTurn(t.id) <= Date.now()))
+      (!inTurnOnly || this.#keyTurn(this.#keyWork(t)) <= now))
     let lacking = owed
     try {
       if (service) {
@@ -5025,6 +5038,7 @@ export class LogApplicationSession {
     // One that opens the session delivers everything too: nobody else saw this change just now
     const inTurnOnly = !this.#allKeysAsked && !this.#needsBoot
     this.#allKeysAsked = false
+    let looked = Date.now()
     try {
       // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
       // explicit syncs and timer polls must still discover writes without a notice.
@@ -5061,6 +5075,7 @@ export class LogApplicationSession {
       this.session.settlingOnly(new Set([...behind, ...stale]))
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
+      looked = Date.now()
       // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
       if (await this.#rotateStale(inTurnOnly && this.session.pendingCount === 0) && this.session.pendingCount > 0) this.#syncAgain = true
       const delivery = this.#deliverKeys(null, inTurnOnly)
@@ -5095,10 +5110,11 @@ export class LogApplicationSession {
       this.#failed(err)
     }
     this.#deliveryAhead = false
-    // What this pass brought and left for a later turn (what failed keeps the timer, `#waiting`)
+    // What this pass brought and left for a later turn, one that came while it still ran included
+    // (what failed keeps the timer, `#waiting`)
     if (inTurnOnly) {
-      const later = [...this.#keysOwed().map(t => t.id), ...this.#groupsToRotate().map(g => this.#epochWork(g))].map(work => this.#keyTurn(work)).filter(at => at > Date.now())
-      if (later.length > 0) this.#lookAgain(Math.min(...later) - Date.now())
+      const later = this.#keyWorks().map(work => this.#keyTurn(work)).filter(at => at > looked)
+      if (later.length > 0) this.#lookAgain(Math.max(0, Math.min(...later) - Date.now()))
     }
     for (const w of [...this.#settleWaiters]) w()
     this.#emitStatus()

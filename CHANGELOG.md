@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A new member gets the keys of every epoch at once.** Since 0.3.10 a device that knew of nobody else online drew a time to deliver for each key by itself, so the newest one could go out up to 1.5 seconds before the earlier ones. A device that was closed in between left the new member unable to read anything written before the newest epoch, and unable to pass that on to devices that came later. All that one member is owed now goes out together.
+- **A key whose turn comes while the device's sync still runs is delivered right after it,** not at the next change of the log.
+
 ### On-log modules
 
 ## [0.3.11] - 2026-12-24
