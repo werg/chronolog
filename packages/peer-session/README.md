@@ -229,6 +229,7 @@ button.onclick = async () => {
 | `/log-service` | Host a log service, connect over HTTP or serve an application over a message port |
 | `/signing` | ML-DSA-65 and the signed-record codec (`signRecord`, `verifyRecord`, `createSigningIdentity`, `importSigningIdentity`, `exportSigningIdentity`) for a host, CLI or tab that signs or verifies without a session |
 | `/rules` | What a log's records and registers say (domain privacy, programs, sequence policy, subjects), for a program that reads them itself and opens no session |
+| `/committee` | A committee member's seat (`joinCommittee`, `createCommitteeEngine`) and the journal of what a key signed (`ProtocolStepJournal`) |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |
 | `/engine.wasm` | The Raft and Malachite engine's bytes, for `createCommitteeEngine` where there is no file system |
 | `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |

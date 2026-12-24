@@ -38,6 +38,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `sequence-verifier.wasm`, `SEQUENCE_VERIFIER_SHA256` | `receipt-verifier.wasm`, for process proofs alone |
 | `WasiProcessDescriptor`, `putWasiProcessDescriptor` and the one-shot process of version 1 | `wasi-proc-v3` |
 | `judges` in a batch program's `needs` and `more` | `asks`, and `modules` for programs it brings along |
+| `joinCommittee`, `createCommitteeEngine`, `ProtocolStepJournal` from `@chronolog/peer-session` | The same from `@chronolog/peer-session/committee` |
 | `create`, `owner` and `store` of a committee's member, `ProtocolStepJournal.open({ fromLog })` | One journal for the key, opened by the session. A key that signed in a log and has no journal there signs nothing more: it is replaced by a step of the signers |
 | Two sessions of one key, each with an empty store, that both sign | A key for each device. `LogService({ voteStore })` keeps a service's journal where it isn't lost with the logs |
 | `anchorsAfter`, `putAnchors`, `ingestPeerEnvelopes`, `ingestPeerAnchors` | Votes are entries: `submitEntries`, `pullAfter`, `ingestPeerVotes` |
