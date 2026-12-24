@@ -692,6 +692,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A call that reads more than the device keeps in memory fails as the device's failure** (`HOST_FAULT`, naming `maxCacheBytes`), and no longer as missing content.
 - **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
 - **`rm -rf` of a folder with thousands of files works.** A one-shot run whose deletions are too many to name one by one records the outermost folders it removed. Before, it was refused (`wasi:output_too_large`) from about 800 files on.
+- **A folder is not opened as a file.** To make, empty or read one as a file is refused with `EISDIR`, in a one-shot run as in a resident process. Before, `echo x > folder` reported success and wrote nothing.
 - **A folder can take a file's name in the run that removed the file, and a file a folder's.** The run deletes the old one first. Before, `rm f && mkdir f` in one run was refused with `vfs:path_is_file`, and `rm -r d && echo > d` with `vfs:path_is_dir`.
 ### On-log modules
 

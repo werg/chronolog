@@ -2831,7 +2831,7 @@ function runSingleWasmInstance(
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
       if (table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false)
       const entry = fds.get(fd)
-      if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file' && entry.kind !== 'device')) return ERRNO_BADF
+      if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file' && entry.kind !== 'device')) return entry?.kind === 'dir' ? ERRNO_ISDIR : ERRNO_BADF
       const zeros = entry.kind === 'device' && entry.path !== '/dev/null' && entry.path !== CHRONOLOG_DEVICE
       const { parts, total } = guest.pieces(iovsPtr, iovsLen, zeros ? Infinity : Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeHost(total)
@@ -3005,6 +3005,7 @@ function runSingleWasmInstance(
       if (posixProcesses && st.kind === 'symlink') return ERRNO_LOOP
       if (wantDir && st.kind !== 'dir') return ERRNO_NOTDIR
       if (st.kind === 'dir') {
+        if (creat || trunc) return ERRNO_ISDIR
         nextFd = fd + 1
         fds.set(fd, { kind: 'dir', path: full, writable: !st.readOnly, append: false, offset: 0, data: new Uint8Array(0) })
         dv().setUint32(outFdPtr >>> 0, fd, true)

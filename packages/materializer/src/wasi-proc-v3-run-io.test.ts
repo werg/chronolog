@@ -100,15 +100,36 @@ describe('paths outside the drive', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const run = await both(cas, bytes)
     // A plain open and a stat of a missing path: ENOENT, in both hosts. The root is a directory
-    // and opens as one, also with O_CREAT. A create of a missing path is refused: EROFS in a
+    // and opens as one, but not to be made (EISDIR). A create of a missing path is refused: EROFS in a
     // resident process, EINVAL (a path outside its namespaces) in a one-shot run and its proof.
-    const expected = '44 69 44 44 00 00 00 '
+    const expected = '44 69 44 44 00 00 31 '
     expect((await run.once()).output).toMatchObject({ exitCode: 0, stdout: expected.replace('69', '28') })
     expect((await run.resident()).output).toMatchObject({ status: 'exited', stdout: expected })
     // A narrowed drive scope does not turn paths outside the drive into ENOTCAPABLE.
     const scoped = await run.resident(undefined, { vfsAllow: ['/mnt/work'] })
     expect(scoped.output).toMatchObject({ status: 'exited', stdout: expected })
     expect(scoped.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+  })
+
+  it('opens a folder to read its names only: not to make, empty or read as a file, in both hosts', async () => {
+    const paths = strings(['/tmp', '/mnt/bin', '/mnt/bin/hello'])
+    const open = (i: number, oflags: number) =>
+      `(call $num (call $open (i32.const 3) (i32.const 0) ${paths.at(i)} (i32.const ${oflags}) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 16)))`
+    const read = '(i32.store (i32.const 20) (i32.const 512)) (i32.store (i32.const 24) (i32.const 1)) (call $num (call $read (i32.load (i32.const 16)) (i32.const 20) (i32.const 1) (i32.const 28)))'
+    const bytes = wasm(`(module
+      (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+      ${printer}
+      (memory (export "memory") 1)
+      ${paths.data}
+      (func (export "_start")
+        ${[0, 1].map(i => `${open(i, 1)} ${open(i, 8)} ${open(i, 9)} ${open(i, 0)} ${read}`).join(' ')} ${open(2, 0)} ${read}))`)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const mounted = drive(cas, { '/bin/hello': utf8('hello') }, ['/bin'])
+    const run = await both(cas, bytes)
+    const expected = '31 31 31 00 31 31 31 31 00 31 00 00 '
+    expect((await run.once(mounted)).output).toMatchObject({ exitCode: 0, stdout: expected })
+    expect((await run.resident(mounted)).output).toMatchObject({ status: 'exited', stdout: expected })
   })
 })
 

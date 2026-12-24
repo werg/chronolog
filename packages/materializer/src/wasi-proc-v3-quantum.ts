@@ -2867,7 +2867,7 @@ function buildQuantumWasiHost(init: {
         entry.offset = 0
         delete entry.http
       }
-      if (entry === undefined || (entry.kind !== 'file' && entry.kind !== 'chronolog')) return 8
+      if (entry === undefined || (entry.kind !== 'file' && entry.kind !== 'chronolog')) return entry?.kind === 'dir' ? 31 : 8
       const { parts, total } = guest.pieces(iovsPtr, iovsLen, Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeCall(total)
       // The position moves once all is read: a call that lacks content is made again
@@ -3076,6 +3076,7 @@ function buildQuantumWasiHost(init: {
         // opens as a one-shot run opens it, as a read-only directory.
         if (full !== '/') return creat ? 69 : 44
         if (creat && exclusive) return 20
+        if (creat || trunc) return 31 // EISDIR
         const fd = ext.table.openSlot(nextFd)
         if (fd < 0) return 33
         nextFd = fd + 1

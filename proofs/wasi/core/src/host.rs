@@ -1488,7 +1488,7 @@ impl Process {
         let Some(&i) = self.table.files.get(&fd) else { return Ok(ERRNO_BADF) };
         let kind = sh.descs[i].kind;
         if !matches!(kind, FdKind::Stdin | FdKind::File | FdKind::Device) {
-            return Ok(ERRNO_BADF);
+            return Ok(if at.is_none() && kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
         }
         let saved = sh.descs[i].offset;
         if let Some(o) = at {
@@ -1656,6 +1656,9 @@ impl Process {
             return Ok(ERRNO_NOTDIR);
         }
         if st.kind == NodeKind::Dir {
+            if creat || trunc {
+                return Ok(vfs::ERRNO_ISDIR);
+            }
             self.install(sh, fd, OpenFd::new(FdKind::Dir, &full, !st.read_only, false, Vec::new()));
             set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
