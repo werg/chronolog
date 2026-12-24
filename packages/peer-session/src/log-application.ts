@@ -1462,7 +1462,7 @@ export class LogApplicationSession {
     this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(hashes => this.session.host !== null
       ? this.session.requestContent(hashes)
       : options.host != null
-        ? options.host.getContent(logId, hashes, { encodings: ['deflate-raw'] })
+        ? this.session.askable(hashes).then(names => options.host!.getContent(logId, names, { encodings: ['deflate-raw'] }))
         : Promise.resolve({ nodes: [], absent: [...hashes] }), logId)]))
     const store = this.#contentStore
     const publish = async (root: string): Promise<void> => {
@@ -1492,6 +1492,14 @@ export class LogApplicationSession {
         ?? defaultDomainOf(options.genesis)
       return domainLabel(target) === 'public' ? 'public' : 'private'
     }
+    // A new device has no state yet that says where the content lies: that comes with the first sync
+    const whenNamed = async <T>(ask: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
+      try { return await ask() } catch (error) {
+        if ((error as { readonly code?: unknown } | null)?.code !== 'CONTENT_MISSING' || !(this.#needsBoot || this.#syncing !== null || this.#checkpointRun !== null)) throw error
+        await (await import('./private-content.js')).unlessEnded(this.caughtUp(), [this.signal, ...signal === undefined ? [] : [signal]])
+        return ask()
+      }
+    }
     this.content = {
       visibilityFor,
       put: async (input, putOptions) => {
@@ -1514,7 +1522,7 @@ export class LogApplicationSession {
           const local = await readBlobDag(cas, hash, 'private').catch((error: unknown) => { throwHostFault(error); return null })
           if (local !== null) return cut(local)
           if (getOptions?.localOnly === true) return null
-          await this.session.fetchContent([hash])
+          await whenNamed(() => this.session.fetchContent([hash]), getOptions?.signal)
           const read = await readBlobDag(cas, hash, 'private')
           return read === null ? null : cut(read)
         }
@@ -1524,7 +1532,7 @@ export class LogApplicationSession {
           // Without `length`, to the end (at most `maxBytes`)
           const length = getOptions.length ?? getOptions.maxBytes ?? Number.MAX_SAFE_INTEGER
           try {
-            return await this.session.readContentRange(rootOf(target), offset, length, getOptions.localOnly)
+            return await whenNamed(() => this.session.readContentRange(rootOf(target), offset, length, getOptions.localOnly, typeof target === 'object'), getOptions.signal)
           } catch (error) {
             if (getOptions.localOnly && error instanceof Error && error.message.startsWith('CONTENT_MISSING:')) return null
             throw error
@@ -1536,7 +1544,7 @@ export class LogApplicationSession {
         // a public blob's reference declares its size, so its progress has a total
         const total = typeof target === 'object' && target.profile === 'chronolog-blob-v2' ? target.bytes : undefined
         try {
-          await this.session.fetchContent([rootOf(target)], undefined, total !== undefined ? { total } : undefined)
+          await whenNamed(() => this.session.fetchContent([rootOf(target)], undefined, { isPublic: typeof target === 'object', ...(total !== undefined ? { total } : {}) }), getOptions?.signal)
         } catch (error) {
           getOptions?.signal?.throwIfAborted()
           // The content store can have another source. A transport failure
@@ -1554,7 +1562,7 @@ export class LogApplicationSession {
       has: async target => {
         if (await store.has(target)) return true
         try {
-          await this.session.fetchContent([rootOf(target)], undefined, { links: false })
+          await whenNamed(() => this.session.fetchContent([rootOf(target)], undefined, { links: false, isPublic: typeof target === 'object' }))
         } catch (error) {
           if (!(error instanceof Error && error.message.startsWith('CONTENT_MISSING:'))) throw error
         }
@@ -1806,6 +1814,10 @@ export class LogApplicationSession {
         return domainLabel(spec) === 'public'
           ? app.canPeerLink(device)
           : app.isReader(device) && (app.holdsGroup(domainLabel(spec), device) || app.session.votesOnDomain(domain, device))
+      },
+      peerReads: (device, domain) => {
+        const label = domainLabel(app.session.peerDomain(domain))
+        return label !== undefined && app.isReader(device) && app.holdsGroup(label, device)
       },
       selfReads: domain => app.#takes(domain) && !app.session.heldForCheckpoint(domain),
       connect: async (peer, peerSession, signal) => {

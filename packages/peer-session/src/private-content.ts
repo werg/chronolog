@@ -4,11 +4,24 @@
  */
 import { throwHostFault } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
-import { decodeCasNode, hashCasNode, prepareCasNode, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { contentResourceHashes, decodeCasNode, hashCasNode, plainCasTransferBody, prepareCasNode, trustedCasNodeLinks, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { lookUp } from './content-map.js'
 import type { StateKey, StateNode } from './domain-tree.js'
+import { walkContent } from './log-content-probe.js'
+import { declaredContent } from './log-programs.js'
+import { claimedContent } from './log-result-nodes.js'
 import { openBody, sealBody, sealedEpoch } from './log-sealed-content.js'
+import type { ContentAnswer } from './log-service-runtime.js'
 import type { ContentAccess, DomainStates } from './log-session-states.js'
+import { publicNames, type PublicName } from './public-name.js'
+
+/** Waits for `work`, but no longer than until one of `ends` aborts, and then throws its reason. */
+export async function unlessEnded(work: Promise<unknown>, ends: readonly AbortSignal[]): Promise<void> {
+  const end = AbortSignal.any([...ends])
+  let stop = () => {}
+  await Promise.race([work, new Promise<void>(resolve => { stop = resolve; end.addEventListener('abort', stop); if (end.aborted) stop() })]).finally(() => { end.removeEventListener('abort', stop) })
+  end.throwIfAborted()
+}
 
 export type Copies = { readonly places: Map<string, string>; readonly nodes: StateNode[] }
 /** Sealed copies of all nodes under `roots`, those below first, and where each is. `known`: where one lies that anybody has already, its own hash if it is open. Null once the copies hold more than `most` bytes. */
@@ -114,6 +127,71 @@ export class PrivateContent {
         if (await take([pair]).then(() => true, (wrong: unknown) => { throwHostFault(wrong); return false })) break
       }
     }
+  }
+
+  /** Asks for those of `hashes` that may be asked for. The others count as absent. */
+  async askNamed(hashes: readonly string[], ask: (names: readonly PublicName[]) => Promise<ContentAnswer>): Promise<ContentAnswer> {
+    const known = await this.askable(hashes), names: ReadonlySet<string> = new Set(known), { nodes, absent } = known.length === 0 ? { nodes: [], absent: [] } : await ask(known)
+    this.hear(nodes.flatMap(node => trustedCasNodeLinks(plainCasTransferBody(node.hash, node.encoded, Number.MAX_SAFE_INTEGER))))
+    return { nodes, absent: [...absent, ...hashes.filter(hash => !names.has(hash))] }
+  }
+
+  /** Content that the log names in the clear and didn't before: what its entries and their claims declare, and what is bound. */
+  *#named(): Iterable<string> {
+    for (const [domain, entries] of this.#at.entries()) {
+      const label = this.#at.labelOf(domain)
+      if (label !== undefined) for (const entry of entries.values()) if (!this.#read.has(entry)) {
+        this.#read.add(entry)
+        yield* declaredContent(entry, label)
+        yield* claimedContent(entry, label)
+      }
+    }
+    for (const binding of this.#at.bindings()) if (!this.#read.has(binding)) { this.#read.add(binding); yield* contentResourceHashes([binding]) }
+  }
+  readonly #read = new WeakSet<object>()
+
+  /**
+   * Fetches `hashes`, of which the service may be asked for `names` alone. The others are looked for here and with whoever reads the private domains (`ask`), with
+   * `links` also what they name (`fetch`). Throws if one of them is nowhere.
+   */
+  async fetchUnknown(cas: ContentAddressedStore, hashes: readonly string[], names: readonly PublicName[], links: boolean, ask: (hashes: readonly string[]) => Promise<readonly { readonly hash: string; readonly bytes: Uint8Array }[]>, fetch: (hashes: readonly string[]) => Promise<unknown>): Promise<void> {
+    const known: ReadonlySet<string> = new Set(names), unknown = new Set(hashes.filter(hash => !known.has(hash)))
+    const lacking = async () => (await walkContent(cas, [...unknown], new Set(), links ? Infinity : unknown.size)).elsewhere
+    const got = await ask((await lacking()).filter(hash => unknown.has(hash)))
+    await cas.putManyVerified(got.map(node => ({ ...node, partition: 'public' as const })))
+    const left = await lacking(), more = new Set([...names, ...links ? left.filter(hash => !unknown.has(hash)) : []]), nowhere = left.find(hash => unknown.has(hash))
+    if (more.size > 0) await fetch([...more])
+    if (nowhere !== undefined) throw Object.assign(new Error(`CONTENT_MISSING:${nowhere}: nothing says that it is public, or where it lies for the readers of a private domain, so the service isn't asked for it`), { code: 'CONTENT_MISSING' })
+  }
+
+  /** What somebody named to the service in the clear, and of that the nodes whose own names nobody looked at yet. */
+  readonly #clear = new Set<string>()
+  #unread: string[] = []
+  /** The service has these from somebody, by these names. */
+  hear(names: Iterable<string>): void { for (const hash of names) if (!this.#clear.has(hash)) { this.#clear.add(hash); this.#unread.push(hash) } }
+
+  /**
+   * Those of `hashes` whose names the service knows anyway. Asked for any other, it would learn which known content is in a private domain. It knows what stands
+   * in the clear part of an entry or in the authority, all that such content links, and what a state says lies in the clear.
+   */
+  async askable(hashes: readonly string[]): Promise<readonly PublicName[]> {
+    const left = new Set(hashes)
+    for (const hash of hashes) {
+      let open = this.#at.hostHolds(hash)
+      for (const domain of this.#states.privateDomains()) open ||= await this.#placeOf(domain, hash, true) === hash
+      if (open) left.delete(hash)
+    }
+    if (left.size > 0) this.hear(this.#named())
+    // Goes only as far down as it takes, and reads each node once
+    const away: string[] = []
+    for (;;) {
+      for (const hash of left) if (this.#clear.has(hash)) left.delete(hash)
+      if (left.size === 0 || this.#unread.length === 0) break
+      const some = this.#unread.splice(0, 256), nodes = await this.#own(some, 'public')
+      nodes.forEach((node, i) => { if (node === null) away.push(some[i]!); else this.hear(node.links) })
+    }
+    this.#unread.push(...away)
+    return publicNames(hashes.filter(hash => !left.has(hash)))
   }
 
   /** Where the content `hash` lies sealed that a private state names. Undefined for what is open for anyone, and for what no state here names. */

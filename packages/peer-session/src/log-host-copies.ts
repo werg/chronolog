@@ -14,6 +14,7 @@ import type { LogHost } from './log-hosts.js'
 import { contentOf } from './log-programs.js'
 import { compareCopies, endCopy, sendCopy, type CopyRequest } from './log-restore.js'
 import type { LogService, LogServiceApi } from './log-service-runtime.js'
+import { publicNames, type PublicName } from './public-name.js'
 import { contentRootOf } from './content-bytes.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
@@ -341,7 +342,8 @@ class Carrier {
   async #carryContent(from: Side, to: Side, roots: readonly string[]): Promise<readonly string[]> {
     if (roots.length === 0) return []
     const wanted = [...new Set(roots)], met = new Set(wanted), absent = new Set<string>()
-    let level = wanted
+    // Entries name it in the clear, or what they name does
+    let level = publicNames(wanted)
     while (level.length > 0) {
       const { held } = await to.api.holdsContent(this.#logId, level.slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES)), has = new Set(held)
       let ask = level.slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES).filter(hash => !has.has(hash))
@@ -352,7 +354,7 @@ class Carrier {
         if (answer.nodes.length > 0) await to.api.putContent(this.#sign(to, 'put_content', { nodes: answer.nodes, roots: [] }))
         const inflate = { inflated: 0, max: LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES }
         for (const { hash, encoded } of answer.nodes) {
-          for (const link of decodeCasNode(plainCasTransferBody(hash, encoded, LOG_SERVICE_CONTENT_BATCH_BYTES * 2, inflate)).links) if (!met.has(link)) { met.add(link); next.push(link) }
+          for (const link of decodeCasNode(plainCasTransferBody(hash, encoded, LOG_SERVICE_CONTENT_BATCH_BYTES * 2, inflate)).links) if (!met.has(link)) { met.add(link); next.push(link as PublicName) }
         }
         const left = ask.filter(hash => !came.has(hash) && !absent.has(hash))
         if (left.length === ask.length) throw new Error('CONTENT_FETCH_NO_PROGRESS')

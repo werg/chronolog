@@ -1,13 +1,16 @@
 /** The states of a session's domains as trees (domain-tree.ts), where their parts are kept (kept-parts.ts), and how the keys of private ones are found. */
-import { FoldInterruptedError, TopicPage, type DomainRows, type SharedMap } from '@chronolog/kernel'
+import { FoldInterruptedError, TopicPage, type DomainRows, type FactLabel, type LogEntry, type SharedMap } from '@chronolog/kernel'
 import type { BatchKey } from '@chronolog/materializer/batch-program'
 import { contentResourceHashes, MemoryBytesStore, sealedContentIds, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import { Tree } from '@chronolog/state-tree'
 import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateRef, type TopicStore } from './domain-tree.js'
+import type { BindRegister } from './datalog-authority.js'
 import type { LogRows } from './log-rows.js'
 import { KeptParts } from './kept-parts.js'
 import { ContentPlaces } from './log-sealed-content.js'
+import type { ContentAnswer } from './log-service-runtime.js'
 import type { Copies, PrivateContent } from './private-content.js'
+import { publicNames, type PublicName } from './public-name.js'
 import type { TopicNodes } from './topic-nodes.js'
 
 /** Where the content is that states name. */
@@ -17,10 +20,17 @@ export interface ContentAccess {
   /** Whether the service gives this to anyone, as far as this device knows. */
   hostHolds(hash: string): boolean
   fetchContent(hashes: readonly string[]): Promise<unknown>
+  /** All entries that this device has, by domain. */
+  entries(): Iterable<readonly [string, ReadonlyMap<string, LogEntry>]>
+  /** Under which label a domain's entries lie. */
+  labelOf(domain: string): FactLabel | undefined
+  bindings(): readonly BindRegister[]
 }
 
 export interface DomainStatesAccess extends ContentAccess {
   logId(): string
+  /** All domains of the log, as far as this device knows. */
+  domains(): Iterable<string>
   /** Where the device keeps this domain's parts; none for a session without a store. */
   keptParts(domain: string): KeptParts | undefined
   /** The number of the epoch of the group that reads `domain`, by the authority as of a time; null for a public one. */
@@ -267,7 +277,7 @@ export class DomainStates {
     return this.#contentLoaded
   }
   #contentLoaded: Promise<PrivateContent> | null = null
-  privateDomains(): readonly string[] { return [...this.#topics.keys()].filter(domain => this.#at.epochs(domain) !== null) }
+  privateDomains(): readonly string[] { return [...this.#at.domains()].filter(domain => this.#at.epochs(domain) !== null) }
 
   async sealContent(domain: string, key: StateKey, hashes: readonly string[]): Promise<Copies>
   /** Null if that takes copies of more than `most` bytes. */
@@ -278,6 +288,15 @@ export class DomainStates {
   async openInto(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<readonly string[]> {
     return this.privateDomains().length === 0 ? hashes : (await this.#content()).open(cas, hashes, links)
   }
+
+  /** Those of `hashes` that the service may be asked for (`PrivateContent.askable`). In a log without private domains all are. */
+  async askable(hashes: readonly string[]): Promise<readonly PublicName[]> { return hashes.length === 0 || this.privateDomains().length === 0 ? publicNames(hashes) : (await this.#content()).askable(hashes) }
+  /** Of `hashes` those that the service may not hear of (`PrivateContent.fetchUnknown`). */
+  async fetchUnknown(...asked: Parameters<PrivateContent['fetchUnknown']>): Promise<void> { return (await this.#content()).fetchUnknown(...asked) }
+  /** Asks for those of `hashes` that may be asked for. The others count as absent. */
+  async askNamed(hashes: readonly string[], ask: (names: readonly PublicName[]) => Promise<ContentAnswer>): Promise<ContentAnswer> { return this.privateDomains().length === 0 ? ask(publicNames(hashes)) : (await this.#content()).askNamed(hashes, ask) }
+  /** The service gave nodes that name these. */
+  async heard(names: readonly string[]): Promise<void> { if (names.length > 0 && this.privateDomains().length > 0) (await this.#content()).hear(names) }
 
   /** Whether a private state, or what it leads to, says where this lies. */
   knows(hash: string): boolean { return [...this.#topics.values()].some(({ places }) => places.find(hash) !== undefined) }

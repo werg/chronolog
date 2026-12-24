@@ -124,6 +124,8 @@ export interface LogPeerMeshHost {
   linkValidUntil?(device: PrincipalId): number | null
   /** Whether `device` may be sent `domain` (a private domain: it holds the domain's key group). */
   peerMayRead(device: PrincipalId, domain: string): boolean
+  /** Whether `device` holds the key group of the private `domain`. */
+  peerReads(device: PrincipalId, domain: string): boolean
   /** Whether this device reads `domain`. */
   selfReads(domain: string): boolean
   /** Open a link to one session of `peer` (both ends call it with each other's key and session). */
@@ -670,6 +672,7 @@ export class LogPeerMesh {
       session: host.session,
       lane: connection.facts,
       peerMayRead: domain => host.peerMayRead(device, domain),
+      peerReads: domain => host.peerReads(device, domain),
       selfReads: domain => host.selfReads(domain),
       initiator: host.id < device,
       signal,

@@ -73,6 +73,7 @@ function host(connect: () => LogPeerLinkConnection, lifetime: AbortSignal, overr
   }
   return {
     id: SELF,
+    peerReads: () => false,
     session: session as unknown as LogPeerMeshHost['session'],
     signals: signals as unknown as LogPeerMeshHost['signals'],
     lifetime,

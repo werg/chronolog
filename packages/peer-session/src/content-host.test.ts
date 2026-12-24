@@ -9,6 +9,8 @@ import { signHostRequest } from './datalog-authority.js'
 import { pageWithHosts, type TestHost } from './hosts.fixture.js'
 import { connectLogService, createLogServiceHandler, decodeCompactContentQuery, openLogServiceHost } from './log-service.js'
 import { createLogIdentity, LogService } from './log-session.js'
+import { publicNames } from './public-name.js'
+import { knownPublic } from '../../../tools/lib/vitest-asked-names.js'
 
 /** An image of 12 packages with 20 files each, and a host for it. */
 async function images() {
@@ -43,10 +45,10 @@ it('a host gives content that belongs to no log to whoever asks, and nothing of 
   const { api, asked } = overHttp(one.service), device = await p.open(p.owner), theirs = await device.cas.put(utf8('content of the log'), [], 'public')
   await device.caughtUp()
   await device.session.publishContent([theirs])
-  expect((await one.service.getContent(logId, [theirs])).absent).toEqual([])
-  const got = await api.getContent(null, [image, packages[3]!, theirs], { encodings: ['deflate-raw'] })
+  expect((await one.service.getContent(logId, publicNames([theirs]))).absent).toEqual([])
+  const got = await api.getContent(null, publicNames([image, packages[3]!, theirs]), { encodings: ['deflate-raw'] })
   expect([got.nodes.map(n => n.hash), got.absent]).toEqual([[image, packages[3]], [theirs]])
-  expect((await api.holdsContent(null, [image, theirs])).held).toEqual([image])
+  expect((await api.holdsContent(null, publicNames([image, theirs]))).held).toEqual([image])
   expect(await contentAt(api).size!([image, theirs])).toEqual([552_000_000, null])
   for (const url of asked) expect(url.href).not.toContain(logId)
   expect((await one.service.boot({ logId })).givesContent).toBe(true)
@@ -58,22 +60,22 @@ it('a service takes content from another host, and does its own work while that 
   one.content = [contentAt(far.api, { patienceMs: 100, restMs: 400 })]
   one.restart()
   const { service } = one
-  expect((await service.holdsContent(logId, [image, 'ab'.repeat(32)])).held).toEqual([image])
-  const all = [...nodes].sort(), got = await service.getContent(logId, all)
+  expect((await service.holdsContent(logId, publicNames([image, 'ab'.repeat(32)]))).held).toEqual([image])
+  const all = [...nodes].sort(), got = await service.getContent(logId, publicNames(all))
   expect([got.nodes.length, got.absent]).toEqual([all.length, []])
   far.state.out = 'hangs'
   // What it said is whole stays so without asking
-  expect((await service.holdsContent(logId, [image])).held).toEqual([image])
+  expect((await service.holdsContent(logId, publicNames([image]))).held).toEqual([image])
   const ada = await p.open(p.owner), mine = await ada.cas.put(utf8('mine'), [], 'public')
   await ada.caughtUp()
   await ada.session.publishContent([mine])
-  expect((await service.getContent(logId, [mine])).absent).toEqual([])
-  await expect(service.getContent(logId, [packages[0]!])).rejects.toThrow('CONTENT_HOST_FAILED')
+  expect((await service.getContent(logId, publicNames([mine]))).absent).toEqual([])
+  await expect(service.getContent(logId, publicNames([packages[0]!]))).rejects.toThrow('CONTENT_HOST_FAILED')
   const { length } = far.asked
-  await expect(service.getContent(logId, [packages[1]!])).rejects.toThrow('CONTENT_HOST_FAILED')
+  await expect(service.getContent(logId, publicNames([packages[1]!]))).rejects.toThrow('CONTENT_HOST_FAILED')
   expect(far.asked.length, 'it is left alone for a while').toBe(length)
   far.state.out = null
-  await expect.poll(async () => (await service.getContent(logId, [packages[1]!]).catch(() => null))?.absent, { timeout: 5_000 }).toEqual([])
+  await expect.poll(async () => (await service.getContent(logId, publicNames([packages[1]!])).catch(() => null))?.absent, { timeout: 5_000 }).toEqual([])
 })
 
 it('several hosts are one: the next is asked for what the one before lacks, and a failure shows only where nobody has the node', async () => {
@@ -100,6 +102,7 @@ it('several hosts are one: the next is asked for what the one before lacks, and 
 
 it('a device asks for an image without saying for which page: at the host in use where that gives it, or at a host of content that the page lists', async () => {
   const { image, packages, nodes, host } = await images(), p = await pageWithHosts(['one', 'pictures'])
+  knownPublic(nodes)
   const [one, pictures] = p.hosts as [TestHost, TestHost]
   pictures.content = [host]
   pictures.restart()
@@ -110,8 +113,8 @@ it('a device asks for an image without saying for which page: at the host in use
   const contentAsked = (host: TestHost) => host.asked.splice(0).filter(url => url.pathname.endsWith('/getContent')).map(decodeCompactContentQuery)
   contentAsked(one); contentAsked(pictures)
   await ada.session.imageNamed(image)
-  await ada.session.fetchContent([image], undefined, { links: false })
-  await ada.session.fetchContent([packages[2]!])
+  await ada.session.fetchContent([image], undefined, { links: false, isPublic: true })
+  await ada.session.fetchContent([packages[2]!], undefined, { isPublic: true })
   expect(contentAsked(one)).toEqual([])
   const there = contentAsked(pictures)
   expect(there.length).toBeGreaterThan(0)
@@ -121,10 +124,10 @@ it('a device asks for an image without saying for which page: at the host in use
   await ada.session.publishContent([mine])
   const ben = await p.open(p.owner)
   await ben.caughtUp()
-  await ben.session.fetchContent([mine])
+  await ben.session.fetchContent([mine], undefined, { isPublic: true })
   expect(contentAsked(one).map(asked => asked![0])).toContain(p.genesis.logId)
   // Nobody has told this device that it is an image: the host in use lacks it, and the other has it
-  await ben.session.fetchContent([packages[5]!])
+  await ben.session.fetchContent([packages[5]!], undefined, { isPublic: true })
   // It leaves the list again, and nothing is deleted there
   await ada.removeHost(pictures.listed.address)
   expect(ada.hosts).toBeNull()

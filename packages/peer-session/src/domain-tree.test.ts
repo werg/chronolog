@@ -332,7 +332,7 @@ it('a private part is sealed under another key when its content lies elsewhere',
 })
 
 it('a state is still written under the key before, after two newer ones', () => {
-  const states = new DomainStates({ logId: () => id(1), keptParts: () => undefined, epochAt: (_domain, atMs) => atMs, epochs: () => new Map([1, 2, 3].map(epoch => [`epoch ${epoch}`, epoch])), epochKey: (_domain, epoch) => new Uint8Array(32).fill(epoch), fetchNodes: async () => { throw new Error('nobody has it') }, cas: () => undefined, hostHolds: () => false, fetchContent: async () => {} })
+  const states = new DomainStates({ logId: () => id(1), domains: () => [], entries: () => [], labelOf: () => undefined, bindings: () => [], keptParts: () => undefined, epochAt: (_domain, atMs) => atMs, epochs: () => new Map([1, 2, 3].map(epoch => [`epoch ${epoch}`, epoch])), epochKey: (_domain, epoch) => new Uint8Array(32).fill(epoch), fetchNodes: async () => { throw new Error('nobody has it') }, cas: () => undefined, hostHolds: () => false, fetchContent: async () => {} })
   const final = rowsOf({ small: { n: 1 } }), shown = rowsOf({ small: { n: 2 } })
   const refs = [1, 2, 3].map(epoch => states.save('app', final, epoch))
   states.save('app', shown, 3)

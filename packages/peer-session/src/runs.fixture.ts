@@ -94,13 +94,13 @@ export default {
 
 /**
  * A private domain with a repository and programs that write files into it. `drive`: also with a drive, and a process that stays (`EDITOR`). `more`: other
- * topics of its own, for the test to bind. `open`: the domain is public.
+ * topics of its own, for the test to bind. `open`: the domain is public. `beside`: topics of a public domain `open` beside it.
  */
-export async function page(derive: OpenLogApplicationOptions['derive'], programs: readonly Uint8Array[] = [writes('/src/new', 'a new file')], drive = false, { more = [], open: isPublic = false }: { readonly more?: readonly string[]; readonly open?: boolean } = {}) {
+export async function page(derive: OpenLogApplicationOptions['derive'], programs: readonly Uint8Array[] = [writes('/src/new', 'a new file')], drive = false, { more = [], beside = [], open: isPublic = false }: { readonly more?: readonly string[]; readonly beside?: readonly string[]; readonly open?: boolean } = {}) {
   const clock = { t: Date.now() }, host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t }), owner = createLogIdentity(), member = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { quietMs: 50, intervalMs: 0 }),
-    domains: [{ domain: 'os', ...(isPublic ? {} : { privacy: { content: { group: GROUP } } }), isDefaultDomain: true, topics: ['source', 'tool', ...drive ? ['vfs', 'proc', 'db'] : [], ...more] }], initialGroups: [groupEpoch(GROUP, KEYS[0]!)],
+    domains: [{ domain: 'os', ...(isPublic ? {} : { privacy: { content: { group: GROUP } } }), isDefaultDomain: true, topics: ['source', 'tool', ...drive ? ['vfs', 'proc', 'db'] : [], ...more] }, ...beside.length > 0 ? [{ domain: 'open', topics: beside }] : []], initialGroups: [groupEpoch(GROUP, KEYS[0]!)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', accountId: 'member' })
   const open = async (identity: LogPrincipalIdentity, epochs = 1, own = derive, checkpoints: OpenLogApplicationOptions['checkpoints'] = {}, from: OpenLogApplicationOptions['host'] = host) => {

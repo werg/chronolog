@@ -418,6 +418,8 @@ export interface PeerFactLinkOptions {
   readonly lane: Pick<PeerFrameLane, 'send' | 'frames'>
   /** Whether the peer may be sent this domain: a private one only if it holds the group's key, or votes on what it can't open. */
   readonly peerMayRead: (domain: string) => boolean
+  /** Whether whoever is there reads this private domain, and may hear what is in it. */
+  readonly peerReads?: (domain: string) => boolean
   /** Whether this device takes the domain: it reads it (a private one: it holds the group's key), or votes on it. */
   readonly selfReads: (domain: string) => boolean
   /** The lower key of the pair starts each reconciliation. */
@@ -607,6 +609,8 @@ export class PeerFactLink {
       }
     })
   }
+
+  readsAll(): boolean { return this.#o.session.privateDomains().every(domain => this.#o.peerReads?.(domain) === true) }
 
   /**
    * Ask the peer for public content nodes: those it gives, each checked against its hash, once it
@@ -1515,8 +1519,12 @@ export async function reconcilePeerSessions(a: LogSession, b: LogSession, option
   let broken: Error | null = null
   const onViolation = (error: Error) => { broken ??= error }
   const aLower = a.identity.id < b.identity.id
-  const la = new PeerFactLink({ session: a, lane: left, peerMayRead: shows(a, b), selfReads: reads(a), initiator: aLower, signal, onViolation, peer: b.identity.id })
-  const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: shows(b, a), selfReads: reads(b), initiator: !aLower, signal, onViolation, peer: a.identity.id })
+  const readers = (to: LogSession) => (domain: string) => {
+    const label = domainLabel(to.peerDomain(domain))
+    return label !== undefined && to.getGroupKey(label) !== null
+  }
+  const la = new PeerFactLink({ peerReads: readers(b), session: a, lane: left, peerMayRead: shows(a, b), selfReads: reads(a), initiator: aLower, signal, onViolation, peer: b.identity.id })
+  const lb = new PeerFactLink({ peerReads: readers(a), session: b, lane: right, peerMayRead: shows(b, a), selfReads: reads(b), initiator: !aLower, signal, onViolation, peer: a.identity.id })
   la.start()
   lb.start()
   try {

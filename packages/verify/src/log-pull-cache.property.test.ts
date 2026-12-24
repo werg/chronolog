@@ -12,7 +12,7 @@ import { handIn, written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
-import { admitAs, createAuthorityEntry, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { admitAs, createAuthorityEntry, createLog, createLogIdentity, publicNames } from '@chronolog/peer-session'
 import { connectLogService, createLogServiceHandler, encodeLogWire, LOG_CHANGED_SIGNAL, openLogServiceHost, signHostRequest, type RelayedSignal } from '@chronolog/peer-session/log-service'
 
 type Domain = 'app' | 'authority'
@@ -82,7 +82,7 @@ describe('Layer 3: cached public pulls after notices', () => {
       const encoded = encodeCasNode(new Uint8Array(4096).fill(n))
       return { hash: hashCasNode(encoded), encoded, partition: 'public' as const }
     })
-    const hashes = nodes.map(node => node.hash)
+    const hashes = publicNames(nodes.map(node => node.hash))
     for (const node of nodes) {
       await host.putContent(signHostRequest({ to: host.address, action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes: [node], roots: [node.hash] } }))
       for (const options of [undefined, { encodings: ['deflate-raw'] }]) {

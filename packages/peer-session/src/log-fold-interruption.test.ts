@@ -5,6 +5,7 @@ import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { publicNames } from './public-name.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -52,7 +53,7 @@ function flakyContent(host: LogServiceApi, blocked: Set<string>, gone = new Set<
       if (prop === 'getContent') {
         return async (logId: string, hashes: readonly string[]) => {
           if (hashes.some(h => blocked.has(h))) throw new Error('NETWORK_DOWN')
-          const { nodes, absent } = await target.getContent(logId, hashes)
+          const { nodes, absent } = await target.getContent(logId, publicNames(hashes))
           return { nodes: nodes.filter(n => !gone.has(n.hash)), absent: [...absent, ...hashes.filter(h => gone.has(h))] }
         }
       }
