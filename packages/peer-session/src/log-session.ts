@@ -10,7 +10,7 @@ import { exactNames, needsTrackedBindingSync, runsBatch, syncTrackedBinding } fr
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
-import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
+import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder, takenForMs } from './domain-records.js'
 import { checksOf, EntryLogs, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
@@ -73,7 +73,7 @@ import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernel
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { AuthorityRegisters, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestContentStanding, guestLimitsOf, opensWrites, pageOpensTo, isJoined, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
+import { AuthorityRegisters, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, expiriesBefore, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestContentStanding, guestLimitsOf, opensWrites, pageOpensTo, isJoined, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
@@ -217,7 +217,7 @@ import {
 import { entriesNamed, type LogSessionReconcileAccess } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore, takeOutbox } from './log-session-persistence.js'
 import { OutboxWriters, platformLocks } from './outbox-writers.js'
-import { compareFolded, FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, positioned, positionOf, outcomeParts, earlierParts, OWN_BASE_EVERY, OWN_BASE_TAIL, partsNamed, readableFoldSnapshot, readEarlier, readOutcomes, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
+import { compareFolded, FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, positioned, positionOf, type FoldPlace, outcomeParts, earlierParts, OWN_BASE_EVERY, OWN_BASE_TAIL, partsNamed, readableFoldSnapshot, readEarlier, readOutcomes, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 import {
   type LogPrincipalIdentity,
   pseudonymHash,
@@ -315,7 +315,10 @@ const MAX_FUTURE_CERTIFICATES = 256
 interface LogRow extends FoldItem { readonly entry: LogEntry }
 
 /** A row without its entry. */
-const itemOf = ({ id, t, rank, at }: FoldItem): FoldItem => ({ id, t, ...(rank !== undefined ? { rank } : {}), ...(at !== undefined ? { at } : {}) })
+const itemOf = ({ id, t, rank, at, ms }: FoldItem): FoldItem => ({ id, t, ...(rank !== undefined ? { rank } : {}), ...(at !== undefined ? { at } : {}), ...(ms !== undefined ? { ms } : {}) })
+
+/** Where the fold after `base` begins. */
+const placeAfter = (base: Pick<LogBase, 'positionMs' | 'log'> | undefined): FoldPlace | undefined => base && { at: base.positionMs, ms: base.log.chain?.atMs ?? Number.NEGATIVE_INFINITY }
 
 /** How `#foldRows` folds. */
 interface FoldRowsOptions {
@@ -5564,7 +5567,7 @@ export class LogSession {
    */
   authorTimeStillNext(domain: string, t: number): boolean {
     const newest = this.#votes.held(domain)?.newestClosed() ?? Number.NEGATIVE_INFINITY
-    const slack = this.#settlement(domain)?.slackMs ?? Number.POSITIVE_INFINITY
+    const slack = this.takenForMs(domain) ?? Number.POSITIVE_INFINITY
     return t === this.#lastAuthored && t > newest && t > this.#newestAuthorityTime() && t > this.#newestHeldTime(domain) &&
       t >= (this.#genesis?.createdAtMs ?? 0) && this.#now() - t <= Math.min(SIMULATION_REUSE_MS, slack / 2)
   }
@@ -5859,28 +5862,29 @@ export class LogSession {
     return this.#signedInGuestsVersion
   }
 
-  #makeAuthorityOracle(): AuthorityOracle {
+  /** `placeMs`: the changes it goes by, for an entry settled in a batch; without it those up to the time asked for. */
+  #makeAuthorityOracle(placeMs?: number): AuthorityOracle {
     return {
-      reservedTopic: (name, position) => this.#authorityView?.reservedTopic(name, position) ?? false,
+      reservedTopic: (name, position) => this.#authorityView?.reservedTopic(name, position, placeMs) ?? false,
       can: (principalHex, action, resource, position) => {
         // The log's own authority at the statement's linked height. A session that has not read
         // the authority yet (simulation, offline peers reconciling directly) decides nothing: what
         // it folds then is provisional, and is folded again under the authority once it syncs
         // (settled entries always fold under the authority their statements link)
         if (this.#authorityView === null) return true
-        return this.#authorityView.can(principalHex, action, resource, position)
+        return this.#authorityView.can(principalHex, action, resource, position, placeMs)
       },
       isSealed: (capability, resource, position) =>
-        this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position),
+        this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position, placeMs),
       ...(this.#authorityView !== null ? {
-        grants: (position: number) => this.#authorityView!.grants(position),
-        declaredCapabilities: (position: number) => this.#authorityView!.declaredCapabilities(position),
+        grants: (position: number) => this.#authorityView!.grants(position, placeMs),
+        declaredCapabilities: (position: number) => this.#authorityView!.declaredCapabilities(position, placeMs),
         guest: (entry: LogEntry, topic: string, position: number, timeMs: number) => {
-          const standing = this.#authorityView!.guest(entry, topic, this.domainOfTopic(topic) ?? '', position, timeMs)
+          const standing = this.#authorityView!.guest(entry, topic, this.domainOfTopic(topic) ?? '', position, timeMs, placeMs)
           if (standing?.account != null) this.#noteSignedInGuest(entry)
           return standing
         },
-        account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position),
+        account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position, placeMs),
       } : {}),
       // The per-entry budget the topic's domain declares (`DomainRecord.factFuel`)
       fuelBudget: (_principalHex, topic) => ({ mode: 'metered', max: factFuelOf(this.#domainOfTopic(topic)) }),
@@ -6282,7 +6286,7 @@ export class LogSession {
   #startLane(domain: string, { log: { chain, settled }, since, positionMs }: LogBase): void {
     if (chain === null) return
     this.#lanes.startAt(domain, { chain, settled, ...(since !== undefined ? { since } : {}) })
-    this.#lanePositions.set(domain, positionMs)
+    this.#lanePositions.set(domain, { at: positionMs, ms: chain.atMs })
   }
 
   /** The last rows made for each domain, and of what: the next ones go on from there. */
@@ -6359,7 +6363,7 @@ export class LogSession {
   /** Where the bindings of `domain`'s final prefix are read: its cut, or on the lane the authority cut of its last batch. */
   #finalPosition(domain: string, throughMs: number): number {
     const lane = this.#laneRecord(domain)
-    return lane === undefined ? throughMs : Math.max(throughMs, lane.chain.authorityMs, this.#lanePositions.get(domain) ?? throughMs)
+    return lane === undefined ? throughMs : Math.max(throughMs, lane.chain.authorityMs, this.#lanePositions.get(domain)?.at ?? throughMs)
   }
 
   /** When the topics of `domain` last got a program or an initial state, by the authority's final cut; null while none has. */
@@ -6387,8 +6391,8 @@ export class LogSession {
     return atMs === null ? null : { atMs, authorityMs: this.#authorityFinal(this.#decisions.get(AUTHORITY_DOMAIN) ?? null), throughMs: atMs - lane.policy.windowMs - 1 }
   }
 
-  /** The position a lane domain's final prefix folded to: what is folded past it is at that position at least. */
-  readonly #lanePositions = new Map<string, number>()
+  /** Where a lane domain's final prefix stands: what is folded past it is there at least. */
+  readonly #lanePositions = new Map<string, FoldPlace>()
 
   /** Most bytes a finality verifier program body may have (the pinned-wasm profile caps its memory anyway). */
   static readonly #MAX_PROGRAM_BYTES = 16 << 20
@@ -6567,10 +6571,18 @@ export class LogSession {
    * genesis seeds it). Step 3 judges evidence by each segment's own binding instead.
    */
   #settlement(domain: string): ResolvedSettlement | null {
-    const genesis = this.#genesis
-    if (genesis === null) return null
-    const binding = this.#authorityView?.finalityAt(domain, Number.MAX_SAFE_INTEGER) ?? genesisRecordOf(genesis, domain)?.finality
+    const binding = this.#finalityNow(domain)
     return binding === undefined ? null : settlementOf(binding)
+  }
+
+  #finalityNow(domain: string): VerifierBinding | undefined {
+    return this.#authorityView?.finalityAt(domain, Number.MAX_SAFE_INTEGER) ?? (this.#genesis === null ? undefined : genesisRecordOf(this.#genesis, domain)?.finality)
+  }
+
+  /** For how long after its date an entry of `domain` may still be taken (`takenForMs`); null: for as long as anybody likes. */
+  takenForMs(domain: string): number | null {
+    const binding = this.#finalityNow(domain)
+    return binding === undefined ? null : takenForMs(binding)
   }
 
   /** The sequence policy in force for `domain` by its latest binding; null in authored order. */
@@ -7599,8 +7611,8 @@ export class LogSession {
 
   /** Whether an outbox item's window had passed at `at` (the service's clock), so its signers may have refused it. */
   #agedAt(item: PendingOutboxItem, at: number): boolean {
-    const slackMs = this.#settlement(item.domain)?.slackMs ?? this.#sequencePolicy(item.domain)?.windowMs
-    return slackMs !== undefined && this.#origins.get(item.factId) != null && item.entry.head.at! + slackMs <= at
+    const takenMs = this.takenForMs(item.domain)
+    return takenMs !== null && this.#origins.get(item.factId) != null && item.entry.head.at! + takenMs <= at
   }
 
   /** Where this device's write stands (`OwnStanding`), or null: refused for good, it is none any more. */
@@ -7616,9 +7628,8 @@ export class LogSession {
     // Listed in a vote of this device's own, its id went out
     if (this.#unsent.has(factId) && !this.#copiesOf(domain, [factId]).some(copy => this.#votes.held(domain)?.listedBy(this.#votes.self, copy) === true)) return 'free'
     // Somebody has it, and it is in time: the signers will take it
-    const slackMs = this.#settlement(domain)?.slackMs ?? this.#sequencePolicy(domain)?.windowMs ?? 0
     const elsewhere = this.#heldElsewhere.has(factId) || !queued.has(factId)
-    return elsewhere && entry.head.at! + slackMs > this.#hostNow() ? 'taken' : 'out'
+    return elsewhere && entry.head.at! + (this.takenForMs(domain) ?? 0) > this.#hostNow() ? 'taken' : 'out'
   }
 
   /** This device's writes made after its write `factId` on its topics, followed from write to write (`writesFollowing`). */
@@ -8479,12 +8490,72 @@ export class LogSession {
 
   // --- Making batches ---
 
+  /** What an entry's author may do on each of its topics at `atMs`, by the authority's changes up to `placeMs`: null where not all it asks. */
+  #standingAt(entry: LogEntry, atMs: number, placeMs: number): string | null {
+    const view = this.#authorityView!, said: unknown[] = [view.grants(atMs, placeMs)[entry.by] ?? null, view.account(entry.by, atMs, placeMs) ?? null]
+    for (const topic of new Set(entry.commands.map(c => c.topic))) {
+      const guest = view.guest(entry, topic, atMs, atMs, placeMs)
+      if (guest === undefined && !view.can(entry.by, 'write', topic, atMs, placeMs)) return null
+      said.push(guest ?? null)
+    }
+    return JSON.stringify(said)
+  }
+
   /**
-   * The batch this device would settle next over `domain`'s chain: every undecided entry it holds that
-   * the authority is final past, in authored order. Null while there is nothing to settle, or while
-   * the chain waits for something else than a certificate.
+   * Whether these entries, at `atMs`, go alike by the authority's changes up to either time: by the same programs, keys and orderers, and with
+   * their authors' rights unchanged. Whatever else changed in between (a name, somebody who joined) holds nobody up.
+   */
+  #goesAlike(domain: string, entries: readonly LogEntry[], atMs: number, a: number, b: number): boolean {
+    const view = this.#authorityView!, before = view.registersAt(a), after = view.registersAt(b)
+    if (before === after) return true
+    return this.#sameBindings(domain, a, b) && view.finalityAt(domain, a) === view.finalityAt(domain, b) && sameStep(before.signers.step, after.signers.step) &&
+      entries.every(entry => { const was = this.#standingAt(entry, atMs, a); return was === null || was === this.#standingAt(entry, atMs, b) })
+  }
+
+  /** For how long at most a batch waits for a change of the authority that came here and isn't final: as long as its signers take, and never so long that what waits would be late. */
+  #holdMs(windowMs: number): number {
+    const by = this.#settlement(AUTHORITY_DOMAIN)
+    return Math.min(windowMs / 2, by === null ? 0 : by.slackMs + by.intervalMs + 2 * by.roundMs)
+  }
+
+  /** The height each domain holds back at, and since when. */
+  readonly #holding = new Map<string, { readonly height: number; readonly sinceMs: number }>()
+  /** Since when each author's changes have held a domain's batches back. */
+  readonly #heldBackBy = new Map<string, number>()
+
+  /**
+   * Until when the next batch waits for a change dated up to `atMs` that is here and not final yet, because `due` would come out
+   * otherwise by it; null: for none. A removal then counts before what the removed one still writes. Nobody stops a log with
+   * changes that never get final: no height waits longer than `#holdMs`, and for one author's changes together no window does.
+   */
+  #heldUntil(domain: string, height: number, due: readonly LogEntry[], windowMs: number, atMs: number, authorityMs: number): number | null {
+    const view = this.#authorityView!, now = this.#now(), holdMs = this.#holdMs(windowMs)
+    if (view.registersAt(authorityMs) === view.registersAt(atMs)) return null
+    const held = this.#holding.get(domain), since = held?.height === height ? held.sinceMs : now
+    if (now >= since + holdMs) return null
+    const authors = new Map<number, Set<string>>()
+    for (const entry of view.entries().values()) { const t = entry.head.at!; if (t > authorityMs && t <= atMs) authors.set(t, (authors.get(t) ?? new Set()).add(entry.by)) }
+    let until: number | null = null, before = authorityMs
+    for (const t of [...authors.keys()].sort((a, b) => a - b)) {
+      if (!this.#goesAlike(domain, due, atMs, before, t)) for (const by of authors.get(t)!) {
+        const key = `${domain} ${by}`, first = this.#heldBackBy.get(key), from = first === undefined || now >= first + windowMs ? now : first
+        if (now >= from + holdMs) continue
+        this.#heldBackBy.set(key, from)
+        until = Math.max(until ?? 0, Math.min(from, since) + holdMs)
+      }
+      before = t
+    }
+    if (until !== null) this.#holding.set(domain, { height, sinceMs: since })
+    return until
+  }
+
+  /**
+   * The batch this device would settle next over `domain`'s chain: every undecided entry it holds, in
+   * authored order. Null while there is nothing to settle, while a change of the authority that they would come out otherwise by is on its
+   * way (`#heldUntil`), or while the chain waits for something else than a certificate.
    *
-   * Its time is past the last batch's, and never passes the window of a timely entry this device
+   * It goes by the authority as far as that is final here, and at its own time: what is removed counts from its place in the order on. Its time is
+   * past the last batch's, no more than the window past that authority, and never passes the window of a timely entry this device
    * holds: a batch closes the window of whatever it leaves out. It carries no entry when only the chain
    * has to move: past a rotation or the lane's end, once to close the window behind the last settled
    * entry (or one no later batch can settle), and, where batches name a state, once the domain is quiet to
@@ -8508,29 +8579,37 @@ export class LogSession {
     const taken = Math.max(chain.floorMs, segment.from)
     // The first one is later than the bindings: until it comes, the state they start with is the final one (`#start`)
     const bound = chain.height === 0 ? this.#boundSince(domain) ?? Number.NEGATIVE_INFINITY : Number.NEGATIVE_INFINITY
-    const last = Math.max(chain.atMs, bound)
+    // Nor is the first one under a step from before it
+    const last = Math.max(chain.atMs, bound, lane.begun ? Number.NEGATIVE_INFINITY : (lane.epoch ?? 0) - 2)
     // The least time the batch can have closes the window of what is dated before this
     const floor = Math.max(taken, last + 1 - policy.windowMs)
     let expires = false
-    const open: { id: string; t: number }[] = []
+    const open: { id: string; t: number; entry: LogEntry }[] = []
     let lastSettled = Number.NEGATIVE_INFINITY
     for (const [id, entry] of this.#entries.known.get(domain) ?? []) {
       const t = entry.head.at!
       if (placed.has(id)) { lastSettled = Math.max(lastSettled, t); continue }
-      if (t <= base || t < taken || t > segment.until || lane.decisions.get(id) === 'refused') continue
+      if (t <= base || t < taken || lane.decisions.get(id) === 'refused') continue
       if (behind?.has(id) === true) continue
       if (this.#authorityView?.withdrawn(domain, id) === true) continue
       if (t < floor) expires = true
       // One whose content isn't here stays out until it comes
-      else if (this.#contentHere(domain, entry)) open.push({ id, t })
+      else if (this.#contentHere(domain, entry)) open.push({ id, t, entry })
     }
-    open.sort(compareAuthored)
-    const oldest = open[0]?.t ?? Number.POSITIVE_INFINITY
-    const atMs = Math.max(last + 1, Math.min(this.#now(), oldest + policy.windowMs))
+    const view = this.#authorityView!, reached = Math.max(chain.authorityMs, bound, ceiling), latest = view.registersAt(Number.MAX_SAFE_INTEGER)
+    // Only a change that isn't final gives its author the right: it waits for that, and nothing else for it
+    const early = (f: { readonly t: number; readonly entry: LogEntry }) => view.registersAt(reached) !== latest && this.#standingAt(f.entry, f.t, reached) === null && this.#standingAt(f.entry, f.t, Number.MAX_SAFE_INTEGER) !== null
+    const ready = reached < view.startsAtMs ? open : open.filter(f => !early(f))
+    ready.sort(compareAuthored)
+    const oldest = ready[0]?.t ?? Number.POSITIVE_INFINITY
+    const atMs = Math.max(last + 1, Math.min(this.#now(), oldest + policy.windowMs, reached + policy.windowMs))
     const authorityMs = Math.max(chain.authorityMs, bound, Math.min(ceiling, atMs))
     // Not final as far as the authority's checkpoint yet
-    if (authorityMs < Math.max(0, this.#authorityView!.startsAtMs)) return null
-    const due = open.filter(f => f.t <= authorityMs), returns = due.length === 0 ? due : this.#givenBack(domain, due)
+    if (authorityMs < Math.max(0, view.startsAtMs)) return null
+    // Those dated after a lane's end are for the next one, once this one ends
+    const due = atMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= atMs && (authorityMs < segment.until || f.t <= segment.until))
+    if (due.length > 0 && authorityMs < atMs && this.#heldUntil(domain, chain.height + 1, due.map(f => f.entry), policy.windowMs, atMs, authorityMs) !== null) return null
+    const returns = due.length === 0 ? due : this.#givenBack(domain, due)
     // What fell away comes first and by itself, in its old order: a removal or a freeze is back before anybody can use the gap
     const ids = (returns.length > 0 ? returns : due).slice(0, MAX_BATCH_FACTS).map(f => f.id)
     if (ids.length === 0) {
@@ -8733,13 +8812,15 @@ export class LogSession {
   }
 
   /** What this device makes of another member's batch over `domain`'s chain (`SequenceCommitteeHost.validate`). */
-  #judgeBatch(domain: string, batch: SequenceBatch, chain: SequenceChain): BatchVerdict {
+  #judgeBatch(domain: string, batch: SequenceBatch, chain: SequenceChain, stands: boolean): BatchVerdict {
     const lane = this.#laneRecord(domain)
     const policy = lane?.policy
     if (lane === undefined || policy === undefined || policy === null || lane.chain.height !== chain.height || lane.chain.head !== chain.head) return 'wait'
     if (lane.conflicts.length > 0 && lane.waiting?.kind === 'conflict') return 'invalid'
     // The entries that made its step may still be to come here, and a lower number is no sign of an earlier step (`StepName`)
     if (!sameStep(batch.step, lane.step)) return 'wait'
+    // It names entries under an authority from too long ago, or one from before its own step
+    if ((batch.ids.length > 0 && batch.authorityMs < batch.atMs - policy.windowMs) || batch.authorityMs < (lane.epoch ?? 0) - 1) return 'invalid'
     // What was final before the first batch stays so (`#start`)
     if (chain.height === 0 && batch.authorityMs < (this.#boundSince(domain) ?? Number.NEGATIVE_INFINITY)) return 'invalid'
     const quiet = this.#quietRoot(domain, policy.stateBefore)
@@ -8752,15 +8833,19 @@ export class LogSession {
     const floor = Math.max(chain.floorMs, batch.atMs - policy.windowMs)
     const placed = new Set(lane.order)
     let lacks = batch.authorityMs > ceiling || batch.authorityMs < this.#authorityView!.startsAtMs
+    const named: LogEntry[] = []
     for (const id of batch.ids) {
       const f = times.get(id)
       // A member votes only for what it can settle itself: a certificate is then proof that a quorum holds the entries and their content
       if (f === undefined) { lacks ||= voided?.has(id) !== true; continue }
-      // Late, or past the authority cut: no honest member names it
-      if (!placed.has(f.id) && (f.t < floor || f.t > batch.authorityMs)) return 'invalid'
+      // Late, or dated after the batch: no honest member names it
+      if (!placed.has(f.id) && (f.t < floor || f.t > batch.atMs)) return 'invalid'
+      named.push(f.entry)
       if (!placed.has(f.id) && !this.#contentHere(domain, f.entry)) lacks = true
     }
     if (lacks) return 'wait'
+    // A change that is final here and that the batch leaves out: whoever is removed gets nothing in any more because somebody keeps quiet about it
+    if (!stands && ceiling > batch.authorityMs && !this.#goesAlike(domain, named, batch.atMs, batch.authorityMs, Math.min(ceiling, batch.atMs))) return 'wait'
     // The authority is final through the batch's cut, so every member has the same there
     const registers = this.#authorityView!.registersAt(batch.authorityMs), state = batch.stateBefore
     if (batch.programs !== programsRoot(registers.bindings, domain)) return 'invalid'
@@ -8788,7 +8873,7 @@ export class LogSession {
     readonly appState: (chain: SequenceChain, format: string, key?: number) => string | null
     /** Call `listener` when the application's state may have become known (`attachAppState`). */
     readonly onAppState: (listener: () => void) => () => void
-    readonly validate: (batch: SequenceBatch, chain: SequenceChain) => BatchVerdict
+    readonly validate: (batch: SequenceBatch, chain: SequenceChain, stands: boolean) => BatchVerdict
     readonly decided: (certificate: SequenceCertificate) => Promise<void>
   } {
     if (this.#laneSegments(domain) === null) throw new Error(`DOMAIN_LANE_AUTHORED: ${domain} settles no batches`)
@@ -8817,7 +8902,7 @@ export class LogSession {
         this.#appStateListeners.add(heard)
         return () => { this.#appStateListeners.delete(heard) }
       },
-      validate: (batch, chain) => this.#judgeBatch(domain, batch, chain),
+      validate: (batch, chain, stands) => this.#judgeBatch(domain, batch, chain, stands),
       decided: async certificate => { await this.ingestCertificates([certificate]) },
     }
   }
@@ -9152,6 +9237,8 @@ export class LogSession {
     const earliest = Math.max(this.#now(), chain.atMs + Math.max(1, policy.intervalMs)), gathers = this.#gathersUntil(domain)
     if (gathers > this.#now()) return Math.max(earliest, gathers)
     if (this.#nextBatch(domain) !== null) return earliest
+    const held = this.#holding.get(domain)
+    if (held?.height === chain.height + 1 && held.sinceMs + this.#holdMs(policy.windowMs) > this.#now()) return Math.max(earliest, held.sinceMs + this.#holdMs(policy.windowMs))
     // The batch that closes the window behind the last settled entry
     const known = this.#entries.known.get(domain)
     let last = Number.NEGATIVE_INFINITY
@@ -9501,7 +9588,7 @@ export class LogSession {
   #closingDue(policies: readonly ResolvedSettlement[]): ReadonlyMap<ResolvedSettlement, number> {
     const nowMs = this.#now(), closing = new Map(policies.map(policy => [policy, Number.NEGATIVE_INFINITY]))
     if (closing.size > 0) for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
-      // A batch settles an entry only once the authority is final past it: a lane's entry asks for that at once
+      // Batches go by the authority as far as it is final, and by none from longer ago than their window: a lane's entry asks for a newer one at once
       const slack = this.#sequencePolicy(domain) !== null ? 0 : this.#settlement(domain)?.slackMs
       if (slack === undefined) continue
       for (const t of this.#heldTimes(domain)) for (const [policy, through] of closing) if (t > through && closesAt(policy, t, slack) <= nowMs) closing.set(policy, t)
@@ -10087,9 +10174,8 @@ export class LogSession {
     // A read failed while the last sums were made: the fold that tries again captures it
     if (cached.engine.whole !== cached.engine || held.engine.whole !== held.engine) return
     const from = this.#checkpointBases.get(domain)
-    const lane = this.#laneRecord(domain), cuts = lane === undefined ? undefined : new Map(lane.order.map((id, i) => [id, lane.cuts[i]!]))
-    const settledItems = positioned((this.#settledHistory.get(domain) ?? []).slice(0, cached.applied).map(r => ({ id: r.factId, t: r.entry.head.at!, ...(cuts?.has(r.factId) === true ? { at: cuts.get(r.factId)! } : {}) })),
-      from === undefined ? undefined : from.positionMs)
+    const lane = this.#laneRecord(domain), places = lane === undefined ? undefined : new Map(lane.order.map((id, i) => [id, { at: lane.cuts[i]!, ms: lane.times[i]! }]))
+    const settledItems = positioned((this.#settledHistory.get(domain) ?? []).slice(0, cached.applied).map(r => ({ id: r.factId, t: r.entry.head.at!, ...places?.get(r.factId) })), placeAfter(from))
     if (settledItems.length !== cached.applied) return
     const standing = !this.#interrupted.has(domain)
       && cached.applied === (this.#settledHistory.get(domain)?.length ?? 0) && held.items.length > cached.applied
@@ -10377,12 +10463,14 @@ export class LogSession {
 
   /** `rows` as the engine takes them: each at its own place in the log. */
   #placed(domain: string, rows: readonly LogRow[], options: Pick<FoldRowsOptions, 'live' | 'committed' | 'shown'>): FoldRow[] {
-    const authority = this.#makeAuthorityOracle(), view = this.#authorityView, tail = options.live === true ? this.#tailOf(domain) : undefined
+    const view = this.#authorityView, tail = options.live === true ? this.#tailOf(domain) : undefined, oracles = new Map<number | undefined, AuthorityOracle>()
     return rows.map(row => {
-      const { id, entry, t } = row, kept = tail?.get(id)
-      const taken = kept !== undefined && this.#sameBindings(domain, kept.at, positionOf(row)) ? kept.folded : undefined
+      const { id, entry, t, ms } = row, placeMs = positionOf(row), kept = tail?.get(id)
+      const taken = kept !== undefined && this.#placedAlike(domain, { id, t, ...kept }, row) ? kept.folded : undefined
+      const place = ms === undefined ? undefined : placeMs, authority = oracles.get(place) ?? this.#makeAuthorityOracle(place)
+      oracles.set(place, authority)
       return {
-        entry, authority, authorityPosition: t, placeMs: positionOf(row),
+        entry, authority, authorityPosition: ms ?? t, placeMs, ...(ms === undefined ? {} : { atMs: ms }),
         ...(options.live === true && options.shown !== undefined ? { basis: view?.version ?? -1 } : {}),
         ...(taken !== undefined ? { folded: taken } : {}),
         // What this fold of the entry uses replaces what an earlier fold of it used
@@ -10442,7 +10530,29 @@ export class LogSession {
   }
 
   /**
-   * How many of `rows`, from the first, `items` folded in the same order and under the same bindings: a batch
+   * Whether an entry folds alike at both places: under the same bindings, and in a domain that batches order also with the same
+   * rights and, where the time itself counts, at the same time. A batch gives an entry another place than its author's date did.
+   */
+  #placedAlike(domain: string, a: FoldItem, b: FoldItem): boolean {
+    const from = positionOf(a), to = positionOf(b), view = this.#authorityView
+    if (!this.#sameBindings(domain, from, to)) return false
+    if (view === null || a.ms === b.ms && from === to) return true
+    if (a.ms === undefined || b.ms === undefined) return a.ms === b.ms
+    const registers = view.registersAt(from)
+    if (registers !== view.registersAt(to) || expiriesBefore(registers, a.ms) !== expiriesBefore(registers, b.ms)) return false
+    return a.ms === b.ms || !this.#timeCounts(domain, a.id, to)
+  }
+
+  /** Whether what an entry comes to depends on the time of its batch: a batch program is told it, and a guest's sign-in ends by it. */
+  #timeCounts(domain: string, id: string, placeMs: number): boolean {
+    const entry = this.#entries.known.get(domain)?.get(id), view = this.#authorityView!
+    if (entry === undefined || view.account(entry.by, placeMs) === undefined && !isJoined(view.registersAt(placeMs), entry.by)) return true
+    const engine = this.#engines.get(domain)
+    return entry.commands.some(({ topic }) => { const hash = engine?.programAt(topic); return hash === undefined || isBatch(this.#modulePrograms?.get(hash, domain)) })
+  }
+
+  /**
+   * How many of `rows`, from the first, `items` folded in the same order and at an equal place (`#placedAlike`): a batch
    * that settles an entry gives it the batch's position, and the topic may have been bound anew before that.
    * Items without a time are settled ones, whose position never changes.
    */
@@ -10450,7 +10560,7 @@ export class LogSession {
     let n = 0
     for (; n < items.length && n < rows.length; n++) {
       const item = items[n]!, row = rows[n]!
-      if (item.id !== row.id || ('t' in item && !this.#sameBindings(domain, positionOf(item), positionOf(row)))) break
+      if (item.id !== row.id || ('t' in item && !this.#placedAlike(domain, item, row))) break
     }
     return n
   }
@@ -10479,7 +10589,7 @@ export class LogSession {
   }
 
   #keepFolded(domain: string, row: LogRow, folded: FoldedFact, authorityVersion: number): void {
-    this.#tailOf(domain).put(row.id, folded, positionOf(row), authorityVersion, this.#decisions.get(domain)?.finalThroughMs != null)
+    this.#tailOf(domain).put(row.id, folded, { at: positionOf(row), ms: row.ms }, authorityVersion, this.#decisions.get(domain)?.finalThroughMs != null)
   }
 
   #dropLive(domain: string): void {
@@ -10690,7 +10800,7 @@ export class LogSession {
    */
   async #appendLive(domain: string, entry: LogEntry, factId: string, prepared?: PreparedFold): Promise<{ readonly outcomes: Promise<readonly CommandOutcomeRecord[] | null> }> {
     const t = entry.head.at!
-    const [row] = positioned<LogRow>([{ id: factId, entry, t }], this.#laneRecord(domain) === undefined ? undefined : this.#lanePositions.get(domain)) as [LogRow]
+    const [row] = positioned<LogRow>(this.#laneRecord(domain) === undefined ? [{ id: factId, entry, t }] : [{ id: factId, entry, t, ms: t }], this.#laneRecord(domain) === undefined ? undefined : this.#lanePositions.get(domain)) as [LogRow]
     const going = this.#runs.get(domain)
     if (going !== undefined && this.#join(domain, going, [row])) return { outcomes: this.#outcomeIn(going, factId, commandTopics(entry).length) }
     await going?.over
@@ -10822,20 +10932,20 @@ export class LogSession {
   #laneRows(domain: string, lane: LaneRecord, withdrawn: ReadonlySet<string>): { readonly rows: LogRow[]; readonly finalCount: number } {
     const known = this.#entries.known.get(domain)!
     const base = this.#checkpointBases.get(domain), waits = this.#waitsThrough(domain)
-    const from = base === undefined ? undefined : base.positionMs
-    const settled = lane.order.flatMap((id, rank) => { const entry = known.get(id); return entry === undefined || withdrawn.has(id) ? [] : [{ id, entry, t: entry.head.at!, at: lane.cuts[rank]!, rank }] })
+    const from = placeAfter(base)
+    const settled = lane.order.flatMap((id, rank) => { const entry = known.get(id); return entry === undefined || withdrawn.has(id) ? [] : [{ id, entry, t: entry.head.at!, at: lane.cuts[rank]!, ms: lane.times[rank]!, rank }] })
     const placed = new Set(lane.order), behind = base?.log.settled
     const tail: LogRow[] = []
     for (const [id, entry] of known) {
       const t = entry.head.at!
       if (placed.has(id) || withdrawn.has(id) || lane.decisions.get(id) === 'refused' || (base !== undefined && t <= base.throughMs) || t <= waits || this.#movedElsewhere(id)) continue
       if (behind?.has(id) === true) continue
-      tail.push({ id, entry, t })
+      tail.push({ id, entry, t, ms: t })
     }
     const again = this.#writtenAgain(tail, settled)
     const rows = positioned<LogRow>([...settled, ...tail.filter(r => !again.has(r.id)).sort(compareAuthored)], from)
     const last = rows[settled.length - 1]
-    const position = last !== undefined ? positionOf(last) : from
+    const position = last !== undefined ? { at: positionOf(last), ms: last.ms! } : from
     if (position === undefined) this.#lanePositions.delete(domain)
     else this.#lanePositions.set(domain, position)
     return { rows, finalCount: settled.length }

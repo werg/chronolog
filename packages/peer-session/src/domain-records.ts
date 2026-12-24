@@ -9,7 +9,7 @@
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
 import { assertKnownOptions, isPrincipalId, optionKeys, principalOf, type PrincipalId } from '@chronolog/canonical'
-import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
+import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementOf, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { genesisSignersProblem, type GenesisSigners } from './authority-signers.js'
@@ -51,6 +51,14 @@ export function laneOfPolicy(policy: VerifierBinding['policy']): OrderingLane {
 
 /** Whether a domain with these finality segments has an order of its own, or had one. */
 export const hasOrder = (segments: readonly { readonly verifier: VerifierBinding }[] | undefined): boolean => segments?.some(s => isSequencePolicy(s.verifier.policy)) === true
+
+/**
+ * For how long after its date an entry may still be taken, by either way of finality: until voters close that time (`slackMs`), or
+ * until batches leave it behind (`windowMs`). Null: for as long as anybody likes, nothing is ever final there.
+ */
+export function takenForMs(binding: VerifierBinding): number | null {
+  return isSequencePolicy(binding.policy) ? binding.policy.windowMs : settlementOf(binding)?.slackMs ?? null
+}
 
 /** Who orders under a finality, and by what kind of agreement: only a step of the log's signers changes it. Empty: nobody does. */
 export const whoOrders = ({ policy }: VerifierBinding): string =>

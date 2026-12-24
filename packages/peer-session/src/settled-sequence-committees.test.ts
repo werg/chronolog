@@ -1,4 +1,4 @@
-import { give } from './entries.fixture.js'
+import { give, held } from './entries.fixture.js'
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -8,6 +8,7 @@ import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-eng
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
 import { journalIn } from './committee-network.fixture.js'
+import { programsRoot } from './authority-roots.js'
 import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
 import { domainLabel, finalityBinding } from './domain-records.js'
 import type { SettlementPolicy } from './log-anchors.js'
@@ -266,6 +267,49 @@ describe('a bft-qc domain in a log session', () => {
     await mesh.close()
   }, 240_000)
 
+  it('one orderer who knows of a removal and leaves it out finds no votes: the next batch names it, and what the removed one still writes comes after', async () => {
+    const { sessions, mesh, clock } = await committeeLog(5, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys.slice(0, 4), TIMING) }])
+    const members = sessions.slice(0, 4), removed = sessions[4]!, [owner] = sessions, proposed: number[] = []
+    mesh.all(...members)
+    let lies = false, liar: LogSession | null = null
+    for (const s of members) await mesh.seat(new Proxy(s, { get(target, name) {
+      if (name !== 'sequenceHost') { const value = Reflect.get(target, name, target) as unknown; return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value }
+      return (domain: string): ReturnType<LogSession['sequenceHost']> => {
+        const side = target.sequenceHost(domain)
+        return { ...side, propose: (chain, agreed) => {
+          const batch = side.propose(chain, agreed)
+          if (!lies || batch === null || batch === 'app-state' || (liar !== null && liar !== target)) return batch
+          // Whoever is asked first is the one who lies
+          liar = target
+          const old = { ...batch, authorityMs: before, programs: programsRoot(target.authority!.registersAt(before).bindings, 'pay') }
+          proposed.push(old.authorityMs)
+          return old
+        } }
+      }
+    } }), 'pay')
+    await write(owner!, 'pay', 'one')
+    await mesh.exchange()
+    await mesh.settle()
+    await mesh.settle()
+    const before = Math.max(...owner!.sequenceCertificates('pay').map(c => c.batch.authorityMs))
+    clock.t += 5
+    const x = await write(removed, 'pay', 'x')
+    clock.t += 5
+    expect(await owner!.submitAuthority([{ relation: 'revoke_device', principalHex: removed.identity.id }])).toMatchObject({ ok: true })
+    await mesh.settle()
+    expect(owner!.finality(AUTHORITY_DOMAIN).finalThroughMs!).toBeGreaterThan(clock.t - 2 * SLACK)
+    lies = true
+    for (const s of members) await give(s, 'pay', [held(removed, 'pay', x)!])
+    await mesh.exchange()
+    await mesh.settle()
+    expect(proposed.length).toBeGreaterThan(0)
+    const at = (s: LogSession) => s.sequenceCertificates('pay').find(c => c.batch.ids.includes(x))!.batch
+    for (const s of members) {
+      expect(at(s).authorityMs).toBeGreaterThan(before)
+      expect(s.finalCommands('pay', { limit: 10 }).map(c => c.parts[0]!.outcome)).toEqual(['accepted', 'rejected'])
+    }
+    await mesh.close()
+  }, 120_000)
 })
 
 const FORMAT = 'test/list/v1'
@@ -422,7 +466,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     await owner!.publishVotes()
     await reconcilePeerSessions(owner!, other!)
     const host = other!.sequenceHost('pay'), chain = host.chain(), batch = owner!.sequenceHost('pay').propose(chain) as SequenceBatch
-    const verdict = (n: number) => host.validate({ ...batch, ids: [], stateBefore: { ...batch.stateBefore!, key: n } }, chain)
+    const verdict = (n: number) => host.validate({ ...batch, ids: [], stateBefore: { ...batch.stateBefore!, key: n } }, chain, false)
     expect([0, 1, 2, 3].map(verdict)).toEqual(['invalid', 'valid', 'wait', 'invalid'])
     // Another key than the log committed to
     other!.setGroupKey(group, 2, key(9))

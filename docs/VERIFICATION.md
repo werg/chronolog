@@ -204,7 +204,7 @@ header in TypeScript, the pinned verifier and Python vectors, some of them after
 `sequence-runtime.test.ts`, `ordering-key.test.ts`, `settled-sequence-log.test.ts` and
 `settled-sequence-committees.test.ts`, `settled-sequence.property.test.ts` compares sessions under
 drops, partitions and crashes with an independent oracle, and `SettledSequence.tla` models the lane's
-rules over authority cuts. It models neither batch times nor the application's state.
+rules over batch times and authority cuts. It models neither a change that holds a batch back nor the application's state.
 
 Selected TLA+ and Lean contracts remain explicit
 abstractions; passing their checks does not prove refinement of all TypeScript or Rust code.

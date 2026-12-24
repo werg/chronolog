@@ -5051,11 +5051,11 @@ export class LogApplicationSession {
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
-      } else if (this.#settleWaiters.size > 0 && this.#syncError === null && this.session.online && this.#settlementSlackMs() !== null) {
+      } else if (this.#settleWaiters.size > 0 && this.#syncError === null && this.session.online && this.#shortestWindowMs() !== null) {
         // Finality comes with signers' votes, some of which only the passage of time brings
         // (a closing one once a window passes): no push notice says so. Share one timer
         // across callers and stop when the last one settles.
-        const delay = Math.min(5_000, this.#settlementSlackMs()! + 50)
+        const delay = Math.min(5_000, this.#shortestWindowMs()! + 50)
         this.#kick(this.#intervalMs > 0 && !this.#pushed ? Math.min(delay, this.#intervalMs) : delay)
       } else if (this.#intervalMs > 0 && !this.#pushed) {
         this.#kick(this.#fallbackDelay())
@@ -5164,13 +5164,12 @@ export class LogApplicationSession {
     ;(this.#checkpointTimer as { unref?: () => void }).unref?.()
   }
 
-  /** The shortest window of the log's settlement policies (null: nothing here is ever final). */
-  #settlementSlackMs(): number | null {
+  /** The shortest time after which an entry of some domain is taken no more (null: nothing here is ever final). */
+  #shortestWindowMs(): number | null {
     let out: number | null = null
     for (const d of [AUTHORITY_DOMAIN, ...this.genesis.domains.map(x => x.domain)]) {
-      const { policy, sequence } = this.session.finality(d)
-      const slack = policy?.slackMs ?? sequence?.policy?.windowMs
-      if (slack !== undefined) out = Math.min(out ?? slack, slack)
+      const taken = this.session.takenForMs(d)
+      if (taken !== null) out = Math.min(out ?? taken, taken)
     }
     return out
   }

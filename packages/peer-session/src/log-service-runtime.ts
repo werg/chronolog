@@ -2909,7 +2909,7 @@ export class LogService {
   #votedDomains(log: HostLogState): readonly VotedDomain[] {
     const domains = [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].flatMap((domain): VotedDomain[] => {
       const signs = this.#dutyPolicy(log, domain)
-      // A batch settles a fact only once the authority is final past it: a lane's fact asks for that at once
+      // Batches go by the authority as far as it is final, and by none from longer ago than their window: a lane's entry asks for a newer one at once
       if (isSequencePolicy(domainFinalityAt(log.authority, domain, Number.MAX_SAFE_INTEGER)?.policy)) return [{ domain, windowMs: 0, signs }]
       const policies = this.#policiesOf(log, domain)
       return policies.length === 0 ? [] : [{ domain, windowMs: Math.max(...policies.map(p => p.slackMs)), signs }]

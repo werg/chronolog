@@ -166,11 +166,13 @@ export interface FoldItem {
   readonly t: number
   /** On the `settled-sequence` lane, a settled fact's place in the settled order; absent for one ordered by author time. */
   readonly rank?: number
-  /** The position whose bindings it folds under, where that is not `t`: the latest author time folded before it. */
+  /** Up to where it goes by the authority's changes, where that is not `t`: of a settled one its batch's `authorityMs`, of any other the furthest before it. */
   readonly at?: number
+  /** Where batches order the domain, the time it is judged at: its batch's, of one not settled its own or the last batch's. */
+  readonly ms?: number | undefined
 }
 
-/** The position a fact's topic bindings are read at: along a fold it never goes back. */
+/** The position a fact's topic bindings are read at, and in a domain that batches order its author's rights: along a fold it never goes back. */
 export function positionOf(r: Pick<FoldItem, 't' | 'at'>): number {
   return r.at ?? r.t
 }
@@ -181,13 +183,16 @@ export function compareFolded(a: FoldItem, b: FoldItem): number {
   return compareAuthored(a, b)
 }
 
-/** `rows` with their positions: each at its own (its author time, or the authority cut of the batch that settled it), or at the latest one before it (`from`: where the fold starts). */
-export function positioned<R extends FoldItem>(rows: readonly R[], from = Number.NEGATIVE_INFINITY): R[] {
-  let at = from
+/** Where a fold stands: up to where it went by the authority's changes, and in a domain that batches order the time of the last one. */
+export interface FoldPlace { readonly at: number; readonly ms: number }
+
+/** `rows` with their positions and times: each at its own (its author time, or those of the batch that settled it), or at the latest one before it (`from`: where the fold starts). */
+export function positioned<R extends FoldItem>(rows: readonly R[], from?: FoldPlace): R[] {
+  let at = from?.at ?? Number.NEGATIVE_INFINITY, ms = from?.ms ?? Number.NEGATIVE_INFINITY
   return rows.map(r => {
     at = Math.max(at, positionOf(r))
-    if (at === positionOf(r)) return r
-    return { ...r, at }
+    if (r.ms !== undefined) ms = Math.max(ms, r.ms)
+    return at === positionOf(r) && (r.ms === undefined || r.ms === ms) ? r : { ...r, at, ...(r.ms === undefined ? {} : { ms }) }
   })
 }
 
@@ -201,7 +206,7 @@ export function foldDigest(logId: string, domain: string, base: Pick<LogCheckpoi
   return bytesToHex(sha256Sync(encodeKernelCbor([
     LOG_FOLD_SNAPSHOT_FORMAT, logId, domain,
     base === undefined ? null : [base.throughMs, base.stateRoot],
-    split, items.map(i => i.id), authority.historyThrough(cut),
+    split, items.map(i => i.id), items.at(-1)?.ms ?? null, authority.historyThrough(cut),
   ])))
 }
 

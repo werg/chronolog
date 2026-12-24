@@ -566,10 +566,18 @@ export class BatchVoter {
     return { answer: hexToBytes(digest), votes: [], span: atOnce(batch.atMs) }
   }
 
+  /** Whether more than two thirds were for this batch in one round. Some of them may hold to it now, so it is refused no more for what came to be known since. */
+  #stands(at: Joined, digest: string): boolean {
+    const rounds = new Map<number, Set<number>>()
+    for (const m of this.#held.values()) if (m.height === at.height && m.kind === 'prevote' && m.answer === digest) rounds.set(m.round, (rounds.get(m.round) ?? new Set()).add(m.member))
+    const needed = agreementQuorum(this.#members.map(m => m.weight))
+    return [...rounds.values()].some(members => [...members].reduce((sum, i) => sum + this.#members[i]!.weight, 0) >= needed)
+  }
+
   async #judge(question: VoteQuestion, digest: string): Promise<'valid' | 'invalid' | 'wait'> {
     const at = this.#at(question), batch = at?.batches.get(digest)
     if (at === null || batch === undefined) return 'invalid'
-    const verdict = await batchVerdict(this.#options, this.#clock.now(), at.chain, batch, { mismatch: m => { this.#mismatch = m }, early: ms => { this.#wake(at, ms) } })
+    const verdict = await batchVerdict(this.#options, this.#clock.now(), at.chain, batch, this.#stands(at, digest), { mismatch: m => { this.#mismatch = m }, early: ms => { this.#wake(at, ms) } })
     // The driver writes down that it holds, and may have to propose it again after a restart
     if (verdict === 'valid') this.#journal.stage([{ key: `${this.#committee}/${at.height}/batch/${digest}`, value: batch }])
     return verdict

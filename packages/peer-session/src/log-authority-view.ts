@@ -106,7 +106,7 @@ export class LogAuthorityView {
   #excluded: ReadonlySet<string> = new Set()
   #timeline: ReturnType<typeof foldLogAuthority> | undefined
   #fold: AuthorityFoldSession | undefined
-  readonly #times = new Map<number, AuthorityAt>()
+  readonly #times = new Map<number | string, AuthorityAt>()
   #version = 0
   /** A fold that this device could not finish may have left a part of itself in `#fold`: the next one starts again. */
   #torn = false
@@ -369,33 +369,39 @@ export class LogAuthorityView {
     return registers
   }
 
-  atTime(timeMs: number): AuthorityAt {
+  /**
+   * The authority as of `placeMs`, its rights that end by the clock judged at `timeMs`. A batch gives both: it
+   * goes by the changes up to its `authorityMs`, at its own time (docs/SOVEREIGN_DOMAINS.md §3). Everywhere else they are one.
+   */
+  atTime(timeMs: number, placeMs = timeMs): AuthorityAt {
     if (timeMs === Number.MAX_SAFE_INTEGER) timeMs = this.latestTimeMs
-    const cached = this.#times.get(timeMs)
+    if (placeMs === Number.MAX_SAFE_INTEGER) placeMs = this.latestTimeMs
+    const key = placeMs === timeMs ? timeMs : `${placeMs} ${timeMs}`
+    const cached = this.#times.get(key)
     if (cached) return cached
-    const registers = this.registersAt(timeMs)
+    const registers = this.registersAt(placeMs)
     const genesis = authorityGenesisOf(this.#genesis)
     const evaluation = perfTime('fold.authority.at', () => evaluationOf(genesis, registers))
     const at = { timeMs, registers, evaluation, state: authorityStateOf(genesis, registers, evaluation) }
     if (this.#times.size > 64) this.#times.clear()
-    this.#times.set(timeMs, at)
+    this.#times.set(key, at)
     return at
   }
 
   /**
    * Whether `principalHex` holds capability `cap` on `resource` (a topic, a target, or the log
-   * itself: `resourceTarget`) at `cutTimeMs`, judged at that authority time.
+   * itself: `resourceTarget`) at `cutTimeMs`, by the changes up to `placeMs` (`atTime`).
    */
-  can(principalHex: string, cap: string, resource: string, cutTimeMs: number): boolean {
-    const at = this.atTime(cutTimeMs)
+  can(principalHex: string, cap: string, resource: string, cutTimeMs: number, placeMs?: number): boolean {
+    const at = this.atTime(cutTimeMs, placeMs)
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
   }
 
   readonly #declared = new WeakMap<AuthorityRegisters, readonly string[]>()
 
   /** The program capabilities the log declares at `cutTimeMs`, sorted: what programs may ask for besides the standard words. */
-  declaredCapabilities(cutTimeMs: number): readonly string[] {
-    const { registers } = this.atTime(cutTimeMs)
+  declaredCapabilities(cutTimeMs: number, placeMs?: number): readonly string[] {
+    const { registers } = this.atTime(cutTimeMs, placeMs)
     let out = this.#declared.get(registers)
     if (out === undefined) this.#declared.set(registers, out = Object.freeze([...registers.capabilities.keys()].sort()))
     return out
@@ -412,9 +418,9 @@ export class LogAuthorityView {
    * as actions, the words they grant (`logCapabilitiesOf`), `agent` for an agent account's devices, and
    * each circle it is in by its id.
    */
-  grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
-    const at = this.atTime(cutTimeMs)
-    const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs).join()}`, { circles } = at.registers
+  grants(cutTimeMs: number, placeMs?: number): Readonly<Record<string, readonly string[]>> {
+    const at = this.atTime(cutTimeMs, placeMs)
+    const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs, placeMs).join()}`, { circles } = at.registers
     let tables = this.#grants.get(at.evaluation)
     if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>())
     const known = tables.get(key)
@@ -438,8 +444,8 @@ export class LogAuthorityView {
    * The standing of a key that has not joined writing `topic` at `cutTimeMs` (`guestStanding`), from
    * the entry itself: a guest's, or, on a page open to it, a joining member's with its role's words.
    */
-  guest(entry: GuestEntry, topic: string, domain: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
-    const at = this.atTime(cutTimeMs)
+  guest(entry: GuestEntry, topic: string, domain: string, cutTimeMs: number, timeMs: number, placeMs?: number): GuestStanding | undefined {
+    const at = this.atTime(cutTimeMs, placeMs)
     // A joined device writes as itself: the common case answers from one lookup
     if (isJoined(at.registers, entry.by)) return undefined
     const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, entry, topic, timeMs)
@@ -459,8 +465,8 @@ export class LogAuthorityView {
   }
 
   /** The account member device `deviceHex` signed in as at `cutTimeMs`, if any. */
-  account(deviceHex: string, cutTimeMs: number): string | undefined {
-    return this.atTime(cutTimeMs).registers.accountOf(deviceHex)
+  account(deviceHex: string, cutTimeMs: number, placeMs?: number): string | undefined {
+    return this.atTime(cutTimeMs, placeMs).registers.accountOf(deviceHex)
   }
 
   /** Whether the entry `id` of `domain` was withdrawn (`withdraw`) as of `cutTimeMs` (now, where absent). */
@@ -481,12 +487,12 @@ export class LogAuthorityView {
     return hidden.size === 0 ? undefined : hidden.get(domainFactKey(domain, id))
   }
 
-  isSealed(action: string, resource: string, cutTimeMs: number): boolean {
-    return this.atTime(cutTimeMs).registers.isSealed(action, resource)
+  isSealed(action: string, resource: string, cutTimeMs: number, placeMs?: number): boolean {
+    return this.atTime(cutTimeMs, placeMs).registers.isSealed(action, resource)
   }
 
-  reservedTopic(name: string, cutTimeMs: number): boolean {
-    return this.atTime(cutTimeMs).registers.bindingOf(name) !== undefined || this.#genesis.domains.some(d => d.topics.includes(name))
+  reservedTopic(name: string, cutTimeMs: number, placeMs?: number): boolean {
+    return this.atTime(cutTimeMs, placeMs).registers.bindingOf(name) !== undefined || this.#genesis.domains.some(d => d.topics.includes(name))
   }
 
   bindings(cutTimeMs: number): ReadonlyMap<string, BindRegister> {
