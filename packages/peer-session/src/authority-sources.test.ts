@@ -4,19 +4,19 @@ import type { ShownRow } from '@chronolog/kernel'
 import { sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
 import { describe, expect, it } from 'vitest'
 import { keyOf } from '../../state-tree/src/path-check.fixture.js'
-import { RULE, show, src } from '../../state-tree/src/shown.fixture.js'
+import { inDomain, RULE, show, src } from '../../state-tree/src/shown.fixture.js'
 import { expectReplay, grant, member, MIN, page, pid, revoke, START } from './authority-page.fixture.js'
 import type { SeatShown } from './authority-sources.js'
 import { AuthorityTree } from './authority-tree.js'
-import { AuthorityRegisters, isMember, type AuthorityAssertion } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, isMember, type AuthorityAssertion } from './datalog-authority.js'
 import { authorityRegistersDigest } from './log-authority-view.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { audiencesOf, ownSeat, seatNews, type SeatNews } from './seat-news.js'
 import { shownCheck } from './shown-check.js'
 
-const check = shownCheck(keyOf), FROM = fromSubject('home', 'writer')
+const check = shownCheck(keyOf), FROM = fromSubject('home', 'writer'), HOME = inDomain(src, AUTHORITY_DOMAIN)
 const goesBy = (rule: Partial<SourceRule> = {}): AuthorityAssertion => {
-  const { name, ...said } = sourceValue('home', { ...RULE, at: [['seats'], ['audience']], old: null, ...rule })
+  const { name, ...said } = sourceValue('home', { ...RULE, of: [src.from.log, AUTHORITY_DOMAIN], at: [['seats'], ['audience']], old: null, ...rule })
   return { relation: 'source', name: name as string, rule: said }
 }
 
@@ -27,7 +27,7 @@ function home() {
   const there = () => { if (tree.registers !== p.regs()) tree = AuthorityTree.of(p.regs()); return tree }
   const root = (rows: readonly ShownRow[], at = p.now(), of: 'home' | 'shop' = 'home') => {
     const parts = [], over = there().tree
-    for (let i = 0; i === 0 || i < rows.length; i += 64) parts.push({ ...show(of, src, { over, rows: rows.slice(i, i + 64), vote: { through: at, authority: at } }), ...(i === 0 ? {} : { word: null }) })
+    for (let i = 0; i === 0 || i < rows.length; i += 64) parts.push({ ...show(of, HOME, { over, rows: rows.slice(i, i + 64), vote: { through: at, authority: at } }), ...(i === 0 ? {} : { word: null }) })
     return { rows: parts, keys: [] }
   }
   const people = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()] as const
