@@ -18,7 +18,7 @@ import {
 } from './log-session.js'
 
 /** Two ends of an in-memory lane, for a `PeerFactLink` on each: what a data channel between two peers carries, in one process. */
-export { memoryFrameLanePair } from './log-peer-facts.js'
+export { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 
 /** Somebody who approves in an approval window (docs/APPROVALS.md), without a browser. */
 export { approvedBy, testApprovalWindow, testPasskey, type TestApprovalWindow } from './approved-by.js'
