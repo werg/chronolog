@@ -17,7 +17,7 @@ that shape **before** anybody asks. This page says which shape, for which exchan
 3. **Rights: one row a member (`seats`), one row a question (`audience`).** A member's row says which *cohorts* they are in. The question's row says which cohorts are enough. So granting a right to a group of 100,000, or taking it away, writes one row and not 100,000.
 4. **Who somebody is, is shown by a secret and never by a signature.** Each member's row has the hash of a secret. A signature inside a proof takes 76 s (m); the secret takes one hash step.
 5. **Messages are records too**, and so is a balance, with amount and time at fixed places.
-6. **No everyday case needs a committee.** An ordinary page answers with the host's word about rights and an owner's word about content (§4).
+6. **No everyday case needs a committee.** An ordinary page answers with the word of its owner's devices, about rights as about content (§4).
 7. **Certificates stay outside every proof** and are checked once for each point, not for each question.
 8. **Namlu uses the same rows.** A right shown once becomes a *pass*, an ordinary row in Postgres. A value is checked in the proxy, inside the same request.
 9. **No new kinds of things.** A signed root is an ordinary entry (a *vote*, §4.2), a seat's slots, an entry's parts and the genesis share one construction, and a page sealed from its host runs on the log service as it is (§5.4). §3.9 lists what each thing here replaces.
@@ -34,7 +34,7 @@ that shape **before** anybody asks. This page says which shape, for which exchan
 | **May this key do X?** Namlu, a shop or another log asks | Not offered; every asker would need the whole roster | One path to the seat and two opened slots, 0.8 KB for 100,000 members (c), the audience row, and the key's own signature | Not hidden. Shows key, seat number and the one cohort asked about, as a number; no other cohort, no date but its end |
 | **Is this somebody who may do X?** No name | Not offered. By signature in a proof: 76 s (m) | One hidden proof, once; then a pass | 22 steps for 100,000 members, padded to 32; one size of proof up to 134 million members (c), a small group costs as much as a big one. Leaks: the order of magnitude, which point, the time, the network address |
 | **Member for at least 30 days**, or **right holds until T** | Not offered | The same path, one comparison more | The same proof, no further step |
-| **Role in Home or a team's roster**, for a page | View of all grants (up to 100,000), cuts, import | One path under a point of Home, brought by whoever uses the right. A removal is pushed: the early point and the audience's row; then two slots again for those of its people whose seats lost it (§5.3) | Possible, 0.09 to 0.17 s. A page normally wants the name |
+| **Role in Home or a team's roster**, for a page | View of all grants (up to 100,000), cuts, import | One path under a point of Home, brought by whoever uses the right. A removal is pushed: the new point and the audience's row; then two slots again for those of its people whose seats lost it (§5.3) | Possible, 0.09 to 0.17 s. A page normally wants the name |
 | **One vote a person** | Votes with names, or a program that trusts its members | Hidden proof with a mark for this question. Later votes in one season: a pass | 0.09 s, above 2,048 people 0.17 s. Votes of one season can be linked with each other, not with a person |
 | **Poll result, count, any value** | Page observation; 7.5 KB and 10 to 16 ms a fact (m) | One path to the value | Not needed |
 | **Namlu's word about a person** (key belongs to account, active, person or agent) | `namlu-key+jwt`, ES256, an hour; other tokens 5 minutes | The same `seats` in a log ordered by Namlu | 0.17 s. The mark for a site is the person's id there: the same each time, and different for each site. Namlu does not learn which site |
@@ -422,53 +422,59 @@ The rule (user, 2026-12-23): no new kinds of things. Whatever comes in replaces 
 
 | Kind of log | Who closes entries | Who signs the root | What the app shows | How soon | Signatures a point |
 |---|---|---|---|---|---|
-| **Ordinary page: rights** | The host | **The host.** It has to read the authority anyway, to check writes | "The host's word" | 5 minutes (today's window for pages); a removal at once | 1, about 5.5 KB |
-| **Ordinary page: content**, private | The host, without reading | A device of an owner or admin | "Ada's word, she is an owner. Closed by the host at 14:05" | 5 minutes and until such a device is open; early at once | 2, about 11 KB |
-| The same with `k: 2` | The host | Devices of two people | "The word of Ada and Ben" | when both were open | 3, about 16 KB |
-| Page without the host in it (`owners`) | Owners' devices | The same devices | "Ada's word" | when one is open | 1 |
-| **Home, roster, release log** | Its keyring; on a paranoid Home the owner's devices; for releases their quorum | The same key, as it can read | "Your Home's word" | **5 seconds**, see below | 1; releases their quorum |
-| **One orderer**, such as Namlu | The orderer | The orderer | "Namlu's word" | about a second | 1 |
-| **Committee** | More than 2/3 | The same | "The word of 5 of 7" | when agreed | up to 2/3 |
+| **Ordinary page: rights** | The host | The devices on the page's list `roots`: at first the creator's, then whom a step lets in. The host only where a step names it | "Ada's word, she signs for this page. Closed by the host at 14:05" | About 2 seconds after the change, while such a device is open: one to be final, one to gather what else changes. 5 at most while changes go on | 1, about 5.5 KB |
+| **Ordinary page: content**, private | The host, without reading | The same devices | The same | About a second, if one of them shows it (`show`): it signs the state it has. Anybody else shows the state of the last checkpoint | 1, about 5.5 KB |
+| The same with a quorum of 2 | The host | Devices of two people | "The word of Ada and Ben" | when both were open | 2, about 11 KB |
+| Page without the host in it (`owners`) | Owners' devices | The devices on `roots` | "Ada's word" | when one is open | 1 |
+| **Home, roster** | The host; on a paranoid Home the owner's devices | The devices on `roots` | "Your Home's word" | about 2 seconds, while one is open | 1 |
+| **Release log** | Its quorum | The keys on `roots`, as many as the list asks for | "The word of 2 of 3" | when agreed | its quorum |
+| **One orderer**, such as Namlu | The orderer | Who is on `roots`; the orderer's own service with a second key, since a key that orders is on no list | "Namlu's word" | about a second | 1 |
+| **Committee** | More than 2/3 | The same people, each with a second key | "The word of 5 of 7" | when agreed | up to 2/3 |
 
-Sizes are a key and a signature (5,261 bytes together) and about 0.35 KB for head and part, 0.55 KB with `seen` (c).
+Who closes and who signs roots are two lists, and only a step changes either (AUTHORITY_MODEL §2.11). A point shows the signature under the root. That the host closed up to there
+is in the state the signer signed for, so nobody outside needs the host's votes as well.
+
+Sizes are a key and a signature (5,261 bytes together) and about 0.35 KB for head and parts (c).
 
 **What each word is worth**
 
 | If this one lies | It can | It cannot |
 |---|---|---|
-| The host, about rights | say yes or no wrongly, and leave entries out. **It can do so today**, since it issues the attestations people join with. A member's device can notice a right that no entry gives, by computing the authority itself; an outsider cannot. A source can therefore ask for an owner's signature beside the host's, and on a page that keeps its host out an owner signs alone | name content it cannot read |
-| The owner's device, about content | name any value. Only somebody who reads the log can notice. Two roots for one place are proof against them | pass as a second person, or go on after their removal is known |
-| Host and owner together | the same, and show two histories | |
+| The host, where it closes | leave out entries that only it has seen, or refuse them as late. Their authors see that | sign a root, unless a step put it on `roots`. Then it can say yes or no wrongly, and a member's device notices, as below |
+| A device on `roots` | name any right or value. Every device that reads the log works the root out itself and says so (`status.wrongRoots`); an outsider can't. Two roots for the same F and A under one step are proof against it | pass as a second person, or go on after its removal is known |
+| Both together | the same, and show two histories | |
 | The orderer, a committee | as in PROVEN_LOGS §7 | |
 
 **One key and a committee are the same to every rule here.** An ordered log with one key, such as ku at first, has the same headers, points, paths, seats, messages, totals, passes and tables. Only the number of signatures in the header differs, and the word an app shows. The same exchanges, by who signs:
 
 | Exchange | Ordinary page | Home, roster | Ordered, one key | Ordered, committee |
 |---|---|---|---|---|
-| Right, by name or not; vote | host's word; 5 min, early if asked | 5 s | about 1 s | when agreed |
-| Right taken away | seconds | seconds | about 1 s | when agreed; early by an owner |
-| Value, balance, total, poll result | owner's word; early at once, closed in 5 min | - | about 1 s | when agreed |
-| Message out and in | closed, 5 min | - | about 1 s | when agreed |
-| Receipt used once | closed, 5 min | - | about 1 s | when agreed, plus the span of a recovery for large sums |
+| Right, by name or not; vote | about 2 s | about 2 s | about 1 s | when agreed |
+| Right taken away | about 2 s | about 2 s | about 1 s | when agreed |
+| Value, balance, total, poll result | owner's word, about 1 s | - | about 1 s | when agreed |
+| Message out and in | about 1 s | - | about 1 s | when agreed |
+| Receipt used once | about 1 s | - | about 1 s | when agreed, plus the span of a recovery for large sums |
 | Vault: exit | owner's word is too little by itself; a claim that stood, or `k` people | - | the same | the same |
-| Table in Namlu | early or closed, the app says | roster: 5 s | about 1 s | when agreed |
+| Table in Namlu | about 1 s | roster: about 2 s | about 1 s | when agreed |
+
+On a page and in Home this holds while a device on `roots` is open. If none is, a change waits for one, also a change of rights, and the last point goes on being shown.
 
 A value that lets money out for good should ask for more than one owner's word: `k` people, or a claim that stood. That is the reader's choice for each source, not a property of the log.
 
 ### 4.1 Entries that come late
 
-- **A root counts up to a cut and says nothing about later.** Up to there the host has closed: whatever is dated earlier and was not listed is refused as late. So the accepted entries, their order and the state are fixed, and the root for a cut never changes.
-- **It waits for the window**: 5 minutes on Tendriller's pages, 10 by default, 5 seconds in release logs (in the code).
-- **Two things come sooner.** *Early*: an owner signs the state as it is now, and the app shows "not closed yet". *Taken in*: once the host has listed an entry it will never be refused as late; that takes about 5 seconds. It shows that the entry counts, not what the program made of it, since an earlier one may still arrive.
-- **Home and rosters need no such window for people who write offline.** With 5 seconds, a change made offline is dated anew by the device and enters then, as Chronolog does today. So a role is final in seconds, given or taken away.
+- **A root counts up to a cut and says nothing about later.** Up to there those who close have closed: whatever is dated earlier and was not listed is refused as late. So the accepted entries, their order and the state are fixed, and the root for a cut never changes.
+- **No window has to pass.** A voter closes half a second after the last entry it heard of (`quietMs`), and every ten seconds while others go on writing (`intervalMs`). Whoever waits for one entry asks for it, and then half a second is enough there too (FINALITY.md). Measured, an entry is final 0.6 to 0.8 s after it was written.
+- **Who wrote offline or late loses nothing.** The write is refused as late, and the device dates it anew by itself. Only one that would undo something newer of the same person waits for them.
+- **An entry that is listed is not refused as late any more.** With a voter that may lie, or several of them, that takes as many listings as a decision.
 
 | Everyday case on an ordinary page | Waits |
 |---|---|
-| Is this key an editor; some editor, unnamed; one vote each | No: the right is long final. A new one: 5 minutes, or early if the asker allows it |
-| Right taken away | Seconds (early, the host's word) |
-| Number from a friend's page | No: early, marked |
-| "They paid", booking in Namlu | Early at once, or 5 minutes for closed. The app chooses |
-| Message to another log | 5 minutes: messages are numbered when the cut passes them |
+| Is this key an editor; some editor, unnamed; one vote each | No: the right is long final. A new one: about 2 seconds |
+| Right taken away | About 2 seconds |
+| Number from a friend's page | About a second after it was written, if a device that signs shows it. From anybody else: until the next checkpoint |
+| "They paid", booking in Namlu | The same |
+| Message to another log | The same: messages are numbered when the cut passes them |
 
 ### 4.2 What has to be in the format — `a11b`
 
@@ -478,33 +484,35 @@ He found seven obstacles; with them the requirements are:
 
    | Part | Says |
    |---|---|
-   | `root` | F, A, R: the root R of the decided domain at its cut F (ms, or a height), under the authority as it was at A. **A state follows from both cuts.** Without A an honest signer could have two roots for one F |
-   | `closed`, `list/n`, `also` | up to when the signer has listed everything, and what. "Closed by the host at 14:05" rests on `closed` |
+   | `under` | the log's last step as the signer knows it. It says by which list `roots` the signature counts, so whoever is shown a root is shown this too |
+   | `root` | F, A, R, P: the root R of the decided domain at its cut F (ms; with an order the date of a batch), under the authority as it was at A. **A state follows from both cuts.** Without A an honest signer could have two roots for one F. P is the hash of a picture of the page made from that state, or nothing |
+   | `closed`, `list/n`, `also` | up to when the signer has listed everything, and what |
+   | `place/n`, `agree/n` | what comes next in one topic, and the steps of an agreement |
    | `seen` | the last votes of other signers that this one had, by their ids |
 
-   A vote is about one domain, `votes/<domain>`. The one before it is in `after`; two after the same one are proof by themselves. Its date is the signer's clock, since an entry's date may run ahead. All parts: ENTRY_FORMAT §11 (`ae12`, branch `entry-format`).
+   A vote is about one domain, `votes/<domain>`. The one before it is in `after`; two after the same one are proof by themselves, once each branch has a signature. Its date is the signer's clock, since an entry's date may run ahead. A root with a cut counts at once, whatever is missing before its vote. All parts: ENTRY_FORMAT §11.
 
-   - **An early point has no F.** Its root is over the state at the signer's last cut and every later entry that its own votes list up to this one, with what they take over by `also`. A is empty too in the authority's own domain, and else a cut. That set is fixed for ever, so no later closed root contradicts it, and a member's device can check an early root too. After a removal the host lists the removal and gives the new root in one vote.
-   - **An early point counts at the date of its vote.** A cut signed later can still be older: a removal at 14:05 with an early root, and at 14:06 the host closes 14:01, where the removed person is still in. So whoever follows keeps to the early one until F has reached its date.
+   - **An early point has no F.** The format has it, for a signer that wants to show at once what it has only listed. **No signer makes one today,** since closing takes half a second, and no log acts on one (SHOWN §1). Its root is over the state at the signer's last root with a cut and every later entry that its own votes list up to this one, with what they take over by `also`. A is empty too in the authority's own domain, and else a cut. That set is fixed for ever, so no later closed root contradicts it, and a member's device can check an early root too.
+   - **An early point counts at the date of its vote.** A cut signed later can still be older: a removal is listed at 14:05:10 with an early root, and the next root is cut at 14:05:09, where the removed person is still in. So whoever follows keeps to the early one until F has reached its date.
    - It is this one signer's word: an entry in it can still be refused.
-   - **Renewed only while somebody follows.** A vote that lists nothing goes as soon as the signer's next one is there: a later signature covers `after`. Otherwise a quiet log that is followed would grow by 1 MB a day (c).
+   - **Renewed only while somebody follows:** after each change of rights, with one vote for all that happens within a second or so, and once a day without one. A log that nobody goes by signs nothing for this.
    - Votes are never closed by votes, have no root of their own, and cannot be withdrawn.
-   - With `k: 2` the second signer repeats the first one's F and A, or the two never add up.
-   - In an encrypted domain the signature that counts for others is the one over the entry in clear, inside.
+   - Where a list asks for two signers, the second compares the first one's root with its own entries and gives the same F and A, or the two never add up.
+   - In an encrypted domain the signature is over the sealed copy. Whoever is shown a root gets the digest over the sealing along, and nothing of what is inside.
 2. **The root is the tree's root and nothing else.** Entry counts, anchor heads and guest counts stand beside it.
 3. **The state at a cut follows from the cut of the domain and that of the authority**, always both. One function makes it, also for `stateBefore`.
-4. **Whoever is shown a root does not get the list.** The list's items are parts of their own, so head and `root` are enough. Today a reader outside needs all of up to 4,096 entry ids to check one signature, some 170 KB at 42 bytes each (c), and sees every id.
+4. **Whoever is shown a root does not get the list.** The list's items are parts of their own, so head, `under` and `root` are enough. Otherwise a reader outside would need all of up to 4,096 entry ids to check one signature, some 170 KB at 42 bytes each (c), and see every id.
 5. **A domain with `out` knows no `withdraw`**, only `hide`, which names a cut or a height. Elsewhere a withdrawal is an act of the authority; since the point names the authority's cut, the root before it and the root after it do not contradict each other.
 6. **The state key in a private domain without batches:** each entry is written under the *highest* epoch of any accepted entry up to and including it. The epoch is the one signed in the entry (`fact.epoch`), not the envelope's, and counts only if the group had it at the entry's place in the authority; otherwise a writer could name a key nobody holds. That follows from the order alone, so all devices agree wherever they cut, and nobody writes under an old key again. Entries in a row under one key are one edit, so the cost is one more edit for each change of key.
-7. **The host signs no root of a private domain.** That one entry may lie in two envelopes does no harm then.
-8. **Who may sign roots is an audience**, and each domain's record names it, beside who may close: the host closes a private domain and may not give its root. By default owners and admins. **The reader looks the signer up in the root it already holds, never in the vote being checked**, or anybody could name themselves. It is an ordinary question by name, once for each signer. The first root comes from whoever makes the connection, or from genesis. A signer removed since then can deceive a reader who has not heard of it; `max_age` limits that.
+7. **The host signs no root of a private domain,** since it can't read one. That one entry may lie in two envelopes does no harm then.
+8. **Who may sign roots is the list `roots`,** or `roots:<domain>` where a domain has its own, beside the list of who may close (`closings`). It holds the creator's key at first, and only a step changes it, never a grant or the domain's record. A new device believes only the genesis at first, and a service that signs roots could show it anything, so `createLog` never puts one there by itself. **The reader looks the signer up in the list of the step it already holds, never in the vote being checked**, or anybody could name themselves. The first root comes from whoever makes the connection, or from genesis. A signer removed since then can deceive a reader who has not heard of it; `age` in the rule for the source limits that (SHOWN §3).
 
 ### 4.3 What it costs, and what stays
 
 - For the signing device: finding what changed and making the root, about 40 ms for 100,000 objects (m), and one signature. Only when a cut has moved **and** somebody outside follows the log, or with a checkpoint.
-- For the host: a root of the authority after each change there. Its table of seats changes in one row.
-- **What stays: a private page whose owners never open it gives no new answers about its content.** Rights go on, by the host's word. Whoever needs content answered at any hour lets a helper read it: a device of their own that stays on, or a service they admit. That service then reads the domain, and the page says so.
-- To lessen it, `roots` can include all writers. Then the device that just wrote also signs, and the app shows "the word of Cem, a writer".
+- After a change of rights the device that signs makes a root of the authority. Its table of seats changes in one row. The host only passes the vote on.
+- **What stays: a page that none of its signers opens gives no new answers,** neither about content nor about rights. Whoever needs answers at any hour puts a device of their own on `roots` that stays on, or, by a step, a service. For content that service has to read the domain, and the page says so.
+- To lessen it, a step can put more devices on `roots`. Then the device that just wrote also signs, and the app shows "the word of Cem, a writer".
 
 ### 4.4 Every visitor's device checks what a page was told
 
@@ -514,12 +522,12 @@ If not, the device first fetches what it lacks and works it out again. If its co
 
 | Finding | What it is | What the person sees | Who hears of it |
 |---|---|---|---|
-| **Two closed points** of one signer for one place, with different roots | **Proof.** Anybody can check it with the signer's key alone | "Home gave this page another list of people than it gave you. The page takes nothing more from Home until an owner has looked at it." | The page or Space that passed the point, at once. It checks the two itself, takes no point of that signer for Home any more, renews no pass from it, and tells its owner. **It still takes removals**, from either point: they only take away, and nobody shall stay in because the signer contradicts itself. Home's members, as below |
-| **One signed point** that the entries do not give | Strong evidence, but only for who can read Home | A line in Home: "Your device finds other rights than Home's host signed. The owners are told." No alarm on the page: it could be a fault of this one device | Home's members. Their devices work it out themselves, without asking anybody |
-| The same, found by an **owner's** device too | As good as sure | Owners: "Home's host signed a right that nobody gave: seat 17, editor, at 14:05", with **Remove this signer** and **Show the evidence** | Owners decide |
+| **Two closed points** of one signer for the same F and A under one step, with different roots | **Proof.** Anybody can check it with the signer's key alone | "Home gave this page another list of people than it gave you. The page takes nothing more from Home until an owner has looked at it." | The page or Space that passed the point, at once. It checks the two itself, takes no point of that signer for Home any more, renews no pass from it, and tells its owner. **It still takes removals**, from either point: they only take away, and nobody shall stay in because the signer contradicts itself. Home's members, as below |
+| **One signed point** that the entries do not give | Strong evidence, but only for who can read Home | A line in Home: "Your device finds other rights than one of Home's signers signed. The owners are told." No alarm on the page: it could be a fault of this one device | Home's members. Their devices work it out themselves, without asking anybody |
+| The same, found by an **owner's** device too | As good as sure | Owners: "Ada's phone signed a right that nobody gave: seat 17, editor, at 14:05", with **Remove this signer** and **Show the evidence** | Owners decide |
 | A hash the member does not know, and the page will not show the point | Nothing | Nothing | Nobody |
 
-- **How Home's members hear of it:** the device hands the two votes on: to Home, to devices it reaches directly, and to the page it is on, which passes them to its other visitors from Home. It keeps them until it sees them in Home. No report is needed beside them. The accused host might not pass them on, hence the other ways.
+- **How Home's members hear of it:** the device hands the two votes on: to Home, to devices it reaches directly, and to the page it is on, which passes them to its other visitors from Home. It keeps them until it sees them in Home. No report is needed beside them. The host might not pass them on, hence the other ways.
 - **An early point contradicts no closed one**, and no other early one, since it says over which entries it was made. A closed one from before its date does not replace it (§4.2). Whether it fits *those* a member's device can check like any other. If the closed point has another root, passes made under the early one end.
 - **A bad page cannot raise an alarm with this**: only a point with the signer's own signature counts.
 - **What it does not catch:** a false point for a page or Space that no honest member of Home visits afterwards. And if one host serves Home, the page and all the devices, it can hold a report back, though not make it untrue.
@@ -527,7 +535,7 @@ If not, the device first fetches what it lacks and works it out again. If its co
 
 ## 5. A role from Home, without copying Home
 
-A page holds a point of Home and rows only for people who have come to it. With their first write a person brings the path to their seat in Home and two slots of it (§3.1); the page gives them a seat with the cohort "from Home". When Home removes somebody, Home's early point goes to the pages at once, and the page asks again for the two slots of those of its people who stand in `left` (§5.3). Who has none any more is out.
+A page holds a point of Home and rows only for people who have come to it. With their first write a person brings the path to their seat in Home and two slots of it (§3.1); the page gives them a seat with the cohort "from Home". When Home removes somebody, Home's next point goes to the pages as soon as it is signed, and the page asks again for the two slots of those of its people who stand in `left` (§5.3). Who has none any more is out.
  Home's `lost` tells a page that missed the push that something is gone.
 
 A page of a Home with 100,000 people then holds as many rows as it has visitors.
@@ -964,7 +972,7 @@ A pass is `(question, holder, until, point)`. For each newer point the follower 
 3. **Reading itself must not hang on an unnamed question.** There the visitor would have to wait for module, proof and upload: at 1 Mbit/s upwards 2.6 s for the bytes alone (c). Who may read goes by name.
 4. With "save data" set in the browser, or on a slow line, the page asks before it sends, and offers the way by name.
 
-**While something is only known early** (§4.1), up to 5 minutes on an ordinary page, about a second with one orderer:
+**While something is not signed yet,** about 2 seconds (§4). The first line needs an early root, which no signer makes today (§4.2); without one it holds from the next point on:
 
 | | `log_can` answers |
 |---|---|
@@ -1054,7 +1062,7 @@ In `spikes/shown`. Not reviewed by anybody; nothing may rely on them.
 - **A seat's layout:** Rust and JavaScript agree on all vectors. With two slots of eight open, nothing about the six others could be tried out; with the fact's id all six could, so the test can find something. Over 2,000 seats each kind of slot stood in every place about equally often. Twelve ways to bend the evidence are refused.
 - **Role by name, a Home of 3,000:** after a removal the page refused after 139 ms, and the app's own SQL after 60 ms, one run each. **On one very busy machine without a network** (14 to 21 ms and 69 ms on a calmer one, before the slots): add the way from the owner to Home and from Home to the page or Space.
 - **The role from Home with real proofs** (WebAssembly in Node, Postgres 18, 23 tests, all pass): a page and a Space take a proof without a name; it lasts to its set time whoever is removed; the removed person gets no new one; the same name for another right ends it. A Home of 3,004 people gives a proof of 339,394 bytes (m). Its 1.4 s to make and 46 ms to check are from a very busy machine and say nothing about speed.
-- **After a removal, new passes without a name wait for the closed point:** 6.2 s in one run, of it 5 s Home's window (m).
+- **After a removal, new passes without a name wait for the closed point:** 6.2 s in one run, of it 5 s Home's window of that day (m). Closings have no window any more (§4.1): about 2 s, not measured in this test since.
 - **The same bill** (§3.2) is recognised under a new secret, and a removed device cannot use up its mark. After all secrets were lost it is not recognised, as said there.
 - **Every case of §5.3**, by name, on an ordinary and on a paranoid Home: passes.
 - **A value within a transaction:** 4.6 ms for the whole transaction, 2.5 ms without a value (medians of 30, busy machine). Most of it is one more round trip to Postgres.
@@ -1125,7 +1133,7 @@ The table above has no WebKit, since there is none for ARM here. On an x86-64 se
 2. The number of Home's members showed. The point now carries the root and depth of the list, without its count.
 3. A checker that asked Home again after a removal still took evidence from before it, for as long as the question was on its way. Old points have to go before anything is waited for.
 4. An early point may differ from the closed one, so it proves no contradiction (§4.4).
-5. After a loss only a point from after it counts, and that one is early for 5 seconds. **With "at once", everybody without a name would be out for those 5 seconds.** That setting is gone: a pass without a name now lasts to its set time (§6.3).
+5. After a loss only a point from after it counts, and that one was early for 5 seconds then. **With "at once", everybody without a name would have been out for those 5 seconds.** That setting is gone: a pass without a name now lasts to its set time (§6.3).
 6. By name, a seat showed all of a person's cohorts. Now it has two halves and opens two slots.
 7. A checker read from the evidence what kind of slot it was. A device's slot then passed for a cohort. The checker now says itself which kind it expects.
 8. The host of a sealed Home cannot send slots again, because it cannot read them (§5.3).
@@ -1145,7 +1153,7 @@ The table above has no WebKit, since there is none for ARM here. On an x86-64 se
 | 1c | A job's responsible person and the limit of its rights (§6.7) | `packages/authority`, `peer-session`; Namlu's members | 1 |
 | 1b | Paranoid pages, sealed (§5.4, §5.5) | the session in `peer-session`; Tendriller. In the log service only the answer for helpers who are no members | 1, 2; `ctx.can` with a target; several signatures on an entry, for pages where a change takes several owners |
 | 2 | Votes with roots in place of points and checkpoint claims (§4.2); `history` with one item an entry (§3.4); the genesis in parts (§3.8); stale key groups by a point of another log | `peer-session`, `docs/STATE_TREE` | 1, the signed format |
-| 3 | The host signs points of the authority: early at once, closed after the window. Home and rosters close after 5 s. Owners' devices sign on a paranoid Home, and domain roots on every private page | log service, session | 2 |
+| 3 | The devices on `roots` sign points: of the authority about 2 seconds after a change of rights, and only while somebody goes by the log; of any other domain when one of them shows something, or with a checkpoint. A service signs only where a step names it | log service, session | 2 |
 | 4 | Messages as 64-byte heads, `export` directly under the domain's root, a balance as 16 bytes, always (§3.4), `totals` | domain program, ledger | the tree |
 | 5 | One package that shows and checks: `showRight`, `showRole` (unnamed), `showValue`, `showMessage`, `showTotal`, with *scope* and *use* made in one place only (§3.2). The same in the page, the host and Namlu's proxy | new, `packages/shown`; circuit in Rust, one WebAssembly file, loaded when first needed | 1, 2 |
 | 6 | The checker of §4.4 and §6.3 (points, passes, removals first, contradictions), once, used by page host and Namlu's follower | the same package | 5 |
