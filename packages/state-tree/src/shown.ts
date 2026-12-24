@@ -386,10 +386,41 @@ const begins = (path: Path, start: Path): boolean => path.length >= start.length
 /** The paths that a proof of these rows is for. Of a row that is taken it also says until when it can be: at its member `ends`, or that it has none. */
 export const pathsOf = (rows: ShownRows['rows']): Path[] => rows.flatMap(({ path, taker }) => (taker === null ? [path] : [path, [...path, 'ends']]))
 
+/**
+ * What came of every entry stands in a list of its own, and each of its items is a state of its own (docs/STATE_TREE.md §1). So a path into it leads through
+ * the roots of both, and nowhere else does a value count as one.
+ */
+export const HISTORY: Path = ['history', 'list']
+export const inHistory = (path: Path): boolean => path.length > HISTORY.length && HISTORY.every((step, i) => path[i] === step)
+
+/** What stands at `paths`. With one into the history `proof` is a CBOR list: the proof under `root`, the one of the list, and one for each item that is looked into. */
+function answersAt(root: Uint8Array, paths: readonly Path[], proof: Uint8Array): readonly Answer[] {
+  const into = paths.flatMap((path, i) => inHistory(path) ? [i] : [])
+  if (into.length === 0) return checkAll(root, paths, proof)
+  const proofs = decodeKernelCbor(proof), bad = (why: string) => new Error(`a proof of what came of an entry: ${why}`)
+  if (!Array.isArray(proofs) || !proofs.every(p => p instanceof Uint8Array) || !equalBytes(encodeKernelCbor(proofs), proof)) throw bad('no list of proofs')
+  let used = 0
+  const next = (): Uint8Array => { const one = proofs[used++]; if (one === undefined) throw bad('one is missing'); return one }
+  const rootAt = (answer: Answer): Uint8Array | null => {
+    if (answer.found === false) return null
+    if (answer.found !== 'value' || !(answer.value instanceof Uint8Array) || answer.value.length !== 32) throw bad('no root stands there')
+    return answer.value
+  }
+  const answers = [...checkAll(root, paths.map(path => inHistory(path) ? HISTORY : path), next())], list = rootAt(answers[into[0]!]!), items = new Map<string, number[]>()
+  if (list !== null) for (const [n, item] of checkAll(list, into.map(i => [paths[i]![2]!]), next()).entries()) {
+    const i = into[n]!, name = `${typeof paths[i]![2]} ${String(paths[i]![2])}`
+    answers[i] = item
+    if (item.found !== false && paths[i]!.length > 3) items.set(name, [...items.get(name) ?? [], i])
+  }
+  for (const rows of items.values()) for (const [n, answer] of checkAll(rootAt(answers[rows[0]!]!)!, rows.map(i => paths[i]!.slice(3)), next()).entries()) answers[rows[n]!] = answer
+  if (used < proofs.length) throw bad('one too many')
+  return answers
+}
+
 /** What stands at the rows under their root, and until when those that are taken can be. */
 export function readRows({ of, root, rows, proof }: ShownRows, held: HeldRoot | null): { readonly given: Given; readonly ends: readonly unknown[] } {
   let answers: readonly Answer[] = []
-  try { if (rows.length > 0) answers = checkAll(root, pathsOf(rows), proof) } catch (error) {
+  try { if (rows.length > 0) answers = answersAt(root, pathsOf(rows), proof) } catch (error) {
     if (error instanceof HostFaultError) throw error
     throw new ShownError('shown:proof', error instanceof Error ? error.message : 'it is no proof')
   }

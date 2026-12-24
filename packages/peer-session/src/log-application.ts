@@ -25,7 +25,7 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits, EntryRequest } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest } from '@chronolog/kernel'
 import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
@@ -106,7 +106,7 @@ import {
   withApproval,
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
-import type { ShowRowsOptions, SignedState } from './show-rows.js'
+import type { ShowRow, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { RemovalStands } from './early-word.js'
 import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogCheckpoint, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
 import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
@@ -143,6 +143,8 @@ export interface LogSourceRule extends Partial<Pick<SourceRule, 'age' | 'old' | 
   readonly domain?: string
   /** The topics of that domain that count. Left out: all of them. */
   readonly topics?: readonly string[]
+  /** What came of its entries counts, too. */
+  readonly outcomes?: boolean
 }
 /** A log this one goes by for people's rights. */
 export interface LogSource {
@@ -3928,9 +3930,9 @@ export class LogApplicationSession {
   async setSource(name: string, source: LogSourceRule | null, { for: reader = AUTHORITY_DOMAIN, approved }: { readonly for?: string; readonly approved?: Approver } = {}): Promise<void> {
     let said: Readonly<Record<string, unknown>> | null = null
     if (source !== null) {
-      const { logId, domain = AUTHORITY_DOMAIN, topics, ...rule } = source, people = domain === AUTHORITY_DOMAIN
+      const { logId, domain = AUTHORITY_DOMAIN, topics, outcomes = false, ...rule } = source, people = domain === AUTHORITY_DOMAIN
       said = (await import('@chronolog/state-tree/shown')).sourceValue(name, {
-        of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : topics?.map(topic => ['topic', topic]) ?? [['topic']],
+        of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : [...topics?.map(topic => ['topic', topic]) ?? [['topic']], ...outcomes ? [['history']] : []],
         need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
       })
     }
@@ -3984,16 +3986,16 @@ export class LogApplicationSession {
 
   /**
    * Rows of this log for another one (docs/SHOWN.md), under the newest state that enough of its signers signed: this device's own where it signs states, or
-   * the last one published. They go into a write there as `shown`. Null while nothing signed can be shown, or a row that is to be taken doesn't stand there yet:
-   * a write counts for others once it is final.
+   * the last one published. They go into a write there as `shown`. A row with an `entry` is about what came of that one: its `path` begins there, with `id` or
+   * `parts`. Null while nothing signed can be shown, or a row that is to be taken, or an entry, doesn't stand there yet: a write counts for others once it is final.
    */
-  async show(domain: string, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
+  async show(domain: string, rows: readonly ShowRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
     try { return await this.#showNewest(domain, rows, options) } catch (error) {
       if ((error as { code?: unknown }).code === 'SHOW_ROW_MISSING') return null
       throw error
     }
   }
-  async #showNewest(domain: string, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
+  async #showNewest(domain: string, rows: readonly ShowRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
     const { session } = this, { host } = session
     const shown = async (checkpoint: BootCheckpoint, hints: SignedState) => {
       try { await session.signedRoot(checkpoint, checkpoint.steps) } catch (error) { throwHostFault(error); return null }

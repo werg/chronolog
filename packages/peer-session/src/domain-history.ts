@@ -38,18 +38,20 @@ const ended = (tree: Tree, count: number): HistoryEnd => ({ list: tree.root, edg
 /** How many items a list has, by its end. */
 export const historyLength = (end: HistoryEnd): number => opened(end, (_tree, count) => count)
 
-/** The end of the list once these items follow. `end`: null for a list that begins with them. */
-export function historyAfter(end: HistoryEnd | null, items: readonly Uint8Array[]): HistoryEnd {
+/** `run` on the list once these items follow. `end`: null for a list that begins with them. */
+export function withItems<T>(end: HistoryEnd | null, items: readonly Uint8Array[], run: (tree: Tree, count: number) => T): T {
   if (end === null) {
     const tree = Tree.of(items)
-    try { return ended(tree, items.length) } finally { tree.release() }
+    try { return run(tree, items.length) } finally { tree.release() }
   }
   return opened(end, (tree, count) => {
     const after = tree.with(items.map((value, i) => ({ path: [count + i], value })))
     if (!(after instanceof Tree)) throw damaged()
-    try { return ended(after, count + items.length) } finally { after.release() }
+    try { return run(after, count + items.length) } finally { after.release() }
   })
 }
+/** Its end then. */
+export const historyAfter = (end: HistoryEnd | null, items: readonly Uint8Array[]): HistoryEnd => withItems(end, items, ended)
 
 const damaged = (): Error => new Error('DOMAIN_STATE_INVALID: the edge of the history')
 

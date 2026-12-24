@@ -211,6 +211,34 @@ same taker, with `shown:taken`.
 - If the row has a member `ends`, in ms, an entry with a later date can't take it, and the mark goes with the day the end falls on. The proof covers that member too, or that
   there is none (`pathsOf`). In a private domain the second shows the places of the row's other members, so write `ends: null` there.
 
+### What came of an entry
+
+A receipt: this payment went through, that one was refused and why. A log's signed state says so of every entry that was ever folded, also where the program itself keeps
+nothing of it ([STATE_TREE](STATE_TREE.md) §1). A row with an `entry` is about that one, and its `path` begins there:
+
+```
+const receipt = await bank.show('app', [
+  { entry: operation.id, path: ['id'], taker: null },
+  { entry: operation.id, path: ['parts', 0, 'answer', 'amount'], taker: null },
+])
+```
+
+| `path` | |
+|---|---|
+| `['id']` | The entry's id, 32 bytes. Show it, or the reader knows only that this came of some entry |
+| `['parts', n]` | What came of its command `n`, counted from 0: one of the next three |
+| `['parts', n, 'answer']` | It was accepted, and this is what the program answered (`result`), or `null` |
+| `['parts', n, 'refused']` | It was refused, with this code |
+| `['parts', n, 'unfinished']` | `true`: it goes on in another entry |
+| `[]` | The entry's place in the history. This is the row to take, if the receipt is to count once |
+
+- **It is a row like any other:** under the same root, with the same signatures and in the same part of an entry, and checked by the same call. The reader finds it under
+  `['history', 'list', <place>, …]`. The place never changes.
+- **A source's rule names it:** `setSource('bank', { …, outcomes: true })`.
+- **It shows that entry alone.** In a private domain whoever gets a receipt learns nothing about any other entry but how many there were up to that state.
+- Any device can make one that has the entries from there up to the signed state. The first takes as long as folding them again, a later one only the entries since.
+  A device that began from a signed state can do it once its own reading has passed that place ([FINALITY](FINALITY.md)). Until then `show` gives null.
+
 ## 3. A program from a release line
 
 ```js
@@ -339,7 +367,7 @@ the state with a proof like any other topic:
 | `root` | 32 bytes, the root of the other domain's state ([STATE_TREE.md](STATE_TREE.md)) |
 | `word` | Whose word that is (§6), or `null` if the source's record holds this root |
 | `rows` | `[[path, taker or null], …]`. A path begins at the top of the other domain. `taker`: see §2. Without rows the entry only brings a newer root |
-| `proof` | One witness for all the paths, also that nothing stands there |
+| `proof` | One witness for all the paths, also that nothing stands there. With a path under `['history', 'list']` it is a CBOR list: the witness for all others and for `['history', 'list']`; one for the numbers that follow, under the root that stands there; and one for each item that a path goes into, in their order, under the item's root |
 
 - **At most** 16 parts, 64 rows in each, and 384 KiB together. An entry with more is refused before anybody checks a signature.
 - **If one part is wrong the whole entry is refused** with a code (§7), and changes nothing.

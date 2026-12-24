@@ -3,7 +3,7 @@ import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import { bytesToHex, hexToBytes, NO_STEP, type Path, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
 import type { StepRecord } from '@chronolog/authority'
 import { MAX_SHOWN_ROWS, shownSigners, type ShownRow, type ShownRows } from '@chronolog/kernel'
-import { type EarlyVote, pathsOf, readRows, ShownError, wordValues, type WordStart } from '@chronolog/state-tree/shown'
+import { type EarlyVote, inHistory, pathsOf, readRows, ShownError, wordValues, type WordStart } from '@chronolog/state-tree/shown'
 import { type OpenedEntry, readOpened } from './entry-log.js'
 import type { AuthorityTree } from './authority-tree.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
@@ -12,6 +12,8 @@ import type { DomainStates } from './log-session-states.js'
 import type { BootCheckpoint, DomainLogGenesis, ShownWithKeys } from './log-session-types.js'
 import { showGenesis } from './genesis-parts.js'
 import { type KeyOf, wholeKeys } from './log-keys.js'
+import type { SettledOutcomes } from './past-reads.js'
+import { historyAt, type HistoryThere, itemPath, proveThrough, rowMissing } from './show-outcomes.js'
 import { type LogSigners, rootNamed, showEntry, type ShownEntry, type ShownStep, signersOf, walkSteps } from './signed-root.js'
 
 export interface ShowRowsAccess {
@@ -25,7 +27,11 @@ export interface ShowRowsAccess {
   authorityEntries(ids: ReadonlySet<string>): Promise<readonly OpenedEntry[]>
   /** The authority's tree, good until this is asked again. */
   treeOf(registers: AuthorityRegisters): AuthorityTree
+  /** What came of each entry of a domain that is final here. Null where this device can't fold them again. */
+  outcomes(domain: string): Promise<SettledOutcomes | null>
 }
+/** A row to be shown: what stands at `path` in the state, or in what came of an entry (docs/SHOWN.md §2). */
+export type ShowRow = ShownRow | (ShownRow & { readonly entry: string })
 /** What the votes stand for: a domain's state, or the authority's registers, from a checkpoint or as this device has them. */
 export type SignedState = Pick<CheckpointHints, 'state' | 'authority'> & { readonly registers?: AuthorityRegisters }
 export interface ShowRowsOptions {
@@ -59,7 +65,7 @@ async function stepShown(session: ShowRowsAccess, registers: AuthorityRegisters,
 }
 
 /** Rows of `domain` for others. `checkpoint` is one of this log with the word of enough signers, `hints` what came beside it or what this device made it of. */
-export async function showRows(session: ShowRowsAccess, { domain, votes }: { readonly domain: string; readonly votes: BootCheckpoint['votes'] | EarlyVote }, hints: SignedState, rows: readonly ShownRow[], { as, from = NO_STEP, neighbours = false }: ShowRowsOptions = {}): Promise<ShownWithKeys> {
+export async function showRows(session: ShowRowsAccess, { domain, votes }: { readonly domain: string; readonly votes: BootCheckpoint['votes'] | EarlyVote }, hints: SignedState, asked: readonly ShowRow[], { as, from = NO_STEP, neighbours = false }: ShowRowsOptions = {}): Promise<ShownWithKeys> {
   const named = rootNamed('vote' in votes ? [votes.vote] : votes), genesis = await session.logGenesis(), registers = session.registers(), last = registers.signers.step
   if (named === null) throw new Error('CHECKPOINT_VOTES_INVALID')
   if (!sameStep(named.under, last)) throw new Error('SHOW_STEP_OLD: these votes stand under an earlier step of the log')
@@ -77,15 +83,23 @@ export async function showRows(session: ShowRowsAccess, { domain, votes }: { rea
     if (made?.hash !== from.hash) throw new Error('SHOW_FROM: this log did not take that step, or went back over it')
     start = { number: from.number, before: from.number === 1 ? NO_STEP.hash : registers.signerSteps.get(String(from.number - 1))!.hash, changes: made.changes }
   }
+  const settled = domain !== AUTHORITY_DOMAIN && hints.state?.root === named.stateRoot && asked.some(row => 'entry' in row || inHistory(row.path)) ? await session.outcomes(domain) : null
+  const history = settled === null ? null : await historyAt(session.states, domain, hints.state!, settled)
+  const rows = asked.map((row): ShownRow => {
+    if (!('entry' in row)) { if (history === null && inHistory(row.path)) throw rowMissing(); return row }
+    const at = history === null ? null : itemPath(history, row.entry)
+    if (at === null) throw rowMissing()
+    return { path: [...at, ...row.path], taker: row.taker }
+  })
   const root = hexToBytes(named.stateRoot), word = wordValues(start, at, domain, steps, votes), shown: ShownRows[] = []
   if (as === undefined && rows.length > MAX_SHOWN_ROWS) throw new Error(`SHOW_ROWS: a log that introduces itself shows ${MAX_SHOWN_ROWS} rows at a time`)
   // The word stands once. After it the reader's record holds the root
   for (let i = 0; i === 0 || i < rows.length; i += MAX_SHOWN_ROWS) {
     const some = rows.slice(i, i + MAX_SHOWN_ROWS)
-    const part: ShownRows = { of: as ?? [hexToBytes(session.logId), domain], root, word: i === 0 ? word : null, rows: some, proof: some.length === 0 ? new Uint8Array() : await proofOf(session, domain, named.stateRoot, hints, some, neighbours) }
+    const part: ShownRows = { of: as ?? [hexToBytes(session.logId), domain], root, word: i === 0 ? word : null, rows: some, proof: some.length === 0 ? new Uint8Array() : await proofOf(session, domain, named.stateRoot, hints, some, neighbours, history) }
     // Whoever gets it would refuse it
-    if (some.some(r => r.taker !== null)) try { readRows(part, null) } catch (error) {
-      if (error instanceof ShownError && error.code === 'shown:path') throw Object.assign(new Error('SHOW_ROW_MISSING: what is to be taken does not stand in this state'), { code: 'SHOW_ROW_MISSING' })
+    if (some.some(r => r.taker !== null || inHistory(r.path))) try { readRows(part, null) } catch (error) {
+      if (error instanceof ShownError && error.code === 'shown:path') throw rowMissing()
       throw error
     }
     shown.push(part)
@@ -93,15 +107,18 @@ export async function showRows(session: ShowRowsAccess, { domain, votes }: { rea
   return { rows: shown, keys: wholeKeys(shownSigners(shown).map(bytesToHex), session.keyOf) }
 }
 
-async function proofOf(session: ShowRowsAccess, domain: string, root: string, { state, authority, registers = authority && AuthorityRegisters.fromRecord(authority.registers) }: SignedState, rows: readonly ShownRow[], neighbours: boolean): Promise<Uint8Array> {
+async function proofOf(session: ShowRowsAccess, domain: string, root: string, { state, authority, registers = authority && AuthorityRegisters.fromRecord(authority.registers) }: SignedState, rows: readonly ShownRow[], neighbours: boolean, history: HistoryThere | null): Promise<Uint8Array> {
   const other = () => new Error('SHOW_STATE: this is not the state they signed'), paths = pathsOf(rows)
   // That a row has no member `ends` shows its other members, which are shown anyway. So what is refused without `neighbours` is said of the rows alone
   const taken = rows.some(r => r.taker !== null), plain = rows.map(r => r.path)
   if (domain !== AUTHORITY_DOMAIN) {
     if (state?.root !== root) throw other()
     return session.states.reading(domain, state, async tree => {
-      if (taken && !neighbours) await tree.prove(state, plain, { neighbours })
-      return tree.prove(state, paths, { neighbours: neighbours || taken })
+      const under = (paths: readonly Path[], neighbours: boolean) => tree.prove(state, paths, { neighbours })
+      // The history itself is there, whoever looks into it
+      const beside = plain.filter(path => !inHistory(path))
+      if (taken && !neighbours && beside.length > 0) await under(beside, neighbours)
+      return proveThrough(paths, paths => under(paths, neighbours || taken), history)
     }, true)
   }
   if (registers === undefined) throw other()

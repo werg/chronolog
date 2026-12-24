@@ -915,7 +915,7 @@ export class LogService {
         logId, keyOf: id => known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null,
         states: { reading: () => Promise.reject(new Error('SHOW_STATE: a service shows only the authority')) },
         logGenesis: () => Promise.resolve(log.genesis), registers: () => log.authority, treeOf: regs => trees.treeOf(regs),
-        authorityEntries: ids => open(AUTHORITY_DOMAIN, ids),
+        authorityEntries: ids => open(AUTHORITY_DOMAIN, ids), outcomes: () => Promise.resolve(null),
       },
     }
   }
