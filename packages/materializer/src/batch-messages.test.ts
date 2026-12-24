@@ -1,8 +1,8 @@
 /** What the host takes from a module: only what the page on batch programs names, written in the one way it can be written. */
-import { encodeCanonicalCbor, hexToBytes, type CborValue } from '@chronolog/canonical'
+import { decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, type CborValue } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import {
-  BatchMessageError, judgeMessage, MAX_BATCH_ANSWER_BYTES, MAX_BATCH_NEEDS, readAnswer, readJudge, verdictMessage,
+  BatchMessageError, judgeMessage, MAX_BATCH_ANSWER_BYTES, MAX_BATCH_NEEDS, readAnswer, readJudge, runMessage, verdictMessage,
 } from './batch-messages.js'
 import { fact, PUBLIC } from './batch-program.test-support.js'
 import { MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES } from './batch-types.js'
@@ -186,5 +186,47 @@ describe('a judge that one module asks for', () => {
     expect(readJudge(HEX, message.subarray(1))).toBeNull()
     expect(readJudge(HEX, say(whole.ready))).toBeNull()
     expect(hexToBytes(HEX)).toEqual(H)
+  })
+
+  it('omits shown on facts when empty and encodes checked shown parts in canonical CBOR when present', () => {
+    const limits = { maxBytes: 65_536, maxDepth: 16, maxArrayItems: 1024, maxMapItems: 1024, maxTextBytes: 1024, maxBlobBytes: 65_536 }
+    const base = fact(1, B, 5, Uint8Array.of(3))
+    const plain = decodeCanonicalCbor(runMessage(HEX, PUBLIC, [{ name: 'a', state: null }], 0, [base], {}), limits) as Map<string, CborValue>
+    const plainFact = (plain.get('facts') as Map<string, CborValue>[])[0]!
+    expect(plainFact.has('shown')).toBe(false)
+    const empty = decodeCanonicalCbor(runMessage(HEX, PUBLIC, [{ name: 'a', state: null }], 0, [{ ...base, shown: [] }], {}), limits) as Map<string, CborValue>
+    expect((empty.get('facts') as Map<string, CborValue>[])[0]!.has('shown')).toBe(false)
+
+    const withShown = decodeCanonicalCbor(runMessage(HEX, PUBLIC, [{ name: 'a', state: null }], 0, [{
+      ...base,
+      shown: [
+        {
+          of: 'bank',
+          root: H,
+          by: { throughMs: 1000, authorityMs: 900, step: { number: 2, hash: HEX }, weight: 5 },
+          rows: [{ path: ['topic', 'vault', 0], found: 'value', value: { amount: 42, note: B }, taken: ['topic', 'claims'] }],
+        },
+        {
+          of: null,
+          root: H,
+          by: null,
+          rows: [{ path: ['topic', 'x'], found: false, value: null, taken: null }],
+        },
+      ],
+    }], {}), limits) as Map<string, CborValue>
+    const encodedShown = (withShown.get('facts') as Map<string, CborValue>[])[0]!.get('shown') as Map<string, CborValue>[]
+    expect(encodedShown).toHaveLength(2)
+    expect(encodedShown[0]!.get('of')).toBe('bank')
+    expect(encodedShown[0]!.get('root')).toEqual(H)
+    const by = encodedShown[0]!.get('by') as Map<string, CborValue>
+    expect(by.get('throughMs')).toBe(1000n)
+    expect(by.get('weight')).toBe(5n)
+    expect((by.get('step') as Map<string, CborValue>).get('hash')).toEqual(H)
+    const row0 = (encodedShown[0]!.get('rows') as Map<string, CborValue>[])[0]!
+    expect(row0.get('path')).toEqual(['topic', 'vault', 0n])
+    expect(row0.get('taken')).toEqual(['topic', 'claims'])
+    expect((row0.get('value') as Map<string, CborValue>).get('amount')).toBe(42n)
+    expect(encodedShown[1]!.get('of')).toBeNull()
+    expect(encodedShown[1]!.has('by')).toBe(false)
   })
 })

@@ -1,6 +1,6 @@
 /** One log goes by rows of another (docs/SHOWN.md): from the root that the one's signers signed to what the other's program does. */
 import { hexToBytes, KEY_SCHEME, perfCounters, utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, shownPart, type ShownRow, type ShownRows, type WholeKey } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, shownPart, type BatchDomainProgram, type Given, type ShownRow, type ShownRows, type WholeKey } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,7 +10,7 @@ import { admitAs } from './datalog-authority.js'
 import { sealed, written } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import type { ShowRow } from './show-rows.js'
 
@@ -309,4 +309,75 @@ it('the approval window believes what the signers of that very log say of it, an
   // Asked of another row, the same proof says what stands there, which is nothing
   expect(checkedRows({ ...shown, rows: [{ ...part, rows: [{ ...row, path: ['topic', 'prices', 'two'] }] }] }, shop.log, 'app').rows).toMatchObject([{ found: false, value: null }])
   for (const [name, [given, log, domain]] of Object.entries(wrong)) expect(() => checkedRows(given, log, domain), name).toThrow('its signers don\'t vouch for')
+}, 60_000)
+
+it('a batch program receives checked shown rows, takes a row once, and leaves the mark free when it refuses', async () => {
+  const shop = await page('prices', false)
+  await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
+  await shop.final(1)
+
+  const seen: (readonly Given[] | undefined)[] = []
+  let calls = 0
+  const batchProgram: BatchDomainProgram = {
+    hash: '55'.repeat(32),
+    bound: inputs => inputs.map(() => ({ fuel: 1, uses: [{ name: 'vault', how: 'write' as const }], signers: [] })),
+    async run(commands, _states, _sinceMs, done) {
+      for (const cmd of commands) {
+        calls++
+        seen.push(cmd.shown)
+        const reject = cmd.input[0] === 0
+        done({ code: reject ? 'too_low' : 'accepted', stage: 'program', fuel: 1, answer: new Uint8Array(), states: [], adds: [], waiting: [] })
+      }
+    },
+    merge: (_topic, state) => ({ state, waiting: [] }),
+  }
+  const owner = createLogIdentity(), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const genesis = await createLog(host, {
+    finality: notaryPolicy(host.info().voterId, { quietMs: 300, intervalMs: 0 }), creator: owner,
+    domains: [{ domain: 'bank', isDefaultDomain: true, topics: [] }],
+  })
+  const session = await LogSession.open({
+    logId: genesis.logId, genesis, identity: owner, host, domains: genesis.domains, store: new MemoryBytesStore(),
+  })
+  const engine = session.getEngine('bank')
+  engine.registerProgram(batchProgram)
+  engine.bindBatch(['vault'], batchProgram.hash)
+  try {
+    await session.syncWithHost()
+    const take: ShownRow = { path: ['topic', 'prices', 'tea'], taker: ['topic', 'vault'] }
+    const submit = async (flag: number, shown: ShownWithKeys) => {
+      const { factId } = await session.authorCommand({ domain: 'bank', topic: 'vault', command: 'entry', input: Uint8Array.of(flag), shown })
+      const rec = session.getEngine('bank').getOutcome(factId, 0)!
+      return rec.reason ?? rec.status
+    }
+
+    // Unknown source is refused before the batch program runs
+    const badSource = await shows(shop, [take], 'other')
+    expect(await submit(1, badSource)).toBe('shown:source')
+    expect(calls).toBe(0)
+
+    // Register source `'shop'` for domain `'bank'`
+    await session.authorSource('bank', { rule: sourceValue('shop', rule(shop.log)) })
+    const good = await shows(shop, [take], 'shop')
+
+    // When the batch program refuses, the `shown:taken` mark is not consumed
+    expect(await submit(0, good)).toBe('too_low')
+    expect(calls).toBe(1)
+    expect(seen[0]).toMatchObject([{ of: 'shop', by: { weight: 1, step: { number: 0 } }, rows: [{ path: take.path, found: 'value', value: 5, taken: take.taker }] }])
+
+    // Now accept: consumes the mark and records the root in `source/shop`
+    expect(await submit(1, good)).toBe('accepted')
+    expect(calls).toBe(2)
+
+    // Re-submitting the same taken row is refused before the batch program runs
+    expect(await submit(1, good)).toBe('shown:taken')
+    expect(calls).toBe(2)
+
+    // Using the cached root in `source/shop` (`word: null`) without taking a row succeeds
+    const cached = await shows(shop, [{ path: take.path, taker: null }], 'shop')
+    expect(await submit(1, { rows: cached.rows.map(r => ({ ...r, word: null })), keys: [] })).toBe('accepted')
+    expect(calls).toBe(3)
+  } finally {
+    await session.close()
+  }
 }, 60_000)

@@ -187,7 +187,7 @@ A command finds what its entry shows in `ctx.shown`, one for each part, and a pr
 ```
 
 `throughMs` says up to when the other state has everything. `found` is `false` where nothing stands. A map, a list or a long text gives its count: show the
-rows in it. Batch programs don't take such parts yet (`SHOWN_NOT_READ:<topic>`).
+rows in it. Batch programs receive the same checked parts in `shown` on each fact of `run`/`judge`, with hashes as 32-byte strings and times as integers.
 
 ### Making and checking one
 

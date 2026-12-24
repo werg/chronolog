@@ -23,6 +23,7 @@
  *   that was not given.
  * - `BatchProgramError`: the module broke the interface: a message that is none, a trap or no end where no fact is judged.
  */
+import type { Given } from '@chronolog/kernel'
 import type { CasNode, PreparedCasNode } from '@chronolog/records'
 import { MissingContentNodesError } from './sandbox-errors.js'
 import type { StatePart } from './state-node.js'
@@ -170,6 +171,8 @@ export interface BatchFact extends BatchBytes {
    * none, without anybody looking for it, so a name that leads nowhere holds up no log. The id has to cover the list.
    */
   readonly content?: readonly string[]
+  /** Checked rows of other logs carried by this entry (`docs/SHOWN.md`). Omitted when none. */
+  readonly shown?: readonly Given[]
 }
 
 /** What came of a fact: the same on every device, and what is recorded. */

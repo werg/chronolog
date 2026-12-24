@@ -119,10 +119,19 @@ interface BatchPlan {
   /** Why no such command can count, from its bytes alone. */
   readonly refused?: string
 }
+/** Checked `shown` parts carried by one batch command, and what they update on acceptance. */
+interface BatchShownState {
+  readonly given: readonly Given[]
+  readonly records: ReadonlyMap<string, unknown>
+  readonly topics: ReadonlySet<string>
+  readonly bindings: ReadonlyMap<string, string>
+  readonly marks: readonly string[]
+}
 /** Commands of one batch program that run together. */
 interface BatchGroup {
   readonly program: BatchDomainProgram
   readonly jobs: FoldJob[]
+  readonly shown: (BatchShownState | undefined)[]
   /** The states they start from, of the topics one of them reads or writes. */
   readonly topics: Map<string, TopicTree>
   /** What one of them writes or adds to, the topics among it. */
@@ -1506,6 +1515,7 @@ export class DomainFoldEngine {
   #join(group: BatchGroup | null, job: FoldJob, batch: BatchPlan, plan: FactPlan, free: (key: string) => boolean, sinceMs: number): BatchGroup | TopicPage | 'judged' | null {
     // Heads change only where a command counts, and that shows after the run
     if (!plan.needs.every(k => free(k) && (!k.includes('\0') || group?.claims.has(k) !== true))) return null
+    if (group !== null && (plan.alone || group.jobs.some(j => j.plan?.alone === true))) return null
     const missing = this.#missing, { row } = job, run: FactRun = { reads: new Map(), writes: [], outcomes: [] }
     const { id: factId } = row.entry
     if ((missing === 'all' || missing.size > 0) && this.#rests(missing, row.entry)) {
@@ -1515,8 +1525,24 @@ export class DomainFoldEngine {
       job.final = true
       return 'judged'
     }
+    const note = (key: string): void => { run.reads.set(key, valueIn(this.#at, key)) }
     let refused: string | null
-    try { refused = this.#refusedBefore(row, batch, key => { run.reads.set(key, valueIn(this.#at, key)) }) } catch (error) {
+    let batchShown: BatchShownState | undefined
+    try {
+      refused = this.#refusedBefore(row, batch, note)
+      if (refused === null && row.entry.shown.length > 0) {
+        if (this.#shown === undefined) {
+          job.state = 'failed'
+          job.run = run
+          job.error = new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
+          job.final = true
+          return 'judged'
+        }
+        const checked = this.#checkBatchShown(row, note)
+        if (typeof checked === 'string') refused = checked
+        else batchShown = checked
+      }
+    } catch (error) {
       if (error instanceof TopicPageMiss) return error.page
       throw error
     }
@@ -1530,12 +1556,40 @@ export class DomainFoldEngine {
     const seen = batch.bound.uses.filter(u => u.how !== 'add' && group?.claims.has(u.name) !== true).map(u => [u.name, treeAt(this.#at, u.name)] as const)
     // Something that is finished already changed one of its topics after another of the group read it
     if (seen.some(([t, tree]) => { const held = group?.topics.get(t); return held !== undefined && !held.same(tree) })) return null
-    group ??= { program: batch.program, jobs: [], topics: new Map(), claims: new Set(), sinceMs }
+    group ??= { program: batch.program, jobs: [], shown: [], topics: new Map(), claims: new Set(), sinceMs }
     for (const u of batch.bound.uses) if (u.how !== 'add' && !group.topics.has(u.name)) group.topics.set(u.name, treeAt(this.#at, u.name))
     for (const k of plan.claims) group.claims.add(k)
     group.jobs.push(job)
+    group.shown.push(batchShown)
     job.run = run
     return group
+  }
+
+  /** Check `entry.shown` parts for a batch command before the batch program runs. */
+  #checkBatchShown(row: FoldRow, note: (key: string) => void): BatchShownState | string {
+    const given: Given[] = [], records = new Map<string, unknown>(), topics = new Set<string>(), bindings = new Map<string, string>()
+    const marks = new Set(requestMarks(row, row.entry)), addedMarks: string[] = []
+    for (const shown of row.entry.shown) {
+      const topic = typeof shown.of === 'string' ? SOURCE_TOPICS + shown.of : null
+      if (topic !== null) note(topic)
+      const before = topic === null ? undefined : records.has(topic) ? records.get(topic) : this.hasTopic(topic) ? this.#at.states.get(topic) : undefined
+      const taken = this.#shown!.take(shown, before, clockOf(row))
+      if ('refused' in taken) return taken.refused
+      if (taken.ended) return 'shown:ended'
+      for (const taking of taken.takes) {
+        const name = markName(taking)
+        note(onceKey(name))
+        if (marks.has(name) || this.#at.once.get(name) !== null) return 'shown:taken'
+        marks.add(name)
+        addedMarks.push(name)
+      }
+      if (topic !== null && taken.record !== before) {
+        if (!this.hasTopic(topic)) { topics.add(topic); bindings.set(topic, SOURCE_PROGRAM.hash) }
+        records.set(topic, taken.record)
+      }
+      given.push(taken.given)
+    }
+    return { given, records, topics, bindings, marks: addedMarks }
   }
 
   /** Why the domain refuses a batch program's command before it runs, or null. */
@@ -1543,7 +1597,6 @@ export class DomainFoldEngine {
     const { entry } = row, assumed = this.#refusedRequest(row, entry, note) ?? this.#refusedClock(entry, note) ?? this.#failedExpectation(entry.expects, note)
     if (assumed !== null) return assumed
     if (batch.refused !== undefined) return batch.refused
-    if (entry.shown.length > 0) return `SHOWN_NOT_READ:${batch.topic}`
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
     const { by: authorHex } = entry
     // Without a key nobody can tell whether it signed. The log has those of all whom the entry names
@@ -1582,7 +1635,10 @@ export class DomainFoldEngine {
     void (async () => {
       const states = new Map<string, TreeState | null>(), waiting = new Map<string, readonly Uint8Array[]>()
       for (const [topic, tree] of group.topics) { states.set(topic, await this.#merged(topic, tree)); waiting.set(topic, tree.waiting) }
-      const commands = group.jobs.map(({ row, plan }) => ({ entry: row.entry, input: plan!.batch!.input, atMs: clockOf(row), placeMs: placeOf(row) }))
+      const commands = group.jobs.map(({ row, plan }, i) => {
+        const shown = group.shown[i]?.given
+        return { entry: row.entry, input: plan!.batch!.input, atMs: clockOf(row), placeMs: placeOf(row), ...(shown !== undefined && shown.length > 0 ? { shown } : {}) }
+      })
       // One that may not run ends the run before it
       let held: { readonly error: unknown } | null = null
       for (const [i, { row }] of group.jobs.entries()) {
@@ -1593,19 +1649,26 @@ export class DomainFoldEngine {
         }
       }
       if (commands.length > 0) await group.program.run(commands, states, group.sinceMs, result => {
-        const job = group.jobs[done]!, { id: factId, by } = job.row.entry, { index, topic, bound: { uses } } = job.plan!.batch!, run = job.run!
+        const job = group.jobs[done]!, shown = group.shown[done], { id: factId, by } = job.row.entry, { index, topic, bound: { uses } } = job.plan!.batch!, run = job.run!
         const accepted = result.code === 'accepted', next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
         for (const u of uses) if (u.how !== 'add') run.reads.set(u.name, now.get(u.name)!)
         // What it failed to put in stays beside the states from here on
         for (const [name, add] of result.waiting) waiting.set(name, [...waiting.get(name)!, add])
         for (const [name, state] of result.states) next.set(name, new TopicTree(state, waiting.get(name)))
         for (const [name, add] of result.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
+        if (accepted && shown !== undefined) for (const [name, record] of shown.records) next.set(name, record)
         run.outcomes.push({ factId, index, topic, status: accepted ? 'accepted' : 'rejected', ...(accepted ? {} : { reason: result.code }), usage: ZERO_USAGE, totalFuel: result.fuel, ...(result.answer.length > 0 ? { answer: result.answer } : {}) })
         if (accepted || next.size > 0 || adds.size > 0) {
-          run.change = { head: { opId: factId, authorTimestampMs: timeOf(job.row) }, author: accepted ? by : null, states: next, adds, written: accepted ? uses.filter(u => u.how === 'write').map(u => u.name) : [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: accepted ? requestMarks(job.row, job.row.entry) : [] }
+          const written = accepted ? [...uses.filter(u => u.how === 'write').map(u => u.name), ...(shown !== undefined ? shown.records.keys() : [])] : []
+          const marks = accepted ? [...requestMarks(job.row, job.row.entry), ...(shown?.marks ?? [])] : []
+          run.change = {
+            head: { opId: factId, authorTimestampMs: timeOf(job.row) }, author: accepted ? by : null, states: next, adds, written,
+            topics: accepted && shown !== undefined ? shown.topics : NOTHING, bindings: accepted && shown !== undefined ? shown.bindings : new Map(),
+            results: [], importedId: null, marks,
+          }
           const before = earlier[done]
           if (before !== undefined) keepSame(run, before)
-          for (const [name, tree] of run.change.states) now.set(name, tree as TopicTree)
+          for (const [name, tree] of run.change.states) if (tree instanceof TopicTree) now.set(name, tree)
           for (const [name, added] of run.change.adds!) if (now.has(name)) now.set(name, now.get(name)!.with(added))
         }
         run.writes = keysOf(run.change)
@@ -1756,10 +1819,20 @@ export class DomainFoldEngine {
       : !uses.some(u => u.name === topic) ? 'topic:not_named'
       : uses.some(u => this.programAt(u.name) !== program.hash) ? 'topic:other_program' : undefined
     const once = askedOnce(entry), used = refused === undefined ? uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
+    const shownNeeds: string[] = [], shownClaims: string[] = []
+    let shownAlone = false
+    for (const { of, word, rows } of entry.shown) {
+      if (typeof of === 'string') {
+        const name = SOURCE_TOPICS + of
+        shownNeeds.push(name)
+        if (word !== null) { shownClaims.push(name, headKey(name)); shownAlone = true }
+      }
+      if (rows.some(r => r.taker !== null)) shownAlone = true
+    }
     return {
-      alone: false,
-      needs: [...used.filter(u => u.how !== 'add').map(u => u.name), ...entry.expects.map(e => headKey(e.topic)), ...once],
-      claims: [...once, ...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), authorKey(entry.by), HEADS],
+      alone: shownAlone,
+      needs: [...used.filter(u => u.how !== 'add').map(u => u.name), ...entry.expects.map(e => headKey(e.topic)), ...once, ...shownNeeds],
+      claims: [...once, ...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), ...shownClaims, authorKey(entry.by), HEADS],
       own: [],
       batch: { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [], signers: [] }, ...(refused !== undefined ? { refused } : {}) },
     }

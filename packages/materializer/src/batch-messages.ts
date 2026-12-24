@@ -15,7 +15,8 @@
  * Every node belongs to a topic. The module never takes one that it read for a topic into another, though the digest be the same: the
  * content behind a digest can be a bad copy, and what is wrong in one topic must stay there.
  */
-import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits, type Step } from '@chronolog/canonical'
+import type { Given } from '@chronolog/kernel'
 import {
   MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason,
   type BatchKey, type BatchOutcome, type BatchPlaceToGoOn, type BatchRun, type BatchSignature, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchUnseenTopic, type BatchUse, type BatchVerdict,
@@ -73,8 +74,36 @@ const keysOf = (keys: readonly BatchKey[] | undefined): CborValue | undefined =>
 const topicOf = (topic: BatchTopic | BatchUnseenTopic): CborValue => topic.state === 'unseen' ? record({ name: topic.name, unseen: true })
   : record({ name: topic.name, root: topic.state?.root, keys: keysOf(topic.keys) })
 const bytesOf = ({ payload, seal }: BatchBytes): Fields => ({ payload, seal })
+const cborOfShownValue = (v: unknown): CborValue => {
+  if (v === null || typeof v === 'boolean' || typeof v === 'string' || typeof v === 'bigint' || v instanceof Uint8Array) return v
+  if (typeof v === 'number') return BigInt(Math.trunc(v))
+  if (Array.isArray(v)) return v.map(cborOfShownValue)
+  if (typeof v === 'object') {
+    const map = new Map<CborMapKey, CborValue>()
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) if (val !== undefined) map.set(k, cborOfShownValue(val))
+    return map
+  }
+  return null
+}
+const stepOfPath = (step: Step): CborValue => typeof step === 'number' ? BigInt(step) : step
+const shownOf = (shown: readonly Given[] | undefined): CborValue | undefined => shown === undefined || shown.length === 0 ? undefined : shown.map(s => record({
+  of: typeof s.of === 'string' ? s.of : s.of === null ? null : [s.of[0], s.of[1]],
+  root: s.root,
+  by: s.by === null ? undefined : record({
+    throughMs: BigInt(s.by.throughMs),
+    authorityMs: BigInt(s.by.authorityMs),
+    step: record({ number: BigInt(s.by.step.number), hash: hexToBytes(s.by.step.hash) }),
+    weight: BigInt(s.by.weight),
+  }),
+  rows: s.rows.map(r => record({
+    path: r.path.map(stepOfPath),
+    found: r.found,
+    value: cborOfShownValue(r.value),
+    taken: r.taken === null ? null : r.taken.map(stepOfPath),
+  })),
+}))
 const factOf = (fact: BatchFact): CborValue =>
-  record({ id: fact.id, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact) })
+  record({ id: fact.id, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact), shown: shownOf(fact.shown) })
 
 const beforeOf = (before: BatchBefore): Fields => ({ from: hexToBytes(before.module), was: before.config })
 const soOf = (root: Uint8Array | undefined, next: BatchPlaceToGoOn): CborValue => record({ root, at: next.at, left: BigInt(next.left) })

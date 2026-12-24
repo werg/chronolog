@@ -1,6 +1,7 @@
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import type { MaybePromise } from './domain-fold.js'
 import type { LogEntry } from './log-entry.js'
+import type { Given } from './shown.js'
 
 /** A state that lies as a tree of nodes in the content store: its root, which counts, and where this device finds it. */
 export interface TreeState {
@@ -114,6 +115,8 @@ export interface BatchCommand {
   readonly atMs: number
   /** Its place in the log, by which it is known what was bound then and which key a private state is written with. From entry to entry it never goes back. */
   readonly placeMs: number
+  /** What the entry showed of other logs, already checked against the domain's sources and proofs. */
+  readonly shown?: readonly Given[]
 }
 /** What came of one command: a refused one may have changed topics too (a fee). */
 export interface BatchCommandDone {
