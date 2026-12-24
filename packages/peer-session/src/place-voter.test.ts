@@ -79,6 +79,19 @@ describe('members settle what comes next in each topic', () => {
     net.stop()
   })
 
+  it.each([0, 1_000, 1_999, 2_500])('what is written %i ms after a closing is decided, also where nobody knows for minutes who votes', async ms => {
+    const net = network(4, 1), known = GENESIS + 4 * 60_000, groupsAt = net.groupsAt.bind(net)
+    net.groupsAt = at => net.clock.time < known ? null : groupsAt(at)
+    net.start()
+    await net.run(60_000 + ms)
+    const e = net.write(net.devices[1]!, ['account/ada'])
+    await net.run(known - net.clock.time)
+    for (const d of net.devices) { d.read(); await d.voter!.look() }
+    await net.run(1_000)
+    expect(at(e, net.devices)).toEqual(['in', 'in', 'in', 'in'])
+    net.stop()
+  })
+
   it('four of whom one sleeps for half an hour: only the first payment waits for it', async () => {
     const net = network(4, 1), awake = net.devices.slice(0, 3)
     net.devices[3]!.awake = false
