@@ -241,7 +241,8 @@ export function randomModule(seed: number): RandomModule {
     bytes: new Uint8Array([
       0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
       ...section(1, list(types.map(t => [0x60, t.params.length, ...t.params, t.results.length, ...t.results]))),
-      ...section(2, list([[...text('wasi_snapshot_preview1'), ...text('host'), 0, 0]])),
+      // Of every second program the host's function is one where it may have to wait
+      ...section(2, list([seed % 2 === 0 ? [...text('wasi_snapshot_preview1'), ...text('host'), 0, 0] : [...text('chronolog_proc'), ...text('await_input'), 0, 0]])),
       ...section(3, list(functionTypes.map(t => encodeU32(t)))),
       ...section(4, list([[0x70, 1, table.length + 1, table.length + 1]])),
       ...section(5, list([[1, 4, 8]])),

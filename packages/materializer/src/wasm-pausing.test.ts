@@ -1,11 +1,12 @@
 /** The program of `compilePausing` against the canonical one: from start to end, at every fuel, and stopped anywhere. */
 import { setImmediate as breathe } from 'node:timers/promises'
 import { describe, expect, it } from 'vitest'
+import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { assemble, PROGRAM, randomProgram } from './wasm-deep-calls-test-programs.js'
 import { compareCall, compareFrames, compareFuels, comparePages, compareStops, Host, MOST, ofRun, OPTIONS, reference } from './wasm-pausing-compare.fixture.js'
 import { compilePausing } from './wasm-pausing.js'
 import { nestedModule, randomModule } from './wasm-pausing-programs.fixture.js'
-import { PausingRunner } from './wasm-pausing-run.fixture.js'
+import { PausingRunner, type PausingOutcome } from './wasm-pausing-run.fixture.js'
 
 /** Compares this many random programs, and lets the worker answer between them. `bench/pausing/search.ts` does the same with any number. */
 async function programs<T>(count: number, compare: (seed: number) => T): Promise<T[]> {
@@ -65,12 +66,140 @@ describe('the pausing pass', () => {
     expect(total(await programs(15, compareFrames))).toBeGreaterThan(15)
   }, 60_000)
 
+  describe('where it waits', () => {
+    // Adds up what it reads, byte by byte, until there is nothing left; `yields` and awaits input between
+    const READS = (call: string): string => `(module (type $read (func (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_read" (func $read (type $read))) (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+      (import "chronolog_proc" "await_input" (func $await (param i32) (result i32)))
+      (memory (export "memory") 1 1) (table 1 1 funcref) (elem (i32.const 0) $read) (data (i32.const 8) "\\20\\00\\00\\00\\01")
+      (func (export "run") (param $x i64) (result i64) (local $s i64) (local $e i32)
+        (loop $l (local.set $e ${call})
+          (if (i32.eqz (local.get $e)) (then (if (i32.load (i32.const 16)) (then
+            (local.set $s (i64.add (i64.mul (local.get $s) (local.get $x)) (i64.load8_u (i32.const 32)))) (drop (call $yield)) (local.set $s (i64.add (local.get $s) (i64.extend_i32_u (call $await (i32.const 5))))) (br $l)))))
+          (if (local.get $e) (then (local.set $s (i64.add (local.get $s) (i64.const 1000000))))))
+        (local.get $s)))`
+    /** Hands out `bytes`, each only when it has been asked for `blocked` times before. */
+    const input = (memory: () => WebAssembly.Memory, bytes: readonly number[], blocked: number): { readonly imports: WebAssembly.Imports; readonly asked: () => number } => {
+      let next = 0, refused = 0, awaited = 0, asked = 0
+      return { asked: () => asked, imports: {
+        wasi_snapshot_preview1: { sched_yield: () => 0, fd_read: (_fd: number, _iovs: number, _n: number, size: number) => {
+          asked++
+          if (refused < blocked) { refused++; return 6 }
+          refused = 0
+          const view = new DataView(memory().buffer), byte = bytes[next++]
+          view.setUint32(size, byte === undefined ? 0 : 1, true)
+          if (byte !== undefined) view.setUint8(32, byte)
+          return 0
+        } },
+        chronolog_proc: { await_input: () => { if (awaited < blocked) { awaited++; return 0 } awaited = 0; return 3 } },
+      } }
+    }
+    const WAITING = { ...OPTIONS, allowProcImports: true, memoryMaxBytes: 1 << 16 }
+
+    it.each([['called', '(call $read (i32.const 0) (i32.const 8) (i32.const 1) (i32.const 16))'], ['called through the table', '(call_indirect (type $read) (i32.const 0) (i32.const 8) (i32.const 1) (i32.const 16) (i32.const 0))']])('stops and asks again: %s', (_, call) => {
+      const bytes = assemble(READS(call)), text = [3, 1, 4, 1, 5]
+      let memory!: WebAssembly.Memory
+      const direct = input(() => memory, text, 0), e = new WebAssembly.Instance(new WebAssembly.Module(instrumentWasmModule(bytes, WAITING).bytes), direct.imports).exports as Record<string, WebAssembly.ExportValue>
+      memory = e['memory'] as WebAssembly.Memory
+      const fuel = e[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
+      fuel.value = 10_000n
+      const value = (e['run'] as (x: bigint) => bigint)(7n), used = 10_000n - (fuel.value as bigint)
+      // By hand: s = 7s + byte + 3
+      expect(value).toBe(text.reduce((s, b) => 7n * s + BigInt(b) + 3n, 0n))
+      for (const pages of [undefined, 'checked', 'proved'] as const) {
+        const program = compilePausing(bytes, pages === undefined ? WAITING : { ...WAITING, pages })
+        const host = input(() => memory, text, 1), runner: PausingRunner = new PausingRunner(program, { ...host.imports, wasi_snapshot_preview1: { ...host.imports['wasi_snapshot_preview1'], fd_read: (...a: number[]) => runner.host(() => (host.imports['wasi_snapshot_preview1']!['fd_read'] as (...a: number[]) => number)(...a)) } }, () => true)
+        const take = (exports: Record<string, WebAssembly.ExportValue>): void => { memory = exports['memory'] as WebAssembly.Memory }
+        let outcome = runner.start('run', [7n], 10_000n, -1n, take), stops = 0
+        for (; outcome.status === 'stopped'; stops++) outcome = runner.resume(outcome.state, -1n, take)
+        expect(outcome).toMatchObject({ status: 'returned', value })
+        expect(10_000n - ((outcome.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global).value as bigint)).toBe(used)
+        // Six reads, of which five bring something: a yield and a wait for input follow
+        expect(stops).toBe(6 + 5 + 5)
+        expect(host.asked()).toBe(12)
+      }
+    })
+
+    it('hands on the refusal when it goes on and there is still nothing', () => {
+      const bytes = assemble(READS('(call $read (i32.const 0) (i32.const 8) (i32.const 1) (i32.const 16))'))
+      let memory!: WebAssembly.Memory
+      const host = input(() => memory, [3], 2), runner = new PausingRunner(compilePausing(bytes, WAITING), host.imports, () => true)
+      const stopped = runner.start('run', [7n], 10_000n, -1n, e => { memory = e['memory'] as WebAssembly.Memory })
+      if (stopped.status !== 'stopped') throw new Error(stopped.status)
+      expect(runner.resume(stopped.state, -1n, e => { memory = e['memory'] as WebAssembly.Memory })).toMatchObject({ status: 'returned', value: 1_000_000n })
+      expect(host.asked()).toBe(2)
+    })
+  })
+
+  describe('signals', () => {
+    // The handler takes a while and writes down which signal came, and at which round of the loop
+    const HANDLED = `(module (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32))) (memory (export "memory") 1 1) (global $at (mut i32) (i32.const 0)) (global $round (mut i32) (i32.const 0))
+      (func (export "raise") (param $n i32) (result i32) (local $i i32)
+        (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 20))))
+        (i32.store (global.get $at) (i32.add (i32.mul (global.get $round) (i32.const 100)) (local.get $n))) (global.set $at (i32.add (global.get $at) (i32.const 4))) (i32.const 0))
+      (func (export "run") (param $rounds i32) (result i32) (local $s i32)
+        (loop $l (global.set $round (i32.add (global.get $round) (i32.const 1))) (local.set $s (i32.add (i32.mul (local.get $s) (i32.const 3)) (global.get $round))) (br_if $l (i32.lt_u (global.get $round) (local.get $rounds)))) (local.get $s))
+      (func (export "wait") (result i32) (call $read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))))`
+    const bytes = assemble(HANDLED), program = compilePausing(bytes, OPTIONS), blocked = { wasi_snapshot_preview1: { fd_read: () => 6 } }
+    const log = (outcome: PausingOutcome & { readonly exports: Record<string, WebAssembly.ExportValue> }): number[] => {
+      const words = new Uint32Array((outcome.exports['memory'] as WebAssembly.Memory).buffer, 0, 8)
+      return [...words.subarray(0, words.indexOf(0))]
+    }
+
+    it('are raised where the program goes on after a stop, also when the handler is stopped itself', () => {
+      const plain = new PausingRunner(program, blocked).start('run', [9], 100_000n)
+      expect(plain).toMatchObject({ status: 'returned', value: Array.from({ length: 9 }, (_, i) => i + 1).reduce((s, i) => 3 * s + i, 0) })
+      for (const inHandler of [false, true]) {
+        const signals: number[] = []
+        let polls = 0
+        const runner = new PausingRunner(program, blocked, () => inHandler || polls++ === 4, signals)
+        let outcome = runner.start('run', [9], 100_000n, 100_000n), stops = 0
+        for (; outcome.status === 'stopped'; stops++) {
+          if (stops === (inHandler ? 4 : 0)) signals.push(2, 15)
+          outcome = runner.resume(outcome.state, 100_000n)
+        }
+        // At the head of the fifth round, which has not begun. A signal still queued when a handler is stopped interrupts the handler
+        expect(outcome).toMatchObject({ status: 'returned', value: plain.status === 'returned' ? plain.value : null })
+        expect(log(outcome)).toEqual(inHandler ? [415, 402] : [402, 415])
+        // Nine rounds, and twenty in each of two handlers
+        expect(stops).toBe(inHandler ? 9 + 2 * 20 : 1)
+      }
+    })
+
+    it('end a wait, whether they came before or during it', () => {
+      const before = new PausingRunner(program, blocked, () => true, [2]).start('wait', [], 10_000n)
+      expect(before).toMatchObject({ status: 'returned', value: 27 })
+      expect(log(before)).toEqual([2])
+      const signals: number[] = [], runner = new PausingRunner(program, blocked, () => true, signals), stopped = runner.start('wait', [], 10_000n)
+      if (stopped.status !== 'stopped') throw new Error(stopped.status)
+      // It raises them by itself there: nothing is put on top, and frames with something on top are none of its own
+      expect(program.withSignals(stopped.state.frames)).toBe(stopped.state.frames)
+      const between = new PausingRunner(program, blocked, () => true).start('run', [9], 10_000n, 10_000n)
+      if (between.status !== 'stopped') throw new Error(between.status)
+      const top = program.withSignals(between.state.frames).subarray(0, 8)
+      expect(program.unpackFrames(program.withSignals(between.state.frames), 'run')).not.toBeNull()
+      expect(program.unpackFrames(new Uint8Array([...top, ...stopped.state.frames]), 'wait')).toBeNull()
+      expect(program.unpackFrames(new Uint8Array([...top, ...top, ...between.state.frames]), 'run')).toBeNull()
+      signals.push(15)
+      const after = runner.resume(stopped.state)
+      expect(after).toMatchObject({ status: 'returned', value: 27 })
+      expect(log(after)).toEqual([15])
+    })
+
+    it('are left to a program that does not export how to raise them', () => {
+      const other = compilePausing(assemble(HANDLED.replace('"raise"', '"other"')), OPTIONS), stopped = new PausingRunner(other, blocked, () => true).start('run', [9], 10_000n, 10_000n)
+      if (stopped.status !== 'stopped') throw new Error(stopped.status)
+      expect(other.withSignals(stopped.state.frames)).toBe(stopped.state.frames)
+      expect([program.entries.has('raise'), other.entries.has('other')]).toEqual([false, true])
+    })
+  })
+
   it('refuses frames that are none of its own', () => {
     for (let seed = 0, seen = 0; seen < 5; seed++) {
       const { bytes, entry, args } = randomModule(seed), program = compilePausing(bytes, OPTIONS)
       let polls = 0
-      const runner = new PausingRunner(program, new Host().imports, () => polls++ >= 4)
-      const outcome = runner.start(entry, args, MOST, MOST)
+      const host = new Host(), runner = new PausingRunner(program, host.imports, () => polls++ >= 4)
+      let outcome = runner.start(entry, args, MOST, MOST)
       if (outcome.status !== 'stopped') continue
       seen++
       const { state } = outcome, { frames } = state
@@ -80,7 +209,8 @@ describe('the pausing pass', () => {
         'no such function': changed(4, 1000), 'no such place': changed(8, 100_000), 'a frame too many': new Uint8Array([...words, ...frames]),
         'cut off': frames.slice(4), 'nothing': new Uint8Array(0), 'of another function': changed(4, (new DataView(frames.buffer).getUint32(frames.length - 4, true) + 1) % program.functions),
       })) expect(() => runner.resume({ ...state, frames: bad }, MOST), `program ${seed}: ${name}`).toThrow('PAUSING_FRAMES_INVALID')
-      expect(runner.resume(state, MOST).status).toBe('stopped')
+      while (outcome.status === 'stopped') outcome = runner.resume(outcome.state, MOST)
+      expect(ofRun(outcome, MOST, host), `program ${seed}, with its own`).toEqual(reference(bytes, entry, args, MOST))
     }
   })
 

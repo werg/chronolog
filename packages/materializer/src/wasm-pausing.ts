@@ -36,6 +36,8 @@ export const PAUSE_MISS = own('miss')
 /** What a program made to prove its checks calls with the address and size of each access that it does not check: all of it has to be there. */
 export const PAUSE_STALE = own('stale')
 const PAUSE_RANGE = own('range')
+/** The next signal that is queued for the program, or 0: what a program asks that takes its signals through its `raise`. */
+export const PAUSE_SIGNAL = own('signal')
 /** Read and set a floating-point global as its bits: a number of the host's need not keep those of a NaN. */
 export const pauseGlobalBits = (index: number): { readonly get: string; readonly set: string } => ({ get: own(`global_${index}_bits`), set: own(`global_${index}_set_bits`) })
 /** The table of functions in the form that begins at a frame, by their number: resume modules fill it. */
@@ -71,6 +73,11 @@ export interface PausingProgram {
   /** The globals to keep at a stop, by their index; the counters are the last. */
   readonly globals: readonly { readonly index: number; readonly type: NumericType }[]
   readonly functions: number
+  /**
+   * The frames with one more on top, in which the program raises its queued signals before it goes on: when it exports
+   * `raise` and is at a stop between two instructions. Where it waits it does so by itself. Else the frames as they are.
+   */
+  withSignals(frames: Uint8Array): Uint8Array
   /**
    * The module with these functions (by their number among the defined ones), or all, in the form that begins at a
    * frame. A stopped program goes on once every function with a frame is in the table, from one module or from many.
@@ -153,6 +160,70 @@ interface Source {
   readonly elements: readonly { readonly offset: Uint8Array; readonly functions: readonly (number | null)[] }[]
   readonly bodies: readonly Uint8Array[]
   readonly data: Uint8Array | null
+}
+
+/** Imports where a program may wait, and the answer that says it would have to. */
+const WAITS: ReadonlyMap<string, 'again' | 'zero' | 'always'> = new Map([
+  ['wasi_snapshot_preview1.fd_read', 'again'], ['wasi_snapshot_preview1.fd_write', 'again'], ['wasi_snapshot_preview1.poll_oneoff', 'again'],
+  ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'again'], ['chronolog_proc.await_input', 'zero'],
+])
+const EAGAIN = 6, EINTR = 27
+const RAISE = 'raise'
+
+/**
+ * The source with a few functions of ours after its own. They are bodies like any other, so they stop and go on the same
+ * way, but nothing is charged for them and they take no depth.
+ */
+interface Extended extends Source {
+  /** How many of the bodies are the program's. */
+  readonly defined: number
+  /** The function that is called in place of an import where the program may wait. */
+  readonly waits: ReadonlyMap<number, number>
+  /** Called by our functions only, and no functions: a stop, and `PAUSE_SIGNAL`. */
+  readonly stop: number
+  readonly signal: number
+  /** The number of the function that lies on top of a stopped one to raise the signals, or -1. */
+  readonly interrupt: number
+}
+
+function extend(source: Source): Extended {
+  const imported = source.imports.length, defined = source.bodies.length
+  const types = [...source.types], functions = [...source.functions], bodies = [...source.bodies], waits = new Map<number, number>()
+  const ofType = (params: readonly NumericType[], results: readonly NumericType[]): number => types.push({ params, results }) - 1
+  const exported = source.exports.find(e => e.kind === 0 && e.name === RAISE), type = exported === undefined ? undefined : types[functions[exported.index]!]!
+  const raise = exported !== undefined && exported.index >= imported && type!.params.join() === String(I32) && type!.results.join() === String(I32) ? exported.index : -1
+  const waiting = source.imports.flatMap((i, index) => {
+    const kind = WAITS.get(`${i.module}.${i.name}`)
+    return kind === undefined || types[i.type]!.results.join() !== String(I32) ? [] : [{ index, type: i.type, kind }]
+  })
+  const total = imported + defined + (raise < 0 ? 0 : 2) + waiting.length, stop = total, signal = total + 1
+  const add = (type: number, body: ByteWriter): number => { functions.push(type); return bodies.push(body.end().view()) - 1 }
+  let interrupt = -1, raiseAll = -1
+  if (raise >= 0) {
+    // Raises each queued signal; whether there was one
+    raiseAll = imported + add(ofType([], [I32]), new ByteWriter().u32(1).u32(2).op(I32).op(0x03, 0x40).call(signal).tee(0).op(0x04, 0x40).get(0).call(raise).op(0x1a).i32(1).set(1).op(0x0c).u32(1).end().end().get(1))
+    interrupt = add(ofType([], [I32]), new ByteWriter().u32(0).call(stop).call(raiseAll))
+  }
+  // A program that asks for its signals itself is not interrupted where it waits
+  const interrupted = raiseAll >= 0 && !source.imports.some(i => i.module === 'wasi_ext' && i.name === 'sig_next')
+  for (const { index, type, kind } of waiting) {
+    const n = types[type]!.params.length, w = new ByteWriter().u32(1).u32(1).op(I32)
+    const call = (): void => { for (let i = 0; i < n; i++) w.get(i); w.call(index).set(n) }
+    const ifBlocked = (then: () => void): void => { w.get(n); if (kind === 'zero') w.op(0x45); else w.i32(EAGAIN).op(0x46); w.op(0x04, 0x40); then(); w.end() }
+    /** A signal that is there ends the wait. */
+    const unlessInterrupted = (then?: () => void): void => {
+      if (kind !== 'again' || !interrupted) { then?.(); return }
+      w.call(raiseAll).op(0x04, 0x40).i32(EINTR).set(n)
+      if (then !== undefined) { w.op(0x05); then() }
+      w.end()
+    }
+    call()
+    if (kind === 'always') w.call(stop)
+    else ifBlocked(() => { unlessInterrupted(() => { w.call(stop); call(); if (kind === 'again' && interrupted) ifBlocked(() => { unlessInterrupted() }) }) })
+    waits.set(index, imported + add(type, w.get(n)))
+  }
+  functions.push(ofType([], []), ofType([], [I32]))
+  return { ...source, types, functions, bodies, exports: raise < 0 ? source.exports : source.exports.filter(e => e !== exported), defined, waits, stop, signal, interrupt }
 }
 
 const numeric = (type: number): NumericType => type === I32 || type === I64 || type === F32 || type === F64 ? type : reject('reference_or_vector_value')
@@ -309,6 +380,7 @@ interface Names {
   readonly stale: number
   readonly range: number
   readonly absent: number
+  readonly signal: number
 }
 
 interface FunctionPlan {
@@ -318,6 +390,8 @@ interface FunctionPlan {
   readonly weight: number
   /** Its number among the defined functions. */
   readonly number: number
+  /** The function that a call of this one stands for. */
+  readonly called: (index: number) => number
   readonly slices: { readonly entry: boolean; readonly loops: boolean }
   readonly layout: FrameLayout
 }
@@ -345,20 +419,26 @@ function layoutOf({ locals, sites }: BodyWalk): FrameLayout {
 }
 
 /** What one site needs of a function's frame, and the size of that with the two numbers. `callee`: the function of the source called there, its type when called through the table, or null at a stop. */
-interface SiteFrame { readonly values: readonly FrameValue[]; readonly size: number; readonly callee: { readonly direct: boolean; readonly index: number } | null }
+interface SiteFrame { readonly values: readonly FrameValue[]; readonly size: number; readonly callee: { readonly direct: boolean; readonly index: number } | null; readonly between: boolean }
 
-function siteFrame(layout: FrameLayout, site: StopSite, { ops, immediate }: BodyWalk): SiteFrame {
+/** What a site is: a call, a stop between two instructions (at a loop's head or the function's entry), or one where the program waits. */
+const kindOf = (source: Extended, { ops, immediate }: BodyWalk, site: StopSite): 'call' | 'between' | 'wait' => {
+  const op = ops[site.at]
+  return op === 0x11 || (op === 0x10 && immediate[site.at] !== source.stop) ? 'call' : op === 0x10 ? 'wait' : 'between'
+}
+
+function siteFrame(source: Extended, { layout, walk, called }: FunctionPlan, site: StopSite): SiteFrame {
   const live = new Set(site.live)
   const values = layout.values.filter(v => v.local >= 0 ? live.has(v.local) : site.operands[v.height] === v.type)
-  const op = ops[site.at]
-  return { values, size: values.reduce((n, v) => n + sizeOf(v.type), 8), callee: op === 0x10 || op === 0x11 ? { direct: op === 0x10, index: immediate[site.at]! } : null }
+  const kind = kindOf(source, walk, site), direct = walk.ops[site.at] === 0x10, index = walk.immediate[site.at]!
+  return { values, size: values.reduce((n, v) => n + sizeOf(v.type), 8), callee: kind === 'call' ? { direct, index: direct ? called(index) : index } : null, between: kind === 'between' }
 }
 
 const LOAD: Record<NumericType, number> = { [I32]: 0x28, [I64]: 0x29, [F32]: 0x2a, [F64]: 0x2b }
 const STORE: Record<NumericType, number> = { [I32]: 0x36, [I64]: 0x37, [F32]: 0x38, [F64]: 0x39 }
 
 /** Emits one function: its ordinary form, or the one that begins at a frame. */
-function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed: boolean): { readonly type: number; readonly locals: number; readonly code: ByteWriter } {
+function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resumed: boolean): { readonly type: number; readonly locals: number; readonly code: ByteWriter } {
   const { walk, body, type, slices } = plan
   const { ops, subs, start, immediate, dead, charge, canonical, kept, regions, elseOf } = walk, imported = source.imports.length
   const w = new ByteWriter(body.length * 2 + 64)
@@ -398,8 +478,10 @@ function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed:
   const outOfFuel = (): void => { w.get(fuel).i64(0).op(0x53, 0x04, 0x40, 0x00, 0x0b) }
   const stopHere = (number: number): void => {
     w.get(fuel).global(names.slice).op(0x57, 0x04, 0x40)
-    w.get(fuel).call(names.stop).tee(fuel).i64(0).op(0x53, 0x04, 0x40).i32(number).op(0x0c).u32(open - SAVE + 2).end().end()
+    askToStop(number, 1)
+    w.end()
   }
+  const askToStop = (number: number, blocks = 0): void => { w.get(fuel).call(names.stop).tee(fuel).i64(0).op(0x53, 0x04, 0x40).i32(number).op(0x0c).u32(open - SAVE + 1 + blocks).end() }
 
   // ---- pages
   /** Checks the page of access `i`, whose operands are on the stack, and leaves them there. */
@@ -530,21 +612,35 @@ function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed:
     // What it waits for: the call at its site goes on first
     const waits = new Map<string, StopSite[]>()
     for (const s of walk.sites) {
-      const key = ops[s.at] === 0x10 || ops[s.at] === 0x11 ? `${s.operands.length}|${s.results.join()}` : 'stop'
+      const kind = kindOf(source, walk, s), key = kind === 'call' ? `${s.operands.length}|${s.results.join()}` : kind
       const g = waits.get(key)
       if (g === undefined) waits.set(key, [s]); else g.push(s)
     }
     w.op(0x02, 0x40)
     bySite([...waits].map(([key, sites]) => ({ sites, value: { key, s: sites[0]! } })), ({ key, s }, blocks) => {
-      w.get(frame()).i32(PAUSE_FRAMES_BASE)
-      // The innermost frame is one at a stop and no other is. Until this is known the frame is not taken
-      w.op(key === 'stop' ? 0x47 : 0x46, 0x04, 0x40, 0x00, 0x0b).get(frame()).setGlobal(names.framesEnd)
-      if (key !== 'stop') {
-        const type = names.types.of([I32], s.results)
+      /** Goes on with the frame inside this one. Stopped again there, the frame of this one is written again. */
+      const goOnInside = (results: readonly NumericType[], more: number): void => {
+        const type = names.types.of([I32], results)
         w.get(depth).op(0x06, ...encodeS64(BigInt(type))).get(frame()).i32(4).op(0x6b, 0x28); memarg(0)
-        // Stopped again further in: the frame of this one is written again
-        w.op(0x11).u32(type).u32(names.resumeTable).op(0x07).u32(names.tag).get(site()).op(0x0c).u32(blocks + 2 + open - SAVE).end()
-        for (let i = s.results.length - 1; i >= 0; i--) w.set(slot(s.operands.length + i, s.results[i]!))
+        w.op(0x11).u32(type).u32(names.resumeTable).op(0x07).u32(names.tag).get(site()).op(0x0c).u32(blocks + 2 + more + open - SAVE).end()
+      }
+      const isInnermost = (): void => { w.get(frame()).i32(PAUSE_FRAMES_BASE).op(0x46) }
+      if (key === 'between' && source.interrupt >= 0) {
+        // Signals to raise may lie on top
+        w.get(frame()).setGlobal(names.framesEnd)
+        isInnermost()
+        w.op(0x45, 0x04, 0x40)
+        goOnInside([I32], 1)
+        w.op(0x1a, 0x0b)
+      } else {
+        // The innermost frame is one at a stop and no other is. Until this is known the frame is not taken
+        isInnermost()
+        if (key === 'between' || key === 'wait') w.op(0x45)
+        w.op(0x04, 0x40, 0x00, 0x0b).get(frame()).setGlobal(names.framesEnd)
+        if (key !== 'between' && key !== 'wait') {
+          goOnInside(s.results, 0)
+          for (let i = s.results.length - 1; i >= 0; i--) w.set(slot(s.operands.length + i, s.results[i]!))
+        }
       }
       w.op(0x0c).u32(blocks)
     })
@@ -623,9 +719,14 @@ function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed:
     if (op >= 0x20 && op <= 0x22) w.op(op).u32(local(immediate[i]!))
     else if (op === 0x23 || op === 0x24) w.op(op).u32(names.global(immediate[i]!))
     else if (op === 0x10 || op === 0x11) {
-      const index = immediate[i]!
+      const index = op === 0x10 ? plan.called(immediate[i]!) : immediate[i]!
       settle()
       const s = siteAt.get(i)
+      if (op === 0x10 && index === source.stop) {
+        askToStop(s!.number)
+        if (resumed) arriveAt(s!)
+        continue
+      }
       /** A call that may stop has a handler of its own, which costs nothing until then: a local with the number would cost a register. */
       const calling = (type: FunctionType, call: () => void): void => {
         if (s === undefined) { call(); return }
@@ -633,9 +734,9 @@ function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed:
         call()
         w.op(0x07).u32(names.tag).i32(s.number).op(0x0c).u32(open - SAVE + 1).end()
       }
-      if (op === 0x10 && index < imported) {
+      if (op === 0x10 && (index < imported || index === source.signal)) {
         outOfFuel()
-        w.get(depth).setGlobal(names.depth).call(names.fn(index))
+        w.get(depth).setGlobal(names.depth).call(index === source.signal ? names.signal : names.fn(index))
       } else if (op === 0x10) {
         w.get(depth)
         calling(source.types[source.functions[index]!]!, () => { w.call(names.fn(index)) })
@@ -728,11 +829,12 @@ function resumesWithin({ walk, layout }: FunctionPlan, ordinary: { readonly loca
 }
 
 /** Which functions may stop: those that loop, call through the table, recurse or are long, and those that call one. */
-function findStops(source: Source, summaries: readonly BodySummary[]): (index: number) => boolean {
+function findStops(source: Extended, summaries: readonly BodySummary[]): (index: number) => boolean {
   const imported = source.imports.length
   const lengths = new Float64Array(summaries.length).fill(-1)
   const lengthOf = (fn: number): number => {
-    if (fn < imported) return 0
+    if (fn < imported) return source.waits.has(fn) ? Infinity : 0
+    if (fn >= imported + source.defined) return Infinity
     const known = lengths[fn - imported]!
     if (known >= 0) return known
     const { loops, indirect, calls, instructions } = summaries[fn - imported]!
@@ -747,7 +849,7 @@ function findStops(source: Source, summaries: readonly BodySummary[]): (index: n
 
 export function compilePausing(bytes: Uint8Array, options: PausingOptions): PausingProgram {
   const canonical = instrumentWasmModule(bytes, options)
-  const source = readSource(bytes, Math.floor(options.memoryMaxBytes / 65_536))
+  const source = extend(readSource(bytes, Math.floor(options.memoryMaxBytes / 65_536)))
   const imported = source.imports.length
   const summaries = source.bodies.map(summarizeBody)
   const stops = findStops(source, summaries)
@@ -755,19 +857,27 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
   const { pages } = options
   if (pages !== undefined && source.memory === null) reject('pages_without_memory')
   const planOf = (number: number, form: PageKnowledge = 'ordinary'): FunctionPlan => {
-    const type = source.types[source.functions[imported + number]!]!, body = source.bodies[number]!, { loops, indirect, calls } = summaries[number]!
-    const pauses = stops(imported + number)
-    const slices = { loops: loops && pauses, entry: pauses && (!loops || indirect || calls.some(stops)) }
-    const walk = walkBody(walkModule, type, body, callee => callee === null || stops(callee), slices, pages === undefined ? null : { form, prove: pages === 'proved' })
-    return { type, body, walk, number, slices, layout: layoutOf(walk), weight: 1 + Math.floor((walk.locals.length + 3) / WASM_LOCALS_PER_DEPTH_UNIT) }
+    const type = source.types[source.functions[imported + number]!]!, body = source.bodies[number]!, checks = pages === undefined ? null : { form, prove: pages === 'proved' }
+    if (number >= source.defined) {
+      const slices = { loops: false, entry: false }
+      const walk = walkBody(walkModule, type, body, callee => callee === source.stop || (callee !== null && callee >= imported && callee !== source.signal && stops(callee)), slices, checks)
+      return { type, body, walk: { ...walk, entryCharge: 0, charge: walk.charge.map(() => 0) }, number, called: index => index, slices, layout: layoutOf(walk), weight: 0 }
+    }
+    const { loops, indirect, calls } = summaries[number]!, pauses = stops(imported + number)
+    // A function that only waits does not run long
+    const slices = { loops: loops && pauses, entry: pauses && (indirect || calls.some(c => c >= imported && stops(c)) || (!loops && !calls.some(c => source.waits.has(c)))) }
+    const walk = walkBody(walkModule, type, body, callee => callee === null || stops(callee), slices, checks)
+    return { type, body, walk, number, called: index => source.waits.get(index) ?? index, slices, layout: layoutOf(walk), weight: 1 + Math.floor((walk.locals.length + 3) / WASM_LOCALS_PER_DEPTH_UNIT) }
   }
+  /** The functions a planned one calls, but for what only our own do. */
+  const callsOf = ({ number, called }: FunctionPlan): number[] => summaries[number]!.calls.map(called).filter(c => c < source.stop)
   const ownGlobals = source.globals.length
   const globals = [...source.globals.map(({ type, mutable }) => ({ type, mutable })),
     { type: I64, mutable: true }, { type: I32, mutable: true }, { type: I32, mutable: true }] as const
   const [fuel, depth, grow, slice, framesEnd] = [0, 1, 2, 3, 4].map(i => ownGlobals + i) as [number, number, number, number, number]
   const frames = source.memory === null ? 0 : 1, absent = frames + 1
   /** Functions of ours that the program imports from the host. */
-  const asked = ['poll', ...(pages === undefined ? [] : ['miss', 'stale'])]
+  const asked = ['poll', ...(pages === undefined ? [] : ['miss', 'stale']), ...(source.interrupt < 0 ? [] : ['signal'])], signalled = source.interrupt < 0 ? [] : [PAUSE_SIGNAL]
   const maxPages = source.memory?.max ?? 0
   const deepOf = (types: Types) => (type: FunctionType): number => types.of([...type.params, I32], type.results)
 
@@ -787,13 +897,13 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     const shift = imported + asked.length
     const fn = (index: number): number => index < imported ? index : index + asked.length
     const stop = shift + source.bodies.length
-    const names: Names = { types, fn, global: index => index, deep, stop, tag: 0, fuel, depth, grow, slice, framesEnd, maxPages, frames, resumeTable: 0, miss: imported + 1, stale: imported + 2, range: stop + 1, absent }
+    const names: Names = { types, fn, global: index => index, deep, stop, tag: 0, fuel, depth, grow, slice, framesEnd, maxPages, frames, resumeTable: 0, miss: imported + 1, stale: imported + 2, range: stop + 1, absent, signal: imported + asked.indexOf('signal') }
     const functionTypes: number[] = [], code: ByteWriter[] = []
     const add = (type: number, body: ByteWriter): number => { functionTypes.push(type); code.push(body); return shift + functionTypes.length - 1 }
     const callees = new Set<number>()
     for (let i = 0; i < source.bodies.length; i++) {
       const plan = planOf(i)
-      if (plan.walk.sites.length > 0) for (const c of summaries[i]!.calls) if (c >= imported) callees.add(c)
+      if (plan.walk.sites.length > 0) for (const c of callsOf(plan)) if (c >= imported) callees.add(c)
       const emitted = emitFunction(source, plan, names, false)
       if (plan.walk.sites.length > 0 && !resumesWithin(plan, emitted)) resumeModule([i])
       add(emitted.type, emitted.code)
@@ -817,6 +927,8 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     /** An imported function in the table takes the depth like any other, and tells the host. */
     const tabled = (index: number): number => {
       if (index >= imported) return fn(index)
+      const waits = source.waits.get(index)
+      if (waits !== undefined) return fn(waits)
       let wrapper = inTable.get(index)
       if (wrapper !== undefined) return wrapper
       const type = source.types[source.functions[index]!]!, w = new ByteWriter().u32(0)
@@ -853,7 +965,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     const out = new ByteWriter(bytes.length * 2)
     section(out, 2, vector([
       ...source.imports.map(i => (w: ByteWriter) => { w.name(i.module).name(i.name).op(0).u32(i.type) }),
-      ...asked.map((name, i) => (w: ByteWriter) => { w.name(PAUSE_MODULE).name(name).op(0).u32(i === 0 ? types.of([], [I32]) : types.of(i === 1 ? [I32] : [I32, I32], [])) }),
+      ...asked.map(name => (w: ByteWriter) => { w.name(PAUSE_MODULE).name(name).op(0).u32(name === 'poll' || name === 'signal' ? types.of([], [I32]) : types.of(name === 'miss' ? [I32] : [I32, I32], [])) }),
     ]))
     section(out, 3, vector(functionTypes.map(t => (w: ByteWriter) => { w.u32(t) })))
     section(out, 4, vector([
@@ -881,7 +993,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
       ...(pages === undefined ? [] : [share(PAUSE_ABSENT, 2, absent), share(PAUSE_MISS, 0, names.miss), share(PAUSE_STALE, 0, names.stale), share(PAUSE_RANGE, 0, names.range)]),
       ...(source.table === null ? [] : [share(PAUSE_TABLE, 1, 0)]), share(PAUSE_CALLEES, 1, guestTables), share(PAUSE_RESUMED, 1, guestTables + 1),
       ...[...ways].map(([name, index]) => share(name, 0, index)),
-      share(PAUSE_STOP, 0, names.stop), share(PAUSE_TAG, 4, 0),
+      share(PAUSE_STOP, 0, names.stop), share(PAUSE_TAG, 4, 0), ...signalled.map(name => share(name, 0, names.signal)),
     ]))
     section(out, 9, vector([
       ...elementLists.map(e => (w: ByteWriter) => {
@@ -906,9 +1018,9 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
   const resumeModule = (wanted: Iterable<number> = source.bodies.keys()): PausingResumeModule => {
     const plans = [...new Set(wanted)].sort((a, b) => a - b).map(n => planOf(n, 'resumed')).filter(p => p.walk.sites.length > 0)
     // Only what these functions use is imported: a program may have thousands of globals
-    const called = [...new Set(plans.flatMap(p => summaries[p.number]!.calls))].sort((a, b) => a - b)
+    const called = [...new Set(plans.flatMap(callsOf))].sort((a, b) => a - b)
     const hosts = called.filter(c => c < imported), callees = called.filter(c => c >= imported)
-    const ours = [PAUSE_STOP, ...(pages === undefined ? [] : [PAUSE_MISS, PAUSE_STALE, PAUSE_RANGE])], first = called.length + ours.length, stop = hosts.length
+    const ours = [PAUSE_STOP, ...(pages === undefined ? [] : [PAUSE_MISS, PAUSE_STALE, PAUSE_RANGE]), ...signalled], first = called.length + ours.length, stop = hosts.length
     const functionIndex = new Map(called.map((c, i) => [c, i < stop ? i : i + ours.length]))
     const used = new Set<number>()
     for (const { walk } of plans) for (let i = 0; i < walk.count; i++) if (walk.ops[i] === 0x23 || walk.ops[i] === 0x24) used.add(walk.immediate[i]!)
@@ -916,7 +1028,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     const types = new Types(source.types), deep = deepOf(types), nothing = types.of([], [])
     const resumeTable = source.table === null ? 0 : 1
     const names: Names = {
-      types, deep, fn: index => functionIndex.get(index)!, global: index => globalIndex.get(index)!, stop, tag: 0, miss: stop + 1, stale: stop + 2, range: stop + 3, absent,
+      types, deep, fn: index => functionIndex.get(index)!, global: index => globalIndex.get(index)!, stop, tag: 0, miss: stop + 1, stale: stop + 2, range: stop + 3, absent, signal: stop + ours.indexOf(PAUSE_SIGNAL),
       fuel: n, depth: n + 1, grow: n + 2, slice: n + 3, framesEnd: n + 4, maxPages, frames, resumeTable,
     }
     const emitted = plans.map(p => emitFunction(source, p, names, true))
@@ -925,7 +1037,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     const out = new ByteWriter()
     section(out, 2, vector([
       ...hosts.map(h => (w: ByteWriter) => { const { module, name, type } = source.imports[h]!; w.name(module).name(name).op(0).u32(type) }),
-      ...ours.map(name => importOwn(name, 0, w => { w.u32(name === PAUSE_STOP ? types.of([I64], [I64]) : types.of(name === PAUSE_MISS ? [I32] : [I32, I32], [])) })),
+      ...ours.map(name => importOwn(name, 0, w => { w.u32(name === PAUSE_STOP ? types.of([I64], [I64]) : name === PAUSE_SIGNAL ? types.of([], [I32]) : types.of(name === PAUSE_MISS ? [I32] : [I32, I32], [])) })),
       ...callees.map(c => (w: ByteWriter) => { w.name(PAUSE_FUNCTIONS).name(String(c)).op(0).u32(deep(source.types[source.functions[c]!]!)) }),
       ...(source.table === null ? [] : [importOwn(PAUSE_TABLE, 1, w => { const { min, max } = source.table!; w.op(0x70, max === null ? 0 : 1).u32(min); if (max !== null) w.u32(max) })]),
       importOwn(PAUSE_RESUMED, 1, w => { w.op(0x70, 1).u32(source.bodies.length).u32(source.bodies.length) }),
@@ -947,8 +1059,8 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
   const framesOf = (number: number): { readonly layout: FrameLayout; readonly sites: ReadonlyMap<number, SiteFrame> } => {
     let of = known.get(number)
     if (of === undefined) {
-      const { layout, walk } = planOf(number)
-      known.set(number, of = { layout, sites: new Map(walk.sites.map(s => [s.number, siteFrame(layout, s, walk)])) })
+      const plan = planOf(number)
+      known.set(number, of = { layout: plan.layout, sites: new Map(plan.walk.sites.map(s => [s.number, siteFrame(source, plan, s)])) })
     }
     return of
   }
@@ -971,14 +1083,15 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     const view = new DataView(frames.buffer, frames.byteOffset, frames.length), functions = new Set<number>()
     const list: { readonly layout: FrameLayout; readonly values: readonly FrameValue[]; readonly start: number; readonly size: number }[] = []
     /** What the frame outside this one waits for. */
+    let between = false
     let callee: SiteFrame['callee'] = { direct: true, index: source.exports.find(e => e.kind === 0 && e.name === entry)?.index ?? -1 }
     for (let end = frames.length; end > 0;) {
-      if (end < 8 || callee === null) return null
+      if (end < 8) return null
       const number = view.getUint32(end - 4, true)
-      if (number >= source.bodies.length || !(callee.direct ? callee.index === imported + number : sameType(callee.index, source.functions[imported + number]!))) return null
+      if (callee === null ? !between || number !== source.interrupt : number >= source.bodies.length || !(callee.direct ? callee.index === imported + number : sameType(callee.index, source.functions[imported + number]!))) return null
       const { layout, sites } = framesOf(number), found = sites.get(view.getUint32(end - 8, true))
       if (found === undefined || found.size > end) return null
-      callee = found.callee
+      ;({ callee, between } = found)
       functions.add(number)
       list.push({ layout, values: found.values, start: end - found.size, size: found.size })
       end -= found.size
@@ -995,7 +1108,24 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     }
     return { bytes, functions }
   }
-  return { bytes: makeProgram(), canonical: canonical.bytes, entries, globals: globals.flatMap(({ type, mutable }, index) => mutable ? [{ index, type }] : []), functions: source.bodies.length, resumeModule, packFrames, unpackFrames }
+  const withSignals = (frames: Uint8Array): Uint8Array => {
+    if (source.interrupt < 0) return frames
+    const view = new DataView(frames.buffer, frames.byteOffset, frames.length)
+    // The innermost frame comes first and its two numbers last, so it is found from the outside
+    let between = false
+    for (let end = frames.length; end > 0;) {
+      const found = framesOf(view.getUint32(end - 4, true)).sites.get(view.getUint32(end - 8, true))!
+      between = found.between
+      end -= found.size
+    }
+    if (!between) return frames
+    const stop = [...framesOf(source.interrupt).sites].find(([, s]) => s.callee === null)!, out = new Uint8Array(frames.length + 8), top = new DataView(out.buffer)
+    top.setUint32(0, stop[0], true)
+    top.setUint32(4, source.interrupt, true)
+    out.set(frames, 8)
+    return out
+  }
+  return { bytes: makeProgram(), canonical: canonical.bytes, entries, globals: globals.flatMap(({ type, mutable }, index) => mutable ? [{ index, type }] : []), functions: source.bodies.length, resumeModule, packFrames, unpackFrames, withSignals }
 }
 
 function runsOf(sorted: readonly number[]): [first: number, count: number][] {

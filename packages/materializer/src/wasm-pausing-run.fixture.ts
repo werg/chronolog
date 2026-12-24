@@ -83,7 +83,8 @@ export class PausingRunner {
   readonly #resume = new Map<number, { readonly module: WebAssembly.Module; readonly callees: readonly number[] }>()
   /** Whether the program was told to stop in this run. */
   #stopping = false
-  constructor(readonly program: PausingProgram, readonly imports: WebAssembly.Imports = {}, readonly stopNow: () => boolean = () => false) {
+  /** `signals`: those queued for the program, which takes them where it waits and where it goes on after a stop. */
+  constructor(readonly program: PausingProgram, readonly imports: WebAssembly.Imports = {}, readonly stopNow: () => boolean = () => false, readonly signals: number[] = []) {
     this.#module = new WebAssembly.Module(program.bytes)
   }
 
@@ -91,7 +92,7 @@ export class PausingRunner {
     return new WebAssembly.Instance(this.#module, { ...this.imports, [PAUSE_MODULE]: { poll: () => {
       this.#stopping = this.stopNow()
       return this.#stopping ? 1 : 0
-    }, miss: (address: number) => { this.#pages!.miss(address) }, stale: (address: number, size: number) => { this.#pages!.prove(address >>> 0, size >>> 0) } } }).exports
+    }, signal: () => this.signals.shift() ?? 0, miss: (address: number) => { this.#pages!.miss(address) }, stale: (address: number, size: number) => { this.#pages!.prove(address >>> 0, size >>> 0) } } }).exports
   }
 
   /** `slice`: the program asks `stopNow` at its stops once no more fuel than this is left. */
@@ -106,7 +107,7 @@ export class PausingRunner {
 
   /** `prepare`: as for `start`, once the state is in its place. */
   resume(state: PausedState, slice = -1n, prepare?: (exports: Record<string, WebAssembly.ExportValue>) => void): PausingOutcome & { readonly exports: Record<string, WebAssembly.ExportValue> } {
-    const unpacked = this.program.unpackFrames(state.frames, state.entry)
+    const unpacked = this.program.unpackFrames(this.signals.length > 0 ? this.program.withSignals(state.frames) : state.frames, state.entry)
     if (unpacked === null) throw new Error('PAUSING_FRAMES_INVALID')
     const e = this.#instance()
     const { bytes: frames, functions } = unpacked

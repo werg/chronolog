@@ -19,14 +19,40 @@ only what the one before left, so the program pays for all of them everywhere:
 | CPython: JSON, `re`, sorting, `fib(27)` | | 1,430 | 3,330–3,560 (without page checks) | 2,220–2,330 | 1,440–1,510 |
 
 Emitted code, from `npx tsx bench/pausing/pass.ts`; ranges are the best of several runs each, on a machine that did other
-work. In the loop with a call through the table the pass is slower than metering alone, and it is not known why.
+work. In the loop with a call through the table the pass is slower than metering alone. It is not the handler and not the
+depth check (without either it takes as long); the cause is not known.
 
-| | source | metered | today | the pass | without page checks | all resumed forms |
+CPython again, all three forms on one rented machine that was busy with other jobs, so only the relations count:
+
+| | metered | Asyncify, `io+fuel` | the pass |
+|---|---|---|---|
+| to make it | 0.6 s | 698 s | 3 s |
+| size (KiB) | 13,164 | 22,793 | 14,604 |
+| to run, without page checks (ms) | 2,443–2,864 | 5,272–5,836 | 2,618–3,071 |
+| the same with page checks | | Binaryen fails | 5,052–5,292 |
+| stopped 217 times, each time a fresh instance (s) | | 34.1, with a checkpoint each time | 17.5, with a copy of the memory |
+| stopped 217 times in its instance (s) | | | 4.0 |
+| largest frames of a stop (bytes) | | 3,949 | 1,628 |
+
+Output, memory and fuel (21,714,781,674) are the same in all of them. With page checks Binaryen 123 ends with an
+exception after 21 s.
+
+Sizes in KiB (`pass.ts file.wasm`), and the largest function of each form:
+
+| | source | metered | Asyncify | the pass | with page checks | all second forms, with page checks |
 |---|---|---|---|---|---|---|
-| CPython (MB) | 9.5 | 13.5 | 21.6 (without page checks) | 17.0 | 15.0 | 18.4 |
-| SQLite (MB) | 1.5 | 2.2 | | 3.1 | 2.4 | 4.3 |
+| SQLite | 1,925 | 2,917 | 5,383 | 3,361 | 4,196 | 6,015 |
+| bison | 641 | 892 | | 1,022 | 1,253 | 1,561 |
+| CPython | 9,245 | 13,164 | 22,793 | 14,604 | 16,625 | 17,985 |
+| Biome | 5,885 | 8,073 | | 9,729 | 11,270 | 15,558 |
+| Ruff | 8,867 | 11,966 | | 14,176 | 16,348 | 20,281 |
+| Typst | 20,364 | 26,903 | | 30,770 | 35,047 | 40,503 |
+| LLVM | 72,722 | 100,931 | | 125,095 | 149,235 | 222,883 |
+| its largest function | 311 | 412 | | 480 | 623 | 872 |
 
-The pass takes 1.4 s for CPython, metering included, and as long again for all its resumed forms.
+Asyncify took 414 s for SQLite and the pass 1.4 s. Asyncify with page checks was not done with SQLite after 18 minutes.
+Not measured with Asyncify: bison, Biome, Ruff, Typst, LLVM. The first four and LLVM's 140,000 functions load in every
+form of the pass, which takes 23 to 46 s for LLVM on that machine.
 
 ## What stays as it is
 
@@ -116,6 +142,23 @@ the loop does not set.
 
 Of the checks of CPython 57 in 100 are left out, of SQLite's 60. What remains costs CPython half as much time again.
 
+### 6. Waits and signals are functions
+
+The pass adds a few functions to the program, written as ordinary bodies. They go through the same walk, stop and go on like
+all others, but nothing is charged for them and they take no depth.
+
+- In place of each import where the program may wait (`fd_read`, `fd_write`, `poll_oneoff`, `waitpid`, `await_input`,
+  `sched_yield`) it calls a function that asks the host, stops if the answer is that it would have to wait, and
+  then asks once more. This holds for calls through the table too.
+- A program that exports `raise` takes its signals through it. Where it waits, a signal that is there ends the wait with
+  `EINTR`. For a stop between two instructions the host puts one more frame on top (`withSignals`), of a function that
+  raises all queued signals, and the program goes on below it when that is done. So a signal costs a program nothing until
+  it comes.
+
+The program then stops at waits also when a slice's fuel is not what the host is after. There is one form for `io` and
+`io+fuel`: under `io` the slice's mark stays at -1. Different from today: a program that asks the host at a stop and is told to go on
+does not look for signals there.
+
 ## A frame
 
 `live values…, site, function` for each call under way, innermost first. Live means: read later on some way
@@ -150,41 +193,44 @@ It is plain TypeScript without Binaryen, whose 10 MB no longer have to load wher
    instance, and have to end as the canonical one. Frames have to be the same whatever was stopped before.
 4. Built. Page checks with what is known. In the tests every page is absent and garbage until the program asks for it, and
    a build that proves its checks tells the host of each access that it does not check.
-5. Deep calls, side modules, signals, waits and `fork`, which use the same frames: see "The switch".
+5. Built. Waits and signals, below. Not yet: deep calls, side modules and `fork`, which use the same frames: see "The switch".
 6. CPython, the C compiler and the libraries of the OS image under both, then Asyncify goes. CPython ran once by hand so
    far: all pages absent, stopped 44 times, with the memory, output and fuel of the canonical module.
 
 ## Tests
 
 `wasm-pausing.test.ts` compares the first few random programs. `npx tsx bench/pausing/search.ts first count` compares as
-many as wanted: at 20 fuel limits, stopped at the places they pass, with all pages absent, and frame by frame.
+many as wanted (in every second one the host's function may have to wait): at 20 fuel limits, stopped at the places they pass, with all pages absent, and frame by frame.
 
 ## The switch
 
 What has to be there before Asyncify can go:
 
-- **Waits.** A read or poll that would block has to be a stop: the call is made again after the resume. The site of an
-  import that may wait is a stop like that of a loop, with its operands in the frame.
 - **Deep calls.** Today a function whose chunk is full asks the host to run it on an empty stack
   ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md)). Here the same can be a stop on entry: the frames below move to
   the host's memory, the function begins with its arguments on an empty stack, and its caller goes on through its second
   form. The depths at which this happens and what it costs have to stay those of today.
 - **Side modules.** Their functions need numbers of their own in a frame, and calls between modules take the depth
   parameter along.
-- **Fork.** A fork is a stop whose frames are resumed twice.
-- **Signals, page misses, warm instances, checkpoints.** The host's half (`wasm-continuation-prototype.ts`) has to write and
+- **Fork and programs built for deep calls.** A fork is a stop whose frames are resumed twice. But what
+  `compileWasmFork` and `compileDeepCalls` write today is the program itself, which is then metered, hashed and proven. To
+  replace them changes the hashes of these programs, and the metered form and the proof guest need a way to save and
+  resume frames too. Not designed yet. `compileDeepCalls` is only called by a build script of the OS (QuickJS), so there
+  Binaryen could stay a build tool.
+- **Page misses, warm instances, checkpoints.** The host's half (`wasm-continuation-prototype.ts`) has to write and
   read these frames in place of Asyncify's memory. A warm instance can go on where it stopped, so a wait costs no
   snapshot. The format of a checkpoint and the transform's name change.
 - **The programs of the OS image** are built again, which then takes seconds, or not built ahead at all.
 
-What goes then: Binaryen in `wasm-continuation-compiler.ts`, `wasm-deep-calls.ts` and `wasm-fork-compiler.ts` (about 1,500
-lines), the stripped copies (`wasm-strip-residency.ts`), the patches in `tools/binaryen`, and Binaryen as a dependency of
-what runs. The tests use its text parser and can go on doing so.
+What goes with the first four: Binaryen in `wasm-continuation-compiler.ts`, the stripped copies
+(`wasm-strip-residency.ts`) and the patches in `tools/binaryen`. Binaryen is out of what the runtime loads once
+`wasm-fork-compiler.ts` is replaced too. The tests use its text parser and can go on doing so. The pass does not use its
+optimizer.
 
 ## Open
 
 - Safari and Firefox: measured only in V8 so far.
-- The table call loop, where the pass is a fifth slower than metering alone.
+- The table call loop, where the pass is a fifth slower than metering alone (105 ms against 84 for 30 million rounds).
 - The cost of the fuel store before a load or store. It is there only for the exact fuel of a program that traps.
 - A program whose pages are all there needs no page checks. Asyncify's programs have a stripped copy for that; here it
   is the same pass without `pages`, with the same frames.

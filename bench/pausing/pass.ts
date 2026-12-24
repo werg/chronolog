@@ -83,6 +83,8 @@ async function measure(name: string, text: string): Promise<void> {
     for (const i of WebAssembly.Module.imports(module)) (out[i.module] ??= {})[i.name] = () => 0
     return out
   }
+  // Made once, like the modules above
+  const runner = new PausingRunner(program, {}, () => true), without = new PausingRunner(unchecked, {}, () => true)
   let used = 0n
   for (let round = 0; round < 8; round++) {
     for (const { form, size, module } of modules) {
@@ -91,12 +93,10 @@ async function measure(name: string, text: string): Promise<void> {
       if (fuel !== undefined) fuel.value = FUEL
       put(form, time(() => { (e['run'] as () => void)() }), e, size)
     }
-    const runner = new PausingRunner(program, {}, () => true)
     let outcome!: ReturnType<typeof runner.start>
     const ms = time(() => { outcome = runner.start('run', [], FUEL) })
     put('the pass', ms, outcome.exports, whole)
     used = rows.get('the pass')!.used
-    const without = new PausingRunner(unchecked, {}, () => true)
     put('the pass without page checks', time(() => { outcome = without.start('run', [], FUEL) }), outcome.exports, unchecked.bytes.length)
     const resuming = time(() => {
       outcome = runner.start('run', [], FUEL, FUEL - used / 3n)

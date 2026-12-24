@@ -8,7 +8,7 @@ import { compilePausing, PAUSE_MEMORY, type PausingProgram } from './wasm-pausin
 import { randomModule } from './wasm-pausing-programs.fixture.js'
 import { PausingRunner, type PausedState, type PausingOutcome } from './wasm-pausing-run.fixture.js'
 
-export const OPTIONS = { memoryMaxBytes: 8 << 16, allowWasiImports: true } as const
+export const OPTIONS = { memoryMaxBytes: 8 << 16, allowWasiImports: true, allowProcImports: true } as const
 /** Fuel that most random programs do not use up. */
 export const MOST = 20_000n
 
@@ -16,14 +16,26 @@ export interface Seen { status: string; value: unknown; fuel: bigint | null; mem
 export const digest = (bytes: Uint8Array): string => { let h = 0x811c_9dc5; for (const b of bytes) h = Math.imul(h ^ b, 0x0100_0193); return `${bytes.length}:${h >>> 0}` }
 const same = (_: string, v: unknown): unknown => typeof v === 'bigint' ? `${v}n` : typeof v === 'number' && (Object.is(v, -0) || !Number.isFinite(v)) ? Object.is(v, -0) ? '-0' : String(v) : v
 
-/** The host's one function: what it is asked and answers is part of what a program does. */
+/**
+ * The host's one function: what it is asked and answers is part of what a program does. Where the program may have to wait,
+ * `ready` false has the host answer each call only when it comes a second time.
+ */
 export class Host {
   calls: number[] = []
-  readonly imports = { wasi_snapshot_preview1: { host: (x: number): number => { this.calls.push(x); return (Math.imul(x, 31) + this.calls.length) | 0 } } }
+  #waited = false
+  constructor(readonly ready = false) {}
+  #answer(x: number): number { this.calls.push(x); return (Math.imul(x, 31) + this.calls.length) | 0 }
+  readonly imports = {
+    wasi_snapshot_preview1: { host: (x: number): number => this.#answer(x) },
+    chronolog_proc: { await_input: (x: number): number => {
+      this.#waited = !this.#waited && !this.ready
+      return this.#waited ? 0 : this.#answer(x) | 1
+    } },
+  }
 }
 
 export function reference(bytes: Uint8Array, entry: string, args: readonly (number | bigint)[], fuel: bigint): Seen {
-  const host = new Host()
+  const host = new Host(true)
   const e = new WebAssembly.Instance(new WebAssembly.Module(instrumentWasmModule(bytes, OPTIONS).bytes), host.imports).exports as Record<string, WebAssembly.ExportValue>
   const left = e[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global, depth = e[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
   left.value = fuel
