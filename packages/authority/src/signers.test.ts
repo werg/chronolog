@@ -455,6 +455,13 @@ describe('a device that has nothing but its person\'s sign-in', () => {
     expect(Object.keys(p.state.signers.devices)).toEqual([id('phone')])
   })
 
+  it('refuses when a device on sign-in alone names somebody else\'s device as lost', () => {
+    const p = owned(['ben'])
+    expect(p.ask('new', [admit('new'), remove('ben')])[1]).toBe('SIGNERS_UNAUTHORIZED')
+    expect(p.ask('new', [admit('new'), remove('phone', 'ben')])[1]).toBe('SIGNERS_UNAUTHORIZED')
+    expect(p.state.asks.size).toBe(0)
+  })
+
   it('waits for the word of somebody else who may let people in, if there is one', () => {
     const p = owned(['ben']), [ask] = p.ask('new', [admit('new')]), from = p.now
     expect(p.waited(ask)).toBe('waits')

@@ -281,6 +281,19 @@ describe('a device that has nothing but a sign-in, where its person set up no ot
     expect([phone.can('admin'), phone.takenOver().length]).toEqual([true, 1])
     await p.close()
   }, 120_000)
+
+  it('refuses when a device on sign-in alone names somebody else\'s device as lost', async () => {
+    const p = await page({ passkey: false, ben: 'admin' }), laptop = await p.open(p.laptop), ben = await p.signIn(createLogIdentity(), 'acct:ben')
+    await laptop.sync()
+    await laptop.confirmDevice(ben.id)
+    const phone = await p.signIn()
+    await phone.sync()
+    expect(await codeOf(phone.confirmDevice(phone.id, { lost: [ben.id] }))).toBe('AUTHORITY_UNCONFIRMED')
+    expect(await codeOf(phone.confirmDevice(phone.id, { lost: [p.laptop.id, ben.id] }))).toBe('AUTHORITY_UNCONFIRMED')
+    await ben.sync()
+    expect([ben.can('admit'), ben.takenOver(), phone.takenOver(), phone.signersWaiting()]).toEqual([true, [], [], []])
+    await p.close()
+  }, 120_000)
 })
 
 describe('the number that a new device and the one that confirms it show', () => {
