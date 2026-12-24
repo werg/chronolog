@@ -40,18 +40,32 @@ export interface TestApprovalWindow {
 /** The approval window without a browser: it reads and shows what the real one does, says yes to all it can show, and rejects with `NotShown` for the rest. */
 export function testApprovalWindow({ origin, object = async () => null, readers = [], passkey = 1 }: { readonly origin: string; readonly object?: (what: ApprovalObject) => Promise<Uint8Array | null>; readonly readers?: readonly EntryReader[]; readonly passkey?: number }): TestApprovalWindow {
   const kind = entryKind([...readers, readMerge, readAuthority]), secret = testPasskey(passkey), shown: Shown[] = []
+  /** The entries of one call, which are shown together. */
+  const begin = () => {
+    let agree!: (said: ReturnType<Awaited<ReturnType<typeof kind.show>>['yes']>) => void
+    const agreed = new Promise<Awaited<ReturnType<Awaited<ReturnType<typeof kind.show>>['yes']>>>(resolve => { agree = resolve })
+    return { of: [] as { log: string; creator: string; domain: string; parts: Uint8Array }[], agreed, agree, sealed: 0 }
+  }
+  let call = begin()
   return {
     shown,
     async key(creator) {
       const publicKey = mldsa65PublicKeyFromSeedSync(await secret.derive(approvalPurpose(creator)))
       return { id: bytesToHex(principalIdSync(publicKey)), publicKey }
     },
-    approver: { ask: async ({ log, creator, domain, draft }) => {
-      const asked = await kind.show({ origin, of: [{ log, creator, domain, parts: encodeKernelCbor(draftParts(draft, NO_SEED)) }], object: checkedObjects(object) })
-      shown.push(asked.shown)
-      const { answer, then } = await asked.yes(secret)
+    approver: { ask: async ({ log, creator, domain, draft, more }) => {
+      const mine = call, { of, agreed, agree } = mine, which = of.push({ log, creator, domain, parts: encodeKernelCbor(draftParts(draft, NO_SEED)) }) - 1
+      if (more !== true) {
+        call = begin()
+        agree((async () => {
+          const asked = await kind.show({ origin, of, object: checkedObjects(object) })
+          shown.push(asked.shown)
+          return asked.yes(secret)
+        })())
+      }
+      const { answer, then } = await agreed
       return { publicKey: answer as Uint8Array, askedFrom: origin, seal: async entry => {
-        try { return then!.answer({ which: 0, ...entry }) as Awaited<ReturnType<ApprovedSigner['seal']>> } finally { then!.end() }
+        try { return then!.answer({ which, ...entry }) as Awaited<ReturnType<ApprovedSigner['seal']>> } finally { if (++mine.sealed === of.length) then!.end() }
       } }
     } },
   }

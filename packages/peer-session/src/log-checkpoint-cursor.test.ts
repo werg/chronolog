@@ -1,6 +1,6 @@
 import { give } from './entries.fixture.js'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { SIGNATURE_RECEIPTS_TASK, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
+import { decodeAnyEntry, SIGNATURE_RECEIPTS_TASK, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
@@ -283,9 +283,11 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
       expect(stateRootOf(device.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
       const counted = perfCounters()
       // Exactly the tail's work: five reductions; five entries checked, besides each of the authority's
-      // and each vote, the one with the signed root among them (a replay: 45 reductions, and 45 entries)
+      // and each voter's last vote and the one with the signed root (a replay: 45 reductions, and 45 entries)
       expect(reduces()).toBe(5)
-      expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(device.session.authority!.size + 5 + device.session.votesOn('authority').length + device.session.votesOn('app').length)
+      const signed = (domain: string) => device.session.peerVotes(domain, device.session.peerVoteItems(domain).map(({ id }) => id)).filter(vote => decodeAnyEntry(vote).seal !== null).length
+      expect(signed('app')).toBeLessThan(device.session.votesOn('app').length)
+      expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(device.session.authority!.size + 5 + signed('authority') + signed('app'))
       // Linked after the boot: the history behind the checkpoint is neither opened nor kept
       expect((await reconcilePeerSessions(app.session, device.session)).b.factsReceived).toBe(0)
       expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(perfCounters()['mldsa65.verify:chronolog/entries/v2'])

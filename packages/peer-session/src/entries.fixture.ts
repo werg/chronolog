@@ -1,6 +1,6 @@
 import { hexToBytes, KEY_SCHEME, principalIdSync } from '@chronolog/canonical'
 import { epochKeyCommitment, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { decodeAnyEntry, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryPart, entryRoot, readEntry, sealEntries, showPart, signDrafts, type Entry, type EntryDraft, type LogEntry, encodeKernelCbor, keysBeside, type WholeKey } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryPart, entryRoot, readEntry, sealEntries, showPart, signDrafts, type Entry, type EntryDraft, type LogEntry, encodeKernelCbor, keysBeside, type WholeKey } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
 import { sealFor, type TakeOptions } from './entry-log.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
@@ -17,9 +17,7 @@ export function written(author: Pick<LogPrincipalIdentity, 'publicKey' | 'signin
 }
 
 function openly(entry: Uint8Array): Entry {
-  const open = decodeAnyEntry(entry)
-  if ('sealing' in open) throw new Error('it is sealed')
-  return open
+  return decodeEntry(entry)
 }
 
 /** What an entry in clear says; undefined where the log took its bytes back. */
@@ -30,7 +28,7 @@ export function said(entry: Uint8Array | undefined): LogEntry | undefined { retu
 /** `entry` with another signature than its author's. */
 export function badlySigned<E extends GivenEntry>(entry: E): E {
   const open = decodeAnyEntry(entry.entry)
-  const seal = { ...open.seal, signatures: open.seal.signatures.map(s => s.map((b, i) => i === 40 ? b ^ 1 : b)) }
+  const seal = { ...open.seal!, signatures: open.seal!.signatures.map(s => s.map((b, i) => i === 40 ? b ^ 1 : b)) }
   return { ...entry, entry: 'sealing' in open ? encodeSentEntry({ ...open, seal }) : encodeEntry({ ...open, seal }) }
 }
 

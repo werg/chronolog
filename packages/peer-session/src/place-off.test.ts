@@ -133,13 +133,13 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
     const alone = await page.open(2, false), through = () => owner.finality('feed').finalThroughMs ?? 0
     await owner.sync()
     for (let i = 0; i < 4; i++) {
-      const before = through(), { id } = await alone.write('feed', 'say', `at the service ${i}`)
+      const writtenMs = Date.now() + passed.ms, { id } = await alone.write('feed', 'say', `at the service ${i}`)
       await alone.sync()
       // Its one request fails, and the time in which that was written could be closed: it isn't
       page.gates[0]!.off = true
       passed.ms += 5_000
       await owner.sync().catch(() => undefined)
-      expect(through()).toBe(before)
+      expect(through()).toBeLessThan(writtenMs)
       page.gates[0]!.off = false
       await expect.poll(async () => { await owner.sync(); await alone.sync(); return alone.factStatus(id, 'feed') }, SOON).toBe('final')
       // An answer in between starts the count anew

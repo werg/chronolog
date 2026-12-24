@@ -117,26 +117,27 @@ export function openApproval({ url, object = async () => null, writes = 1, open 
     return answer
   }
   const asked: { readonly log: string; readonly creator: PrincipalId; readonly domain: string; readonly parts: Uint8Array }[] = []
-  let send!: () => void, sealed = 0
+  let send!: () => void, calls = 0, sealed = 0
   const all = new Promise<void>(resolve => { send = resolve })
   const agreed = all.then(() => said(id => ({ id, kind: 'entry', of: asked })) as Promise<Uint8Array>)
   agreed.catch(() => undefined)
   // The second of two keys, for the same writes at once
   const approved: object[] = []
+  let callsAlso = 0
   let sendAlso!: () => void
   const along = new Promise<void>(resolve => { sendAlso = resolve }).then(() => request('also', approved) as Promise<readonly Uint8Array[]>)
   along.catch(() => undefined)
   return {
     at: origin,
-    async ask({ log, creator, domain, draft }: ApprovalAsk): Promise<ApprovedSigner> {
+    async ask({ log, creator, domain, draft, more }: ApprovalAsk): Promise<ApprovedSigner> {
+      if (calls >= writes) throw new ApprovalError('failed', `This window was opened for ${writes}`)
       const which = asked.push({ log, creator, domain, parts: encodeKernelCbor(draftParts(draft, NO_SEED)) }) - 1
-      if (which >= writes) throw new ApprovalError('failed', `This window was opened for ${writes}`)
-      if (which === writes - 1) send()
+      if (more !== true && ++calls === writes) send()
       return {
         publicKey: await Promise.race([agreed, gone]), askedFrom: location.origin,
         async seal(entry) {
           const seal = await said(id => ({ id, then: { which, ...entry } })) as EntrySeal
-          if (++sealed === writes) end('failed', 'The approval window has signed what it was asked for.')
+          if (++sealed === asked.length) end('failed', 'The approval window has signed what it was asked for.')
           return seal
         },
       }
@@ -145,9 +146,9 @@ export function openApproval({ url, object = async () => null, writes = 1, open 
       const publicKey = await request('key', { creator }) as Uint8Array
       return { id: bytesToHex(principalIdSync(publicKey)) as PrincipalId, publicKey }
     },
-    second: publicKey => ({ publicKey, at: origin, async sign({ parts, ...entry }) {
+    second: publicKey => ({ publicKey, at: origin, async sign({ parts, more, ...entry }) {
       const which = approved.push({ ...entry, parts: encodeKernelCbor(parts) }) - 1
-      if (which === writes - 1) sendAlso()
+      if (more !== true && ++callsAlso === writes) sendAlso()
       return (await along)[which]!
     } }),
     request,

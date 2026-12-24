@@ -20,7 +20,7 @@ import type { ActUntil, AttestedFold, LogSessionDerivationsAccess, OwnDraft, Pre
 import { claimsFor, commandTopics } from './log-session-derivations.js'
 import type { FoldedCut, PendingOutboxItem, ShownWithKeys } from './log-session-types.js'
 import type { DomainRecord } from './log-session-types.js'
-import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
+import { checkEntrySize } from './log-session-wire-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
@@ -368,7 +368,7 @@ function hiddenAround(inner: Entry, by: Uint8Array): Omit<Entry, 'seal'> {
 export function ownEntryOf(row: KeptEntry): OwnEntry {
   if (row.unsealed !== undefined) { const { seal, ...open } = decodeEntry(row.unsealed); return { domain: row.domain, open, seal } }
   const entry = decodeAnyEntry(row.entry!)
-  if (!('sealing' in entry)) { const { seal, ...open } = entry; return { domain: row.domain, open, seal } }
+  if (!('sealing' in entry)) { const { seal, ...open } = decodeEntry(row.entry!); return { domain: row.domain, open, seal } }
   const inside = readContents(entry, row.contents!)!
   if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, seed: inside.seed, parts: inside.parts } }
   const { seal, ...open } = entryFromPart(inside.parts.at(-1)!)
@@ -522,10 +522,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     }
     const row = await signAuthored(session, { domain, open, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}), ...(options.signer !== undefined ? { signer: options.signer } : {}) })
     entry = { ...entry, copy: row.copy }
-    // It has to fit one request: refused here, before it is stored or acknowledged, rather than left in
-    // an outbox that every sync fails to deliver
-    const bytes = (row.entry ?? row.unsealed!).length
-    if (bytes > LOG_BATCH_BYTES) throw new Error(`ENTRY_TOO_LARGE:${bytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
+    checkEntrySize(row.entry ?? row.unsealed!)
     placed = await session.inDomain(domain, async () => {
       // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.
       options.signal?.throwIfAborted()

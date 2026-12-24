@@ -302,6 +302,7 @@ import {
   lockboxChunks,
   MAX_LOCKBOX_PRESENCE,
   LOG_BATCH_BYTES,
+  checkEntrySize,
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
@@ -765,6 +766,11 @@ const AUTHORITY_UNDECIDED_RETRY_MS = 5_000
 
 /** The most pages the authority's history before a checkpoint is read in. */
 const AUTHORITY_HISTORY_PAGES = 4_096
+
+/** Entries folded without a pause. */
+const FOLD_PIECE = 32
+/** The clock of the machine, whatever a test puts in its place. */
+const later = setTimeout
 
 const NOTHING_FOLDED: Omit<FoldedCut, 'engine'> = { settled: [], settledCount: 0, provisional: [], decided: null }
 
@@ -2205,8 +2211,9 @@ export class LogSession {
   async flush(): Promise<void> {
     this.#assertOpen()
     await this.#saveFoldsWhole()
-    if (this.#foldingAnew.size > 0) {
-      await Promise.all(this.#foldingAnew.values())
+    // One that goes on is saved once it ends. Where others follow without a pause the last isn't waited for
+    for (let i = 0; i < 3 && this.#foldingAnew.size + this.#runs.size > 0; i++) {
+      await Promise.all([...this.#foldingAnew.values(), ...[...this.#runs.values()].map(run => run.over)])
       await this.#saveFoldsWhole()
     }
     await this.#store?.flush()
@@ -5057,7 +5064,8 @@ export class LogSession {
    * get it when that has answered, so that one it refuses leaves no trace. Where none answers, the links have it at once and
    * the service gets it later (`#sendChanges`). `ownChanges` says how it stands until it is in force for everybody.
    */
-  #change(made: AuthoredEntry, { lockboxes = [], authorTimeMs, insteadOf }: SubmitAuthorityOptions = {}): Promise<AuthorityFactResult> {
+  async #change(made: AuthoredEntry, { lockboxes = [], authorTimeMs, insteadOf }: SubmitAuthorityOptions = {}): Promise<AuthorityFactResult> {
+    checkEntrySize(made.entry)
     if (this.#outside !== null) return this.#changeFromOutside(made, lockboxes)
     return this.#trackAuthorityWrite((async () => {
       const { said } = made, { id } = said, asks = this.host !== null && this.#online, { row } = entryRow(this.logId, this.#specOf(AUTHORITY_DOMAIN)!, made.entry)
@@ -5752,18 +5760,21 @@ export class LogSession {
    * Take what boot answer `response` carried for `domain` once the domain's checkpoint is in place,
    * for a domain held for its checkpoint during that boot (which skipped it, its `beforeCatchUp`
    * still `installing`): the domain's bindings, the entries past the checkpoint the answer offered
-   * (only from that checkpoint's installed state, as at boot), then the pull from where they end.
+   * (only from that checkpoint's installed state, as at boot), then the pull from where they end. The hold ends in between:
+   * a sync that pulls the domain before it is known where the answer ended would read all of it from its first entry.
    */
   catchUpFromBoot(response: BootResponse, domain: string): Promise<void> {
     return this.#whileOpen(async () => {
-      if (this.#heldForCheckpoint.has(domain) || !this.#domainSpecs.has(domain)) return
-      // Its programs, from the checkpoint the boot waited for (`bootFromHost`), or else from the service
-      if (this.#bindingsAfterCheckpoint.delete(domain)) { this.#onBindings?.(); await this.#applyNewBindings() }
-      const cursor = response.cursors?.[domain]
-      const page = this.#serviceCursors.has(domain) ? undefined : bootFirstPage(response, domain)
-      if (!page && cursor !== undefined && !this.#serviceCursors.has(domain)) {
-        await this.#takeBootDelta(domain, response, response.bestCheckpoints[domain] ?? null)
-      }
+      if (!this.#domainSpecs.has(domain)) return
+      let page: PullAfterResponse | undefined
+      try {
+        // Its programs, from the checkpoint the boot waited for (`bootFromHost`), or else from the service
+        if (this.#bindingsAfterCheckpoint.delete(domain)) { this.#onBindings?.(); await this.#applyNewBindings() }
+        page = this.#serviceCursors.has(domain) ? undefined : bootFirstPage(response, domain)
+        if (!page && response.cursors[domain] !== undefined && !this.#serviceCursors.has(domain)) {
+          await this.#takeBootDelta(domain, response, response.bestCheckpoints[domain] ?? null)
+        }
+      } finally { this.holdForCheckpoint(domain, false) }
       await this.#pullDomain(domain, page)
     })
   }
@@ -6227,7 +6238,7 @@ export class LogSession {
         },
         signedIn: (entry: LogEntry, timeMs: number) => this.#authorityView!.signedIn(entry, timeMs),
         account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position),
-        approved: (entry: LogEntry, topic: string, position: number) => this.#authorityView!.approved(entry, topic, position),
+        approved: (entry: LogEntry, topic: string, position: number, domain: string) => this.#authorityView!.approved(entry, topic, position, domain),
       } : {}),
       // The per-entry budget the topic's domain declares (`DomainRecord.factFuel`)
       fuelBudget: (_principalHex, topic) => ({ mode: 'metered', max: factFuelOf(this.#domainOfTopic(topic)) }),
@@ -7139,7 +7150,8 @@ export class LogSession {
     })
     for (const [i, res] of results.entries()) if (res.ok) {
       this.#handIn(domain, res.entry.copy, items[i]!.entry)
-      if (this.#asksWaiting.delete(res.entry.copy)) void this.#askHost(domain, res.entry.copy).catch(() => undefined)
+      const asked = this.#asksWaiting.get(res.entry.copy), at = asked === undefined ? undefined : this.#entries.known.get(domain)?.get(asked)?.head.at
+      if (this.#asksWaiting.delete(res.entry.copy) && at != null) this.#askThrough(domain, asked!, at)
       this.noteSent([res.entry.copy], sentMs)
       if (res.clock !== undefined) this.noteVoterClock(res.clock.by ?? null, res.entry.copy, res.clock.at)
     }
@@ -7232,7 +7244,6 @@ export class LogSession {
 
   /** The entries and votes a boot answer carried for `domain` and where they end: the pull goes on from there. */
   async #takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void> {
-    if (this.#heldForCheckpoint.has(domain)) return
     // The service has the log from a restore and doesn't know this device's cursor: the pull reads it from the start
     if (from === 'cursor' && response.votes[domain] !== undefined) return
     // Past a checkpoint only from that checkpoint's installed state: one refused, or another state at the same cut, never moves the cursor
@@ -7925,21 +7936,21 @@ export class LogSession {
   }
 
   /**
-   * What this device's write `factId` waits for until it is written again, where its author has to know: the next window for guests, a new sign-in, or that
-   * somebody lets them write here again, since their right has ended by the clock.
+   * What this device's write `factId` waits for until it is written again, where its author has to know: the next window for guests, a new sign-in, that
+   * somebody lets them write here again, since their right has ended by the clock, or the word of the signers on a later write of this device (`voters`).
    */
-  waitsFor(factId: string): { readonly reason: 'guest-limit'; readonly againMs: number } | { readonly reason: 'sign-in' | 'right-ended' } | null {
+  waitsFor(factId: string): { readonly reason: 'guest-limit'; readonly againMs: number } | { readonly reason: 'sign-in' | 'right-ended' | 'voters' } | null {
     const domain = [...this.#ownUndecided].find(([, ids]) => ids.has(factId))?.[0]
     if (domain === undefined) return null
     const past = this.#pastLimit(domain, factId), late = this.#lateRewritable(domain, factId)
     if (past === null && !late) return null
     const entry = this.#entries.known.get(domain)!.get(factId)!
     const from = late || this.#unsent.has(factId) || this.factStatus(domain, factId) === 'final' ? this.#mayWriteFrom(domain, entry, true) : past!
-    return from === Number.POSITIVE_INFINITY ? { reason: this.#allowance(domain, this.#signInOf(entry).credential) === null ? 'right-ended' : 'sign-in' } : past === null && from === 0 ? null : { reason: 'guest-limit', againMs: Math.max(from, past ?? 0) }
+    return from === Number.POSITIVE_INFINITY ? { reason: this.#allowance(domain, this.#signInOf(entry).credential) === null ? 'right-ended' : 'sign-in' } : past === null && from === 0 ? (this.#ownWritesAfter(domain, factId).some(w => w.standing === 'out') ? { reason: 'voters' } : null) : { reason: 'guest-limit', againMs: Math.max(from, past ?? 0) }
   }
 
   /** Writes of the outbox that no sync moves (`waitsFor`). */
-  get waitingCount(): number { return this.#pendingOutbox.filter(item => this.waitsFor(item.factId) !== null).length }
+  get waitingCount(): number { return this.#pendingOutbox.filter(item => ![undefined, 'voters'].includes(this.waitsFor(item.factId)?.reason)).length }
 
   /** Whether this device's write `factId` can be written again at all. */
   #movable(domain: string, factId: string): boolean {
@@ -8378,7 +8389,8 @@ export class LogSession {
       held.add(this.#entries.known.get(domain)!.get(id)!.head.at!)
       const after = this.#ownWritesAfter(domain, id)
       if (until <= this.#now()) { for (const w of after) behind.add(w.id); continue }
-      note?.(until)
+      // Meanwhile it looks again whether its signers have heard that somebody waits
+      note?.(Math.min(until, this.#now() + this.#patience(domain)))
       for (const w of after) {
         behind.add(w.id)
         if (w.standing !== 'taken') held.add(w.entry.head.at!)
@@ -8386,6 +8398,9 @@ export class LogSession {
     }
     return held ?? NO_TIMES
   }
+
+  /** Within what time the signers of `domain` vote on what is new, where they are there. */
+  #patience(domain: string): number { const { quietMs, intervalMs } = this.#settlement(domain) ?? DEFAULT_SETTLEMENT; return Math.max(quietMs, intervalMs) }
 
   /** The writes of the outbox no link and no service is given now (`#heldBackTimes`), with the entries that serve them (previews, claims), which carry their dates. */
   #heldBackWrites(domain: string, note?: (until: number) => void): ReadonlySet<string> {
@@ -8494,7 +8509,8 @@ export class LogSession {
         behind.add(w.id)
         if (this.withdrawal(domain, w.id) === 'open') this.#withdrawalOpen.set(w.id, domain)
       }
-      if (verdict.kind === 'waits') { this.askClosing(domain, latestOut(verdict.following)!.id); continue }
+      // Once its date is closed it is decided, also where nobody ever got it
+      if (verdict.kind === 'waits') { const last = latestOut(verdict.following)!; this.#askThrough(domain, last.id, last.entry.head.at!); continue }
       const wrote = await this.#writeAgain(domain, id, verdict.following, verdict.after)
       // Something changed since it was judged
       if (wrote === 0) waiting = true
@@ -9989,8 +10005,13 @@ export class LogSession {
     known.set(id, this.#now())
   }
 
-  /** The entries that somebody waits for (`askClosing`), by their copies, and when this device heard it: also before the entry itself is here. */
-  readonly #asked = new Map<string, number>()
+  /** The times that somebody waits for to be closed (`askClosing`), by domain, and when this device heard it. `sent`: one of its own, and the service has it. */
+  readonly #asks = new Map<string, { readonly throughMs: number; readonly heardMs: number; readonly own: boolean; sent: boolean }[]>()
+  /** Those that a vote may still answer. Later each is asked anew by whoever still waits. */
+  #asksOf(domain: string) {
+    const lastsMs = 2 * this.#patience(domain)
+    return (this.#asks.get(domain) ?? []).filter(a => a.heardMs + lastsMs >= this.#now())
+  }
   readonly #askBudget = new AskBudget()
 
   /**
@@ -9999,14 +10020,17 @@ export class LogSession {
    */
   #openDates({ domain, policy: { intervalMs, quietMs }, until, here = false }: VotingDuty): OpenDate[] {
     if (here) return [{ t: until, knownMs: until, unlisted: false, asked: true }]
+    const asks = (d: string) => this.#asks.get(d) ?? [], asked = (d: string, t: number) => asks(d).some(a => a.throughMs === t)
     const closed = this.#closedHere(domain), open: OpenDate[] = [], since = (d: string, id: string): number => this.#knownSince.get(d)?.get(id) ?? Number.NEGATIVE_INFINITY
     for (const one of this.#votable(domain)) {
       const { copy, t, last, entry } = one
       if (last <= closed) continue
       const known = since(domain, copy), whole = this.#contentHere(domain, entry)
-      if (t > closed) open.push({ t, knownMs: Math.max(known, t), unlisted: this.#unlisted(domain, one), asked: this.#asked.has(copy), ...(whole ? {} : { holdsMs: Math.max(known, t) + intervalMs }) })
+      if (t > closed) open.push({ t, knownMs: Math.max(known, t), unlisted: this.#unlisted(domain, one), asked: asked(domain, t), ...(whole ? {} : { holdsMs: Math.max(known, t) + intervalMs }) })
       if (last > t) open.push({ t: last, knownMs: Math.max(known, last), unlisted: this.#unlisted(domain, one) })
     }
+    // Also where nothing is dated there: whoever asks may wait to hear that an entry of theirs can't count any more
+    for (const { throughMs: t, heardMs } of asks(domain)) if (t > closed) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true })
     // Whoever had a right until then could still date something before that
     if (this.#authorityView !== null) for (const end of openEnds(authorityGenesisOf(this.#genesis!), this.#authorityView.latest().registers, domain, closed)) open.push({ ...end, unlisted: false })
     // The next voters wait for these
@@ -10018,10 +10042,11 @@ export class LogSession {
       const from = Math.max(closed, this.#checkpointBases.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
       // Those of a calendar everybody has known for long
       const byTopic = this.#byTopic(d)
-      for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, knownMs: byTopic ? t : Math.max(since(d, copy), t) - ahead, unlisted: false, asked: byTopic || this.#asked.has(copy) })
+      for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, knownMs: byTopic ? t : Math.max(since(d, copy), t) - ahead, unlisted: false, asked: byTopic || asked(d, t) })
+      for (const { throughMs: t, heardMs } of asks(d)) if (t > from) open.push({ t, knownMs: Math.max(heardMs, t) - ahead, unlisted: false, asked: true })
     }
     // Whoever lost the right to write could still date something before that
-    else for (const { id, t } of this.#pageTurns()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: this.#asked.has(id) })
+    else for (const { id, t } of this.#pageTurns()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: asked(AUTHORITY_DOMAIN, t) })
     // None closes past this device's own write, dated and still being written: the vote after it lists it
     const writing = this.#oldestWriting(domain)
     if (writing !== undefined) open.push({ t: writing, knownMs: writing, unlisted: false, holdsMs: Number.POSITIVE_INFINITY })
@@ -10149,24 +10174,38 @@ export class LogSession {
   }
 
   /**
-   * Somebody here waits for the entry `factId` to be final: its voters are asked to vote soon, however busy the domain is (`onAsk`). That only
+   * Somebody here waits for the entry `factId` to be final: those who vote are asked to close its date soon, however busy the domain is (`onAsk`). That only
    * makes it faster. An ask that is lost, or one too many, leaves the entry to their next vote, `intervalMs` later at most.
    */
   askClosing(domain: string, factId: string): void {
-    const copy = this.#entries.known.get(domain)?.get(factId)?.copy
-    if (copy === undefined || this.#asked.has(copy) || this.factStatus(domain, factId) === 'final') return
-    this.heardAsk(domain, copy, this.identity.id)
-    if (!this.#asked.has(copy) || this.host === null) return
-    if (this.#pendingOutbox.some(item => item.factId === factId)) this.#asksWaiting.add(copy)
-    else if (this.#online) void this.#askHost(domain, copy).catch(() => undefined)
+    const known = this.#entries.known.get(domain)?.get(factId)
+    if (known === undefined || this.factStatus(domain, factId) === 'final') return
+    // A service that closed its date before it has it would shut it out
+    const waits = this.host !== null && this.#pendingOutbox.some(item => item.factId === factId)
+    if (waits) this.#asksWaiting.set(known.copy, factId)
+    this.#askThrough(domain, factId, known.head.at!, !waits)
   }
 
   /** Entries this device waits for that the service doesn't have yet, by copy: it asks as soon as they are there. */
-  readonly #asksWaiting = new Set<string>()
-  async #askHost(domain: string, copy: string): Promise<void> {
+  readonly #asksWaiting = new Map<string, string>()
+
+  /** Ask all who vote on `domain` to close the date `at` of the entry `factId` soon, whether they have it or not. */
+  #askThrough(domain: string, factId: string, at: number, service = true): void {
+    const mine = () => this.#asksOf(domain).find(a => a.own && (a.throughMs === at || (a.throughMs > at && a.throughMs <= this.#now())))
+    // Of one that hides its date the others hear only that it lies before now
+    const hidden = domain !== AUTHORITY_DOMAIN && this.#copiesOf(domain, [factId]).some(copy => this.#entries.row(domain, copy)?.at === 0)
+    if (mine() === undefined) this.heardAsk(domain, hidden ? Math.max(at, this.#now()) : at, this.identity.id)
+    const ask = mine()
+    if (ask === undefined || ask.sent || !service || this.host === null || !this.#online) return
+    ask.sent = true
+    // One the service didn't hear is said again when this device next looks
+    void this.#askHost(domain, ask.throughMs).catch(() => { ask.sent = false })
+  }
+
+  async #askHost(domain: string, throughMs: number): Promise<void> {
     if (domain === AUTHORITY_DOMAIN) await this.ownWritesSettled()
     if (this.#closing !== null) return
-    await this.#withHostClock(() => this.host!.askClosing(this.logId, this.#request('ask_closing', this.logId, { domain, copy })))
+    await this.#withHostClock(() => this.host!.askClosing(this.logId, this.#request('ask_closing', this.logId, { domain, throughMs })))
   }
 
   /** `askClosing` for the newest entry of `topic` that isn't final yet: who acts on a program's final state waits for that one. */
@@ -10179,30 +10218,32 @@ export class LogSession {
     }
   }
 
-  readonly #askListeners = new Set<(domain: string, copy: string, own: boolean) => void>()
-  /** Hears which entries somebody waits for. `own`: this device, which then asks the others who vote, over links and at the service. */
-  onAsk(listener: (domain: string, copy: string, own: boolean) => void): () => void {
+  readonly #askListeners = new Set<(domain: string, throughMs: number, own: boolean) => void>()
+  /** Hears which times somebody waits for to be closed. `own`: this device, which then asks the others who vote, over links and at the service. */
+  onAsk(listener: (domain: string, throughMs: number, own: boolean) => void): () => void {
     this.#askListeners.add(listener)
     return () => { this.#askListeners.delete(listener) }
   }
 
   /**
-   * `by` waits for the entry with this copy to be final, or somebody the service has checked (null). Counts only for who may write in the domain,
-   * so often (`AskBudget`), and while the entry is here and open. Whoever asks hears nothing back.
+   * `by` waits until `throughMs` is closed, or somebody the service has checked (null). Counts only for who may write in the domain, so often
+   * (`AskBudget`), and for no later time than an entry could have now. Whoever asks hears nothing back.
    */
-  heardAsk(domain: string, copy: string, by: PrincipalId | null): void {
-    if (this.#closing !== null || this.#asked.has(copy) || (domain !== AUTHORITY_DOMAIN && !this.#domainSpecs.has(domain))) return
-    const policy = this.#settlement(domain)
-    if (policy === null) return
+  heardAsk(domain: string, throughMs: number, by: PrincipalId | null): void {
+    if (this.#closing !== null || (domain !== AUTHORITY_DOMAIN && !this.#domainSpecs.has(domain))) return
+    const policy = this.#settlement(domain), now = this.#now(), own = by === this.identity.id
+    if (policy === null || throughMs > now + policy.maxFutureSkewMs) return
+    const asks = this.#asksOf(domain)
+    this.#asks.set(domain, asks)
+    if (asks.some(a => (a.own || !own) && (a.throughMs === throughMs || (a.throughMs > throughMs && a.throughMs <= now)))) return
     if (by !== null) {
       const registers = this.#authorityView?.latest().registers
-      if (registers === undefined || !(this.#authorityView!.can(by, 'write', this.logId, this.#now()) || (domainLabel(this.#domainSpecs.get(domain)) === 'public' && opensWrites(registers)))) return
-      if (!this.#askBudget.take(registers.accountOf(by) ?? by, policy.intervalMs, this.#now())) return
+      if (registers === undefined || !(this.#authorityView!.can(by, 'write', this.logId, now) || (domainLabel(this.#domainSpecs.get(domain)) === 'public' && opensWrites(registers)))) return
+      if (!this.#askBudget.take(registers.accountOf(by) ?? by, policy.intervalMs, now)) return
     }
-    // Past `intervalMs` it has nothing left to ask for: the next vote is there by then
-    for (const [old, atMs] of this.#asked) if (this.#asked.size >= MAX_ASKED || atMs + 2 * policy.intervalMs < this.#now()) this.#asked.delete(old); else break
-    this.#asked.set(copy, this.#now())
-    for (const listener of this.#askListeners) listener(domain, copy, by === this.identity.id)
+    if (asks.length >= MAX_ASKED) asks.shift()
+    asks.push({ throughMs, heardMs: now, own, sent: false })
+    for (const listener of this.#askListeners) listener(domain, throughMs, own)
   }
 
   /**
@@ -11153,7 +11194,9 @@ export class LogSession {
     let left: FoldRow[] | null = null
     for (let at = 0; at < rows.length;) {
       let next = at + 1
-      while (next < rows.length && this.#sameBindings(domain, positionOf(rows[at]!), positionOf(rows[next]!))) next++
+      // Whoever waits for this session gets a turn between two pieces, however much there is to fold
+      if (at > 0) await new Promise<void>(resolve => { later(resolve, 0) })
+      while (next < rows.length && next - at < FOLD_PIECE && this.#sameBindings(domain, positionOf(rows[at]!), positionOf(rows[next]!))) next++
       const batch = rows.slice(at, next)
       try {
         // What withdrawn entries leave goes to their own places among them
@@ -11785,8 +11828,8 @@ export class LogSession {
       // once it completes
       const copyAt = (n: number, total: number) => (n % LIVE_KEEP_EVERY === 0 && n > total - LIVE_KEPT_COPIES * LIVE_KEEP_EVERY) || sparseLiveCount(n, total)
       await prefetch(todo)
-      // Readers follow it unless it folds again what they already see
-      const visible = tip === undefined || (start === resumed && resumed.whole) || count >= tip.items.length
+      // Readers follow it unless it folds again what they already see: they go over from that in one step
+      const visible = tip === undefined ? !this.#shownFolds.has(domain) : (start === resumed && resumed.whole) || count >= tip.items.length
       const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried, drops, withdrawn, finalCount }, todo, going => {
         if (settled === null && going.committed === finalCount) settled = { engine: going.engine.clone(), applied: finalCount }
         if (copyAt(going.committed, going.items.length)) copies.push({ count: going.committed, engine: going.engine.clone() })
@@ -13031,7 +13074,8 @@ export class LogSession {
       ingestEntries: (domain, entries, keys = []) => this.#takeEntries(domain, entries, 'service', { keys }),
       passKeys: keys => this.passKeys(keys),
       pullDomain: (domain, initialPage) => this.#pullDomain(domain, initialPage),
-      takeBootDelta: (domain, response, from) => this.#takeBootDelta(domain, response, from),
+      // One held for its checkpoint takes it after the install (`catchUpFromBoot`)
+      takeBootDelta: async (domain, response, from) => { if (!this.#heldForCheckpoint.has(domain)) await this.#takeBootDelta(domain, response, from) },
       repairServiceVotes: (domain, given) => this.#entries.again(votesDomain(domain), given),
       authorNow: domain => this.#authorNow(domain),
       serviceCursors: this.#serviceCursors,

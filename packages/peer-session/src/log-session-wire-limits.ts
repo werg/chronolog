@@ -42,6 +42,10 @@ export const SUBMIT_BATCH_ENTRIES = 256
  * limit), and a page of entries carries beyond its first entry.
  */
 export const LOG_BATCH_BYTES = 2 * 1024 * 1024
+/** An entry has to fit one request. Said where it is made: once it is kept, every sync would fail to deliver it. */
+export function checkEntrySize(entry: Uint8Array): void {
+  if (entry.length > LOG_BATCH_BYTES) throw new Error(`ENTRY_TOO_LARGE:${entry.length}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
+}
 
 /** Target for a multi-node upload or download. A single larger CAS node travels alone. */
 export const LOG_SERVICE_CONTENT_BATCH_BYTES = 2 * 1024 * 1024
@@ -161,7 +165,7 @@ const TAG_BLOCK_LOGS = 1024
  *    could deliver the same keys knows without asking that they are there; absent when there are none, `null`
  *    past `NOTICE_MAX_ENTRIES`;
  *  - `votes`: when it stored certificates, which aren't named: a linked member that took no new vote since the notice syncs for them;
- *  - `asked`: for readers only, the entries somebody waits for, by domain and copy (`askClosing`): who votes there votes soon.
+ *  - `asked`: for readers only, the times somebody waits for to be closed, by domain (`askClosing`): who votes there votes soon.
  * A listener that may not read the log (a guest of a public signal domain) gets `noticeForGuest`
  * of it: public tags only, so it learns neither the log's private domains, nor their entry ids,
  * nor how many entries they took. A member with links that holds every tag need not sync: its
@@ -173,7 +177,7 @@ export interface LogChangeNotice {
   readonly sealed?: readonly (readonly [string, readonly string[]])[] | null
   readonly lockboxes?: readonly string[] | null
   readonly votes?: true
-  readonly asked?: readonly (readonly [domain: string, copy: string])[]
+  readonly asked?: readonly (readonly [domain: string, throughMs: number])[]
 }
 
 /** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`, nothing `asked`. */

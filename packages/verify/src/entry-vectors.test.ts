@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { byStep, closingDigest, closingHolds, commandId, commandsBase, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, sealHolds, shownPartRoot, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot, historyClosed, NEXT_CLOSING, settlementDigest } from '@chronolog/kernel'
+import { byStep, closingDigest, closingHolds, commandId, commandsBase, decodeEntry, decodeKernelCbor, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, sealHolds, shownPartRoot, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot, historyClosed, NEXT_CLOSING, settlementDigest, decodeAnyEntry, withoutSeal } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 type Step = string | number | Uint8Array
@@ -236,16 +236,13 @@ describe('vectors/entry-v2.json', () => {
       expect([...stoodFor(votes.slice(0, 1))]).toEqual([])
       expect([...stoodFor(votes.map(v => ({ ...v, signed: false })))]).toEqual([])
       if (s.run === undefined) {
-        expect(() => decodeRun(encodeRun([{ ...decodeEntry(hexToBytes(s.five.bytes)), seal: null }, decodeEntry(hexToBytes(s.six.bytes))]))).toThrow('ENTRY_BYTES')
         continue
       }
-      const run = decodeRun(hexToBytes(s.run))
-      expect(hex(encodeRun(run))).toBe(s.run)
-      expect(run.map(e => e.seal === null)).toEqual([true, false])
-      expect(() => decodeRun(encodeRun([run[1]!, run[0]!]))).toThrow('ENTRY_BYTES')
+      const run = (decodeKernelCbor(hexToBytes(s.run)) as unknown[]).map(encodeKernelCbor)
+      expect(run.map(hex)).toEqual([hex(withoutSeal(hexToBytes(s.five.bytes))), s.six.bytes])
+      expect(run.map(bytes => decodeAnyEntry(bytes).seal === null)).toEqual([true, false])
       // On its own an entry without a seal is none
-      expect(() => decodeEntry(encodeRun(run.slice(0, 1)))).toThrow()
-      expect(() => decodeEntry(encodeKernelCbor((decodeKernelCbor(hexToBytes(s.run!)) as unknown[])[0]))).toThrow('ENTRY_BYTES')
+      expect(() => decodeEntry(run[0]!)).toThrow('ENTRY_BYTES')
     }
   })
 

@@ -140,10 +140,13 @@ Whoever waits for an entry to be final asks its signers to vote soon (`LogSessio
 a program's final state: an effect, a payment, a merge. So a neighbour who types without a pause holds up nobody who waits, and nobody pays for ten times as many votes
 where nobody waits.
 
-The request names the entry by its copy and goes to linked devices and to the log's service, which tells the signers it reaches in its
-notice. It only makes things faster. If it gets lost, the entry is final after `intervalMs` at most, and nobody hears back what became of it.
+The request names a time, the entry's date, and goes to linked devices and to the log's service, which tells the signers it reaches in its
+notice. Of an entry that hides its date it says only that it lies before now. It only makes things faster. If it gets lost, the entry is final after `intervalMs` at most, and nobody hears back what became of it.
 
-Only who may write in the domain can ask, and only for an entry that is there and still open. A signer votes at most once each `quietMs`, whoever
+A signer closes that time also where it holds nothing dated then. So a device learns within a second that a write of its own can't count any more,
+also where nobody else writes ([the wait](#late-writes-keep-their-order)).
+
+Only who may write in the domain can ask, and only for a time that has come. A signer votes at most once each `quietMs`, whoever
 asks. One person can ask eight times at once and then once more each `intervalMs` (`AskBudget`). At worst one person who asks without pause doubles
 how often the signers of a busy domain vote, from about 1.3 to 2.6 MB an hour for each signer. Many people together can have them vote every half second, which they could as
 well by writing.
@@ -216,13 +219,13 @@ the same on every device. Somebody else's write under the same id takes nothing 
 
 **The wait.** A newer write that was handed to a link, or sent without an answer, may still count.
 Until its signers decide it, the late write waits, and with it everything newer on those topics: it
-shows on the device, counts in `status.pendingOperations`, and is given to nobody. Other topics are
-not held up. The device asks the signers for the newer one ([asking for it](#asking-for-it)), which takes a moment where they are there.
+counts in `status.pendingOperations`, and is given to nobody. The newer ones show on the device; of the late one `inspect()` and
+`operations.subscribe` say `pending: { reason: 'voters' }`. Other topics are not held up. The device asks the signers to close the date
+of the newest one ([asking for it](#asking-for-it)), which takes a moment where they are there, whether they ever got it or not.
 
 - The signers refuse it: all go out in their old order.
 - They accept it: somebody had it. The late write stays refused, and the others go out at once.
-- Nobody says anything for a minute (`LATE_HOLD_MS`): the signers are away, or the newer one never reached anybody and nobody else
-  writes. All go out as they are, and once the signers accepted them the late write is refused and named.
+- Nobody says anything for a minute (`LATE_HOLD_MS`): the signers are away. All go out as they are, and once the signers accepted them the late write is refused and named.
 
 ### Votes and decisions
 

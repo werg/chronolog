@@ -1,5 +1,6 @@
-import { principalIdSync, bytesToHex, hexToBytes, KEY_SCHEME } from '@chronolog/canonical'
-import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { principalIdSync, bytesToHex, hexToBytes, KEY_SCHEME, perfCounters } from '@chronolog/canonical'
+import { decodeAnyEntry, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, withoutSeal, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { entryRow, sealFor, votedOn, votesDomain, votesRecord } from './entry-log.js'
@@ -35,9 +36,9 @@ async function log({ both = false } = {}) {
   }
   const admit = async (who: LogPrincipalIdentity, role: string) => { clock.t += 5; await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: who.publicKeyHex, role }) }
   /** A vote on `domain`, sealed with a key where one is given. */
-  const vote = async (who: LogPrincipalIdentity, domain: string, text: string, sealed?: Uint8Array) => {
+  const vote = async (who: LogPrincipalIdentity, domain: string, text: string, sealed?: Uint8Array, after?: string) => {
     const head: EntryHead = { log: hexToBytes(genesis.logId), domain: votesDomain(domain), by: principalIdSync(who.publicKey), at: clock.t }
-    const seed = crypto.getRandomValues(new Uint8Array(32)), parts = said(text), root = entryRoot(seed, parts), id = entryId(head, root)
+    const seed = crypto.getRandomValues(new Uint8Array(32)), parts: EntryPart[] = [...said(text), ...after === undefined ? [] : [['after', hexToBytes(after)] as const]], root = entryRoot(seed, parts), id = entryId(head, root)
     const sealing = sealed === undefined ? null : await sealFor(GROUP, sealed, entryContents(seed, parts), id)
     const [seal] = sealEntries([entryCopy(id, sealing)], who.signingSeed)
     return { id: bytesToHex(id), bytes: sealing === null ? encodeEntry({ head, seed, parts, seal: seal! }) : encodeSentEntry({ head, root, content: null, sealing, seal: seal! }) }
@@ -78,6 +79,93 @@ describe('votes as entries in a page log', () => {
       expect(l.texts(again, 'app')).toEqual(['by b', 'on app'])
       expect(l.texts(again, AUTHORITY_DOMAIN)).toEqual(['on authority'])
     }
+  })
+
+  /** `count` votes on `app`, each naming the one before it. */
+  const chain = async (l: Awaited<ReturnType<typeof log>>, count: number) => {
+    const votes: { readonly id: string; readonly bytes: Uint8Array }[] = []
+    for (let i = 0; i < count; i++) { l.clock.t += 5; votes.push(await l.vote(l.a, 'app', `v${i}`, undefined, votes.at(-1)?.id)) }
+    return votes
+  }
+  const signed = (rows: readonly { readonly entry?: Uint8Array }[]) => rows.map(({ entry }) => decodeAnyEntry(entry!).seal !== null)
+  const checks = () => perfCounters()['mldsa65.verify:chronolog/entries/v2'] ?? 0
+
+  it('go out with one signature for a chain, and a device checks one', async () => {
+    const l = await log(), votes = await chain(l, 5), items = votes.map(({ bytes }) => given(bytes, l.a))
+    expect((await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items })).every(r => r.ok)).toBe(true)
+    expect(signed(await l.atService())).toEqual([false, false, false, false, true])
+    clearMLDSA65Memo()
+    const before = checks(), store = new MemoryBytesStore(), a = await l.open(l.a, { store })
+    expect(l.texts(a, 'app')).toEqual(['v0', 'v1', 'v2', 'v3', 'v4'])
+    // This one, and the genesis' own of the authority if it has any
+    expect(checks() - before).toBeLessThanOrEqual(2)
+    await a.close()
+    const again = await LogSession.open({ logId: l.genesis.logId, identity: l.a, store, domains: l.genesis.domains, now: () => l.clock.t })
+    onTestFinished(() => again.close())
+    expect(l.texts(again, 'app')).toHaveLength(5)
+    // Over a link, to somebody who has none of them
+    const last = await l.open(l.a, { host: null })
+    await last.ingestPeerVotes('app', again.peerVotes('app', again.peerVoteItems('app').map(i => i.id)), { keys: items[0]!.keys })
+    expect(l.texts(last, 'app')).toHaveLength(5)
+  })
+
+  it('wait for the one that stands for them, in whatever order they come', async () => {
+    const l = await log(), votes = await chain(l, 3), [first, second, third] = votes.map(v => v.bytes), keys = given(third!, l.a).keys
+    const forged = third!.slice()
+    forged[forged.length - 10]! ^= 1
+    const a = await l.open(l.a, { host: null }), take = (...some: Uint8Array[]) => a.ingestPeerVotes('app', some, { keys })
+    await take(withoutSeal(second!))
+    await take(withoutSeal(first!))
+    expect(await take(forged)).toMatchObject({ rejected: 1 })
+    expect(l.texts(a, 'app')).toEqual([])
+    await take(third!)
+    expect(l.texts(a, 'app')).toEqual(['v0', 'v1', 'v2'])
+    // One who has the signature gives it: it is kept from then on, a wrong one never
+    const wrong = first!.slice(), kept = () => signed([{ entry: a.peerVotes('app', [a.votesOn('app').find(v => v.id === votes[0]!.id)!.copy])[0]! }])
+    wrong[wrong.length - 10]! ^= 1
+    await take(wrong)
+    expect(kept()).toEqual([false])
+    await take(first!)
+    expect(kept()).toEqual([true])
+  })
+
+  it('is given whole to who asks for one by name', async () => {
+    const l = await log(), votes = await chain(l, 3)
+    await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: votes.map(({ bytes }) => given(bytes, l.a)) })
+    const { entries } = await l.host.entriesNamed(l.genesis.logId, votesDomain('app'), [votes[0]!.id])
+    expect(entries.map(e => e.entry)).toEqual([votes[0]!.bytes])
+  })
+
+  it('counts for nobody where it was changed or left out, and who needs that very one sees that nobody signed it', async () => {
+    const l = await log(), votes = await chain(l, 3), a = await l.open(l.a, { host: null }), keys = given(votes[0]!.bytes, l.a).keys
+    // Another in the place of the second, which says something else at the same time: the third doesn't name it
+    l.clock.t -= 5
+    const other = await l.vote(l.a, 'app', 'made up', undefined, votes[0]!.id)
+    l.clock.t += 5
+    await a.ingestPeerVotes('app', [withoutSeal(votes[0]!.bytes), withoutSeal(other.bytes), votes[2]!.bytes], { keys })
+    expect(l.texts(a, 'app')).toEqual(['v2'])
+    await a.ingestPeerVotes('app', [withoutSeal(votes[1]!.bytes)], { keys })
+    expect(l.texts(a, 'app')).toEqual(['v0', 'v1', 'v2'])
+    // A service that was only given it bare says so, until somebody brings the signature
+    const submit = (...some: Uint8Array[]) => l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: some.map(bytes => given(bytes, l.a)) })
+    const named = async () => (await l.host.entriesNamed(l.genesis.logId, votesDomain('app'), [votes[1]!.id])).entries.map(({ entry }) => entry)
+    await submit(votes[2]!.bytes, withoutSeal(votes[1]!.bytes))
+    expect(await named()).toEqual([withoutSeal(votes[1]!.bytes)])
+    await submit(votes[1]!.bytes)
+    expect(await named()).toEqual([votes[1]!.bytes])
+  })
+
+  it('is taken by a service without its signature only where one stands for it', async () => {
+    const l = await log(), votes = await chain(l, 4), submit = (...some: Uint8Array[]) => l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: some.map(bytes => given(bytes, l.a)) })
+    expect((await submit(withoutSeal(votes[2]!.bytes))).map(r => r.ok ? 'ok' : r.code)).toEqual(['INVALID_SIGNATURE'])
+    // The newest first: each has the one after it there
+    expect((await submit(votes[3]!.bytes, withoutSeal(votes[2]!.bytes), withoutSeal(votes[1]!.bytes))).map(r => r.ok)).toEqual([true, true, true])
+    expect((await submit(withoutSeal(votes[0]!.bytes))).map(r => r.ok)).toEqual([true])
+    // Somebody else's vote stands for nobody's
+    const other = await l.vote(l.b, 'app', 'by b')
+    l.clock.t += 5
+    await submit((await l.vote(l.a, 'app', 'names it', undefined, other.id)).bytes)
+    expect((await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [given(withoutSeal(other.bytes), l.b)] })).map(r => r.ok)).toEqual([false])
   })
 
   it('takes the same one again, and drops one for good', async () => {

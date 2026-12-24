@@ -433,7 +433,8 @@ export interface LogOperationInspection {
   /**
    * What its outcome here waits for: a key, content, a step's claim or a runtime that recovers (`interruptedFolds`); past the limit for guests, the next
    * window (`againMs`), and then a new sign-in where the one it was written with is over (`writeAsGuest`); or, where its author's right to write here has
-   * ended by the clock, that somebody gives them a new one (`right-ended`). It is written again by itself then with the
+   * ended by the clock, that somebody gives them a new one (`right-ended`). One that came too late waits until those who vote have said whether a later write of
+   * this device to the same topic counts (`voters`). It is written again by itself then with the
    * same operation id, also after the page was closed; `withdraw` takes it back. Null for one that is folded, or is in a moment.
    */
   readonly pending: FoldInterruption | NonNullable<ReturnType<LogSession['waitsFor']>> | null
@@ -1121,7 +1122,8 @@ interface OwedKey {
 
 /** Something about a group's keys that several devices may owe, by its name (`#keyTurn`). */
 interface KeyWork { readonly name: string; readonly group: string }
-const keyWorkOf = ({ id, group }: OwedKey): KeyWork => ({ name: id, group })
+/** All that one member is owed is one work: whoever hands it over may go offline before the next, and the newest key alone reads nothing written before it. A circle's keys only its members have. */
+const keyWorkOf = ({ group, member }: OwedKey): KeyWork => ({ name: `keys:${isCircle(group) ? `${group}:` : ''}${member.principalHex}`, group })
 
 /** One key for one member as the log names both: under a new wrap key it is owed anew. */
 function owedKeyId(group: string, epoch: string, principalHex: string, wrapKeyHex: string): string {
@@ -2950,6 +2952,8 @@ export class LogApplicationSession {
   /** Where a write of this device stands (`refused`: the service refused it for good, its signers refused it as late, or the log withdrew it). */
   #status(record: StoredOperation): 'provisional' | 'accepted' | 'final' | 'refused' {
     if (this.#refused(record) !== null || this.session.withdrawal(record.domain, record.factId) === 'final') return 'refused'
+    // Its signers refused it as late, and it is written again
+    if (this.session.requeuePending(record.factId)) return 'provisional'
     const status = this.session.factStatus(record.domain, record.factId)
     return status === 'unknown' ? 'provisional' : status
   }
@@ -5241,10 +5245,10 @@ export class LogApplicationSession {
     ;(this.#keyLook as { unref?: () => void }).unref?.()
   }
 
-  /** Look again when the next turn of this device comes for what it left to others. */
-  #lookLater(): void {
-    const later = this.#keyWork().map(work => this.#keyTurn(work)).filter(at => at > Date.now())
-    if (later.length > 0) this.#lookAgain(Math.min(...later) - Date.now())
+  /** Look again when the next turn of this device comes for what it left to others when it looked, at `lookedMs`. That can be over by now. */
+  #lookLater(lookedMs: number): void {
+    const later = this.#keyWork().map(work => this.#keyTurn(work)).filter(at => at > lookedMs)
+    if (later.length > 0) this.#lookAgain(Math.max(0, Math.min(...later) - Date.now()))
   }
 
   /** When this device next has to do something about keys that no work under way does (null: never; what is past: now). */
@@ -5290,8 +5294,9 @@ export class LogApplicationSession {
     if (!this.#handsOnKeys()) { this.#owedKeys = []; return }
     const linked = new Set(this.#mesh?.list().map(info => info.peer))
     if (!service && linked.size === 0) return
+    const now = Date.now()
     const owed = this.#keysOwed(explicitRecipient).filter(t => (service || (linked.has(t.member.principalHex) && !t.pseudonym && !this.#handed.has(t.id))) &&
-      (!inTurnOnly || this.#keyTurn(keyWorkOf(t)) <= Date.now()))
+      (!inTurnOnly || this.#keyTurn(keyWorkOf(t)) <= now))
     let lacking = owed
     try {
       if (service) {
@@ -5960,7 +5965,7 @@ export class LogApplicationSession {
     this.#allKeysAsked = false
     if (!this.session.online) { this.#silent(); await this.#onLinks(!asked); return }
     const known = this.session.outside !== null
-    let adding = false, answered = false
+    let adding = false, answered = false, lookedMs = Date.now()
     this.#deliveryAhead = true
     // One that opens the session delivers everything too: nobody else saw this change just now
     const inTurnOnly = !asked && !this.#needsBoot
@@ -6002,6 +6007,7 @@ export class LogApplicationSession {
       await this.#renewChanges()
       await this.#signRights()
       await this.#ensureWrapKey()
+      lookedMs = Date.now()
       // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
       if (await this.#rotateStale(inTurnOnly && this.session.pendingCount === 0) && this.session.pendingCount > 0) this.#syncAgain = true
       const delivery = this.#deliverKeys(null, inTurnOnly)
@@ -6046,7 +6052,7 @@ export class LogApplicationSession {
     } finally {
       this.#deliveryAhead = false
       // What this pass brought and left for a later turn (what failed keeps the timer, `#waiting`)
-      if (inTurnOnly) this.#lookLater()
+      if (inTurnOnly) this.#lookLater(lookedMs)
       if (answered) this.#heardAll()
       for (const w of [...this.#settleWaiters]) w()
       this.#hearSoon()
@@ -6070,9 +6076,10 @@ export class LogApplicationSession {
     try {
       await this.#renewChanges()
       await this.#ensureWrapKey()
+      const lookedMs = Date.now()
       await this.#rotateStale(inTurnOnly)
       await this.#deliverKeysNow(null, false, inTurnOnly)
-      if (inTurnOnly) this.#lookLater()
+      if (inTurnOnly) this.#lookLater(lookedMs)
     } catch (err) { if (!this.#closed) this.#failed(err) }
     await this.#voteOnLinks()
   }
@@ -6130,18 +6137,23 @@ export class LogApplicationSession {
     const held = this.session.peerDomains().map(spec => spec.domain).filter(domain => this.session.heldForCheckpoint(domain))
     let caughtUpCleanly = true
     const run = (async () => {
+      const release = new Set<string>()
       try {
-        await this.#startFromCheckpoints(response)
-        await Promise.all(held.map(async domain => {
-          if (this.#closed) return
-          if (!this.session.heldForCheckpoint(domain)) await this.session.catchUpFromBoot(response, domain)
-          else caughtUpCleanly = false
-        }))
+        await this.#startFromCheckpoints(response, undefined, release)
       } catch (err) {
         caughtUpCleanly = false
         if (this.#closed) return
         this.#failed(err)
       }
+      await Promise.all(held.map(async domain => {
+        if (this.#closed) return
+        if (!release.has(domain)) { caughtUpCleanly = false; return }
+        try { await this.session.catchUpFromBoot(response, domain) } catch (err) {
+          caughtUpCleanly = false
+          if (!this.#closed) this.#failed(err)
+        }
+        if (!this.#closed) this.#released(domain)
+      }))
     })()
     this.#checkpointRun = run.finally(() => {
       this.#checkpointRun = null
@@ -6182,7 +6194,8 @@ export class LogApplicationSession {
     if (found.length > 0 && !this.#closed) onPictures({ by: 'page', pictures: found })
   }
 
-  async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
+  /** `release`: takes the domains whose hold can end now, and leaves that to the caller (`LogSession.catchUpFromBoot`). */
+  async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>, release?: Set<string>): Promise<void> {
     if (this.#checkpointTrust === 'none') return
     this.#readingCheckpoints += 1
     try {
@@ -6196,11 +6209,17 @@ export class LogApplicationSession {
         if (!this.#takes(spec.domain) || !this.session.heldForCheckpoint(spec.domain)) continue
         // Released with no checkpoint under it: the domain replays from its genesis
         if (this.session.checkpointBaseOf(spec.domain) === undefined) perfCount('session.checkpoint.replayFromGenesis')
+        if (release !== undefined) { release.add(spec.domain); continue }
         this.session.holdForCheckpoint(spec.domain, false)
-        this.#peerOffers.delete(spec.domain)
-        this.#mesh?.reconcileDomain(spec.domain)
+        this.#released(spec.domain)
       }
     }
+  }
+
+  /** `domain` is held for no checkpoint any more: the linked peers bring what it lacks, too. */
+  #released(domain: string): void {
+    this.#peerOffers.delete(domain)
+    this.#mesh?.reconcileDomain(domain)
   }
 
   /**
@@ -6707,7 +6726,7 @@ export class LogApplicationSession {
   #heardChange(notice: unknown): void {
     const named = noticeTags(notice)
     if (isRecordLike(notice) && Array.isArray(notice.asked)) for (const one of notice.asked as unknown[]) {
-      if (Array.isArray(one) && typeof one[0] === 'string' && typeof one[1] === 'string') this.session.heardAsk(one[0], one[1], null)
+      if (Array.isArray(one) && typeof one[0] === 'string' && Number.isSafeInteger(one[1])) this.session.heardAsk(one[0], one[1] as number, null)
     }
     if (isRecordLike(notice) && noticeTagList(notice.lockboxes)) {
       if (this.#stored.size > KEYS_STORED_MAX) this.#stored.clear()

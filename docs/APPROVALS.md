@@ -16,8 +16,7 @@ await app.setApproval({
 
 | Guarded | What then takes an approval |
 |---|---|
-| `topic:<name>` | another program for the topic, another release line for it, withdrawing an entry of its domain, and what its program says takes one |
-| `topic:source/<name>` | which log stands behind the name for the programs of a domain (`setSource(name, rule, { for: domain })`, [other logs](SHOWN.md)). Guard a topic of that domain with it: that also covers withdrawing the entry that says it |
+| `topic:<name>` | another program for the topic, another release line for it, another log behind a name its domain goes by ([other logs](SHOWN.md)), withdrawing an entry of its domain, and what its program says takes one |
 | `branch:<name>` | publishing on it or taking its release back, and who gets which branch |
 | any | the rule itself |
 
@@ -76,6 +75,7 @@ button.onclick = async () => {
 
 - `object` hands over bytes the window wants to look at. `app.approvalObject` has what the log has. Git objects and published files are the page's to find.
 - `writes: 2` asks for two writes in one window with one yes, such as a merge and the release made from it.
+  A single call that makes several entries counts as one write: it marks each but the last with `more` in its `ApprovalAsk`.
 - `request(kind, of)` asks for what a host added (`kinds`).
 - `key(creator)` gives the key (`{ id, publicKey }`) that approves in the log that this device begins or that one began, once somebody used their passkey for it. Name it when you make the log (`signers: { proofs: { [id]: 'passkey' } }`).
   In a log without a passkey `changeSigners` adds it, which takes the days that one key alone takes: else whoever has a device could add their own.
