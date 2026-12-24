@@ -728,6 +728,8 @@ from the registers: only those at which somebody can do something for the last t
   is approved (`approvalScope: 'every'`) the vote comes at once. A vote for anything else that happens before does it too.
 - **No vote** for an end that was moved before it came, for whoever may go on by another right, and for a sign-in that runs out: whoever signs in again may do the same. A thousand guests a day cost
   nothing, and a thousand people a day with an end of their own at most 24 votes.
+- **A guest whose sign-in has run out** can date back until somebody votes on the domain next. They could as well sign in again, so nothing is gained by it. If their account is put out (`ban`, `removePerson`),
+  that is an entry, and it closes like any other. If the account was closed only where they signed in, the log knows nothing of it: whoever is not to write any more has to be put out here.
 - **What was written in time and arrives after that** waits on its author's device, visibly, and goes in once they may write again. Being out counts more than the date.
 
 ## 3. Mapping every authority relation

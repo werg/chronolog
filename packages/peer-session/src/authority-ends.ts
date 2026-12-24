@@ -25,8 +25,9 @@ export function endsIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, doma
   if (known !== undefined) return known
 
   const state = authorityStateOf(genesis, regs), whole = domain === AUTHORITY_DOMAIN
-  const targets = new Set([whole ? PAGE : domainTarget(domain)])
-  for (const { target } of regs.grants.values()) if (whole || domainOf(state, target) === domain) targets.add(target)
+  // Of the authority all that any domain has: none is final past it
+  const targets = new Set(whole ? [PAGE, ...regs.domainPrivacy.keys()].map(at => (at === PAGE ? PAGE : domainTarget(at))) : [domainTarget(domain)])
+  for (const target of [...[...regs.grants.values()].map(g => g.target), ...regs.cuts]) if (whole || domainOf(state, target) === domain) targets.add(target)
   // Whoever only reads writes nothing
   const caps = [...new Set([...regs.roleDefs.values()].flatMap(r => r.caps))].filter(cap => cap !== 'read')
   const asked = [...targets].flatMap(target => caps.map(cap => [cap, target] as const))
@@ -62,14 +63,11 @@ export function endsIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, doma
   return sorted
 }
 
-/** When a domain closed through `afterMs` has to close because of ends, or null. A page that lets nobody in unseen doesn't wait for others. */
-export function nextEnd(genesis: AuthorityGenesis, regs: AuthorityRegisters, domain: string, afterMs: number): number | null {
-  const first = endsIn(genesis, regs, domain).find(end => end > afterMs)
-  return first === undefined ? null : first + (regs.approvalScope === 'every' ? 1 : END_WAIT_MS)
-}
-
-/** The ends that `domain`, closed through `afterMs`, has to be closed past at `nowMs`: all that have passed, once the first of them has waited long enough. */
-export function rightEnds(genesis: AuthorityGenesis, regs: AuthorityRegisters, domain: string, afterMs: number, nowMs: number): readonly number[] {
-  const due = nextEnd(genesis, regs, domain, afterMs)
-  return due === null || nowMs < due ? [] : endsIn(genesis, regs, domain).filter(end => end > afterMs && end < nowMs)
+/**
+ * The ends that `domain`, closed through `afterMs`, has yet to be closed past, each with when that is due. They wait for each other, so that one vote closes
+ * past all that have passed since the first; a page that approves every device doesn't wait.
+ */
+export function openEnds(genesis: AuthorityGenesis, regs: AuthorityRegisters, domain: string, afterMs: number): readonly { readonly t: number; readonly knownMs: number }[] {
+  const ends = endsIn(genesis, regs, domain).filter(end => end > afterMs), due = ends.length === 0 ? 0 : ends[0]! + (regs.approvalScope === 'every' ? 0 : END_WAIT_MS)
+  return ends.map(t => ({ t, knownMs: Math.max(t, due) }))
 }
