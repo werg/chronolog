@@ -394,8 +394,11 @@ describe('batches and the authority', () => {
   it('ends what a removed one can bring as soon as its removal is final, also where no entry waits and whoever orders next has not heard of it', async () => {
     const { clock, writer, a, m, w, q } = await governedLog(), { height } = q.finality('notes').sequence!
     const early = await write(w, 'dated before')
-    clock.t += 5
-    expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    // Two changes that one closing covers share a batch
+    for (const principalHex of [writer.id, q.identity.id]) {
+      clock.t += 5
+      expect(await m.submitAuthority(principalHex === writer.id ? [{ relation: 'revoke_device', principalHex }] : [{ relation: 'revoke_grant', subject: `pid:${principalHex}`, role: 'reader', target: 'page' }])).toMatchObject({ ok: true })
+    }
     const removedMs = m.authority!.latestTimeMs
     await settle(clock, SLACK + 10, a, m, q)
     const { batch } = q.sequenceCertificates('notes').at(-1)!
@@ -406,6 +409,39 @@ describe('batches and the authority', () => {
     await give(q, 'notes', [held(w, 'notes', early)!])
     await order(clock, 1, a, m, q)
     for (const s of [a, m, q]) expect(accepted(s)).toEqual(['first'])
+  }, 120_000)
+
+  it('makes no batch for a removal alone where one with entries goes by it already', async () => {
+    const { clock, writer, a, m, w, q } = await governedLog(), { height } = q.finality('notes').sequence!
+    expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    clock.t += 5
+    await write(a, 'y')
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, m, w, q)
+    const since = q.sequenceCertificates('notes').filter(c => c.batch.height > height)
+    expect(since.filter(c => c.batch.authorityMs - m.authority!.latestTimeMs >= 0)).toHaveLength(since.length)
+    expect(accepted(q)).toEqual(['first', 'y'])
+    expect(q.finality('notes').sequence!.height).toBe(height + 1)
+  }, 120_000)
+
+  it('takes nothing from a removed one in a batch dated more than the window after the removal, though whoever orders never hears of it', async () => {
+    const { clock, writer, a, m, w, q } = await governedLog()
+    expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    const removedMs = m.authority!.latestTimeMs, { height } = q.finality('notes').sequence!
+    for (let i = 0; i < 10; i++) {
+      clock.t += WINDOW / 4
+      await gossip(a, m)
+      for (const s of [a, m]) await s.publishVotes()
+      await give(q, 'notes', [held(w, 'notes', await write(w, `after ${i}`))!])
+      await q.publishBatches()
+    }
+    const named = q.sequenceCertificates('notes').filter(c => c.batch.height > height && c.batch.ids.length > 0)
+    expect(named.length).toBeGreaterThan(0)
+    expect(clock.t).toBeGreaterThan(removedMs + 2 * WINDOW)
+    expect(Math.max(...named.map(c => c.batch.atMs))).toBeLessThanOrEqual(removedMs + WINDOW)
+    // Once it hears of the removal, nothing more; what got in stays
+    const got = accepted(q)
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, m, q)
+    for (const s of [a, m, q]) expect(accepted(s)).toEqual(got)
   }, 120_000)
 
   it('is not stopped by changes that never get final: neither one, nor many by the same author', async () => {

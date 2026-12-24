@@ -25,6 +25,22 @@ describe('bounded property verification of the named ABI', () => {
     expect(result.scope).toMatchObject({ coverage: { accepted: 16, rejected: 16, namedInvocations: 16 } })
   })
 
+  it('names effects by the write, the place of the command and the slot', async () => {
+    const result = await verify(`
+      import { defineReducer } from 'chronolog/reducer';
+      export default defineReducer({ initialState: null, commands: {
+        publish: { input: { type: 'object', properties: {} },
+          run(state, args, tx, ctx) {
+            const id = ctx.effectId('receipt');
+            if (id !== ctx.effectId('receipt') || id === ctx.effectId('other') || !/^[0-9a-f]{64}$/.test(id)) throw new Error('effect_identity_mismatch');
+            return id;
+          } },
+      } });
+    `)
+    expect(result.verdict).toBe('passed-bounded')
+    expect(result.scope).toMatchObject({ coverage: { accepted: 16, rejected: 16, namedInvocations: 16 } })
+  })
+
   it('finds a crash in a named command that malformed-only fuzzing cannot reach', async () => {
     const result = await verify(`
       import { defineReducer } from 'chronolog/reducer';

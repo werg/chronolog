@@ -371,7 +371,7 @@ export interface LogSubmission {
    * earlier-authored write arrived and moved a topic it assumed, its signers or the service refused
    * it). `report` (the default): the refusal is recorded on the device (`refusals()`, `onRefusal`)
    * until the app acknowledges it. `rebase`: when the code is one of `rebaseOn`, the session signs
-   * the same updates again on the current state, under the same `operationId` (required), each
+   * the same updates again on the current state, as the same request (`once`, required: both may turn out accepted, and then one counts), each
    * assumed topic assumed at its last write then; at most `MAX_REBASES` times, then reported. Only
    * for a write whose effect is right on any state its assumptions allow (append-only input). A
    * write refused at once in the fold is never rebased (the app saw that refusal), only reported.
@@ -2182,8 +2182,8 @@ export class LogApplicationSession {
     if (first === undefined) throw new Error('SUBMIT_EMPTY')
     const onLateRefusal = submission.onLateRefusal ?? 'report'
     if (onLateRefusal !== 'report' && onLateRefusal !== 'rebase') throw Object.assign(new Error('ON_LATE_REFUSAL_INVALID'), { code: 'ON_LATE_REFUSAL_INVALID' })
-    // A rebase is the same request signed again: it needs the request's name
-    if (onLateRefusal === 'rebase' && operationId === undefined) throw Object.assign(new Error('REBASE_NEEDS_OPERATION_ID'), { code: 'REBASE_NEEDS_OPERATION_ID' })
+    // The write it was refused for may fall away later, and then both would count
+    if (onLateRefusal === 'rebase' && submission.once === undefined) throw Object.assign(new Error("REBASE_NEEDS_ONCE: name it, for example once: { name: 'coffee-bill', ends: Date.now() + 86_400_000 }"), { code: 'REBASE_NEEDS_ONCE' })
     if (submission.rebaseOn !== undefined && (!Array.isArray(submission.rebaseOn) || submission.rebaseOn.some(c => typeof c !== 'string' || c.length === 0))) {
       throw Object.assign(new Error('REBASE_ON_INVALID'), { code: 'REBASE_ON_INVALID' })
     }
@@ -2439,7 +2439,7 @@ export class LogApplicationSession {
     return { state: rejected ?? { kind: 'pending' }, attempts }
   }
 
-  /** Sign write `own` again on the current state, under its operation id (`onLateRefusal: 'rebase'`). */
+  /** Sign write `own` again on the current state, as the same request (`onLateRefusal: 'rebase'`). */
   async #rebase(own: OwnWriteRecord, refused: { readonly factId: string; readonly code: string }): Promise<string> {
     const [first, ...rest] = decodeLogWire(own.updates) as { readonly topic: string; readonly command: string; readonly input: unknown }[]
     const domain = own.domain

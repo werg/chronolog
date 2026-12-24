@@ -159,10 +159,8 @@ export interface BatchBytes {
   readonly seal: Uint8Array
 }
 export interface BatchFact extends BatchBytes {
-  /** 32 bytes. */
+  /** The entry's (32 bytes). The ids of its effects are made from it (`effectId` in @chronolog/kernel). */
   readonly id: Uint8Array
-  /** The hash by which the log names the request (32 bytes, `commit('request', …)`). The ids of its effects are made from it. */
-  readonly request: Uint8Array
   /** The id of the key that signed the entry (32 bytes, `principalIdSync`), if one did. */
   readonly author?: Uint8Array
   /** The time that counts (ms): the one of its batch, for all its facts alike, where a log orders in batches; never the author's date there. */

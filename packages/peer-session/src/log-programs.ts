@@ -345,18 +345,6 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           // The account the author signed in as, member or guest: one person's devices share it
           ...(ctx.account !== undefined ? { account: ctx.account } : {}),
         },
-        // `ctx.effectId(slot)`: the request identity `(logId, application, scope, author, commandId)`,
-        // so a retried request derives the same effect ids
-        effectIdentity: {
-          request: {
-            logId: options.logId,
-            topic: 'application',
-            partition: ctx.label === 'public' ? 'public' : `encrypted/${ctx.label}`,
-            author: ctx.authorHex,
-            commandId: ctx.request.id,
-          },
-          prefix: '',
-        },
         named: [...new Set([...ctx.updates.map(u => u.topic), ...ctx.expects])],
         readOnly: false,
         maxFuel: Math.max(1, ctx.meter.remaining),

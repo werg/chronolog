@@ -1,13 +1,18 @@
 // What may happen only once: asked for on two devices of one person, away from each other, it happens once, and every device says the same of it.
 import { SIGNED_IN } from '@chronolog/authority'
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { effectId } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
 
-const PAY = `export default { reduce(state, tx) {
+const PAY = `export default { reduce(state, tx, ctx) {
   const paid = state ?? [];
+  // One at a time, and each payment sets something off
+  if (tx.command === 'take') return paid.length > 0 ? { ok: false, code: 'taken' } : { ok: true, state: [ctx.effectId('go')] };
+  if (tx.command === 'free') return { ok: true, state: [] };
   if (tx.payload.amount > 10) return { ok: false, code: 'too_much' };
   return { ok: true, state: [...paid, tx.payload.amount] };
 }, query(state) { return state; } }`
@@ -167,6 +172,40 @@ describe('a write that counts once', () => {
     expect(await (await dan.write('paid', 'pay', { amount: 3 }, { once })).materialized()).toMatchObject({ outcome: 'accepted' })
     await settle(laptop, dan, desk)
     for (const app of [phone, desk, await open()]) { await app.caughtUp(); expect(await app.query('paid', null)).toEqual([3]) }
+  }, 60_000)
+
+  it.each(['before', 'after'] as const)('counts once, and sets off one thing, when the write signed again and the first one both turn out right, %s that is final', async when => {
+    const done: (() => unknown)[] = []
+    try {
+      const { clock, desk, device, settle } = await page(d => { done.push(d) }), phone = await device('acct:ann'), once = { name: 'fee', ends: START + DAY }
+      const at = clock.ms + 10
+      clock.ms += 20
+      const first = await phone.submit({ updates: [{ topic: 'paid', command: 'take', input: {} }], once, onLateRefusal: 'rebase', rebaseOn: ['taken'] })
+      expect(await first.materialized()).toMatchObject({ outcome: 'accepted' })
+      // Somebody was there before, and gave it back since
+      const taken = await desk.submit({ updates: [{ topic: 'paid', command: 'take', input: {} }], authorTimeMs: at })
+      clock.ms += 20
+      await desk.write('paid', 'free', {})
+      await desk.caughtUp()
+      clock.ms += 20
+      await phone.caughtUp()
+      await phone.recheckOwnWrites()
+      const again = (await (await phone.operations.get(phone.session.requestNamed(once.name, once.ends).id))!.inspect()).opId
+      expect(again).not.toBe(first.id)
+      const effect = (entry: string) => bytesToHex(effectId(hexToBytes(entry), 0, 'go'))
+      expect(await phone.query('paid', null)).toEqual([effect(again)])
+      if (when === 'after') await settle(phone, desk)
+      await desk.withdraw([taken.id])
+      await settle(phone, desk)
+      await settle(phone, desk)
+      // The first stands first, and was given back; the second is the same request
+      const last = await device('acct:bob')
+      for (const app of [phone, desk, last]) {
+        expect(await app.query('paid', null)).toEqual([])
+        expect([first.id, again].map(id => app.session.finalCommands('app', { limit: 20 }).find(c => c.factId === id)?.parts[0]?.outcome)).toEqual(['accepted', 'rejected'])
+      }
+      expect(await phone.refusals()).toEqual([])
+    } finally { for (const d of done) await d() }
   }, 60_000)
 
   it('leaves the count to an earlier try that turns up after the withdrawal', async context => {

@@ -165,13 +165,14 @@ device's write that was authored earlier arrives and moves a topic the write ass
 session follows each write it made until the write is final, and keeps that record
 in the device store so it survives a reopen. A refused write is never lost unseen:
 
-- `submit({ ..., onLateRefusal: 'rebase', operationId })`: when the late refusal's
+- `submit({ ..., onLateRefusal: 'rebase', once: { name, ends } })`: when the late refusal's
   code is one of `rebaseOn` (default `['ASSUMPTION_FAILED']`), the session signs the
-  same updates again on the current state, under the same operation id. Each topic
+  same updates again on the current state, as the same request. Each topic
   the write assumed is assumed again at its current last write. A rebase happens at
-  once, with no wait for finality. It applies once: the session rebases only while
-  none of the write's attempts is accepted. If the earlier write is refused after
-  all, the new assumptions refuse the rebased attempt, so only one attempt applies.
+  once, with no wait for finality, and only while none of the write's attempts is
+  accepted. What the first attempt was refused for can still fall away, by a late
+  refusal or a withdrawal. Then both attempts would be right, and the request
+  counts once: that is why a rebase needs `once`.
   Each tab claims an attempt in the store before signing it. Use `rebase` only for a
   write that is right on any state its assumptions allow, such as append-only input.
   After `MAX_REBASES` attempts, the write is reported instead.

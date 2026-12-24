@@ -1,6 +1,6 @@
 import { give } from './entries.fixture.js'
 import * as effectIdentity from './log-effects.js'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -345,7 +345,7 @@ describe('the application session over a log service', () => {
     await bot.close()
   }, 60_000)
 
-  it('names a write\'s effects by the write itself (ctx.effectId), the same when the write is folded again', async () => {
+  it('names a write\'s effects by its entry (ctx.effectId), the same when the write is folded again', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
@@ -356,7 +356,7 @@ describe('the application session over a log service', () => {
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
       modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
     await setup.bootFromHost()
-    const program = 'export default { reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), ctx.effectId("notify", 0)] } }, query(state) { return state ?? [] } }'
+    const program = 'export default { reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), ctx.effectId("notify")] } }, query(state) { return state ?? [] } }'
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     const store = new MemoryBytesStore()
@@ -370,15 +370,53 @@ describe('the application session over a log service', () => {
     expect(ids).toHaveLength(2)
     expect(ids[0]).toMatch(/^[0-9a-f]{64}$/u)
     expect(ids[0]).not.toBe(ids[1])
-    // Whoever knows the request names the same effects without a session (`@chronolog/peer-session/effects`)
-    const named = (commandId: string) => effectIdentity.applicationEffectId({ logId: genesis.logId, topic: 'application', partition: 'public', author: owner.id, commandId }, 'notify')
-    expect([named('add-a'), named('add-b')]).toEqual(ids)
+    // Whoever holds the entry names the same effects without a session (`@chronolog/peer-session/effects`)
+    const named = [first, second].map(o => bytesToHex(effectIdentity.effectId(hexToBytes(o.id), 0, 'notify')))
+    expect(named).toEqual(ids)
     await app.close()
     // Folded again on another device: the same effect ids
     const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await other.sync()
     expect(await other.query<string[]>('notes', null)).toEqual(ids)
     await other.close()
+  }, 60_000)
+
+  it('two devices with one key that write at the same moment with the same number: one is refused, and nothing else follows from it', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const shared = createLogIdentity()
+    // Another key orders the log: one that two devices use must not
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: shared, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    let ms = Date.now()
+    const open = () => LogApplicationSession.open({ genesis, identity: shared, host, store: new MemoryBytesStore(), now: () => ms, syncIntervalMs: 0 })
+    const one = await open()
+    await one.sync()
+    const program = 'export default { reduce(state, tx) { const s = state ?? []; return tx.payload.number === s.length + 1 ? { ok: true, state: [...s, tx.payload.text] } : { ok: false, code: "number:used" } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await one.cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await one.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    await one.sync()
+    const two = await open()
+    await two.sync()
+    ms += 1_000
+    // Neither knows of the other's yet, so both take the first number
+    const both = [await one.write('notes', 'add', { number: 1, text: 'a' }), await two.write('notes', 'add', { number: 1, text: 'b' })]
+    for (const app of [one, two, one, two]) await app.sync()
+    const outcomes = await Promise.all(both.map(o => o.materialized()))
+    expect(outcomes.map(o => o.rejectionCode).sort()).toEqual([null, 'number:used'].sort())
+    const refused = outcomes[0]!.outcome === 'rejected' ? one : two, other = refused === one ? two : one
+    // The key is as good as before, on both, and the topic goes on
+    ms += 1_000
+    const next = await refused.write('notes', 'add', { number: 2, text: 'c' })
+    expect(await next.materialized()).toMatchObject({ outcome: 'accepted' })
+    for (const app of [refused, other]) await app.sync()
+    const last = await other.write('notes', 'add', { number: 3, text: 'd' })
+    expect(await last.materialized()).toMatchObject({ outcome: 'accepted' })
+    for (const app of [other, refused]) await app.sync()
+    expect(await one.query<string[]>('notes', null)).toEqual([refused === one ? 'b' : 'a', 'c', 'd'])
+    expect(await two.query('notes', null)).toEqual(await one.query('notes', null))
+    for (const app of [one, two]) {
+      expect(app.session.finality('notes').equivocations).toEqual([])
+      await app.close()
+    }
   }, 60_000)
 })
 

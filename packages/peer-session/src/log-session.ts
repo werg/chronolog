@@ -206,7 +206,7 @@ import {
   policyFor,
   strictest,
   sampled,
-  type DerivationModule, requestHash, commandsOf, commandTopics } from './log-session-derivations.js'
+  type DerivationModule, commandsOf, commandTopics } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { MAX_WITHDRAWN_SEALINGS } from './authority-relations.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
@@ -3387,12 +3387,6 @@ export class LogSession {
   async prove(domain: string, path: Path, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly cut?: FinalCut; readonly witness: Uint8Array }> {
     this.#assertOpen()
     return (await this.#batchCalls()).prove(domain, path, at, options)
-  }
-
-  /** The hash by which the log names what the write `factId` asks for: the ids of its effects are made from it (`ctx.effectId`). */
-  requestOf(domain: string, factId: string): string | undefined {
-    const entry = this.#entries.known.get(domain)?.get(factId)
-    return entry === undefined ? undefined : requestHash(this.logId, domainLabel(this.#domainSpecs.get(domain))!, entry)
   }
 
   /** What answers these calls, loaded with the first one. */
