@@ -234,14 +234,14 @@ it('an entry takes under its seal the keys of all who signed in it, and no other
   const [author, along, signer, absent, stranger] = Array.from({ length: 5 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
   const wholeOf = ({ publicKey }: LogPrincipalIdentity) => [KEY_SCHEME, publicKey] as const, inOrder = (...keys: readonly LogPrincipalIdentity[]) => keys.map(wholeOf).sort((a, b) => compareBytes(a[1], b[1]))
   const keyOf = keysBeside([author, along, signer, stranger].map(wholeOf)), seed = new Uint8Array(32).fill(3), idOf = ({ publicKey }: LogPrincipalIdentity) => principalIdSync(publicKey)
-  const inner: EntryPart[] = [['request', 'a', null], ['do/0', 'a', 'add', 1], ['with', [idOf(along), idOf(signer)].sort(compareBytes)]]
+  const inner: EntryPart[] = [['request', 'a', null], ['do/0', 'a', 'add', 1], ['with', [idOf(along)]], ['signers', [idOf(signer)]]]
   const head = { log: new Uint8Array(32).fill(1), domain: 'notes', by: idOf(author), at: 1 }
   const around: EntryPart[] = [entryPart({ head, seed, parts: inner, seal: { signatures: [] } })]
   const read = (parts: readonly EntryPart[], contents: Uint8Array) => readContents({ root: entryRoot(seed, parts), content: null }, contents)
   expect(read(inner, entryContents(seed, inner, keyOf))?.keys).toEqual(inOrder(along, signer))
   // Around a hidden author's stands a pseudonym
   expect(read(around, entryContents(seed, around, keyOf))?.keys).toEqual(inOrder(author, along, signer))
-  expect(() => entryContents(seed, [inner[0]!, ['with', [idOf(absent)]]], keyOf)).toThrow('ENTRY_KEY')
+  expect(() => entryContents(seed, [inner[0]!, ['signers', [idOf(absent)]]], keyOf)).toThrow('ENTRY_KEY')
 
   // A copy with one too few, one too many or another one is none
   const with_ = (keys: unknown) => read(around, encodeKernelCbor([seed, around, keys]))

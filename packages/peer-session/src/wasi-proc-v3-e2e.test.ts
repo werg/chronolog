@@ -126,7 +126,8 @@ export default {
     const runs = ((state && state.runs) || 0) + 1;
     return {
       ok: true,
-      state: { runs, last: out.stdout, exitCode: out.exitCode, driveOutput: { opId: tx.opId, commands: out.commands } },
+      state: { runs, last: out.stdout, exitCode: out.exitCode },
+      applies: [{ topic: 'vfs', commands: out.commands }],
     };
   },
   query(state) { return state; },
@@ -134,7 +135,7 @@ export default {
 `
 
 describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
-  it('runs demand-paged WASI tool in a derivation with atomic vfs.applyFrom, local branch preview, and zero-exec trusting replica sync', async context => {
+  it('runs demand-paged WASI tool in a derivation that sends its files to the drive, local branch preview, and zero-exec trusting replica sync', async context => {
     clearPureWasiProcV3Memo()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity()
@@ -168,7 +169,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       maxFuel: 10_000_000,
     })
     const toolModRef = casRef(await writer.cas.put(utf8(TOOL_REDUCER), [], 'public'))
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
     expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: toolModRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
     await writer.sync()
 
@@ -195,7 +196,6 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
     const submission = { updates: [
       { topic: 'tool', command: 'run', input: {} },
-      { topic: 'vfs', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
     ] }
     const getContent = host.getContent.bind(host)
     // The host withholds the program, asked for or carried in a closure answer.
@@ -234,13 +234,12 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     await reader.session.flush()
     expect(await readerStore.entries()).toEqual(before)
 
-    // Preview on a local branch first: runs real wasi-proc-v3 + vfs.applyFrom without touching parent log!
+    // Preview on a local branch first: runs real wasi-proc-v3 and its drive without touching parent log!
     const branch = await writer.branch({ domain: 'os' })
     context.onTestFinished(() => branch.close())
     const preview = await branch.submit({
       updates: [
         { topic: 'tool', command: 'run', input: {} },
-        { topic: 'vfs', command: 'applyFrom', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
       ],
     })
     expect(preview.accepted).toBe(true)
@@ -296,7 +295,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       const program = casRef(await app.cas.put(buildVfsCopyWasm(), [], 'public'))
       const descriptor = await putWasiProcV3Descriptor(app.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 })
       const module = casRef(await app.cas.put(utf8(TOOL_REDUCER), [], 'public'))
-      expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+      expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
       expect((await app.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       await app.sync()
       expect((await (await app.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: 'live-prolly-input' } })).finalized()).outcome).toBe('accepted')
@@ -405,7 +404,7 @@ export default {
 };`
     const bind = async (topic: string, reads: string) => expect((await writer.session.bindTopic({ domain: 'os', topic,
       module: casRef(await writer.cas.put(utf8(reducer(reads)), [], 'public')), config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
     await bind('tool', ', reads: true')
     await bind('plain', ", reads: 'yes'")
     const write = async (topic: string, command: string, input: unknown) => expect(await (await writer.write(topic, command, input)).finalized()).toMatchObject({ outcome: 'accepted' })
@@ -499,12 +498,12 @@ export default {
     const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['tool'], intentId: tx.opId }, context: { drive: ctx.topic('vfs') } });
     if (out.rejected) return { ok: false, code: out.rejected };
     const runs = [...(state?.runs || []), { stdout: out.stdout, commands: out.commands }];
-    return { ok: true, state: { runs, driveOutput: { opId: tx.opId, commands: out.commands } } };
+    return { ok: true, state: { runs }, applies: [{ topic: 'vfs', commands: out.commands }] };
   },
   query(state) { return state; },
 };`
     const modRef = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
     expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
 
     const secretInput = 'top-secret-payload-99182'
@@ -512,7 +511,8 @@ export default {
     expect((await seedOp.materialized()).outcome).toBe('accepted')
 
     // 1. Ephemeral simulate in private domain commits nothing
-    const sim = await writer.simulate({ updates: [{ topic: 'tool', command: 'run', input: {} }] })
+    // Of another input than the run below, which so is a run of its own
+    const sim = await writer.simulate({ updates: [{ topic: 'tool', command: 'run', input: { preview: true } }] })
     expect(sim.outcomes[0]!.outcome).toBe('accepted')
     expect((sim.states.tool as { runs: { stdout: string }[] }).runs[0]!.stdout).toBe(secretInput)
     expect(await writer.query('tool', null)).toBeNull()
@@ -523,7 +523,6 @@ export default {
       const bRun = await branch.submit({
         updates: [
           { topic: 'tool', command: 'run', input: {} },
-          { topic: 'vfs', command: 'applyFrom', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
         ],
       })
       expect(bRun.accepted).toBe(true)
@@ -541,7 +540,6 @@ export default {
     const runOp = await writer.submit({
       updates: [
         { topic: 'tool', command: 'run', input: {} },
-        { topic: 'vfs', command: 'applyFrom', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
       ],
     })
     expect((await runOp.finalized()).outcome).toBe('accepted')

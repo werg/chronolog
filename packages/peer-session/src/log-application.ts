@@ -25,7 +25,7 @@ import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLin
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits } from '@chronolog/kernel'
-import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
+import { commandIdOf, decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -420,6 +420,11 @@ export interface LogOperationInspection {
 export interface LogOperation {
   readonly id: string
   readonly operationId: string
+  /**
+   * What the programs see as `tx.opId`, one for each command in order: so the app knows by which name a record was made. It stays
+   * when the write is signed again, and `operations.get` finds the write by it.
+   */
+  readonly commandIds: readonly string[]
   readonly stored: true
   inspect(): Promise<LogOperationInspection>
   /** Its outcome as folded here, once folded, or `rejected` with `withdrawn` (never waits for finality; the final outcome can differ). */
@@ -742,6 +747,8 @@ interface StoredOperation {
   readonly domain: string
   readonly factId: string
   readonly parts: number
+  /** What its programs know its commands by (`LogOperation.commandIds`). */
+  readonly commandIds: readonly string[]
   readonly authorTimeMs: number
   readonly visibility: 'public' | 'encrypted'
   /** Facts it was signed as before (`LogOperationInspection.revisions`). */
@@ -1017,6 +1024,8 @@ export interface OpenLogApplicationOptions {
   /** The keys that came with this device's join (`LogEntered.lockboxes`), where it joined before it opened the log. */
   readonly lockboxes?: readonly GroupLockbox[]
 }
+
+const commandIdsOf = (entry: LogEntry): string[] => (entry.takes?.entry ?? entry).commands.map((_, i) => commandIdOf(entry, i))
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
   // A refused write names its cause: the part that refused, not the parts rolled back with it
@@ -2220,6 +2229,7 @@ export class LogApplicationSession {
       domain,
       factId: entry.id,
       parts: commandTopics(entry).length,
+      commandIds: commandIdsOf(entry),
       authorTimeMs,
       visibility,
     })
@@ -2262,7 +2272,7 @@ export class LogApplicationSession {
     this.#operations.set(id, record)
     // Start network push/broadcast immediately while own-write tracking persists to IndexedDB.
     this.#publicationDue()
-    // Kept by its request's id, which programs see (`tx.opId`), and by its fact id
+    // Kept by its request's id, its fact's, and those of its commands, which programs see (`tx.opId`)
     // Followed until final: refused later, it is rebased or reported, never lost unseen
     const folded = this.#outcomes(record)
     await this.#own.track({
@@ -2298,6 +2308,7 @@ export class LogApplicationSession {
       domain,
       factId,
       parts: commands.length,
+      commandIds: commandIdsOf(entry),
       authorTimeMs: entry.head.at!,
       visibility: domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted',
     }
@@ -2316,7 +2327,7 @@ export class LogApplicationSession {
     for (const { domain, factId } of entries) {
       const entry = this.session.ownEntry(domain, factId)
       if (entry === null || this.#own.follows(factId) || entry.commands.length === 0) continue
-      await this.#followStored(factId, { domain, factId, parts: commandsOf(entry).length, authorTimeMs: entry.head.at!, visibility: 'public' }, entry, {})
+      await this.#followStored(factId, { domain, factId, parts: commandsOf(entry).length, commandIds: commandIdsOf(entry), authorTimeMs: entry.head.at!, visibility: 'public' }, entry, {})
     }
   }
 
@@ -2399,7 +2410,7 @@ export class LogApplicationSession {
       if (next === undefined || attempts.includes(next)) break
       attempts.push(next)
     }
-    const base: StoredOperation = { domain: own.domain, factId: own.attempts[0]!, parts: own.parts, authorTimeMs: own.authorTimeMs, visibility: 'public' }
+    const base: StoredOperation = { domain: own.domain, factId: own.attempts[0]!, parts: own.parts, commandIds: [], authorTimeMs: own.authorTimeMs, visibility: 'public' }
     let rejected: Extract<OwnWriteState, { kind: 'rejected' }> | null = null
     for (const [i, factId] of attempts.entries()) {
       const newest = i === attempts.length - 1
@@ -2453,6 +2464,7 @@ export class LogApplicationSession {
       domain,
       factId: authored.factId,
       parts: own.parts,
+      commandIds: commandIdsOf(authored.entry),
       authorTimeMs,
       visibility: known?.visibility ?? (domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted'),
       revisions: [...(known?.revisions ?? []), { factId: refused.factId, code: refused.code }],
@@ -2571,7 +2583,7 @@ export class LogApplicationSession {
 
   #operationIndexes(operationId: string, record: StoredOperation): BytesStoreEntry[] {
     const value = utf8(JSON.stringify(record))
-    return [{ key: this.#operationKey(operationId), value }, { key: this.#factOperationKey(record.factId), value }]
+    return [this.#operationKey(operationId), ...[record.factId, ...record.commandIds].map(id => this.#factOperationKey(id))].map(key => ({ key, value }))
   }
 
   #operationKey(operationId: string): string {
@@ -2853,6 +2865,7 @@ export class LogApplicationSession {
       // The fact it was first signed as, across revisions and reopens
       id: first.revisions?.[0]?.factId ?? first.factId,
       operationId,
+      commandIds: first.commandIds,
       stored: true,
       inspect: () => Promise.resolve(inspect()),
       materialized: options => this.#folded(operationId, first, options?.signal).catch(error => { throw operationError(error, operationId, 'materialized') }),

@@ -74,8 +74,8 @@ export async function probeOutcomes(wasm: Uint8Array): Promise<Record<string, st
       so = next
     } while (so.next !== undefined)
   }
-  const { publicKey, message, good, bad: wrong } = signatures()
-  out['signatures'] = run(program, world, facts([signed(publicKey, message, good), signed(publicKey, message, wrong)]), store).outcomes.map(o => o.code).join()
+  const { publicKey, message, good, bad: wrong } = signatures(), by = store.meets(publicKey)
+  out['signatures'] = run(program, world, facts([signed(by, message, good), signed(by, message, wrong)]), store).outcomes.map(o => o.code).join()
   return out
 }
 

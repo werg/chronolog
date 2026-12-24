@@ -259,7 +259,7 @@ it('a process that meets such a file ends with its errno, and its page goes on',
     await app.sync()
     const std = await seedStandardModules(app.cas)
     const descriptor = await putWasiProcV3Descriptor(app.cas, { ...LIMITS, program: await resident(app.cas, change(CHANGES['written to at its end'])) })
-    await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })
+    await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })
     await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })
     await app.sync()
     const send = async (topic: string, command: string, args: JsonValue) => {

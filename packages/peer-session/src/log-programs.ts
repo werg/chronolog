@@ -6,7 +6,7 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type UsageCounterKind } from '@chronolog/kernel'
+import { APPLY, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
@@ -295,8 +295,11 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   // `config.results`: how many of its commands' results the topic keeps (kernel `DomainProgram.results`);
   // signed with the binding, so every replica keeps the same. A malformed one is ignored, as unknown config is
   const results = (binding.config as { results?: unknown } | null)?.results
+  // `config.takesFrom`: the topics whose writes this one takes (kernel `DomainProgram.takesFrom`)
+  const takesFrom = (binding.config as { takesFrom?: unknown } | null)?.takesFrom
   return {
     ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
+    ...(Array.isArray(takesFrom) && takesFrom.every((v): v is string => typeof v === 'string') ? { takesFrom } : {}),
     hash: binding.programHash,
     parallel: true,
     wellFormed: true,
@@ -304,6 +307,9 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     binding,
     async reduce(state, command, input, ctx) {
       if (unrunnable !== null) throw unrunnable
+      // Programs find their command in the input too: there as well, only the fold hands on what another topic sent
+      const asked = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
+      if (ctx.from === undefined && (asked?.command === APPLY || asked?.action === APPLY)) throw new ProgramRejectedError(`APPLY_ONLY_BY_FOLD:${ctx.topic}`)
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), declaredCapabilities: ctx.declaredCapabilities(), foldHeads: ctx.foldHeads() }),
         // A step runs only on state that stays: where the fold may still change what this read, it reads again first
@@ -318,10 +324,12 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         ...(ctx.updateIndex > 0 ? { earlierResults: ctx.updates.slice(0, ctx.updateIndex).map((_, i) => (ctx.resultOf(i) ?? null) as JsonValue) } : {}),
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
-        // `opId` and `operationId` name the request the write carries, which a retry of it keeps; `factId` the entry
+        // `opId` names this command, and nobody else can make one of the same name (`commandIdOf`); a write signed again
+        // keeps it. `operationId` is whatever its author called the request, `factId` the entry
         tx: {
           logId: options.logId,
-          opId: ctx.request.id,
+          opId: ctx.opId,
+          ...(ctx.from !== undefined ? { from: ctx.from } : {}),
           // The entry's id: what the fold's last writes name once it is accepted (`ctx.topicLastOpId`)
           factId: ctx.factId,
           author: ctx.authorHex,
@@ -355,7 +363,9 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         readOnly: false,
         maxFuel: Math.max(1, ctx.meter.remaining),
         priority: options.localAuthor !== undefined && ctx.authorHex === options.localAuthor ? 'own' : 'ingest',
-        contentReads: { declared: declaredContent({ commands: ctx.updates, says: [], notes: [], content: ctx.content, takes: null }, ctx.label) },
+        // What another topic sent names only content that its program could read, or made
+        contentReads: { declared: [...declaredContent({ commands: ctx.updates, says: [], notes: [], content: ctx.content, takes: null }, ctx.label),
+          ...(ctx.from !== undefined ? contentResourceHashes([input ?? null]) : [])] },
       }
       const res = await options.sandbox.invoke(invocation)
       chargeUsage(ctx, res.usage)
@@ -369,11 +379,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         throw new ProgramRejectedError(typeof rec['code'] === 'string' && rec['code'].length > 0 ? rec['code'] : 'reducer:rejected',
           typeof rec['detail'] === 'string' ? rec['detail'] : undefined)
       }
-      // `applies`: the topics whose `applyFrom` the fold runs right after this part (derived applies)
-      const applies = rec['applies']
-      if (applies !== undefined && (!Array.isArray(applies) || !applies.every(t => typeof t === 'string'))) {
-        throw new ProgramRejectedError('vm:invalid_reducer_return', 'applies')
-      }
+      // `applies`: commands for other topics, which the fold hands them right after this part and checks (derived applies)
+      const applies = rec['applies'] as unknown as readonly TopicCommands[] | undefined
       // `keep: true`: the state is as it was; `result`: what the command answers, which the topic keeps
       const { keep, result } = rec
       if (keep !== undefined && keep !== true) throw new ProgramRejectedError('vm:invalid_reducer_return', 'keep')
@@ -381,7 +388,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         state: keep === true || rec['state'] === undefined ? null : rec['state'],
         ...(keep === true ? { keep: true } : {}),
         ...(result !== undefined ? { result } : {}),
-        ...(applies !== undefined && applies.length > 0 ? { applies } : {}),
+        ...(applies !== undefined ? { applies } : {}),
       }
     },
     async query(state, input, queryOptions) {

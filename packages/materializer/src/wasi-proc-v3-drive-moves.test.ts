@@ -193,7 +193,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   const app = await open(identity)
   const descriptorRef = await putWasiProcV3Descriptor(app.cas, await descriptor(app.cas))
   const std = await seedStandardModules(app.cas)
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({
     domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptorRef] } },

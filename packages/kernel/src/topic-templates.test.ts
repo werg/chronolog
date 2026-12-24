@@ -10,7 +10,7 @@ const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fue
 
 let running = 0, most = 0
 const adds = (hash: string, by: number, instanceCommands?: readonly string[]): DomainProgram => ({
-  hash, parallel: true, ...(instanceCommands ? { instanceCommands } : {}),
+  hash, parallel: true, takesFrom: ['account/*'], ...(instanceCommands ? { instanceCommands } : {}),
   async reduce(state, command, input, ctx) {
     most = Math.max(most, ++running)
     try {
@@ -18,7 +18,7 @@ const adds = (hash: string, by: number, instanceCommands?: readonly string[]): D
       const n = (state as { n?: number }).n ?? 0
       if (command === 'refuse') throw new ProgramRejectedError('NO')
       if (command === 'names') return { state: { seen: Object.keys(ctx.readableTopics()).sort() } }
-      if (command === 'pay') return { state: { n: n - by }, applies: [input as string] }
+      if (command === 'pay') return { state: { n: n - by }, applies: [{ topic: input as string, commands: [{ command: 'add', arguments: {} }] }] }
       return { state: { n: n + by } }
     } finally { running-- }
   },

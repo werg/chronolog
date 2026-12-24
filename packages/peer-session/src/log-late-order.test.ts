@@ -110,6 +110,52 @@ async function deliver(p: Awaited<ReturnType<typeof page>>, by: LogApplicationSe
   expect(await handIn(p.host, p.logId, { domain: 'app', ...facts[0]! })).toMatchObject({ ok: true })
 }
 
+/** Each thing under the id its command has, as programs name what they make. */
+const NAMED = `export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.opId + ' ' + tx.payload + ' ' + tx.factId] } }, query(state) { return state ?? [] } }`
+
+it('what a late write makes has the same name after it is written again', async () => {
+  const p = await page({ module: NAMED })
+  const [early, late] = await away(p, ['one', 'two'])
+  const before = (await p.list(p.a)).filter(row => / (?:one|two) /u.test(row))
+  expect(before.map(row => row.split(' ')[0])).toEqual([early!.commandIds[0], late!.commandIds[0]])
+  p.a.setOnline(true)
+  await p.settle(p.a, p.b)
+  await p.settle(p.a, p.b)
+  const after = (await p.whole()).filter(row => / (?:one|two) /u.test(row))
+  expect(after.map(row => row.split(' ').slice(0, 2))).toEqual(before.map(row => row.split(' ').slice(0, 2)))
+  expect(after[0]!.split(' ')[2], 'it is another entry').not.toBe(before[0]!.split(' ')[2])
+  expect((await p.a.operations.get(early!.commandIds[0]!))?.id).toBe(early!.id)
+})
+
+it('two devices of one person use one name for two different writes: both show before the vote, and both count after it', async () => {
+  const p = await page(), second = await p.open(p.owner, new MemoryBytesStore(), p.host)
+  await second.caughtUp()
+  p.clock.t += 10
+  const one = await p.a.write('list', 'add', 'one', { operationId: 'same' })
+  p.clock.t += 10
+  const two = await second.write('list', 'add', 'two', { operationId: 'same' })
+  expect(one.commandIds).not.toEqual(two.commandIds)
+  for (const app of [p.a, second, p.b, p.a]) await app.sync()
+  // `b` only reads them: it can't know them from a write and its second copy but by what they ask for
+  for (const app of [p.b, second, p.a]) expect(await p.list(app)).toEqual(['one', 'two'])
+  await p.settle(p.a, second, p.b)
+  for (const app of [p.b, second, p.a]) expect(await p.list(app)).toEqual(['one', 'two'])
+  expect(await p.whole()).toEqual(['one', 'two'])
+  // The same commands under the same name from a device that hasn't heard of the first: until the vote it shows once, as a write sent
+  // again does, and then both count, since the log never drops one
+  const third = await p.open(p.owner, new MemoryBytesStore(), p.host)
+  await third.caughtUp()
+  p.clock.t += 10
+  await p.a.write('list', 'add', 'three', { operationId: 'again' })
+  p.clock.t += 10
+  await third.write('list', 'add', 'three', { operationId: 'again' })
+  for (const app of [p.a, third, p.b]) await app.sync()
+  expect(await p.list(p.b)).toEqual(['one', 'two', 'three'])
+  await p.settle(p.a, third, p.b)
+  expect(await p.list(p.b)).toEqual(['one', 'two', 'three', 'three'])
+  expect(await p.whole()).toEqual(['one', 'two', 'three', 'three'])
+})
+
 const once = (list: readonly string[], text: string) => list.filter(t => t === text).length
 
 describe('writes made offline on one topic, hours apart', () => {

@@ -99,6 +99,7 @@ interface Snapshot {
 interface WireOperation {
   readonly id: string
   readonly operationId: string
+  readonly commandIds: readonly string[]
 }
 
 type OwnerMessage =
@@ -204,7 +205,7 @@ export function serveLogApplication(
       // The other side is gone
     }
   }
-  const wire = (op: { readonly id: string; readonly operationId: string } | null): WireOperation | null => (op === null ? null : { id: op.id, operationId: op.operationId })
+  const wire = (op: WireOperation | null): WireOperation | null => (op === null ? null : { id: op.id, operationId: op.operationId, commandIds: op.commandIds })
   const subscriptions = new Map<number, AbortController>()
   /** Topics this attachment joined (released when it detaches). */
   const joins = new Map<string, number>()
@@ -703,6 +704,8 @@ export interface RemoteDemandLease {
 export interface RemoteLogOperation {
   readonly id: string
   readonly operationId: string
+  /** `tx.opId` of each command (`LogOperation.commandIds`). */
+  readonly commandIds: readonly string[]
   readonly stored: true
   inspect(): Promise<LogOperationInspection>
   materialized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
@@ -1081,6 +1084,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       : {
           id: w.id,
           operationId: w.operationId,
+          commandIds: w.commandIds,
           stored: true,
           inspect: () => call<LogOperationInspection>('operation.inspect', w.operationId).catch(error => { throw operationError(error, w.operationId, 'inspect') }),
           materialized: options => abortableCall<LogMaterialized>('operation.materialized', options ?? {}, w.operationId).catch(error => { throw operationError(error, w.operationId, 'materialized') }),
