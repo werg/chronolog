@@ -617,8 +617,8 @@ process sends as it ends is not refused, though the step is, as any whose output
 
 A process that changed as many paths of the drive as one fact can pay for goes on in a next step the
 same way, so unpacking a large archive is several steps. The fold applies a step's changes in one call
-with the fuel of its domain (`factFuel`), and the process tree allows a path for each 1,600 of it: 625
-by default, at most 5,000. What counts is each file written, linked or removed, each directory made, and
+with the fuel of its domain (`factFuel`), and the process tree allows a path for each 200 of it: 5,000
+by default, which is also the most. What counts is each file written, linked or removed, each directory made, and
 two for each entry a rename moves. A directory that holds more than one step may move is not renamed:
 `path_rename` answers `EXDEV`, as between two file systems, and `mv` copies it file by file.
 

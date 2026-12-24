@@ -1017,8 +1017,8 @@ function wakePipes(cur, changed, except, tx, ctx, events, chain) {
 }
 
 // What one changed drive path costs at most: its entry, its leaf of the tree and its share of the
-// branches written (512 each), what is read for them (64 each), and the command that names it.
-const PATH_FUEL = 1600;
+// branches written (64 each), what is read for them (8 each), and the command that names it.
+const PATH_FUEL = 200;
 const MAX_STEP_PATHS = 5000;
 
 // The inputs of a process's next step, without what waits in its inbox.

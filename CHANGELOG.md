@@ -172,6 +172,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **Loops of loads and stores take 15 % less time, and sums of products a third.** Fuel is no longer written back before each access: a crashed step is run once more to count it. A NaN is made canonical where its bits are read, not after each operation.
 - **Resident programs lose their page checks in public domains too**, without a copy of their memory. A small step of CPython there takes half as long. A program above 128 MiB no longer has a second copy of its memory kept to find what changed.
 - **Compiled programs and the answers of pure runs are kept by their size**, before 64 and 256 of them.
+- **A resident process sends up to 5,000 changed paths in a step**, before 625.
 - **A small step of a resident program is noted instead of saved.** Its checkpoint names the last one that has the memory and what each
   step since was given. The device that keeps the program goes on in it; another makes those steps again and checks that they
   end there. A step's output may therefore have no `memoryRoot`. `quantum.save: true` makes a step save (docs/WASI_PROCESSES.md,
