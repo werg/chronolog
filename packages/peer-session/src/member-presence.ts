@@ -23,6 +23,8 @@ export interface PresentVoters {
   readonly from: number
   /** Ascending. */
   readonly keys: readonly PrincipalId[]
+  /** Whose vote each of them gives, in the order of `keys`. The first voters have none: the policy names them, before anybody was enrolled. */
+  readonly people?: readonly string[]
   /** How many were enrolled when it was settled. Whoever lies may always be awake, so that says how many may lie, and not how many are there. */
   readonly enrolled: number
 }
@@ -48,19 +50,19 @@ export function turnMs({ keys }: Pick<PresentVoters, 'keys'>, me: PrincipalId, {
 /** With one liar in so many. At least one wherever there are enough others to stand it: with none, a signer with two chains could split the replicas. */
 export const liarsAmong = (oneLiarIn: number, enrolled: number): number => enrolled < 4 ? 0 : Math.max(1, Math.floor(enrolled / oneLiarIn))
 
-export const presentSegment = ({ from, keys, enrolled }: PresentVoters, oneLiarIn: number): SignerSegment => ({ from, signers: keys, liars: liarsAmong(oneLiarIn, enrolled) })
+export const presentSegment = ({ from, keys, people, enrolled }: PresentVoters, oneLiarIn: number): SignerSegment => ({ from, signers: keys, ...people === undefined ? {} : { people }, liars: liarsAmong(oneLiarIn, enrolled) })
 
 /** The voters after `change`, or why it can't be. */
 export function afterChange(before: PresentVoters, { from, came, gone }: PresenceChange, enrolled: Enrolled, oneLiarIn: number): PresentVoters | string {
   const had = new Set(before.keys), leave = new Set(gone)
   if (came.length + gone.length === 0) return 'nobody comes or goes'
   if (gone.some(key => !had.has(key)) || came.some(key => had.has(key))) return 'whoever goes voted, and whoever comes did not'
-  const keys = [...before.keys.filter(key => !leave.has(key)), ...came].sort(), people = keys.map(key => enrolled.get(key))
-  if (people.includes(undefined)) return 'somebody is not enrolled'
+  const keys = [...before.keys.filter(key => !leave.has(key)), ...came].sort(), people = keys.flatMap(key => enrolled.get(key) ?? [])
+  if (people.length < keys.length) return 'somebody is not enrolled'
   if (new Set(people).size < keys.length) return 'a person votes once'
   const all = new Set(enrolled.values()).size, liars = liarsAmong(oneLiarIn, all)
   if (keys.length === 0 || keys.length <= 3 * liars) return `more than ${3 * liars} must be there`
-  return { from, keys, enrolled: all }
+  return { from, keys, people, enrolled: all }
 }
 
 /** What to write by whom this device has `heard`; null where nothing changes, or it couldn't be. A person goes on with the key they vote with. */

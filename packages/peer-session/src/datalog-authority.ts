@@ -2097,7 +2097,7 @@ export function signsAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, pri
   return caps.includes('anchor') && roles.some(r => STANDARD_ROLES.find(d => d.name === r)?.caps.every(c => caps.includes(c)) ?? false)
 }
 
-/** Whoever votes while they are there, if they hold `anchor` on the page: each key with the person whose vote it gives. */
+/** Whoever votes while they are there, if they hold `anchor` on the page: each key with the person whose vote it gives. What works for somebody never holds it. */
 export function enrolledIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, at: number = regs.timeMs): Enrolled {
   return new Map([...authorityPrincipals(regs)].filter(key => capable(genesis, regs, key, 'anchor', PAGE, at)).map(key => [key, approverKey(regs, key)]))
 }

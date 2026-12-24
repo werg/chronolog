@@ -357,6 +357,9 @@ export class PlaceVoter {
       driver.question = question
       driver.given = votes.length
       driver.votes.open(question, { ...stretch.voters, from: stretch.from }, number, ahead)
+      // Whoever votes no more after this stretch has most likely left already
+      const next = this.#host.groupsAt(stretch.untilMs + 1)?.all.flatMap(s => s.voters.signers)
+      if (next !== undefined) for (const by of stretch.voters.signers) if (!next.includes(by)) driver.votes.left(by)
       for (const [by, ms] of this.#took) driver.votes.took(by, ms)
       return
     }

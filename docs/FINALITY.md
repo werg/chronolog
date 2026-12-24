@@ -339,18 +339,23 @@ the period ends. Everybody enrolled who is there gives one vote an hour even if 
 
 In a domain that settles its [histories by topic](#histories-by-topic) the voters of a period are drawn into groups once they are enough (`member-groups.ts`).
 Each group decides some of the topics, alone: it names, closes and settles them, and no word of anybody else counts there. The authority is always decided by all.
-How many groups there are follows from how many voters there are and from `L` (`groupCount`): each has less than a fifth of liars, and one with more comes up less than once in a million years,
-as calculated for hourly draws. Where each group could stand all the liars there are, twelve voters are enough for two groups. Beyond that it takes some 400 with one liar in ten, and far fewer with
-one in twenty.
+How many groups there are follows from how many voters there are and from `L` (`group-size.ts`): each has less than a fifth of liars, and one with more comes up less than once in a million years,
+as calculated for hourly draws. It takes 469 voters for two groups with one liar in ten, and 115 with one in twenty. 5,000 are nine groups, or 24. While they are fewer all decide together.
+
+**Everything counts and draws people, not keys** (`SignerSegment.people`). Somebody has one vote, however many devices they have, and what works for them has none.
 
 1. **A chain for each voter.** Once there are enough for groups, every voter begins one with `opens`: the first number of a hash chain, with one more for each hour of about a year.
-   So all its numbers are settled before anybody can know what they will draw. A device works its numbers out of its key and keeps nothing.
-2. **Eight say their next number,** in the minute after the voters of the next period are fixed. Who they are the last seed draws, among those whose chain began before it was known.
-   They wait until no voter would list an entry any more that changes who votes: whoever knew the numbers could pick those people by them.
-3. **The hash of the last seed and of the numbers that are in is the next seed.** It draws the groups, and which of them has which topic. A liar can only keep its number back, so eight of them
-   choose between 256 seeds at most, and the size of the groups reckons with that.
-4. **Groups are drawn only by a seed that has three before it, hour by hour.** Before that somebody could have picked their keys by one they knew. An hour in which nobody says a number begins that anew,
-   and until then, or while they are too few, all decide everything together. That is slower, and never less safe.
+   So all its numbers are settled before anybody can know what they will draw. A device works its numbers out of its key and keeps nothing. A chain takes part from the third hour after its first on (`AGED`).
+2. **Eight say their next number,** in the minute after the voters of the next period are fixed. Who they are the last seed draws. They wait until no voter would list an entry any more that changes
+   who votes: whoever knew the numbers could pick those people by them. In the first hour of a row 64 do, since the seed that they are drawn by has been known for long.
+3. **The hash of the last seed and of the numbers that are in is the next seed.** A liar can only keep its number back, so eight of them choose between 256 seeds at most, and the size of the groups
+   reckons with that. Each person's own hash with the seed says which group they are in, and each topic's which group decides it. So whoever stays away moves nobody else.
+4. **Groups are drawn only by a seed that has three before it, hour by hour.** An hour in which nobody says a number begins that anew, and until then all decide everything together. That is slower,
+   and never less safe.
+
+**If all eight openers ever lie,** they know the next seed an hour before the others. That gives them nothing they could use: other keys draw the same people, a new chain is too young, and nobody can
+move the others. The next eight are again anybody. To begin chains that suit them they would have to be all of the openers four times in a row. With one liar in five that happens less than once in ten
+thousand million years, and with one in ten it is far rarer still (calculated).
 
 A topic passes to another group only at the end of a period. That is a closing, and what stands for the history up to it is made of the time alone, so the next group needs nothing from the one before
 but that it closed. What one of them left open is settled by it also after its period has ended, beside what comes next. An entry in topics of several groups is decided by each for its own, in turns, as always.
@@ -425,14 +430,6 @@ The authority itself closes by windows, and so does a domain that takes entries 
   than the liars reckoned with, and only then, can what lasts still change.
 - **When topics close stays as it was chosen at the start** (`closingEveryMs`, `slackMs`, `maxFutureSkewMs`), since every place is named after it. Who votes can change.
 - **There is no finality certificate** for such a domain: a certificate names entries without their topics. What anybody can check is its signed root.
-
-### The draw
-
-With many members each topic is decided by a group of them (`member-groups.ts`). Whoever enrols fixes a
-hash chain with a number for each period. Once the list of those present is closed, eight openers drawn
-from all of them publish their next numbers, and the next seed is the hash of the last one and of the
-numbers that are in. Keeping numbers back is all a liar can do, which gives at most 256 seeds to choose
-from, and the groups are large enough for that. **Not wired yet.**
 
 ### Signers that lie
 

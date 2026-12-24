@@ -154,6 +154,8 @@ class Pace {
   /** `by` needed `ms` for its word. */
   took(by: string, ms: number): void { this.#ms.set(by, clamped(3 * ms)) }
   silent(by: string): void { this.#silent.set(by, (this.#silent.get(by) ?? 0) + 1) }
+  /** It is known to have left. */
+  left(by: string): void { this.#ms.set(by, LEAST_WAIT_MS) }
   /** A proposal came, however late. */
   proposed(by: string): void { this.#silent.delete(by) }
   /** This device gives itself the most there is: whether it is quick enough is for the others to say. */
@@ -441,6 +443,8 @@ export class VoteAgreements {
 
   /** `by` gave its word on something so long after this device did: that says how long its proposals take (`Pace`). */
   took(by: string, ms: number): void { this.#pace.took(by, ms) }
+  /** `by` is known to have left: nobody waits long for its proposals. */
+  left(by: string): void { this.#pace.left(by) }
 
   /** A checked and stored vote, each once. Those that `vote` made here are known. */
   receive(vote: AgreeingVote): void {

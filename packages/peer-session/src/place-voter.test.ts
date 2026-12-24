@@ -94,6 +94,24 @@ describe('members settle what comes next in each topic', () => {
     net.stop()
   })
 
+  it('waits hardly at all for a proposal of one who left, whoever is the first to propose', async () => {
+    const took: number[] = []
+    for (let i = 0; i < 5; i++) {
+      const net = network(5, 1), next = GENESIS + 30 * 60_000, gone = net.devices[i]!, there = net.devices.filter(d => d !== gone)
+      net.voters([GENESIS, net.devices], [next, there])
+      gone.awake = false
+      net.start(...there)
+      await net.run(next + 30_000 - net.clock.time)
+      const e = net.write(there[0]!, ['account/ada']), from = net.clock.time
+      await net.run(20_000)
+      expect(at(e, there)).toEqual(['in', 'in', 'in', 'in'])
+      took.push(Math.max(...there.map(d => d.decided.get(e.id)!.atMs)) - from)
+      net.stop()
+    }
+    if (process.env['PLACE_COST'] !== undefined) console.log('left', JSON.stringify(took))
+    expect(Math.max(...took)).toBeLessThan(3_000)
+  })
+
   it('four of whom one sleeps for half an hour: only the first payment waits for it', async () => {
     const net = network(4, 1), awake = net.devices.slice(0, 3)
     net.devices[3]!.awake = false

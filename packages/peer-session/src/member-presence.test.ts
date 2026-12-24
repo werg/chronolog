@@ -35,7 +35,8 @@ describe('members who validate while they are there', () => {
     expect(changeOf(before, FROM, enrolled, 10, () => true)).toBeNull()
     const change = changeOf(before, FROM, more, 10, without(all[3]!))!
     expect(change).toEqual({ from: FROM, came: [newcomer], gone: [all[3]] })
-    expect(afterChange(before, change, more, 10)).toEqual({ from: FROM, keys: [...all.filter(without(all[3]!)), newcomer].sort(), enrolled: 21 })
+    const keys = [...all.filter(without(all[3]!)), newcomer].sort()
+    expect(afterChange(before, change, more, 10)).toEqual({ from: FROM, keys, people: keys.map(k => more.get(k)), enrolled: 21 })
   })
 
   it('keeps the former voters where too few are left for the liars reckoned with, however few are awake', () => {
