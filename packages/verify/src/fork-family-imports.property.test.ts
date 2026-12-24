@@ -76,8 +76,8 @@ describe('fork-family command imports (Layer 3)', () => {
           expect((await host.pullAfter(log.logId, 'app', '')).entries.find(e => e.id === factId)!.entry).toEqual(fact.entry)
           if (again) {
             const [second] = await host.submitEntries(log.logId, { domain: 'app', items: [fact] })
-            // A retry returns the original receipt, not a fresh timestamp.
-            expect(second).toEqual(res)
+            // A retry returns the original receipt, not a fresh timestamp, and says nothing about the clock: when it came first is over
+            expect(second).toEqual({ ok: true, entry: res!.entry })
           }
         }
       },

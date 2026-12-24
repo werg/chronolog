@@ -226,8 +226,8 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 39 KB of Chronolog and its worker with 670 KB (gzip). The interpreter of programs and
-the content store come beside each other as a session opens, 729 KB with the start. `page-size.check.ts` holds
+A page's tab starts with 39 KB of Chronolog and its worker with 672 KB (gzip). The interpreter of programs and
+the content store come beside each other as a session opens, 731 KB with the start. `page-size.check.ts` holds
 all three to a limit and fails when something meant for later is in the first two:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
@@ -511,16 +511,10 @@ work costs none.
 **The authority-cut latency.** An application domain's cut never passes the authority domain's
 final cut (§7), and its signer sets and bindings are known only that far. A fact a committee
 domain's quorum lists in time is therefore accepted only once the authority domain is final past
-it. That takes the authority signers' first vote at least a slack after the fact. The added
-latency is the authority policy's `slackMs` plus at most one authority `intervalMs`.
+it. The authority's signers close it past the entries of every domain, at the same pace as those: `quietMs` after the last one, or for one that somebody waits
+for. So nothing is added where the same devices vote on both, and at most one `intervalMs` elsewhere.
 
-- **Measured.** In `log-finality.test.ts` ("finalizes with a committee quorum"), slack is 1,000 ms
-  and the owner signs every 100 ms. The quorum listed the fact as it was written, and it was
-  accepted 1,000 ms later. The test bounds the added time to [slack, slack + one interval] =
-  [1,000, 1,100] ms.
-- **Defaults.** With `DEFAULT_SETTLEMENT` on the authority domain (slack 600 s, interval 60 s), the
-  added latency is 10 to 11 minutes of wall time. It affects only `factStatus` and `whenFinal`:
-  writes and reads never wait for finality.
+It affects only `factStatus` and `whenFinal`: writes and reads never wait for finality.
 
 ## Ordered SQLite insertion
 
@@ -569,7 +563,7 @@ Measured on branch `perf-harness` (base `2207779f`) on the shared development ma
 
 - **Signature trace.** `vitest.bench.config.ts` instruments `@chronolog/protocol/primitives` for these runs only; the source is unchanged. Both signing paths and every verification request are reported to `bench/checks/sig-trace.ts`, which attributes each to a call site and an actor (service or member). It reports arithmetic verifications, memo hits, the verifications a deployment does (one per actor and signature) and same-actor repeats. The `perfCounters()` key `mldsa65.sign` counts only `signMLDSA65` with a key handle. It misses `signMLDSA65Sync`, which signs every fact, vote, signal frame and signed request. Use the trace for sign counts.
 - **`op-costs.check.ts`.** Per operation, it counts signatures, signed bytes, verifications, service requests, HTTP-wire bytes, pushed bytes, link frames and bytes, device and service store writes and reads, SHA-256 bytes and QuickJS calls. It runs on a three-member page with a public and a private domain. The operations are: author a public or private fact, upload it, receive it through the service, a presence update, a signal frame, an admission at 5 and at 50 members, and receiving a fact over a peer link, with and without the receiver's pulls. Set `BENCH_TABLES=1` for call-site tables and `BENCH_JSON=<file>` for the numbers.
-- **`server-load.check.ts`.** It measures 2, 6 and 12 members (`BENCH_LOAD_SIZES`; add 30 for a large page) with the peer mesh on and one pushed stream per member. Each phase runs five simulated minutes (`BENCH_LOAD_MINUTES`). The idle phase has no writes, and starts once the setup window has closed: the owner's closing vote, due `slackMs` (600 s) after the setup facts, and each member's one sync after it. That window's cost is reported apart as `setup` (requests per member, service store reads and writes), not gated. Above nine members the mesh counts as formed once every member is reached, since some wanted ring pairs never link. The active phase has one write a minute and one signal per member a minute. Per member-minute it reports requests, wire bytes, pushes, service store reads and writes, link frames and bytes, held sockets and held plain calls. It also reports mesh connection time and link count, the simulated time until a write is visible everywhere, and Track R's Cloudflare cost model.
+- **`server-load.check.ts`.** It measures 2, 6 and 12 members (`BENCH_LOAD_SIZES`; add 30 for a large page) with the peer mesh on and one pushed stream per member. Each phase runs five simulated minutes (`BENCH_LOAD_MINUTES`). The idle phase has no writes, and starts once the setup is closed: the owner's closing vote, half a second after the setup facts, and each member's one sync after it. The cost of that is reported apart as `setup` (requests per member, service store reads and writes), not gated. Above nine members the mesh counts as formed once every member is reached, since some wanted ring pairs never link. The active phase has one write a minute and one signal per member a minute. Per member-minute it reports requests, wire bytes, pushes, service store reads and writes, link frames and bytes, held sockets and held plain calls. It also reports mesh connection time and link count, the simulated time until a write is visible everywhere, and Track R's Cloudflare cost model.
 - **`no-finality-wait.check.ts`.** The settlement policy names one signer key that nobody holds, so the log never becomes final. These flows must finish within a time bound with zero `whenFinal` calls: author to own view, upload, receipt over a link, receipt through the service, a private write reaching a key holder, presence, the operation handle, and reopen. Flows that still wait are listed in `KNOWN_FINALITY_WAITS`. The check fails when a new flow starts waiting and when a listed flow stops waiting.
 - **`page-log.check.ts`** (added 2026-12-14, see "Cold boot: checked shortcuts" below). A reader's new device opens a page whose owner published a checkpoint after 24 or 48 facts, with 6 final facts after it. Gated: on a cold join, reducer calls per fact after the checkpoint (1), fact and signature verifications and service requests, the same at both sizes; the cold read's wall time to its first answer (a coarse ceiling); on a warm open of the unchanged log, reducer calls, verifications and requests (all 0) and the reopen time (a coarse ceiling). CI runs `pnpm bench:check` in its own job (`Performance budgets`).
 - `tools/check-bench-regression.ts`'s key-delivery check counts the sync that delivers the keys: 6 requests at 1,000 members, 4 at 100, and 3 lockbox uploads either way. `bench/pagelog.bench.ts` uses the host notary with a 120 s window, and its writer waits for finality before the cold readers start, since checkpoints are published only from the final prefix.
@@ -983,9 +977,9 @@ A device also no longer checks the closings and votes it signed itself.
 
 | | Folds a write, each device | CPU a write |
 | --- | --- | --- |
-| Page of 20 notes, a write every 100 ms, `slackMs` 1,500 | 1.8 → 1.0 | 44.4 and 45.1 → 37.1 and 41.3 ms |
-| Page of 300 notes (30 KB), every 200 ms, the same slack | 1.8 → 1.0 | 68.9 and 81.8 → 69.7 and 67.8 ms |
-| Page of 20 notes, every 400 ms, `slackMs` 150 | 1.5 → 1.0 | 61.5 and 67.8 → 57.2 and 63.0 ms |
+| Page of 20 notes, a write every 100 ms, final 1.5 s later | 1.8 → 1.0 | 44.4 and 45.1 → 37.1 and 41.3 ms |
+| Page of 300 notes (30 KB), every 200 ms, the same | 1.8 → 1.0 | 68.9 and 81.8 → 69.7 and 67.8 ms |
+| Page of 20 notes, every 400 ms, final 150 ms later | 1.5 → 1.0 | 61.5 and 67.8 → 57.2 and 63.0 ms |
 | chronolog-ledger, 4 members, 3 payments a second: a member | 2.0 → 1.1 | 160 and 198 → 136 and 165 ms |
 | The same, a replica that only reads | 2.0 → 1.1 | 119 and 141 → 97 and 113 ms |
 
@@ -1021,7 +1015,7 @@ are no separate checkpoints.
 
 - The window is 10 minutes, a signer signs once a minute, and today's last checkpoint was made just before the next one was due (256 entries, or 64
   votes). 140 entries are the window, 2 to 3 minutes until it is closed, and one more until the root is signed.
-- **How long closing takes depends on the rounds.** With L voters that may lie, a window closes 2 (L + 1) rounds after its end, and each voter votes in each round. So for ten
+- **How long closing takes depends on the rounds.** With L voters that may lie, a closing takes 2 (L + 1) rounds, and each voter votes in each round. So for ten
   voters it is entries against votes:
 
   | A round lasts | 1 may lie: entries | votes | 3 may lie: entries | votes |
@@ -1030,16 +1024,22 @@ are no separate checkpoints.
   | 30 s | 130 | 140 KB | 150 | 162 KB |
   | 5 s | 105 | 680 KB | 109 | 706 KB |
 
-  **30 s is the default for pages,** a setting of the policy (`roundMs`). Signers vote only while something is undecided. An entry then waits, with a window of 10 minutes:
+  Pages do without windows now: a voter closes a time half a second after the last entry it heard of ([when a signer votes](FINALITY.md#when-a-signer-votes)), and an
+  entry is final about a second after it was written. Measured over a real service, 40 ms away from everybody (`pnpm bench:finality`, ten writes, dgx):
 
-  | Voters that may lie | Rounds | Counts for sure, if it came in time | Final, and its place fixed |
-  |---|---|---|---|
-  | one voter alone | 1 | within 30 s | 10.5 to 11 min |
-  | several, none may lie | 2 | within 30 s | 11 to 11.5 min |
-  | 1 | 4 | within 30 s | 12 to 12.5 min |
-  | 3 | 8 | within 30 s | 14 to 14.5 min |
+  | Who votes | Final after, middle and slowest | A root everybody can start from, after that |
+  |---|---|---|
+  | The service alone | 0.64 s, 0.65 s | 0.18 s |
+  | The author alone | 0.58 s, 0.60 s | 0.18 s |
+  | The owner and the service | 0.67 s, 0.71 s | 0.20 s |
+  | Four, three are enough | 0.77 s, 0.83 s | 0.16 s |
+  | The same, one is away | 0.73 s, 0.78 s | 0.17 s |
+  | Four, one of whom may lie | 0.81 s, 0.92 s | 0.17 s |
+  | The same, one is away | 2.8 s, 7.0 s | 0.20 s |
 
-  Everything but the window itself is 0.5 to 4.5 minutes. A page that sets a shorter window gets its entries final that much sooner.
+  The last row is slow because the authority and then the domain are each agreed on, and each waits 3 s where the one who is away would have the turn. Beside somebody who types
+  without a pause, whoever waits for an entry has it final after 0.65 to 1.1 s; nobody had to write one twice. An active page of six
+  sends 1.25 requests a minute for each member, the votes among them.
 
 - Sizes: an entry 218 bytes without its signature (public, one part, no input), a vote 270 and 51 for each listing, a signature 3,309, a key 1,952. Today an
   entry has 5,495 and an empty anchor statement, which a vote replaces, had 7,421 (m).

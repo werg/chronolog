@@ -3,7 +3,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
-import { LogApplicationSession } from './log-application.js'
+import { LogApplicationSession, type LogOperation } from './log-application.js'
 import { createPseudonym } from './log-session-identity.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity } from './log-session.js'
 import type { BootResponse, StoredLogEntry } from './log-session-types.js'
@@ -33,7 +33,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   const groupId = 'b2'.repeat(32), key = generateEpochKey(), pseudonym = createPseudonym(), sealed = privacy === 'sealed'
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t,
-    finality: signers === 'one' ? notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) : { signers: { roles: ['owner', 'admin'] }, quorum: 2, slackMs: SLACK, intervalMs: 0 },
+    finality: signers === 'one' ? notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }) : { signers: { roles: ['owner', 'admin'] }, quorum: 2, quietMs: SLACK, intervalMs: 0 },
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['count'], ...(sealed ? { privacy: { content: { group: groupId }, authorTime: 'sealed' as const, author: 'pseudonym' as const } } : {}) }],
     ...(sealed ? { initialGroups: [groupEpoch(groupId, key, [pseudonym.publicKey])] } : {}),
   })
@@ -104,7 +104,8 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     const all = [owned, ...others, ...apps]
     for (const app of all) await app.caughtUp()
     if (signers === 'one') await host.vote()
-    clock.t += SLACK + 1
+    // Writes at a clock that stands still are dated a ms apart
+    clock.t += SLACK + 100
     for (let i = 0; i < 2; i++) { if (signers === 'one') await host.vote(); for (const app of all) await app.caughtUp() }
   }
   /** The owner's device publishes a checkpoint. No two votes of a key have the same date, and others may come before the one on the root: until that one has its own, this clock goes on. */
@@ -266,6 +267,7 @@ describe('history the service itself dropped', () => {
       // Nothing here waits for a network: without a pause Vitest hears nothing from this file for a minute, and calls the run failed
       if (i % 50 === 0) await new Promise(resolve => setImmediate(resolve))
     }
+    p.clock.t += 1_000
     await p.settle()
     // The service indexes a hidden time by its own clock, minutes ahead
     p.clock.t += 3_600_000
@@ -297,27 +299,30 @@ it('a write that came too late counts as pending until it is written again and s
   } })
   const app = await p.open(p.writer, new MemoryBytesStore(), late)
   goOffline(app)
-  for (let i = 0; i < 3; i++) await app.write('count', 'add', { id: `mine ${i}` })
+  const mine: LogOperation[] = []
+  for (let i = 0; i < 3; i++) mine.push(await app.write('count', 'add', { id: `mine ${i}` }))
   expect(app.status.pendingOperations).toBe(3)
+  // Others write meanwhile, so their date is closed past
+  p.clock.t += 50
+  await p.owned.write('count', 'add', { id: 'after' })
   for (let i = 0; i < 2; i++) await p.settle()
   heard = false
   app.session.setOnline(true)
   await app.sync()
   expect(app.session.pendingCount).toBe(0)
   heard = true
-  let gaps = 0
+  const again = async () => (await Promise.all(mine.map(async one => (await one.inspect()).revisions.length))).every(n => n > 0)
   for (let i = 0; i < 40; i++) {
     await app.sync()
     const { pendingOperations } = app.status
-    if (app.session.pendingCount === 0 && pendingOperations > 0) { gaps++; expect(pendingOperations).toBe(3) }
-    // Nothing pending: every other device gets them
-    if (pendingOperations === 0 && gaps > 0) break
+    if (await again() && pendingOperations === 0) break
+    // Known to be too late, and not on their way yet: they count as pending all the same
+    if (app.session.pendingCount === 0 && pendingOperations > 0) expect(pendingOperations).toBe(3)
     await new Promise(resolve => setTimeout(resolve, 5))
   }
-  expect(app.status.pendingOperations).toBe(0)
-  expect(gaps).toBeGreaterThan(0)
+  expect([await again(), app.status.pendingOperations]).toEqual([true, 0])
   await p.settle()
-  expect(await counted(p)).toEqual({ 'mine 0': 1, 'mine 1': 1, 'mine 2': 1 })
+  expect(await counted(p)).toEqual({ after: 1, 'mine 0': 1, 'mine 1': 1, 'mine 2': 1 })
 }, 60_000)
 
 it('a device waiting for a decision goes on by itself, with its notices coming in and nobody writing', async () => {

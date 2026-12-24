@@ -5,32 +5,35 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
+import { sharedPolicy } from './log-anchors.js'
 import { createLog, createLogIdentity, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
 
 const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5), LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
 /** Every step with its requests in order, and the most bytes up and down, in hundreds. `COST=1` prints what they are now. */
 const COST: Readonly<Record<string, readonly [requests: string, up: number, down: number]>> = {
-  'open the first time': ['boot getContent submitEntries submitEntries submitEntries', 243, 322],
-  'write': ['submitEntries pullAfter pullAfter pullAfter submitEntries', 179, 12],
-  'write in private': ['submitEntries pullAfter pullAfter pullAfter submitEntries', 182, 15],
-  'sync with nothing new': ['pullAfter pullAfter pullAfter', 60, 9],
-  'let a device in': ['submitEntries', 61, 9],
-  'that device opens': ['boot getContent submitEntries submitEntries', 186, 591],
+  'open the first time': ['boot getContent submitEntries submitEntries', 146, 224],
+  'write': ['submitEntries pullAfter pullAfter pullAfter', 102, 11],
+  'write in private': ['submitEntries pullAfter pullAfter pullAfter', 103, 11],
+  'sync with nothing new': ['pullAfter pullAfter pullAfter', 59, 7],
+  'let a device in': ['submitEntries', 41, 9],
+  'that device opens': ['boot getContent submitEntries submitEntries', 166, 438],
   'give it the keys': ['pullAfter pullAfter pullAfter lockboxPresence storeLockboxes', 188, 115],
-  'it reads': ['pullAfter pullAfter fetchLockbox boot pullAfter pullAfter', 117, 246],
-  'make an invitation': ['submitEntries', 80, 9],
-  'join with it': ['selfAdmit boot getContent pullAfter pullAfter fetchLockbox', 219, 952],
-  'change a role': ['submitEntries lockboxPresence storeLockboxes', 189, 114],
-  'remove a device': ['submitEntries', 77, 9],
-  'open again': ['boot pullAfter pullAfter pullAfter lockboxPresence', 176, 113],
+  'it reads': ['pullAfter pullAfter fetchLockbox boot pullAfter pullAfter', 118, 171],
+  'make an invitation': ['submitEntries', 60, 9],
+  'join with it': ['selfAdmit boot getContent pullAfter pullAfter fetchLockbox', 220, 765],
+  'change a role': ['submitEntries lockboxPresence storeLockboxes', 170, 113],
+  'remove a device': ['submitEntries', 57, 9],
+  'open again': ['boot pullAfter pullAfter pullAfter lockboxPresence', 177, 77],
 }
 
 it('opening, writing, letting in, joining and removing', async () => {
-  const clock = { t: Date.now() }, now = () => clock.t
-  const host = openLogServiceHost({ origins: ['https://service.test'], identity: createLogIdentity(), store: new MemoryBytesStore(), now }), serve = createLogServiceHandler(host)
+  const clock = { t: Date.now() }, now = () => clock.t, voter = createLogIdentity()
+  const host = openLogServiceHost({ origins: ['https://service.test'], identity: voter, store: new MemoryBytesStore(), now }), serve = createLogServiceHandler(host)
   const owner = createLogIdentity(), genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t, initialGroups: [groupEpoch(GROUP, KEY)],
+    // Votes come by the real clock, whichever step is under way then: `bench:check` counts them
+    finality: sharedPolicy(voter.id, { quietMs: 3_600_000, intervalMs: 3_600_000 }),
     domains: [{ domain: 'open', isDefaultDomain: true, topics: ['a'] }, { domain: 'team', topics: ['b'], privacy: { content: { group: GROUP } } }],
   })
   let calls: { method: string; up: number; down: number }[] = []
@@ -47,7 +50,8 @@ it('opening, writing, letting in, joining and removing', async () => {
   for (const [domain, topic] of [['open', 'a'], ['team', 'b']] as const) expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
   await setup.close()
   const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host: api, store, syncIntervalMs: 0, now })
+    // Checkpoints come by time, whichever step is under way then: log-checkpoint.test.ts and `bench:check` count them
+    const app = await LogApplicationSession.open({ genesis, identity, host: api, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     onTestFinished(() => app.close())
     return app
   }

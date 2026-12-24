@@ -1,6 +1,9 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } from './log-entries.js'
-import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement, closableThrough, closesAt } from './log-anchors.js'
+import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
+import { settlingTimes } from './periods.js'
+import { openEnds } from './authority-ends.js'
+import { AskBudget, CLOCK_NOISE_MS, closesThrough, type OpenDate, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
@@ -21,7 +24,7 @@ import {
   type TransferOutcome,
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
-import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit } from './datalog-authority.js'
+import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, turnsPage } from './datalog-authority.js'
 import { workerOf, worksForPersonOf } from './authority-members.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
@@ -127,6 +130,8 @@ interface VoteDuty {
   readonly closed: number
   /** The entry cursor (storage order) through which entries were listed or deferred. */
   readonly cursor: string
+  /** The one through which their dates are in `open`. */
+  readonly seen: string
   /** Entries dated ahead of the clock when reached: listed once due. */
   readonly deferred: readonly Listed[]
   /**
@@ -134,53 +139,48 @@ interface VoteDuty {
    * so every vote up to then lists them again.
    */
   readonly hidden: readonly (readonly [copy: string, untilMs: number])[]
-  /** When a vote next closes a window behind a listed entry (null: none open). */
-  readonly closeAtMs: number | null
+  /** The dates of this domain's entries that aren't closed yet, here or in the authority, thinned out (`markDates`). */
+  readonly open: readonly DateMark[]
+  /** The dates of the entries that somebody waits for (`askClosing`). */
+  readonly asked: readonly number[]
   /**
-   * Author times of entries reached (the time reached if hidden), ascending and thinned out
-   * (`markWrites`): every other domain this service votes on is closed past each (`#closeDomains`).
-   */
-  readonly marks?: readonly number[]
-  /**
-   * How far a vote closed that found an entry after its window: it decides the writes around
-   * it, which the entry's author may wait for, once the authority domain is closed as far. Only that one, once.
-   */
-  readonly lateMs?: number
-  /**
-   * When `by` began in a log with a past. It closes nothing for the length of a window from then, so that whoever has votes
+   * When `by` began in a log with a past. It closes nothing for a while from then (`closesFrom`), so that whoever has votes
    * of the keys before it, or entries this service lost, can bring them.
    */
   readonly sinceMs?: number
 }
 /** From when a voter closes anything (`VoteDuty.sinceMs`). */
-const closesFrom = ({ sinceMs }: VoteDuty, { slackMs }: ResolvedSettlement): number => (sinceMs === undefined ? Number.NEGATIVE_INFINITY : sinceMs + slackMs)
-/** A domain of a log this service votes in: how long a fact of it waits, and the policy this service votes by (null: others do). */
-interface VotedDomain { readonly domain: string; readonly windowMs: number; readonly signs: ResolvedSettlement | null }
-const NO_DUTY: Omit<VoteDuty, 'by'> = { closed: -1, cursor: '', deferred: [], hidden: [], closeAtMs: null }
+const closesFrom = ({ sinceMs }: VoteDuty, { quietMs, intervalMs }: ResolvedSettlement): number => (sinceMs === undefined ? Number.NEGATIVE_INFINITY : sinceMs + Math.max(quietMs, intervalMs))
+/** The latest date among entries that came within a short time, when the first and the last of them came. Of those dated ahead: the latest, the first and the latest date. */
+type DateMark = readonly [t: number, fromMs: number, untilMs: number]
+/** A domain of a log this service votes in: the policy it votes by (null: others do), whether a batch settles its entries, and how often its topics close where they are settled singly. */
+interface VotedDomain { readonly domain: string; readonly signs: ResolvedSettlement | null; readonly ordered: boolean; readonly topics: Pick<ResolvedSettlement, 'closingEveryMs' | 'oneLiarIn'> | null }
+const NO_DUTY: Omit<VoteDuty, 'by'> = { closed: -1, cursor: '', seen: '', deferred: [], hidden: [], open: [], asked: [] }
 /** A vote this service gave (`vote`). */
 export interface ServiceVote extends OwnVote { readonly domain: string }
 
-/** Most entries a run of `vote` lists of one domain, and reads of one that others vote on. */
-const VOTE_RUN_ENTRIES = 64 * LISTED_AT_ONCE, WATCH_RUN_ENTRIES = 4096
-/** A window is sealed in about this many steps while writes go on, and once behind the last. */
-const SEALS_PER_WINDOW = 8
+/** Most entries a run of `vote` lists of one domain, and reads the dates of. */
+const VOTE_RUN_ENTRIES = 64 * LISTED_AT_ONCE, SEEN_RUN_ENTRIES = 4096
+/** Dates remembered in a domain that somebody waits for: past that the votes come as they do anyway. */
+const MAX_ASKED = 256
+/** Entries that come within this share of the time a voter waits are one mark: a duty holds a hundred or so, however busy the log is. */
+const MARKS_PER_WAIT = 50
 /**
- * `marks` with the author times of more entries. Between the first and the last, two marks are never
- * closer than `step`, so a busy domain keeps few; the last is always the latest entry's. Nothing is
- * lost: sealing past a mark seals past every entry before it. So of the marks that every window
- * (`longestMs`) has passed by `now` only the latest counts, and a duty holds about ten of them however
- * long the log's history is.
+ * `marks` with these dates, which came at `now`. Those dated ahead are marks of their own, `[last, first, last]`, each of dates about as
+ * far ahead (a tenth): so whoever dates ahead holds up nobody else.
  */
-function markWrites(marks: readonly number[], times: Iterable<number>, longestMs: number, now: number): readonly number[] {
-  const step = longestMs / SEALS_PER_WINDOW
-  const kept = [...marks]
-  for (const t of [...times].sort((a, b) => a - b)) {
-    if (kept.length > 0 && t <= kept.at(-1)!) continue
-    // The last mark moves on until it is a step past the one before it; then it stays
-    if (kept.length > 1 && kept.at(-1)! - kept.at(-2)! < step) kept.pop()
-    kept.push(t)
+function markDates(marks: readonly DateMark[], times: readonly number[], waitMs: number, now: number): readonly DateMark[] {
+  if (times.length === 0) return marks
+  const near = waitMs / MARKS_PER_WAIT, here = marks.filter(([t]) => t <= now), ahead = marks.filter(([t]) => t > now)
+  const t = times.reduce((a, b) => b > now ? a : Math.max(a, b), Number.NEGATIVE_INFINITY), last = here.at(-1)
+  if (t > Number.NEGATIVE_INFINITY) here.splice(last !== undefined && now - last[1] <= near ? -1 : here.length, 1, last !== undefined && now - last[1] <= near ? [Math.max(last[0], t), last[1], now] : [t, now, now])
+  for (const t of times) {
+    if (t <= now) continue
+    const i = ahead.findIndex(([to, from]) => Math.max(to, t) - now <= 1.1 * (Math.min(from, t) - now) + near), one = ahead[i]
+    if (one === undefined) ahead.push([t, t, t])
+    else if (t > one[0] || t < one[1]) ahead[i] = [Math.max(one[0], t), Math.min(one[1], t), Math.max(one[0], t)]
   }
-  return kept.slice(Math.max(0, kept.findLastIndex(t => t + longestMs <= now)))
+  return [...here, ...ahead]
 }
 
 // Do not release the service transaction on the first failure while another
@@ -292,11 +292,13 @@ const CURSOR = /^([0-9a-f]{8})\.(?:s(\d{15})|t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|
 /** The place in the store up to which the holder of a cursor has everything. None for one of another store, or who started from a signed state. */
 const readUpTo = ({ store }: Pick<HostLogState, 'store'>, cursor = ''): string => { const at = CURSOR.exec(cursor); return at?.[1] === store ? at[2] ?? '' : '' }
 const newStoreName = (): string => bytesToHex(crypto.getRandomValues(new Uint8Array(4)))
-/** The requests that only read. */
+/** The requests that change nothing when they come again. */
 const READS: Readonly<Record<HostRequestAction, boolean>> = {
   read: true, standing: true, fetch_lockbox: true, list_lockboxes: true, lockbox_presence: true,
   // It opens a stream, and its relay remembers it (`#checkSignalRequest`)
   signal_poll: false,
+  // Asking twice is asking once
+  ask_closing: true,
   store_lockboxes: false, publish_checkpoint: false, delete_log: false, restore_log: false, put_content: false,
 }
 
@@ -950,7 +952,7 @@ export class LogService {
 
   #announce(logId: string): Announced {
     let a = this.#announced.get(logId)
-    if (a === undefined) this.#announced.set(logId, a = { entries: [], sealed: new Map(), sealedCount: 0, lockboxes: [], votes: false })
+    if (a === undefined) this.#announced.set(logId, a = { entries: [], sealed: new Map(), sealedCount: 0, lockboxes: [], votes: false, asked: [] })
     return a
   }
 
@@ -980,11 +982,12 @@ export class LogService {
       this.#announced.delete(logId)
       const payload: LogChangeNotice | null = log === undefined ? null : {
         mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
-        // Votes are named by a flag alone: a linked member that took none since syncs for them
+        // Votes are entries like others. Certificates go by a flag alone: a linked member that took none since syncs for them
         entries: announced === undefined ? [] : announced.entries,
         ...(announced === undefined || (announced.sealed !== null && announced.sealed.size === 0) ? {} : { sealed: announced.sealed === null ? null : [...announced.sealed] }),
         ...(announced === undefined || announced.lockboxes?.length === 0 ? {} : { lockboxes: announced.lockboxes }),
         ...(announced?.votes === true ? { votes: true } : {}),
+        ...(announced === undefined || announced.asked.length === 0 ? {} : { asked: announced.asked }),
       }
       const batch = announced?.publicBatch
       let liveBatch: RelayedSignal['publicBatch']
@@ -2368,7 +2371,12 @@ export class LogService {
     const skew = this.#maxFutureSkewMs(log.genesis, on ?? domain)
     const entries: StoredLogEntry[] = []
     for (const entry of pending) entries.push(await this.#storeEntry(logId, entry, skew))
-    return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: receiptOf(entries[a.pendingIndex]!) } : a)
+    const by = this.#dutyPolicy(log, domain) === null ? {} : { by: this.identity.id }, at = this.#now()
+    return admitted.map(a => {
+      if (!('pendingIndex' in a)) return a
+      const row = entries[a.pendingIndex]!, dated = shownAuthorTime(row)
+      return { ok: true, entry: receiptOf(row), ...(dated !== null && Math.abs(at - dated) > CLOCK_NOISE_MS ? { clock: { ...by, at } } : {}) }
+    })
   }
 
   /** The signers of what somebody gave. Null where it is no entry at all. */
@@ -2984,7 +2992,10 @@ export class LogService {
     const keys = held === null && !log.restored ? [] : [this.identity, ...[NO_STEP.hash, ...[...signerSteps.values()].map(s => s.hash)].map(hash => this.#keyAfter(log, hash))]
     if (keys.length === 0) return { ...NO_DUTY, by: key.id }
     const votes = await this.#ownVotes(genesis, domain, keys)
-    return { ...NO_DUTY, by: key.id, closed: votes.reduce((at, v) => Math.max(at, v.closed ?? -1), -1), sinceMs: this.#now() }
+    const duty: VoteDuty = { ...NO_DUTY, by: key.id, closed: votes.reduce((at, v) => Math.max(at, v.closed ?? -1), -1), sinceMs: this.#now() }
+    // From now on it counts, whether or not it has anything to say yet
+    this.#put(EntryKeys.duty(genesis.logId, domain), duty)
+    return duty
   }
 
   /** Whether this service has something to sign for the log: any of its domains, or perhaps the days of a change of who signs. */
@@ -3030,10 +3041,8 @@ export class LogService {
 
   /**
    * This service's duty as a voter (only in domains whose policy names its key): list the entries it
-   * holds and has not listed, at most once per `intervalMs` and only when something changed, and give
-   * one closing vote `slackMs` after the last entry it listed. A domain with no writes of its own is
-   * closed past those of the others, also while they go on. Entries dated ahead of its clock wait
-   * until due. Runs by itself after writes unless `autoVote` is off; given no log, it runs for every
+   * holds and has not listed, and close the time it has known the entries of, when `voteDueAt` says so. The authority is
+   * closed past the entries of all the log's domains, since none is final further than it. Runs by itself after writes unless `autoVote` is off; given no log, it runs for every
    * log loaded. Returns the votes it gave; `nextVoteAt` then says when to run it again.
    */
   vote(logId?: string): Promise<readonly ServiceVote[]> {
@@ -3041,22 +3050,7 @@ export class LogService {
       const given: ServiceVote[] = []
       const logs = logId !== undefined ? [logId] : [...this.#logs.keys()]
       for (const id of logs) {
-        const log = await this.#getLog(id)
-        let nextAt: number | null = null
-        const owes = (at: number | null) => { if (at !== null) nextAt = nextAt === null ? at : Math.min(nextAt, at) }
-        const all = this.#votedDomains(log), voter = all.length > 0 || log.authority.signersAsks.size > 0 ? await this.#voterOf(log) : null
-        if (voter?.journal.lost) await this.#askForKey(log, voter)
-        const domains = voter === null || voter.journal.lost ? [] : all
-        // How far back a write can still wait to be closed past
-        const longestMs = Math.max(0, ...domains.map(d => Math.max(d.windowMs, d.signs?.slackMs ?? 0)))
-        for (const { domain, signs } of domains) {
-          if (signs === null) owes(await this.#watchDomain(log, voter!, domain, longestMs))
-          else owes(await this.#voteOn(log, voter!, domain, signs, longestMs, given))
-        }
-        // Every domain it votes on is closed past the writes of all: an application domain's cut is
-        // bounded by the authority domain's, which may be quiet
-        if (domains.length > 0) owes(await this.#closeDomains(log, voter!, domains, longestMs, given))
-        if (voter?.journal.lost === false) owes(await this.#countDays(log, voter))
+        const log = await this.#getLog(id), nextAt = await this.#voteIn(log, given)
         // Kept with the log: a host may build a service for one call
         if ((await this.#get<number>(EntryKeys.nextVote(id))) !== nextAt) {
           if (nextAt === null) this.#del(EntryKeys.nextVote(id)); else this.#put(EntryKeys.nextVote(id), nextAt)
@@ -3070,8 +3064,40 @@ export class LogService {
     })
   }
 
+  /** What this service owes as a voter of `log` now, and when it next owes something (null: nothing is). */
+  async #voteIn(log: HostLogState, given: ServiceVote[]): Promise<number | null> {
+    const logId = log.genesis.logId, domains = this.#votedDomains(log), now = this.#now()
+    if (domains.length === 0 && log.authority.signersAsks.size === 0) return null
+    const voter = await this.#voterOf(log)
+    if (voter.journal.lost) { await this.#askForKey(log, voter); return null }
+    let nextAt = (await this.#countDays(log, voter)) ?? Number.POSITIVE_INFINITY
+    // Marks last until every vote that has to pass them has
+    const waitMs = Math.max(0, ...domains.map(d => d.signs === null ? 0 : Math.max(d.signs.quietMs, d.signs.intervalMs)))
+    const held = await Promise.all(domains.map(async d => ({ ...d, before: await this.#dutyOf(log, d.domain, voter.key) })))
+    const turns: number[] = [], seen = [] as (VotedDomain & { readonly before: VoteDuty; duty: VoteDuty })[]
+    for (const d of held) {
+      const read = await this.#seeDates(log, d, d.before, waitMs)
+      if (read.more) nextAt = now
+      seen.push({ ...d, duty: read.duty })
+      if (read.turns.length > 0) turns.push(...read.turns)
+    }
+    for (const d of seen) if (d.domain !== AUTHORITY_DOMAIN && turns.length > 0) d.duty = { ...d.duty, open: markDates(d.duty.open, turns, waitMs, now) }
+    const authority = seen.find(d => d.domain === AUTHORITY_DOMAIN)
+    for (const d of seen) if (d.signs !== null) {
+      const voted = await this.#voteOn(log, voter, d.domain, d.signs, d.duty, d === authority ? seen : [d], given)
+      d.duty = voted.duty
+      nextAt = Math.min(nextAt, voted.nextAt ?? Number.POSITIVE_INFINITY)
+    }
+    for (const d of seen) {
+      const closed = Math.min(...[d, ...authority === undefined ? [] : [authority]].flatMap(({ signs, duty }) => signs === null ? [] : [duty.closed]))
+      const duty = { ...d.duty, open: d.duty.open.some(([t]) => t <= closed) ? d.duty.open.filter(([t]) => t > closed) : d.duty.open, asked: d.duty.asked.some(t => t <= closed) ? d.duty.asked.filter(t => t > closed) : d.duty.asked }
+      if ((Object.keys(duty) as (keyof VoteDuty)[]).some(name => duty[name] !== d.before[name])) this.#put(EntryKeys.duty(logId, d.domain), duty satisfies VoteDuty)
+    }
+    return Number.isFinite(nextAt) ? nextAt : null
+  }
+
   /**
-   * When the last `vote` run of `logId` found the next vote due (service clock), or null: nothing
+   * When the last `vote` run of `logId` found the next vote due (service clock), at once where somebody asked for one since (`askClosing`), or null: nothing
    * is owed until a write. For a host that turned `autoVote` off and wakes itself.
    */
   nextVoteAt(logId: string): Promise<number | null> {
@@ -3081,90 +3107,63 @@ export class LogService {
   /** The log's domains whose writes this service's votes must close: none when it votes on no domain. */
   #votedDomains(log: HostLogState): readonly VotedDomain[] {
     const domains = [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].flatMap((domain): VotedDomain[] => {
-      const signs = this.#dutyPolicy(log, domain)
-      // A batch settles a fact only once the authority is final past it: a lane's fact asks for that at once
-      if (isSequencePolicy(domainFinalityAt(log.authority, domain, Number.MAX_SAFE_INTEGER)?.policy)) return [{ domain, windowMs: 0, signs }]
-      const policies = this.#policiesOf(log, domain)
-      return policies.length === 0 ? [] : [{ domain, windowMs: Math.max(...policies.map(p => p.slackMs)), signs }]
+      const policies = this.#policiesOf(log, domain), topics = policies.find(p => p.closingEveryMs !== null) ?? null
+      const signs = topics === null ? this.#dutyPolicy(log, domain) : null, ordered = isSequencePolicy(domainFinalityAt(log.authority, domain, Number.MAX_SAFE_INTEGER)?.policy)
+      return ordered || policies.length > 0 ? [{ domain, signs, ordered, topics }] : []
     })
     return domains.some(d => d.signs !== null) ? domains : []
   }
 
-  /** Mark the writes of a domain others vote on, or that settles in batches: the authority's cut bounds its cut too. */
-  async #watchDomain(log: HostLogState, { key: by }: Voter, domain: string, longestMs: number): Promise<number | null> {
-    const now = this.#now(), key = EntryKeys.duty(log.genesis.logId, domain), prefix = EntryKeys.entries(log.genesis.logId, domain)
-    const duty = await this.#dutyOf(log, domain, by)
-    let cursor = duty.cursor
-    const times: number[] = [], deferred: Listed[] = [], after = prefix + cursor.slice(1)
-    // As with its own (`#voteOn`), an entry dated ahead waits, so it holds back no other
-    const reach = (c: Listed) => { if (c[1] !== null && c[1] > now) deferred.push(c); else times.push(c[1] ?? now) }
-    duty.deferred.forEach(reach)
-    // The first run on a log that others had written to for long takes it in parts, one per call
-    let read = 0, more = false
+  /** Note the dates of the entries that came to `domain` since the last run. `turns`: those of the authority that every domain is closed past (`turnsPage`). The first run on a log that others had written to for long takes it in parts. */
+  async #seeDates(log: HostLogState, { domain, topics }: VotedDomain, duty: VoteDuty, waitMs: number): Promise<{ readonly duty: VoteDuty; readonly more: boolean; readonly turns: readonly number[] }> {
+    const now = this.#now(), prefix = EntryKeys.entries(log.genesis.logId, domain), after = prefix + duty.seen.slice(1), skew = this.#maxFutureSkewMs(log.genesis, domain)
+    let { seen } = duty, read = 0, more = false
+    const times: number[] = [], turns: number[] = []
+    const voting = new Set([AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].flatMap(d => this.#policiesOf(log, d).flatMap(p => p.roles)))
     for await (const row of this.store.iteratePrefix(prefix, { after })) {
       if (row.key <= after) continue
-      if (++read > WATCH_RUN_ENTRIES) { more = true; break }
-      const entry = decodeRecord<StoredLogEntry>(row.value)
-      reach([entry.id, shownAuthorTime(entry)])
-      cursor = `s${row.key.slice(prefix.length)}`
+      if (++read > SEEN_RUN_ENTRIES) { more = true; break }
+      const stored = decodeRecord<StoredLogEntry>(row.value), at = shownAuthorTime(stored)
+      if (domain === AUTHORITY_DOMAIN && stored.entry !== undefined && turnsPage(readEntry(decodeEntry(stored.entry)), voting)) turns.push(at!)
+      // One that hides its date is closed past like one dated a moment later (so far clocks differ anyway), and again once it can't be dated ahead any more
+      const dates = at === null ? [now + CLOCK_NOISE_MS, now + skew] : [at]
+      times.push(...(topics === null ? dates : dates.flatMap(t => settlingTimes(topics, log.genesis.createdAtMs, t))))
+      seen = `s${row.key.slice(prefix.length)}`
     }
-    if (cursor !== duty.cursor || times.length > 0) this.#put(key, { ...duty, cursor, deferred, marks: markWrites(duty.marks ?? [], times, longestMs, now) } satisfies VoteDuty)
-    return more ? now : deferred.length === 0 ? null : deferred.reduce((at, c) => Math.min(at, c[1]!), Infinity)
+    return { duty: read === 0 ? duty : { ...duty, seen, open: markDates(duty.open, times, waitMs, now) }, more, turns }
   }
 
+  readonly #askBudgets = new Map<string, AskBudget>()
   /**
-   * Close every domain this service votes on past each marked write, once the window of the write's domain
-   * and the voted domain's own have passed: a vote closes up to `slackMs` before itself, so one given when
-   * only a shorter window had passed would leave it before the write. A domain gets no second vote within
-   * its `intervalMs`: closing waits, and the vote that then lists new writes serves for both. Returns when
-   * the next is owed (null: nothing is).
+   * Somebody waits for the entry with this copy to be final: this service votes soon where it is a voter, and tells the others who listen (`LogChangeNotice.asked`).
+   * Only who may write in the domain can ask, so often (`AskBudget`), for an entry that is here and not closed yet. Anything else is dropped, and nobody
+   * is told: the entry is final without it too, `intervalMs` later at most.
    */
-  async #closeDomains(log: HostLogState, voter: Voter, domains: readonly VotedDomain[], longestMs: number, given: ServiceVote[]): Promise<number | null> {
-    const logId = log.genesis.logId
-    const now = this.#now()
-    const held: (VotedDomain & { readonly duty: VoteDuty; readonly marks: readonly number[] })[] = []
-    const lastAt = async (domain: string) => (await voter.journal.last(domain, 'entry'))?.n ?? null
-    for (const d of domains) {
-      const duty = await this.#dutyOf(log, d.domain, voter.key)
-      held.push({ ...d, duty, marks: duty.marks ?? [] })
-    }
-    let nextAt: number | null = null, authority: number | null = null
-    const closings: number[] = [], next = new Map<string, VoteDuty>()
-    for (const { domain, signs, duty } of held) {
-      if (signs === null) continue
-      const { intervalMs } = signs
-      const before = await lastAt(domain)
-      let { closed } = duty, closeThrough = Number.NEGATIVE_INFINITY, closeAt = Infinity
-      for (const other of held) for (const t of domain === AUTHORITY_DOMAIN && other.duty.lateMs !== undefined ? [...other.marks, other.duty.lateMs] : other.marks) {
-        const at = closesAt(signs, t, other.windowMs)
-        if (at <= now) closeThrough = Math.max(closeThrough, t)
-        else closeAt = Math.min(closeAt, at)
-      }
-      if (closed < closeThrough) {
-        // Too soon after its last vote: the next one, which lists what is new, closes too
-        if (now < closesFrom(duty, signs)) closeAt = Math.min(closeAt, closesFrom(duty, signs))
-        else if (before !== null && now < before + intervalMs) closeAt = now
-        else {
-          const said = await this.#say(log, voter, domain, signs, duty, [], true, given)
-          next.set(domain, said)
-          closed = said.closed
+  askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly copy: string }>): Promise<void> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId), { domain, copy } = request.body
+      if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || typeof copy !== 'string' || !/^[0-9a-f]{64}$/u.test(copy)) return
+      const by = idOf(request.signer), policy = this.#policiesOf(log, domain).at(-1)
+      if (policy === undefined || !(this.#allows(log, by, 'write', logId) || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
+      const entry = await this.#storedCopy(logId, domain, copy)
+      if (entry === null) return
+      const now = this.#now(), t = shownAuthorTime(entry) ?? entry.at
+      const budget = this.#askBudgets.get(logId) ?? new AskBudget()
+      this.#askBudgets.set(logId, budget)
+      if (!budget.take(log.authority.accountOf(by) ?? by, policy.intervalMs, now)) return
+      const signs = this.#dutyPolicy(log, domain) !== null || this.#dutyPolicy(log, AUTHORITY_DOMAIN) !== null
+      if (signs) {
+        const duty = await this.#dutyOf(log, domain, this.#voterKey(log))
+        // Closed already, or waited for: more of them change nothing
+        if (t > duty.closed && !duty.asked.includes(t) && duty.asked.length < MAX_ASKED) {
+          this.#put(EntryKeys.duty(logId, domain), { ...duty, asked: [...duty.asked, t] } satisfies VoteDuty)
+          // For a host that wakes itself (`nextVoteAt`)
+          this.#put(EntryKeys.nextVote(logId), now)
         }
       }
-      const lastAtMs = next.has(domain) ? await lastAt(domain) : before
-      if (Number.isFinite(closeAt)) nextAt = Math.min(nextAt ?? Infinity, lastAtMs === null ? closeAt : Math.max(closeAt, lastAtMs + intervalMs))
-      closings.push(closed)
-      if (domain === AUTHORITY_DOMAIN) authority = closed
-    }
-    for (const { domain, duty, marks } of held) {
-      // A mark every window has passed goes once every domain this service votes on is closed past it
-      const open = marks.filter(t => t + longestMs > now || closings.some(closed => closed < t))
-      const { lateMs, ...kept } = next.get(domain) ?? duty
-      const late = lateMs !== undefined && authority !== null && authority < lateMs
-      if (next.has(domain) || open.length !== marks.length || late !== (lateMs !== undefined)) {
-        this.#put(EntryKeys.duty(logId, domain), { ...kept, marks: open, ...(late ? { lateMs } : {}) } satisfies VoteDuty)
-      }
-    }
-    return nextAt
+      this.#appended.add(logId)
+      this.#announce(logId).asked.push([domain, copy])
+    })
   }
 
   /**
@@ -3189,67 +3188,54 @@ export class LogService {
     return now
   }
 
-  /** Give the votes this service owes on one domain now; when it next owes something (null: nothing pending). */
-  async #voteOn(log: HostLogState, voter: Voter, domain: string, policy: ResolvedSettlement, longestMs: number, given: ServiceVote[]): Promise<number | null> {
-    const logId = log.genesis.logId
-    const now = this.#now()
-    const dutyKey = EntryKeys.duty(logId, domain)
-    const duty = await this.#dutyOf(log, domain, voter.key), last = await voter.journal.last(domain, 'entry')
-    const nextFree = last === null ? now : last.n + policy.intervalMs
+  /** Give the votes this service owes on one domain now, which close it past the dates of `over`; when it next owes something (null: nothing is). */
+  async #voteOn(log: HostLogState, voter: Voter, domain: string, policy: ResolvedSettlement, duty: VoteDuty, over: readonly (VotedDomain & { readonly duty: VoteDuty })[], given: ServiceVote[]): Promise<{ readonly duty: VoteDuty; readonly nextAt: number | null }> {
+    const now = this.#now(), from = closesFrom(duty, policy), lastAt = async () => (await voter.journal.last(domain, 'entry'))?.n ?? null, last = await lastAt(), unlisted = duty.cursor !== duty.seen || duty.deferred.some(c => c[1]! <= now)
+    const openIn = (d: VoteDuty): OpenDate[] => [
+      // Whoever had a right until then could still date something before that
+      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(({ domain: of, ordered, topics, duty: { open, asked } }) => open.flatMap(([t, , untilMs]) =>
+      // A batch settles an entry only once the authority is final past it: that asks for it at once. The times of a calendar everybody has known for long
+      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t) - (ordered && of !== domain ? policy.quietMs : 0), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t) }] : []))]
+    const due = voteDueAt(policy, openIn(duty), last, now)
+    if (due === null || due > now) return { duty, nextAt: due }
     const reached: Listed[] = [], deferred: Listed[] = []
     for (const c of duty.deferred) (c[1] !== null && c[1] > now ? deferred : reached).push(c)
-    let cursor = duty.cursor
-    const prefix = EntryKeys.entries(logId, domain)
-    const after = prefix + cursor.slice(1)
-    let pendingNew = false
-    for await (const row of this.store.iteratePrefix(prefix, { after })) {
+    const prefix = EntryKeys.entries(log.genesis.logId, domain), after = prefix + duty.cursor.slice(1)
+    let { cursor } = duty, more = false
+    if (duty.cursor !== duty.seen) for await (const row of this.store.iteratePrefix(prefix, { after })) {
       if (row.key <= after) continue
-      if (now < nextFree || reached.length >= VOTE_RUN_ENTRIES) { pendingNew = true; break }
+      if (reached.length >= VOTE_RUN_ENTRIES || cursor === duty.seen) { more = cursor !== duty.seen; break }
       const entry = decodeRecord<StoredLogEntry>(row.value), shown = shownAuthorTime(entry)
       ;(shown !== null && shown > now ? deferred : reached).push([entry.copy, shown])
       cursor = `s${row.key.slice(prefix.length)}`
     }
-    // When this voter next owes a vote, from `from` on (null: nothing pending)
-    const nextDue = (from: number, more: boolean, closeAt: number | null, held: readonly Listed[]): number | null => {
-      const wants = [...(more ? [from] : []), ...(closeAt !== null ? [Math.max(from, closeAt)] : []),
-        ...held.flatMap(c => c[1] === null ? [] : [Math.max(from, c[1])])]
-      return wants.length === 0 ? null : Math.min(...wants)
+    const through = more || now < from ? -1 : Math.max(-1, closesThrough(policy, openIn(duty), now))
+    const reachedBy = { ...duty, cursor, deferred }, nextAt = (d: VoteDuty, voted: number | null) => {
+      const next = more ? now : voteDueAt(policy, openIn(d), voted, now)
+      return next === null || more ? next : Math.max(next, from)
     }
-    // Too soon after its last vote: nothing changes until `nextFree`
-    if (now < nextFree) return nextDue(nextFree, pendingNew || reached.length > 0, duty.closeAtMs, duty.deferred)
-    const closing = duty.closeAtMs !== null && now >= duty.closeAtMs
-    if (reached.length === 0 && !closing) {
-      if (cursor !== duty.cursor) this.#put(dutyKey, { ...duty, cursor, deferred } satisfies VoteDuty)
-      return nextDue(nextFree, pendingNew, duty.closeAtMs, deferred)
-    }
-    const from = closesFrom(duty, policy), said = await this.#say(log, voter, domain, policy, duty, reached, !pendingNew && now >= from, given)
-    const marks = markWrites(duty.marks ?? [], reached.map(c => c[1] ?? now), longestMs, now)
-    const lateMs = domain !== AUTHORITY_DOMAIN && reached.some(c => c[1] !== null && c[1] <= said.closed) ? said.closed : duty.lateMs
-    // Closed once behind the last entry, and behind the latest date that a hidden one can have
-    const closeAts = [...(duty.closeAtMs === null ? [] : [duty.closeAtMs]), ...reached.map(c => closesAt(policy, c[1] ?? now))].filter(at => at - policy.slackMs > said.closed)
-    const lastHidden = said.hidden.reduce((at, [, until]) => Math.max(at, closesAt(policy, until)), 0)
-    const closeAtMs = closeAts.length > 0 ? closeAts.reduce((a, b) => Math.max(a, b), from) : lastHidden > 0 ? lastHidden : null
-    this.#put(dutyKey, { ...said, cursor, deferred, closeAtMs, marks, ...(lateMs !== undefined ? { lateMs } : {}) } satisfies VoteDuty)
-    return nextDue((await voter.journal.last(domain, 'entry'))!.n + policy.intervalMs, pendingNew, closeAtMs, deferred)
+    if (reached.length === 0 && through <= duty.closed) return { duty: reachedBy, nextAt: nextAt(reachedBy, last) }
+    const said = await this.#say(log, voter, domain, policy, reachedBy, reached, through, given)
+    return { duty: said, nextAt: nextAt(said, await lastAt()) }
   }
 
   /**
-   * List these on `domain`, and with `closes` close it up to `slackMs` ago: one vote, or as many as the list takes.
+   * List these on `domain`, and close it through `through` where that is later than before: one vote, or as many as the list takes.
    * Each is in the journal before it is stored with the duty after it, so no two ever follow the same one. A vote says
    * nothing about what is dated later than itself, so an entry that hides its date is listed again until it can't be.
    */
-  async #say(log: HostLogState, { key, journal }: Voter, domain: string, policy: ResolvedSettlement, duty: VoteDuty, reached: readonly Listed[], closes: boolean, given: ServiceVote[]): Promise<VoteDuty> {
-    const { genesis: { logId }, authority: { signers: { step: under } } } = log, now = this.#now(), skew = this.#maxFutureSkewMs(log.genesis, domain)
+  async #say(log: HostLogState, { key, journal }: Voter, domain: string, policy: ResolvedSettlement, duty: VoteDuty, reached: readonly Listed[], through: number, given: ServiceVote[]): Promise<VoteDuty> {
+    const { genesis: { logId }, authority: { signers: { step: under } } } = log, now = this.#now(), skew = policy.maxFutureSkewMs
     const hidden = new Map([...duty.hidden, ...reached.flatMap(([copy, at]) => at === null ? [[copy, now + skew] as const] : [])])
     // What it has closed it can't list any more
     const list = new Map<string, number | null>([...[...hidden.keys()].map(copy => [copy, null] as const), ...reached.filter(([, at]) => at !== null && at > duty.closed)])
-    const all = [...list], record = votesRecord(genesisRecordOf(log.genesis, domain)!)
-    let { closed } = duty, before: { readonly n: number; readonly id: string } | null = await journal.last(domain, 'entry')
+    const all = [...list], record = votesRecord(genesisRecordOf(log.genesis, domain)!), closes = through > duty.closed
+    if (all.length === 0 && !closes) return duty
+    let before: { readonly n: number; readonly id: string } | null = await journal.last(domain, 'entry')
     for (let from = 0; from === 0 || from < all.length; from += LISTED_AT_ONCE) {
       const at = Math.max(now, (before?.n ?? -1) + 1), last = from + LISTED_AT_ONCE >= all.length
-      if (last && closes) closed = Math.max(closed, closableThrough(policy, at - policy.slackMs))
       const parts: EntryPart[] = [['after', before === null ? null : hexToBytes(before.id)], ...voteParts({
-        under, list: all.slice(from, from + LISTED_AT_ONCE).map(([copy, t]) => ({ copy: hexToBytes(copy), at: t })), closed: last && closes && closed >= 0 ? closed : null,
+        under, list: all.slice(from, from + LISTED_AT_ONCE).map(([copy, t]) => ({ copy: hexToBytes(copy), at: t })), closed: last && closes ? through : null,
       })]
       const head: EntryHead = { log: hexToBytes(logId), domain: record.domain, by: hexToBytes(key.id), at }, place = { domain, kind: 'entry', n: at } as const
       const { id, bytes: entry } = await journal.sign(place, async () => { const { id, entry } = await signVote(key, head, parts); return { id: bytesToHex(id), bytes: entry } })
@@ -3259,7 +3245,7 @@ export class LogService {
       given.push({ domain, id, atMs: at })
       before = { n: at, id }
     }
-    return { ...duty, closed, hidden: [...hidden].filter(([, until]) => until > now) }
+    return { ...duty, closed: closes ? through : duty.closed, hidden: [...hidden].filter(([, until]) => until > now) }
   }
 
   /**
@@ -4433,6 +4419,7 @@ interface Announced {
   sealedCount: number
   lockboxes: string[] | null
   votes: boolean
+  asked: (readonly [domain: string, copy: string])[]
 }
 
 interface SignalRing {

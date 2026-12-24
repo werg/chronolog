@@ -15,7 +15,7 @@ export const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state as unknown[] : []), input] } },
 }
-export const TIMES = { slackMs: 200, intervalMs: 0 } as const
+export const TIMES = { quietMs: 200, intervalMs: 0 } as const
 const BATCHES = { windowMs: 10_000, intervalMs: 0 } as const
 
 interface Keys { readonly orderer: string; readonly owner: string; readonly second: string }
@@ -42,7 +42,7 @@ export async function orderedLog(authority: (keys: Keys) => SettlementPolicy) {
   const gossip = async (...on: LogSession[]) => { for (const [i, x] of on.entries()) for (const y of on.slice(i + 1)) await reconcilePeerSessions(x, y) }
   const settle = async (...on: LogSession[]) => {
     for (let round = 0; round < 4; round++) {
-      clock.t += TIMES.slackMs + 10
+      clock.t += TIMES.quietMs + 10
       for (const s of on) await s.publishVotes()
       await gossip(...on)
       for (const s of on) await s.publishBatches()

@@ -15,7 +15,7 @@ const SOURCE = `export default {
 async function page(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 5000, intervalMs: 0 }),
+  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 5000, intervalMs: 0 }),
     domains: [{ domain: 'd', isDefaultDomain: true, topics: ['slow', 'quick'] }] })
   const device = async (identity = owner, held = false) => {
     const sandbox = new QuickJsSandbox()

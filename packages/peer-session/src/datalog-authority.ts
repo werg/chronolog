@@ -1386,6 +1386,18 @@ const said = (a: AuthorityAssertion): EntryStatement => {
   const [relation, value] = writeStatement(a)
   return { relation, value }
 }
+/** What only lets somebody in, or says something about them: nothing that was written before means anything else through it. */
+const LETS_IN: ReadonlySet<string> = new Set<AuthorityAssertion['relation']>([
+  'admit', 'accept', 'grant', 'capability', 'join', 'open_join', 'invite', 'redeem', 'approve_join', 'decline_join', 'group_epoch', 'group_pseudonyms', 'wrap_key', 'member_wrap_key',
+  'seat_secret', 'new_seat', 'refresh', 'display_name', 'guardians', 'recovery_request', 'recovery_share', 'cancel_recovery', 'propose', 'endorse', 'withdraw_proposal', 'audience',
+])
+/**
+ * Whether every domain is to be closed past this entry: what was written before it can come out differently after it (a right was taken, a program
+ * bound, a rule changed), or others vote from there on (it gives one of the `voting` roles), and those before them close their part.
+ */
+export const turnsPage = (entry: Pick<LogEntry, 'says'>, voting: ReadonlySet<string>): boolean =>
+  entry.says.some(({ relation, value }) => !LETS_IN.has(relation) || (relation === 'grant' && voting.has((value as { readonly role?: string }).role!)))
+
 /** The assertion one statement of an entry makes, or null: it is none. */
 export const assertionOf = ({ relation, value }: EntryStatement): Said | null => readStatement(relation, value)
 
@@ -5458,6 +5470,7 @@ export type HostRequestAction =
   | 'list_lockboxes'
   | 'lockbox_presence'
   | 'standing'
+  | 'ask_closing'
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction

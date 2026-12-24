@@ -32,7 +32,7 @@ export interface WeightedSigner {
 export const MAX_SETTLEMENT_WEIGHT = 2 ** 52
 export const MAX_ROLE_WEIGHT = 2 ** 16
 
-/** Who votes on a log or domain, and how its windows close (genesis `settlement`, `DomainRecord.settlement`). */
+/** Who votes on a log or domain, and when they vote (genesis `settlement`, `DomainRecord.settlement`). */
 export type SettlementPolicy =
   | 'none'
   | {
@@ -48,28 +48,23 @@ export type SettlementPolicy =
         readonly present?: { readonly oneLiarIn: number }
       }
       readonly quorum?: SettlementQuorum
-      /** How long after a fact's author time signers may still list it (the bounded rewrite window). */
-      readonly slackMs?: number
-      /** Least time between two votes of one signer for one domain. */
+      /** Once a signer has heard of nothing new for this long, it closes the time up to the last entry it heard of: what is dated earlier and comes later is late. */
+      readonly quietMs?: number
+      /** While entries keep coming, a signer votes this often, and no two votes for one domain are closer unless somebody waits for one. */
       readonly intervalMs?: number
-      /**
-       * Where several vote, they close only times that are a multiple of this, so that those who hold the same
-       * votes come to the same cut (default: a twentieth of `slackMs`). A rule for giving votes: any time counts.
-       */
-      readonly roundMs?: number
       /** Facts and votes dated further ahead of a replica's clock are held until due. */
       readonly maxFutureSkewMs?: number
       /**
        * The weight of signers that may lie (show two devices different votes) without the devices
        * deciding a fact differently: default 0, `committeePolicy` declares `floor((W - 1) / 3)`, which is
        * also the most that counts (`mayLie`). With more, votes alone need more weight on either side, and what
-       * they leave open is settled by closings (docs/FINALITY.md#the-edge-of-a-window).
+       * they leave open is settled by closings (docs/FINALITY.md#the-edge-of-a-closing).
        */
       readonly equivocators?: number
       /**
        * `topics`: voters say what comes next in each topic an entry writes, so an entry counts after one exchange, and what they
        * leave open they settle for all topics at once (docs/FINALITY.md#histories-by-topic). Topics close every `closingEveryMs`,
-       * `slackMs` later (default 2 s). Chosen at the domain's start, and not for the authority. Left out: by windows.
+       * and `quietMs` (default 2 s) is how much later voters still name what is dated before that. Chosen at the domain's start, and not for the authority.
        */
       readonly settles?: 'topics'
       /** With `settles: 'topics'` alone: all topics close at the multiples of this (default 60 s). No entry waits for it: it is where a new device can start, and what a root covers. */
@@ -77,7 +72,7 @@ export type SettlementPolicy =
     }
 
 type SettlementPolicyBag = Exclude<SettlementPolicy, 'none'>
-const SETTLEMENT_POLICY_OPTIONS = optionKeys<SettlementPolicyBag>()(['signers', 'quorum', 'slackMs', 'intervalMs', 'roundMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])
+const SETTLEMENT_POLICY_OPTIONS = optionKeys<SettlementPolicyBag>()(['signers', 'quorum', 'quietMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])
 const SETTLEMENT_SIGNER_OPTIONS = optionKeys<SettlementPolicyBag['signers']>()(['roles', 'roleWeight', 'keys', 'present'])
 
 /** Refuse a finality policy given as an option with a key it does not know (`OPTION_UNKNOWN:<key>`), its signers included. */
@@ -98,31 +93,31 @@ export interface ResolvedSettlement {
   /** Members vote while they are there, and one in so many may lie; null: whoever is named votes. */
   readonly oneLiarIn: number | null
   readonly quorum: SettlementQuorum
-  readonly slackMs: number
+  readonly quietMs: number
   readonly intervalMs: number
-  readonly roundMs: number
   readonly maxFutureSkewMs: number
   /** What the policy says may lie, or null: nobody. */
   readonly equivocators: number | null
-  /** Where voters settle each topic by itself: how often all topics close. Null: they go by windows. */
+  /** Where voters settle each topic by itself: how often all topics close. Null: a voter closes the whole domain, `quietMs` after the last entry it heard of. */
   readonly closingEveryMs: number | null
 }
 
 export const DEFAULT_SETTLEMENT = Object.freeze({
   signers: Object.freeze({ roles: Object.freeze(['owner', 'admin'] as const) }),
   quorum: 'majority',
-  slackMs: 600_000,
-  intervalMs: 60_000,
+  quietMs: 500,
+  intervalMs: 10_000,
   maxFutureSkewMs: 60_000,
 }) satisfies SettlementPolicy
 /** Those who are there have to say so and agree on it within minutes. */
-const BY_PRESENCE = { slackMs: 2_000, intervalMs: 1_000, maxFutureSkewMs: 5_000 }
-const MAX_PRESENCE_SLACK_MS = 10_000
-const BY_TOPIC = { slackMs: 2_000, closingEveryMs: 60_000, maxFutureSkewMs: 5_000 }
+const BY_PRESENCE = { maxFutureSkewMs: 5_000 }
+const MAX_PRESENCE_QUIET_MS = 5_000
+/** Here `quietMs` is how long after a closing voters still name what is dated before it. */
+const BY_TOPIC = { quietMs: 2_000, closingEveryMs: 60_000, maxFutureSkewMs: 5_000 }
 
 /** The timing options of `notaryPolicy` and `committeePolicy`: the policy less its signers and quorum. */
 export type SettlementTimingOptions = Omit<SettlementPolicyBag, 'signers' | 'quorum'>
-const SETTLEMENT_TIMING_OPTIONS = optionKeys<SettlementTimingOptions>()(['slackMs', 'intervalMs', 'roundMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])
+const SETTLEMENT_TIMING_OPTIONS = optionKeys<SettlementTimingOptions>()(['quietMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])
 
 /** A policy where one key (typically a service's `voterId`) anchors alone. */
 export function notaryPolicy(keyOrId: string, options: SettlementTimingOptions = {}): SettlementPolicy {
@@ -188,18 +183,17 @@ export function settlementPolicyProblem(policy: SettlementPolicy): string | null
     if (typeof present !== 'object' || present === null || Object.keys(present).join() !== 'oneLiarIn' || !Number.isSafeInteger(present.oneLiarIn) || present.oneLiarIn < 4) return 'present is { oneLiarIn }, an integer of at least 4: fewer than a third may lie'
     if (roles.length > 0 || named.some(k => k.weight !== 1)) return 'with present, every person has one vote, and keys are the first of them'
     if (policy.equivocators !== undefined) return 'with present, oneLiarIn says how many may lie'
-    if (policy.slackMs !== undefined && policy.slackMs > MAX_PRESENCE_SLACK_MS) return `with present, slackMs is at most ${MAX_PRESENCE_SLACK_MS}`
+    if (policy.quietMs !== undefined && policy.quietMs > MAX_PRESENCE_QUIET_MS) return `with present, quietMs is at most ${MAX_PRESENCE_QUIET_MS}`
   }
   const q = policy.quorum ?? 'majority'
   if (typeof q === 'number' ? !Number.isSafeInteger(q) || q < 1 : !['majority', 'all', 'any'].includes(q)) return 'quorum must be a positive integer, majority, all or any'
-  for (const [name, value] of [['slackMs', policy.slackMs], ['intervalMs', policy.intervalMs], ['roundMs', policy.roundMs], ['maxFutureSkewMs', policy.maxFutureSkewMs], ['closingEveryMs', policy.closingEveryMs]] as const) {
+  for (const [name, value] of [['quietMs', policy.quietMs], ['intervalMs', policy.intervalMs], ['maxFutureSkewMs', policy.maxFutureSkewMs], ['closingEveryMs', policy.closingEveryMs]] as const) {
     if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > 365 * 86_400_000)) return `${name} must be a non-negative integer of at most a year`
   }
-  if (policy.roundMs === 0) return 'roundMs must be at least 1'
   if (policy.equivocators !== undefined && (!Number.isSafeInteger(policy.equivocators) || policy.equivocators < 0)) return 'equivocators must be a non-negative integer'
   if (policy.settles !== undefined && policy.settles !== 'topics') return 'settles must be topics, or left out'
   if (policy.settles === undefined && policy.closingEveryMs !== undefined) return 'closingEveryMs goes with settles: topics'
-  if (policy.settles === 'topics' && (policy.roundMs !== undefined || policy.intervalMs !== undefined)) return 'roundMs and intervalMs are for windows, and topics close every closingEveryMs'
+  if (policy.settles === 'topics' && policy.intervalMs !== undefined) return 'intervalMs is not for topics: they close every closingEveryMs'
   if (policy.closingEveryMs === 0) return 'closingEveryMs must be at least 1'
   return null
 }
@@ -210,7 +204,7 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
   if (p === 'none' || 'kind' in p) return null
   const problem = settlementPolicyProblem(p)
   if (problem !== null) throw new Error(`SETTLEMENT_POLICY_INVALID: ${problem}`)
-  const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!), byTopic = p.settles === 'topics', { present } = p.signers, usual = { ...DEFAULT_SETTLEMENT, ...present === undefined ? {} : BY_PRESENCE, ...byTopic ? BY_TOPIC : {} }, slackMs = p.slackMs ?? usual.slackMs
+  const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!), byTopic = p.settles === 'topics', { present } = p.signers, usual = { ...DEFAULT_SETTLEMENT, ...present === undefined ? {} : BY_PRESENCE, ...byTopic ? BY_TOPIC : {} }
   return {
     roles: [...(p.signers.roles ?? [])],
     keys: named.map(k => k.key),
@@ -218,9 +212,8 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
     roleWeight: p.signers.roleWeight ?? 1,
     oneLiarIn: present?.oneLiarIn ?? null,
     quorum: p.quorum ?? 'majority',
-    slackMs,
+    quietMs: p.quietMs ?? usual.quietMs,
     intervalMs: p.intervalMs ?? usual.intervalMs,
-    roundMs: p.roundMs ?? Math.max(1, Math.floor(slackMs / 20)),
     maxFutureSkewMs: p.maxFutureSkewMs ?? usual.maxFutureSkewMs,
     equivocators: p.equivocators ?? null,
     closingEveryMs: byTopic ? p.closingEveryMs ?? BY_TOPIC.closingEveryMs : null,
@@ -229,12 +222,6 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
 
 /** Whether some of the voters may lie under this policy: then they agree on what they close (vote-closing.ts). */
 export const reckonsWithLiars = (p: Pick<ResolvedSettlement, 'equivocators' | 'oneLiarIn'> | null): boolean => p !== null && ((p.equivocators ?? 0) > 0 || p.oneLiarIn !== null)
-/** Whoever votes alone closes any time: its cut is everybody's. */
-const roundOf = (p: Pick<ResolvedSettlement, 'roles' | 'keys' | 'oneLiarIn' | 'roundMs'>): number => (p.roles.length === 0 && p.oneLiarIn === null && p.keys.length <= 1 ? 1 : p.roundMs)
-/** The latest time up to `ms` that a voter closes (`roundMs`). */
-export const closableThrough = (p: Pick<ResolvedSettlement, 'roles' | 'keys' | 'oneLiarIn' | 'roundMs'>, ms: number): number => Number.isFinite(ms) ? Math.floor(ms / roundOf(p)) * roundOf(p) : ms
-/** When a voter closes past `t` at the earliest: its window is over, and that of a domain whose window is `slackMs`. */
-export const closesAt = (p: Pick<ResolvedSettlement, 'roles' | 'keys' | 'oneLiarIn' | 'roundMs' | 'slackMs'>, t: number, slackMs = 0): number => Math.max(Math.ceil(t / roundOf(p)) * roundOf(p) + p.slackMs, t + slackMs)
 
 const SETTLEMENTS = new WeakMap<object, ResolvedSettlement>()
 

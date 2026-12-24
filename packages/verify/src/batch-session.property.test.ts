@@ -61,7 +61,7 @@ class Shelf extends MemoryBytesStore {
 async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?: MemoryBytesStore, bind = true) {
   const clock = { t: 1_000_000 }
   const { genesis, entries: facts } = buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0, roundMs: 1 },
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
     domains: [domainOf(sealed)], ...groupsOf(sealed),
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...[reader, other].flatMap(r => admitAs(r.publicKeyHex, 'reader'))],
   })
@@ -226,7 +226,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     const identity = createLogIdentity(), clock = { offsetMs: 0 }, now = () => Date.now() + clock.offsetMs
     const shop = new MemoryBytesStore(), host = new LogService({ identity, store: shop, now, autoVote: false })
     const log = await createLog(host, {
-      creator: owner, finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0, roundMs: 1 }), domains: [domainOf(sealed)], ...groupsOf(sealed),
+      creator: owner, finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), domains: [domainOf(sealed)], ...groupsOf(sealed),
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const binding = async (bind: (s: LogSession) => Promise<unknown>) => {
@@ -537,7 +537,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   it('takes over all topics of a template at once, or none, and those that come later are there too', async () => {
     const clock = { t: 1_000_000 }, crowd = Array.from({ length: 200 }, (_, i) => `p${i}`), own = config({ split: 2n ** 63n + 60n })
     const { genesis, entries: facts } = buildLogGenesis({
-      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0, roundMs: 1 },
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
       domains: [{ ...domainOf(sealed), topics: ['row/*'] }], ...groupsOf(sealed), initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(other.publicKeyHex, 'reader')],
     })
     const open = (identity: LogPrincipalIdentity) => giveKeys(new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t }))

@@ -20,7 +20,7 @@ async function page() {
   const identity = createLogIdentity(), clock = { offsetMs: 0 }, now = () => Date.now() + clock.offsetMs
   const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false }), owner = createLogIdentity(), writer = createLogIdentity()
   const genesis = await createLog(host, {
-    creator: owner, finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'] }],
+    creator: owner, finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -36,6 +36,8 @@ async function page() {
   }
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
+    // The service notes what came, and closes past it later
+    await host.vote()
     clock.offsetMs += SLACK + 60
     await host.vote()
     for (const app of apps) { await app.sync(); await app.sync() }

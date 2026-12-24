@@ -1,3 +1,5 @@
+import type { ResolvedSettlement } from './log-anchors.js'
+
 /** The periods for which those who vote are fixed, and what comes before each of them (voting-periods.ts, member-presence.ts, member-groups.ts). */
 export interface PeriodTimes {
   readonly periodMs: number
@@ -27,3 +29,9 @@ export interface PlaceTimes { readonly everyMs: number; readonly waitMs: number 
 /** The first closing of the calendar at `ms` or later, and the last one up to it. */
 export const closingFrom = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.ceil((ms + 1) / everyMs) * everyMs - 1
 export const closingUpTo = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.floor((ms + 1) / everyMs) * everyMs - 1
+
+/** Through what times the authority has to be final for a topic's entry dated `ms` to be settled for good: when the voters of its period are fixed and drawn, and the closing it falls under. */
+export const settlingTimes = ({ closingEveryMs, oneLiarIn }: Pick<ResolvedSettlement, 'closingEveryMs' | 'oneLiarIn'>, genesisMs: number, ms: number): readonly number[] => {
+  const fixedMs = votersFixedMs(VOTING_PERIODS, genesisMs, ms)
+  return [fixedMs, ...oneLiarIn === null ? [] : [fixedMs + DRAW_MS], closingFrom({ everyMs: closingEveryMs! }, ms)]
+}

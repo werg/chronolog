@@ -23,7 +23,7 @@ type Checkpoints = NonNullable<Parameters<typeof LogApplicationSession.open>[0][
 async function page() {
   const notary = createLogIdentity(), owner = createLogIdentity(), writer = createLogIdentity(), admin = createLogIdentity(), second = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t
   const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }, { domain: 'quiet', isDefaultDomain: false, topics: ['quiet'] }] })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.id, role: 'writer' })
@@ -42,7 +42,7 @@ async function page() {
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
     await host.vote()
-    clock.t += SLACK + 1
+    clock.t += SLACK + 10
     await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }

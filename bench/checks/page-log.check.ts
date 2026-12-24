@@ -50,7 +50,7 @@ async function makePage(before: number) {
   const reader = createLogIdentity()
   const genesis = await createLog(service, {
     creator: owner,
-    finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })

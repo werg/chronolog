@@ -6,16 +6,17 @@ import type { PrincipalId } from '@chronolog/canonical'
 import type { LogEntry } from '@chronolog/kernel'
 import { assertionOf, capable, enrolledIn, votersFrom, type AuthorityAssertion } from './datalog-authority.js'
 import { groupCount } from './group-size.js'
-import { closesAt, type ResolvedSettlement } from './log-anchors.js'
+import type { ResolvedSettlement } from './log-anchors.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { changeOf, HEARD_MS, rightly, turnMs, TURN_MS } from './member-call.js'
+import { changeOf, rightly, turnMs, TURN_MS } from './member-call.js'
 import { CHAIN, openersAt } from './member-draw.js'
 import { ownNumber } from './member-groups.js'
 import { presentSegment, type PresenceChange } from './member-presence.js'
 import { DRAW_MS, nextCall, VOTING_PERIODS } from './periods.js'
 import type { VoteBook } from './vote-book.js'
+import type { OpenDate } from './vote-due.js'
 
 export interface SessionPresenceHost {
   readonly logId: string
@@ -27,6 +28,8 @@ export interface SessionPresenceHost {
   authority(): { readonly view: LogAuthorityView; readonly genesis: DomainLogGenesis; readonly policy: ResolvedSettlement } | null
   /** The votes on the authority. */
   book(): VoteBook
+  /** Through which time the authority is final here. */
+  finalThroughMs(): number
   submit(assertions: AuthorityAssertion[]): Promise<unknown>
 }
 
@@ -55,6 +58,22 @@ export class SessionPresence {
     if (at.callMs < genesis.createdAtMs) return null
     const { registers } = view.latest()
     return { ...at, policy, oneLiarIn: on.policy.oneLiarIn, genesis: authorityGenesisOf(genesis), view, registers, voters: votersFrom(registers, policy, nowMs) }
+  }
+
+  /**
+   * Through what times the voters close the authority though nothing is dated there: whoever is there says so by it. And once the voters of the next period are fixed and drawn
+   * nobody changes them any more, so the first entry of that period doesn't wait for the authority, and no number is said that somebody could still go by.
+   * Whoever leaves closes nothing between the call and when the voters are fixed.
+   */
+  openDates(): OpenDate[] {
+    const call = this.call(), on = this.#host.authority()
+    if (call === null || on === null) return []
+    const { signers, liars } = presentSegment(call.voters, call.oneLiarIn), fixedMs = call.fixedMs - VOTING_PERIODS.periodMs, stays = this.#host.validates()
+    const times = [fixedMs, ...groupCount(signers.length, liars!) === 1 ? [] : [fixedMs + DRAW_MS], ...stays ? [call.callMs] : []].filter(t => t >= on.genesis.createdAtMs)
+    return [
+      ...times.map(t => ({ t, knownMs: t, unlisted: false, asked: true })),
+      ...stays || this.#host.now() < call.callMs ? [] : [{ t: call.callMs, knownMs: call.callMs, unlisted: false, holdsMs: call.fixedMs + 1 }],
+    ]
   }
 
   /** Votes of these came. */
@@ -98,7 +117,7 @@ export class SessionPresence {
 
   /**
    * The number that this device says next (member-draw.ts), and when: the one its chain begins with, as soon as there are enough voters for groups, or the next one where
-   * it is drawn. That one it says only once nobody would list an entry any more that changes who votes, for whoever knows the numbers could pick those people.
+   * it is drawn. That one it says only once the authority is final up to when they are fixed, for whoever knows the numbers could pick those people.
    */
   #opensDue(): { readonly from: number; readonly first: number; readonly atMs: number } | null {
     const call = this.call(), me = this.#host.identity.id
@@ -108,7 +127,8 @@ export class SessionPresence {
     if (known === undefined || call.from > known.first + CHAIN * periodMs) return !this.#host.validates() ? null : { from: call.from, first: call.from, atMs: Math.max(nowMs, this.#opensAgainMs) }
     // Those of the period before the call's while there is time, or else, once its voters are fixed, those of the call's own
     for (const from of [call.from - periodMs, call.from]) {
-      const fixedMs = from - noticeMs, atMs = Math.max(closesAt(call.policy, fixedMs) + HEARD_MS, this.#opensAgainMs)
+      const fixedMs = from - noticeMs, atMs = Math.max(fixedMs + 1, this.#opensAgainMs)
+      if (this.#host.finalThroughMs() < fixedMs) continue
       if (nowMs <= fixedMs + DRAW_MS && atMs <= fixedMs + DRAW_MS && known.from < from && openersAt(registers, voters, from, VOTING_PERIODS).includes(me)) return { from, first: known.first, atMs }
     }
     return null

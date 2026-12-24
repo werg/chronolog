@@ -33,7 +33,7 @@ async function page(sibling = false, program = COUNTER) {
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: sibling ? ['counter', 'other'] : ['counter'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
@@ -117,6 +117,10 @@ describe('a device keeps its own fold across reopen', () => {
     clock.stoppedAt = Date.now()
     // Dated before the write, and heard of by this device only until it is too late
     const revoked = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: now(), assertions: [{ relation: 'revoke_device', principalHex: writer.id }] })
+    // The service hears of something later in time, so it closes the rights past both
+    clock.offsetMs += 1
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: createLogIdentity().id, role: 'reader' })
+    await host.vote()
     clock.offsetMs += SLACK + 500
     for (let i = 0; i < FACTS; i++) await other.write('counter', 'inc', { i })
     await other.sync()
