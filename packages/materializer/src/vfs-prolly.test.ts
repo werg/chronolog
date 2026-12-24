@@ -546,7 +546,7 @@ it('takes as many scattered changes as a step may send, on a large drive, within
   for (let at = 0; at < 20_000; at += 5000) {
     expect(await full.run('writeTree', { path: '/', tree: await putFileList(cas, Array.from({ length: 5000 }, (_, i) => [name(at + i), blob, 7] as const).sort(([a], [b]) => (a < b ? -1 : 1))) })).toMatchObject({ ok: true })
   }
-  const most = 1_000_000 / 1600, scattered = Array.from({ length: most }, (_, i) => name(i * 32))
+  const most = 1_000_000 / 200, scattered = Array.from({ length: most }, (_, i) => name(i * 4))
   const spent = async (commands: readonly { readonly command: string; readonly arguments: Record<string, JsonValue> }[]) => {
     const h = await vfsHarness({ cas, state: full.state() })
     try {
@@ -561,15 +561,15 @@ it('takes as many scattered changes as a step may send, on a large drive, within
   expect(await spent(scattered.slice(0, most / 2).map(path => ({ command: 'move', arguments: { from: '/' + path, to: `/${path}.moved` } })))).toBeLessThan(1_000_000)
 }, 60_000)
 
-it('writes 1,200 files of different content within the default fuel', async () => {
-  const h = await vfsHarness()
+it('writes 10,000 files of different content within the default fuel', async () => {
+  const h = await vfsHarness({ maxFuel: 1_000_000 })
   try {
     const files: [string, string, number][] = []
-    for (let i = 0; i < 1200; i++) files.push([`f${String(i).padStart(4, '0')}`, casRef((await putBlobDag(h.cas, utf8(String(i)), 'public')).hash), String(i).length])
+    for (let i = 0; i < 10_000; i++) files.push([`f${String(i).padStart(4, '0')}`, casRef((await putBlobDag(h.cas, utf8(String(i)), 'public')).hash), String(i).length])
     const written = await h.run('writeTree', { path: '/many', tree: await putFileList(h.cas, files) })
     expect(written).toMatchObject({ ok: true })
     expect(computeTotalFuel(written.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(850_000)
-    expect(await h.query('stat', { path: '/many/f1199' })).toMatchObject({ kind: 'file', ref: files[1199]![1], size: 4 })
+    expect(await h.query('stat', { path: '/many/f9999' })).toMatchObject({ kind: 'file', ref: files[9999]![1], size: 4 })
   } finally { h.sandbox.dispose() }
 })
 

@@ -3,7 +3,7 @@
  * materializer: `@chronolog/materializer/fuel`, which a driver that charges an invocation's fuel
  * (`chronolog-db`) imports without loading the sandbox.
  */
-import { validateCostSchedule, type CostSchedule, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
+import { counterFuel, validateCostSchedule, type CostSchedule, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
 
 const FUEL_EXHAUSTED_BRAND = Symbol.for('chronolog.FuelExhaustedError')
 
@@ -135,10 +135,13 @@ export class FuelMeter {
         throw new FuelExhaustedError()
       }
     }
-    const units = kind !== null && this.#costSchedule !== null ? delta * this.#costSchedule.weights[kind] : unscheduled
+    const schedule = this.#costSchedule, from = kind === 'casBytes' ? this.#casBytes : kind === 'bytesHashed' ? this.#bytesHashed : 0
+    /** What `n` of the charges take: bytes weigh by their running total (`counterFuel`). */
+    const cost = (n: number): number => kind === null || schedule === null ? unscheduled * n
+      : counterFuel(schedule, kind, from + delta * n) - counterFuel(schedule, kind, from)
     // How many of the `count` charges are made: all of them, or up to and including the first
     // one past the budget
-    const fits = units <= 0 ? Infinity : count === 1 ? (units > this.#remaining ? 0 : 1) : affordable(this.#remaining, units)
+    const all = cost(count), fits = all <= this.#remaining ? count : count === 1 ? 0 : affordable(this.#remaining, all / count, cost)
     const made = fits < count ? fits + 1 : count
     for (let r = 0; r < this.#recordings.length; r++) {
       const recording = this.#recordings[r]!
@@ -159,21 +162,21 @@ export class FuelMeter {
         case 'sigVerifies': this.#sigVerifies += added; break
       }
     }
-    if (units <= 0) return
+    if (all <= 0) return
     if (made > fits) {
       this.#remaining = 0
       this.#exhausted = true
       throw new FuelExhaustedError()
     }
-    this.#remaining -= units * made
+    this.#remaining -= all
   }
 }
 
-/** The largest n with n * units <= remaining (exact for safe integers). */
-function affordable(remaining: number, units: number): number {
-  let n = Math.floor(remaining / units)
-  while (n > 0 && n * units > remaining) n--
-  while ((n + 1) * units <= remaining) n++
+/** The largest n with cost(n) <= remaining (exact for safe integers), looked for from what `each` says. */
+function affordable(remaining: number, each: number, cost: (n: number) => number): number {
+  let n = Math.floor(remaining / each)
+  while (n > 0 && cost(n) > remaining) n--
+  while (cost(n + 1) <= remaining) n++
   return n
 }
 

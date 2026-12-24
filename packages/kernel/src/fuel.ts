@@ -45,6 +45,22 @@ export interface CostSchedule {
  */
 export const WASM_INSTRUCTIONS_PER_FUEL = 10_000
 
+/** Bytes a fuel unit pays for, at a weight of 1: `casBytes` and `bytesHashed` weigh by it. */
+export const BYTES_PER_FUEL = 64
+
+/**
+ * What `count` units of a counter weigh in all. Bytes round down over their running total, so a sum of
+ * charges is the weight of the sum, however it was split.
+ */
+export function counterFuel(schedule: CostSchedule, kind: UsageCounterKind, count: number): number {
+  const weighed = count * schedule.weights[kind]
+  return kind === 'casBytes' || kind === 'bytesHashed' ? Math.floor(weighed / BYTES_PER_FUEL) : weighed
+}
+
+/**
+ * A page written is a node of some hundred bytes to a few KiB hashed and stored: a file that a command
+ * puts on a drive is one. At 64 a fact of the default budget writes 10,000 files, and at most 15,625 pages.
+ */
 export const DEFAULT_COST_SCHEDULE: CostSchedule = Object.freeze({
   v: 1,
   format: 'chronolog-cost-schedule/v1',
@@ -52,8 +68,8 @@ export const DEFAULT_COST_SCHEDULE: CostSchedule = Object.freeze({
     wasmOps: 1,
     jsTicks: 4,
     sqlSteps: 2,
-    pageReads: 64,
-    pageWrites: 512,
+    pageReads: 8,
+    pageWrites: 64,
     casBytes: 1,
     bytesHashed: 1,
     sigVerifies: 2500,
@@ -104,17 +120,7 @@ export function validateCostSchedule(schedule: CostSchedule): void {
 }
 
 export function computeTotalFuel(usage: UsageVector, schedule: CostSchedule): number {
-  const w = schedule.weights
-  return (
-    usage.wasmOps * w.wasmOps +
-    usage.jsTicks * w.jsTicks +
-    usage.sqlSteps * w.sqlSteps +
-    usage.pageReads * w.pageReads +
-    usage.pageWrites * w.pageWrites +
-    usage.casBytes * w.casBytes +
-    usage.bytesHashed * w.bytesHashed +
-    usage.sigVerifies * w.sigVerifies
-  )
+  return USAGE_COUNTER_KINDS.reduce((sum, kind) => sum + counterFuel(schedule, kind, usage[kind]), 0)
 }
 
 const SOVEREIGN_FUEL_EXHAUSTED_BRAND = Symbol.for('chronolog.SovereignFuelExhaustedError')
@@ -206,6 +212,7 @@ export class SovereignFuelMeter {
     if (this.#exhausted) {
       throw new SovereignFuelExhaustedError(this.#budget, this.snapshotUsage(), this.#totalFuel)
     }
+    const bytes = kind === 'casBytes' ? this.#casBytes : kind === 'bytesHashed' ? this.#bytesHashed : 0
     switch (kind) {
       case 'wasmOps': this.#wasmOps += count; break
       case 'jsTicks': this.#jsTicks += count; break
@@ -216,8 +223,7 @@ export class SovereignFuelMeter {
       case 'bytesHashed': this.#bytesHashed += count; break
       case 'sigVerifies': this.#sigVerifies += count; break
     }
-    const cost = count * this.#schedule.weights[kind]
-    this.#totalFuel += cost
+    this.#totalFuel += counterFuel(this.#schedule, kind, bytes + count) - counterFuel(this.#schedule, kind, bytes)
     if (!this.#unmetered && this.#totalFuel > this.#budget) {
       this.#exhausted = true
       this.#totalFuel = this.#budget

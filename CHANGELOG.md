@@ -163,6 +163,8 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 ### Outer shell
 
+- **A command puts ten thousand files on a drive.** A page written weighed 512 fuel, as much as a million steps of JavaScript, and a byte handed to the host 1, so a command with 1,700 new files, or a megabyte of values, was refused as `vm:fuel_exhausted`. A page written weighs 64 now, one read 8, and 64 bytes 1 (`BYTES_PER_FUEL`, `counterFuel`).
+- **A command that reads hundreds of files works again.** `cat * | wc -l` in a directory of 600 ended as `reducer:crash`: what a run read was held to the limit of its output, 64 KiB.
 - **A small step of a resident program takes a quarter of the time.** Each step copied the whole program and compared it with the copy, 40 MB for CPython: `x = 1` typed into it took 24 ms in Node, of which it ran for half a millisecond, and takes 6 ms now.
 - **Programs stay ready for longer.** Between two steps a program is kept as long as the page is seen and for 15 minutes, before for 90 seconds, or 30 when another worker than the first had run it. What is kept follows the device's memory (`keptProgramBytes`: 160 MB to 1 GB for all workers together, before two programs in each). The next step goes to the worker that keeps the program. A hidden page lets go of them after 30 seconds, on a phone at once.
 - **A small step of a resident program is noted instead of saved.** Its checkpoint names the last one that has the memory and what each
