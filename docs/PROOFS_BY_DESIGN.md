@@ -6,6 +6,8 @@ It builds on [PROVEN_LOGS.md](PROVEN_LOGS.md), [STATE_TREE.md](STATE_TREE.md) an
 There is no general prover here. A proof is fast if it consists of a few BLAKE3 steps and comparisons. So whatever people need to show each other has to lie in the state in
 that shape **before** anybody asks. This page says which shape, for which exchange, and what it costs those who never prove anything.
 
+**Where something is built, its own page counts and not this one:** rights that others check in AUTHORITY_MODEL §2.10, going by another log in SHOWN.md, bytes and vectors in STATE_TREE.md, points and votes in FINALITY.md (branch `joined`). §3.1, §3.3, §5.3 and §6.3 here were brought up to that on 2026-12-24 for rights and one-time rows. *Points and votes (§4) were not compared again.*
+
 **How numbers are marked:** (m) measured, (c) computed from measured figures or from the layout, (a) assumed.
 
 ## 1. In short
@@ -32,7 +34,7 @@ that shape **before** anybody asks. This page says which shape, for which exchan
 | **May this key do X?** Namlu, a shop or another log asks | Not offered; every asker would need the whole roster | One path to the seat and two opened slots, 0.8 KB for 100,000 members (c), the audience row, and the key's own signature | Not hidden. Shows key, seat number and the one cohort asked about, as a number; no other cohort, no date but its end |
 | **Is this somebody who may do X?** No name | Not offered. By signature in a proof: 76 s (m) | One hidden proof, once; then a pass | 22 steps for 100,000 members, padded to 32; one size of proof up to 134 million members (c), a small group costs as much as a big one. Leaks: the order of magnitude, which point, the time, the network address |
 | **Member for at least 30 days**, or **right holds until T** | Not offered | The same path, one comparison more | The same proof, no further step |
-| **Role in Home or a team's roster**, for a page | View of all grants (up to 100,000), cuts, import | One path under a point of Home, brought by whoever uses the right. A removal is pushed: the early point and the audience's row; then two slots again for each of the page's own people (§5.3) | Possible, 0.09 to 0.17 s. A page normally wants the name |
+| **Role in Home or a team's roster**, for a page | View of all grants (up to 100,000), cuts, import | One path under a point of Home, brought by whoever uses the right. A removal is pushed: the early point and the audience's row; then two slots again for those of its people whose seats lost it (§5.3) | Possible, 0.09 to 0.17 s. A page normally wants the name |
 | **One vote a person** | Votes with names, or a program that trusts its members | Hidden proof with a mark for this question. Later votes in one season: a pass | 0.09 s, above 2,048 people 0.17 s. Votes of one season can be linked with each other, not with a person |
 | **Poll result, count, any value** | Page observation; 7.5 KB and 10 to 16 ms a fact (m) | One path to the value | Not needed |
 | **Namlu's word about a person** (key belongs to account, active, person or agent) | `namlu-key+jwt`, ES256, an hour; other tokens 5 minutes | The same `seats` in a log ordered by Namlu | 0.17 s. The mark for a site is the person's id there: the same each time, and different for each site. Namlu does not learn which site |
@@ -73,7 +75,7 @@ that shape **before** anybody asks. This page says which shape, for which exchan
 
 ## 3. What must change in which format
 
-**Order of urgency.** 1 to 4 change what 0.4.0 fixes. All numbers in records are little-endian, as in the tree. Times are whole minutes since 1970 in 32 bits; an end is rounded down, a beginning up. Where an order decides something (`lost`), it is a place and not a time.
+**Order of urgency.** 1 to 4 change what 0.4.0 fixes. All numbers in records are little-endian, as in the tree. Times are whole minutes since 1970 in 32 bits; an end is rounded down, a beginning up. `lost` and the times in `left` are in ms, and are compared only with a **closed** cut (§6.3).
 
 ### 3.1 `seats` and `audience` in the authority state — `a11b`, ecosystem session
 
@@ -90,7 +92,7 @@ The record behind the unnamed half:
 
 | Bytes | Field |
 |---|---|
-| 0–31 | `commitment(changing(secret) ‖ lasting(secret that stays))` (§3.2), or `vacant(…)` if no secret counts |
+| 0–31 | `commitment(changing(secret) ‖ lasting(secret that stays))` (§3.2), or `vacant(…)` if no secret counts. **One pair for each person and log,** shared by their devices, never one for each device |
 | 32–39 | cohorts without an end, 64 bits |
 | 40–47 | cohorts that end |
 | 48–51 | the earliest end among those |
@@ -104,12 +106,13 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
 |---|---|---|---|
 | seed of the seat | `seat-seed` | id of the fact that last wrote this seat | seat number, 4 bytes |
 | salt of slot *i* | `seat-salt` | seed | *i*, 4 bytes |
-| a device | `seat-device` | salt | key id, 32 bytes |
+| a device | `seat-device` | salt | key id, 32 bytes; or, if the device is in only on a sign-in service's word, `SHA-256("chronolog/seat/on-a-sign-in/v1" ‖ key id)` |
 | a cohort | `seat-cohort` | salt | cohort number, 4 bytes; its own end in minutes, 4 bytes, `ffffffff` for none |
 | empty | `seat-empty` | salt | nothing |
 | two of them | `seat-inner` | left | right |
 
 - *i* counts the devices first, by key id, then the cohorts, by number, then the empty ones. **There are 4 slots, or the next power of two that holds them all.** Then they are sorted by digest, so a place says nothing, and joined in pairs up to the root.
+- **A device that nobody confirmed shows it** (built by `a1d0`): with the other value in its slot, whoever is shown the slot knows that only a sign-in service speaks for it. What to do with that is up to them. A page that approves its people lets such a person wait once. Without a name nothing of it shows, and the circuit does not change.
 - Every change of a seat makes all its slots anew, so nobody can see which of them changed.
 - **Vectors:** `packages/state-tree/vectors/seats-v1.json` (`a1d0`; `spikes/shown/home/vectors.json` is a copy), with 4 and 8 slots, a removed seat, and all salts. Rust and JavaScript make the same bytes.
 - A seat number is never given to somebody else. Whoever comes back gets their old one.
@@ -145,7 +148,7 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
 **`audience/<name>`**, one row for each question others may ask. Always there: one for each role on the page. An owner adds others with a fact `audience { name, cap, target }`:
 
 ```text
-{ caps: [cap], target, anyone?: until, cohorts: { "number": until }, bits: { "number": bit }, lost: ms }
+{ caps: [cap], target, anyone?: until, cohorts: { "number": until }, bits: { "number": bit }, lost: ms, left: bytes }
 ```
 
 - The kernel works out `cohorts` with its own `can`: climbing, cuts, nested groups and the ends of grants are all in here. The asker drops cohorts whose end has passed. No reader climbs.
@@ -155,6 +158,9 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
 - *Without a name* the asker reads both maps whole. The tree says how many keys a map has and not which, so the numbers come along; the asker takes the row only if each one is there, none is named twice, and there are as many as the tree says. So nobody can leave out a cohort. One missing in `bits` has not been asked for without a name yet.
 - A proof by name does not show `caps` and `target`: **the asker relies on the name alone.** So a name keeps its meaning, or `lost` moves: declared anew with another right or target, all passes under it end, also those without a name (§6.3). The names of the page's roles cannot be declared. If the audience goes, passes under it end with the next point.
 - `lost` is the author time in ms of the last act by which anybody lost this right: removed, banned, taken out of a cohort, a grant or role taken back, or a new secret because a device was removed. A shortened end is one too. An end that passes is none, since every proof and pass has its own end. Named passes rest on it, and without a name it keeps out new proofs under older points (§6.3).
+- **`left` says whose seats those were** (built by `a1d0`): since when the list is whole, 8 bytes, then up to 32 times a seat number, 4 bytes, and its time in ms, 8 bytes. Whoever let people in by this row and has seen everything up to that beginning looks at these seats again and at nobody else. If a whole cohort loses the right, or more than 32 seats do, the list starts anew with that time, and everybody is looked at.
+  - An entry that shows another log a new `lost` has to show the seats in `left` too, or it is refused. So whoever brings the news leaves nobody out.
+  - *What it gives away:* whoever is shown `left` learns the numbers of up to 32 seats that lost this right, and when. No key, account or reason. A right shown by name alone needs only `lost`.
 - **The statement:** the member's cohorts and the audience's have one in common; if it is one with an end, that end is not before the time asked for. **That time is the end of the pass,** in whole minutes rounded up, never "now": a pass must not outlast the right, and a proof made in one minute is looked at in the next. And it is the same for everybody (§6.3): an end of one's own would tell who asks. In a vote the proof names a minute up to 10 ahead, and the checker refuses one that has gone by.
 - Something nobody declared cannot be asked (`AUDIENCE_UNKNOWN`). That is the moment when people choose what outsiders may learn.
 
@@ -201,6 +207,7 @@ By name each cohort has its own end. **Without a name** the earliest end counts 
 - **"This bill, once" by name needs no secret** (decided by main, 2026-12-23; `ae12e` writes it into ENTRY_FORMAT §3). The id of such a request is the plain hash of page, person, name and end, in private logs too. The person is in it so that two names of one human that pay the same bill don't share an id (§10). An earlier design made it with a key of the person, so that the service could not test guesses at names. That key had to be renewed, numbered, handed to jobs and could be lost.
   - *What keeps the service from guessing instead:* in a private domain it sees neither request nor id nor mark. A withdrawal shows the request sealed for the group, and the marks stand under blinds.
   - *What is lost:* whoever may read the domain can test guessed names against the marks, also of entries withdrawn since.
+  - *That is a request made once. A row of another log that is taken once* has a mark of its own (§3.3).
   - *The page is in the hash.* So a name counts for each person and page: the same bill paid on two pages is paid twice.
   - *It protects people from their own mistakes, and nobody else may rely on it.* Whoever wants to act twice takes another name. "One voucher for each person" needs the mark of a question (below).
 - **A new secret must not be a second vote.** A question names a time `T`. It takes only proofs under a point whose own time is **not before** `T`, and only secrets that count since **before** `T`; at equal minutes the answer is no. A point from `T` on already has every renewal before `T`, so the old secret is not under it any more. Whoever renewed later takes part by name, or in the next question.
@@ -258,7 +265,8 @@ A public ledger cannot say "one person": anybody can make as many as they like t
 **`out/<receiver>/<id>` has one row for each open message**, `{ head, entry, payload }`, with a head of 64 bytes (main's decision, 2026-12-23, until the ecosystem session confirms it for its Spec 12). It replaces *destination ‖ block* → list. The id follows from the entry. The receiving log keeps a mark for each message it took, and a path to that mark under one of its final roots lets the sender remove the row.
 
 - **A message with value has no end.** It can always be taken, nothing comes back, and its mark stays for good: 32 bytes, never loaded on opening.
-- **A message without value may have an end.** After it the message can't be taken any more, and the mark goes, as in `once`.
+- **A message without value may have an end.** The row says so itself, in a member `ends` in ms. An entry with a later date can't take it, and the mark goes with the day the end falls on, as in `once`. The proof shows that member, or that there is none.
+- **The mark goes by the row's place and by who takes it,** the path of the state that takes it, and not by what stands in the row (built, SHOWN §4). So each row is written once, under a key nobody can guess, and never written over.
 - *The order of messages is needed by no proof here.* The map shows that nothing open was left out. It does not show what came and ended between two looks; that stands in `history`.
 
 **The row** is a small map:
@@ -519,7 +527,7 @@ If not, the device first fetches what it lacks and works it out again. If its co
 
 ## 5. A role from Home, without copying Home
 
-A page holds a point of Home and rows only for people who have come to it. With their first write a person brings the path to their seat in Home and two slots of it (§3.1); the page gives them a seat with the cohort "from Home". When Home removes somebody, Home's early point goes to the pages at once, and the page asks for the two slots of its own people again (§5.3). Who has none any more is out.
+A page holds a point of Home and rows only for people who have come to it. With their first write a person brings the path to their seat in Home and two slots of it (§3.1); the page gives them a seat with the cohort "from Home". When Home removes somebody, Home's early point goes to the pages at once, and the page asks again for the two slots of those of its people who stand in `left` (§5.3). Who has none any more is out.
  Home's `lost` tells a page that missed the push that something is gone.
 
 A page of a Home with 100,000 people then holds as many rows as it has visitors.
@@ -658,7 +666,7 @@ Sentence beside the switch for approving each device: "If all approved devices a
 
 ### 5.3 After a removal: who still has the right?
 
-A removal makes the person's seat anew. From outside one only sees *that* seats changed. So for each pass from before `lost`, whoever holds it needs the two slots again, under a point from after it. They come from Home's host, which works them out itself; **nobody has to be there**.
+A removal makes the person's seat anew. From the list one only sees *that* seats changed. The audience's row says whose seats lost *this* right, in `left`. So whoever holds passes from before `lost` needs the two slots again, under a point from after it, **for the seats in `left` and for nobody else.** Only if the list begins after what they had seen do they need them for everybody. They come from Home's host, which works them out itself; **nobody has to be there**.
 It answers only whoever sends along the two slots they were once shown, and checks them like any follower, whatever their age. Otherwise anybody could go through all seats.
 
 | Case | What happens to passes by name |
@@ -666,6 +674,7 @@ It answers only whoever sends along the two slots they were once shown, and chec
 | Person removed | Theirs ends with Home's answer. All others stay |
 | Taken out of a cohort the question asks about | Ends; stays if another cohort of theirs also gives the right |
 | Taken out of any other cohort | Nothing; `lost` does not move, and nobody is asked |
+| A whole cohort loses the right, or more than 32 seats do | `left` begins anew, and everybody is asked about |
 | One device removed | The passes of that device end, those of the person's other devices stay |
 | An end passes | Ends by itself at that minute, without any message |
 | Home's message comes late, twice, or after a newer one | No difference: each one says how things stand, not what changed |
@@ -927,8 +936,8 @@ A pass is `(question, holder, until, point)`. For each newer point the follower 
 
 | | |
 |---|---|
-| Named, `lost` is before the pass's point (compared as places, exactly) | Nobody lost this right since. **The follower extends the pass by itself; no page has to be open** |
-| Named, `lost` is at the pass's point or after it | The follower asks for the person's two slots again and ends or keeps the pass (§5.3) |
+| Named, `lost` lies before the **closed** cut that the pass's point names (in ms) | Nobody lost this right since. **The follower extends the pass by itself; no page has to be open** |
+| Named, `lost` is in the same millisecond or later, or the point names no closed cut | The follower looks again: at the seats in `left`, or at everybody if that list begins later (§5.3). It ends or keeps each pass. *Same millisecond:* nobody can tell which came first. *No closed cut:* a removal dated before the point may still arrive |
 | Unnamed, whatever `lost` says | **Nothing.** Nobody can say whose it was, so it lasts to its set time (main, 2026-12-23). A *new* proof is taken only under a point from after the loss |
 | The name was declared anew for another right or target, or is gone | The pass ends, named or not: whoever showed the old right has not shown this one. For passes without a name the follower therefore reads `caps` and `target` too |
 | No newer point within `max_age` | The pass ends |
@@ -1131,7 +1140,7 @@ The table above has no WebKit, since there is none for ARM here. On an x86-64 se
 
 | | What | Where | Needs |
 |---|---|---|---|
-| 1 | `seats` with its two halves, `audience`, cohorts with their numbers, `lost`, `refresh`, `vacant`; the three rule changes (§3.1; invites and approvals grant the account); the secret of a person and log | `packages/authority`, `peer-session`; `a1d0` is building it | the tree |
+| 1 | `seats` with its two halves, `audience`, cohorts with their numbers, `lost`, `left`, `refresh`, `vacant`; the three rule changes (§3.1; invites and approvals grant the account); the secret of a person and log | `packages/authority`, `peer-session`; `a1d0` is building it | the tree |
 | 1a | Reading by standing (§3.1), in all methods, with its test (`spikes/shown/host`) | `peer-session` (service), Tendriller | 2 |
 | 1c | A job's responsible person and the limit of its rights (§6.7) | `packages/authority`, `peer-session`; Namlu's members | 1 |
 | 1b | Paranoid pages, sealed (§5.4, §5.5) | the session in `peer-session`; Tendriller. In the log service only the answer for helpers who are no members | 1, 2; `ctx.can` with a target; several signatures on an entry, for pages where a change takes several owners |
