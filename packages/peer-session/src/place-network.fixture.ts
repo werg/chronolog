@@ -6,6 +6,7 @@ import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journ
 import { MemoryBytesStore } from '@chronolog/records'
 import { Clock } from './committee-network.fixture.js'
 import { committeePolicy, resolveSettlement, type Stretch } from './log-anchors.js'
+import { groupsOf, oneGroup, type Groups } from './member-groups.js'
 import { signVote } from './own-votes.js'
 import { PlaceHistories, type Place } from './place-histories.js'
 import { PlaceVoter, type PlaceVoterTimes } from './place-voter.js'
@@ -48,7 +49,7 @@ export class Device {
     this.id = bytesToHex(this.principal)
     this.histories = this.#read()
   }
-  #read(): PlaceHistories { return new PlaceHistories({ times: this.net.times, startsMs: GENESIS, stretchAt: ms => this.net.stretchAt(ms), entryOf: id => this.entries.get(id)?.entry }) }
+  #read(): PlaceHistories { return new PlaceHistories({ times: this.net.times, startsMs: GENESIS, groupsAt: ms => this.net.groupsAt(ms), entryOf: id => this.entries.get(id)?.entry }) }
   now = (): number => this.net.clock.now() + this.aheadMs
 
   /** Sign a vote after its last one, or after `after`: a liar's other history. */
@@ -97,7 +98,7 @@ export class Device {
       if (steps !== null) agreeing.push(steps)
       if (vote !== null) book.add(vote)
     }
-    const histories = new PlaceHistories({ times: this.net.times, startsMs: throughMs + 1, stretchAt: ms => this.net.stretchAt(ms), entryOf: id => { const entry = this.entries.get(id)?.entry; return entry === undefined || entry.atMs <= throughMs ? undefined : entry } })
+    const histories = new PlaceHistories({ times: this.net.times, startsMs: throughMs + 1, groupsAt: ms => this.net.groupsAt(ms), entryOf: id => { const entry = this.entries.get(id)?.entry; return entry === undefined || entry.atMs <= throughMs ? undefined : entry } })
     histories.read(book, agreeing)
     return histories
   }
@@ -111,7 +112,7 @@ export class Device {
     this.voter = new PlaceVoter({
       domain: DOMAIN, self: this.id, clock: { now: this.now, after: net.clock.after }, times: net.times, histories: this.histories, book: () => this.book,
       held: () => [...this.entries.values()].filter(h => h.entry.atMs > this.histories.closedMs), entryOf: id => this.entries.get(id)?.entry,
-      mayComeNext: (e, place) => net.mayComeNext(e, place, this), stretchAt: ms => net.stretchAt(ms),
+      mayComeNext: (e, place) => net.mayComeNext(e, place, this), groupsAt: ms => net.groupsAt(ms),
       journal: () => journal ??= ProtocolStepJournal.open({ store: this.store, logId: bytesToHex(LOG_ID), signer: bytesToHex(this.key), owner: `run ${net.runs++}`, ...this.#kept ? {} : { create: true } }).then(j => { this.#kept = true; return j }),
       engine: net.engine, vote: said => this.vote(said), handOn: () => undefined, want: () => undefined,
     })
@@ -127,22 +128,25 @@ export class PlaceNetwork {
   mayComeNext: (entry: TopicEntry, place: Place, by: Device) => ReturnType<MayComeNext> = () => ({ waitMs: 0 })
   runs = 0
   readonly made = { votes: 0, bytes: 0, steps: 0, words: 0, closings: 0 }
-  #stretches: readonly Stretch[]
+  #groups: readonly Groups[]
   #entries = 0
   constructor(readonly engine: () => Promise<ProtocolEngineFactory>, count: number, readonly liars: number, readonly times: PlaceVoterTimes = TIMES) {
     this.clock.time = GENESIS
-    this.#stretches = []
+    this.#groups = []
     this.devices = Array.from({ length: count }, (_, i) => new Device(i, this))
     this.voters([GENESIS, this.devices])
   }
-  /** Who votes from when on. */
-  voters(...from: (readonly [number, readonly Device[]])[]): void {
-    this.#stretches = from.map(([at, who], i) => ({
-      from: at, untilMs: (from[i + 1]?.[0] ?? Number.POSITIVE_INFINITY) - 1, policy: resolveSettlement(committeePolicy(who.map(d => bytesToHex(d.key)), 'majority', { equivocators: this.liars }))!,
-      voters: { from: at, signers: who.map(d => d.id).sort() },
-    }))
+  /** Who votes from when on, all together or in the groups that are given. A liar may be in each. */
+  voters(...from: (readonly [number, readonly Device[], (readonly (readonly Device[])[])?])[]): void {
+    this.#groups = from.map(([at, who, groups], i) => {
+      const stretch: Stretch = {
+        from: at, untilMs: (from[i + 1]?.[0] ?? Number.POSITIVE_INFINITY) - 1, policy: resolveSettlement(committeePolicy(who.map(d => bytesToHex(d.key)), 'majority', { equivocators: this.liars }))!,
+        voters: { from: at, signers: who.map(d => d.id).sort() },
+      }
+      return groups === undefined ? oneGroup(stretch) : groupsOf(stretch, bytesToHex(new Uint8Array(32).fill(i)), groups.map(g => ({ from: at, signers: g.map(d => d.id).sort(), liars: this.liars })))
+    })
   }
-  stretchAt(ms: number): Stretch | null { return this.#stretches.find(s => s.from <= ms && ms <= s.untilMs) ?? null }
+  groupsAt(ms: number): Groups | null { return this.#groups.find(s => s.from <= ms && ms <= s.untilMs) ?? null }
   count({ places, agreements, closed }: Said, bytes: number): void {
     this.made.votes++
     this.made.bytes += bytes

@@ -10,8 +10,9 @@ import { NEXT_CLOSING, settlementDigest, type AgreementStep, type SettledPlace, 
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { AnswerVerdict, CommitteeClock } from './agreement.js'
-import { voteWeight, type Stretch } from './log-anchors.js'
-import { closingAt, mayStand, wordOn, wordsOn, type Place, type PlaceHistories } from './place-histories.js'
+import { sameStretch, voteWeight, type Stretch } from './log-anchors.js'
+import type { Groups } from './member-groups.js'
+import { closingAt, mayStand, votesIn, wordOn, wordsOn, type Place, type PlaceHistories } from './place-histories.js'
 import { closingFrom, closingUpTo, type PlaceTimes } from './voting-periods.js'
 import { CLOSES, enoughToSettle, firstNamed, namedByMost, placeSettled, placeVote, type MayComeNext, type PlaceJudging, type PlaceVotes, type TopicEntry } from './topic-histories.js'
 import { VoteAgreements, type AnswerProposal, type VoteAgreementTiming } from './vote-agreements.js'
@@ -43,7 +44,7 @@ export interface PlaceVoterHost {
   entryOf(id: string): TopicEntry | undefined
   /** What the application says of an entry by the topic's state at `place` (`MayComeNext`). */
   mayComeNext(entry: TopicEntry, place: Place): ReturnType<MayComeNext>
-  stretchAt(ms: number): Stretch | null
+  groupsAt(ms: number): Groups | null
   journal(): Promise<ProtocolStepJournal>
   engine(): Promise<ProtocolEngineFactory>
   /** Give this in a vote, and read it. False where another session votes for this key by now. */
@@ -135,12 +136,14 @@ export function judgeSettlement(host: Judging, book: VoteBook, stretch: Stretch,
   if (named === 'invalid') return { verdict: 'invalid' }
   if ('missing' in named) return { verdict: 'wait', votes: named.missing, entries: [] }
   const voters = named.voters(), nowMs = timeOf(named, stretch)
-  if (!enoughToSettle(stretch.policy, stretch.voters, voters)) return { verdict: 'invalid' }
+  if (!enoughToSettle(stretch.policy, stretch.voters, voters) || !voters.every(by => votesIn(stretch, by))) return { verdict: 'invalid' }
   let waits = false
   const entries: string[] = []
   for (const { topic, after, answer } of settles.places) {
     const place = host.histories.place(topic), says = compareBytes(answer, NEXT_CLOSING) === 0 ? CLOSES : bytesToHex(answer)
     if (place === null) { waits = true; continue }
+    // Another group's topic, or one that these voters have left behind and closed
+    if (place.stretch.from === stretch.from && !sameStretch(place.stretch, stretch)) return { verdict: 'invalid' }
     if (compareBytes(place.question.after, after) !== 0) {
       const was = host.histories.answered(placeKey({ ...place.question, after }))
       if (was === undefined) waits = true
@@ -166,10 +169,10 @@ export interface Saying {
  * After which closing an entry dated `ms` comes, in a topic that is quiet until then: the first one that it needn't wait for
  * another behind, and no sooner than the one where its own voters begin. Everybody names it there.
  */
-const closingBefore = ({ times, stretchAt }: Pick<PlaceVoterHost, 'times' | 'stretchAt'>, ms: number): number => Math.max(closingUpTo(times, ms - times.waitMs - 1), (stretchAt(ms)?.from ?? Number.NEGATIVE_INFINITY) - 1)
+const closingBefore = ({ times, groupsAt }: Pick<PlaceVoterHost, 'times' | 'groupsAt'>, ms: number): number => Math.max(closingUpTo(times, ms - times.waitMs - 1), (groupsAt(ms)?.from ?? Number.NEGATIVE_INFINITY) - 1)
 
 /** What a voter says by what it holds. It changes nothing. */
-export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'times' | 'held' | 'mayComeNext' | 'stretchAt'>, book: VoteBook, nowMs: number): Saying {
+export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'times' | 'held' | 'mayComeNext' | 'groupsAt'>, book: VoteBook, nowMs: number): Saying {
   const { histories, times, self } = host, dueMs = closingUpTo(times, nowMs - times.waitMs), clock = { nowMs, aheadMs: times.aheadMs }
   /** What this voter named, where its own words wait to be reached, and which places others named something for. */
   const mine = new Set<string>(), waiting = new Set<string>(), contested = new Set<string>()
@@ -183,15 +186,18 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
   const topics = new Map<string, { readonly place: Place; readonly held: TopicEntry[] }>(), since = new Map<string, number>()
   let keepsMs = Number.POSITIVE_INFINITY, oldestMs = Number.POSITIVE_INFINITY, wantsMs = Number.NEGATIVE_INFINITY, againMs = Number.POSITIVE_INFINITY
   const may = (entry: TopicEntry, place: Place) => comes(histories, times, (e, p) => host.mayComeNext(e, p), entry, place)
+  /** Null where nobody knows yet who decides, and undefined where others do. */
+  const mineAt = (topic: string): Place | null | undefined => { const place = topics.get(topic)?.place ?? histories.place(topic); return place === null || votesIn(place.stretch, self) ? place : undefined }
   for (const topic of histories.topics()) { const place = histories.place(topic); if (place !== null) topics.set(topic, { place, held: [] }) }
   for (const { entry, sinceMs } of host.held()) {
     oldestMs = Math.min(oldestMs, entry.atMs)
     // What came before its closing was due has a claim. What comes later has none, so nobody can put a closing off
-    if (histories.standing(entry) !== 'open' || !(mine.has(entry.id) || sinceMs <= closingFrom(times, entry.atMs) + times.waitMs)) continue
+    const writes = entry.writes.filter(topic => mineAt(topic) !== undefined)
+    if (writes.length === 0 || histories.standing(writes.length < entry.writes.length ? { ...entry, writes } : entry) !== 'open' || !(mine.has(entry.id) || sinceMs <= closingFrom(times, entry.atMs) + times.waitMs)) continue
     since.set(entry.id, sinceMs)
     let keeps = mine.has(entry.id), never = false
-    for (const topic of entry.writes) {
-      const place = topics.get(topic)?.place ?? histories.place(topic)
+    for (const topic of writes) {
+      const place = mineAt(topic)!
       if (place === null) { keeps = true; continue }
       topics.set(topic, { place, held: [...topics.get(topic)?.held ?? [], entry] })
       if (entry.atMs > place.closesMs && !mayStand(place, entry, times)) { wantsMs = Math.max(wantsMs, closingBefore(host, entry.atMs)); keeps = true; continue }
@@ -204,9 +210,9 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
   }
 
   // --- One word for all topics, as far as nothing with a claim is still open ---
-  const stretch = host.stretchAt(histories.quietMs + 1), closedMs = Math.max(book.closedThrough(self), histories.closedMs)
+  const stretch = histories.openTo(self, nowMs).find(s => histories.quietOf(s) < s.untilMs), closedMs = Math.max(book.closedThrough(self), stretch === undefined ? Number.NEGATIVE_INFINITY : histories.closedOf(stretch))
   let closed: number | null = null
-  if (stretch !== null && votesIn(stretch, self)) {
+  if (stretch !== undefined) {
     const through = Math.min(stretch.untilMs <= nowMs - times.waitMs ? stretch.untilMs : dueMs, keepsMs === Number.POSITIVE_INFINITY ? keepsMs : closingUpTo(times, keepsMs - 1))
     const wanted = Math.min(through, Math.max(wantsMs, oldestMs <= through ? through : Number.NEGATIVE_INFINITY, ...stretch.voters.signers.filter(by => by !== self).map(by => book.closedThrough(by))))
     if (wanted > closedMs) closed = wanted
@@ -240,14 +246,19 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
   return { places, closed, againMs }
 }
 
-const votesIn = ({ voters }: Stretch, self: string): boolean => { const i = voters.signers.indexOf(self); return i >= 0 && voteWeight(voters, i) > 0 }
+/** Its part in the settlements of one stretch. */
+interface Driver {
+  readonly stretch: Stretch
+  readonly votes: VoteAgreements
+  question: VoteQuestion | null
+  /** How many votes it was given on its question. */
+  given: number
+}
 
 /** Names, closes and settles by itself, as long as this device votes. */
 export class PlaceVoter {
   readonly #host: PlaceVoterHost
-  #driver: { readonly from: number; readonly votes: VoteAgreements; question: VoteQuestion | null } | null = null
-  /** How many votes the driver was given on its question. */
-  #given = 0
+  readonly #drivers = new Map<number, Driver>()
   #dueMs = Number.POSITIVE_INFINITY
   /** How long after this voter's own word on a place that of each other came last, and in which vote. */
   readonly #took = new Map<string, number>()
@@ -290,7 +301,7 @@ export class PlaceVoter {
       if (mine.length === 0) continue
       const ms = Math.max(0, clock.now() - Math.max(...mine))
       this.#took.set(by, ms)
-      this.#driver?.votes.took(by, ms)
+      for (const { votes } of this.#drivers.values()) votes.took(by, ms)
     }
   }
 
@@ -298,20 +309,22 @@ export class PlaceVoter {
   #open(stretch: Stretch): { readonly places: readonly Place[]; readonly closing: number | null; readonly sinceMs: number } {
     const { histories, self } = this.#host, book = this.#host.book(), closedMs = Math.min(book.closedThrough(self), stretch.untilMs)
     const places = [...histories.topics()].flatMap(topic => {
-      const place = histories.place(topic), word = place === null || place.stretch.from !== stretch.from ? undefined : wordOn(book, place, self)
+      const place = histories.place(topic), word = !sameStretch(place?.stretch, stretch) ? undefined : wordOn(book, place!, self)
       return word === undefined ? [] : [{ place: place!, atMs: word.atMs }]
     }).sort((a, b) => a.atMs - b.atMs)
-    const closing = closedMs > histories.quietMs ? closedMs : null
+    const closing = closedMs > histories.quietOf(stretch) ? closedMs : null
     return { places: places.map(p => p.place), closing, sinceMs: Math.min(places[0]?.atMs ?? Number.POSITIVE_INFINITY, closing === null ? Number.POSITIVE_INFINITY : book.closing(self, closing)!.atMs) }
   }
 
   /** Ask for a settlement where the words left something open for longer than an exchange, and join in where others ask. */
   async #settle(): Promise<void> {
-    const { histories, times, clock, self } = this.#host, stretch = this.#host.stretchAt(histories.quietMs + 1)
-    if (this.#driver !== null && this.#driver.from !== stretch?.from) this.#leave()
-    if (stretch === null || !votesIn(stretch, self)) return
-    const { question, number, ahead } = histories.question(stretch), votes = histories.votesOn(question), open = this.#open(stretch), dueMs = open.sinceMs + times.exchangeMs
-    let driver = this.#driver
+    const { histories, clock, self } = this.#host, open = histories.openTo(self, clock.now())
+    for (const [from, { stretch }] of this.#drivers) if (!open.some(s => sameStretch(s, stretch))) this.#leave(from)
+    for (const stretch of open) await this.#settleIn(stretch)
+  }
+  async #settleIn(stretch: Stretch): Promise<void> {
+    const { histories, times, clock, self } = this.#host, { question, number, ahead } = histories.question(stretch), votes = histories.votesOn(question, stretch), open = this.#open(stretch), dueMs = open.sinceMs + times.exchangeMs
+    let driver = this.#drivers.get(stretch.from)
     if (driver?.question != null && compareBytes(driver.question.after, question.after) !== 0) {
       const old = driver.question
       driver.question = null
@@ -320,21 +333,21 @@ export class PlaceVoter {
     }
     // More than may lie ask for one: this voter may not have heard what they lack
     const asking = stretch.voters.signers.reduce((w, by, i) => votes.some(v => bytesToHex(v.by) === by) ? w + voteWeight(stretch.voters, i) : w, 0)
-    if ((driver === null || driver.question === null) && clock.now() < dueMs && asking <= mayLie(stretch.policy, stretch.voters)) { this.#dueMs = Math.min(this.#dueMs, dueMs); return }
-    if (driver === null) {
+    if ((driver === undefined || driver.question === null) && clock.now() < dueMs && asking <= mayLie(stretch.policy, stretch.voters)) { this.#dueMs = Math.min(this.#dueMs, dueMs); return }
+    if (driver === undefined) {
       const journal = await this.#host.journal()
       if (this.#closed) return
-      driver = this.#driver = { from: stretch.from, votes: this.#agreements(stretch, journal), question: null }
+      this.#drivers.set(stretch.from, driver = { stretch, votes: this.#agreements(stretch, journal), question: null, given: 0 })
     }
     if (driver.question === null) {
       driver.question = question
-      this.#given = votes.length
+      driver.given = votes.length
       driver.votes.open(question, { ...stretch.voters, from: stretch.from }, number, ahead)
       for (const [by, ms] of this.#took) driver.votes.took(by, ms)
       return
     }
-    for (const vote of votes.slice(this.#given)) if (bytesToHex(vote.by) !== self) driver.votes.receive(vote)
-    this.#given = votes.length
+    for (const vote of votes.slice(driver.given)) if (bytesToHex(vote.by) !== self) driver.votes.receive(vote)
+    driver.given = votes.length
     driver.votes.poke()
   }
 
@@ -343,7 +356,7 @@ export class PlaceVoter {
     return new VoteAgreements({
       domain, self: hexToBytes(self), voters: { ...stretch.voters, from: stretch.from }, under: NO_STEP, journal, clock, engine: () => this.#host.engine(), ...timing === undefined ? {} : { timing },
       host: {
-        votes: question => histories.votesOn(question),
+        votes: question => histories.votesOn(question, stretch),
         propose: question => {
           const next = histories.question(stretch), { places, closing } = this.#open(stretch)
           return compareBytes(next.question.after, question.after) !== 0 ? null : proposeSettlement(this.#host, this.#host.book(), stretch, next.number, places, closing)
@@ -357,7 +370,7 @@ export class PlaceVoter {
         },
         vote: async agreements => {
           const made = await this.#host.vote({ agreements })
-          if (made === null) { this.#leave(); throw new Error('PLACES_LEFT: this key votes no more, or not now') }
+          if (made === null) { this.#leave(stretch.from); throw new Error('PLACES_LEFT: this key votes no more, or not now') }
           return [{ id: hexToBytes(made.id), by: hexToBytes(self), agreements }]
         },
         // The session votes only once it has read what this key gave
@@ -370,12 +383,15 @@ export class PlaceVoter {
 
   /** Resolves when everything known so far is dealt with. */
   async settled(): Promise<void> {
-    for (let last = null as Promise<void> | null; last !== this.#looking;) { last = this.#looking; await last; await this.#driver?.votes.settled() }
+    for (let last = null as Promise<void> | null; last !== this.#looking;) { last = this.#looking; await last; for (const { votes } of this.#drivers.values()) await votes.settled() }
   }
 
   /** What keeps this device from taking part, or null. */
-  get error(): string | null { const d = this.#driver; return d === null ? null : d.votes.error ?? (d.question === null ? null : d.votes.status(d.question)?.error ?? null) }
+  get error(): string | null {
+    for (const { votes, question } of this.#drivers.values()) { const error = votes.error ?? (question === null ? null : votes.status(question)?.error ?? null); if (error !== null) return error }
+    return null
+  }
 
-  #leave(): void { this.#driver?.votes.close(); this.#driver = null }
-  close(): void { this.#closed = true; this.#leave() }
+  #leave(from: number): void { this.#drivers.get(from)?.votes.close(); this.#drivers.delete(from) }
+  close(): void { this.#closed = true; for (const from of [...this.#drivers.keys()]) this.#leave(from) }
 }

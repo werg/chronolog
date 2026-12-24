@@ -11,7 +11,8 @@ import type { Place, PlaceHistories } from './place-histories.js'
 import type * as Voting from './place-voter.js'
 import type { PlaceVoter, PlaceVoterTimes } from './place-voter.js'
 import type { MayComeNext, TopicEntry } from './topic-histories.js'
-import { VOTING_PERIODS, VotingPeriods, type VotersThen } from './voting-periods.js'
+import { VotingPeriods, type VotersThen } from './voting-periods.js'
+import { VOTING_PERIODS } from './periods.js'
 
 type Module = typeof Voting & Pick<typeof Histories, 'PlaceHistories'>
 /** Once one session has needed it, all have it. */
@@ -51,7 +52,7 @@ export interface PlacesNow {
   readonly times: Pick<PlaceVoterTimes, 'everyMs' | 'waitMs' | 'aheadMs'>
   /** Through which time the authority is final here: nothing in the domain is final past that. */
   readonly authorityFinalMs: number
-  votersAt(ms: number): VotersThen | null
+  votersAt(ms: number): VotersThen | null | 'later'
   readonly facts: readonly HeldFact[]
   /** An entry held, with the topics it writes. One that writes none has no place anywhere, and is out. */
   entryOf(id: string): UsedEntry | undefined
@@ -147,12 +148,12 @@ export class SessionPlaces {
     const { PlaceHistories, PlaceVoter } = code, { votes, clock, engine } = this.#host, { genesisMs, startsMs } = now, times = { ...now.times, ...PACE }
     const at = (): PlacesNow => line.now
     const periods = new VotingPeriods({ genesisMs, startsMs, times: VOTING_PERIODS, authorityFinalMs: () => at().authorityFinalMs, votersAt: ms => at().votersAt(ms) })
-    const stretchAt = (ms: number) => periods.at(ms), entryOf = (id: string) => at().entryOf(id)
-    const histories = new PlaceHistories({ times, startsMs, stretchAt, entryOf })
+    const groupsAt = (ms: number) => periods.at(ms), entryOf = (id: string) => at().entryOf(id)
+    const histories = new PlaceHistories({ times, startsMs, groupsAt, entryOf })
     const line: Line = {
       domain, now, periods, histories, decided: new Map(), since: new Map(), lasts: { by: '', ids: new Set() }, turn: 0,
       voter: new PlaceVoter({
-        domain, self: votes.self, clock, times, histories, book: () => votes.book(domain), stretchAt, entryOf,
+        domain, self: votes.self, clock, times, histories, book: () => votes.book(domain), groupsAt, entryOf,
         held: () => this.#open(line), mayComeNext: (entry, place) => at().mayComeNext(entry, place),
         journal: () => votes.journal(), engine: engine ?? (() => Promise.reject(new Error('CONSENSUS_ENGINE_MISSING: this session has none to settle with'))),
         vote: async said => { const vote = await votes.vote(domain, () => said); if (vote !== null) this.#host.given(domain); return vote },

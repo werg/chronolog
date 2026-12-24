@@ -108,8 +108,9 @@ import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materialize
 import type { DomainLogGenesis, DomainPrivacy, DomainRecord, VerifierBinding } from './log-session-types.js'
 import { isGenesisOf } from './genesis-parts.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
-import { afterChange, ANSWER_MS, nextCall, type Enrolled, type PresenceChange, type PresentVoters } from './member-presence.js'
-import { VOTING_PERIODS } from './voting-periods.js'
+import { afterOpening, type Draws } from './member-groups.js'
+import { afterChange, ANSWER_MS, presentSegment, type Enrolled, type PresenceChange, type PresentVoters } from './member-presence.js'
+import { nextCall, VOTING_PERIODS } from './periods.js'
 import { EVERY_ORG, gatedCaps, INVITED, isGatedSubject } from './authority-values.js'
 export { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, MAX_ATTESTED_GROUPS, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, deviceSubjectOf, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, principalOfSubject, validDisplayName, validOrgGroups, validSeal } from './authority-values.js'
 
@@ -742,7 +743,10 @@ export type AuthorityAssertion =
    * Digests of the secrets that the devices of the author's person hold (`memberChanging`, `memberLasting`). The one that stays
    * comes with a seat's first and with no later one. A join names both, and they count only where the seat has none.
    */
+  /** Who comes and who goes among those who vote in the next period (member-presence.ts). Only who votes now says it. */
   | ({ readonly relation: 'present' } & PresenceChange)
+  /** The author's number for the period from `from` on (member-groups.ts): the one that begins its chain, or, of whoever is drawn to say it, the next one. */
+  | { readonly relation: 'opens'; readonly from: number; readonly number: string }
   | { readonly relation: 'seat_secret'; readonly changingHex: string; readonly lastingHex: string | null }
   /**
    * Give a person (`acct:<id>`, or a key without an account) a seat as if they were new here, because they lost the secret that
@@ -1822,6 +1826,9 @@ export interface AuthorityRegistersRecord {
   readonly historyRetention: HistoryRetention | null
   /** Who votes while they are there: those of now, and those of the next period once they are settled (`present`). Empty: whom the policy names. */
   readonly voters: readonly PresentVoters[]
+  /** By member, the number of its chain that was said last (`opens`), and the draw that is on or was the last. */
+  readonly chains: Draws['chains']
+  readonly draw: Draws['draw']
   /** Banned keys and accounts (`ban`). */
   readonly banned: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
@@ -2486,6 +2493,9 @@ export class AuthorityRegisters {
   historyRetention: HistoryRetention | null = null
   /** Who votes while they are there (`present`), the last two. */
   voters: readonly PresentVoters[] = []
+  /** The numbers that draw the voters into groups (`opens`). */
+  chains: Draws['chains'] = new Map()
+  draw: Draws['draw'] = null
   /** Banned guest keys and accounts (`ban`: `pid:<key id>` or `acct:<id>`). */
   readonly banned: Set<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
@@ -2635,6 +2645,8 @@ export class AuthorityRegisters {
     this.recoveryRequests = cloneMap(src.recoveryRequests)
     this.historyRetention = src.historyRetention
     this.voters = src.voters
+    this.chains = src.chains
+    this.draw = src.draw
     this.banned = cloneSet(src.banned)
     this.withdrawn = cloneMap(src.withdrawn)
     this.hidden = cloneMap(src.hidden)
@@ -2775,6 +2787,8 @@ export class AuthorityRegisters {
       recoveryRequests: this.recoveryRequests,
       historyRetention: this.historyRetention,
       voters: this.voters,
+      chains: this.chains,
+      draw: this.draw,
       banned: this.banned,
       withdrawn: this.withdrawn,
       hidden: this.hidden,
@@ -2853,6 +2867,8 @@ export class AuthorityRegisters {
     for (const [k, v] of record.recoveryRequests) r.recoveryRequests.set(k, v)
     r.historyRetention = record.historyRetention
     r.voters = record.voters
+    r.chains = record.chains
+    r.draw = record.draw
     for (const v of record.banned) r.banned.add(v)
     for (const [k, v] of record.withdrawn) r.withdrawn.set(k, v)
     for (const [k, v] of record.hidden) r.hidden.set(k, v)
@@ -3105,6 +3121,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_SEAT_SECRET'
   /** Not who votes next: at another time, settled already, or it can't be (`present`). */
   | 'AUTHORITY_PRESENT'
+  /** A number that isn't its author's to say, or not now (`opens`). */
+  | 'AUTHORITY_OPENS'
   | SignersRefusal['code']
   /** Only a step of who signs does this (`signers_ask`). */
   | 'SIGNERS_BY_STEP'
@@ -5109,6 +5127,17 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const after = afterChange(now, a, enrolled, policy.oneLiarIn)
           if (typeof after === 'string') return reject('AUTHORITY_PRESENT', after)
           next.voters = [...next.voters.filter(v => v.from === now.from), after]
+          break
+        }
+        case 'opens': {
+          const policy = settlementOf(domainFinalityAt(next, AUTHORITY_DOMAIN, nowMs) ?? { policy: 'none' })
+          if (policy === null || policy.oneLiarIn === null) return reject('AUTHORITY_MALFORMED', 'whoever is named here votes')
+          const now = votersFrom(next, policy, nowMs)
+          if (!now.keys.includes(author) || !capable(genesis, next, author, 'anchor', PAGE, nowMs)) return reject('AUTHORITY_UNAUTHORIZED', 'whoever votes now draws who votes next')
+          const after = afterOpening(next, author, a, presentSegment(now, policy.oneLiarIn), nowMs, VOTING_PERIODS)
+          if (typeof after === 'string') return reject('AUTHORITY_OPENS', after)
+          next.chains = after.chains
+          next.draw = after.draw
           break
         }
         case 'seat_secret': {

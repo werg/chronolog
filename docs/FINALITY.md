@@ -332,6 +332,26 @@ Whoever loses `anchor` stops counting at once, but still weighs in what a decisi
 Somebody who comes in the middle of a period reads, writes and pays as always, and votes from the next one on. Somebody who leaves without a word is waited for until
 the period ends. Everybody enrolled who is there gives one vote an hour even if nothing else happens, and that vote reaches everybody.
 
+#### Groups
+
+In a domain that settles its [histories by topic](#histories-by-topic) the voters of a period are drawn into groups once they are enough (`member-groups.ts`).
+Each group decides some of the topics, alone: it names, closes and settles them, and no word of anybody else counts there. The authority is always decided by all.
+How many groups there are follows from how many voters there are and from `L` (`groupCount`): each has less than a fifth of liars, and one with more comes up less than once in a million years,
+as calculated for hourly draws. Where each group could stand all the liars there are, twelve voters are enough for two groups. Beyond that it takes some 400 with one liar in ten, and far fewer with
+one in twenty.
+
+1. **A chain for each voter.** Once there are enough for groups, every voter begins one with `opens`: the first number of a hash chain, with one more for each hour of about a year.
+   So all its numbers are settled before anybody can know what they will draw. A device works its numbers out of its key and keeps nothing.
+2. **Eight say their next number,** in the minute after the voters of the next period are fixed. Who they are the last seed draws, among those whose chain began before it was known.
+   They wait until no voter would list an entry any more that changes who votes: whoever knew the numbers could pick those people by them.
+3. **The hash of the last seed and of the numbers that are in is the next seed.** It draws the groups, and which of them has which topic. A liar can only keep its number back, so eight of them
+   choose between 256 seeds at most, and the size of the groups reckons with that.
+4. **Groups are drawn only by a seed that has three before it, hour by hour.** Before that somebody could have picked their keys by one they knew. An hour in which nobody says a number begins that anew,
+   and until then, or while they are too few, all decide everything together. That is slower, and never less safe.
+
+A topic passes to another group only at the end of a period. That is a closing, and what stands for the history up to it is made of the time alone, so the next group needs nothing from the one before
+but that it closed. What one of them left open is settled by it also after its period has ended, beside what comes next. An entry in topics of several groups is decided by each for its own, in turns, as always.
+
 ### Histories by topic
 
 `topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the

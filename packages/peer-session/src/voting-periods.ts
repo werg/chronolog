@@ -6,7 +6,9 @@
  *
  * Where nobody could vote by what it says then, or fewer are present than it takes for the liars reckoned with, those of the period before go on.
  */
-import { segmentWeight, type ResolvedSettlement, type SignerSegment, type Stretch } from './log-anchors.js'
+import { segmentWeight, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
+import { groupsOf, oneGroup, type Groups } from './member-groups.js'
+import { votersFixedMs, type PeriodTimes } from './periods.js'
 
 /** A closing every `everyMs`. Voters name what is dated before one until `waitMs` after it. */
 export interface PlaceTimes { readonly everyMs: number; readonly waitMs: number }
@@ -14,20 +16,12 @@ export interface PlaceTimes { readonly everyMs: number; readonly waitMs: number 
 export const closingFrom = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.ceil((ms + 1) / everyMs) * everyMs - 1
 export const closingUpTo = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.floor((ms + 1) / everyMs) * everyMs - 1
 
-export interface PeriodTimes {
-  readonly periodMs: number
-  /** How long before a period begins its voters are fixed: by then everybody has to hold the authority's entries up to that time. */
-  readonly noticeMs: number
+export interface VotersThen {
+  readonly policy: ResolvedSettlement
+  readonly voters: Omit<SignerSegment<string>, 'from'>
+  /** What they are drawn into groups by (member-groups.ts); left out where all of them decide everything. */
+  readonly seed?: string
 }
-export const VOTING_PERIODS: PeriodTimes = { periodMs: 3_600_000, noticeMs: 300_000 }
-
-/** As of when the authority names the voters of the period that `ms` lies in. */
-export const votersFixedMs = ({ periodMs, noticeMs }: PeriodTimes, genesisMs: number, ms: number): number => Math.max(genesisMs, Math.floor(ms / periodMs) * periodMs - noticeMs)
-
-/** From when on what the authority says at `saidMs` holds in such a domain: from the first period whose voters are fixed no earlier. */
-export const holdsFromMs = ({ periodMs, noticeMs }: PeriodTimes, saidMs: number): number => Math.ceil((saidMs + noticeMs) / periodMs) * periodMs
-
-export interface VotersThen { readonly policy: ResolvedSettlement; readonly voters: Omit<SignerSegment<string>, 'from'> }
 
 export interface VotingPeriodsHost {
   readonly genesisMs: number
@@ -36,30 +30,33 @@ export interface VotingPeriodsHost {
   readonly times: PeriodTimes
   /** Through which time the authority is final here. */
   authorityFinalMs(): number
-  /** Whom the authority names at `ms`, or null where no votes decide the domain then or this device's authority starts later. */
-  votersAt(ms: number): VotersThen | null
+  /** Whom the authority names at `ms`, or null where no votes decide the domain then or this device's authority starts later. 'later': how they are drawn isn't known yet. */
+  votersAt(ms: number): VotersThen | null | 'later'
 }
 
 export class VotingPeriods {
   readonly #host: VotingPeriodsHost
   /** One for each period from this device's start on, as far as they are known. */
-  readonly #known: Stretch[] = []
+  readonly #known: { readonly now: VotersThen; readonly groups: Groups }[] = []
 
   constructor(host: VotingPeriodsHost) { this.#host = host }
 
-  /** The period `ms` lies in with its voters, or null while nobody can know them. */
-  at(ms: number): Stretch | null {
+  /** The period `ms` lies in with its voters, as they are drawn, or null while nobody can know them. */
+  at(ms: number): Groups | null {
     const { genesisMs, startsMs, times } = this.#host, { periodMs } = times
     const first = Math.floor(startsMs / periodMs), index = Math.floor(ms / periodMs) - first
     if (ms < genesisMs || index < 0) return null
     for (let i = this.#known.length; i <= index; i++) {
       const from = Math.max(genesisMs, (first + i) * periodMs), asOf = votersFixedMs(times, genesisMs, from)
       if (asOf > genesisMs && this.#host.authorityFinalMs() < asOf) return null
-      const now = this.#host.votersAt(asOf), before = this.#known[i - 1], named = now !== null && able(now) ? now : before
+      const now = this.#host.votersAt(asOf), before = this.#known[i - 1]?.now
+      if (now === 'later') return null
+      const named = now !== null && able(now) ? now : before
       if (named === undefined) return null
-      this.#known.push({ from, untilMs: (first + i + 1) * periodMs - 1, policy: named.policy, voters: { ...named.voters, from } })
+      const stretch = { from, untilMs: (first + i + 1) * periodMs - 1, policy: named.policy, voters: { ...named.voters, from } }
+      this.#known.push({ now: named, groups: named.seed === undefined ? oneGroup(stretch) : groupsOf(stretch, named.seed) })
     }
-    return this.#known[index] ?? null
+    return this.#known[index]?.groups ?? null
   }
 }
 

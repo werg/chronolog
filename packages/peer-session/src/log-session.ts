@@ -31,8 +31,10 @@ import { systemClock } from './agreement.js'
 import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import { SessionClosings, withSettled, type HeldNow, type Settled } from './log-session-closings.js'
 import { SessionPlaces, type UsedEntry } from './log-session-places.js'
-import { closingFrom, holdsFromMs, votersFixedMs, VOTING_PERIODS } from './voting-periods.js'
-import { changeOf, nextCall, rightly, turnMs, TURN_MS, type PresenceChange } from './member-presence.js'
+import { CHAIN, DRAW_MS, groupCount, openersAt, ownNumber } from './member-groups.js'
+import { closingFrom } from './voting-periods.js'
+import { holdsFromMs, nextCall, votersFixedMs, VOTING_PERIODS } from './periods.js'
+import { changeOf, HEARD_MS, presentSegment, rightly, turnMs, TURN_MS, type PresenceChange } from './member-presence.js'
 import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
 import { DEFAULT_SETTLEMENT, reckonsWithLiars, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment, type Stretch, closableThrough, closesAt, settlementOf, stretchesOf } from './log-anchors.js'
@@ -7485,7 +7487,11 @@ export class LogSession {
         const policy = policyAt(ms)
         // By their roles nobody can tell who voted before the state this device's authority starts from: then it goes on with the next period
         if (policy === null || policy.closingEveryMs === null || (policy.roles.length > 0 && view !== null && ms <= view.startsAtMs)) return null
-        if (policy.oneLiarIn !== null && view !== null) return ms < view.startsAtMs ? null : { policy, voters: view.presentVoters(policy, policy.oneLiarIn, holdsFromMs(VOTING_PERIODS, ms), ms) }
+        if (policy.oneLiarIn !== null && view !== null) {
+          if (ms < view.startsAtMs) return null
+          const from = holdsFromMs(VOTING_PERIODS, ms), voters = view.presentVoters(policy, policy.oneLiarIn, from, ms), drawn = view.drawnBy(voters, from, ms, this.#authorityFinal(authority))
+          return drawn === 'later' ? drawn : { policy, voters, ...drawn }
+        }
         const voters = (view?.signerSegments(policy, ms) ?? staticSignerSegments(policy)).findLast(s => s.from <= ms)
         return voters === undefined ? null : { policy, voters }
       },
@@ -9762,10 +9768,39 @@ export class LogSession {
     return Math.max(dueMs, this.#presentAgainMs)
   }
   #presentWriting = false
+  #opensWriting = false
+  /** After one that didn't get through. */
+  #opensAgainMs = Number.NEGATIVE_INFINITY
   /** When it looks again, once it found that nothing changes or that it couldn't be written. */
   #presentAgainMs = Number.NEGATIVE_INFINITY
 
   /** Write who comes and who goes with the next period, if it is this device's turn (`turnMs`). */
+  /**
+   * The number that this device says next (member-groups.ts), and when: the one its chain begins with, as soon as there are enough voters for groups, or the next one where
+   * it is drawn. That one it says only once nobody would list an entry any more that changes who votes, for whoever knows the numbers could pick those people.
+   */
+  #opensDue(): { readonly from: number; readonly first: number; readonly atMs: number } | null {
+    const call = this.#call(), me = this.identity.id
+    if (call === null || !call.voters.keys.includes(me) || this.#opensWriting) return null
+    const nowMs = this.#now(), { registers } = call, voters = presentSegment(call.voters, call.oneLiarIn), known = registers.chains.get(me), { periodMs, noticeMs } = VOTING_PERIODS
+    if (groupCount(voters.signers.length, voters.liars!) === 1 || !capable(call.genesis, registers, me, 'anchor', undefined, nowMs)) return null
+    if (known === undefined || call.from > known.first + CHAIN * periodMs) return { from: call.from, first: call.from, atMs: Math.max(nowMs, this.#opensAgainMs) }
+    // Those of the period before the call's while there is time, or else, once its voters are fixed, those of the call's own
+    for (const from of [call.from - periodMs, call.from]) {
+      const fixedMs = from - noticeMs, atMs = Math.max(closesAt(call.policy, fixedMs) + HEARD_MS, this.#opensAgainMs)
+      if (nowMs <= fixedMs + DRAW_MS && atMs <= fixedMs + DRAW_MS && known.from < from && openersAt(registers, voters, from, VOTING_PERIODS).includes(me)) return { from, first: known.first, atMs }
+    }
+    return null
+  }
+  async #writeOpens(): Promise<void> {
+    const due = this.#opensDue(), nowMs = this.#now()
+    if (due === null || nowMs < due.atMs) return
+    this.#opensWriting = true
+    this.#opensAgainMs = nowMs + TURN_MS
+    try {
+      await this.submitAuthority([{ relation: 'opens', from: due.from, number: ownNumber(this.identity.signingSeed, this.logId, due, VOTING_PERIODS) }])
+    } finally { this.#opensWriting = false }
+  }
   async #writePresent(): Promise<void> {
     const dueMs = this.#presentDueAt(), nowMs = this.#now(), call = this.#call()
     if (dueMs === null || call === null || nowMs < dueMs || nowMs > call.fixedMs) return
@@ -9936,6 +9971,7 @@ export class LogSession {
     await this.#places.look()
     // Not waited for: with a service it is on its way there and back
     void this.#whileOpen(() => this.#writePresent()).catch(() => undefined)
+    void this.#whileOpen(() => this.#writeOpens()).catch(() => undefined)
     return given
   }
 
@@ -9960,9 +9996,14 @@ export class LogSession {
   * #heldTimes(domain: string): Generator<number> {
     if (domain === AUTHORITY_DOMAIN) { for (const f of this.#authorityView?.entries().values() ?? []) yield f.head.at!; return }
     if (this.#byTopic(domain)) {
-      // The authority has to be final up to when the voters of a period are fixed, and then as far as a closing goes
-      const everyMs = this.#settlement(domain)!.closingEveryMs!, genesisMs = this.#genesis!.createdAtMs
-      for (const { head } of this.#entries.known.get(domain)?.values() ?? []) { yield votersFixedMs(VOTING_PERIODS, genesisMs, head.at!); yield closingFrom({ everyMs }, head.at!) }
+      // The authority has to be final up to when the voters of a period are fixed and drawn, and then as far as a closing goes
+      const { closingEveryMs, oneLiarIn } = this.#settlement(domain)!, everyMs = closingEveryMs!, genesisMs = this.#genesis!.createdAtMs
+      for (const { head } of this.#entries.known.get(domain)?.values() ?? []) {
+        const fixedMs = votersFixedMs(VOTING_PERIODS, genesisMs, head.at!)
+        yield fixedMs
+        if (oneLiarIn !== null) yield fixedMs + DRAW_MS
+        yield closingFrom({ everyMs }, head.at!)
+      }
       return
     }
     for (const f of this.#entries.known.get(domain)?.values() ?? []) yield f.head.at!
@@ -9998,7 +10039,7 @@ export class LogSession {
       for (const { t, slack } of times) if (t > closed) next = Math.min(next, Math.max(earliest, closesAt(policy, t, slack)))
     }
     if (this.#votes.error === null) next = Math.min(next, this.#closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#places.dueAt() ?? Number.POSITIVE_INFINITY)
-    next = Math.min(next, this.#nextBatchDueAt() ?? Number.POSITIVE_INFINITY, this.#presentDueAt() ?? Number.POSITIVE_INFINITY)
+    next = Math.min(next, this.#nextBatchDueAt() ?? Number.POSITIVE_INFINITY, this.#presentDueAt() ?? Number.POSITIVE_INFINITY, this.#opensDue()?.atMs ?? Number.POSITIVE_INFINITY)
     return Number.isFinite(next) ? next : null
   }
 

@@ -37,7 +37,8 @@ import { domainFactKey, factsNamedIn,
 } from './datalog-authority.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { laneOfPolicy, RULE_SOURCE_MAX_BYTES, settlesTopics } from './domain-records.js'
-import { holdsFromMs, VOTING_PERIODS } from './voting-periods.js'
+import { DRAW_MS, mayDraw, seedOf } from './member-groups.js'
+import { holdsFromMs, VOTING_PERIODS } from './periods.js'
 import { utf8 } from '@chronolog/canonical'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
 
@@ -431,6 +432,17 @@ export class LogAuthorityView {
   }
 
   /** Who votes from `ms` on, as far as the authority says it at `asOfMs`. */
+  /**
+   * What the voters of the period from `from` on, fixed at `asOfMs`, are drawn into groups by (member-groups.ts); none: they decide together.
+   * 'later' while the authority, final up to `finalMs`, may still say it.
+   */
+  drawnBy(voters: Omit<SignerSegment, 'from'>, from: number, asOfMs: number, finalMs: number): { readonly seed?: string } | 'later' {
+    if (!mayDraw(this.registersAt(asOfMs), { ...voters, from }, VOTING_PERIODS)) return {}
+    const drawnMs = asOfMs + DRAW_MS
+    if (finalMs < drawnMs) return 'later'
+    const seed = seedOf(this.registersAt(drawnMs), from)
+    return seed === undefined ? {} : { seed }
+  }
   presentVoters(policy: Pick<ResolvedSettlement, 'keys'>, oneLiarIn: number, ms: number, asOfMs: number): SignerSegment {
     const regs = this.registersAt(asOfMs), genesis = authorityGenesisOf(this.#genesis), voters = presentSegment(votersFrom(regs, policy, ms), oneLiarIn)
     const stopped = voters.signers.filter(key => stopsVoting(genesis, regs, key, asOfMs))

@@ -293,6 +293,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   signers_say: record({ ask: must('ask', hash), word: must('word', of(isSignersWord)), step: must('step', step) }),
   refresh: record({ people: must('people', set(subject(isSomebody), MAX_REFRESH)) }),
   present: record({ from: must('from', time), came: must('came', set(member, MAX_PRESENT)), gone: must('gone', set(member, MAX_PRESENT)) }),
+  opens: record({ from: must('from', time), number: must('number', hash) }),
   seat_secret: record({ changingHex: must('changing', hash), lastingHex: orNull('lasting', hash) }),
   new_seat: record({ person: must('who', subject(isSomebody)) }),
   withdraw: record({ domain: must('domain', domainOf), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)) }),

@@ -9,8 +9,10 @@ const voters = (who: readonly string[], liars = 0): VotersThen => ({ policy: res
 describe('who votes in a period', () => {
   const firstHour = START - 20 * 60_000
   /** The authority names others from `at` on, and is final through `final.ms`. */
-  const log = (changes: readonly (readonly [number, VotersThen | null])[], final: { ms: number }, startsMs = START) =>
-    new VotingPeriods({ genesisMs: START, startsMs, times, authorityFinalMs: () => final.ms, votersAt: ms => changes.findLast(([at]) => at <= ms)?.[1] ?? null })
+  const log = (changes: readonly (readonly [number, VotersThen | null])[], final: { ms: number }, startsMs = START) => {
+    const periods = new VotingPeriods({ genesisMs: START, startsMs, times, authorityFinalMs: () => final.ms, votersAt: ms => changes.findLast(([at]) => at <= ms)?.[1] ?? null })
+    return { at: (ms: number) => { const all = periods.at(ms)?.all; expect(all?.length ?? 1).toBe(1); return all?.[0] ?? null } }
+  }
 
   it('is whom the authority named some time before it began, for all of it', () => {
     const one = voters(ids(1)), two = voters(ids(1, 2)), three = voters(ids(1, 2, 3)), second = firstHour + HOUR

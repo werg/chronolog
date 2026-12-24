@@ -648,6 +648,7 @@ enters it in the authority first.
 | `signers_say` | `ask`, `word`, `step` |
 | `refresh` | `people` |
 | `present` | `from`, `came`, `gone` (two sets of key ids) |
+| `opens` | `from`, `number` (32 bytes) |
 | `seat_secret` | `changing`, `lasting?` |
 | `new_seat` | `who` |
 | `withdraw`, `hide` | `domain`, `entries`; `hide` also `height` |

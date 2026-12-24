@@ -324,7 +324,11 @@ export interface Stretch {
   readonly untilMs: number
   readonly policy: ResolvedSettlement
   readonly voters: SignerSegment<string>
+  /** Which of the groups these are that the voters of a period are drawn into (member-groups.ts); left out where they are all of them. */
+  readonly group?: number
 }
+/** Whether these are the same voters for the same time. */
+export const sameStretch = (a: Pick<Stretch, 'from' | 'group'> | undefined, b: Pick<Stretch, 'from' | 'group'> | undefined): boolean => a !== undefined && b !== undefined && a.from === b.from && a.group === b.group
 
 /** The stretches of a domain with these bindings, oldest first; one that others decide has a null policy. */
 export function stretchesOf(bindings: readonly { readonly from: number; readonly policy: ResolvedSettlement | null }[], segmentsOf: (policy: ResolvedSettlement, from: number) => readonly SignerSegment<string>[], genesisMs: number): Stretch[] {

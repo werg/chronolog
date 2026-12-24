@@ -14,10 +14,15 @@
  * covers it. A settlement names a vote of all voters but the weight that may lie, each with its chain up to there, and
  * covers every place where all of them have a word: it is what more than half of them name, or else what the
  * settlement lists. The settlements of a stretch follow one another, so everybody finds the same one first.
+ *
+ * **Where the voters are drawn into groups** (member-groups.ts) each group closes and settles its own topics, and no word of
+ * anybody else counts there. A topic goes to another group only at the end of a period. That is a closing, and what stands for
+ * the history up to it follows from the time alone, so the next group needs nothing of the former one but that it closed.
  */
 import { bytesToHex, compareBytes, hexToBytes, NO_STEP } from '@chronolog/canonical'
 import { HISTORY_START, historyAfter, historyClosed, NEXT_CLOSING, type Settles, type VoteQuestion } from '@chronolog/kernel'
-import type { Stretch } from './log-anchors.js'
+import { sameStretch, voteWeight, type Stretch } from './log-anchors.js'
+import type { Groups } from './member-groups.js'
 import { CLOSES, comesNext, finalByVotes, inHistories, namedByMost, placeWeight, type TopicEntry } from './topic-histories.js'
 import { agreedBy, type AgreeingVote } from './vote-agreements.js'
 import { placeKey, type VoteBook } from './vote-book.js'
@@ -66,7 +71,7 @@ export interface PlaceHistoriesHost {
   /** Where the domain begins, or the time after the closing that this device starts from. */
   readonly startsMs: number
   /** Who votes on what is dated then, or null while that isn't known. */
-  stretchAt(ms: number): Stretch | null
+  groupsAt(ms: number): Groups | null
   /** An entry held and checked, by its id. */
   entryOf(id: string): TopicEntry | undefined
 }
@@ -76,6 +81,10 @@ interface Topic {
   readonly entries: TopicEntry[]
   place: Place | null
 }
+
+const partOf = ({ from, group = 0 }: Stretch): string => `${from}/${group}`
+/** Whether the votes of `by` count there. */
+export const votesIn = ({ voters }: Stretch, by: string): boolean => { const i = voters.signers.indexOf(by); return i >= 0 && voteWeight(voters, i) > 0 }
 
 /** What `by` says of a place, or undefined while it has said nothing. */
 export const wordOn = (book: VoteBook, { key, closesMs, sinceMs }: Place, by: string): ReturnType<VoteBook['word']> => book.word(by, key, closesMs, sinceMs)
@@ -99,14 +108,17 @@ export class PlaceHistories {
   readonly #asked: AgreeingVote[] = []
   #read = 0
   #book: VoteBook | null = null
-  #quietMs: number
+  /** Through which time every group closed the topics in which nobody named anything: the end of a stretch, or this device's start. */
+  #doneMs: number
+  /** The same for each group that is or was further. */
+  readonly #quiet = new Map<string, number>()
   readonly #wanted = new Set<string>()
   /** What came in the places gone by after which somebody named something. */
   readonly #answers = new Map<string, string>()
 
   constructor(host: PlaceHistoriesHost) {
     this.#host = host
-    this.#quietMs = this.#closingsMs = host.startsMs - 1
+    this.#doneMs = this.#closingsMs = host.startsMs - 1
   }
 
   /** Take what is new: `all` is every vote held with a step on a settlement, in the order they came. */
@@ -119,7 +131,7 @@ export class PlaceHistories {
     for (; this.#read < all.length; this.#read++) this.#asked.push(all[this.#read]!)
     this.#wanted.clear()
     for (;;) {
-      this.#quiet()
+      this.#closeQuiet()
       for (const topic of this.#named.keys()) this.#advance(this.#topic(topic), topic)
       if (!this.#settle()) return
     }
@@ -136,28 +148,63 @@ export class PlaceHistories {
   get settlements(): readonly Settlement[] { return this.#settlements }
   /** The question that the next settlement among the voters of `stretch` answers, and who proposes before the others: whose votes the last one went by. */
   question(stretch: Stretch): { readonly question: VoteQuestion; readonly number: number; readonly ahead: readonly string[] } {
-    const last = this.#settlements.findLast(s => s.stretch.from === stretch.from)
+    const last = this.#settlements.findLast(s => sameStretch(s.stretch, stretch))
     return { question: { under: NO_STEP, topic: null, after: last?.answer ?? HISTORY_START, from: stretch.from }, number: (last?.number ?? -1) + 1, ahead: last?.voters ?? [] }
   }
-  votesOn({ topic, after, from }: VoteQuestion): AgreeingVote[] {
-    return this.#asked.filter(v => v.agreements.some(s => s.topic === topic && s.from === from && compareBytes(s.after, after) === 0))
+  /** The votes on it by the voters of `stretch`: other groups may ask the same of themselves. */
+  votesOn({ topic, after, from }: VoteQuestion, { group, voters }: Stretch): AgreeingVote[] {
+    return this.#asked.filter(v => (group === undefined || voters.signers.includes(bytesToHex(v.by))) && v.agreements.some(s => s.topic === topic && s.from === from && compareBytes(s.after, after) === 0))
   }
 
   /** Through which time a topic is closed in which nobody named anything. */
-  get quietMs(): number { return this.#quietMs }
-  /** Through which time every topic is closed: everything dated up to then is in or out. */
-  get closedMs(): number {
-    let ms = this.#quietMs
-    for (const topic of this.#named.keys()) {
-      const { last } = this.place(topic) ?? {}
-      if (last !== undefined) ms = Math.min(ms, last.closes === true ? last.atMs : last.atMs - 1)
+  get quietMs(): number {
+    const groups = this.#host.groupsAt(this.#doneMs + 1)
+    return groups === null ? this.#doneMs : Math.min(...groups.all.map(stretch => this.quietOf(stretch)))
+  }
+  /** The same for the topics of these voters, as far as their time goes. */
+  quietOf(stretch: Stretch): number { return Math.max(this.#quiet.get(partOf(stretch)) ?? Number.NEGATIVE_INFINITY, stretch.from - 1, this.#host.startsMs - 1) }
+  /** The same for one topic, whoever decided about it. */
+  #quietIn(topic: string): number {
+    let ms = this.#doneMs
+    for (let groups = this.#host.groupsAt(ms + 1); groups !== null; groups = this.#host.groupsAt(ms + 1)) {
+      ms = this.quietOf(groups.of(topic))
+      if (ms < groups.untilMs) break
     }
     return ms
   }
+  /** Through which time every topic is closed: everything dated up to then is in or out. */
+  get closedMs(): number {
+    let ms = this.quietMs
+    for (const topic of this.#named.keys()) ms = Math.min(ms, this.#behind(topic) ?? ms)
+    return ms
+  }
+  /** Through which time the topics of these voters are. */
+  closedOf(stretch: Stretch): number {
+    let ms = this.quietOf(stretch)
+    for (const topic of this.#named.keys()) if (sameStretch(this.place(topic)?.stretch, stretch)) ms = Math.min(ms, this.#behind(topic)!)
+    return ms
+  }
+  #behind(topic: string): number | undefined { const last = this.place(topic)?.last; return last === undefined ? undefined : last.closes === true ? last.atMs : last.atMs - 1 }
+  /**
+   * The stretches begun by `nowMs` in which `by` votes and something isn't settled, oldest first. An old one can have a place that is open still, though all its other
+   * topics are closed: somebody who lies named something there and closed the time as well.
+   */
+  openTo(by: string, nowMs: number): readonly Stretch[] {
+    const open = new Set<string>(), out: Stretch[] = []
+    let fromMs = this.#doneMs + 1
+    for (const topic of this.#named.keys()) { const place = this.place(topic); if (place !== null) { open.add(partOf(place.stretch)); fromMs = Math.min(fromMs, place.stretch.from) } }
+    for (let ms = Math.max(fromMs, this.#host.startsMs); ms <= nowMs;) {
+      const groups = this.#host.groupsAt(ms)
+      if (groups === null) break
+      ms = groups.untilMs + 1
+      const own = groups.all.find(stretch => votesIn(stretch, by))
+      if (own !== undefined && (this.quietOf(own) < own.untilMs || open.has(partOf(own)))) out.push(own)
+    }
+    return out
+  }
   /** Through which time `topic` is closed: nothing dated up to then can still come in there. */
   closedIn(topic: string): number {
-    const { last } = this.#named.has(topic) ? this.place(topic) ?? {} : {}
-    return last === undefined ? this.#quietMs : last.closes === true ? last.atMs : last.atMs - 1
+    return (this.#named.has(topic) ? this.#behind(topic) : undefined) ?? this.#quietIn(topic)
   }
   /** The last closing up to `ms` that every topic has behind it. Whoever starts there comes to the same as those who were there before. */
   closingBy(ms: number): number {
@@ -168,8 +215,11 @@ export class PlaceHistories {
   }
   /** The votes dated up to the closing `throughMs` that whoever starts there needs, to know how the settlements go on: of the last one that names no later vote, and of those after it. */
   shows(throughMs: number): readonly string[] {
-    const now = this.#settlements.filter(s => s.stretch.untilMs > throughMs), first = now.findLastIndex(s => s.namedMs <= throughMs)
-    return now.slice(Math.max(first, 0)).flatMap(s => s.votes)
+    const now = this.#settlements.filter(s => s.stretch.untilMs > throughMs)
+    return [...new Set(now.map(s => partOf(s.stretch)))].flatMap(part => {
+      const own = now.filter(s => partOf(s.stretch) === part), first = own.findLastIndex(s => s.namedMs <= throughMs)
+      return own.slice(Math.max(first, 0)).flatMap(s => s.votes)
+    })
   }
   /** Entries that votes made final here and that are missing. What comes after them waits. */
   get wanted(): readonly string[] { return [...this.#wanted] }
@@ -198,7 +248,7 @@ export class PlaceHistories {
    */
   placeAhead(place: Place, ms: number): Place | null {
     const ahead = this.#closedAt(place.question.topic, ms)
-    return ahead?.stretch.from === place.stretch.from ? ahead : null
+    return ahead !== null && sameStretch(ahead.stretch, place.stretch) ? ahead : null
   }
 
   #topic(topic: string): Topic {
@@ -208,8 +258,8 @@ export class PlaceHistories {
   }
   #closedAt(topic: string, ms: number): Place | null { return this.#placeAt(topic, historyClosed(ms), closingAt(topic, ms), ms) }
   #placeAt(topic: string, after: Uint8Array, last: TopicEntry, sinceMs: number): Place | null {
-    const nextMs = last.closes === true ? last.atMs + 1 : last.atMs, stretch = this.#host.stretchAt(nextMs)
-    if (stretch === null) return null
+    const nextMs = last.closes === true ? last.atMs + 1 : last.atMs, stretch = this.#host.groupsAt(nextMs)?.of(topic)
+    if (stretch === undefined) return null
     const question = { under: NO_STEP, topic, after, from: stretch.from }
     return { stretch, question, key: placeKey(question), last, closesMs: Math.min(stretch.untilMs, closingFrom(this.#host.times, nextMs)), sinceMs }
   }
@@ -222,7 +272,7 @@ export class PlaceHistories {
       const { question: { after }, closesMs } = place, here = bytesToHex(after)
       if (named?.has(here) !== true) {
         // Up to the next closing after which somebody named something, all is as in a topic where nobody did
-        let through = Math.min(this.#quietMs, place.stretch.untilMs)
+        let through = Math.min(this.#quietIn(topic), place.stretch.untilMs)
         for (const other of named ?? []) { const at = this.#closings.get(other); if (at !== undefined && at >= closesMs) through = Math.min(through, at) }
         if (through < closesMs) return
         place = this.#closedAt(topic, through)
@@ -248,7 +298,7 @@ export class PlaceHistories {
     const { policy, voters } = place.stretch, final = finalByVotes(policy, voters, wordsOn(this.#book!, place))
     if (final !== null) return final
     for (const s of this.#settlements) {
-      if (s.stretch.from !== place.stretch.from) continue
+      if (!sameStretch(s.stretch, place.stretch)) continue
       const listed = s.listed.get(place.key)
       if (listed !== undefined) return listed
       const words = wordsOn(s.book, place, s.voters), most = words.size < s.voters.length ? null : namedByMost(voters, words)
@@ -258,21 +308,31 @@ export class PlaceHistories {
   }
 
   /** How far enough voters closed, or all that a settlement names. */
-  #quiet(): void {
+  #closeQuiet(): void {
     const host = this.#host, { times } = host
-    for (let stretch = host.stretchAt(this.#quietMs + 1); stretch !== null; stretch = host.stretchAt(this.#quietMs + 1)) {
-      const { policy, voters, from, untilMs } = stretch
-      let ms = reachedBy(voters, by => this.#book!.closedThrough(by), placeWeight(policy, voters))
-      for (const s of this.#settlements) if (s.stretch.from === from) ms = Math.max(ms, s.closedMs)
-      const through = ms >= untilMs ? untilMs : closingUpTo(times, ms)
-      if (through <= this.#quietMs) break
-      this.#quietMs = through
+    let latestMs = this.#doneMs
+    for (let groups = host.groupsAt(this.#doneMs + 1); groups !== null; groups = host.groupsAt(groups.untilMs + 1)) {
+      const { untilMs, all } = groups
+      let done = 0
+      for (const stretch of all) {
+        if (this.quietOf(stretch) < untilMs) {
+          let ms = reachedBy(stretch.voters, by => this.#book!.closedThrough(by), placeWeight(stretch.policy, stretch.voters))
+          for (const s of this.#settlements) if (sameStretch(s.stretch, stretch)) ms = Math.max(ms, s.closedMs)
+          const through = ms >= untilMs ? untilMs : closingUpTo(times, ms)
+          if (through > this.quietOf(stretch)) this.#quiet.set(partOf(stretch), through)
+        }
+        latestMs = Math.max(latestMs, this.quietOf(stretch))
+        if (this.quietOf(stretch) >= untilMs) done++
+      }
+      if (done === all.length && this.#doneMs + 1 >= groups.from) this.#doneMs = untilMs
+      // The topics of a group that is through go on with the next voters
+      if (done === 0) break
     }
     for (;;) {
-      const stretch = host.stretchAt(this.#closingsMs + 1)
-      if (stretch === null) return
-      const next = Math.min(stretch.untilMs, closingFrom(times, this.#closingsMs + 1))
-      if (next > this.#quietMs) return
+      const groups = host.groupsAt(this.#closingsMs + 1)
+      if (groups === null) return
+      const next = Math.min(groups.untilMs, closingFrom(times, this.#closingsMs + 1))
+      if (next > latestMs) return
       this.#closings.set(bytesToHex(historyClosed(next)), this.#closingsMs = next)
     }
   }
@@ -284,10 +344,10 @@ export class PlaceHistories {
   #goesOn(stretch: Stretch): { readonly question: VoteQuestion; readonly number: number | null } {
     const next = this.question(stretch)
     if (next.number > 0 || stretch.from >= this.#host.startsMs) return next
-    const steps = this.#asked.flatMap(v => v.agreements.filter(s => s.topic === null && s.from === stretch.from)), answers = new Set(steps.flatMap(s => 'answer' in s && s.answer !== null ? [bytesToHex(s.answer)] : []))
+    const steps = this.#asked.filter(v => votesIn(stretch, bytesToHex(v.by))).flatMap(v => v.agreements.filter(s => s.topic === null && s.from === stretch.from)), answers = new Set(steps.flatMap(s => 'answer' in s && s.answer !== null ? [bytesToHex(s.answer)] : []))
     for (const { after } of steps) {
       const question = { ...next.question, after }
-      if (!answers.has(bytesToHex(after)) && agreedBy(question, { ...stretch.voters, from: stretch.from }, this.votesOn(question)) !== null) return { question, number: null }
+      if (!answers.has(bytesToHex(after)) && agreedBy(question, { ...stretch.voters, from: stretch.from }, this.votesOn(question, stretch)) !== null) return { question, number: null }
     }
     return next
   }
@@ -295,10 +355,8 @@ export class PlaceHistories {
   /** Count the settlement that comes next, if the votes show one and those that it names are here. */
   #settle(): boolean {
     const froms = new Set(this.#asked.flatMap(v => v.agreements.map(s => s.from)))
-    for (const from of froms) {
-      const stretch = this.#host.stretchAt(from)
-      if (stretch?.from !== from) continue
-      const { question, number } = this.#goesOn(stretch), votes = this.votesOn(question), agreed = agreedBy(question, { ...stretch.voters, from }, votes)
+    for (const stretch of [...froms].flatMap(from => { const groups = this.#host.groupsAt(from); return groups?.from === from ? groups.all : [] })) {
+      const { from } = stretch, { question, number } = this.#goesOn(stretch), votes = this.votesOn(question, stretch), agreed = agreedBy(question, { ...stretch.voters, from }, votes)
       if (agreed === null) continue
       for (const vote of votes) for (const step of vote.agreements) {
         if (step.step !== 'propose' || step.settles === undefined || compareBytes(step.answer, agreed.answer) !== 0) continue

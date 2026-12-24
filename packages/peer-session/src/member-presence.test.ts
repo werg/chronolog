@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
-import { afterChange, ANSWER_MS, CALL_MS, changeOf, HEARD_MS, liarsAmong, nextCall, rightly, turnMs, TURN_MS, type Enrolled, type PresentVoters } from './member-presence.js'
-import { holdsFromMs, votersFixedMs, VOTING_PERIODS } from './voting-periods.js'
+import { afterChange, ANSWER_MS, changeOf, HEARD_MS, liarsAmong, rightly, turnMs, TURN_MS, type Enrolled, type PresentVoters } from './member-presence.js'
+import { CALL_MS, holdsFromMs, nextCall, votersFixedMs, VOTING_PERIODS } from './periods.js'
 
 const HOUR = VOTING_PERIODS.periodMs, FROM = 1_000 * HOUR
 const key = (name: string) => bytesToHex(sha256Sync(utf8(name))) as PrincipalId

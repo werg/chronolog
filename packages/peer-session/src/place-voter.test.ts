@@ -50,6 +50,24 @@ describe('members settle what comes next in each topic', () => {
     return { took, cost }
   }
 
+  it('settles what a liar left open at the very end of a period, though its other topics are all closed', async () => {
+    const net = network(4, 1), next = GENESIS + 60 * 60_000, [a, , , liar] = net.devices as [Device, Device, Device, Device], honest = net.devices.slice(0, 3)
+    net.voters([GENESIS, net.devices], [next, net.devices])
+    net.start(...honest)
+    await net.run(next - 60_000 - net.clock.time + 5_000)
+    const e = net.write(a, ['account/ada']), place = liar.histories.placeAhead(liar.histories.place('account/bob')!, next - 60_001)!
+    await liar.vote({ places: [{ ...place.question, entry: hexToBytes('ab'.repeat(32)) }] })
+    await net.run(next - net.clock.time + 1_500)
+    await liar.vote({ closed: next - 1 })
+    await net.run(20_000)
+    expect(at(e, honest)).toEqual(['in', 'in', 'in'])
+    expect(honest.map(d => d.histories.closedMs)).toEqual(honest.map(() => next - 1))
+    const later = net.write(a, ['account/bob'])
+    await net.run(20_000)
+    expect(at(later, honest)).toEqual(['in', 'in', 'in'])
+    net.stop()
+  })
+
   it.each([0, 1_000, 1_999, 2_500])('what is written %i ms after other voters began, and nothing for long before that, waits no longer than for what may still be dated before', async ms => {
     const net = network(4, 1), next = GENESIS + 30 * 60_000
     net.voters([GENESIS, net.devices], [next, net.devices])
@@ -106,7 +124,7 @@ const TOPICS = ['account/ada', 'account/ben', 'shop', 'row/1']
 /** Says anything: words on any place, also on one that nobody has come to yet, a second history to some, steps on any settlement, a time closed early or before it has come. */
 async function lie(net: PlaceNetwork, liar: Device, random: (below: number) => number): Promise<void> {
   const other = net.devices[random(net.devices.length)]!, entries = [...liar.entries.keys()], anyId = () => entries.length === 0 || random(3) === 0 ? NEXT_CLOSING : hexToBytes(entries[random(entries.length)]!)
-  const stretch = net.stretchAt(net.clock.time)!, { question, number } = other.histories.question(stretch), votes = [...liar.votes.keys()]
+  const { all } = net.groupsAt(net.clock.time)!, stretch = all[random(all.length)]!, { question, number } = other.histories.question(stretch), votes = [...liar.votes.keys()]
   const places = TOPICS.filter(() => random(2) === 0).flatMap(topic => { const place = other.histories.place(topic); const of = place !== null && random(4) === 0 ? other.histories.placeAhead(place, place.closesMs) ?? place : place; return of === null ? [] : [{ ...of.question, entry: anyId() }] })
   const agreements: AgreementStep[] = []
   if (random(2) === 0) {
@@ -128,12 +146,18 @@ async function lie(net: PlaceNetwork, liar: Device, random: (below: number) => n
 describe('whatever liars, lines and clocks do', () => {
   // Each a run of its own: members, how many may lie, how many do, and how many are away
   const RUNS = Number(process.env['PLACE_RUNS'] ?? 20)
-  it(`nothing is in for one and out for another, and all is decided (${RUNS} runs)`, async () => {
+  it.each([['all together', RUNS], ['in two groups that are drawn anew after a minute', Math.ceil(RUNS / 2)]] as const)('nothing is in for one and out for another, and all is decided: %s (%i runs)', async (how, runs) => {
+    const grouped = how !== 'all together'
     let contested = 0, settled = 0, out = 0, starts = 0, whole = 0
-    for (let seed = Number(process.env['PLACE_SEED'] ?? 1), end = seed + RUNS; seed < end; seed++) {
+    for (let seed = Number(process.env['PLACE_SEED'] ?? 1), end = seed + runs; seed < end; seed++) {
       // The clock is made up, so without this the test's worker never answers its runner
       await new Promise(resolve => setImmediate(resolve))
-      const random = numbers(seed), [n, l] = ([[4, 1], [6, 1], [7, 2], [5, 1]] as const)[random(4)]!, net = network(n, l)
+      const random = numbers(seed), [n, l] = grouped ? [8, 2] as const : ([[4, 1], [6, 1], [7, 2], [5, 1]] as const)[random(4)]!, net = network(n, grouped ? 1 : l)
+      if (grouped) {
+        // One liar in each, before and after
+        const of = (...groups: readonly (readonly number[])[]) => groups.map(g => g.map(i => net.devices[i]!))
+        net.voters([GENESIS, net.devices, of([0, 2, 4, 6], [1, 3, 5, 7])], [GENESIS + 60_000, net.devices, of([0, 3, 4, 7], [1, 2, 5, 6])])
+      }
       const liars = net.devices.slice(0, random(l + 1)), asleep = net.devices.slice(liars.length, l), honest = net.devices.slice(l)
       const slow = net.devices.map(() => 20 + random(400))
       net.delayMs = (a, b) => slow[a.index]! + slow[b.index]! + random(200)
@@ -184,8 +208,7 @@ describe('whatever liars, lines and clocks do', () => {
           expect(theirs.startsWith(ours), `${why}, ${topic} from ${at - GENESIS}: ${theirs} | ${ours}`).toBe(true)
           same &&= theirs === ours
         }
-        const stretch = net.stretchAt(net.clock.time)!
-        if (same) expect(started.question(stretch), `${why}, from ${at - GENESIS}`).toEqual(first.histories.question(stretch))
+        if (same) for (const stretch of net.groupsAt(net.clock.time)!.all) expect(started.question(stretch), `${why}, from ${at - GENESIS}`).toEqual(first.histories.question(stretch))
         if (same) whole++
       }
       settled += first.histories.settlements.length
@@ -193,7 +216,7 @@ describe('whatever liars, lines and clocks do', () => {
       net.stop()
     }
     console.log({ settled, contested, out, starts, whole })
-    expect(settled).toBeGreaterThan(RUNS)
+    expect(settled).toBeGreaterThan(runs)
     expect(contested).toBeGreaterThan(0)
     expect(whole).toBeGreaterThan(starts / 2)
   }, 280_000)

@@ -16,7 +16,7 @@
  */
 import type { PrincipalId } from '@chronolog/canonical'
 import type { SignerSegment } from './log-anchors.js'
-import type { PeriodTimes } from './voting-periods.js'
+import type { PeriodTimes } from './periods.js'
 
 /** Who votes from `from` on, until the next of them. */
 export interface PresentVoters {
@@ -32,20 +32,12 @@ export interface PresenceChange { readonly from: number; readonly came: readonly
 /** Whose vote each enrolled key gives: a person has one, however many devices they have. */
 export type Enrolled = ReadonlyMap<PrincipalId, string>
 
-/** How long before the voters of a period are fixed everybody who is there says so. In between the entry is written. */
-export const CALL_MS = 60_000
 /** So long after the call the entry is dated at the earliest: by then whoever is there has said so, and that went around. */
 export const ANSWER_MS = 10_000
 /** Whom a voter heard no longer than this before the entry's date may be missing in it: they may not have reached its author. */
 export const HEARD_MS = 2_000
 /** The first voter in turn writes the entry `ANSWER_MS` after the call, and each next one so much later if there is no right one yet. */
 export const TURN_MS = 5_000
-
-/** The first period whose voters aren't fixed yet at `ms`, and when those who are there for it say so. */
-export function nextCall({ periodMs, noticeMs }: PeriodTimes, ms: number): { readonly from: number; readonly callMs: number; readonly fixedMs: number } {
-  const from = Math.ceil((ms + noticeMs) / periodMs) * periodMs
-  return { from, callMs: from - noticeMs - CALL_MS, fixedMs: from - noticeMs }
-}
 
 /** When the voter `me` writes the entry, if there is no right one by then; null for one that doesn't vote now. Another one begins every period. */
 export function turnMs({ keys }: Pick<PresentVoters, 'keys'>, me: PrincipalId, { from, callMs, fixedMs }: { readonly from: number; readonly callMs: number; readonly fixedMs: number }, { periodMs }: PeriodTimes): number | null {

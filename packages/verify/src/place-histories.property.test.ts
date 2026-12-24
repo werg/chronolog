@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, NO_STEP } from '@chronolog/canonical'
 import { historyClosed, type AgreementStep } from '@chronolog/kernel'
 import { committeePolicy, resolveSettlement, type Stretch } from '../../peer-session/src/log-anchors.js'
+import { oneGroup } from '../../peer-session/src/member-groups.js'
 import { PlaceHistories } from '../../peer-session/src/place-histories.js'
 import { closingFrom, closingUpTo } from '../../peer-session/src/voting-periods.js'
 import { judgeSettlement, proposeSettlement } from '../../peer-session/src/place-voter.js'
@@ -20,7 +21,7 @@ const POLICY = resolveSettlement(committeePolicy(['ab'.repeat(1952)], 'majority'
 const stretchOf = (n: number, liars: number): Stretch => ({
   from: FROM, untilMs: Number.POSITIVE_INFINITY, policy: POLICY, voters: { from: FROM, signers: members(n), liars },
 })
-const reader = (stretch: Stretch) => new PlaceHistories({ times: TIMES, startsMs: FROM, stretchAt: ms => ms >= FROM ? stretch : null, entryOf })
+const reader = (stretch: Stretch) => new PlaceHistories({ times: TIMES, startsMs: FROM, groupsAt: ms => ms >= FROM ? oneGroup(stretch) : null, entryOf })
 const place = { under: NO_STEP, topic: TOPIC, after: historyClosed(FROM - 1), from: FROM }
 /** A voter's only vote: `word` is an entry's number, 0 for having closed. `story` tells apart what a liar shows to different people. */
 const vote = (by: string, word: number, story: number): Vote => ({

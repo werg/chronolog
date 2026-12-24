@@ -60,6 +60,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: [], waitMs: 0 }], step }],
   signers_say: [{ ask: hash('ask'), word: { yes: {} }, step }],
   present: [{ from: T0, came: [ann], gone: [] }, { from: T0, came: [], gone: [ann, ben].sort() }],
+  opens: [{ from: T0, number: some(32, 4) }],
   refresh: [{ people: ['acct:ann', `pid:${ben}`] }],
   seat_secret: [{ changingHex: hash('a'), lastingHex: hash('b') }, { changingHex: hash('a'), lastingHex: null }],
   new_seat: [{ person: 'acct:ann' }],
