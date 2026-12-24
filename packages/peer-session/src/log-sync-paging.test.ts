@@ -152,7 +152,7 @@ describe('log sync over long logs and wrong clocks', () => {
 
   it('lockboxes go out in runs that fit a request, all of them and in their order', () => {
     const boxes = Array.from({ length: 40 }, (_, i): GroupLockbox => ({
-      suite: KEY_BOX_SUITE_MLKEM, group: 'd'.repeat(64), epoch: i.toString(16).padStart(64, '0'), recipientHex: principalId(i), keyCommitment: 'e'.repeat(64), encapsulatedKey: new Uint8Array(1088), ciphertext: new Uint8Array(64),
+      suite: KEY_BOX_SUITE_MLKEM, group: 'd'.repeat(64), epoch: i.toString(16).padStart(64, '0'), recipientHex: principalId(i), encapsulatedKey: new Uint8Array(1088), ciphertext: new Uint8Array(64),
     }))
     const one = encodeLogWire(boxes[0]).length, runs = lockboxChunks(boxes, 10 * one)
     expect(runs.length).toBeGreaterThanOrEqual(4)
