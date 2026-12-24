@@ -9089,7 +9089,7 @@ export class LogSession {
    * way (`#heldUntil`), or while the chain waits for something else than a certificate.
    *
    * It goes by the authority as far as that is final here, and at its own time: what is removed counts from its place in the order on. Its time is
-   * past the last batch's, no more than the window past that authority, and never passes the window of a timely entry this device
+   * past the last batch's, where it names entries no more than the window past that authority, and never passes the window of a timely entry this device
    * holds: a batch closes the window of whatever it leaves out. It carries no entry when only the chain
    * has to move: past a rotation or the lane's end, past a change of the authority that takes a right or binds a program, once to close the window behind the last settled
    * entry (or one no later batch can settle), and, where batches name a state, once the domain is quiet to
@@ -9135,13 +9135,15 @@ export class LogSession {
     const early = (f: { readonly t: number; readonly entry: LogEntry }) => view.registersAt(reached) !== latest && this.#standingAt(f.entry, f.t, reached) === null && this.#standingAt(f.entry, f.t, Number.MAX_SAFE_INTEGER) !== null
     const ready = reached < view.startsAtMs ? open : open.filter(f => !early(f))
     ready.sort(compareAuthored)
-    const oldest = ready[0]?.t ?? Number.POSITIVE_INFINITY
-    const atMs = Math.max(last + 1, Math.min(this.#now(), oldest + policy.windowMs, reached + policy.windowMs))
-    const authorityMs = Math.max(chain.authorityMs, bound, Math.min(ceiling, atMs))
+    // The latest it can be dated with nobody who is in time left behind, and the latest where it names entries: those go by an authority from within the window
+    const latestMs = Math.max(last + 1, open.reduce((ms, f) => Math.min(ms, f.t + policy.windowMs), this.#now()))
+    const namingMs = Math.max(last + 1, Math.min(this.#now(), (ready[0]?.t ?? Number.POSITIVE_INFINITY) + policy.windowMs, reached + policy.windowMs))
+    const authorityMs = Math.max(chain.authorityMs, bound, Math.min(ceiling, namingMs))
     // Not final as far as the authority's checkpoint yet
     if (authorityMs < Math.max(0, view.startsAtMs)) return null
     // Those dated after a lane's end are for the next one, once this one ends
-    const due = atMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= atMs && (authorityMs < segment.until || f.t <= segment.until))
+    const due = namingMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
+    const atMs = due.length > 0 ? namingMs : latestMs
     if (due.length > 0 && authorityMs < atMs && this.#heldUntil(domain, chain.height + 1, due.map(f => f.entry), policy.windowMs, atMs, authorityMs) !== null) return null
     const returns = due.length === 0 ? due : this.#givenBack(domain, due)
     // What fell away comes first and by itself, in its old order: a removal or a freeze is back before anybody can use the gap

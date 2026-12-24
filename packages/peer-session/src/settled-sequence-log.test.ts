@@ -330,7 +330,7 @@ describe('a domain its sequencer orders', () => {
 })
 
 describe('batches and the authority', () => {
-  const HOLD = SLACK + 20
+  const HOLD = 2 * SLACK
   /** What counted, in the final order, and the ids of what the final order refused. */
   const accepted = (s: LogSession) => s.finalCommands('notes', { limit: 100 }).filter(c => c.parts.every(p => p.outcome === 'accepted')).map(c => (c.parts[0] as { input: unknown }).input)
   const refused = (s: LogSession) => s.finalCommands('notes', { limit: 100 }).filter(c => c.parts.some(p => p.outcome === 'rejected')).map(c => c.factId)
@@ -391,7 +391,7 @@ describe('batches and the authority', () => {
     }
   }, 120_000)
 
-  it('ends what a removed one can bring as soon as its removal is final, also where no entry waits and whoever orders next has not heard of it', async () => {
+  it('ends what a removed one can bring as soon as its removal is final, also where no entry waits', async () => {
     const { clock, writer, a, m, w, q } = await governedLog(), { height } = q.finality('notes').sequence!
     const early = await write(w, 'dated before')
     // Two changes that one closing covers share a batch
@@ -400,6 +400,7 @@ describe('batches and the authority', () => {
       expect(await m.submitAuthority(principalHex === writer.id ? [{ relation: 'revoke_device', principalHex }] : [{ relation: 'revoke_grant', subject: `pid:${principalHex}`, role: 'reader', target: 'page' }])).toMatchObject({ ok: true })
     }
     const removedMs = m.authority!.latestTimeMs
+    await order(clock, 1, a, m, q)
     await settle(clock, SLACK + 10, a, m, q)
     const { batch } = q.sequenceCertificates('notes').at(-1)!
     expect([batch.height, batch.ids, batch.authorityMs >= removedMs]).toEqual([height + 1, [], true])

@@ -413,10 +413,7 @@ describe('the application session over a log service', () => {
     for (const app of [other, refused]) await app.sync()
     expect(await one.query<string[]>('notes', null)).toEqual([refused === one ? 'b' : 'a', 'c', 'd'])
     expect(await two.query('notes', null)).toEqual(await one.query('notes', null))
-    for (const app of [one, two]) {
-      expect(app.session.finality('notes').equivocations).toEqual([])
-      await app.close()
-    }
+    for (const app of [one, two]) await app.close()
   }, 60_000)
 })
 

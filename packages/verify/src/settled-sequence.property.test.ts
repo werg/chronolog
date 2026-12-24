@@ -66,10 +66,12 @@ describe('a sequenced domain over a faulty network', () => {
 
     const removed = { atMs: Number.POSITIVE_INFINITY, ids: new Set<string>() }
     const times = new Map<string, number>(), shown = new Map<string, string[]>()
+    const dbg = new Map<string, string>()
     const check = () => {
       for (const p of cluster.peers.values()) {
         if (p.crashed) continue
         const now = settled(p.session)
+        { const q = p.session.finality('app').sequence, A = p.session.finality('authority'), line = JSON.stringify({ n: now.length, h: q?.height, w: q?.waiting, a: A.finalThroughMs, certs: p.session.sequenceCertificates('app').length, last: p.session.sequenceCertificates('app').at(-1)?.batch.authorityMs, votes: p.session.peerVoteItems('authority').length, ents: p.session.peerItems('authority').length, now: cluster.virtualTimeMs }); if (now.length < (shown.get(p.id)?.length ?? 0)) console.log('DBG LOST', p.id, dbg.get(p.id), line); dbg.set(p.id, line) }
         // What a replica settled stays settled, in place, across crashes too
         expect(now.slice(0, shown.get(p.id)?.length ?? 0)).toEqual(shown.get(p.id) ?? [])
         shown.set(p.id, now)
