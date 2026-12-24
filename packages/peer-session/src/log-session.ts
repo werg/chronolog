@@ -10033,14 +10033,16 @@ export class LogSession {
     // The next voters wait for these
     if (domain === AUTHORITY_DOMAIN) open.push(...(this.#presence()?.openDates() ?? []).filter(({ t }) => t > closed))
     if (domain === AUTHORITY_DOMAIN) for (const d of this.#domainSpecs.keys()) {
-      // Batches go by the authority as far as it is final, and by none from longer ago than their window: so it is closed past their entries, too
-      if (this.#sequencePolicy(d) === null && this.#settlement(d) === null) continue
-      const from = Math.max(closed, this.#checkpointBases.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
+      const order = this.#sequencePolicy(d)
+      if (order === null && this.#settlement(d) === null) continue
+      // Batches go by the authority as far as it is final, and by none from longer ago than their window. So it need not be closed for each of them:
+      // from half a window on it is, before one has to wait for it. After a longer pause whoever orders asks for it
+      const from = Math.max(order === null ? closed : closed + order.windowMs / 2, this.#checkpointBases.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
       // Those of a calendar everybody has known for long
       const byTopic = this.#byTopic(d)
       for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, knownMs: byTopic ? t : Math.max(since(d, copy), t), unlisted: false, asked: byTopic || asked(d, t), ...pause(d) })
       for (const { throughMs: t, heardMs } of asks(d)) if (t > from) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true, ...pause(d) })
-      if (!byTopic && this.#sequencePolicy(d) === null) open.push(...this.#deadlineDates(d, from))
+      if (!byTopic && order === null) open.push(...this.#deadlineDates(d, from))
     }
     // Whoever lost the right to write could still date something before that
     else for (const { id, t } of this.#pageTurns()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: asked(AUTHORITY_DOMAIN, t), ...pause(AUTHORITY_DOMAIN) })

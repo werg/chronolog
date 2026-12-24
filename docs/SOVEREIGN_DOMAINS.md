@@ -124,8 +124,9 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
 - **An entry waits for no vote on the authority.** The orderer names what it holds, whatever the authority has
   closed meanwhile. Only a batch that names entries may be no more than `windowMs` past its `authorityMs`; every device checks
   that by the header. So nobody orders by rights from long ago, and a log whose authority nobody closes any more
-  comes to a stop after that time. The authority's voters close it past the entries of such a domain as past any others, at the latest
-  `intervalMs` after them, so that should be shorter than the domain's `windowMs` (by default ten seconds and ten minutes).
+  comes to a stop after that time. The authority's voters don't close it for each entry of such a domain, only for those dated more than half of `windowMs`
+  after the last time they closed, at the latest `intervalMs` after them (by default ten seconds, and ten minutes for the window). So while entries keep
+  coming nobody waits for that. After a pause longer than the window whoever orders asks for it, and the first entry waits for one vote.
 - **A removal counts from its place in the order.** So does every other change that takes a right. Once a batch has the removal under its
   `authorityMs`, nothing of that device gets in any more, whenever it says it wrote it. That goes for what it wrote honestly just before, too:
   what is in no batch yet is refused, and the author hears why.
