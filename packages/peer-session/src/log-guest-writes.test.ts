@@ -584,11 +584,11 @@ describe('a visitor\'s first write', () => {
     expect((await final(first)).outcome).toBe('accepted')
     await owned.sync()
     expect(await book(owned)).toEqual({ n: 1, last: 'anyone' })
-    // The limit holds: the key's second write in the window is refused, and says from when on the key can write again
+    // The limit holds: the key's second write in the window waits here for the next one
     expect(visitor.joining).toBeUndefined()
     const { left, again } = visitor.guestAllowance()!
     expect([left, again % 86_400_000, again > Date.now()]).toEqual([0, 0, true])
-    expect(await final(await visitor.write('book', 'sign', { hi: 2 }))).toMatchObject({ outcome: 'rejected', rejectionCode: `GUEST_LIMIT:${again}` })
+    expect((await (await visitor.write('book', 'sign', { hi: 2 })).inspect())).toMatchObject({ materialized: null, pending: { reason: 'guest-limit', againMs: again } })
     await owned.sync()
     expect(await book(owned)).toEqual({ n: 1, last: 'anyone' })
     expect(owned.guestAllowance()).toBeNull()
@@ -705,31 +705,87 @@ describe('guest limits in the fold', () => {
     await Promise.all([guest.close(), owned.close(), fresh.close()])
   }, 60_000)
 
-  it('a page can say how many writes are left and from when on there are more, and a refused write says the same', async () => {
-    const { clock, host, owned, open } = await limitedPage('service')
-    const guest = await open(createLogIdentity(), 'acct:visitor')
+  it('a write past the limit waits here for the next window, also while the page is closed, and goes then by itself', async () => {
+    const { clock, host, owned, genesis, open } = await limitedPage('service')
+    const visitor = createLogIdentity(), store = new MemoryBytesStore(), now = () => clock.t
+    const reopen = async () => {
+      const app = await LogApplicationSession.open({ genesis, identity: visitor, host, store, now, syncIntervalMs: 0 })
+      app.writeAsGuest({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t }) })
+      await app.sync()
+      return app
+    }
+    let guest = await reopen()
     const again = (Math.floor(clock.t / WINDOW) + 1) * WINDOW, left = []
-    for (const text of ['a', 'b']) { left.push(guest.guestAllowance()); clock.t += 10; await guest.write('book', 'sign', text) }
+    const say = (text: string) => { clock.t += 10; return guest.command('book', 'sign', text, { operationId: `op-${text}` }) }
+    for (const text of ['a', 'b']) { left.push(guest.guestAllowance()); await say(text) }
     expect([...left, guest.guestAllowance()]).toEqual([{ left: 2, again }, { left: 1, again }, { left: 0, again }])
+    const waits = { materialized: null, finalized: false, pending: { reason: 'guest-limit', againMs: again } }
+    const third = await say('c'), fourth = await say('d'), dropped = await say('e')
+    for (const op of [third, fourth, dropped]) expect(await op.inspect()).toMatchObject(waits)
+    await guest.sync()
+    // Nobody was given them, so their author can still take one back
+    expect([...await factsOf(host, genesis.logId)].length).toBe(2)
+    expect(guest.status.pendingOperations).toBe(3)
+    await guest.withdraw([dropped.id])
+    expect(await dropped.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'withdrawn' })
+    // The log goes on, past their dates, and the page is closed and opened
+    await host.vote()
+    clock.t += 1_500
+    await host.vote()
+    await guest.sync()
+    expect(await (await guest.operations.get('op-c'))!.inspect()).toMatchObject(waits)
+    await guest.close()
+    guest = await reopen()
+    expect([guest.status.pendingOperations, (await (await guest.operations.get('op-d'))!.inspect()).pending]).toEqual([2, waits.pending])
+    expect([...await factsOf(host, genesis.logId)].length).toBe(2)
+    clock.t = again + 5
+    await guest.session.writeLateAgain()
+    await guest.sync()
+    expect([guest.guestAllowance(), guest.status.pendingOperations]).toEqual([{ left: 0, again: again + WINDOW }, 0])
+    const c = (await guest.operations.get('op-c'))!
+    expect(await c.materialized()).toMatchObject({ outcome: 'accepted' })
+    expect((await c.inspect()).revisions.map(r => r.factId)).toContain(third.id)
+    await host.vote()
+    clock.t += 1_500
+    await host.vote()
+    await owned.sync()
+    expect(await finalTexts(owned)).toEqual(['a', 'b', 'c', 'd'])
+    // A member is no guest
+    expect(owned.guestAllowance()).toBeNull()
+    await Promise.all([guest.close(), owned.close()])
+  }, 60_000)
+
+  it('a write sent before its device knew that the limit was reached is written again once its refusal is final, and counts once', async () => {
+    const { clock, host, owned, open } = await limitedPage('service')
+    const [d1, d2] = [await open(createLogIdentity(), 'acct:shared'), await open(createLogIdentity(), 'acct:shared')]
+    const again = (Math.floor(clock.t / WINDOW) + 1) * WINDOW
+    for (const text of ['a', 'b']) { clock.t += 10; await d1.write('book', 'sign', text) }
+    await d1.sync()
+    // The other device of the account has not heard of them
     clock.t += 10
-    const third = await guest.write('book', 'sign', 'c')
-    expect((await third.inspect()).materialized).toMatchObject({ outcome: 'rejected', rejectionCode: `GUEST_LIMIT:${again}` })
-    expect(await texts(guest)).toEqual(['a', 'b'])
-    await guest.sync()
-    // Nobody writes it again by itself: whoever wrote it decides, from that time on
-    clock.t = again
-    await guest.sync()
-    expect([guest.guestAllowance(), guest.status.pendingOperations]).toEqual([{ left: 2, again: again + WINDOW }, 0])
-    await guest.write('book', 'sign', 'c')
-    await guest.sync()
+    const sent = await d2.write('book', 'sign', 'c')
+    expect(await sent.materialized()).toMatchObject({ outcome: 'accepted' })
+    await d2.sync()
+    expect(await sent.inspect()).toMatchObject({ opId: sent.id, materialized: null, pending: { reason: 'guest-limit', againMs: again } })
+    await host.vote()
+    clock.t += 1_500
+    await host.vote()
+    await d2.sync()
+    await d2.session.writeLateAgain()
+    // Its refusal is final now, so a new entry stands for it, which nobody gets before the window opens
+    const waiting = await sent.inspect()
+    expect(waiting).toMatchObject({ materialized: null, pending: { reason: 'guest-limit', againMs: again }, revisions: [{ factId: sent.id, code: 'limit' }] })
+    await d2.sync()
+    expect([...await factsOf(host, owned.genesis.logId)]).not.toContain(waiting.opId)
+    clock.t = again + 5
+    await d2.session.writeLateAgain()
+    await d2.sync()
     await host.vote()
     clock.t += 1_500
     await host.vote()
     await owned.sync()
     expect(await finalTexts(owned)).toEqual(['a', 'b', 'c'])
-    // A member is no guest
-    expect(owned.guestAllowance()).toBeNull()
-    await Promise.all([guest.close(), owned.close()])
+    await Promise.all([d1.close(), d2.close(), owned.close()])
   }, 60_000)
 
   it('an entry larger than the limit is refused, and one that the program refuses counts for the work it made', async () => {

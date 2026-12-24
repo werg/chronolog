@@ -378,7 +378,11 @@ export interface LogOperationInspection {
   readonly operationId: string
   readonly visibility: 'public' | 'encrypted'
   readonly stored: boolean
-  readonly pending: 'key' | null
+  /**
+   * What a write without an outcome here waits for: a key, or, past the limit for guests, the next window (`againMs`). Then it is written again by itself
+   * with the same operation id, also after the page was closed; `withdraw` takes it back.
+   */
+  readonly pending: 'key' | { readonly reason: 'guest-limit'; readonly againMs: number } | null
   /** Its outcome as folded here (provisional until finalized). */
   readonly materialized: LogMaterialized | null
   /** Inside its domain's final cut and folded in the final prefix. */
@@ -2664,13 +2668,15 @@ export class LogApplicationSession {
     /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
     subscribe: (params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection> => {
       return observeOperation<LogOperationInspection>(this, params, {
-        key: value => JSON.stringify([value.opId, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized]),
+        key: value => JSON.stringify([value.opId, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.pending]),
         terminal: value => value.finalized,
       })
     },
   }
 
   #outcomes(record: StoredOperation): LogMaterialized | null {
+    // Past the limit for guests: it is written again
+    if (this.session.waitsForLimit(record.factId) !== null) return null
     const engine = this.session.getEngine(record.domain)
     const outcomes: CommandOutcomeRecord[] = []
     for (let i = 0; i < record.parts; i++) {
@@ -2687,6 +2693,7 @@ export class LogApplicationSession {
       const { record, revisions } = this.#current(operationId, first)
       const withdrawal = this.session.withdrawal(record.domain, record.factId)
       const materialized = withdrawal === 'none' ? this.#outcomes(record) : this.#withdrawnOutcome(record)
+      const againMs = materialized === null ? this.session.waitsForLimit(record.factId) : null
       return {
         applicationId: this.applicationId,
         author: this.id,
@@ -2695,7 +2702,7 @@ export class LogApplicationSession {
         operationId,
         visibility: record.visibility,
         stored: true,
-        pending: materialized === null ? 'key' : null,
+        pending: againMs !== null ? { reason: 'guest-limit', againMs } : materialized === null ? 'key' : null,
         materialized,
         finalized: withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final',
         status: this.#status(record),
@@ -3354,7 +3361,7 @@ export class LogApplicationSession {
 
   /**
    * How many entries this device can still write as a guest in `domain` now, and when the next window begins (`again`); null where it doesn't write as a
-   * guest. A write past that is refused with `GUEST_LIMIT:<the same time>`.
+   * guest. A write past that waits here until then (`LogOperationInspection.pending`).
    */
   guestAllowance(domain?: string): { readonly left: number; readonly again: number } | null {
     return this.session.guestAllowance(domain ?? this.#defaultDomain())
@@ -3438,10 +3445,12 @@ export class LogApplicationSession {
    * them again. Copies devices took before stay with them (docs/FINALITY.md#bans-and-withdrawal).
    * `domain` names the one of facts this device does not hold (default: the log's only domain).
    * Refused in a domain with an order (`AUTHORITY_WITHDRAW_ORDERED`): `hide` is for those.
+   * A write of this device that nobody was given yet is taken back at once, and needs no right.
    */
   async withdraw(factIds: readonly string[], options: { readonly domain?: string } = {}): Promise<void> {
     const byDomain = new Map<string, Set<string>>()
     for (const id of factIds) {
+      if (await this.session.takeBack(id)) continue
       const { domain, ids } = await this.#locateFact(id, options.domain)
       for (const each of ids) byDomain.set(domain, (byDomain.get(domain) ?? new Set()).add(each))
     }
@@ -5107,7 +5116,7 @@ export class LogApplicationSession {
    * waiting for content or a fault.
    */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.outside?.waits === true || this.session.pendingCount > 0 || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
+    return this.#syncError !== null || this.session.outside?.waits === true || this.session.pendingCount > this.session.waitingForLimit || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
       (this.#checkpointTrust !== 'none' && this.session.prunedBehind().some(d => this.#readable(d))) ||
       // A step left pending for a late claim is no work undone: the claim, or the user, moves it
       [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')

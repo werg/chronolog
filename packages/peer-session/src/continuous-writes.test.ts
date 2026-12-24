@@ -97,29 +97,3 @@ it('a signer replaced by a rotation is due once more, to close its part, and the
   }
   expect(signed).toBeGreaterThan(0)
 })
-
-it('a guest\'s write past the limits asks for no vote until its window has passed', async () => {
-  const clock = { t: START }, owner = createLogIdentity()
-  const { genesis, entries: facts } = buildLogGenesis({
-    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 400, intervalMs: 0 }), grants: [],
-    domains: [domain('a')],
-  })
-  const s = open(genesis, owner, clock), guest = open(genesis, createLogIdentity(), clock)
-  await give(s, AUTHORITY_DOMAIN, facts)
-  clock.t += 10
-  expect(await s.submitAuthority([
-    { relation: 'grant', subject: '@anyone', role: 'writer', target: 'topic:a' },
-    { relation: 'guest_limits', limits: { ...DEFAULT_GUEST_LIMITS, windowMs: 60_000, perKey: 1, perNewKey: 1 } },
-  ])).toMatchObject({ ok: true })
-  await reconcilePeerSessions(s, guest)
-  clock.t += 10
-  const ids = [await write(guest, 'a', 1), await write(guest, 'a', 2)]
-  await reconcilePeerSessions(s, guest)
-  expect(ids.map(id => s.quotaRefused(id))).toEqual([false, true])
-  for (let due = s.nextVoteDueAt(), n = 0; due !== null; due = s.nextVoteDueAt()) {
-    clock.t = Math.max(clock.t, due)
-    expect((await s.publishVotes()).length).toBeGreaterThan(0)
-    expect(n++).toBeLessThan(5)
-  }
-  expect(ids.map(id => s.factStatus('a', id))).toEqual(['final', 'refused'])
-})
