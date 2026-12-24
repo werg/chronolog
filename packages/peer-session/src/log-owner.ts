@@ -767,7 +767,7 @@ export interface RemoteLogApplication {
   acknowledgeGivenUp(domain?: string, factIds?: readonly string[]): Promise<void>
   ordererToFollow(domain?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
   followOrderer(domain?: string): Promise<void>
-  write(topic: string, command: string, input: unknown, options?: { readonly operationId?: string }): Promise<RemoteLogOperation>
+  write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once'>): Promise<RemoteLogOperation>
   readonly operations: {
     get(operationId: string): Promise<RemoteLogOperation | null>
     retry(operationId: string): Promise<RemoteLogOperation | null>
@@ -1349,7 +1349,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     ordererToFollow: domain => call('orderer.toFollow', domain),
     followOrderer: async domain => { await call('orderer.follow', domain) },
     write: async (topic, command, input, writeOptions) =>
-      submit({ updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}) }),
+      submit({ updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}), ...(writeOptions?.once !== undefined ? { once: writeOptions.once } : {}) }),
     operations: {
       get: async operationId => operation(await call('operation.get', operationId)),
       retry: async operationId => operation(await call('operation.retry', operationId)),

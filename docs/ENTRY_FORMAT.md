@@ -211,26 +211,37 @@ counts. All others are refused with `operation:counted` and the id of that one, 
 
 - **The person** is the account that the key belongs to at the entry's date, or the key itself where it has none.
 - **Refused by its date:** an end earlier than the entry's date (`operation:over`), or more than 32 days after it (`operation:too_far`).
-- **Signed anew,** a late entry keeps id and end. If the new date is past the end, it isn't written again, and the person is told that it has ended.
+- **Signed anew,** a late entry keeps id and end. If the new date is past the end, it is refused with `operation:over`, and the person is told so.
+- **In an application** it is `submit({ …, once: { name, ends } })`: the device works out the id from the name.
 - **The mark** is that of a row which can be taken once: `K(once)` over `BLAKE3(CBOR([taker, [log, domain], map])) ‖ place`. `map` is the path of the map
   that the row stands in, `place` where the state tree keeps the row's own key (`STATE_TREE.md` §1). For a request `taker` is the person, log and domain
   are its own, `map` is `["request", ends]` and the key is the request's id. For a row of another log ([Going by another log](SHOWN.md)) `taker` is where
   the state of whoever takes it lies. What stands in the row isn't in the mark, since a private state is written anew under each new key of its group.
-- The mark has the id of the entry that counts beside it. It stands under the domain's root, or two devices could judge the next entry differently. It
-  goes once nothing dated up to the end can come in any more.
+- **It stands at `["once", day, "<log>/<domain>", mark]`** under the domain's root, or two devices could judge the next entry differently. `day` is the end in
+  whole days since 1970, or `ever` without an end, and the value is the id of the entry that counts. A day goes with all its marks, once nothing dated on it
+  or before can come in any more. A device that opened the state asks for a single mark when an entry needs it, however many there are.
 - **In a domain that settles its topics singly** the mark is one more topic which the entry writes, called `once/<log>/<domain>/<mark>`: it has a place there,
   and an entry with the same mark comes after it. Otherwise nobody could say which of two entries on different topics was first.
 
 **Withdrawn.** If the entry that counted is withdrawn, its mark has to stay, or a second try that everybody saw refused would come to life. But a new
 device never gets the withdrawn contents. So a withdrawal has two forms:
 
-- **With the request shown:** the entry's head and its part `request`, with salt, place and way as any shown part. Where the entry's domain is private it is sealed for the
-  entry's group, also if the domain of the authority is public: otherwise anybody could test guesses at the name. That says that it counted. *An entry withdrawn like this stands at its own place and writes nothing but its mark, and only if no earlier entry has
-  set it.* So a device with the contents and one without come to the same state, also when an older entry with the same request arrives later.
-  The author's device adds it by itself where an entry with an end counted.
+- **With the request shown:** the entry's head and its part `request`, with salt, place and way as any shown part, and the note `credential` where a guest
+  signed in with it, since that says who the person is. In the statement: `requests: [[entry, [head, [[part, salt, place, way], …]]]]`, by entry, with the pair as
+  bytes. Where the entry's domain is private it is sealed for the entry's group, also if the domain of the authority is public: otherwise anybody could test
+  guesses at the name. That says that it counted. *An entry withdrawn like this stands at its own place and writes nothing but its mark, and only if no earlier
+  entry has set it.* So a device with the contents and one without come to the same state, also when an older entry with the same request arrives later.
+  Whoever withdraws an entry that counted once shows it, by itself, if their device holds the entry.
 - **By the id alone:** the entry is out and its request is free. That is right for everything without an end, for refused entries, and for those that nobody
   can open any more.
+- **Sealed** it is `[group, epoch, nonce, ciphertext]` as for an entry, bound to `"chronolog/withdrawn-request/v1" ‖ id`. Whoever reads the domain and lacks that
+  key waits for it, as for an entry.
 - **A shown part that doesn't lead to the entry's id, or has no end, makes the withdrawal invalid.** So nobody can block a request that isn't the entry's own.
+  Of a sealed one only the members can tell. For them it counts as the entry withdrawn by its id alone, for all of them alike.
+- The first withdrawal of an entry counts, with what it shows.
+- **Of a private entry it names the sealings** that whoever withdraws it knows: `sealings: [[entry, [digest of a sealing, …]], …]`, 1 to 16 each. Votes list copies, and a device that
+  never gets the entry can't tell from its id whose a listed copy is (`K(sent)` over both, §3). It would wait for that copy, and nothing in the domain would become final for it.
+- An entry that this log took over from another is withdrawn by its id alone: its request is the other log's.
 - Whoever leaves out the request of an entry that counted lets in another try, which the person could make under a new id as well. Whoever shows
   that of a refused one blocks further tries, which they could withdraw as well. So a lie gains them nothing, and a new device couldn't check it.
 - The id of a request is what remains to be read after withdrawing. Members can test guesses at its name, as above.
@@ -653,7 +664,7 @@ enters it in the authority first.
 | `opens` | `from`, `number` (32 bytes) |
 | `seat_secret` | `changing`, `lasting?` |
 | `new_seat` | `who` |
-| `withdraw`, `hide` | `domain`, `entries`; `hide` also `height` |
+| `withdraw`, `hide` | `domain`, `entries`; `withdraw` may have `sealings` and `requests` (§3), `hide` has `height` |
 | `invite` | `key` (whole), `role`, `uses`, `until`, `account?` (a hash) |
 | `revoke_invite` | `invite` |
 | `redeem` | `invite`, `signature` |

@@ -101,7 +101,7 @@ same taker, with `shown:taken`.
 - The program sees `taken` beside the row. **One that must not count a row twice asks for it,** and that `taken` is where its own state lies.
 - The mark goes by the row's place and not by what stands there. So whoever offers rows to be taken keeps each in a map, under a key that nobody can guess,
   and writes it once.
-- If the row has a member `ends`, in ms, an entry with a later date can't take it, and the mark goes some time after. The proof covers that member too, or that
+- If the row has a member `ends`, in ms, an entry with a later date can't take it, and the mark goes with the day the end falls on. The proof covers that member too, or that
   there is none (`pathsOf`). In a private domain the second shows the places of the row's other members, so write `ends: null` there.
 
 ## 5. Refusals

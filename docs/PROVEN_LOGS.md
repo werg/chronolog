@@ -85,8 +85,7 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 | `history` | What came of every entry: `list`, a list of its own by its root, and `edge`, what its next item needs ([State tree §1](STATE_TREE.md#1-two-shapes)) |
 | `last` | By author: the last accepted write |
 | `guests` | What guests used up in the current window: `all`, `key:<id>`, `account:<name>` ([guest limits](FINALITY.md#guest-limits)) |
-| `once` | Marks of requests that count once, by the day after which nothing with that date can come in any more; then the whole day goes with one edit. Beside them those kept for good |
-| `used` | By source: entries of another log that were taken. They never go |
+| `once` | What counts once: requests with an end, and rows of other logs that were taken. By the day the end falls on, or `ever` for those without one, then by log and domain, then the mark ([Entry format §3](ENTRY_FORMAT.md)) with the id of the entry that counts. A day goes whole, once nothing dated on it or before can come in any more |
 | `out` | By receiver and id: messages to another log or to the world, until the receiver has them |
 | `export` | Rows the log publishes on purpose, grouped or in order: a Home's grants, a release channel |
 | `imported` | Entries of the logs this one is a copy of that were folded here |

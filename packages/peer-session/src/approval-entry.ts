@@ -45,6 +45,10 @@ const unreadable = () => new NotShown('The page asks for something that can\'t b
 
 interface ReadEntry { readonly log: string; readonly creator: string; readonly domain: string; readonly entry: LogEntry; readonly shown: ShownWrite & { readonly yes: string } }
 
+/** Whether it counts only once, however often it is asked for (`EntryRequest.ends`). */
+const once = ({ request }: LogEntry): (readonly [string, string])[] =>
+  request?.ends === undefined ? [] : [['Counts once', request.ends === null ? 'whenever it is asked for again' : `if it is asked for again until ${new Date(request.ends).toISOString()}`]]
+
 /** What a page asks for, as it would stand in the log. `dated`: another key approved it already, so it says who, when and for which page. */
 async function readAsked(readers: readonly EntryReader[], of: unknown, object: ObjectReader, dated?: { readonly origin: string }): Promise<ReadEntry> {
   const { log, creator, domain, parts, by = NO_SEED, at = 0, seed = NO_SEED } = (of ?? {}) as Record<string, unknown>
@@ -56,7 +60,7 @@ async function readAsked(readers: readonly EntryReader[], of: unknown, object: O
   if (entry.wrong !== null || entry.approved !== (dated !== undefined) || (dated !== undefined && entry.askedFrom !== dated.origin) || entry.family !== null || entry.takes !== null || entry.along.length > 1 || entry.shown.length > 0 || notes.length > 0) throw unreadable()
   for (const reader of readers) {
     const shown = await reader({ log, domain, entry: { commands, says, notes, expects, content }, object })
-    if (shown !== null) return { log, creator, domain, entry, shown: { ...shown, facts: [...shown.facts, ...entry.along.map(key => ['Signs along', bytesToHex(key)] as const), ...entry.signers.map(key => ['Holds a signature of', bytesToHex(key)] as const), ['Log', log]] } }
+    if (shown !== null) return { log, creator, domain, entry, shown: { ...shown, facts: [...shown.facts, ...once(entry), ...entry.along.map(key => ['Signs along', bytesToHex(key)] as const), ...entry.signers.map(key => ['Holds a signature of', bytesToHex(key)] as const), ['Log', log]] } }
   }
   throw new NotShown('This window can\'t show what that would do, so it can\'t be approved here.')
 }

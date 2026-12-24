@@ -1,6 +1,7 @@
 import { bytesToHex, compareBytes, equalBytes, hexToBytes, principalIdSync, type PrincipalId } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
 import { signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, approvalOf, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest, commandId, commandsBase } from './entry.js'
+import { headValues, onceRefusal, readHead, shownPartRoot, showParts, alongMessage, approvalOf, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest, commandId, commandsBase } from './entry.js'
 import { readShown, shownFits, shownPart, type ShownRows } from './shown.js'
 
 /** One command of an entry (`do/n`). */
@@ -145,6 +146,35 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
     }
   }
   return { ...base, commands, says, notes, expects, content, shown, approved, askedFrom, along, signers, family, takes, wrong: null }
+}
+
+/**
+ * What stays to be read of an entry that counted once and was withdrawn: its head and its request, and with them the note by which a
+ * guest signed in (`signedIn`), since that says who the person is.
+ */
+export function showRequest({ head, seed, parts }: Pick<Entry, 'head' | 'seed' | 'parts'>, signedIn: string): Uint8Array {
+  const at = parts.flatMap(([name, relation], i) => (name === 'request' || (name.startsWith('note/') && relation === signedIn) ? [i] : []))
+  return encodeKernelCbor([headValues(head), showParts(seed, parts, at).map(({ part, salt, place, way }) => [part, salt, place, way])])
+}
+
+/** The entry `id` as far as `shown` shows it: whose request it was, and until when it counts. Null where that isn't of this entry, or it counts no request once. */
+export function readShownRequest(id: Uint8Array, shown: Uint8Array): LogEntry | null {
+  try {
+    const value = decodeKernelCbor(shown)
+    if (!Array.isArray(value) || value.length !== 2 || !Array.isArray(value[1]) || value[1].length < 1 || value[1].length > 2) return null
+    const head = readHead(value[0]), parts = (value[1] as unknown[]).map(item => {
+      const [part, salt, place, way] = item as [EntryPart, Uint8Array, number, Uint8Array[]], root = shownPartRoot({ part, salt, place, way }, part[0])
+      return root !== null && equalBytes(entryId(head, root), id) ? part : null
+    })
+    const [first, note] = parts, request = first == null || head.at === null ? null : readRequest([first])
+    if (first == null || first[0] !== 'request' || request?.ends === undefined || onceRefusal(request, head.at!) !== null) return null
+    if (note === null || (note !== undefined && !note[0].startsWith('note/'))) return null
+    const hex = bytesToHex(id)
+    return {
+      id: hex, copy: hex, head, by: bytesToHex(head.by) as PrincipalId, parts: [first, ...note === undefined ? [] : [note]], request, notes: note === undefined ? [] : [statementOf(note)],
+      commands: [], says: [], expects: [], content: [], shown: [], approved: false, askedFrom: null, along: [], signers: [], family: null, takes: null, wrong: null,
+    }
+  } catch { return null }
 }
 
 /** What an author wants an entry to say. */
