@@ -22,6 +22,8 @@ const app = await LogApplicationSession.open({
 
 **ICE is the page's input.** Chronolog chooses no STUN or TURN server. `peers.ice` is an `RTCConfiguration` (ICE servers and transport policy) or a function that returns one, possibly asynchronously. A function is called before every dial, so it can fetch short-lived TURN credentials from the host and cache them until they expire. `app.peers.setIce(ice)` replaces the input for later dials; open links keep theirs. Without `ice`, a link gathers host candidates only and connects only devices that reach each other directly. Calls opened with `app.peers.connect` use the same input, so their media links get the same STUN and TURN servers.
 
+The mesh is a file of its own, asked for as the session opens, beside its other parts, and nothing waits for it. Until it is there `list()` is empty, and `connect`, `attach` and `settled` wait.
+
 Without `peers` the session runs as before: facts come from the service, signals go through its relay. `app.signals` and `app.presence` work either way.
 
 A session in a browser Worker has no `RTCPeerConnection`. Pass `peers: { endpoint, ice }`, with the Worker's end of a `MessageChannel` (or another `ApplicationWorkerEndpoint`). The page serves the other end with `serveWorkerWebRtcConnections(port)`. Links are then opened with `connectWorkerLogPeer`: the Worker signs and signals, and the page holds the connection, its tracks and its data channels. The configuration the Worker's `ice` gives reaches the page with each connection. The signing key never leaves the Worker.

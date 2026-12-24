@@ -312,8 +312,9 @@ export interface BootResponse {
   readonly cursors: Readonly<Record<string, string>>
   /**
    * The votes on each domain (the authority domain included), the first page, and where it ended
-   * (`pullAfter`'s `votesAfter`). None for a domain offered a checkpoint to a device with no cursor
-   * there: it reads them from the cut on once it starts from it (docs/FINALITY.md).
+   * (`pullAfter`'s `votesAfter`). None for a domain where the answer goes on from the device's cursor: a pull brings them.
+   * Those of a domain it starts from its signed state are from the cut on, and so are its entries. So it does for a device without
+   * a cursor of this service, and for one that lacks more than `SIGNED_AHEAD_ENTRIES` entries under that state.
    */
   readonly votes: Readonly<Record<string, readonly StoredLogEntry[]>>
   readonly voteCursors: Readonly<Record<string, string>>

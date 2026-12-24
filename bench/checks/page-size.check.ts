@@ -24,7 +24,7 @@ const PAGE: Readonly<Record<'tab' | 'worker', Readonly<Record<string, readonly s
 }
 
 /** Loads with its first use. */
-const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|tree-check-wasm|log-service-runtime\.ts|log-service-handler\.ts|quickjs-sandbox|quickjs-emscripten-core|machine-bridge\.ts|merkle-pages\.ts|log-session-recovery\.ts|protocol-step-journal\.ts|sequence-member\.ts|log-session-(?:closings|ordering|places|presence)\.ts|place-(?:histories|voter)\.ts|agreement\.ts|session-approvals\.ts|log-approver\.ts|approver-port\.ts|log-recovery\.ts|log-entrance\.ts|short-number\.ts|log-host-choice\.ts|log-host-list\.ts)/u
+const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|tree-check-wasm|log-service-runtime\.ts|log-service-handler\.ts|quickjs-sandbox|quickjs-emscripten-core|machine-bridge\.ts|merkle-pages\.ts|log-session-recovery\.ts|protocol-step-journal\.ts|sequence-member\.ts|log-session-(?:closings|ordering|places|presence)\.ts|place-(?:histories|voter)\.ts|agreement\.ts|session-approvals\.ts|log-approver\.ts|approver-port\.ts|log-recovery\.ts|log-entrance\.ts|short-number\.ts|log-peer-(?:mesh|facts)\.ts|log-host-choice\.ts|log-host-list\.ts)/u
 /** What a session loads as it opens, side by side (`LogApplicationSession.open`): it is on no first list, and still comes before the page's first program call. */
 const ON_OPEN = ['packages/materializer/src/reducer-host-local.ts', 'packages/peer-session/src/content.ts', 'packages/peer-session/src/content-mirror.ts', 'packages/peer-session/src/machine-provider.ts']
 

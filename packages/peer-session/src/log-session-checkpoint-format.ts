@@ -62,6 +62,8 @@ export interface LogCheckpointBase {
 }
 /** The one a domain's final fold starts from here, with what the log goes by there, out of its state. The authority's has none. */
 export interface LogBase extends LogCheckpointBase { readonly log: LogRows }
+/** The same as a device's own word. */
+export const unsigned = ({ signedBy: _, ...base }: LogBase): LogBase => base
 
 /** What a signed root says of its domain, and what stands under it. */
 export function baseOf(logId: string, domain: string, { stateRoot, cut }: Pick<LogCheckpointBase, 'stateRoot' | 'cut'>, { log, ...hint }: Pick<LogCheckpointBase, 'before' | 'state' | 'authority' | 'since' | 'signedBy'> & { readonly log: LogRows }): LogBase {

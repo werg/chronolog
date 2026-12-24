@@ -983,6 +983,17 @@ refuses while something is open there (`CHECKPOINT_OWN_WRITES_UNDECIDED`):
 An entry whose body the service dropped shows the time the service indexed it by. A hidden author time
 would show as 0, which a device takes for one behind its base, and it would go on without the entry.
 
+#### A device that comes back after a while
+
+It takes the signed state like a new device where that is cheaper than what it missed: with more than 32 entries under the newest
+checkpoint that it doesn't have (`SIGNED_AHEAD_ENTRIES`), the service answers its opening as it answers a new device's, with what came
+after the state. With fewer it gets the entries.
+
+- What it had shows at once, and until the newer state and all that came after it are here. Then the page goes over in one step.
+- What was written offline shows all the time. What isn't settled yet is settled first, as above. Where that doesn't come to an end the
+  device reads on from where it stood.
+- What it had read stays in its store. The entries in between come when there is time, and check the state ("What a device checks itself").
+
 #### When it takes several signers
 
 A signature under a state is part of a vote, so it reaches every device as votes do, by the service or over links.
@@ -1002,13 +1013,18 @@ device: the state after the last final entry dated through `throughMs`, with eve
 - **Every root that others sign** is compared with the state that this device's own entries give at the same cut, as soon as it has
   them all. That holds with one signer as with a committee, for the authority as for every other domain. It costs a hash where
   the state was kept, and otherwise one fold of the past at a time, never while somebody waits.
-- **A state it started from** on others' signatures is looked at once, in idle time (`checkpoints.checkAfterMs`, 10 s after opening): a
-  session of its own reads the log from the genesis on, starts from no signed state and keeps nothing
-  (`LogSession.checkBases`). If the state comes out as it was signed, it is from then on the device's own word. In a log with more
-  than `checkpoints.checkEntries` entries (5,000) the signatures stand until the device has the entries for another reason. The
-  session of this check only reads: it signs no vote, since a key's votes are one chain.
+- **A state it started from** on others' signatures is checked by reading what lies under it, in idle time (`checkpoints.checkAfterMs`,
+  10 s after opening): a session of its own goes on where this device's own reading stood, from the log's start where there was none
+  (`LogSession.checkBases`). It asks for 256 entries at a time, only while the page waits for nothing, and not where the browser says
+  to save data. What it has read lies in the device's store beside the rest (`own-reading.ts`), so it goes on from there after the
+  app was closed. If the state comes out as it was signed, it is from then on the device's own word, and the device has the log's
+  whole history (`holdsHistory`): one more place that a service which lost the log can get it back from. In a log with more than
+  `checkpoints.checkEntries` entries (5,000) still to be read the signatures stand. This session only reads: it signs no vote,
+  since a key's votes are one chain.
+- **With little room left** (under 256 MB) a device keeps no history for others. It checks the state all the same, a piece at a time,
+  and lets each piece go again. What it kept before goes too. The state, and what it wrote itself, stay.
 - **If another state comes out, those who signed said what the log doesn't hold.** `status.wrongRoots` names the domain, the cut, the
-  root and the signers. A device that had started there folds the log from the start and shows that.
+  root and the signers. A device that had started there goes over to what the entries say.
 - **No verdict** where the service no longer has all of the entries, or this device lacks a key. Then the signatures are all there is.
 
 Nothing on the page waits for any of this. A signer alone can so mislead a new device for as long as it takes to read the

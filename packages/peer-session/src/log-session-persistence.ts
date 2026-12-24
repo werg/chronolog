@@ -44,6 +44,8 @@ export interface LogSessionPersistenceAccess {
   startFromOwn(domain: string, base: LogBase, record: OwnBase, published: LogBase | undefined): void
   /** The published checkpoint `domain` starts from, whatever own base lies on it. */
   publishedBase(domain: string): LogBase | undefined
+  /** The domains whose own reading goes on behind what they show, and how many entries it had then. */
+  readonly setAside: Map<string, number>
   ownBaseHolds(domain: string): Promise<boolean>
   /** `LogSession.holdEarlier`. */
   holdEarlier(domain: string): Promise<void>
@@ -144,6 +146,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
   session.addedToRestored(loaded.addedToRestored)
+  for (const [d, entries] of loaded.setAside) session.setAside.set(d, entries)
   // What was read at another host says nothing of this one
   for (const [d, c] of loaded.serviceCursors) if (c.host === session.otherHost) { session.serviceCursors.set(d, c.entries); session.voteCursors.set(d, c.votes) } else session.readElsewhere()
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose

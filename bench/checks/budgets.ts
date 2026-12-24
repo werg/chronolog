@@ -101,6 +101,9 @@ export const BUDGET = {
     coldJoin: { reducesPerTailFact: 1, verifies: 21, requests: 6 },
     coldRead: { readMs: 3_000, requests: 8.5 },
     warmOpen: { reduces: 0, verifies: 0, requests: 0, reopenMs: 2_000 },
+    // A device that comes back after 26 and after 64 entries, and six more behind a new checkpoint (2026-12-24)
+    backFew: { reduces: 32, verifies: 46, requests: 4.75, ms: 3_000 },
+    backMany: { reduces: 6, verifies: 13.5, requests: 4.75, ms: 3_000 },
   } as Record<string, Record<string, number>>,
   /**
    * Code a page starts with, gzip bytes (`page-size.check.ts`), and with what its worker loads until a

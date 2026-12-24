@@ -20,7 +20,7 @@ import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { LogSignals, logSignalDomain, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
-import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
+import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits, EntryRequest } from '@chronolog/kernel'
@@ -686,9 +686,9 @@ export interface LogPeersApi {
   /**
    * Attach an already-opened direct peer connection (e.g. from serverless `createManualPeerOffer` /
    * `acceptManualPeerOffer`) to the session's peer mesh so facts, content, presence and live signals
-   * flow over it immediately. Lazily initializes the mesh if `peers` was not passed at open time.
+   * flow over it immediately. A session opened without `peers` has them from then on. Resolves to what takes it off again.
    */
-  attach(connection: LogPeerLinkConnection, options?: { readonly signal?: AbortSignal }): () => Promise<void>
+  attach(connection: LogPeerLinkConnection, options?: { readonly signal?: AbortSignal }): Promise<() => Promise<void>>
   /** Resolves once every link's fact exchange is idle. */
   settled(): Promise<void>
   /** Dials this device started, dials it made in answer to a peer's hello, and dials that failed. */
@@ -715,7 +715,6 @@ export interface LogNetworkApi {
 }
 
 export type { LogPeerInfo, LogPeerLinkConnection, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
-export { wantedNeighbours, DEFAULT_MAX_NEIGHBOURS } from './log-peer-mesh.js'
 
 /**
  * The signal stream is a session's only channel to the relay. When it drops, or will not open, the
@@ -1429,6 +1428,7 @@ export class LogApplicationSession {
     lazy: { readonly ApplicationContent: typeof ApplicationContent; readonly casMirrorContentSource: typeof casMirrorContentSourceFn },
   ) {
     this.session = session
+    session.checkEntries = options.checkpoints?.checkEntries ?? CHECK_ENTRIES
     this.#attests = attests
     const { ApplicationContent: Content, casMirrorContentSource } = lazy
     const defaultGroup = (): string | undefined => {
@@ -1671,6 +1671,8 @@ export class LogApplicationSession {
     // not scan it): a read that faults on one node then reads its neighbours ahead from the store
     // too, so a query over a large state restarts per batch of nodes, not per node
     if (options.cas === undefined) cas.markPartial()
+    // Beside those that follow, and nothing waits for it (`#meshed`)
+    if (options.peers !== undefined) import('./log-peer-mesh.js').catch(() => undefined)
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store.
     // bench/checks/page-size.check.ts counts these (`ON_OPEN`)
     const [, , { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
@@ -1770,13 +1772,18 @@ export class LogApplicationSession {
       app.#changeWatch = true
       app.#startSignalLoop()
     }
-    if (options.peers !== undefined) app.#startMesh(options.peers)
+    if (options.peers !== undefined) app.#withPeers(options.peers)
     return app
   }
 
   // ── The peer mesh (`peers` option) ──
 
+  /** Of a session with peers: null without them. */
+  #peersOptions: LogPeersOptions | null = null
+  /** It comes in a file of its own, for which nothing waits as the session opens. */
   #mesh: LogPeerMesh | null = null
+  #meshComing: Promise<LogPeerMesh> | null = null
+  readonly #peerListeners = new Set<(peers: readonly LogPeerInfo[]) => void>()
   #peersApi: LogPeersApi | null = null
   #ice: LogPeersIce | undefined
 
@@ -1789,10 +1796,22 @@ export class LogApplicationSession {
     return configuration
   }
 
-  #startMesh(options: LogPeersOptions): void {
-    const app = this
+  #withPeers(options: LogPeersOptions): void {
+    this.#peersOptions = options
     this.#ice = options.ice
-    this.#mesh = new LogPeerMesh({
+    // Asked for again whenever the authority changes, if it didn't come
+    this.#meshed().catch(() => undefined)
+  }
+
+  #meshed(): Promise<LogPeerMesh> {
+    const options = this.#peersOptions
+    if (options === null) return Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' }))
+    return this.#meshComing ??= import('./log-peer-mesh.js').then(({ LogPeerMesh: Mesh }) => this.#startMesh(Mesh, options)).catch((error: unknown) => { this.#meshComing = null; throw error })
+  }
+
+  #startMesh(Mesh: typeof LogPeerMesh, options: LogPeersOptions): LogPeerMesh {
+    if (this.#closed) throw Object.assign(new Error('LOG_PEERS_CLOSED'), { code: 'LOG_PEERS_CLOSED' })
+    const app = this, mesh = this.#mesh = new Mesh({
       id: this.id,
       session: this.session,
       signals: this.#signalsEngine,
@@ -1822,12 +1841,16 @@ export class LogApplicationSession {
     }, options)
     // `status.links` follows the links
     let links = 0
-    this.#mesh.onChange(peers => {
+    mesh.onChange(peers => {
+      for (const listener of this.#peerListeners) {
+        try { listener(peers) } catch { /* A listener's failure is its own */ }
+      }
       if (peers.length === links || this.#closed) return
       links = peers.length
       this.#emitStatus()
     })
-    if (this.#paused) void this.#mesh.pause()
+    if (this.#paused) void mesh.pause()
+    return mesh
   }
 
   /**
@@ -1839,19 +1862,19 @@ export class LogApplicationSession {
     if (this.#peersApi !== null) return this.#peersApi
     const app = this
     return this.#peersApi = {
-      get enabled() { return app.#mesh !== null },
+      get enabled() { return app.#peersOptions !== null },
       list: () => app.#mesh?.list() ?? [],
-      onChange: listener => app.#mesh?.onChange(listener) ?? (() => undefined),
+      onChange: listener => { app.#peerListeners.add(listener); return () => { app.#peerListeners.delete(listener) } },
       connection: (peer, session) => app.#mesh?.connection(principalOf(peer), session),
-      connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(principalOf(peer), options),
-      attach: (connection, options) => {
-        if (app.#mesh === null) app.#startMesh({})
-        return app.#mesh!.attach(connection, options)
+      connect: async (peer, options) => (await app.#meshed()).connect(principalOf(peer), options),
+      attach: async (connection, options) => {
+        if (app.#peersOptions === null) app.#withPeers({})
+        return (await app.#meshed()).attach(connection, options)
       },
-      settled: () => app.#mesh?.settled() ?? Promise.resolve(),
+      settled: async () => { if (app.#peersOptions !== null) await (await app.#meshed()).settled() },
       diagnostics: () => app.#mesh?.diagnostics() ?? { dials: 0, answered: 0, failed: 0 },
       setIce: ice => {
-        if (app.#mesh === null) throw Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })
+        if (app.#peersOptions === null) throw Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })
         app.#ice = ice
       },
     }
@@ -4521,8 +4544,8 @@ export class LogApplicationSession {
   }
 
   /** Install checkpoint candidates (`LogSession.installCheckpoints`) and note what came of each domain. */
-  async #installCheckpointCandidates(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], rebase?: ReadonlySet<string>) {
-    const res = await this.session.installCheckpoints(candidates, rebase !== undefined ? { rebase } : undefined)
+  async #installCheckpointCandidates(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], over?: { readonly rebase: ReadonlySet<string>; readonly response: BootResponse }) {
+    const res = await this.session.installCheckpoints(candidates, over)
     for (const r of res.refused) { this.checkpointNotes.set(r.domain, r.reason); perfCount(`session.checkpoint.refused:${r.reason.split(':')[0]}`) }
     perfCount('session.checkpoint.installed', res.installed.length)
     for (const d of res.installed) {
@@ -5440,7 +5463,8 @@ export class LogApplicationSession {
     if (authority !== this.#authoritySeen) {
       this.#authoritySeen = authority
       this.#signalEngine?.authorityChanged()
-      this.#mesh?.refresh()
+      if (this.#mesh !== null) this.#mesh.refresh()
+      else if (this.#peersOptions !== null) this.#meshed().catch(() => undefined)
     }
   }
 
@@ -6044,13 +6068,21 @@ export class LogApplicationSession {
   }
 
   #checkTimer: ReturnType<typeof setTimeout> | null = null
+  /** Whether it was looked once whether the device has room for the history (`LogSession.makeRoom`). */
+  #roomMade = false
 
   /** Check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
   #checkSoon(): void {
-    const { checkAfterMs = CHECK_AFTER_MS, checkEntries = CHECK_ENTRIES } = this.#openOptions.checkpoints ?? {}, entries = this.session.entriesUnchecked()
-    if (this.#checkTimer !== null || this.#closed || entries === 0 || entries > checkEntries) return
+    const { checkAfterMs = CHECK_AFTER_MS } = this.#openOptions.checkpoints ?? {}
+    if (this.#checkTimer !== null || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0)) return
+    const check = async (): Promise<void> => {
+      if (this.#closed) return
+      this.#roomMade = true
+      await this.session.makeRoom()
+      if (this.session.online) await this.session.checkBases()
+    }
     this.#checkTimer = setTimeout(() => {
-      void (this.#closed || !this.session.online ? Promise.resolve() : this.session.checkBases()).catch(() => undefined).finally(() => { this.#checkTimer = null; if (!this.#closed) this.#emitStatus() })
+      void check().catch(() => undefined).finally(() => { this.#checkTimer = null; if (!this.#closed) this.#emitStatus() })
     }, checkAfterMs)
     ;(this.#checkTimer as { unref?: () => void }).unref?.()
   }
@@ -6238,6 +6270,9 @@ export class LogApplicationSession {
     void this.#showPictures(response)
     const reads = Object.entries(response.bestCheckpoints).some(([domain, cp]) => cp !== null && cp.bundle !== undefined &&
       this.session.heldForCheckpoint(domain) && this.session.checkpointBaseOf(domain) === undefined)
+    // What it shows stays until all of the newer state is here, and then goes over to it at once
+    const ahead = new Set(this.session.signedAhead(response).filter(domain => this.#readable(domain)))
+    if (ahead.size > 0) await this.#startFromCheckpointsNow(response, ahead)
     if (!reads) return this.#startFromCheckpoints(response)
     // One read at a time: a held domain it leaves readable is due again once it ends
     if (this.#checkpointRun !== null) return { installing: this.#checkpointRun }
@@ -6381,7 +6416,7 @@ export class LogApplicationSession {
       if (rebase === undefined || domain === AUTHORITY_DOMAIN || await this.session.settleOwnWrites(domain, throughMs)) candidates.push(result)
     }
     if (candidates.length === 0) return
-    await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase))
+    await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase === undefined ? undefined : { rebase, response }))
   }
 
   /**
@@ -7043,7 +7078,7 @@ export class LogApplicationSession {
     const app = this
     return this.#signalsApi = {
       available: true,
-      get delivery() { return app.#mesh === null ? 'relay' : 'peers' },
+      get delivery() { return app.#peersOptions === null ? 'relay' : 'peers' },
       get session() { return app.#signalsEngine.session },
       get canSend() { return app.#signalsEngine.canSend },
       send: (topic, payload, options = {}) => app.#signalsEngine.send(topic, payload, options),

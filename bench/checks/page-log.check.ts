@@ -11,6 +11,9 @@
  *    service requests;
  *  - warm open: reopens the store it holds now, the log unchanged: no reducer call and no fact
  *    verification (its own fold is kept across reopen), timed to its first answer.
+ *  - coming back: the page goes on without that device, and gets a new checkpoint. Up to `SIGNED_AHEAD_ENTRIES` missed
+ *    entries it reads them; with more it takes the checkpoint like a new device, and what it missed later, in idle time.
+ *    `BENCH_BACK=16,32,… BENCH_DELAY_MS=100` measures other sizes with a slow way to the service, without limits.
  * The cold join runs at two sizes of `before`; the warm open after the cold join of the larger.
  *
  * Counters gate (`BUDGET.pageLog`); the two wall times gate only as order-of-magnitude ceilings.
@@ -22,6 +25,7 @@ import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { describe, expect, it } from 'vitest'
 import { notaryPolicy } from '../../packages/peer-session/src/log-anchors.js'
+import { SIGNED_AHEAD_ENTRIES } from '../../packages/peer-session/src/log-session-wire-limits.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '../../packages/peer-session/src/log-session.js'
 import { meteredHost, newMeter, pushHub, meterTotals } from './page-harness.js'
@@ -30,7 +34,8 @@ import { BUDGET } from './budgets.js'
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
 const SIZES = (process.env.BENCH_PAGE_LOG_SIZES ?? '24,48').split(',').map(Number)
 const TAIL = Number(process.env.BENCH_PAGE_LOG_TAIL ?? 6)
-const SLACK = 1_000
+const SLACK = 1_000, DELAY_MS = Number(process.env.BENCH_DELAY_MS ?? 0)
+const BACK = process.env.BENCH_BACK?.split(',').map(Number)
 
 interface Measured {
   readonly reduces: number
@@ -68,12 +73,18 @@ async function makePage(before: number) {
     await service.vote()
     await app.sync(); await app.sync()
   }
-  for (let i = 0; i < before; i++) await app.write('counter', 'inc', { i })
-  await settle()
-  expect((await app.publishCheckpoint('app')).length).toBe(1)
-  for (let i = 0; i < TAIL; i++) await app.write('counter', 'inc', { i: before + i })
-  await settle()
-  expect(app.session.unfinalFacts('app')).toBe(0)
+  let written = 0
+  /** `facts` more, a checkpoint of them, and `TAIL` more. */
+  const goOn = async (facts: number) => {
+    for (let i = 0; i < facts; i++) await app.write('counter', 'inc', { i: written++ })
+    await settle()
+    clock.offsetMs++
+    expect((await app.publishCheckpoint('app')).length).toBe(1)
+    for (let i = 0; i < TAIL; i++) await app.write('counter', 'inc', { i: written++ })
+    await settle()
+    expect(app.session.unfinalFacts('app')).toBe(0)
+  }
+  await goOn(before)
   const watchers = pushHub(service)
   /** Open the reader's device on `store` and sync until it shows every fact; counters of that open. */
   const open = async (store: MemoryBytesStore): Promise<{ readonly app: LogApplicationSession; readonly measured: Measured }> => {
@@ -82,17 +93,24 @@ async function makePage(before: number) {
     clearMLDSA65Memo()
     const c0 = perfCounters()
     const t0 = performance.now()
-    const device = await LogApplicationSession.open({ genesis, identity: reader, host: meteredHost(service, watchers, meter), store, syncIntervalMs: 0, now })
-    if ((await device.query<{ n: number }>('counter', null).catch(() => null))?.n !== before + TAIL) await device.caughtUp()
+    const device = await LogApplicationSession.open({ genesis, identity: reader, host: delayed(meteredHost(service, watchers, meter)), store, syncIntervalMs: 0, now })
+    if ((await device.query<{ n: number }>('counter', null).catch(() => null))?.n !== written) await device.caughtUp()
     const ms = performance.now() - t0
-    expect((await device.query<{ n: number }>('counter', null)).n).toBe(before + TAIL)
+    expect((await device.query<{ n: number }>('counter', null)).n).toBe(written)
     const c1 = perfCounters()
     const d = (k: string) => (c1[k] ?? 0) - (c0[k] ?? 0)
     const t = meterTotals([meter])
     return { app: device, measured: { reduces: d('vm.reduce'), verifies: d('mldsa65.verify'), requests: t.requests, ms: Math.round(ms), byMethod: t.byMethod } }
   }
-  return { open, close: () => app.close() }
+  return { open, goOn, close: () => app.close() }
 }
+
+/** `host` behind a way that takes `DELAY_MS` there and back. */
+const delayed = <T extends object>(host: T): T => DELAY_MS === 0 ? host : new Proxy(host, { get: (target, name) => {
+  const value = Reflect.get(target, name, target) as unknown
+  return typeof value !== 'function' || name === 'watchSignals' ? value
+    : async (...args: unknown[]) => { await new Promise(resolve => { setTimeout(resolve, DELAY_MS) }); return (value as (...args: unknown[]) => unknown).apply(target, args) }
+} })
 
 function gate(name: string, measured: Readonly<Record<string, unknown>>, budget: Readonly<Record<string, number>>): void {
   console.log(`PAGE_LOG ${name} ${JSON.stringify(measured)}`)
@@ -130,4 +148,20 @@ describe('page-log opens: cold join from the checkpoint, warm open with nothing 
     expect(new Set(joins.map(j => j.reduces)).size, JSON.stringify(joins)).toBe(1)
     expect(new Set(joins.map(j => j.verifies)).size, JSON.stringify(joins)).toBe(1)
   })
+
+  it('a device that comes back pays for what it missed up to a point, and from there on for the newest state alone', async () => {
+    const [few, many] = [SIGNED_AHEAD_ENTRIES - TAIL, 2 * SIGNED_AHEAD_ENTRIES]
+    for (const missed of BACK ?? [few, many]) {
+      const page = await makePage(24)
+      try {
+        const store = new MemoryBytesStore()
+        await (await page.open(store)).app.close()
+        await page.goOn(missed)
+        const { app, measured } = await page.open(store)
+        await app.close()
+        if (BACK !== undefined) console.log(`PAGE_LOG back@${missed} ${JSON.stringify(measured)}`)
+        else gate(`back@${missed}`, { ...measured }, missed === few ? BUDGET.pageLog.backFew! : BUDGET.pageLog.backMany!)
+      } finally { await page.close() }
+    }
+  }, 600_000)
 })
