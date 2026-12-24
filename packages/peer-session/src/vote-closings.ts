@@ -13,6 +13,7 @@ import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-eng
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { CommitteeClock } from './clock.js'
 import { segmentWeight, type Stretch } from './log-anchors.js'
+import { VOTE_AGAIN_MS } from './own-votes.js'
 import { agreedBy, VoteAgreements, type AgreeingVote } from './vote-agreements.js'
 import type { VoteBook } from './vote-book.js'
 import { closingBy, digestOf, judgeClosing, proposeClosing, type Closing, type ClosingQuestion } from './vote-closing.js'
@@ -187,6 +188,8 @@ export class ClosingVoter {
   /** How many votes of others the driver was given on its question. */
   #given = 0
   #lookedMs = Number.NEGATIVE_INFINITY
+  /** When to try again after a word that this key couldn't give: its clock was behind its last vote, say. */
+  #againMs = Number.NEGATIVE_INFINITY
   /** What the votes left open though enough voters closed past it, and since when this device sees that. */
   #left: { readonly next: number; readonly sinceMs: number } | null = null
   #looking: Promise<void> = Promise.resolve()
@@ -208,8 +211,8 @@ export class ClosingVoter {
 
   /** When this device would ask for a closing if nothing else comes, or null. */
   dueAt(): number | null {
-    const held = this.#host.held(), turn = held === null ? null : this.#turn(held)
-    return turn === null || !Number.isFinite(turn.dueMs) || this.#driver?.question != null || turn.dueMs <= this.#lookedMs ? null : turn.dueMs
+    const held = this.#host.held(), turn = held === null ? null : this.#turn(held), due = Math.max(turn?.dueMs ?? 0, this.#againMs)
+    return turn === null || !Number.isFinite(turn.dueMs) || this.#driver?.question != null || due <= this.#lookedMs ? null : due
   }
 
   /**
@@ -274,7 +277,7 @@ export class ClosingVoter {
         judge: (_, proposal) => { const question = now(); return question === null ? 'wait' : judgeClosing(question, proposal).verdict },
         vote: async agreements => {
           const id = await this.#host.vote(agreements)
-          if (id === null) { this.#leave(); throw new Error('CLOSING_LEFT: this key votes no more, or not now') }
+          if (id === null) { this.#leave(); this.#againMs = this.#host.clock.now() + VOTE_AGAIN_MS; throw new Error('CLOSING_LEFT: this key votes no more, or not now') }
           this.#host.given()
           return [{ id: hexToBytes(id), by: hexToBytes(self), agreements }]
         },
@@ -287,6 +290,11 @@ export class ClosingVoter {
     })
   }
 
+
+  /** Resolves when everything known so far is dealt with. */
+  async settled(): Promise<void> {
+    for (let last = null as Promise<void> | null; last !== this.#looking;) { last = this.#looking; await last; await this.#driver?.votes.settled() }
+  }
 
   /** What keeps this device from taking part, or null. */
   get error(): string | null { const d = this.#driver; return d === null ? null : d.votes.error ?? (d.question === null ? null : d.votes.status(d.question)?.error ?? null) }

@@ -1,5 +1,5 @@
 /**
- * What a domain keeps of the requests that count once and of the rows of other logs that can be taken once (docs/ENTRY_FORMAT.md §3, docs/SHOWN.md §4): a mark for each,
+ * What a domain keeps of the requests that count once and of the rows of other logs that can be taken once (docs/ENTRY_FORMAT.md §3, docs/SHOWN.md §2): a mark for each,
  * with the id of the entry that counts. There may be very many, so a state that was opened names only the maps they stand in, and a mark is looked up when an
  * entry asks for it.
  *

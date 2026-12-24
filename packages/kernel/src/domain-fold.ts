@@ -455,6 +455,8 @@ export interface DomainFoldContext {
    * guest's. Absent for a device that joined without one and for anyone's write.
    */
   readonly account?: string
+  /** Where some of what the topic holds changes only with an approval: whether this entry has one that counts (`AuthorityOracle.approved`). Absent elsewhere. */
+  readonly approved?: boolean
   readTopic(topic: string): unknown
   /**
    * For a host to call before work that costs more than running the command again (a derivation):
@@ -533,6 +535,11 @@ export interface AuthorityOracle {
    * `undefined`: neither, and always for a joined device.
    */
   guest?(entry: LogEntry, topic: string, position: number, timeMs: number): GuestStanding | undefined
+  /**
+   * Whether an approver of the log was asked about just what `entry` says, by the page that may ask (docs/APPROVALS.md).
+   * Undefined where nothing of `topic` needs that.
+   */
+  approved?(entry: LogEntry, topic: string, position: number): boolean | undefined
   /** The account the author signed in as with the entry itself, as guests do; null: none, or it doesn't hold. */
   signedIn?(entry: LogEntry, timeMs: number): string | null
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
@@ -1859,7 +1866,8 @@ export class DomainFoldEngine {
           for (const [i, { relation, value }] of writing.says.entries()) {
             if (relation !== 'source') continue
             const said = this.#shown.source(value), topic = SOURCE_TOPICS + (said?.name ?? '')
-            const refused = said === null ? 'SOURCE_RULE_INVALID' : row.authority.can(authorHex, 'bind', topic, row.authorityPosition) ? null : `UNAUTHORIZED_SOURCE:${said.name}`
+            const refused = said === null ? 'SOURCE_RULE_INVALID' : !row.authority.can(authorHex, 'bind', topic, row.authorityPosition) ? `UNAUTHORIZED_SOURCE:${said.name}`
+              : row.authority.approved?.(writing, topic, row.authorityPosition) === false ? `APPROVAL_REQUIRED:${topic}` : null
             if (refused !== null) { refuseShown(i, topic, refused); return }
             note(topic)
             keepRecord(said!.name, said!.record)
@@ -1938,6 +1946,7 @@ export class DomainFoldEngine {
           const guest = joins !== undefined ? undefined : standing
           const writer = joins !== undefined || (guest === undefined && row.authority.can(authorHex, 'write', topic, row.authorityPosition))
           const account = standing !== undefined ? (standing.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
+          const approved = row.authority.approved?.(writing, topic, row.authorityPosition)
           if (!writer && guest === undefined) {
             stagedOutcomes.push({
               factId,
@@ -2031,6 +2040,7 @@ export class DomainFoldEngine {
               row.authority.can(pHex ?? authorHex, action, resource, row.authorityPosition),
             ...(guest !== undefined ? { guest } : {}),
             ...(account !== undefined ? { account } : {}),
+            ...(approved !== undefined ? { approved } : {}),
             readTopic: targetTopic => {
               note(targetTopic)
               if (this.hasTopic(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
@@ -2088,6 +2098,7 @@ export class DomainFoldEngine {
               const applyInput = { command: APPLY, arguments: { commands } }
               applyUpdates.push({ topic: target, command: APPLY, input: applyInput })
               const targetAccount = targetStanding !== undefined ? (targetStanding.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
+              const targetApproved = row.authority.approved?.(writing, target, row.authorityPosition)
               const applyCtx: DomainFoldContext = {
                 authorHex: ctx.authorHex,
                 factId: ctx.factId,
@@ -2116,6 +2127,7 @@ export class DomainFoldEngine {
                 can: (action, resource, pHex) => ctx.can(action, resource, pHex),
                 ...(targetGuest !== undefined ? { guest: targetGuest } : {}),
                 ...(targetAccount !== undefined ? { account: targetAccount } : {}),
+                ...(targetApproved !== undefined ? { approved: targetApproved } : {}),
                 readTopic: topic => ctx.readTopic(topic),
                 beforeWork,
               }

@@ -88,7 +88,7 @@ topic's live state is kept all the same, since a binding change never re-seeds a
 that `account/*` made go over together, at the same place in the domain's order.
 
 A binding can also follow a release line (`follows`): then nobody has to submit anything for an upgrade, and a release may
-convert the state ([SHOWN](SHOWN.md) §9).
+convert the state ([SHOWN](SHOWN.md) §3).
 
 A `bind` fact only creates a topic: the log accepts the same binding again as a no-op and refuses
 a different one (`AUTHORITY_BIND_EXISTS`). `bindTopic` on a topic that is already bound therefore

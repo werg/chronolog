@@ -6,53 +6,18 @@ know of a release. Builds on [one authority model](AUTHORITY_MODEL.md), [what on
 
 ## Protected Git merges in the source topic
 
-A repository is one topic bound to the `sourceRepo` export of
-`chronolog/source`. Bind the same program to other topics to give them
-independent commits, refs and approval policies. The release channel's own
-source repository is the topic named `source`. Keep the private administration
-interface on a separate log from publicly readable release evidence.
+A repository is one topic bound to the `sourceRepo` export of `chronolog/source`. Bind the same program to other topics to give them independent commits and refs. The release channel's own
+source repository is the topic named `source`. Keep the private administration interface on a separate log from publicly readable release evidence.
+The log says which of them are guarded ([approvals](APPROVALS.md)): `setApproval({ origin, on: ['topic:source'] })`.
 
-An administrator submits `{ action: 'protectMain', mode: 'dual', server, recovery }`
-before accepting writes. `server` and `recovery` are whole ML-DSA-65 public keys in
-lowercase hex, since each signs a message that the program checks. Everybody else is named
-by the id of their key. Dual control pins the enrolling device as the author. Server
-mode (`mode: 'server'`) allows any otherwise authorized writer to present a
-service approval. Without enrollment the ordinary branch policy applies.
-Enrollment requires a distinct offline ML-DSA-65 recovery public key and fixes the mode.
-A current administrator on the replacement device queries
-`{ kind: 'recoveryReview', topic, owner, server, recovery }` with the id of their own
-key as `owner` and a fresh offline key. Independently check the log, topic, revision
-and the ids of the keys. The current offline signer signs the UTF-8 message
-`chronolog/source/recover/v1:` followed by the lowercase SHA-256 of the canonical
-review body. Submit only `{ action: 'recoverMain', server, recovery, signature }`
-from the reviewed device. This replaces the policy keys, consumes the revision
-and invalidates prior receipts. It neither admits a new administrator nor
-restores encrypted data. Keep a second enrolled administrator available. Separately
-seal the topic's `bind` authority to prevent program replacement. A seal is
-permanent. Preserve the keys and test recovery before choosing it.
+1. Push a candidate to a different branch. Resolve conflicts in Git and push the revised proposal there. Branches other than the default one take no approval.
+2. Ask for the merge, a push of a commit that is there already:
+   `{ action: 'push', ref: 'refs/heads/main', newSha, expectedOldSha, expectedRevision, cas: true }`. `expectedRevision` is the ref's `opId` (null: the branch is new). A move away and back changes it, even when the commit is the same again.
+3. The approval window reads both commits, shows every file that differs, and signs the entry with the approver's passkey.
+4. Each replica checks that signature and compares both refs. Without an approval a push to the default branch, its deletion and another default branch are refused (`source:approval_required`).
 
-1. Push a fast-forward candidate to a different branch. Resolve conflicts in
-   Git and push the revised proposal there.
-2. Query `{ kind: 'mergeReview', from: 'refs/heads/review', topic, author }`
-   using the actual repository topic and the id of the submitting device's key. Review the
-   returned commits and tree. The message commits to the log, topic, policy
-   revision, author, both ref revisions and content. A move away and back
-   invalidates the review even when the commit hash matches.
-3. The service authenticates confirmation of that exact message. It signs
-   the UTF-8 bytes of `message + ':' + issued` with its pinned ML-DSA-65 key.
-   The integer issuance time is in milliseconds. Each replica checks a
-   five-minute interval against the operation's effective time. This bounds
-   logical time. The service separately enforces a real-time challenge timeout.
-4. Submit a single update to the topic with
-   `{ action: 'mergeMain', ref: 'refs/heads/main', from, message, issued, signature }`.
-   The signature is lowercase hex. The reducer reconstructs the message and
-   checks both refs before persisting the fast-forward. Direct pushes,
-   deletion and default branch changes are refused while protected.
-
-Replicas trust the service to verify the second factor. A merge authorizes
-the source change only. Page publication, authority changes, build attestations
-and release promotion have separate policies. An agent should wait for the
-settled outcome before initiating dependent work.
+Whoever holds a device can't put another program under a guarded topic either. A release line that the log follows still brings its releases. An approval of a merge says nothing about publication: guard the page's branch too
+(`branch:main`), and ask for both in one window.
 
 ## Hosted package releases
 
@@ -88,7 +53,7 @@ const shown = await releases.show('release', ['pkgRef', 'revoked', 'seq', 'versi
 The reader believes the signers of the release log's states, and nobody who hands the
 row on ([SHOWN](SHOWN.md)). Its genesis says who they are and how many it takes.
 
-A page whose bindings follow the line puts new releases in by itself ([SHOWN](SHOWN.md) §9). For that a release says all that a binding takes from it: `pkgRef`,
+A page whose bindings follow the line puts new releases in by itself ([SHOWN](SHOWN.md) §3). For that a release says all that a binding takes from it: `pkgRef`,
 `exportName`, `imports`, the `builtins` and the interpreter it needs, and how it goes on from the state that is there. The program makes `code` of it, the
 hash that the page compares. `yank` takes a `reason`, which the pages that run the release show their people.
 
@@ -161,7 +126,7 @@ settled fact, so the three never disagree.
   merges line by line. A clean merge that passes its tests becomes a preview release. Anything else names the places in conflict.
 - **Converting the state:** a release that needs another form of the state names a `migrationProgram`: a QuickJS module whose default object has
   `derive`, or a `wasi-proc-v3` command. It gets `{ state, fromSchemaVersion, toSchemaVersion, topicConfig }` and answers `{ passed: true, state }`.
-  A test program (`testPkgRef`) can check the new state first. What happens with it stands in [SHOWN](SHOWN.md) §9.
+  A test program (`testPkgRef`) can check the new state first. What happens with it stands in [SHOWN](SHOWN.md) §3.
 
 ## Programs outside a log
 

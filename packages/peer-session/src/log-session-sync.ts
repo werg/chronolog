@@ -63,8 +63,10 @@ export interface LogSessionSyncAccess {
   prepareInlineDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<
     | { readonly kind: 'none' }
     | { readonly kind: 'separate' }
-    | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }
+    | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }
   >
+  /** Sends what the claims of these entries name, which the service has by now. Nothing waits for it, and what fails is let go. */
+  publishResults(domain: string, entries: readonly LogEntry[]): void
   noteHostHolds(hashes: readonly string[]): void
   clearHostHolds(): void
   obtainGroupKey(group: string, epoch: string): Promise<Uint8Array | null>
@@ -147,11 +149,12 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           if (chunk.length === 0) { if (agedMeanwhile) break; continue }
           const said = chunk.map(item => item.entry), submitItems = given(session, chunk)
           const prepared = await session.prepareInlineDeclaredContent(domain, said)
-          let results: readonly SubmitEntryResult[]
+          let results: readonly SubmitEntryResult[], whole = false
           if (prepared.kind === 'inline') {
             try {
               results = await session.submitEntries(domain, submitItems, prepared.request)
               session.noteHostHolds(prepared.hashes)
+              whole = prepared.results
             } catch (err) {
               // If inline content fails (e.g. clock skew on put_content), it goes by itself, root by root
               if ((err as { status?: unknown } | null)?.status === 429) throw err
@@ -163,6 +166,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             if (prepared.kind === 'separate') await session.publishDeclaredContent(domain, said)
             results = await session.submitEntries(domain, submitItems)
           }
+          if (!whole) session.publishResults(domain, results.flatMap((res, i) => res.ok ? [said[i]!] : []))
           // Items the service wants under a newer epoch: open that key once, seal the same
           // entries for it and send them again as one batch
           const rewrap = new Map<string, PendingOutboxItem[]>()
@@ -194,6 +198,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             }
             await session.sealForNow(list)
             const again = given(session, list), retried = await session.submitEntries(domain, again)
+            session.publishResults(domain, retried.flatMap((res, i) => res.ok ? [list[i]!.entry] : []))
             for (const [i, res] of retried.entries()) {
               const item = list[i]!
               if (res.ok) {

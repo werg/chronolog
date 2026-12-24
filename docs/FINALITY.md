@@ -822,8 +822,9 @@ A service that votes gives at most one vote per domain and `intervalMs`, only wh
 fact, and more only where somebody waits ([asking for it](#asking-for-it)). One vote lists and closes. The authority domain is closed past the writes of all others, so it gets as many
 votes as the busiest of them. A domain without writes of its own gets none.
 Entries that come too late cost no vote on their domain, however many there are.
-A host with its own alarm (`autoVote: false`) runs `vote(logId)` after a write and an `askClosing`, and again at
-`await nextVoteAt(logId)`. That time is stored, so a service with timers of its own goes on where
+However many writes come within `quietMs`, the service looks once what it owes for them, when that is due.
+A host with its own alarm (`autoVote: false`) runs `vote(logId)` at
+`await nextVoteAt(logId)`, which a write or an `askClosing` can bring forward. That time is stored, so a service with timers of its own goes on where
 an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
 
 ## The authority domain
@@ -1091,7 +1092,7 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | Tendriller key delivery | `server/src/log-service.ts` | Local | Authority finality: a new final cut triggers it |
 | Checkpoints | `log-service-runtime.ts` | Fold-relevant | The final cut `F`. When to publish stays local |
 | Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Local | Behind a checkpoint at a final cut. The age floor stays local |
-| Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Fold | The exporter's signed cut at `F` |
+| How old the word of another log may be (`age`, `old` of a source) | `state-tree/src/shown.ts`, `authority-sources.ts` | Fold | The entry's author time, against the times under that log's signed root |
 | Request freshness, signal nonces | `log-service-runtime.ts` | Local | The service's clock (it guards its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Local | The service's clock (it guards its storage) |
 | Guest limits of a domain | `allowance.ts`, `domain-fold.ts` | Fold | Fixed windows of the time that counts in the domain, in its order ([guest limits](#guest-limits)) |

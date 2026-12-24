@@ -16,8 +16,8 @@ export const pureExternals = [
 ];
 
 // `./live-view` is for pages that show a session of their own and need nothing else of `./browser`,
-// `./passkey` for any page, also one without a log.
-const browserThreadNames = new Set(['browser', 'live-view', 'passkey']);
+// `./passkey` for any page, also one without a log, `./approval` for one that asks its owner, and `./approval-window` is the window they see.
+const browserThreadNames = new Set(['browser', 'live-view', 'passkey', 'approval', 'approval-window']);
 
 /** `./browser` takes the live view from `./live-view`'s file: a page that uses both holds it once. */
 export const LIVE_VIEW = './live-view.mjs';
@@ -43,7 +43,7 @@ export function portableEntries(root) {
 }
 
 /**
- * Bundles them in memory. Browser main-thread entries (`./browser`, `./live-view`, `./passkey`) are each one file, so
+ * Bundles them in memory. Browser main-thread entries (`browserThreadNames`) are each one file, so
  * browser main threads never inherit shared chunks from worker/Node entries (`index`, `kernel`,
  * `worker`) that run in a separate realm and would otherwise defeat tree-shaking.
  * @param {string} root

@@ -1786,7 +1786,7 @@ function buildQuantumWasiHost(init: {
   /** The process's `/tmp` now, for its checkpoint. */
   readonly tmp: () => ProcTmp
   readonly flushOpenFiles: () => void
-  readonly flushChronologWrites: (blobs: StagedContent[]) => Promise<void>
+  readonly flushChronologWrites: (blobs: StagedContent[]) => void
   /** The drive writes of this step, with the blobs they name that the answer stores. */
   readonly stagedCommands: (source: readonly StagedContent[]) => StagedStep
   readonly streams: { readonly stdout: StepStream; readonly stderr: StepStream }
@@ -2111,7 +2111,7 @@ function buildQuantumWasiHost(init: {
   const askTopic = (topic: string, query: JsonValue): TopicAnswer => {
     if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
     if (writes[topic] !== undefined) return { error: 'vm:read_after_write' }
-    // The sealed content of a private domain is for `/src` to read and write (`RunContent`)
+    // The sealed content of a private domain is for `/src` to read (`RunContent`)
     if (topic === '$content' && content !== undefined) return { error: 'content:unavailable' }
     const key = topicQueryKey(topic, query)
     queries.ask(key)
@@ -3625,7 +3625,7 @@ function buildQuantumWasiHost(init: {
     },
     stateContent: () => ({ blobs: stateBlobs, links: stateLinks }),
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry, true) },
-    flushChronologWrites: async (blobs: StagedContent[]) => { await chronologFs?.flushWrites(blobs) },
+    flushChronologWrites: (blobs: StagedContent[]) => { chronologFs?.flushWrites(blobs) },
     stagedCommands: (source: readonly StagedContent[]) => {
       const blobs = [...source, ...sealedBlobs]
       const last = phaseCommands(blobs)
@@ -4390,7 +4390,7 @@ async function runQuantum(
 
   wasiHost?.flushOpenFiles()
   const source: StagedContent[] = []
-  await wasiHost?.flushChronologWrites(source)
+  wasiHost?.flushChronologWrites(source)
   const staged = wasiHost?.stagedCommands(source)
   const commands = staged?.commands ?? []
   const exitCode = useWasi && typeof res.value === 'number' ? res.value : 0

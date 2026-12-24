@@ -25,7 +25,7 @@ interface World {
   readonly clock: { t: number }
   readonly genesis: DomainLogGenesis
   readonly k: readonly Identity[]
-  readonly open: (identity: Identity, store?: MemoryBytesStore, engine?: boolean) => Promise<LogSession>
+  readonly open: (identity: Identity, store?: MemoryBytesStore, engine?: boolean, now?: () => number) => Promise<LogSession>
 }
 
 async function world(n = 4): Promise<World & { readonly a: LogSession; readonly voters: LogSession[] }> {
@@ -35,10 +35,10 @@ async function world(n = 4): Promise<World & { readonly a: LogSession; readonly 
     initialAuthority: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'writer', `voter-${i}`)),
     finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { quietMs: SLACK, intervalMs: 0 }),
   })
-  const open = (identity: Identity, store = new MemoryBytesStore(), engine = true) => LogSession.open({
+  const open = (identity: Identity, store = new MemoryBytesStore(), engine = true, now = () => clock.t) => LogSession.open({
     logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store,
     initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),
-    now: () => clock.t, ...(engine ? { engine: loadCommitteeEngine } : {}),
+    now, ...(engine ? { engine: loadCommitteeEngine } : {}),
   })
   const a = await open(owner), voters = await Promise.all(k.map(x => open(x)))
   await give(a, 'authority', entries)
@@ -97,6 +97,31 @@ describe('closings in sessions', () => {
     await gossip(...here, voters[3]!)
     await until(clock, [...here, voters[3]!], () => voters[3]!.factStatus('notes', next) === 'final')
     await expect.poll(() => [state(voters[3]!), voters[3]!.factStatus('notes', late)]).toEqual([['a', 'b'], 'refused'])
+  }, 120_000)
+
+  it('says by itself what its clock kept it from saying, though all others wait for just that', async () => {
+    const { clock, k, open, a, voters: [one, two, three] } = await world()
+    await three!.close()
+    // Set back right after it said yes to what was proposed. That it saw enough others do so, too, is what the two then wait for
+    let back: LogSession | undefined, turns = 0
+    const said = (word: string) => ['authority', 'notes'].some(d => back?.votesOn(d).some(v => bytesToHex(v.head.by) === k[2]!.id && v.parts.some(p => p.includes(word)))), behind = () => (turns < 20 && said('prevote') ? 60_000 : 0)
+    const third = back = await open(k[2]!, undefined, true, () => clock.t - behind()), here = [a, one!, two!, third]
+    await gossip(...here)
+    clock.t += 10
+    const id = await write(a, 'a')
+    await gossip(...here)
+    for (let heard = 0, wrong = 0; turns < 200 && a.factStatus('notes', id) !== 'final'; turns += said('prevote') ? 1 : 0) {
+      const votes = third.votesOn('notes').length + third.votesOn('authority').length, news = votes !== heard
+      heard = votes
+      await vote(clock, 1_000, one!, two!)
+      // Its session looks when something came, and when it said it would
+      if (news || (third.nextVoteDueAt() ?? Number.POSITIVE_INFINITY) <= clock.t - behind()) await vote(clock, 0, third)
+      if (behind() > 0) { wrong++; expect(said('precommit')).toBe(false) }
+      await gossip(...here)
+      if (turns === 199) throw new Error(`waits after ${wrong} turns with a wrong clock`)
+    }
+    await gossip(...here)
+    expect([turns >= 20, here.map(s => s.factStatus('notes', id))]).toEqual([true, ['final', 'final', 'final', 'final']])
   }, 120_000)
 
   it('goes on after a restart, and a device without the engine counts closings', async () => {

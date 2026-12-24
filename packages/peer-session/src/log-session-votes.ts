@@ -4,7 +4,7 @@
  */
 import { bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { entryId, type AgreementStep, type EntrySealing, type LogEntry } from '@chronolog/kernel'
-import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
+import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommitteeClock } from './clock.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
@@ -139,8 +139,10 @@ export class SessionVotes {
    * The journal of this key in this log. Where there is none, the key is new here, or its journal is gone: then the
    * votes held of it end it (`OwnVotes`), and the session votes only once it has asked for them.
    */
-  #openJournal(): Promise<ProtocolStepJournal> {
+  async #openJournal(): Promise<ProtocolStepJournal> {
     const { store, logId, identity } = this.#host
+    // Whoever never votes never loads it
+    const { ProtocolStepJournal } = await import('@chronolog/materializer/protocol-step-journal')
     return ProtocolStepJournal.openOrBegin({ store: store ?? new MemoryBytesStore(), logId, signer: identity.publicKeyHex, owner: bytesToHex(crypto.getRandomValues(new Uint8Array(16))) })
   }
 

@@ -1,3 +1,4 @@
+import { bindingProgramHash, proposalBytes, releaseDigest } from './named-bytes.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
 import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -83,6 +84,7 @@ import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, typ
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
+import type { SourceRecord } from '@chronolog/state-tree/shown'
 import type { DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { afterOpening, type Draws } from './member-draw.js'
@@ -175,16 +177,6 @@ function sameValue(a: unknown, b: unknown): boolean {
 const sameLine = (bound: BindRegister, said: { readonly follows?: FollowedLine }): boolean => {
   const { withdrawn: _, ...line } = bound.follows ?? {}
   return sameValue(bound.follows === undefined ? null : line, said.follows)
-}
-
-/**
- * The program hash a binding names: equal bindings run the same program, under the same interpreter
- * build, with the same `ctx.config`. `interpreterRef` is the ref the binding's interpreter name
- * resolved to, so an interpreter change is a program change.
- */
-export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef'>): string {
-  const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v3', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, b.config ?? null])))
 }
 
 /** A grant a page starts with (`AuthorityGenesis.grants`). */
@@ -722,6 +714,11 @@ export type AuthorityAssertion =
    * write is a grant to `@anyone` or `@signed-in`. Each domain counts its own guests (`spendGuest`).
    */
   | { readonly relation: 'domain_guest_limits'; readonly domain: string; readonly limits: Partial<GuestLimits> | null }
+  /**
+   * What changes only with an approval, given in a window that no page can reach (docs/APPROVALS.md). Setting it first takes a
+   * device of the owner, or `govern` where a group has the log, and somebody who can approve (`approversOf`); changing or ending it is itself approved.
+   */
+  | { readonly relation: 'approval'; readonly approval: ApprovalRule | null }
   | { readonly relation: 'history_retention'; readonly retention: HistoryRetention | null }
   /**
    * Stop a key (`pid:<key id>`) or an account (`acct:<id>`) from acting on the page at all (needs `moderate` on the
@@ -742,7 +739,7 @@ export type AuthorityAssertion =
   | { readonly relation: 'audience'; readonly name: string; readonly question: AudienceQuestion | null }
   /**
    * Go by another log under this name, or no longer (needs `govern`): whoever is in one of its audiences is in the group `from:<name>/<audience>` here
-   * (docs/SHOWN.md §4). A name that is pointed at another log starts with nobody in it.
+   * (docs/SHOWN.md §1). A name that is pointed at another log starts with nobody in it.
    */
   | SourceAssertion
   /** Somebody shows that they are in an audience of a source. An unknown device comes in by its own; for one that is here, any reader or the host may show it. */
@@ -907,9 +904,9 @@ export type AuthorityAssertion =
   /**
    * Publish a release on a branch (needs `bind`: it deploys code): the `chronolog-tree/v1` root of
    * its files, its HTML entry, and each file's content hash, size and media type. It replaces the
-   * branch's release; a later one replaces it.
+   * branch's release; a later one replaces it. `replaces` (`releaseDigest`): only the release its author saw, or it is refused.
    */
-  | { readonly relation: 'release'; readonly branch: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }
+  | { readonly relation: 'release'; readonly branch: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>>; readonly replaces?: string }
   /** Withdraw a branch's release (needs `bind`). */
   | { readonly relation: 'unrelease'; readonly branch: string }
   /**
@@ -1155,7 +1152,7 @@ const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 /** A proposal's id: the hash of the log, its nonce and its canonical assertions. */
 export function proposalIdOf(logId: string, nonce: string, assertions: readonly AuthorityAssertion[]): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/proposal/v1', logId, nonce, assertions.map(writeStatement)])))
+  return bytesToHex(sha256Sync(proposalBytes(logId, nonce, assertions.map(writeStatement))))
 }
 
 /** A recovery share sealed to one recipient's ML-KEM-768 wrap key (`sealRecoveryShare`). */
@@ -1382,7 +1379,8 @@ export interface ReleaseRegister {
   readonly author: string
 }
 
-const said = (a: AuthorityAssertion): EntryStatement => {
+/** An assertion as an entry says it. */
+export const said = (a: AuthorityAssertion): EntryStatement => {
   const [relation, value] = writeStatement(a)
   return { relation, value }
 }
@@ -1605,6 +1603,7 @@ export interface AuthorityRegistersRecord {
   readonly defaultRole: string | null
   /** By domain, how much whoever has not joined may write there (`domain_guest_limits`). */
   readonly guestLimits: ReadonlyMap<string, Partial<GuestLimits>>
+  readonly approval: ApprovalRule | null
   /** The authority time of the last fact applied. */
   readonly timeMs: number
   /** Every fact applied, one after the other, as one digest (`historyAfter`, hex). */
@@ -2093,11 +2092,14 @@ function keyringVotes(genesis: AuthorityGenesis, regs: AuthorityRegisters, princ
   return canOn(state, deviceSubjectOf(principalHex), 'admit', PAGE, regs.timeMs) && isApprover(state, regs, `acct:${account}`, regs.quorum.approvers)
 }
 
-/** Whether a key is a current member the page's quorum names as an approver (false without a quorum). A keyring is none (`keyringVotes`). */
+/**
+ * Whether a key is a current member the page's quorum names as an approver (false without a quorum). A keyring is none (`keyringVotes`),
+ * but for the passkey that approves here: it says yes for its person, with whose devices it counts as one.
+ */
 export function quorumApproves(genesis: AuthorityGenesis, regs: AuthorityRegisters, keyOrId: string): boolean {
   const principalHex = principalOf(keyOrId)
   const approvers = regs.quorum?.approvers
-  if (approvers === undefined || regs.keyringScopes.has(principalHex) || !regs.devices.has(principalHex) || !isMember(genesis, regs, principalHex)) return false
+  if (approvers === undefined || (regs.keyringScopes.has(principalHex) && !canApprove(regs, principalHex)) || !regs.devices.has(principalHex) || !isMember(genesis, regs, principalHex)) return false
   return isApprover(authorityStateOf(genesis, regs), regs, deviceSubjectOf(principalHex), approvers)
 }
 
@@ -2243,6 +2245,8 @@ export class AuthorityRegisters {
   defaultRole: string | null = null
   /** By domain, how much whoever has not joined may write there (`domain_guest_limits`): what differs from the defaults. */
   readonly guestLimits: Map<string, Partial<GuestLimits>>
+  /** What changes only with an approval (`approval`); null: nothing. */
+  approval: ApprovalRule | null = null
   /** The authority time of the last fact applied (expiry is judged against it). */
   timeMs = 0
   /**
@@ -2414,6 +2418,7 @@ export class AuthorityRegisters {
     this.cuts = cloneSet(src.cuts)
     this.defaultRole = src.defaultRole
     this.guestLimits = cloneMap(src.guestLimits)
+    this.approval = src.approval
     this.timeMs = src.timeMs
     this.history = src.history
     this.groups = new LayeredMap()
@@ -2560,6 +2565,7 @@ export class AuthorityRegisters {
       cuts: this.cuts,
       defaultRole: this.defaultRole,
       guestLimits: this.guestLimits,
+      approval: this.approval,
       timeMs: this.timeMs,
       history: this.history,
       groups: this.groups,
@@ -2630,6 +2636,7 @@ export class AuthorityRegisters {
     for (const v of record.cuts) r.cuts.add(v)
     r.defaultRole = record.defaultRole
     for (const [k, v] of record.guestLimits) r.guestLimits.set(k, v)
+    r.approval = record.approval
     r.timeMs = record.timeMs
     r.history = record.history
     for (const [k, v] of record.groups) r.groups.set(k, v)
@@ -2947,6 +2954,12 @@ export type AuthorityRejection =
   | 'AUTHORITY_SEALED'
   /** A `withdraw` in a domain that is, or was, on the `settled-sequence` lane: `hide` is what it takes. */
   | 'AUTHORITY_WITHDRAW_ORDERED'
+  /** A `release` that replaces another release than the branch has. */
+  | 'AUTHORITY_RELEASE_STALE'
+  /** What the log's `approval` guards changes only so (docs/APPROVALS.md). */
+  | 'APPROVAL_REQUIRED'
+  /** An `approval` that nobody could give. */
+  | 'APPROVAL_NOBODY'
   /** A `hide` in a domain that never was on the `settled-sequence` lane: `withdraw` is what it takes. */
   | 'AUTHORITY_HIDE_UNORDERED'
   | 'REGISTRY_NAME_UNKNOWN'
@@ -3288,7 +3301,68 @@ function orderingKeyRefusal(genesis: AuthorityGenesis, regs: AuthorityRegisters)
 }
 
 /** What the authority goes by of an entry: its signatures and its log were checked when it was taken. */
-type Stated = Pick<LogEntry, 'id' | 'by' | 'says' | 'along' | 'shown'>
+type Stated = Pick<LogEntry, 'id' | 'by' | 'says' | 'along' | 'shown'> & Partial<Pick<LogEntry, 'approved' | 'askedFrom'>>
+
+/** What a log lets change only with an approval: by whom it may be asked for, and what for. */
+export interface ApprovalRule {
+  /** The page that may ask. The window writes into the entry which one did (`LogEntry.askedFrom`), so another page gets none that counts here. */
+  readonly origin: string
+  /** Topics and branches (`topicTarget`, `branchTarget`), in ascending order. */
+  readonly on: readonly string[]
+  /** Whose approval counts, where a group has the log: a key of each, in ascending order. An owner names none: theirs are the passkeys that only a step changes. */
+  readonly by?: readonly string[]
+  /**
+   * 2: an owner's approval takes two of their keys, the passkey that approves and one that signs along (`LogEntry.along`): another such passkey, or
+   * a device that signs here. So no window can do anything by itself. A group counts by people, with its quorum.
+   */
+  readonly need?: number
+}
+
+/** Whose approval counts under `rule`: the owner's passkeys, or whom the group named. */
+export const approversOf = ({ signers }: Pick<AuthorityRegisters, 'signers'>, rule: ApprovalRule): readonly string[] =>
+  signers.need !== null ? rule.by ?? [] : Object.entries(signers.proofs).flatMap(([key, kind]) => (kind === 'passkey' ? [key] : []))
+
+const canApprove = (regs: Pick<AuthorityRegisters, 'signers' | 'approval'>, key: string): boolean => regs.approval !== null && approversOf(regs, regs.approval).includes(key)
+
+/** The keys that count towards `rule.need`: who approves, and where that takes a second key, the owner's devices that a step let in too. */
+export const approvalKeys = (regs: Pick<AuthorityRegisters, 'signers'>, rule: ApprovalRule): readonly string[] =>
+  [...approversOf(regs, rule), ...((rule.need ?? 1) > 1 ? Object.keys(regs.signers.devices) : [])]
+
+/** Whether a yes with this key counts here: it has joined, and not on a sign-in service's word alone. */
+const mayAgree = (regs: MemberRegisters & Pick<AuthorityRegisters, 'settledJoins'>, key: string): boolean => isJoined(regs, key) && regs.settledJoins.get(principalOf(key)) !== false
+
+/** Whether an approver was asked about just what `entry` says, by the page that may ask here. */
+export function approvedHere(regs: AuthorityRegisters, entry: Stated): boolean {
+  const rule = regs.approval
+  if (rule === null || !canApprove(regs, entry.by) || entry.approved !== true || entry.askedFrom !== rule.origin) return false
+  const counts = new Set(approvalKeys(regs, rule).filter(key => mayAgree(regs, key)))
+  return [...new Set([entry.by, ...(entry.along ?? []).map(id => bytesToHex(id))])].filter(key => counts.has(key)).length >= (rule.need ?? 1)
+}
+
+/**
+ * What `rule` guards that `next` has otherwise than `regs` after `says`, by whatever way it came to that; or null. A release that the line
+ * of a binding has out takes no approval: which line that is, and what stands behind its name, does.
+ */
+function guardedChange(rule: ApprovalRule, regs: AuthorityRegisters, next: AuthorityRegisters, says: readonly EntryStatement[]): string | null {
+  if (next.approval !== rule) return 'what needs an approval'
+  const topics = rule.on.filter(t => t.startsWith('topic:')).map(t => t.slice('topic:'.length)), branches = rule.on.filter(t => t.startsWith('branch:')).map(t => t.slice('branch:'.length))
+  const released = says.length > 0 && says.every(({ relation, value }) => relation === 'rebind' && (value as { readonly release?: unknown }).release !== undefined)
+  for (const topic of topics) {
+    if (!released && next.bindingOf(topic) !== regs.bindingOf(topic)) return `the program of ${topic}`
+    // What a log's signers say moves the record too, but keeps its rule: that is a new one only once somebody here said it, whatever way it came
+    const line = regs.bindingOf(topic)?.follows?.source, ruleOf = (r: AuthorityRegisters) => (r.sources.get(line!)?.record as SourceRecord | undefined)?.rule
+    if (line !== undefined && ruleOf(next) !== ruleOf(regs)) return `where the releases for ${topic} come from`
+  }
+  for (const branch of branches) if (next.releases.get(branch) !== regs.releases.get(branch)) return `the release of ${branch}`
+  // Another branch could be sent to everybody in its place
+  if (branches.length > 0 && [...keysChanged(regs.routes, next.routes)].some(key => next.routes.get(key) !== regs.routes.get(key))) return 'who gets which branch'
+  // A withdrawn entry never happened: that would undo what was approved
+  if (next.withdrawn.size > regs.withdrawn.size) {
+    const domains = new Set(topics.flatMap(topic => regs.bindingOf(topic)?.domain ?? []))
+    for (const key of keysChanged(regs.withdrawn, next.withdrawn)) for (const domain of domains) if (key.startsWith(domainFactKey(domain, ''))) return `an entry of ${domain}`
+  }
+  return null
+}
 
 /** Judge an entry of the authority, whose signatures hold, against the registers before it. */
 export function applyAuthorityEntry(
@@ -3370,6 +3444,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   let redeemed: { readonly inviteId: string; readonly role: string; readonly given: boolean } | undefined
   // Whether this fact applied a proposal (then the quorum consented to what it changes)
   let appliedProposal = false
+  // Whether that was one of the group that has the log, more than one of whom it took: that stands for an approval
+  let asGroup = false
   // What this fact says of seats and audiences: secrets by person (those of joins only where none counts), seats to write anew, questions
   const secrets = new Map<string, SeatDigests>(), offered = new Map<string, SeatDigests>(), anew = new Set<string>()
   const again = new Set<string>()
@@ -4269,6 +4345,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const refused = need('bind', `branch:${a.branch}`, a.relation === 'release' ? 'publishing a release' : 'withdrawing a release')
           if (refused !== null) return refused
           if (next.isSealed('release', a.branch)) return reject('AUTHORITY_SEALED', `branch ${a.branch} is sealed`)
+          if (a.relation === 'release' && a.replaces !== undefined && a.replaces !== releaseDigest(next.releases.get(a.branch))) return reject('AUTHORITY_RELEASE_STALE', `branch ${a.branch} has another release than the one this replaces`)
           if (a.relation === 'release') next.releases.set(a.branch, { treeRoot: a.treeRoot, entry: a.entry, files: a.files, author })
           else next.releases.delete(a.branch)
           break
@@ -4357,6 +4434,18 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (!next.domainFinality.has(a.domain)) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
           if (a.limits === null) next.guestLimits.delete(a.domain)
           else next.guestLimits.set(a.domain, a.limits)
+          break
+        }
+        case 'approval': {
+          const refused = governs('setting what needs an approval')
+          if (refused !== null) return refused
+          // Whoever sets it says which page may ask, and that stands before all else: an administrator who isn't the owner could name one of their own
+          if (regs.approval === null && !((next.signers.need ?? 1) > 1 ? asGroup : author in next.signers.devices || author in next.signers.proofs)) return reject('AUTHORITY_UNAUTHORIZED', 'only the owner of this log says what needs an approval, or its group by a proposal')
+          if (a.approval?.by !== undefined && next.signers.need === null) return reject('AUTHORITY_MALFORMED', "an owner's approvals are given with their passkeys, so the rule names nobody")
+          if (a.approval !== null && !approversOf(next, a.approval).some(key => mayAgree(next, key))) return reject('APPROVAL_NOBODY', 'nobody of this log could approve anything: it takes a passkey that signs here')
+          if (a.approval?.need !== undefined && next.signers.need !== null) return reject('AUTHORITY_MALFORMED', 'a group agrees by people: its quorum says how many')
+          if (a.approval?.need !== undefined && approvalKeys(next, a.approval).filter(key => mayAgree(next, key)).length < a.approval.need) return reject('APPROVAL_NOBODY', 'nobody could approve anything: it takes a second key of the owner')
+          next.approval = a.approval
           break
         }
         case 'history_retention': {
@@ -4627,7 +4716,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           }
           const made = check?.source({ name: a.name, ...a.rule })
           if (made === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
-          if (made === null) return reject('AUTHORITY_MALFORMED', 'this is no rule for a source')
+          if (made === null || made.record === null) return reject('AUTHORITY_MALFORMED', 'this is no rule for a source')
           const old = next.sources.get(a.name), same = old !== undefined && logOf(old.record) === logOf(made.record)
           if (!same) {
             // Whoever the other log has in its audiences gets what is granted to them here already
@@ -4855,6 +4944,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     next.proposals.delete(id)
     votedKeyring = p.endorsers.find(d => keyringVotes(genesis, regs, d, p.assertions))
     agreed = [...accounts].some(k => k !== approverKey(regs, actor))
+    // Any other quorum is set by whoever governs, and may be one device
+    asGroup = regs.quorum?.approvers === 'signers' && next.quorum.approvers === 'signers' && (regs.signers.need ?? 1) > 1
     const failed = as(actor)
     votedKeyring = undefined
     agreed = false
@@ -4864,7 +4955,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   }
   /** Whoever came in or went by what this entry shows: another log decided it. */
   const bySource = new Set<string>()
-  /** Who is in through other logs, after what this entry shows of them (docs/SHOWN.md §4). */
+  /** Who is in through other logs, after what this entry shows of them (docs/SHOWN.md §1). */
   const settleSources = ({ sources, rows, ended }: TakenSources): AuthorityRejected | null => {
     // Whoever reads the page tells it what is new there, and so does its host; everybody shows their own seat
     if (!(isJoined(regs, author) && canOn(before, me, 'read', PAGE, at)) && !regs.signers.by.includes(author) && issuerKey(genesis, author) === undefined && !shows.some(s => s.deviceHex === author)) {
@@ -5090,6 +5181,12 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const stray = touched.find(strays)
     if (stray !== undefined) return reject('AUTHORITY_WORKS_FOR', `key ${stray.slice(0, 16)} works for somebody: it gets nothing more, and is nothing else here`)
   }
+
+  // Whoever holds a device could otherwise put another program under what it can't write itself
+  // (where a group has the log, its proposal decides without the window: how else would it replace an approver who is gone).
+  const changed = regs.approval === null || approvedHere(regs, entry) || asGroup ? null
+    : guardedChange(regs.approval, regs, next, entry.says)
+  if (changed !== null) return reject('APPROVAL_REQUIRED', `${changed} changes only with an approval, given in the window that asks for it`)
 
   const shared = refinalized || [...enrolled, ...given].some(s => ordersDomain(next, s)) ? orderingKeyRefusal(genesis, next) : null
   if (shared !== null) return shared

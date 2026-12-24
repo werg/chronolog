@@ -37,7 +37,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
 | `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
 | `content` | ids of the content its programs may read | everywhere |
-| `approved` | the leaf (section 2) of each `do/n`, in their order: the author was shown these commands and agreed to them | domains whose program asks for it |
+| `approved` | the leaf (section 2) of each `do/n` and `say/n`, in their order: the author was shown these and agreed to them. Then, as text, the origin of the page that asked, if one did | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
 | `signers` | ids of those beside the author whose signatures stand in a command for its program to check, ascending, each once, at most 512 | domains with a batch program, section 4 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
@@ -47,7 +47,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 
 **Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without
 `approved` is refused there with `ENTRY_NEEDS_APPROVAL:<topic>`, at its place, before the program runs and without a fee. The part comes from the app that holds the author's key, after
-it asked them. A page in that app can't get it signed. Where the page itself holds the key, as a web page does whose own Worker signs, `approved` is only the page's word: it says something only where the key is held by an app, or by a window of another origin, which asks before it signs. It names the commands by their leaves, so it is of no use to other commands or to another entry, and
+it asked them. A page in that app can't get it signed. Where the page itself holds the key, as a web page does whose own Worker signs, `approved` is only the page's word: it says something only where the key is held by an app, or by a window of another origin, which asks before it signs. The window takes the asking page's origin from the browser and writes it into the part, and a log can take approvals from one origin only ([approvals](APPROVALS.md)). It names the commands by their leaves, so it is of no use to other commands or to another entry, and
 whoever is shown it learns nothing of a command they aren't shown. An entry taken over from another log was approved there at most, never here.
 
 Numbered parts stand in their order, from 0 without a gap. `content` is the first part where there is one.
@@ -684,13 +684,14 @@ enters it in the authority first.
 | `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
 | `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` } |
-| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §9) |
-| `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §8) |
-| `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, always ([Going by another log](SHOWN.md) §3) |
+| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §3) |
+| `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §1) |
+| `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, or `name` alone: it goes ([Going by another log](SHOWN.md) §4) |
 | `seated` | `source`, `audience`, `people` [{ `device`, `seat`, `cohort`, `until`, `slots` }]. The rows stand in the entry's `shown` parts |
 | `seal` | `action`, `resource` |
 | `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |
-| `release` | `branch`, `tree`, `entry`, `files` |
+| `release` | `branch`, `tree`, `entry`, `files`, `replaces?` |
+| `approval` | `approval?` { `origin`, `on`, `by?`, `need?` } (*none*: it goes) |
 | `unrelease` | `branch` |
 | `route` | `who`, `branch?` (*none*: it goes) |
 | `branch_policy` | `branch`, `policy?` (*none*: it goes) |

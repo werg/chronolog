@@ -21,7 +21,8 @@ import {
   type LogEntry,
 } from '@chronolog/kernel'
 import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
-import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-authority.js'
+import { opensWrites, type BindRegister } from './datalog-authority.js'
+import { bindingProgramHash } from './named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'

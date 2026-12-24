@@ -6,14 +6,15 @@ import type { ShownCheck } from '@chronolog/kernel'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
-  acceptMessage, admitAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
+  acceptMessage, admitAs, admitKeyringAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
   AUTHORITY_DOMAIN, type AuthorityAssertion,
 } from './datalog-authority.js'
 import { anchorBinding, DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 import { ANSWER_MS } from './member-presence.js'
 import { nextCall, VOTING_PERIODS } from './periods.js'
 import { notaryPolicy } from './log-anchors.js'
-import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, RECOVERY_COMMITMENTS, sealRecoveryShare } from './log-recovery.js'
+import { RECOVERY_COMMITMENTS } from './log-recovery.js'
+import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './recovery-shares.js'
 import { recoveryOf } from './authority-standing.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
@@ -134,6 +135,10 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   },
   domain_finality: { waits: by(owner, { relation: 'domain_finality', domain: LEDGER, verifier: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
   domain_privacy: { waits: by(owner, { relation: 'domain_privacy', domain: LEDGER, privacy: { ...DEFAULT_DOMAIN_PRIVACY, disclosure: { exports: 'public' } } }) },
+  approval: {
+    waits: after(log => log.act(owner, admitKeyringAs(passkey.id, 'admin', 'approval', false)), by(owner, { relation: 'approval', approval: { origin: 'https://home.example', on: ['topic:ledger'] } })),
+    atOnce: after(log => log.act(owner, admitKeyringAs(passkey.id, 'admin', 'approval', false)), by(owner, { relation: 'approval', approval: { origin: 'https://home.example', on: ['branch:main'] } })),
+  },
   history_retention: { waits: by(owner, { relation: 'history_retention', retention: { keep: 'auto', minAgeMs: 86_400_000 } }) },
   authority_rules: { waits: by(owner, { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }) },
   seal: { waits: by(owner, { relation: 'seal', action: 'bind', resource: 'ledger' }), atOnce: by(owner, { relation: 'seal', action: 'release', resource: 'main' }) },

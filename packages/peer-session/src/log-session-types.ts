@@ -34,6 +34,7 @@ import type { FamilyRefusal, GroupEpochSpec } from './log-session-genesis.js'
 import type { LogReader, LogServiceApi } from './log-service-runtime.js'
 import type { IdlePrefetchBudget } from './idle-prefetch.js'
 import type { TopicAffinityOptions } from './log-topic-affinity.js'
+import type { CommitteeClock } from './clock.js'
 
 /** One authority fact a service took, as `LogService.authorityListener` sees it. */
 export interface AuthorityChange {
@@ -454,6 +455,8 @@ export interface TransferredCasNode {
 export interface PutContentBody {
   readonly nodes: readonly TransferredCasNode[]
   readonly roots: readonly string[]
+  /** Roots that the claims of a stored entry name (`claimedContent`), by its domain and copy: they are kept as long as its contents are. */
+  readonly results?: readonly (readonly [domain: string, copy: string, roots: readonly string[]])[]
   readonly credential?: { readonly accountId: string } & JoinAttestation
 }
 
@@ -843,6 +846,8 @@ export interface LogSessionOptions {
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
   /** This device's wall clock (author times, request and boot-proof issue times); defaults to `Date.now`. */
   readonly now?: () => number
+  /** How voters wait for each other in an agreement; whoever gives a `now` that stands still gives this too. Defaults to the system's timers. */
+  readonly after?: CommitteeClock['after']
   /**
    * The device's compute pool (`@chronolog/kernel` compute-pool.ts). While its workers run, the
    * signatures of a batch of peer or service facts are checked there first
@@ -915,6 +920,11 @@ export interface LogSessionOptions {
        * a `claims-only` replica (which waits instead).
        */
       readonly deferUnclaimedMs?: number
+      /**
+       * Claim every run this device executes. Otherwise it leaves out one whose content is new to the others and larger than the run was long: fetching it would take
+       * them longer than running it. For a log where some never run anything (`claims-only`): until somebody claims such a run, or a checkpoint has it, they wait.
+       */
+      readonly claimAnySize?: boolean
       /**
        * Where a write this device prepares with an `AbortSignal` runs its one-shot derivations
        * (`createWasiRunLane`): on a thread an abort ends at once. Without it such a run finishes

@@ -1,5 +1,5 @@
 /**
- * What the lines that this log's bindings follow have out (docs/SHOWN.md §9), for a device that has both logs open. It loads with the first binding
+ * What the lines that this log's bindings follow have out (docs/SHOWN.md §3), for a device that has both logs open. It loads with the first binding
  * that follows one.
  */
 import { NO_STEP } from '@chronolog/canonical'
@@ -7,7 +7,8 @@ import type { Given, ShownRow } from '@chronolog/kernel'
 import type { SourceRecord } from '@chronolog/state-tree/shown'
 import { contentResourceHashes } from '@chronolog/records'
 import { logOf } from './authority-sources.js'
-import { bindingProgramHash, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
+import { bindingProgramHash } from './named-bytes.js'
+import type { AuthorityAssertion, AuthorityRegisters, BindRegister } from './datalog-authority.js'
 import type { LogApplicationSession } from './log-application.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import { releaseCode, releaseNeeds, type SaidRelease } from './release-lines.js'

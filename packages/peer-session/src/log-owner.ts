@@ -10,9 +10,9 @@ import type { WriteResult } from '@chronolog/kernel'
 import { branchWrite } from './branch-history.js'
 import { errorDetails, operationError, SessionError } from './operation-error.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
-import { assertKnownOptions, optionKeys, setOwn } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { grantsHeld } from './grants-held.js'
-import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
+import type { ApprovalRule, InviteRegister, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions } from './content.js'
 import type { LogJoin } from './log-entrance.js'
 import type {
@@ -58,6 +58,10 @@ import type { BootCheckpoint, DomainLogGenesis, FactAttestation, LogHistoryExpor
 import type { DerivationEvidence, DomainReadEvidence } from './log-session-types.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { LogCircle, SealedCell } from './circles.js'
+import type { ApprovalObject } from './approval.js'
+import type { Approver } from './log-approver.js'
+import type { OwnersKey, SignersAnswer, SignersWaiting, WhoSigns } from './signer-steps.js'
+import type { SignerChange } from '@chronolog/authority'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { TopicAffinityMode } from './log-topic-affinity.js'
@@ -69,11 +73,16 @@ import type { JsonValue } from '@chronolog/protocol'
 
 /** The part of a `MessagePort` (or Worker, or worker scope) the protocol needs. */
 export interface LogOwnerPort {
-  postMessage(message: unknown): void
+  postMessage(message: unknown, transfer?: Transferable[]): void
   addEventListener(type: 'message', listener: (event: MessageEvent) => void): void
   removeEventListener(type: 'message', listener: (event: MessageEvent) => void): void
   start?(): void
 }
+
+interface ApprovedBy { readonly approved?: Approver }
+/** With what somebody changes who signs. `device: false`: `approved` alone, for a device that signs nothing there. */
+interface SignersBy extends ApprovedBy { readonly device?: boolean }
+const signersOf = (session: LogApplicationSession, { approved, device = true }: SignersBy): readonly OwnersKey[] => [...device ? [session.identity] : [], ...approved === undefined ? [] : [approved]]
 
 export const LOG_OWNER_PROTOCOL = portProtocol('chronolog/log-owner')
 
@@ -140,7 +149,11 @@ export interface LogOwnerExtensions {
 /** Which methods an attachment may call: reads only, or reads and writes, or everything. */
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
-const READ_METHODS = new Set([
+/** Whether a call's argument brings an approver, who is asked through a port of their own. */
+const asksSomebody = (arg: unknown): boolean => typeof ((arg as { readonly approved?: unknown } | null | undefined)?.approved ?? undefined) === 'object'
+const approverPort = () => import(/*! @chronolog-lazy */ './approver-port.js')
+
+const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signersWaiting',
   'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'circles', 'openSealed', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
@@ -179,9 +192,9 @@ const codeOf = (err: unknown): string => {
   return typeof code === 'string' ? code : 'LOG_OWNER_ERROR'
 }
 
-/** A page can say that somebody agreed to a write, but not know it: only the app beside this session asks them. */
+/** A page can say that somebody agreed to a write, but not know it: it names an approver, who signs it, or the app beside this session asks them. */
 function unapproved<T extends object>(submission: T): T {
-  if ((submission as { readonly approved?: unknown }).approved !== undefined) throw new SessionError('APPROVAL_NOT_FROM_A_CLIENT')
+  if (typeof ((submission as { readonly approved?: unknown }).approved ?? {}) !== 'object') throw new SessionError('APPROVAL_NOT_FROM_A_CLIENT')
   return submission
 }
 
@@ -546,8 +559,16 @@ export function serveLogApplication(
     },
     routes: () => session.routes(),
     publishRelease: (params: Parameters<LogApplicationSession['publishRelease']>[0]) => session.publishRelease(params),
-    unpublishRelease: (branch: string) => session.unpublishRelease(branch),
-    setRoute: (key: string, branch: string | null) => session.setRoute(key, branch),
+    unpublishRelease: (branch: string, options?: ApprovedBy) => session.unpublishRelease(branch, options),
+    setRoute: (key: string, branch: string | null, options?: ApprovedBy) => session.setRoute(key, branch, options),
+    approval: () => session.approval(),
+    setApproval: (rule: ApprovalRule | null, options?: ApprovedBy) => session.setApproval(rule, options),
+    approvalObject: (what: ApprovalObject) => session.approvalObject(what),
+    whoSigns: () => ({ ...session.whoSigns(), creator: session.genesis.creator }),
+    signersWaiting: () => session.signersWaiting(),
+    changeSigners: (changes: readonly SignerChange[], how: SignersBy & { readonly insteadOf?: StepName } = {}) =>
+      session.changeSigners(changes, { with: signersOf(session, how), ...(how.insteadOf === undefined ? {} : { insteadOf: how.insteadOf }) }),
+    answerSigners: (ask: string, how: SignersBy & { readonly no?: boolean } = {}) => session.answerSigners(ask, { with: signersOf(session, how), ...(how.no === undefined ? {} : { no: how.no }) }),
     branchPolicies: () => session.branchPolicies(),
     setBranchPolicy: (branch: string, policy: Parameters<LogApplicationSession['setBranchPolicy']>[1]) => session.setBranchPolicy(branch, policy),
     'signals.unsubscribe': (subscription: number) => {
@@ -641,7 +662,8 @@ export function serveLogApplication(
     }
     void (async () => {
       try {
-        const value = await (fn as (...a: readonly unknown[]) => unknown)(...(Array.isArray(req.args) ? (req.args as readonly unknown[]) : []))
+        const args = Array.isArray(req.args) ? req.args as readonly unknown[] : []
+        const value = await (fn as (...a: readonly unknown[]) => unknown)(...(args.some(asksSomebody) ? (await approverPort()).receiveApprover(args) : args))
         // A result that cannot be cloned must reject the call, not leave it pending.
         port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value } satisfies OwnerMessage)
       } catch (err) {
@@ -780,9 +802,20 @@ export interface RemoteLogApplication {
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
   simulate(submission: Parameters<LogApplicationSession['simulate']>[0]): Promise<LogSimulation>
   routes(): Promise<Readonly<Record<string, string>>>
-  publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void>
-  unpublishRelease(branch: string): Promise<void>
-  setRoute(key: string, branch: string | null): Promise<void>
+  publishRelease(params: Parameters<LogApplicationSession['publishRelease']>[0]): Promise<void>
+  unpublishRelease(branch: string, options?: ApprovedBy): Promise<void>
+  setRoute(key: string, branch: string | null, options?: ApprovedBy): Promise<void>
+  /** What this log changes only with an approval, and how that is set (docs/APPROVALS.md). */
+  approval(): Promise<ApprovalRule | null>
+  setApproval(rule: ApprovalRule | null, options?: ApprovedBy): Promise<void>
+  /** What the approval window wants to look at (`LogApplicationSession.approvalObject`). */
+  approvalObject(what: ApprovalObject): Promise<Uint8Array | null>
+  /** Who signs for the log (`LogApplicationSession.whoSigns`), and who began it: an approval window has a key for each (`ApprovalWindow.key`). */
+  whoSigns(): Promise<WhoSigns & { readonly creator: PrincipalId }>
+  signersWaiting(): Promise<readonly SignersWaiting[]>
+  /** `LogApplicationSession.changeSigners` with the session's device, `approved`, or both: the device first. */
+  changeSigners(changes: readonly SignerChange[], how?: SignersBy & { readonly insteadOf?: StepName }): Promise<SignersAnswer>
+  answerSigners(ask: string, how?: SignersBy & { readonly no?: boolean }): Promise<SignersAnswer>
   createInvite(params: { readonly role: string; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation>
   revokeInvite(inviteId: string): Promise<void>
   join(how: LogJoin): Promise<void>
@@ -1011,8 +1044,12 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     const id = nextId++
     return new Promise<T>((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
-      try { port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args } satisfies Request) }
-      catch (error) { pending.delete(id); reject(error) }
+      const send = (sent: { readonly args: readonly unknown[]; readonly ports: MessagePort[] }): void => { port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args: sent.args } satisfies Request, sent.ports) }
+      const failed = (error: unknown): void => { pending.delete(id); reject(error) }
+      try {
+        if (args.some(asksSomebody)) approverPort().then(({ sendApprover }) => send(sendApprover(args))).catch(failed)
+        else send({ args, ports: [] })
+      } catch (error) { failed(error) }
     })
   }
 
@@ -1376,8 +1413,15 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     simulate: submission => abortableCall<LogSimulation>('simulate', submission),
     routes: () => call('routes'),
     publishRelease: params => call('publishRelease', params),
-    unpublishRelease: branch => call('unpublishRelease', branch),
-    setRoute: (key, branch) => call('setRoute', key, branch),
+    unpublishRelease: (branch, how) => call('unpublishRelease', branch, ...(how === undefined ? [] : [how])),
+    setRoute: (key, branch, how) => call('setRoute', key, branch, ...(how === undefined ? [] : [how])),
+    approval: () => call('approval'),
+    setApproval: (rule, how) => call('setApproval', rule, ...(how === undefined ? [] : [how])),
+    approvalObject: what => call('approvalObject', what),
+    whoSigns: () => call('whoSigns'),
+    signersWaiting: () => call('signersWaiting'),
+    changeSigners: (changes, how) => call('changeSigners', changes, ...(how === undefined ? [] : [how])),
+    answerSigners: (ask, how) => call('answerSigners', ask, ...(how === undefined ? [] : [how])),
     createInvite: params => call('createInvite', params),
     revokeInvite: inviteId => call('revokeInvite', inviteId),
     join: how => call('join', how),

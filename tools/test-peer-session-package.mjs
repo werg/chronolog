@@ -112,6 +112,11 @@ assert.deepEqual(JSON.parse(interpretation.stdout).value, { total: 3, deltas: [1
 const trace = await runProbe(join(packageRoot, 'examples/admission-trace.mjs'));
 assert.equal(trace.code, 0, trace.stderr || trace.stdout);
 assert.match(trace.stdout, /final .*"status":"refused"/u);
+for (const [name, says] of [['people-from-home', /is out with it/u], ['row-from-another-log', /no other with the same payment/u]]) {
+  const between = await runProbe(join(packageRoot, `examples/${name}.mjs`));
+  assert.equal(between.code, 0, between.stderr || between.stdout);
+  assert.match(between.stdout, /** @type {RegExp} */ (says));
+}
 
 /** @type {any} */
 let nativeRtcOut = null;

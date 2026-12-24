@@ -95,9 +95,15 @@ export function pushHub(service: LogService): Watchers {
   return watchers
 }
 
+export interface Gate {
+  paused: boolean
+  /** Until it resolves no request gets out, nor counts. */
+  hold?: Promise<void>
+}
+
 export interface HostOptions {
   /** While `paused`, fact pulls are refused (whatever the member gets then came over a link). */
-  readonly gate?: { paused: boolean }
+  readonly gate?: Gate
 }
 
 const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequenced', 'boot'])
@@ -105,6 +111,7 @@ const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequence
 /** A service connection that counts every request with its wire bytes and each stream opened. */
 export function meteredHost(service: LogService, watchers: Watchers, m: Meter, options: HostOptions = {}): LogServiceApi {
   const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(name => [name, async (...args: unknown[]) => {
+    await options.gate?.hold
     if (options.gate?.paused === true && PULLS.has(name)) {
       add(m.requests, `${name}(refused)`, 1)
       throw new Error('PULL_PAUSED')

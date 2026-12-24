@@ -1,11 +1,10 @@
 import type { JsonValue } from '@chronolog/protocol'
-import { type SharedMap, TopicPageMiss, decodeAnyEntry, decodeKernelCbor } from '@chronolog/kernel'
+import { type SharedMap, TopicPageMiss, decodeAnyEntry, decodeKernelCbor, draftOf } from '@chronolog/kernel'
 import { DomainStates } from './log-session-states.js'
-import { ContentPlaceMissing, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
-import { openSealedContent, sealContent } from './log-sealed-content.js'
+import { ContentPlaceMissing, type StateRef } from './domain-tree.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { TopicAffinityController } from './log-topic-affinity.js'
-import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
+import { claimedContent, packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { exactNames, needsBindingSync, takesOver, syncBinding } from './binding-sync.js'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
@@ -21,7 +20,7 @@ import { type FoldedEntry, type LogRows, logRowsAfter, NO_LOG_ROWS } from './log
 import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequenceMembers, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 import { type ContentPlace, DeclaredContent } from './declared-content.js'
 import type { BatchVerdict } from './sequence-committee.js'
-import { claimsIn } from '@chronolog/derivations'
+import { claimsIn, sealedClaim } from '@chronolog/derivations'
 import { AuthorityRoots, programsRoot } from './authority-roots.js'
 import { laneSegments, reachedBy, SessionLanes, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { CONTACT_MS, ContactClock, type ContactTime, type GivenUp } from './contact-clock.js'
@@ -67,6 +66,7 @@ interface BodyPeer {
   /** Ask the peer for public content nodes (`PeerFactLink.fetchNodes`): those it gives, each checked against its hash. */
   fetchNodes?(hashes: readonly string[], options?: { readonly signal?: AbortSignal }): Promise<readonly { readonly hash: string; readonly encoded: Uint8Array }[]>
 }
+import type { Approver } from './log-approver.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { reportFault } from './report-fault.js'
@@ -78,10 +78,11 @@ import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHos
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { bringsSource, commandIdOf, prewarmSignatures, readShownRequest, sealingDigest, showRequest, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
+import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { ASKED_ANEW_MS, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
+import { ASKED_ANEW_MS, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { FollowedLine } from './release-lines.js'
+import { bindingProgramHash } from './named-bytes.js'
 import { openEnds } from './authority-ends.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
@@ -148,6 +149,8 @@ interface ReadSource {
   readonly label: string
   topicStates(): ReadonlyMap<string, unknown>
 }
+/** Where the nodes of a domain's states are on this device: those of a private one may name open content too. */
+const partitionOf = ({ label }: Pick<ReadSource, 'label'>): 'public' | 'any' => label === 'public' ? 'public' : 'any'
 
 interface KeptOutput { readonly drvHash: string; readonly basis: DerivationStep['basis']; readonly readsRoot: string; readonly outputRoot: string }
 
@@ -183,7 +186,9 @@ import { previewsOf, readPreview, type LogPreview, type PreviewAttachment } from
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
-import { contentToPublish, type ContentToSend, NamedContent, namedMissing, PUBLICATION_READS, walkContent } from './log-content-probe.js'
+import type { NamedContent } from './named-content.js'
+import type { ProcessPrefetch } from './process-prefetch.js'
+import { contentToPublish, type ContentToSend, namedMissing, PUBLICATION_READS, walkContent } from './log-content-probe.js'
 import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
 import {
@@ -222,7 +227,6 @@ import {
   type AuthoredWrite,
   authorCommand,
   commitAuthored,
-  draftOf,
   openOwn,
   sealForNow,
   signAgain,
@@ -252,6 +256,7 @@ import type {
   BootResponse,
   PullAfterResponse,
   TransferredCasNode,
+  PutContentBody,
   PutContentRequest,
   RelayedSignal,
   AuthorityFactResult,
@@ -387,10 +392,13 @@ interface LiveRun {
 }
 /** The entries a kept fold holds, and what it folded them under. */
 type FoldBasis = Pick<LiveRun, 'authorityVersion' | 'authorityIds' | 'withdrawn' | 'base'> & { readonly items: readonly FoldItem[] }
-/** Read-ahead on a content fault of a public fold: requests per fold, nodes per request, nodes per fault. */
+/** Read-ahead on a content fault of a fold: requests per fold, nodes per request, nodes per fault. */
 const READ_AHEAD_WINDOWS = 256
 const READ_AHEAD_REQUEST_NODES = 24
 const READ_AHEAD_NODES = 64
+/** A query that lacked nodes more often than this gets more and more with each request, and so many at most. */
+const READ_AHEAD_LOOKUPS = 4
+const READ_AHEAD_SCAN_NODES = 512
 const LIVE_KEPT_COPIES = 8
 /**
  * Older copies the live fold keeps beside those: one every LIVE_SPARSE_EVERY entries over the last
@@ -600,10 +608,10 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
+  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'after', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
-const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
+const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane'])
 
 /** Idle prefetch of recent content: the latest entries of a fold batch, the references of each, those kept per topic, and the topics. */
 const IDLE_RECENT_FACTS = 8
@@ -673,10 +681,12 @@ export interface BindTopicParams {
   /** The 'interpreter' registry name it runs under; default `DEFAULT_INTERPRETER`. */
   readonly interpreter?: string
   /**
-   * The release line it follows (docs/SHOWN.md §9), and which release this is. Left out of a rebind, it stays the same with the same module, and
+   * The release line it follows (docs/SHOWN.md §3), and which release this is. Left out of a rebind, it stays the same with the same module, and
    * with another one the binding follows none any more.
    */
   readonly follows?: Omit<FollowedLine, 'withdrawn'> | null
+  /** Who is asked about it and signs it, where the log guards the topic (docs/APPROVALS.md). */
+  readonly approved?: Approver
 }
 
 function assertBindConfig(params: { readonly config?: unknown }): void {
@@ -702,16 +712,20 @@ export interface SubmitAuthorityOptions {
   /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
   readonly authorTimeMs?: number
   readonly epochKeys?: readonly StartingEpochKey[]
-  /** What it shows of a log this one goes by (docs/SHOWN.md §4). */
+  /** What it shows of a log this one goes by (docs/SHOWN.md §1). */
   readonly shown?: ShownWithKeys
   /** The change made here that this one says again, since it came too late (`LogSession.lateChanges`). */
   readonly insteadOf?: string
   /** Others whose keys this device holds and who sign it, too: a keyring it lets in. */
   readonly along?: readonly LogPrincipalIdentity[]
+  /** Who is asked about it and signs it, where the log lets it change only so (docs/APPROVALS.md). */
+  readonly approved?: Approver
 }
 
 /** What `params` binds, as a binding lists it. */
 const namesOf = (params: Pick<BindTopicParams, 'topic'>): readonly string[] => typeof params.topic === 'string' ? [params.topic] : [...new Set(params.topic)].sort()
+
+export const withApproval = ({ approved }: Pick<BindTopicParams, 'approved'>): SubmitAuthorityOptions | undefined => (approved === undefined ? undefined : { approved })
 
 type BindAssertion = Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>
 function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { readonly relation: 'bind' }> {
@@ -901,7 +915,9 @@ export class LogSession {
   // index to recent public evidence and never traverse machine-memory trees.
   readonly #claimGroups = new Map<string, readonly string[]>()
 
-  async #fetchClaimNodes(hashes: readonly string[]): Promise<void> {
+  /** `sealed`: of a private `domain`, where claimers say that copies lie. */
+  async #fetchClaimNodes(domain: string, hashes: readonly string[], sealed: readonly (readonly [string, string])[] = []): Promise<void> {
+    if (sealed.length > 0) return this.#states.openClaimed(domain, sealed)
     const group = hashes.length > 0 && hashes.length < 24 ? this.#claimGroups.get(hashes[0]!) : undefined
     if (group && hashes.every(h => group.includes(h))) {
       const batch = [...new Set([...hashes, ...group])].slice(0, 24)
@@ -917,7 +933,7 @@ export class LogSession {
   #ingestClaims(domain: string, entry: LogEntry): void {
     ingestClaims(this.#derivationAccess, domain, entry)
     if (entry.notes.some(note => note.relation === 'claim')) this.#retries.lift(domain)
-    const group = resultRoots([entry])
+    const group = domainLabel(this.#domainSpecs.get(domain)) === 'public' ? resultRoots([entry]) : []
     if (group.length > 2) {
       for (const hash of group) this.#claimGroups.set(hash, group)
       while (this.#claimGroups.size > 1024) this.#claimGroups.delete(this.#claimGroups.keys().next().value!)
@@ -1503,15 +1519,11 @@ export class LogSession {
   readonly #onBindings: (() => void) | undefined
   #privateContentBridge: {
     readonly get: (ref: JsonValue) => Promise<Uint8Array | null>
-    readonly seal?: (bytes: Uint8Array, mediaType: string, group?: string, epoch?: string) => Promise<JsonValue | null>
-    readonly putList?: (nodes: readonly CasNode[]) => Promise<void>
   } | null = null
 
-  /** Register private-content decryption/sealing callbacks (wired by `LogApplicationSession`). */
+  /** What opens content that people sealed (wired by `LogApplicationSession`). */
   setPrivateContentBridge(bridge: {
     readonly get: (ref: JsonValue) => Promise<Uint8Array | null>
-    readonly seal?: (bytes: Uint8Array, mediaType: string, group?: string, epoch?: string) => Promise<JsonValue | null>
-    readonly putList?: (nodes: readonly CasNode[]) => Promise<void>
   } | null): void {
     this.#privateContentBridge = bridge
   }
@@ -1551,13 +1563,12 @@ export class LogSession {
     this.#finalityJets = options.finalityJets
     if (options.residentTopics) this.#residentTopics = new Set(options.residentTopics)
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
-    this.keys = new LogKeys((id, key) => this.#store?.putKey(id, key))
-    this.keys.add(hexToBytes(options.identity.publicKeyHex))
+    this.keys = new LogKeys((id, key) => this.#store?.putKey(id, key), hexToBytes(options.identity.publicKeyHex))
     this.#entries = new EntryLogs(this.#entryHost())
     this.#votes = new SessionVotes(this.#votesHost(options.store ?? null), this.identity.id)
     const { engine } = options
     const voting = {
-      votes: this.#votes, clock: { now: () => this.#now(), after: (ms: number, run: () => void) => systemClock.after(ms, run) }, engine: engine === undefined ? null : () => engine('bft-qc'),
+      votes: this.#votes, clock: { now: () => this.#now(), after: options.after ?? ((ms: number, run: () => void) => systemClock.after(ms, run)) }, engine: engine === undefined ? null : () => engine('bft-qc'),
       mayVote: () => this.#votesRead && this.#votes.votes,
       // No sync follows it: the others wait for it now
       given: () => { this.#votesGoOut(); void this.#whileOpen(() => this.#refoldVoted()).catch(() => undefined) },
@@ -1607,6 +1618,7 @@ export class LogSession {
         key: this.keyOf,
         label: domain => domainLabel(this.#domainSpecs.get(domain)) ?? 'public',
         topics: domain => this.#states.topics(domain),
+        topicsReady: () => this.#states.topicsReady(),
         parts: (domain, hashes) => this.#states.nodes(domain, hashes),
         bad: (domain, hash) => { this.#states.parts(domain).bad(hash) },
         epoch: (domain, atMs) => this.#states.epochOf(domain, atMs),
@@ -1626,24 +1638,9 @@ export class LogSession {
           cas: modules.cas,
           partition: isPrivate ? 'private' : 'public',
           memoScope: label ?? 'public',
-          // The epoch the log demands at the entry's time: sealing under any other (the current one, or the one a
-          // copy came under) would make a run's output depend on when a replica folds it
-          epochForFact: factId => {
-            if (factId === undefined) return undefined
-            const at = this.#entries.known.get(binding.domain)?.get(factId)?.head.at ?? this.#attestingAt.get(factId)
-            return at == null || label === undefined || label === 'public' ? undefined : this.#authorityView?.registersAt(at).groups.get(label)?.currentEpoch
-          },
           ...(isPrivate ? {
             privateContent: {
               get: ref => this.#privateContentBridge ? this.#privateContentBridge.get(ref) : Promise.resolve(null),
-              // An entry whose epoch this device cannot name is a device fault: the fold stops before it
-              seal: (bytes, mediaType, epoch) => epoch === undefined
-                ? Promise.reject(new FoldInterruptedError({ reason: 'host-fault', detail: 'CONTENT_SEAL_EPOCH_UNKNOWN' }))
-                : this.#privateContentBridge?.seal ? this.#privateContentBridge.seal(bytes, mediaType, label, epoch) : Promise.resolve(null),
-              putList: async nodes => {
-                if (this.#privateContentBridge?.putList === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })
-                await this.#privateContentBridge.putList(nodes)
-              },
             },
           } : {}),
           sandbox: modules.sandbox,
@@ -1656,13 +1653,13 @@ export class LogSession {
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
           claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
           // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`)
-          ...(isPrivate || derive?.deferUnclaimedMs === undefined || derive.policy.mode !== 'trust' ? {} : { defer: {
+          ...(derive?.deferUnclaimedMs === undefined || derive.policy.mode !== 'trust' ? {} : { defer: {
             forMs: derive.deferUnclaimedMs, now: this.#now,
             // Not while the user acts on a topic the table answers for: its steps run as they fold
             applies: (factId: string | undefined): boolean => factId !== undefined && this.#othersFact(binding.domain, factId) &&
               !this.demand.actsOn(binding.domain, this.#tableTopics(table, binding.domain)),
           } }),
-          fetchClaimNodes: hashes => this.#fetchClaimNodes(hashes),
+          fetchClaimNodes: (hashes, sealed) => this.#fetchClaimNodes(binding.domain, hashes, sealed),
           builds: this.#buildsFor(binding.domain, binding.topics),
           fetchProgram: async ref => {
             const node = await modules.cas.get(ref.slice('cas:sha256-'.length), 'public')
@@ -1700,7 +1697,7 @@ export class LogSession {
             this.#latestAnswers.set(a.request.fn, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
             // against the signed entry once authoring completes.
-            if (!isPrivate && (derive?.attest === true || derive?.attest === 'deferred') && a.basis === 'executed' && this.#suppressPendingAttestations === 0) {
+            if ((derive?.attest === true || derive?.attest === 'deferred') && a.basis === 'executed' && this.#suppressPendingAttestations === 0) {
               this.#pendingAttestations.set(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a })
             }
           },
@@ -1715,7 +1712,7 @@ export class LogSession {
               collector.answers.set(a.keys.execKey, a)
               collector.tables.set(a.keys.execKey, table)
             }
-            if (!isPrivate && a.basis === 'executed' && this.#suppressPendingAttestations === 0 && factId !== undefined) {
+            if (a.basis === 'executed' && this.#suppressPendingAttestations === 0 && factId !== undefined) {
               const key = JSON.stringify([binding.domain, a.keys.execKey])
               const shouldQueue = derive?.attest === true || derive?.attest === 'deferred' || this.#deferredAttestFacts.has(factId)
               if (shouldQueue) {
@@ -1778,6 +1775,7 @@ export class LogSession {
     await Promise.all([preloadMLDSA65(), preloadStateTree()])
     const session = new LogSession(options)
     await session.#restore()
+    session.keys.keepOwn()
     // What was final before is so from the start
     await session.#members.loaded()
     return session
@@ -2643,6 +2641,12 @@ export class LogSession {
     return [...this.#prunedBehind]
   }
 
+  /**
+   * Whether `domain` began at a checkpoint and waits for content. Its state may be the only one that names it: once the log has a newer checkpoint,
+   * nobody keeps what the older one alone named, so this device begins again at the newer one if there is one.
+   */
+  lacksContent(domain: string): boolean { return this.#checkpointBases.has(domain) && this.interruptedFolds.get(domain)?.reason === 'missing-content' }
+
   /** Whether nobody hands out the content of the entry or entry `id` of `domain` any more: the log withdrew it or hid its content. */
   contentGone(domain: string, id: string): boolean {
     const view = this.#authorityView, registers = view?.latest().registers
@@ -2962,18 +2966,20 @@ export class LogSession {
     epochAt: (domain, atMs) => this.#epochAt(domain, atMs),
     epochs: domain => {
       const label = domainLabel(this.#domainSpecs.get(domain))
-      return label === undefined || label === 'public' ? null : [...this.#authorityView?.latest().registers.groups.get(label)?.epochs.values() ?? []]
+      return label === undefined || label === 'public' ? null : this.#authorityView?.latest().registers.groups.get(label)?.epochs ?? new Map()
     },
     epochKey: (domain, number) => {
       const label = domainLabel(this.#domainSpecs.get(domain)) ?? 'public', epoch = this.#epochNumbered(label, number)
       return epoch === undefined ? undefined : this.getGroupKey(label, epoch)?.key
     },
-    placeContent: (key, hashes, known) => this.#placeContent(key, hashes, known),
+    cas: () => this.#modulePrograms?.options.cas,
+    hostHolds: hash => this.#hostHolds.has(hash),
+    fetchContent: hashes => this.fetchContent(hashes),
     fetchNodes: async hashes => {
       // Into a store of its own: the parts are kept with the domain's others
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
       let cause: unknown
-      await this.#fetchContentInto(cas, hashes, { links: false }).catch((error: unknown) => { cause = error })
+      if (this.host !== null || this.#hasContentFallback()) await this.#fetchNodesInto(cas, this.host, hashes, null, { links: false }).catch((error: unknown) => { cause = error })
       return Promise.all(hashes.map(async hash => {
         const node = await cas.get(hash, 'public')
         // Also where the connection failed: a fold that needs it waits for this node
@@ -3128,7 +3134,7 @@ export class LogSession {
   #rightsSince: number | null = null
   /**
    * Where other logs go by this one (`AuthorityRegisters.askedMs`): sign the state of the authority as it is final now, if somebody's rights have changed
-   * since enough of the log's signers signed one, or a day has passed (docs/SHOWN.md §8). Changes in short order get one vote. Of several who would
+   * since enough of the log's signers signed one, or a day has passed (docs/SHOWN.md §1). Changes in short order get one vote. Of several who would
    * do, the others wait `waitMs` longer for the first. Returns for how long it still waits, or null.
    */
   async signRights(waitMs = 0): Promise<number | null> {
@@ -3404,7 +3410,6 @@ export class LogSession {
       bindings: () => [...this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []],
       interpreterRef: name => this.#resolveRegistry(name, Number.MAX_SAFE_INTEGER)?.ref ?? '',
       programFor: binding => this.#programFor(binding),
-      placeContent: (key, hashes) => this.#placeContent(key, hashes, () => undefined),
       fetchContent: hashes => this.fetchContent(hashes),
     }))
     this.#batchCallsLoaded.catch(() => { this.#batchCallsLoaded = null })
@@ -3513,32 +3518,6 @@ export class LogSession {
    * closure answers. Its next steps read it, so it is not speculative (it runs with data saver on
    * too), and it stops at the image's size (at most `MAX_IDLE_ALLOWANCE`).
    */
-  async #tryStreamMerkleMemory(cas: ContentAddressedStore, rootHash: string, expectedBytes?: number): Promise<boolean> {
-    const host = this.host
-    if (host?.fetchBlob === undefined) return false
-    try {
-      const { warmMerkleMemoryFromStream } = await import('@chronolog/materializer/derivation-table')
-      const warm = await warmMerkleMemoryFromStream(
-        cas,
-        rootHash,
-        expectedBytes,
-        (hash, opts) => host.fetchBlob!(this.logId, hash, opts),
-        'public',
-        { onHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) } },
-      )
-      if (warm === null) return false
-      if (this.#closing === null) {
-        const sb = this.#modulePrograms?.options.sandbox as {
-          readonly useMerkleMemory?: (rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]) => void
-        } | undefined
-        sb?.useMerkleMemory?.(warm.rootHash, warm.bytes, warm.leafPages)
-      }
-      return true
-    } catch {
-      return false
-    }
-  }
-
   #idleImage(root: string, memoryBytes: number): void {
     // With its tree's interior nodes: 32 bytes per page and level, under 1/64 of the pages' bytes
     this.#idleEnqueue({
@@ -3548,12 +3527,27 @@ export class LogSession {
       run: async fetch => {
         const cas = this.#modulePrograms?.options.cas
         if (cas !== undefined && memoryBytes > 0 && memoryBytes <= 128 * 1024 * 1024) {
-          if (await this.#tryStreamMerkleMemory(cas, root, memoryBytes)) return
+          if (await (await this.#processPrefetch()).streamMemory(cas, root, memoryBytes)) return
         }
         await fetch([root])
       },
     })
   }
+
+  /** Loaded with the first process. */
+  #processPrefetch(): Promise<ProcessPrefetch> {
+    const session = this
+    this.#processPrefetchLoaded ??= import('./process-prefetch.js').then(({ ProcessPrefetch }) => new ProcessPrefetch({
+      logId: this.logId,
+      get host() { return session.host },
+      get closed() { return session.#closing !== null },
+      get sandbox() { return session.#modulePrograms?.options.sandbox },
+      hostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
+    }))
+    this.#processPrefetchLoaded.catch(() => { this.#processPrefetchLoaded = null })
+    return this.#processPrefetchLoaded
+  }
+  #processPrefetchLoaded: Promise<ProcessPrefetch> | null = null
 
   /**
    * Prefetch a WASI derivation's minimal cold-start working set while idle: its descriptor alone,
@@ -3589,117 +3583,7 @@ export class LogSession {
       key: `wasi-desc:${h}:${ckptHash ?? ''}:${ramHash ?? ''}:${driveHash ?? ''}:${JSON.stringify(driveDirs)}`,
       priority,
       run: async fetch => {
-        if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
-        const { prefetchVfsDrive, readWasiProcV3Descriptor, wasiProcV3Packages } = await import('@chronolog/materializer/derivation-table')
-        const desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public')
-        const tasks: Promise<unknown>[] = []
-        const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
-        if (progHash !== undefined) {
-          tasks.push((async () => {
-            if (await cas.get(progHash, 'public') === null) await fetch([progHash], { links: false })
-            const host = this.host
-            const progNode = await cas.get(progHash, 'public')
-            let streamed = false
-            if (host?.fetchBlob !== undefined && progNode !== null && progNode.bytes[0] === 0x7b) {
-              try {
-                const parsed = JSON.parse(new TextDecoder().decode(progNode.bytes)) as { readonly format?: unknown; readonly entriesRef?: unknown }
-                const entriesHash = typeof parsed?.entriesRef === 'string' ? CAS_REF_HEX.exec(parsed.entriesRef)?.[1] : undefined
-                if (parsed?.format === 'chronolog-wasm-continuation-program/v2' && entriesHash !== undefined) {
-                  const { warmWasiContinuationProgramFromStream } = await import('@chronolog/materializer/derivation-table')
-                  const entriesFetch = await cas.get(entriesHash, 'public') === null ? fetch([entriesHash]) : Promise.resolve()
-                  const [warm] = await Promise.all([
-                    warmWasiContinuationProgramFromStream(
-                      cas,
-                      desc.program,
-                      (rootHash, opts) => host.fetchBlob!(this.logId, rootHash, opts),
-                      'public',
-                    ),
-                    entriesFetch,
-                  ])
-                  if (warm !== null) {
-                    streamed = true
-                    this.#warmedWasiPrograms.add(desc.program)
-                    if (this.#closing === null) {
-                      const sb = this.#modulePrograms?.options.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void } | undefined
-                      sb?.useWasmContinuation?.(warm.moduleHash, warm.module)
-                    }
-                  }
-                }
-              } catch {
-                // Fall back to chunked CAS closure fetch below if streaming fails or is unavailable.
-              }
-            }
-            if (!streamed) {
-              await fetch([progHash])
-              // Once the program binary is in CAS, pre-verify its SHA-256 and compile its
-              // WebAssembly.Module on the reducer worker at background priority so the first
-              // interactive quantum pays 0 ms cold-compile latency.
-              if (this.#closing === null) void this.#warmWasiProgram(desc.program)
-            }
-          })())
-        }
-        if (desc.image !== undefined || desc.packages !== undefined) {
-          tasks.push((async () => {
-            const imgHash = desc.image === undefined ? undefined : CAS_REF_HEX.exec(desc.image)?.[1]
-            if (imgHash !== undefined && await cas.get(imgHash, 'public') === null) {
-              await fetch([imgHash], { links: false })
-            }
-            const pkgs = await wasiProcV3Packages(cas, desc, 'public')
-            const pkgRoots: string[] = []
-            for (const ref of new Set(Object.values(pkgs))) {
-              const ph = typeof ref === 'string' ? CAS_REF_HEX.exec(ref)?.[1] : undefined
-              if (ph !== undefined && await cas.get(ph, 'public') === null) pkgRoots.push(ph)
-            }
-            if (pkgRoots.length > 0) await fetch(pkgRoots, { links: false })
-          })())
-        }
-        if (ckptHash !== null) {
-          tasks.push((async () => {
-            let ckptNode = await cas.get(ckptHash, 'public')
-            if (ckptNode === null) {
-              await fetch([ckptHash], { links: false })
-              ckptNode = await cas.get(ckptHash, 'public')
-            }
-            if (ckptNode === null || ckptNode.bytes.byteLength > 256 * 1024) return
-            let parsed: {
-              readonly memoryRoot?: unknown
-              readonly memoryBytes?: unknown
-              readonly stackRoot?: unknown
-              readonly wasiStateRoot?: unknown
-              readonly tmpRoot?: unknown
-              readonly linkRoot?: unknown
-            }
-            try { parsed = JSON.parse(new TextDecoder().decode(ckptNode.bytes)) as typeof parsed }
-            catch { return }
-            const metaHashes: string[] = []
-            for (const ref of [parsed.stackRoot, parsed.wasiStateRoot, parsed.tmpRoot, parsed.linkRoot]) {
-              const mh = typeof ref === 'string' ? CAS_REF_HEX.exec(ref)?.[1] : undefined
-              if (mh !== undefined && await cas.get(mh, 'public') === null) metaHashes.push(mh)
-            }
-            const memHash = typeof parsed.memoryRoot === 'string' ? CAS_REF_HEX.exec(parsed.memoryRoot)?.[1] : undefined
-            const memBytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) ? parsed.memoryBytes : 0
-            const sub: Promise<unknown>[] = []
-            if (metaHashes.length > 0) sub.push(fetch(metaHashes))
-            if (memHash !== undefined && memBytes > 0 && memBytes <= 128 * 1024 * 1024 && await cas.get(memHash, 'public') === null) {
-              sub.push((async () => {
-                if (await this.#tryStreamMerkleMemory(cas, memHash, memBytes)) return
-                await fetch([memHash], { closure: 'adaptive' })
-              })())
-            }
-            if (sub.length > 0) await Promise.all(sub)
-          })())
-        } else if (ramHash !== null) {
-          tasks.push((async () => {
-            if (await cas.get(ramHash, 'public') === null) {
-              if (await this.#tryStreamMerkleMemory(cas, ramHash)) return
-              await fetch([ramHash], { closure: 'adaptive' })
-            }
-          })())
-        }
-        if (driveHash !== null) {
-          tasks.push(prefetchVfsDrive(cas, driveHash, driveDirs, (hashes, opts) => fetch(hashes, opts), 'public'))
-        }
-        await Promise.all(tasks)
+        await (await this.#processPrefetch()).process(cas, { descriptor: h, checkpoint: ckptHash, ram: ramHash, drive: driveHash, driveDirs }, fetch)
       },
     })
   }
@@ -3718,31 +3602,6 @@ export class LogSession {
       // Also when its root is held: an earlier download may have brought only a part of it
       await fetch([program])
     } })
-  }
-
-  readonly #warmedWasiPrograms = new Set<string>()
-
-  /**
-   * Best-effort off-thread verification (WebCrypto SHA-256) + `WebAssembly.compile` for a WASI
-   * continuation program already in CAS, then broadcast the compiled `WebAssembly.Module` to
-   * every reducer worker in the pool so no worker ever pays cold compile latency.
-   */
-  async #warmWasiProgram(programRef: string): Promise<void> {
-    if (this.#closing !== null || this.#warmedWasiPrograms.has(programRef)) return
-    const mp = this.#modulePrograms
-    if (mp === null) return
-    this.#warmedWasiPrograms.add(programRef)
-    try {
-      const { warmWasiContinuationProgram } = await import('@chronolog/materializer/derivation-table')
-      const compiled = await warmWasiContinuationProgram(mp.options.cas, programRef, 'public')
-      if (compiled !== null && this.#closing === null) {
-        const sb = mp.options.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void }
-        sb.useWasmContinuation?.(compiled.moduleHash, compiled.module)
-      }
-    } catch {
-      // Best-effort execution-cache warm; allow a later retry if aborted or still downloading.
-      this.#warmedWasiPrograms.delete(programRef)
-    }
   }
 
   /** The bytes of the nodes this device holds under `root`, counted until they reach `most`. */
@@ -3816,7 +3675,7 @@ export class LogSession {
     readonly closure?: false | 'adaptive'
     readonly total?: number
   }): Promise<number> {
-    hashes = await this.#openSealed(cas, hashes)
+    hashes = await this.#states.openInto(cas, hashes, progress?.links !== false)
     if (hashes.length === 0) return 0
     const host = this.host
     if (host === null && !this.#hasContentFallback()) return 0
@@ -4595,10 +4454,17 @@ export class LogSession {
   /** Bring the state of `domain` whose top part this is to the service: the parts it lacks, and of the content they name what it lacks. */
   async publishState(domain: string, top: string): Promise<number> {
     this.#assertOpen()
-    const host = this.host, parts = this.#states.parts(domain), cas = this.#modulePrograms?.options.cas
+    const host = this.host, cas = this.#modulePrograms?.options.cas
     if (host === null) throw new Error('SESSION_NO_HOST')
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
-    const source: ContentToSend = {
+    // Content that this device never read and the service lacks: whoever has it gives it (`NamedContent`)
+    return this.#requested(() => this.#publishContentChecked(this.#withParts(domain, cas), host, [top]))
+  }
+
+  /** What this device can send of a private domain: the nodes that lie sealed with the parts of its state, and content in the clear. */
+  #withParts(domain: string, cas: ContentAddressedStore): ContentToSend {
+    const parts = this.#states.parts(domain)
+    return {
       get: async (hash, _partition, options) => (await parts.read([hash]))[0] ?? cas.get(hash, 'public', options),
       getTransferBodies: async (asked, encoding) => {
         const nodes = await parts.read(asked), others = asked.filter((_, i) => nodes[i] === null), bodies = others.length === 0 ? [] : [...await cas.getTransferBodies(others, encoding)]
@@ -4609,42 +4475,20 @@ export class LogSession {
         })
       },
     }
-    // Content that this device never read and the service lacks: whoever has it gives it (`NamedContent`)
-    return this.#requested(() => this.#publishContentChecked(source, host, [top]))
   }
 
-  /** Where the readers of a private domain find `hashes`. What the service gives anyone who asks stays as it is; the rest is sealed for them (log-sealed-content.ts). */
-  async #placeContent(key: StateKey, hashes: readonly string[], known: (hash: string) => string | undefined): Promise<{ readonly places: ReadonlyMap<string, string>; readonly nodes: readonly StateNode[] }> {
-    const cas = this.#modulePrograms?.options.cas
-    if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
-    const open: string[] = []
-    for (const hash of hashes) if (await cas.getRaw(hash, 'private') === null) open.push(hash)
-    // Without a connection what is here is sealed too: that costs room at the service, and gives nothing away
-    const published = new Set(open.length === 0 || this.host === null ? [] : (await this.host.holdsContent(this.logId, open).catch(() => ({ held: [] }))).held)
-    const lacking = hashes.filter(hash => !published.has(hash))
-    const missing: string[] = []
-    for (const hash of lacking) if (await cas.getRaw(hash) === null) missing.push(hash)
-    if (missing.length > 0) await this.fetchContent(missing)
-    const { places, nodes } = await sealContent(cas, key, lacking, hash => { const at = known(hash); return at === hash ? undefined : at })
-    for (const hash of published) places.set(hash, hash)
-    return { places, nodes }
-  }
-
-  /** Of `hashes`, those that a private state names sealed are opened into `cas` with all they name. The others are the answer. */
-  async #openSealed(cas: ContentAddressedStore, hashes: readonly string[]): Promise<readonly string[]> {
-    const rest: string[] = []
-    const byDomain = new Map<string, [string, string][]>()
-    for (const hash of hashes) {
-      const sealed = this.#states.sealedAt(hash)
-      if (sealed === undefined || await cas.getRaw(hash, 'private') !== null) { rest.push(hash); continue }
-      byDomain.set(sealed.domain, [...byDomain.get(sealed.domain) ?? [], [hash, sealed.at]])
-    }
-    for (const [domain, roots] of byDomain) await openSealedContent(cas, epoch => this.#states.key(domain, epoch), roots, asked => this.#states.nodes(domain, asked))
-    return rest
+  /** Sends what the claims of entries name that the service has by now. The writes are done, so nobody waits for it, and what fails is let go: whoever looks for it runs the step. */
+  #publishResults(domain: string, entries: readonly LogEntry[]): void {
+    const cas = this.#modulePrograms?.options.cas, label = domainLabel(this.#domainSpecs.get(domain))!, source = cas === undefined ? null : label === 'public' ? cas : this.#withParts(domain, cas)
+    const results = entries.map(entry => [domain, entry.copy, claimedContent(entry, label)] as const).filter(([, , roots]) => roots.length > 0)
+    if (source === null || results.length === 0) return
+    void this.#whileOpen(() => this.#requested(async () => {
+      for (const result of results) if (this.host !== null) await this.#publishContentChecked(source, this.host, result[2], [result])
+    })).catch(() => { perfCount('session.results.not-sent') })
   }
 
   /** Only what the host does not hold yet goes out, and what it then names as missing (`NamedContent`). */
-  async #publishContentChecked(cas: ContentToSend, host: LogServiceApi, roots: readonly string[]): Promise<number> {
+  async #publishContentChecked(cas: ContentToSend, host: LogServiceApi, roots: readonly string[], results?: PutContentBody['results']): Promise<number> {
     // A machine's next state shares all but a few pages with the one the host already took, so the walk stops at every
     // subtree it took before. A large new graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
     const { here, elsewhere } = await contentToPublish(cas, roots, this.#hostHolds, this.#contentProbe(host))
@@ -4653,14 +4497,14 @@ export class LogSession {
       try {
         // What came with roots that were refused stays there, so it isn't sent again
         sent += next.length
-        await this.#putNodes(cas, host, next, roots)
+        await this.#putNodes(cas, host, next, results === undefined ? roots : [], results)
         // Closed under links: the host found all that lies under the roots
         for (const hash of [...here, ...elsewhere]) this.#hostHolds.add(hash)
         return sent
       } catch (err) {
         const missing = namedMissing(err)
         if (missing === null) throw err
-        named ??= this.#named(cas, roots)
+        named ??= await this.#named(cas, roots)
         const more = await named.take(missing, this.#contentProbe(host))
         if ('why' in more) throw new Error(`${errorMessage(err)}; ${more.why}`, { cause: err })
         this.#hostHolds.clear()
@@ -4672,8 +4516,8 @@ export class LogSession {
   readonly #contentProbe = (host: LogServiceApi) => async (asked: readonly string[]): Promise<readonly string[]> => (await host.holdsContent(this.logId, asked)).held
 
   /** What a host names of what lies under `roots`. A node that isn't here is fetched by itself from whoever within reach has it. */
-  #named(cas: ContentToSend, roots: readonly string[]): NamedContent {
-    return new NamedContent(cas, roots, async hashes => {
+  async #named(cas: ContentToSend, roots: readonly string[]): Promise<NamedContent> {
+    return new (await import('./named-content.js')).NamedContent(cas, roots, async hashes => {
       const own = this.#modulePrograms?.options.cas
       if (own !== undefined) await this.#fetchNodesInto(own, this.host, hashes, null, { links: false, bestEffort: true })
     })
@@ -4696,8 +4540,8 @@ export class LogSession {
     }
   }
 
-  /** Put these nodes on the host. `roots`: what they make whole, or none. */
-  async #putNodes(cas: ContentToSend, host: LogServiceApi, hashes: readonly string[], roots: readonly string[]): Promise<void> {
+  /** Put these nodes on the host. `roots`: what they make whole, or none; `results`: the same for what claims name. */
+  async #putNodes(cas: ContentToSend, host: LogServiceApi, hashes: readonly string[], roots: readonly string[], results?: PutContentBody['results']): Promise<void> {
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0
     const guestCred = !this.#mayWriteIn() && this.#guestCredential !== null
@@ -4716,7 +4560,7 @@ export class LogSession {
       batch = []
       bytes = 0; plainBytes = 0
       const sentBatch = this.#withHostClock(() => host.putContent(this.#request('put_content', this.logId, {
-        nodes, roots: last ? [...roots] : [],
+        nodes, roots: last ? [...roots] : [], ...(last && results !== undefined ? { results } : {}),
         ...(guestCred !== undefined ? { credential: guestCred } : {}),
       })))
       if (last) await sentBatch
@@ -4755,16 +4599,26 @@ export class LogSession {
   async #prepareInlineDeclaredContent(
     domain: string,
     entries: readonly LogEntry[],
-  ): Promise<{ readonly kind: 'none' } | { readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }> {
-    const cas = this.#modulePrograms?.options.cas
-    if (cas === undefined || !this.host) return { kind: 'none' }
+  ): Promise<{ readonly kind: 'none' } | { readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }> {
+    const own = this.#modulePrograms?.options.cas
+    if (own === undefined || !this.host) return { kind: 'none' }
     if (this.publishContent !== LogSession.prototype.publishContent) return { kind: 'separate' }
-    const roots = await unpublishedDeclaredRoots(this.#authoringAccess, domain, entries)
-    if (roots.length === 0) return { kind: 'none' }
+    const roots = await unpublishedDeclaredRoots(this.#authoringAccess, domain, entries), label = domainLabel(this.#domainSpecs.get(domain))!
+    const claimed = entries.map(entry => [domain, entry.copy, claimedContent(entry, label)] as const).filter(([, , named]) => named.length > 0)
+    // What the claims name goes with the writes if all of it is small, otherwise after them: nobody waits for it
+    if (claimed.length > 0) {
+      const all = await this.#inlineContent(label === 'public' ? own : this.#withParts(domain, own), roots, claimed)
+      if (all.kind === 'inline') return all
+    }
+    return roots.length === 0 ? { kind: 'none' } : this.#inlineContent(own, roots, [])
+  }
+
+  async #inlineContent(cas: ContentToSend, roots: readonly string[], results: NonNullable<PutContentBody['results']>):
+    Promise<{ readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }> {
     const MAX_INLINE_NODES = 512
-    const MAX_INLINE_BYTES = 512 * 1024
+    const MAX_INLINE_BYTES = results.length > 0 ? 64 * 1024 : 512 * 1024
     let walked: Awaited<ReturnType<typeof walkContent>>
-    try { walked = await walkContent(cas, roots, this.#hostHolds, MAX_INLINE_NODES, 'public') } catch { return { kind: 'separate' } }
+    try { walked = await walkContent(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#hostHolds, MAX_INLINE_NODES, 'public') } catch { return { kind: 'separate' } }
     if (walked.capped) return { kind: 'separate' }
     const order = walked.here
     const nodes: TransferredCasNode[] = []
@@ -4789,9 +4643,10 @@ export class LogSession {
     const request = this.#request('put_content', this.logId, {
       nodes,
       roots,
+      ...(results.length > 0 ? { results } : {}),
       ...(guestCred !== undefined ? { credential: guestCred } : {}),
     })
-    return { kind: 'inline', request, hashes: [...order, ...walked.elsewhere] }
+    return { kind: 'inline', request, hashes: [...order, ...walked.elsewhere], results: true }
   }
 
   /**
@@ -4818,7 +4673,7 @@ export class LogSession {
     if (problem !== null) return problem
     // The binding declares what it names: the service settles it only once it holds all of it
     await this.#contentAhead(bindContent(params))
-    return this.#submitAuthority([bindAssertion(params)])
+    return this.#submitAuthority([bindAssertion(params)], withApproval(params))
   }
 
   /**
@@ -4900,7 +4755,7 @@ export class LogSession {
     const problem = await this.#batchProblem(plan.assertion, bound.domain, bound)
     if (problem !== null) return problem
     await this.#contentAhead(plan.hashes)
-    const res = await this.#submitAuthority([plan.assertion])
+    const res = await this.#submitAuthority([plan.assertion], withApproval(params))
     return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : res
   }
 
@@ -5024,10 +4879,15 @@ export class LogSession {
     return gained
   }
 
-  /** Settle authority assertions signed by another principal whose keys this device holds (a keyring publishing its wrap key). */
-  async submitAuthorityAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
+  async #approvedChange(approver: Approver, assertions: readonly AuthorityAssertion[]): Promise<AuthoredEntry> {
+    const { creator } = await this.#logGenesis(), { createApprovedAuthorityEntry, withDevice } = await import(/*! @chronolog-lazy */ './session-approvals.js')
+    return createApprovedAuthorityEntry({ logId: this.logId, creator, approver: withDevice(approver, this.authority?.latest().registers, this.identity), now: () => this.#authorNow(AUTHORITY_DOMAIN), assertions })
+  }
+
+  /** Settle authority assertions signed by another principal: one whose keys this device holds (a keyring publishing its wrap key), or an approver. */
+  async submitAuthorityAs(author: LogPrincipalIdentity | Approver, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
     this.#assertOpen()
-    return this.#change(createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions }))
+    return this.#change('ask' in author ? await this.#approvedChange(author, assertions) : createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions }))
   }
 
   /**
@@ -5162,7 +5022,8 @@ export class LogSession {
       if (!assertions.some(a => a.relation === 'group_epoch' && a.group === k.group && a.epoch === epoch)) throw new Error(`SESSION_EPOCH_KEY_UNASSERTED:${k.group}`)
       return { epoch, start: { group: k.group, key: Uint8Array.from(k.key), ...(k.pseudonymSeed !== undefined ? { pseudonymSeed: Uint8Array.from(k.pseudonymSeed) } : {}) } }
     })
-    const made = createAuthorityEntry({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions, ...(options?.shown === undefined ? {} : { shown: options.shown }), ...(options?.along === undefined ? {} : { along: options.along }) })
+    const made = options?.approved !== undefined ? await this.#approvedChange(options.approved, assertions)
+      : createAuthorityEntry({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions, ...(options?.shown === undefined ? {} : { shown: options.shown }), ...(options?.along === undefined ? {} : { along: options.along }) })
     // Waiting from before the entry can fold
     for (const s of starting) this.#startingKeys.set(s.epoch, s.start)
     const res = await this.#change(made, options)
@@ -5608,18 +5469,28 @@ export class LogSession {
     if (this.#interrupted.has(domain)) await this.#whileRunning(() => this.#refold([domain]))
   }
 
+  /** Fetches a window of nodes without what they link. In a private domain they lie sealed, and those that came before say where. */
+  #fetchBeside({ label }: Pick<ReadSource, 'label'>, cas: ContentAddressedStore, host: LogServiceApi, hashes: readonly string[], signal?: AbortSignal): Promise<number> {
+    const stop = signal === undefined ? {} : { signal }
+    return label === 'public' ? this.#fetchNodesInto(cas, host, hashes, null, { links: false, bestEffort: true, ...stop }) : this.#fetchContentInto(cas, hashes, { links: false, ...stop }).then(() => hashes.length)
+  }
+
   // Read only a window around the fault. The enclosing tree can span a
   // whole filesystem. Its cached bytes and unrelated branches do not count
   // towards the window or make a small scan fall back to serial faults.
-  #readAheadWindow(engine: ReadSource, cas: ContentAddressedStore, missing: string, limit: number, topics: Iterable<string>): string[] {
-    if (engine.label !== 'public') return []
+  // `cousins`: after the missing node's own siblings, those below the nodes beside its parent, for a reader that goes through all of them.
+  #readAheadWindow(engine: ReadSource, cas: ContentAddressedStore, missing: string, limit: number, topics: Iterable<string>, cousins = false): readonly string[] {
+    const partition = partitionOf(engine)
     const queue = new Set<string>()
     const seen = new Set<string>()
-    const add = (hash: string) => {
+    const above = new Map<string, string>()
+    const add = (hash: string, parent?: string) => {
       if (seen.has(hash) || queue.size >= 4096) return
       seen.add(hash)
-      const node = cas.getSyncView(hash, 'public')
-      if (node !== null && node.links.length > 0) queue.add(hash)
+      const node = cas.getSyncView(hash, partition)
+      if (node === null || node.links.length === 0) return
+      queue.add(hash)
+      if (parent !== undefined) above.set(hash, parent)
     }
     // Lookahead must never fault unrelated fold pages into memory. Seed the
     // faulting topics first so deep process/RAM trees are visited before unrelated VFS trees, then a few others.
@@ -5634,18 +5505,25 @@ export class LogSession {
     }
     for (const hash of contentResourceHashes(known)) add(hash)
     for (const hash of queue) {
-      const node = cas.getSyncView(hash, 'public')
+      const node = cas.getSyncView(hash, partition)
       if (!node) continue
       const start = node.links.indexOf(missing)
       if (start >= 0) {
-        const batch = [missing]
-        for (let i = 1; i < node.links.length && batch.length < limit; i++) {
-          const child = node.links[(start + i) % node.links.length]!
-          if (!cas.getSyncView(child, 'public')) batch.push(child)
+        const batch = new Set([missing])
+        const take = (links: readonly string[], from: number): void => {
+          for (let i = 0; i < links.length && batch.size < limit; i++) {
+            const child = links[(from + i) % links.length]!
+            // Only what somebody said lies sealed, or in the clear: a hash that nobody spoke of stays here
+            if (!cas.getSyncView(child, partition) && (partition === 'public' || this.#states.knows(child))) batch.add(child)
+          }
         }
-        return batch
+        take(node.links, start + 1)
+        const parent = above.get(hash)
+        const beside = cousins && parent !== undefined ? cas.getSyncView(parent, partition)?.links ?? [] : [], own = beside.indexOf(hash)
+        for (let i = 1; i < beside.length && batch.size < limit; i++) take(cas.getSyncView(beside[(own + i) % beside.length]!, partition)?.links ?? [], 0)
+        return [...batch]
       }
-      for (const child of node.links) add(child)
+      for (const child of node.links) add(child, hash)
     }
     return []
   }
@@ -5665,11 +5543,19 @@ export class LogSession {
     const fetch = (hashes: readonly string[], adaptive: boolean) => scratch
       ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal, ...(adaptive ? { closure: 'adaptive' as const } : {}) })
       : cas ? this.#fetchContentInto(cas, hashes, adaptive ? { closure: 'adaptive' as const } : undefined) : Promise.resolve(0)
-    let windows = engine.label === 'public' ? READ_AHEAD_WINDOWS : 0
+    let windows = READ_AHEAD_WINDOWS
     const facts = new Map(rows.map(r => [r.entry.id, r.entry]))
-    let aborted: unknown
+    let aborted: unknown, named = false
+    /** Beside the first fetch: what the entries' programs need of the maps of content. */
+    const nameable = (to: ContentAddressedStore): void => {
+      named = true
+      const states = engine.topicStates()
+      void import('./content-map.js').then(({ readyToName }) => readyToName(to, states, rows.map(r => r.entry), engine.label === 'public' ? 'public' : 'private', nodes =>
+        this.#fetchContentInto(to, nodes, { links: false, ...(scratch ? { signal: scratch.signal } : {}) }))).catch(() => { /* Whoever needs it asks again */ })
+    }
     /** Whether what `err` lacked is here now. */
     const recover = async (err: FoldInterruptedError): Promise<boolean> => {
+      if (!named && err.reason === 'missing-content' && cas !== undefined) nameable(cas)
       if (live !== undefined && err.reason === 'host-fault') this.#retries.failed(live, err, this.#programsAt(live, rows.find(r => r.entry.id === err.factId)!.authorityPosition))
       const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
       // Nodes their reader reads alone (a run's package roots): all of them in one round trip,
@@ -5688,9 +5574,16 @@ export class LogSession {
       // A node of a tree its reader reads whole: fetch the whole tree in as few answers as its
       // bytes allow, bounded and checked node by node, instead of one restart per node. A
       // scratchpad's tree goes into its own overlay (`cas` is the overlay), stopping at its abort.
-      const trees = fresh.length > 0 ? err.trees.filter(h => !tried.has(h)) : []
+      let trees: readonly string[] = fresh.length > 0 ? err.trees.filter(h => !tried.has(h)) : []
+      for (const h of trees) tried.add(h)
+      if (trees.length > 0 && cas && engine.label !== 'public') {
+        // What lies sealed is asked for by where it lies: the service never hears what it is called
+        const open = await this.#states.openInto(cas, trees, true).catch(() => null)
+        scratch?.signal.throwIfAborted()
+        if (open?.length === 0) return true
+        trees = open ?? []
+      }
       if (trees.length > 0) {
-        for (const h of trees) tried.add(h)
         const host = this.host
         // One tree a run reads whole (a package): pages can show it streaming in
         const shown = trees.length === 1 && this.#contentProgress.active ? new ContentReadProgress(this.#contentProgress, trees) : null
@@ -5769,16 +5662,12 @@ export class LogSession {
             // upload never disables read-ahead (`windows = 0`) for the fold.
             const loads: Promise<number>[] = []
             for (let offset = 0; offset < batch.length; offset += READ_AHEAD_REQUEST_NODES) {
-              loads.push(this.#fetchNodesInto(cas, host, batch.slice(offset, offset + READ_AHEAD_REQUEST_NODES), null, {
-                links: false,
-                bestEffort: true,
-                ...(scratch ? { signal: scratch.signal } : {}),
-              }).catch(() => 0))
+              loads.push(this.#fetchBeside(engine, cas, host, batch.slice(offset, offset + READ_AHEAD_REQUEST_NODES), scratch?.signal).catch(() => 0))
             }
             const counts = await Promise.all(loads)
             if (counts.every(n => n === 0)) windows = 0
             scratch?.signal.throwIfAborted()
-            if (await cas.get(fresh[0]!, 'public') !== null) return true
+            if (await cas.getRaw(fresh[0]!, partitionOf(engine)) !== null) return true
           }
         }
         const topicKeys = faultTopics.length > 0 ? faultTopics : [engine.label]
@@ -6338,6 +6227,7 @@ export class LogSession {
         },
         signedIn: (entry: LogEntry, timeMs: number) => this.#authorityView!.signedIn(entry, timeMs),
         account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position),
+        approved: (entry: LogEntry, topic: string, position: number) => this.#authorityView!.approved(entry, topic, position),
       } : {}),
       // The per-entry budget the topic's domain declares (`DomainRecord.factFuel`)
       fuelBudget: (_principalHex, topic) => ({ mode: 'metered', max: factFuelOf(this.#domainOfTopic(topic)) }),
@@ -6359,11 +6249,15 @@ export class LogSession {
     }))
   }
 
-  /** Write what goes with no command: a rule for a source (`sourceValue`), a root that somebody signed for one, or both. */
-  authorSource(domain: string, { rule, shown, authorTimeMs }: { readonly rule?: unknown; readonly shown?: ShownWithKeys; readonly authorTimeMs?: number }): Promise<AuthoredWrite> {
+  /** Write what goes with no command: a rule for a source (`sourceValue`), a root that somebody signed for one, or both. `approved`: who agrees to a rule. */
+  authorSource(domain: string, { rule, shown, authorTimeMs, approved }: { readonly rule?: unknown; readonly shown?: ShownWithKeys; readonly authorTimeMs?: number; readonly approved?: Approver }): Promise<AuthoredWrite> {
     const says = rule === undefined ? [] : [{ relation: 'source', value: rule }]
     return this.#whileOpen(() => this.#requested(async () => {
       await this.#takeShown(shown, says)
+      if (approved !== undefined) {
+        const { draft, signer } = await (await import(/*! @chronolog-lazy */ './session-approvals.js')).askApprover(this.#authoringAccess, approved, domain, { says })
+        return commitAuthored(this.#authoringAccess, domain, { ...draft, at: this.nextAuthorTime(domain) }, { signer, attest: false })
+      }
       return commitAuthored(this.#authoringAccess, domain, {
         at: authorTimeMs ?? this.nextAuthorTime(domain), commands: [],
         ...(says.length > 0 ? { says } : {}), ...(shown === undefined ? {} : { shown: shown.rows }),
@@ -6376,13 +6270,8 @@ export class LogSession {
    * requests actually executed here. An answer taken from another writer is theirs.
    */
   #attestDerivations(domain: string, entry: LogEntry, signal?: AbortSignal): Promise<AttestedFold> {
-    // Not held yet: its runs seal under the epoch of its time (`epochForFact`)
-    this.#attestingAt.set(entry.id, entry.head.at!)
-    return attestDerivations(this.#derivationAccess, domain, entry, signal).finally(() => { this.#attestingAt.delete(entry.id) })
+    return attestDerivations(this.#derivationAccess, domain, entry, signal)
   }
-
-  /** The times of entries being attested here and not held yet (`#attestDerivations`), by entry id. */
-  readonly #attestingAt = new Map<string, number>()
 
   /**
    * What a write would do, without making it: the entry is signed as `authorCommand` signs it and
@@ -6457,6 +6346,7 @@ export class LogSession {
    */
   async #faultingIn<T>(source: ReadSource, read: () => Promise<T>, topics: ReadonlySet<string>): Promise<T> {
     const tried = new Set<string>()
+    let windows = 0
     for (;;) {
       try { return await read() } catch (err) {
         if (err instanceof TopicPageMiss) { await err.page.hydrate(); continue }
@@ -6472,10 +6362,12 @@ export class LogSession {
           for (const h of alone) tried.add(`alone:${h}`)
           if (await this.fetchContent(alone, undefined, { links: false }).then(() => true, () => false)) continue
         }
-        const batch = this.#readAheadWindow(source, cas, hash, READ_AHEAD_REQUEST_NODES, topics)
+        // One that goes on and on goes through a whole table, whose pages lie in any order: it gets twice as many each time
+        const window = Math.min(READ_AHEAD_REQUEST_NODES * 2 ** Math.max(0, ++windows - READ_AHEAD_LOOKUPS), READ_AHEAD_SCAN_NODES)
+        const batch = this.#readAheadWindow(source, cas, hash, window, topics, window > READ_AHEAD_REQUEST_NODES)
         if (batch.length > 1) {
-          await this.#fetchNodesInto(cas, host, batch, null, { links: false, bestEffort: true }).catch(() => 0)
-          if (await cas.get(hash, 'public') !== null) continue
+          await this.#fetchBeside(source, cas, host, batch).catch(() => 0)
+          if (await cas.getRaw(hash, partitionOf(source)) !== null) continue
         }
         await this.fetchContent([hash], undefined, { links: false })
       }
@@ -7214,7 +7106,7 @@ export class LogSession {
       for (let named: NamedContent | null = null; ;) {
         const refused = of.filter(i => { const res = results[i]!; return !res.ok && res.code === 'CONTENT_UNAVAILABLE' })
         if (refused.length === 0) return
-        named ??= cas === undefined ? null : this.#named(cas, refused.flatMap(i => contentOf({ label: 'public', entry: given[i]!.entry })))
+        named ??= cas === undefined ? null : await this.#named(cas, refused.flatMap(i => contentOf({ label: 'public', entry: given[i]!.entry })))
         const why = named === null ? 'this device keeps no content' : await this.#giveNamed(named, [...new Set(refused.flatMap(i => results[i]!.missing ?? []))])
         // One that can't be helped takes no other with it
         if (why !== null && refused.length > 1) { for (const i of refused) await giveContent([i]); return }
@@ -7991,14 +7883,23 @@ export class LogSession {
     return this.#movable(domain, factId) ? Number(again) : null
   }
 
-  /** From when on this device can write again in `domain` what `entry` says, under the sign-in it was written with: 0 now, `Infinity` once its author signs in again. */
-  #mayWriteFrom(domain: string, entry: LogEntry): number {
+  /**
+   * From when on this device can write in `domain` what `entry` says, under the sign-in it was written with and its own date, or with `anew` dated now: 0 now,
+   * `Infinity` once its author signs in again, or may write here again after their right has ended by the clock.
+   */
+  #mayWriteFrom(domain: string, entry: LogEntry, anew = false): number {
     const { credential } = this.#signInOf(entry), allowance = this.#allowance(domain, credential)
-    if (allowance === null) return 0
+    if (allowance === null) return this.#writeEnded(domain, entry, anew ? this.#nextTime(domain) : entry.head.at!, anew) ? Number.POSITIVE_INFINITY : 0
     // It was written in somebody's name, and isn't sent as nobody's where anyone may write
     if (credential !== null && (allowance === 'none' || credential.expiresAtMs < this.#nextTime(domain))) return Number.POSITIVE_INFINITY
     // A grant that is gone comes back by nothing its author does: written again, it says so
     return allowance === 'none' || allowance.left > 0 ? 0 : allowance.again
+  }
+
+  /** Whether its author's right to write `entry` had ended by the clock before `atMs` (`LogAuthorityView.writeEnded`). Where the program decides who may, there is no such right. */
+  #writeEnded(domain: string, entry: LogEntry, atMs: number, known = false): boolean {
+    const view = this.#authorityView
+    return view !== null && isJoined(view.latest().registers, this.identity.id) && view.writeEnded(this.identity.id, domain, atMs, known) && !view.latest().registers.programsDecide(domain, commandTopics(entry))
   }
 
   /** The sign-in that `entry` goes out with when it is written again: this device's present one, where that is the same account's. */
@@ -8020,21 +7921,25 @@ export class LogSession {
     // Somebody has it, and it may count after all
     if (!late && !this.#unsent.has(factId) && this.factStatus(domain, factId) !== 'final') return Number.POSITIVE_INFINITY
     const entry = this.#entries.known.get(domain)!.get(factId)!
-    return entry.head.at! <= throughMs ? 0 : this.#mayWriteFrom(domain, entry)
+    return entry.head.at! <= throughMs ? 0 : this.#mayWriteFrom(domain, entry, true)
   }
 
-  /** What this device's write `factId` waits for until it is written again, where its author has to know: the next window for guests, or a new sign-in. */
-  waitingAsGuest(factId: string): { readonly reason: 'guest-limit'; readonly againMs: number } | { readonly reason: 'sign-in' } | null {
+  /**
+   * What this device's write `factId` waits for until it is written again, where its author has to know: the next window for guests, a new sign-in, or that
+   * somebody lets them write here again, since their right has ended by the clock.
+   */
+  waitsFor(factId: string): { readonly reason: 'guest-limit'; readonly againMs: number } | { readonly reason: 'sign-in' | 'right-ended' } | null {
     const domain = [...this.#ownUndecided].find(([, ids]) => ids.has(factId))?.[0]
     if (domain === undefined) return null
     const past = this.#pastLimit(domain, factId), late = this.#lateRewritable(domain, factId)
     if (past === null && !late) return null
-    const from = late || this.#unsent.has(factId) || this.factStatus(domain, factId) === 'final' ? this.#mayWriteFrom(domain, this.#entries.known.get(domain)!.get(factId)!) : past!
-    return from === Number.POSITIVE_INFINITY ? { reason: 'sign-in' } : past === null && from === 0 ? null : { reason: 'guest-limit', againMs: Math.max(from, past ?? 0) }
+    const entry = this.#entries.known.get(domain)!.get(factId)!
+    const from = late || this.#unsent.has(factId) || this.factStatus(domain, factId) === 'final' ? this.#mayWriteFrom(domain, entry, true) : past!
+    return from === Number.POSITIVE_INFINITY ? { reason: this.#allowance(domain, this.#signInOf(entry).credential) === null ? 'right-ended' : 'sign-in' } : past === null && from === 0 ? null : { reason: 'guest-limit', againMs: Math.max(from, past ?? 0) }
   }
 
-  /** Writes of the outbox that no sync moves (`waitingAsGuest`). */
-  get waitingAsGuestCount(): number { return this.#pendingOutbox.filter(item => this.waitingAsGuest(item.factId) !== null).length }
+  /** Writes of the outbox that no sync moves (`waitsFor`). */
+  get waitingCount(): number { return this.#pendingOutbox.filter(item => this.waitsFor(item.factId) !== null).length }
 
   /** Whether this device's write `factId` can be written again at all. */
   #movable(domain: string, factId: string): boolean {
@@ -8050,11 +7955,9 @@ export class LogSession {
     return this.revisedWrite(factId) === undefined
   }
 
-  /** Whether this device wrote `entry` while its person's time by a seat in another log was over (`owesSeat`), gave it to nobody, and may write again now. */
+  /** Whether this device wrote `entry` when its person's right to had ended by the clock, and gave it to nobody: dated then it can't count, so it is written again. */
   #madeWhileOut(domain: string, entry: LogEntry): boolean {
-    const view = this.#authorityView, at = entry.head.at
-    if (view === null || at === null || !this.#unsent.has(entry.id) || view.latest().registers.sources.size === 0) return false
-    return seatOver(view.registersAt(at), this.identity.id, at) && this.#mayWriteIn(domain)
+    return entry.head.at !== null && this.#unsent.has(entry.id) && this.#writeEnded(domain, entry, entry.head.at)
   }
 
   /** Whether the log withdrew `factId` of `domain`: `open` while its signers may still refuse the withdrawal. */
@@ -8575,7 +8478,7 @@ export class LogSession {
     // A restart enumerates stored entries by hash. Preserve the fold's original
     // order when assigning fresh times, or an older edit can overwrite a later one.
     const due = [...this.#ownUndecided.keys()].flatMap(d => this.#sweepOwnWrites(d, d === before?.domain ? before.throughMs : undefined)), swept = new Set(due.map(w => w.id))
-    for (const { domain, factId: id, entry } of this.#pendingOutbox) if (!swept.has(id) && this.#madeWhileOut(domain, entry)) due.push({ domain, id, entry })
+    for (const { domain, factId: id, entry } of this.#pendingOutbox) if (!swept.has(id) && this.#madeWhileOut(domain, entry) && this.#againAt(domain, id) === 0) due.push({ domain, id, entry })
     const retries = due.map(({ id, domain, entry }) => ({ id, domain, t: this.#origins.get(id) ?? entry.head.at! }))
     retries.sort(compareAuthored)
     for (const { id, domain } of retries) {
@@ -10224,6 +10127,13 @@ export class LogSession {
     for (const { copy, t, last } of this.#sealedVotable(domain)) { yield { copy, t }; if (last > t) yield { copy, t: last } }
   }
 
+  /** Resolves when this device has said what it has to say by now where voters agree with each other. `publishVotes` doesn't wait for that. */
+  async agreeing(): Promise<void> {
+    const { on } = this.#members
+    await on?.closings.settled()
+    await on?.places.settled()
+  }
+
   /**
    * When `publishVotes` next owes a vote (device clock), or null while it owes none. Nothing else wakes a quiet signer once the
    * writes stop, so a session schedules a sync then.
@@ -10232,7 +10142,7 @@ export class LogSession {
     let next = Number.POSITIVE_INFINITY
     if (this.#votes.error === null) {
       for (const duty of this.#duties()) next = Math.min(next, this.#voteDueOn(duty) ?? Number.POSITIVE_INFINITY)
-      next = Math.min(Math.max(next, this.#votes.leftUntil), this.#members.on?.closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#members.on?.places.dueAt() ?? Number.POSITIVE_INFINITY)
+      next = Math.max(Math.min(next, this.#members.on?.closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#members.on?.places.dueAt() ?? Number.POSITIVE_INFINITY), this.#votes.leftUntil)
     }
     next = Math.min(next, this.#nextBatchDueAt() ?? Number.POSITIVE_INFINITY, this.#presence()?.dueAt() ?? Number.POSITIVE_INFINITY)
     return Number.isFinite(next) ? next : null
@@ -10992,8 +10902,10 @@ export class LogSession {
     this.#foldSaved.set(domain, key)
     this.#noteUnsaved(domain, null)
     perfCount('session.fold-snapshot.saved')
+    // The claims of this device's own writes go to the service after them
+    const entries = this.#entries.known.get(domain), claimed = [...this.#ownUndecided.get(domain) ?? []].flatMap(id => { const entry = entries?.get(id); return entry === undefined ? [] : claimedContent(entry, domainLabel(this.#domainSpecs.get(domain))!) })
     // A live fold that isn't saved is folded anew soon, and saved then. Until then its parts are only in this store
-    if (live !== undefined || held.items.length === cached.applied) this.#states.sweep(domain, finalMs, [...partsNamed(snapshot), ...this.#checkpointParts(domain)], async () => await this.#store?.namedParts(domain) ?? [])
+    if (live !== undefined || held.items.length === cached.applied) this.#states.sweep(domain, finalMs, [...partsNamed(snapshot), ...this.#checkpointParts(domain), ...claimed], async () => await this.#store?.namedParts(domain) ?? [])
   }
 
   // --- This device's own base: where it starts a domain when it opens (`OwnBase`) ---
@@ -11248,6 +11160,7 @@ export class LogSession {
         left ??= await this.#marksAfter(domain, options.after)
         await this.#syncBindings(engine, domain, positionOf(rows[at]!), programs)
         if (next === rows.length) options.last?.(positionOf(rows[at]!))
+        this.#states.comesTo(domain, positionOf(rows[at]!), () => engine.rows())
         const last = batch.at(-1)!, marks = left.splice(0, left.findLastIndex(({ entry }) => compareAuthored(rowOf(entry), last) < 0) + 1)
         const placed = this.#placed(domain, batch, options), folding = marks.length === 0 ? placed : [...placed, ...marks].sort((a, b) => compareAuthored(rowOf(a.entry), rowOf(b.entry)))
         outcomes.push(...await this.#fold(engine, folding, tried, undefined, options.live === true ? domain : undefined))
@@ -11797,10 +11710,24 @@ export class LogSession {
         // Cold/multi-entry replay on a trusting replica: prefetch all shallow claim JSON nodes
         // (`outputRoot` & `readsRoot`, never RAM checkpoints or program closures) in one batched
         // `{ links: false }` round instead of one serial 2-hash HTTP RTT per claimed entry.
-        if (items.length > 1 && domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.host !== null && this.#deriveOptions?.policy?.mode !== 'execute') {
+        const policy = this.#deriveOptions?.policy
+        if (items.length < 2 || this.host === null || policy === undefined || policy.mode === 'execute') return
+        const cas = this.#modulePrograms!.options.cas
+        if (domainLabel(this.#domainSpecs.get(domain)) === 'public') {
           const claimRoots = resultRoots(items.map(r => r.entry), 1024)
           if (claimRoots.length > 0) await this.fetchContent(claimRoots, undefined, { links: false }).catch(() => undefined)
+          return
         }
+        const sealed: (readonly [string, string])[] = []
+        for (const { entry } of items) for (const claim of claimsIn(entry)) {
+          const at = sealedClaim((claim.context as { readonly sealed?: unknown } | null)?.sealed), reads = (claim.context as { readonly reads?: unknown } | null)?.reads
+          if (at === undefined || typeof reads !== 'string' || policy.trustedSigners !== '*' && !policy.trustedSigners.has(claim.signerHex) || !this.#claimAllowed({ signerHex: claim.signerHex, factId: entry.id })) continue
+          for (const [ref, place] of [[claim.outputRoot, at[0]], [reads, at[1]]] as const) {
+            const hash = tryParseCasRef(ref)
+            if (hash !== null && sealed.length < 1024 && await cas.getRaw(hash) === null) sealed.push([hash, place])
+          }
+        }
+        if (sealed.length > 0) await this.#fetchClaimNodes(domain, [], sealed)
       }
       const previous = this.#settledHistory.get(domain) ?? []
       const reuseCached = cached !== undefined && cached.applied <= finalCount &&
@@ -11950,7 +11877,7 @@ export class LogSession {
           policy: { mode: 'claims-only', ...trusted },
           ...(derive?.processProofs !== undefined ? { processProofs: derive.processProofs } : {}),
           claims: hash => claims.claims(hash, label).filter(c => this.#claimAllowed(c)),
-          ...(isPrivate ? {} : { fetchClaimNodes: hashes => this.#fetchClaimNodes(hashes) }),
+          fetchClaimNodes: (hashes, sealed) => this.#fetchClaimNodes(binding.domain, hashes, sealed),
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           recorded: execKey => this.#derivationAnswers.get(execKey),
@@ -13012,6 +12939,8 @@ export class LogSession {
       engines: this.#engines,
       syncBindings: (...args) => this.#syncBindings(...args),
       derivationUses: this.#derivationUses,
+      claimed: { cas: () => this.#modulePrograms?.options.cas, states: this.#states, hostHolds: this.#hostHolds },
+      claimAnySize: this.#deriveOptions?.claimAnySize === true,
       foldedCount: domain => this.#runs.has(domain) ? null : this.#liveFolds.get(domain)?.items.length ?? null,
       abortable: this.#abortable,
       fold: (...args) => this.#fold(...args),
@@ -13065,6 +12994,7 @@ export class LogSession {
       sealForNow: items => sealForNow(this.#authoringAccess, items),
       publishDeclaredContent: (...args) => this.#publishDeclaredContent(...args),
       prepareInlineDeclaredContent: (domain, entries) => this.#prepareInlineDeclaredContent(domain, entries),
+      publishResults: (domain, entries) => { this.#publishResults(domain, entries) },
       noteHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
       clearHostHolds: () => { this.#hostHolds.clear() },
       obtainGroupKey: (...args) => this.#obtainGroupKey(...args),
@@ -13201,7 +13131,7 @@ export class LogSession {
     if (this.#checkpointsAccessView !== undefined) return this.#checkpointsAccessView
     const session = this
     return this.#checkpointsAccessView = {
-      prunedBehind: this.#prunedBehind, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, entries: this.#entries, keyOf: this.keyOf, keys: this.keys,
+      prunedBehind: this.#prunedBehind, lacksContent: domain => this.lacksContent(domain), checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, entries: this.#entries, keyOf: this.keyOf, keys: this.keys,
       finality: domain => this.finality(domain),
       decide: domain => this.#decide(domain),
       logRows: (domain, count) => this.#logRows(domain, count),
@@ -13270,12 +13200,16 @@ export class LogSession {
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       identity: this.identity,
       logId: this.logId,
+      creator: () => this.#genesis!.creator,
       get service() { return session.#host },
       get online() { return session.#online },
       withDomainLock: (...args) => this.#withDomainLock(...args),
       writing: (domain, authorTime) => this.#startWriting(domain, authorTime),
       ownWrite: (domain, factId, origin) => this.#noteOwnWrite(domain, factId, origin),
+      learnKey: publicKey => { this.keys.add(publicKey) },
       canIAttest: (...args) => this.#canIAttest(...args),
+      claimed: { cas: () => this.#modulePrograms?.options.cas, states: this.#states, hostHolds: this.#hostHolds },
+      claimAnySize: this.#deriveOptions?.claimAnySize === true,
       attestDerivations: (...args) => this.#attestDerivations(...args),
       rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
       appendLive: (domain, entry, prepared) => this.#appendLive(domain, entry, entry.id, prepared),

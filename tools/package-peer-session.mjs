@@ -155,9 +155,10 @@ assert.deepEqual(entriesLoadedTooEarly(root, [bundled.metafile, browserBundled.m
 }
 
 // One ML-DSA-65 module for every entry (shared chunks): a copy per entry would mean a page and its
-// Worker hold several wasm instances and verification memos, and a workerd host installs only one
+// Worker hold several wasm instances and verification memos, and a workerd host installs only one.
+// The approval window has its own: it is a page by itself, on another origin, that loads no other entry
 const mldsaCopies = Object.entries(runtimeModules)
-  .filter(([, mod]) => mod.inputs.includes('packages/protocol/src/mldsa65-wasm.ts')).map(([path]) => path);
+  .filter(([path, mod]) => path !== 'approval-window.mjs' && mod.inputs.includes('packages/protocol/src/mldsa65-wasm.ts')).map(([path]) => path);
 assert(mldsaCopies.length === 1, `The session artifact must embed ML-DSA-65 once, found ${mldsaCopies.length}: ${mldsaCopies.join(', ')}`);
 
 // Include compiled sqlite-cas.wasm + manifest for zero-node-gyp deterministic SQLite-CAS in Node, Browser & Cloudflare Workers!
@@ -168,7 +169,7 @@ const sqliteManifestBytes = await readFile(sqliteManifestPath);
 const sqliteManifest = JSON.parse(sqliteManifestBytes.toString('utf8'));
 assert.equal(hash(sqliteWasmBytes), sqliteManifest.wasmSha256, 'sqlite-cas.wasm digest mismatch against manifest.json');
 
-const exampleFiles = ['local-log', 'seat-log', 'reducer', 'admission-trace', 'interpretation'].map(name => `examples/${name}.mjs`);
+const exampleFiles = ['local-log', 'seat-log', 'reducer', 'admission-trace', 'interpretation', 'logs', 'people-from-home', 'row-from-another-log'].map(name => `examples/${name}.mjs`);
 const declaration = declarations(Object.values(entries));
 const inputs = [...new Set([
   ...runtimeInputs, ...declaration.inputs, ...exampleFiles,

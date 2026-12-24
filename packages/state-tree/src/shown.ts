@@ -61,8 +61,9 @@ const isMs = (v: unknown): v is number => Number.isSafeInteger(v) && (v as numbe
 export const sourceValue = (name: string, { of: [log, domain], who, from, ...rule }: SourceRule): Readonly<Record<string, unknown>> =>
   ({ name, ...rule, of: [hexToBytes(log), domain], who: who === null ? null : who.map(hexToBytes), from: from === null ? null : { number: from.number, hash: hexToBytes(from.hash) } })
 
-/** The same read back, if it can be a rule. */
-export function readSourceRule(v: unknown): { readonly name: string; readonly rule: SourceRule } | null {
+/** The same read back, if it can be a rule. A name alone: the domain goes by that source no longer. */
+export function readSourceRule(v: unknown): { readonly name: string; readonly rule: SourceRule | null } | null {
+  if (isRecord(v) && Object.keys(v).join() === 'name') return typeof v['name'] === 'string' && SOURCE_NAME.test(v['name']) ? { name: v['name'], rule: null } : null
   if (!isRecord(v) || Object.keys(v).sort().join() !== 'age,at,from,name,need,of,old,sample,stronger,who') return null
   const { name, of, at, who, need, sample, old, age, stronger, from } = v
   if (typeof name !== 'string' || !SOURCE_NAME.test(name) || !Array.isArray(of) || of.length !== 2 || !isHash(of[0]) || typeof of[1] !== 'string' || of[1].length === 0) return null

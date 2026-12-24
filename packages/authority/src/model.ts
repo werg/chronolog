@@ -61,7 +61,7 @@ const KEYRING = /^keyring:[a-z0-9][a-z0-9._:-]{0,127}$/u
 export const deviceSubject = (principalIdHex: string): string => `pid:${principalIdHex}`
 export const accountSubject = (accountId: string): string => `acct:${accountId}`
 export const groupSubject = (name: string): string => `grp:${name}`
-/** Everybody in `audience` of the log that this one names `source` (docs/SHOWN.md §4). */
+/** Everybody in `audience` of the log that this one names `source` (docs/SHOWN.md §1). */
 export const fromSubject = (source: string, audience: string): string => `from:${source}/${audience}`
 /** The source and the audience of such a group, or null. */
 export function fromOf(group: string): { readonly source: string; readonly audience: string } | null {

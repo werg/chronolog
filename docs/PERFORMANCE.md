@@ -240,8 +240,8 @@ all three to a limit and fails when something meant for later is in the first tw
 - **What members need who vote and may lie** (43 KB unpacked, and 21 KB of the agreement among them): closings, histories by topic,
   presence and groups load while a session opens whose log's policy asks for them (`log-session-members.ts`).
 - **What few pages do**: the check of P-256 signatures in a program, direct
-  connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, and the
-  runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.
+  connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, content of
+  private domains, recovery through guardians, and the runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.
 
 Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
 for use offline. When a part arrives never changes a result.

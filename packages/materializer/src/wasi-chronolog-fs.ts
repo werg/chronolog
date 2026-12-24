@@ -245,8 +245,8 @@ const COMMAND_LIMITS = { maxBytes: Number.MAX_SAFE_INTEGER, maxNodes: Number.MAX
 export interface ChronologFsHost {
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition | 'any'
-  /** The sealed content of a private domain, where all of `/src` is. */
-  readonly content?: Pick<RunContent, 'get' | 'namedList' | 'seal' | 'sealList'> | undefined
+  /** What people of a private domain sealed themselves and put into `/src`. */
+  readonly content?: Pick<RunContent, 'get' | 'namedList'> | undefined
   /** Charge the run for `bytes` of a source tree read for it. */
   readonly charge: (bytes: number) => void
   readonly timeMs: number
@@ -328,10 +328,6 @@ const gitFile = (mode: number, bytes: Uint8Array): Pick<SourceTreeEntry, 'mode' 
 /** Whether both are the same to Git, or both are not there: sealing the same content twice gives two references. */
 const sameObject = (a: Pick<SourceTreeEntry, 'mode' | 'sha'> | undefined, b: Pick<SourceTreeEntry, 'mode' | 'sha'> | undefined): boolean =>
   a === b || (a !== undefined && b !== undefined && a.mode === b.mode && a.sha === b.sha)
-/** `work` for each of `items`, a few at a time. */
-async function atOnce<T>(items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
-  for (let i = 0; i < items.length; i += 8) await Promise.all(items.slice(i, i + 8).map(work))
-}
 const parentPath = (path: string): string => path.slice(0, path.lastIndexOf('/')) || '/'
 
 function bytesReader(bytes: Uint8Array): StoredFile {
@@ -1445,7 +1441,7 @@ export class ChronologFs {
    * a file it had changed before a fork commits what it was at the fork first, so that the other side
    * can tell which version its own goes on from: both commits land, or neither.
    */
-  async flushWrites(blobs: StagedContent[]): Promise<void> {
+  flushWrites(blobs: StagedContent[]): void {
     if (!this.#srcChanged || (this.#srcOverlay.size === 0 && this.#srcDeleted.size === 0)) return
     const from = this.#ensureSrcBase()
     if (from === null || !this.#host.canWrite(from.topic)) return
@@ -1456,7 +1452,7 @@ export class ChronologFs {
     let base = onto
     for (const state of own) {
       const message = state !== states[last] ? 'Files as they were when this process was forked' : untold === undefined ? 'Update /src' : `Update /src\n\n${untold}`
-      const next = await this.#commitState(base, state, message, blobs, entries)
+      const next = this.#commitState(base, state, message, blobs, entries)
       if (next === null) continue
       commits.push(next.commit)
       base = next.base
@@ -1487,23 +1483,20 @@ export class ChronologFs {
 
   /**
    * The commit that makes `state` of `base`, or null where it is that already. Only directories
-   * with a change below them are read and written again; every other entry stays as it is. In a
-   * private domain what is written is sealed: once for each file written (`entries` has those of the
-   * commits before) and each directory that changed. The run has read each of those: a call that
-   * changes one that cannot be read fails.
+   * with a change below them are read and written again; every other entry stays as it is
+   * (`entries` has the files of the commits before). The run has read each of those directories: a
+   * call that changes one that cannot be read fails.
    */
-  async #commitState(base: SrcBase, state: SrcState, message: string, blobs: StagedContent[], entries: Map<SrcOverlayFile, SourceTreeEntry>): Promise<{ readonly base: SrcBase; readonly commit: JsonValue } | null> {
+  #commitState(base: SrcBase, state: SrcState, message: string, blobs: StagedContent[], entries: Map<SrcOverlayFile, SourceTreeEntry>): { readonly base: SrcBase; readonly commit: JsonValue } | null {
     const written: StagedContent[] = []
-    const { content } = this.#host
-    const publicRef = (bytes: Uint8Array, mediaType: string): JsonValue => {
+    // By its own hash in a private domain too: then a run comes to the same under every key. What carries it to others seals it
+    const visibility = this.#host.partition === 'public' ? 'public' : 'private'
+    const store = (bytes: Uint8Array, mediaType: string): JsonValue => {
       written.push(bytes)
-      return { profile: 'chronolog-blob-v2', visibility: 'public', hash: computeBlobDagHash(bytes), bytes: bytes.byteLength, mediaType }
+      return { profile: 'chronolog-blob-v2', visibility, hash: computeBlobDagHash(bytes), bytes: bytes.byteLength, mediaType }
     }
-    const store = (bytes: Uint8Array): Promise<JsonValue> => content?.seal(bytes, 'application/octet-stream') ?? Promise.resolve(publicRef(bytes, 'application/octet-stream'))
-    const storeTree = async (tree: JsonValue): Promise<string> => {
-      const bytes = utf8(JSON.stringify(tree))
-      if (content !== undefined) return content.sealList(bytes, tree, SOURCE_TREE_MEDIA_TYPE)
-      const { root, nodes } = contentListNodes(publicRef(bytes, SOURCE_TREE_MEDIA_TYPE), tree)
+    const storeTree = (tree: JsonValue): string => {
+      const { root, nodes } = contentListNodes(store(utf8(JSON.stringify(tree)), SOURCE_TREE_MEDIA_TYPE), tree)
       written.push(nodes)
       return casRef(root)
     }
@@ -1515,18 +1508,18 @@ export class ChronologFs {
       return changed.get(dir)!
     }
     for (const path of state.deleted) changes(parentPath(path)).set(nameOf(path), null)
-    await atOnce([...state.files], async ([path, file]) => {
+    for (const [path, file] of state.files) {
       const name = nameOf(path)
       let entry = entries.get(file)
       if (entry === undefined) {
         if (file.content instanceof PagedFile) {
           const bytes = file.content.bytes()
-          entry = { name, ...gitFile(file.mode, bytes), ref: await store(bytes) }
+          entry = { name, ...gitFile(file.mode, bytes), ref: store(bytes, 'application/octet-stream') }
         } else entry = { ...file.content, name }
         entries.set(file, entry)
       }
       changes(parentPath(path)).set(name, entry)
-    })
+    }
 
     let { files, bytes } = base
     const count = (entry: SourceTreeEntry, by: 1 | -1): void => {
@@ -1535,7 +1528,7 @@ export class ChronologFs {
       bytes += by * refBytes(entry.ref)
     }
     let root: SourceTreeEntry | undefined
-    const write = async (dir: string): Promise<void> => {
+    const write = (dir: string): void => {
       const before = this.#baseDir(base, dir, state.deleted), gone = this.#srcDeletedAnc(dir, state.deleted)
       const after = new Map(gone ? NO_ENTRIES : before)
       for (const [name, entry] of changed.get(dir)!) if (entry === null) after.delete(name); else after.set(name, entry)
@@ -1546,7 +1539,7 @@ export class ChronologFs {
       // Git has no empty directory, but for the root
       if (after.size === 0 && dir !== '/') { changes(parentPath(dir)).set(name, null); return }
       const inOrder = inGitOrder(after.values())
-      const ref = await storeTree({ format: SOURCE_TREE_FORMAT, entries: inOrder.map(e => [e.name, e.mode, e.sha, e.ref]) })
+      const ref = storeTree({ format: SOURCE_TREE_FORMAT, entries: inOrder.map(e => [e.name, e.mode, e.sha, e.ref]) })
       // The next commit of this run goes on from it
       this.#sourceTrees.set(ref, after)
       const entry: SourceTreeEntry = { name, mode: TREE_MODE, sha: gitObjectSha('tree', encodeGitTree(inOrder)), ref }
@@ -1556,7 +1549,7 @@ export class ChronologFs {
     // The deepest first: a directory is written once those in it are
     const levels: string[][] = []
     for (const dir of changed.keys()) (levels[dir === '/' ? 0 : dir.split('/').length - 1] ??= []).push(dir)
-    for (const level of levels.reverse()) await atOnce(level, write)
+    for (const level of levels.reverse()) level.forEach(write)
     if (root === undefined) return null
 
     pushAll(blobs, written)
