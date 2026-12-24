@@ -597,7 +597,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
+  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
@@ -1505,6 +1505,7 @@ export class LogSession {
     this.identity = options.identity
     this.orderingKey = options.orderingKey ?? null
     this.#gatherMs = options.gatherMs ?? CONTACT_MS
+    this.validates = options.validates ?? true
     if (this.orderingKey?.publicKeyHex === this.identity.publicKeyHex) throw new Error('ORDERING_KEY_IN_USE: the session orders with a key of its own, not with its identity')
     this.interests = new TopicAffinityController(options.topicAffinity)
     this.interests.onChange(() => {
@@ -8691,6 +8692,11 @@ export class LogSession {
   // --- When another orderer goes on from before what is final here ---
 
   readonly #gatherMs: number
+  /**
+   * Whether this device votes while it is there, where a log's members do. Switched off, it doesn't answer the next call, and so votes no more from the period after it on. Until then
+   * it does, as the others count on it. Closing the session is always possible too: then they wait for it until the period ends.
+   */
+  validates: boolean
   readonly #contactClock = new ContactClock()
   /** By domain and fact: what was final here and is so no more, until this device's person has seen it. */
   readonly #givenUp = new Map<string, Map<string, GivenUp>>()
@@ -9723,8 +9729,11 @@ export class LogSession {
     }
     // Whoever may vote while they are there says so, to vote from the next period on
     const call = domain === AUTHORITY_DOMAIN ? this.#call() : null
-    return call === null || closed >= call.callMs || !capable(call.genesis, call.registers, this.identity.id, 'anchor', undefined, this.#now()) ? null : { policy: call.policy, until: call.callMs, here: true }
+    return call === null || !this.validates || closed >= call.callMs || !capable(call.genesis, call.registers, this.identity.id, 'anchor', undefined, this.#now()) ? null : { policy: call.policy, until: call.callMs, here: true }
   }
+
+  /** How far this device closes the authority: to close the call is to say that one is there for the next period, too. */
+  #staysUntil(): number { return this.validates ? Number.POSITIVE_INFINITY : (this.#call()?.callMs ?? Number.POSITIVE_INFINITY) - 1 }
 
   /** The next time that whoever is there says so (member-presence.ts), and where things stand; null where nobody asks for that. */
   #call() {
@@ -9784,7 +9793,7 @@ export class LogSession {
     if (call === null || !call.voters.keys.includes(me) || this.#opensWriting) return null
     const nowMs = this.#now(), { registers } = call, voters = presentSegment(call.voters, call.oneLiarIn), known = registers.chains.get(me), { periodMs, noticeMs } = VOTING_PERIODS
     if (groupCount(voters.signers.length, voters.liars!) === 1 || !capable(call.genesis, registers, me, 'anchor', undefined, nowMs)) return null
-    if (known === undefined || call.from > known.first + CHAIN * periodMs) return { from: call.from, first: call.from, atMs: Math.max(nowMs, this.#opensAgainMs) }
+    if (known === undefined || call.from > known.first + CHAIN * periodMs) return !this.validates ? null : { from: call.from, first: call.from, atMs: Math.max(nowMs, this.#opensAgainMs) }
     // Those of the period before the call's while there is time, or else, once its voters are fixed, those of the call's own
     for (const from of [call.from - periodMs, call.from]) {
       const fixedMs = from - noticeMs, atMs = Math.max(closesAt(call.policy, fixedMs) + HEARD_MS, this.#opensAgainMs)
@@ -9905,7 +9914,7 @@ export class LogSession {
   #say(domain: string, { policy, until, here = false }: { readonly policy: ResolvedSettlement; readonly until: number; readonly here?: boolean }, closeThrough: number, atMs: number): Partial<Vote> | null {
     const book = this.#votes.book(domain), closed = this.#closedHere(domain), writing = this.#oldestWriting(domain)
     // This device's own write, dated and still being written, is listed by the next vote: none closes past it
-    const through = closableThrough(policy, Math.min(atMs - policy.slackMs, writing === undefined ? Number.POSITIVE_INFINITY : writing - 1))
+    const through = closableThrough(policy, Math.min(atMs - policy.slackMs, writing === undefined ? Number.POSITIVE_INFINITY : writing - 1, domain === AUTHORITY_DOMAIN ? this.#staysUntil() : Number.POSITIVE_INFINITY))
     const list: { readonly copy: string; readonly t: number; readonly at: number | null }[] = []
     let needsClose = closeThrough > closed || until <= through
     // A listing says nothing about a date later than its vote: before a hidden one is closed over, it is listed again
@@ -9947,7 +9956,7 @@ export class LogSession {
         const duties = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()].flatMap(domain => { const voting = this.#byTopic(domain) ? null : this.#votingPolicy(domain); return voting === null ? [] : [{ domain, ...voting }] })
         const closing = this.#closingDue(duties.map(d => d.policy)), call = this.#call()
         for (const { domain, ...duty } of duties) {
-          const { policy } = duty, asked = domain === AUTHORITY_DOMAIN && call !== null && closesAt(policy, call.callMs) <= this.#now() ? call.callMs : Number.NEGATIVE_INFINITY
+          const { policy } = duty, asked = domain === AUTHORITY_DOMAIN && call !== null && this.validates && closesAt(policy, call.callMs) <= this.#now() ? call.callMs : Number.NEGATIVE_INFINITY
           const tip = this.#votes.held(domain)?.tip(this.#votes.self)
           if (tip !== undefined && this.#now() < tip.atMs + Math.max(policy.intervalMs, 1)) continue
           // Declared content that lies here already counts at once
@@ -10033,10 +10042,12 @@ export class LogSession {
       if (Number.isFinite(until)) next = Math.min(next, Math.max(earliest, closesAt(policy, until)))
       if (here) continue
       const call = domain === AUTHORITY_DOMAIN ? this.#call() : null
-      if (call !== null && closed < call.callMs) next = Math.min(next, Math.max(earliest, closesAt(policy, call.callMs)))
+      if (call !== null && this.validates && closed < call.callMs) next = Math.min(next, Math.max(earliest, closesAt(policy, call.callMs)))
       // Unlisted here: list it at the next interval, once its date and its content have come. Not closed: close past it once its window passed
       for (const one of this.#votable(domain, now)) if (one.last > closed && this.#unlisted(domain, one)) next = Math.min(next, Math.max(earliest, one.t))
-      for (const { t, slack } of times) if (t > closed) next = Math.min(next, Math.max(earliest, closesAt(policy, t, slack)))
+      // Whoever leaves closes nothing between the call and when the voters are fixed
+      const stays = domain === AUTHORITY_DOMAIN ? this.#staysUntil() : Number.POSITIVE_INFINITY
+      for (const { t, slack } of times) if (t > closed) next = Math.min(next, Math.max(earliest, closesAt(policy, t, slack), t > stays ? call!.fixedMs + 1 : 0))
     }
     if (this.#votes.error === null) next = Math.min(next, this.#closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#places.dueAt() ?? Number.POSITIVE_INFINITY)
     next = Math.min(next, this.#nextBatchDueAt() ?? Number.POSITIVE_INFINITY, this.#presentDueAt() ?? Number.POSITIVE_INFINITY, this.#opensDue()?.atMs ?? Number.POSITIVE_INFINITY)

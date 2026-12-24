@@ -137,6 +137,27 @@ describe('a log whose members vote while they are there', () => {
     expect(fresh.authority!.signerSegments(policy!, after).at(-1)!.signers).toEqual([...ids].sort())
   }, 60_000)
 
+  it('lets a device that would rather not vote go at the end of the period, and come back when it likes', async () => {
+    const { clock, ids, sessions } = await world(5), [tired] = sessions as [LogSession]
+    tired.validates = false
+    // It still votes for the others in this period
+    await lasts(clock, sessions, tired, 'still here')
+    await run(clock, sessions, CALL - 1_000, HOUR / 4)
+    // Not asked for anything before the voters are fixed
+    await run(clock, sessions, CALL + ANSWER_MS - 1_000)
+    expect(tired.nextVoteDueAt() ?? Number.POSITIVE_INFINITY).toBeGreaterThan(clock.t)
+    await settle(clock, sessions)
+    for (const s of sessions) expect(votersAt(s, NEXT)).toEqual([...ids.slice(1)].sort())
+    clock.t = NEXT + 5 * 60_000
+    await gossip(sessions)
+    await lasts(clock, sessions, tired, 'reads and writes as always')
+    expect(tired.signsFinality).toBe(false)
+    tired.validates = true
+    await run(clock, sessions, CALL + HOUR - 1_000, HOUR / 4)
+    await settle(clock, sessions, NEXT + HOUR)
+    for (const s of sessions) expect(votersAt(s, NEXT + HOUR)).toEqual([...ids].sort())
+  }, 120_000)
+
   it('stops one who is removed at once, and what a decision takes stays the same until the period ends', async () => {
     const { clock, ids, sessions, owner, logId } = await world(5), out = ids[2]!
     clock.t += 1_000

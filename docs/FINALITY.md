@@ -329,6 +329,9 @@ if fewer would be, those of the period before go on, as they do when no entry be
 A segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than `(n + L) / 2` of them.
 Whoever loses `anchor` stops counting at once, but still weighs in what a decision takes until the period ends.
 
+A device need not vote. With `validates: false`, or `validate(false)` in an application, it doesn't answer the next call and is no voter from the next period on. It reads, writes and pays as always.
+An app may decide that by its battery and connection. The call is asked of a device again as soon as that is switched on.
+
 Somebody who comes in the middle of a period reads, writes and pays as always, and votes from the next one on. Somebody who leaves without a word is waited for until
 the period ends. Everybody enrolled who is there gives one vote an hour even if nothing else happens, and that vote reaches everybody.
 
