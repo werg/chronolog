@@ -73,7 +73,7 @@ import {
 } from './log-session.js'
 import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-session.js'
 import { LogAuthorityView } from './log-authority-view.js'
-import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
+import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, RECOVERY_COMMITMENTS, sealRecoveryShare } from './log-recovery.js'
 import type { DomainProgram } from '@chronolog/kernel'
 import { recoveryOf, type StandingRecovery } from './authority-standing.js'
 import { newestNo, keyNo, keptLockbox } from './log-testing.js'
@@ -1890,6 +1890,8 @@ describe('guardian recovery', () => {
     issuerHex: issuer.publicKeyHex, issuedAtMs, expiresAtMs: issuedAtMs + 60_000,
     signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: device.publicKeyHex, accountId, issuedAtMs, expiresAtMs: issuedAtMs + 60_000 }),
   })
+  /** What a request commits to: these tests compare no numbers, except the one that says so. */
+  const COMMITMENTS = Array.from({ length: RECOVERY_COMMITMENTS }, (_, i) => i.toString(16).padStart(64, '0'))
   // Keys are slow to make: one pool for the block
   const guardianKeys = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const spare = [createLogIdentity(), createLogIdentity()]
@@ -1913,7 +1915,7 @@ describe('guardian recovery', () => {
     // The guardians recover the owner's account: a requesting device carries the issuer's sign-in for it
     const request = (device: LogPrincipalIdentity, timeMs = 1_000, accountId: string | null = 'acct:owner') =>
       s.submit(device, [{
-        relation: 'recovery_request', wrapKeyHex: Buffer.from(device.wrapPublicKey).toString('hex'), label: 'new laptop',
+        relation: 'recovery_request', commitments: COMMITMENTS, wrapKeyHex: Buffer.from(device.wrapPublicKey).toString('hex'), label: 'new laptop',
         ...(accountId !== null ? { attestation: attest(s.issuer, device, accountId, timeMs) } : {}),
       }], timeMs)
     return { ...s, config, answer: answerFor(s), request, rebuild: rebuildFor(s) }
@@ -2047,14 +2049,33 @@ describe('guardian recovery', () => {
     expect(s.request(eve, 1_000, null)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
     expect(s.request(eve, 1_000, 'acct:eve')).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
     const wrapKeyHex = Buffer.from(eve.wrapPublicKey).toString('hex')
-    expect(s.submit(eve, [{ relation: 'recovery_request', wrapKeyHex, attestation: attest(eve, eve, 'acct:owner', 1_000) }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
-    expect(s.submit(eve, [{ relation: 'recovery_request', wrapKeyHex, attestation: attest(s.issuer, eve, 'acct:owner', 1_000) }], 1_000_000)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
-    expect(s.submit(eve, [{ relation: 'recovery_request', wrapKeyHex, attestation: attest(s.issuer, device, 'acct:owner', 1_000) }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
+    expect(s.submit(eve, [{ relation: 'recovery_request', commitments: COMMITMENTS, wrapKeyHex, attestation: attest(eve, eve, 'acct:owner', 1_000) }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
+    expect(s.submit(eve, [{ relation: 'recovery_request', commitments: COMMITMENTS, wrapKeyHex, attestation: attest(s.issuer, eve, 'acct:owner', 1_000) }], 1_000_000)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
+    expect(s.submit(eve, [{ relation: 'recovery_request', commitments: COMMITMENTS, wrapKeyHex, attestation: attest(s.issuer, device, 'acct:owner', 1_000) }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
     expect([...s.regs().recoveryRequests.keys()]).toEqual([device.id])
     // A device the log knows as the account (its attested join) asks without carrying the sign-in again
     const laptop = createLogIdentity()
     expect(s.join(laptop, 'acct:owner', 1_000, 1_000).ok).toBe(true)
     expect(s.request(laptop, 1_000, null).ok).toBe(true)
+  })
+
+  it('hands on the values of a number people compare: the guardian\'s first, each once, and other commitments begin anew', async () => {
+    const s = await withGuardians(), [device, other] = spare as [LogPrincipalIdentity, LogPrincipalIdentity], [g0, g1] = guardianKeys as [LogPrincipalIdentity, LogPrincipalIdentity]
+    const [one, two] = ['aa'.repeat(32), 'bb'.repeat(32)], say = (who: LogPrincipalIdentity, valueHex: string, guardian = g0, of = device) => s.submit(who, [{ relation: 'recovery_number', deviceHex: of.id, guardianHex: guardian.id, valueHex }])
+    expect(say(g0, one)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
+    expect(s.request(device).ok).toBe(true)
+    // Before the delay of the shares: a number says nothing but that both see the same
+    expect(say(device, two)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_NUMBER' })
+    for (const who of [other, g1, s.owner]) expect(say(who, one)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_NUMBER' })
+    expect(say(other, one, other)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_NOT_GUARDIAN' })
+    expect([say(g0, one).ok, say(g0, one).ok, say(device, two).ok, say(device, two).ok]).toEqual([true, true, true, true])
+    for (const who of [g0, device]) expect(say(who, 'cc'.repeat(32))).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_NUMBER' })
+    expect(recoveryOf(s.regs(), device.id)!.numbers).toEqual([{ principalHex: g0.id, shareIndex: 1, label: 'g0', valueHex: one, opened: true, shared: false }])
+    expect(s.request(device, 2_000).ok).toBe(true)
+    expect(recoveryOf(s.regs(), device.id)!.numbers).toHaveLength(1)
+    const anew = [...COMMITMENTS].reverse(), wrapKeyHex = Buffer.from(device.wrapPublicKey).toString('hex')
+    expect(s.submit(device, [{ relation: 'recovery_request', wrapKeyHex, commitments: anew, attestation: attest(s.issuer, device, 'acct:owner', 3_000) }], 3_000).ok).toBe(true)
+    expect(s.regs().recoveryRequests.get(device.id)).toMatchObject({ requestedAtMs: 1_000, commitments: anew, numbers: {} })
   })
 
   it('without an account, refuses new requests when full instead of evicting, and never drops one holding a share', async () => {
@@ -2066,7 +2087,7 @@ describe('guardian recovery', () => {
     expect(s.submit(owner, [{ relation: 'guardians', guardians: config }]).ok).toBe(true)
     expect(s.regs().guardians!.accountId).toBe(undefined)
     expect(s.regs().guardians!.principalHex).toBe(owner.id)
-    const ask = (d: LogPrincipalIdentity, t: number) => s.submit(d, [{ relation: 'recovery_request', wrapKeyHex: Buffer.from(d.wrapPublicKey).toString('hex') }], t)
+    const ask = (d: LogPrincipalIdentity, t: number) => s.submit(d, [{ relation: 'recovery_request', commitments: COMMITMENTS, wrapKeyHex: Buffer.from(d.wrapPublicKey).toString('hex') }], t)
     const real = spare[0]!
     expect(ask(real, 1_000).ok).toBe(true)
     expect(s.submit(guardianKeys[0]!, [{ relation: 'recovery_share', principalHex: real.id, sealedShare: config.guardians[0]!.sealedShare }], 1_000).ok).toBe(true)
@@ -2092,7 +2113,7 @@ describe('guardian recovery', () => {
     // A key without an account sets them: the recovered key takes its grants
     expect(s.submit(keyOnly, [{ relation: 'guardians', guardians: await make() }]).ok).toBe(true)
     const device = spare[1]!
-    expect(s.submit(device, [{ relation: 'recovery_request', wrapKeyHex: Buffer.from(device.wrapPublicKey).toString('hex') }]).ok).toBe(true)
+    expect(s.submit(device, [{ relation: 'recovery_request', commitments: COMMITMENTS, wrapKeyHex: Buffer.from(device.wrapPublicKey).toString('hex') }]).ok).toBe(true)
     expect((await answerFor(s)(0, device, 1_000)).ok).toBe(true)
     const keyring = await rebuildFor(s)(device)
     expect(s.submit(keyring, [{ relation: 'recover', principalHex: device.id }]).ok).toBe(true)

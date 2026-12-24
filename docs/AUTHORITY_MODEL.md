@@ -357,6 +357,8 @@ has its own scope (`home:unconfirmed`), and the confirmed one takes its place un
 four digits, and a person compares them. It takes three messages: the asking device sends a commitment to its words and a random value (`NumberAsker.commitment`), the other answers with its own
 (`NumberAnswerer.answer`), and only then the asker opens (`NumberAsker.open`, `NumberAnswerer.check`). Whoever is in between has one guess in 10,000. `NumberAttempts` keeps it at one: a number that
 didn't match, or two exchanges in a row that broke off, end it, and only a link or a picture code goes from there. Store its `history`, or opening the page anew gives another guess.
+The three messages may take days: the asker stores what `NumberAsker.kept` gives, before it sends its opening, and an answerer that gets a secret of its device answers the same request with the
+same value each time. Recovery by helpers does it so, with the messages on the log ([ARCHITECTURE.md](ARCHITECTURE.md)).
 
 - In a quorum, a keyring counts as its person, never as a second one. It votes for one thing: letting in a
   device that signed in as that person, with no role but the one the request would get anyway. It needs
@@ -498,6 +500,7 @@ goes through every row with an act of each kind.
 | `default_role` | at once | it gives nobody anything: the approval that uses it has its own row |
 | `domain_guest_limits` | at once | a ledger's entries are not counted against them |
 | `recovery_request` | at once | it only asks |
+| `recovery_number` | at once | it only lets two people compare |
 | `recovery_share` | at once | it only hands on a share |
 | `cancel_recovery` | at once | the rules stay as they are |
 | `seat_secret` | at once | it changes how somebody shows a right, not who holds one |
@@ -1201,8 +1204,9 @@ Somebody who isn't on a closed log can only knock. `LogEntrance({ host, logId, i
 | `join(how, seat)` | the genesis and the sealed keys if the device is in now, or `genesis: null` while somebody has to let it in |
 | `standing()` | what the service says to this key about itself (below) |
 | `approveJoinWith(keyring)` | lets a waiting device in with the person's recovery code |
-| `requestRecovery`, `completeRecovery`, `cancelRecovery` | the way in by helpers, for the device that asks |
-| `approveRecovery(deviceHex)` | a helper's answer; a helper need not be on the log |
+| `requestRecovery`, `recoveryNumbers`, `completeRecovery`, `cancelRecovery` | the way in by helpers, for the device that asks |
+| `recoveryNumber(deviceHex, attempts)` | for a helper: the four digits that the person on the other device reads out |
+| `approveRecovery(deviceHex, by)` | a helper's answer, once the digits were compared; a helper need not be on the log |
 
 `LogApplicationSession.open({ genesis, lockboxes })` then opens the log with what `join` brought.
 

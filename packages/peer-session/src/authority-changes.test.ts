@@ -10,7 +10,7 @@ import {
 } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 import { notaryPolicy } from './log-anchors.js'
-import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
+import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, RECOVERY_COMMITMENTS, sealRecoveryShare } from './log-recovery.js'
 import { recoveryOf } from './authority-standing.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
@@ -105,7 +105,7 @@ async function withGuardian(log: Log): Promise<Log> {
   return log.act(owner, [{ relation: 'guardians', guardians: config }])
 }
 const asksBack = async (log: Log) => (log.regs.guardians === null ? await withGuardian(log) : log).act(phone, [{
-  relation: 'recovery_request', wrapKeyHex: bytesToHex(phone.wrapPublicKey), label: 'new', attestation: log.attest(phone, 'ann'),
+  relation: 'recovery_request', commitments: Array.from({ length: RECOVERY_COMMITMENTS }, () => '11'.repeat(32)), wrapKeyHex: bytesToHex(phone.wrapPublicKey), label: 'new', attestation: log.attest(phone, 'ann'),
 }])
 const share: Act = async log => {
   const g = log.regs.guardians!
@@ -223,6 +223,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   default_role: { atOnce: by(owner, { relation: 'default_role', role: 'owner' }) },
   domain_guest_limits: { atOnce: by(owner, { relation: 'domain_guest_limits', domain: LEDGER, limits: { perKey: 1 } }) },
   recovery_request: { atOnce: after(withGuardian, async log => { await asksBack(log); return phone }) },
+  recovery_number: { atOnce: after(asksBack, by(guardian, { relation: 'recovery_number', deviceHex: phone.id, guardianHex: guardian.id, valueHex: hex })) },
   recovery_share: { atOnce: after(asksBack, share) },
   cancel_recovery: { atOnce: after(asksBack, by(owner, { relation: 'cancel_recovery', principalHex: phone.id })) },
   withdraw: {},

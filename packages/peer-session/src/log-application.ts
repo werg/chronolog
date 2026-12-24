@@ -62,7 +62,7 @@ import {
   type LogBranchSubmitResult,
   type PersistedBranchSummary,
 } from './log-branch.js'
-import { createGuardians, recoveryMatchCode, type RecoveryGuardianSpec } from './log-recovery.js'
+import { createGuardians, RecoveryNumbers, type RecoveryGuardianSpec, type RecoveryNumber } from './log-recovery.js'
 import type { LogJoin } from './log-entrance.js'
 import type { LogStanding } from './authority-standing.js'
 import { BranchHistory, branchEntry, branchWrite } from './branch-history.js'
@@ -231,8 +231,6 @@ export interface LogRecoveryRequest {
   /** Listed guardians that answered, of `threshold`. */
   readonly shares: number
   readonly threshold: number
-  /** The code the requesting device shows: guardians compare it with the person before answering. */
-  readonly matchCode: string
 }
 
 /** The default wait between a recovery request and the guardians' answers: a day for the account's devices to cancel it. */
@@ -4162,27 +4160,21 @@ export class LogApplicationSession {
     return oldestFirst(regs.recoveryRequests, r => r.requestedAtMs).map(([principalHex, r]) => ({
       principalHex, ...(r.label !== undefined ? { label: r.label } : {}), requestedAtMs: r.requestedAtMs,
       readyAtMs: r.requestedAtMs + g.delayMs, shares: recoveryShareCount(g, r), threshold: g.threshold,
-      matchCode: recoveryMatchCode(this.logId, principalHex),
     }))
   }
 
-  /** The match code of a requesting device (this one by default), as it and every guardian compute it. */
-  recoveryMatchCode(principalHex: string = this.id): string {
-    return recoveryMatchCode(this.logId, principalHex)
-  }
+  /** This device's side of the numbers it compares with the guardians (`RecoveryNumbers`). */
+  get #recoveryNumbers(): RecoveryNumbers { return new RecoveryNumbers({ store: this.#store, logId: this.logId, identity: this.session.identity }) }
 
-  /**
-   * Ask the log's guardians to recover its recovery role onto this device (which holds no keys yet,
-   * and need not be a member). When the guardians recover an account (`guardians.accountId`), pass
-   * the page host's sign-in `attestation` of that account for this device (or join as it first).
-   * Show `matchCode` to each guardian; once enough answered, call `completeRecovery`. Retrying keeps
-   * the pending request; a full queue refuses (`AUTHORITY_RECOVERY_REQUESTS_FULL`).
-   */
-  async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation } = {}): Promise<{ readonly matchCode: string; readonly readyAtMs: number }> {
-    const { standing, ...res } = await this.session.entrance.requestRecovery(options)
+  /** Ask the log's guardians to recover its recovery role onto this device (`LogEntrance.requestRecovery`). */
+  async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation } = {}): Promise<{ readonly code: string; readonly readyAtMs: number }> {
+    const { standing, ...res } = await this.session.entrance.requestRecovery({ ...options, numbers: this.#recoveryNumbers })
     await this.#hear(standing)
     return res
   }
+
+  /** The four digits each guardian that has begun to answer compares with this device (`LogEntrance.recoveryNumbers`). Ask again while the request is shown. */
+  recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.session.entrance.recoveryNumbers(this.#recoveryNumbers) }
 
   /** Cancel a pending recovery request (an admitter, a device of the recovered account, or the requesting device). */
   async cancelRecovery(requestDeviceHex: string): Promise<void> {

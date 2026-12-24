@@ -12,7 +12,8 @@ import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog,
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { LogEntrance } from './log-entrance.js'
-import { recoveryMatchCode } from './log-recovery.js'
+import { recoveryTopic } from './log-recovery.js'
+import { NumberAttempts, type NumberHistory } from './short-number.js'
 import { epochNo, newestNo, keyNo, keptLockbox } from './log-testing.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
 
@@ -1721,15 +1722,14 @@ describe('guardian recovery', () => {
     const signIn = (who: typeof owner, accountId: string) => host.issueJoinAttestation(genesis.logId, { deviceHex: who.publicKeyHex, accountId, issuedAtMs: Date.now() })
     await expect(d.requestRecovery()).rejects.toThrow('AUTHORITY_RECOVERY_ACCOUNT')
     await expect(d.requestRecovery({ attestation: signIn(device, 'acct:eve') })).rejects.toThrow('AUTHORITY_RECOVERY_ACCOUNT')
-    const { matchCode } = await d.requestRecovery({ label: 'new laptop', attestation: signIn(device, 'acct:owner') })
+    const { code } = await d.requestRecovery({ label: 'new laptop', attestation: signIn(device, 'acct:owner') })
     // A guardian is nobody on this log: it opens nothing, and sees the requests its share is asked for
     const [g0, g2, other] = [guardians[0]!, guardians[2]!, stranger].map(identity => new LogEntrance({ host, logId: genesis.logId, identity }))
-    expect(recoveryMatchCode(genesis.logId, device.id)).toBe(matchCode)
     expect((await g0!.standing()).guards?.requests).toMatchObject([{ principalHex: device.id, label: 'new laptop', answered: false }])
-    await expect(g0!.approveRecovery(device.publicKeyHex)).rejects.toThrow('AUTHORITY_RECOVERY_DELAY')
+    await expect(g0!.approveRecovery(device.publicKeyHex, { code })).rejects.toThrow('AUTHORITY_RECOVERY_DELAY')
     // A live device of the account sees the request and cancels it
     await a.sync()
-    expect(a.recoveryRequests()).toMatchObject([{ principalHex: device.id, label: 'new laptop', shares: 0, threshold: 2, matchCode }])
+    expect(a.recoveryRequests()).toMatchObject([{ principalHex: device.id, label: 'new laptop', shares: 0, threshold: 2 }])
     await a.cancelRecovery(device.publicKeyHex)
     expect(a.recoveryRequests()).toEqual([])
 
@@ -1743,12 +1743,28 @@ describe('guardian recovery', () => {
     await (await a.write('notes', 'add', { text: 'epoch three' })).finalized()
     await a.close() // nobody online who holds a key
 
-    await d.requestRecovery({ attestation: signIn(device, 'acct:owner') })
-    await g0!.approveRecovery(device.publicKeyHex)
-    await expect(other!.approveRecovery(device.publicKeyHex)).rejects.toThrow('AUTHORITY_RECOVERY_NOT_GUARDIAN')
+    expect((await d.requestRecovery({ attestation: signIn(device, 'acct:owner') })).code).toBe(code)
+    // Over a call: both show four digits, and the guardian says that they are the same
+    const kept: { history?: NumberHistory } = {}, attempts = () => new NumberAttempts(recoveryTopic(genesis.logId), kept.history, history => { kept.history = history })
+    await expect(g0!.approveRecovery(device.publicKeyHex, { attempts: attempts() })).rejects.toThrow('RECOVERY_NOT_COMPARED')
+    expect(await d.recoveryNumbers()).toEqual([])
+    expect(await g0!.recoveryNumber(device.publicKeyHex, attempts())).toBeNull()
+    const [shown] = await d.recoveryNumbers()
+    expect(shown).toMatchObject({ principalHex: guardians[0]!.id, label: 'guardian 0', shared: false })
+    // Either side may open its page anew in between
+    expect(await d.recoveryNumbers()).toEqual([shown])
+    const seen = await g0!.recoveryNumber(device.publicKeyHex, attempts())
+    expect(seen!.number).toBe(shown!.number)
+    await expect(g0!.approveRecovery(device.publicKeyHex, { attempts: attempts() })).rejects.toThrow('RECOVERY_NOT_COMPARED')
+    seen!.compared(true)
+    await g0!.approveRecovery(device.publicKeyHex, { attempts: attempts() })
+    expect(await d.recoveryNumbers()).toEqual([{ ...shown, shared: true }])
+    await expect(other!.approveRecovery(device.publicKeyHex, { code })).rejects.toThrow('AUTHORITY_RECOVERY_NOT_GUARDIAN')
     // One share is below the threshold
     await expect(d.completeRecovery()).rejects.toThrow('RECOVERY_SHARES_BELOW_THRESHOLD')
-    await g2!.approveRecovery(device.publicKeyHex)
+    // Face to face: the guardian takes the whole code from the device
+    await expect(g2!.approveRecovery(device.publicKeyHex, { code: code.replace(/^./u, c => (c === '0' ? '1' : '0')) })).rejects.toThrow('RECOVERY_CODE_OTHER')
+    await g2!.approveRecovery(device.publicKeyHex, { code })
     // It joins the account, so it holds the account's grants: the owner's
     expect(await d.completeRecovery()).toEqual({ role: 'owner', keys: 3 })
     expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }, { text: 'epoch three' }])

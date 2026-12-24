@@ -668,7 +668,8 @@ enters it in the authority first.
 | `approve_join` | `key`, `role?` |
 | `propose` | `nonce`, `until`, `statements` |
 | `endorse`, `withdraw_proposal` | `proposal` |
-| `recovery_request` | `wrapKey`, `label?`, `attestation?` |
+| `recovery_request` | `wrapKey`, `commitments` (16), `label?`, `attestation?` |
+| `recovery_number` | `device`, `guardian`, `value` |
 | `recovery_share` | `key`, `share` |
 | `display_name` | `name?` (*none*: unset) |
 | `domain_finality` | `domain`, `verifier` |

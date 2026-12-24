@@ -14,7 +14,9 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | --- | --- |
 | A key's hex as the name of a person or device; `signalKeyId`, `keyFingerprint`, `signalRecipientDigest` | The key's id: `identity.id`, or `principalOf(key)` from `@chronolog/canonical`. A whole key stays in an `invite`, and with the first entry of its owner |
 | `LogApplicationSession.removeMember` | `removeDevice`, or `removePerson` for all that a person has. Both take `views` as before, and `proofs` |
-| `LogApplicationSession.approveRecovery` | `LogEntrance.approveRecovery`: a helper need not be on the log |
+| `LogApplicationSession.approveRecovery` | `LogEntrance.approveRecovery(device, { attempts } \| { code })`: a helper need not be on the log |
+| `recoveryMatchCode`, `matchCode` of a request (six digits) | `recoveryNumbers()` on the device that asks, `LogEntrance.recoveryNumber(device, attempts)` for the helper: four digits that nobody in between can bring about. `code` for a picture or a link |
+| `LogEntrance.requestRecovery(options)` | The same with `numbers: new RecoveryNumbers({ store, logId, identity })`. A session brings its own |
 | `getGroupEpochInfo`, and opening a session to join a private page | `LogEntrance`: a new device joins first and then reads. `standing` says what the log holds of a key |
 | `status.authorityCheckpointWarnings`, `onAuthorityCheckpointChecked` | `LogSession.wrongRoots` and `onWrongRoot`: each state that signers of roots said wrongly, of any domain |
 | `createLiveView({ persistKey, profileId, storage })`, `createIndexedDbSnapshotStorage` | `createLiveView({ pictures: openPictures({ profileId, logId, account }) })` |
@@ -86,6 +88,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 - **A keyring signs that it wants to be one here.** The log shows it (`LogMember.keyringOwner.agreed`), so that Home knows a page that was linked to it from one that only names its key. `enrollKeyring(keyring, { insteadOf })` puts one in the place of another in one entry.
 - **More than one may count the days** that a change of who signs waits for. Breaking: `signers.by` is a list, and at least half of those named have to say that the days are over: one named, that one; two, either; three, two. Nobody named: nobody counts, and one key alone waits for ever.
 - **Two devices can show a short number to compare,** `@chronolog/peer-session/short-number`: four digits that are the same on both only if nobody in between changed what they told each other. One guess stays one: after a mismatch, or two exchanges in a row that broke off, it asks for a link or a picture code.
+  - *Recovery by helpers uses it.* Breaking: `recovery_request` carries sixteen commitments, and the statement `recovery_number` is new. Until now the device and its helpers showed six digits that were a hash of its key alone, so somebody could try keys until one gave the same digits, in minutes. Each helper now has a number of their own with the device, and one that didn't match ends it.
 - **What an app has to change:**
   - `submitEntry`, `submitAuthorityEntry` (service): `submitEntries(logId, { domain, items: [{ entry, keys, lockboxes? }], content?, after? })`, the authority's entries included. An entry the service has already is `ok` like the first time.
   - `selfAdmit(logId, entry, options)`: `selfAdmit(logId, { entry, keys, lockboxes? })`.

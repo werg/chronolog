@@ -992,10 +992,15 @@ export type AuthorityAssertion =
    * guardians reseal their shares to it. When the guardians name an account, only a device signed
    * in as it asks: one the log already knows as that account (an attested join or join request), or
    * one carrying a trusted issuer's fresh `attestation` of that account for itself. A pending
-   * request is kept as it is (retry-safe); a full queue refuses new ones
+   * request keeps its time and its shares (retry-safe), and with other `commitments` its numbers begin anew; a full queue refuses new ones
    * (`AUTHORITY_RECOVERY_REQUESTS_FULL`) and never drops a request that holds a share.
    */
-  | { readonly relation: 'recovery_request'; readonly wrapKeyHex: string; readonly label?: string; readonly attestation?: JoinAttestation }
+  | { readonly relation: 'recovery_request'; readonly wrapKeyHex: string; readonly commitments: readonly string[]; readonly label?: string; readonly attestation?: JoinAttestation }
+  /**
+   * A value for the number that a guardian and a requesting device show and people compare: the guardian answers the
+   * device's commitment to it, and only then the device opens. The author is one of the two, and says its value once.
+   */
+  | { readonly relation: 'recovery_number'; readonly deviceHex: string; readonly guardianHex: string; readonly valueHex: string }
   /**
    * A guardian's share for a pending request (a listed guardian only, member or not, once the
    * guardians' `delayMs` has passed since the request settled): its share resealed to the
@@ -1197,7 +1202,7 @@ export interface LogGuardian {
  * derived from a 32-byte recovery secret, `deriveRecoveryKeyring`) is granted `reader`, sealed every
  * epoch's keys like any member, and the secret is Shamir-split `threshold`-of-N among the guardians,
  * each share sealed to its guardian. A device that lost everything asks (`recovery_request`); each
- * guardian, after checking the request's match code with the person out of band, reseals its share
+ * guardian, after comparing a four-digit number with the person (`recovery_number`), reseals its share
  * to the device (`recovery_share`), no sooner than `delayMs` after the request settled, so live
  * devices of the account (or an admitter) can `cancel_recovery` first. With `threshold` shares the
  * device rebuilds the secret, derives the keyring, signs `recover` as it (taking the guarded
@@ -1235,9 +1240,16 @@ export interface RecoveryRequestRegister {
   readonly wrapKeyHex: string
   readonly requestedAtMs: number
   readonly label?: string
+  /** Its commitments for the numbers people compare (`short-number.ts`), each for the guardian whose share has that place. */
+  readonly commitments: readonly string[]
+  /** What was said to them, by guardian. */
+  readonly numbers: Readonly<Record<string, RecoveryExchange>>
   /** Shares resealed to the requesting device, by guardian. */
   readonly shares: Readonly<Record<string, SealedRecoveryShare>>
 }
+
+/** A guardian's value for the number it and a device compare, and the one the device then opened. Each is said once. */
+export interface RecoveryExchange { readonly answerHex: string; readonly openingHex?: string }
 
 /**
  * Pending recovery requests a log keeps at most, one per requesting device. A full queue refuses new
@@ -3136,6 +3148,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_RECOVERY_NOT_GUARDIAN'
   /** No pending recovery request for that device (never made, cancelled, used, or the guardians changed). */
   | 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN'
+  /** A `recovery_number` by somebody else than the two it is between, a second value, or an opening before the answer. */
+  | 'AUTHORITY_RECOVERY_NUMBER'
   /** A share or recovery before the guardians' delay has passed since the request settled. */
   | 'AUTHORITY_RECOVERY_DELAY'
   /** A `recover` while fewer than the threshold of listed guardians answered the request. */
@@ -4936,12 +4950,32 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
               return reject('AUTHORITY_RECOVERY_ACCOUNT', 'only a device signed in as the recovered account asks its guardians')
             }
           }
-          // A request already pending stays as it is: a retry neither restarts its delay nor drops its shares
-          if (next.recoveryRequests.has(author)) break
+          // A retry neither restarts the delay of a pending request nor drops its shares; other commitments make its numbers anew
+          const pending = next.recoveryRequests.get(author)
+          if (pending !== undefined) {
+            if (pending.commitments.join() !== a.commitments.join()) next.recoveryRequests.set(author, { ...pending, commitments: a.commitments, numbers: {} })
+            break
+          }
           const queued = queueRecoveryRequest(next.recoveryRequests, author, {
-            wrapKeyHex: a.wrapKeyHex, requestedAtMs: nowMs, ...(a.label !== undefined ? { label: a.label } : {}), shares: {},
+            wrapKeyHex: a.wrapKeyHex, requestedAtMs: nowMs, ...(a.label !== undefined ? { label: a.label } : {}), commitments: a.commitments, numbers: {}, shares: {},
           }, next.guardians.delayMs, nowMs)
           if (!queued) return reject('AUTHORITY_RECOVERY_REQUESTS_FULL', `the log holds ${MAX_RECOVERY_REQUESTS} pending recovery requests`)
+          break
+        }
+        case 'recovery_number': {
+          const g = next.guardians, device = principalOf(a.deviceHex), guardian = principalOf(a.guardianHex)
+          if (g === null) return reject('AUTHORITY_RECOVERY_NOT_SET', 'this log has no recovery guardians')
+          if (!g.guardians.some(x => x.principalHex === guardian)) return reject('AUTHORITY_RECOVERY_NOT_GUARDIAN', 'the number is for no listed guardian')
+          const request = next.recoveryRequests.get(device)
+          if (request === undefined) return reject('AUTHORITY_RECOVERY_REQUEST_UNKNOWN', 'no pending recovery request for this device')
+          if ((author !== guardian && author !== device) || guardian === device) return reject('AUTHORITY_RECOVERY_NUMBER', 'only the guardian and the device say the number between them')
+          const said = Object.hasOwn(request.numbers, guardian) ? request.numbers[guardian] : undefined, opens = author === device
+          if (opens && said === undefined) return reject('AUTHORITY_RECOVERY_NUMBER', 'the guardian answers before the device opens')
+          const before = opens ? said!.openingHex : said?.answerHex
+          if (before === a.valueHex) break
+          if (before !== undefined) return reject('AUTHORITY_RECOVERY_NUMBER', 'each side says its value once')
+          const number = opens ? { ...said!, openingHex: a.valueHex } : { answerHex: a.valueHex }
+          next.recoveryRequests.set(device, { ...request, numbers: { ...request.numbers, [guardian]: number } })
           break
         }
         case 'recovery_share': {

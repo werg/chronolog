@@ -78,6 +78,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   default_role: { atOnce: 'it gives nobody anything: the approval that uses it has its own row' },
   domain_guest_limits: { atOnce: "a ledger's entries are not counted against them" },
   recovery_request: { atOnce: 'it only asks' },
+  recovery_number: { atOnce: 'it only lets two people compare' },
   recovery_share: { atOnce: 'it only hands on a share' },
   cancel_recovery: { atOnce: 'the rules stay as they are' },
   seat_secret: { atOnce: 'it changes how somebody shows a right, not who holds one' },

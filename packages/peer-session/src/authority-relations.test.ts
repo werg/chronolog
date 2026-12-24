@@ -119,7 +119,8 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   guardians: [{
     guardians: { threshold: 1, keyringHex: ann, keyringWrapKeyHex: some(1184, 4), delayMs: 0, guardians: [{ principalHex: ben, wrapKeyHex: some(1184, 5), shareIndex: 1, shareCommitment: hash('share'), sealedShare: share, label: 'Ben' }] },
   }, { guardians: null }],
-  recovery_request: [{ wrapKeyHex: some(1184, 4) }, { wrapKeyHex: some(1184, 4), label: 'new laptop', attestation: attested }],
+  recovery_request: [{ wrapKeyHex: some(1184, 4), commitments: Array.from({ length: 16 }, (_, i) => hash(`number ${i}`)) }, { wrapKeyHex: some(1184, 4), commitments: Array.from({ length: 16 }, () => hash('number')), label: 'new laptop', attestation: attested }],
+  recovery_number: [{ deviceHex: ann, guardianHex: ben, valueHex: hash('value') }],
   recovery_share: [{ principalHex: ann, sealedShare: share }],
   cancel_recovery: [{ principalHex: ann }],
   recover: [{ principalHex: ann }],
