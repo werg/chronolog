@@ -106,24 +106,27 @@ describe('what a log lets change only with an approval', () => {
     await onlyApproved(p, { relation: 'route', key: 'default', branch: 'draft' })
   })
 
+  /** The name `desk` stands for the log with this number. */
+  const goesBy = (log: number, name = 'desk'): AuthorityAssertion => {
+    const { name: _, ...rule } = sourceValue(name, { of: [id(log), 'release'], at: [['topic', 'releases']], need: null, who: null, sample: null, old: null, age: null, stronger: 'follow', from: null })
+    return { relation: 'source', name, rule }
+  }
+  /** The guarded program runs what comes out there. */
+  const follow = (p: { readonly log: Log }, source: string): AuthorityAssertion => ({
+    relation: 'rebind', topics: ['source'], ...program('one'), follows: { source, path: ['topic', 'releases', 'source'], seq: 0, stateSchemaVersion: null },
+    from: { programHash: p.log.regs.bindingOf('source')!.programHash, revision: p.log.regs.bindingOf('source')!.revision },
+  })
+
   it('is which line its releases come from, and which log stands behind that name', async () => {
     const p = await owned(['topic:source'])
-    const goesBy = (log: number, name = 'desk'): AuthorityAssertion => {
-      const { name: _, ...rule } = sourceValue(name, { of: [id(log), 'release'], at: [['topic', 'releases']], need: null, who: null, sample: null, old: null, age: null, stronger: 'follow', from: null })
-      return { relation: 'source', name, rule }
-    }
-    const follow = (source: string): AuthorityAssertion => ({
-      relation: 'rebind', topics: ['source'], ...program('one'), follows: { source, path: ['topic', 'releases', 'source'], seq: 0, stateSchemaVersion: null },
-      from: { programHash: p.log.regs.bindingOf('source')!.programHash, revision: p.log.regs.bindingOf('source')!.revision },
-    })
     for (const [log, name] of [[7, 'desk'], [8, 'other']] as const) expect(await p.log.say(p.owner, goesBy(log, name))).toBe('ok')
     expect(await p.log.say(p.owner, p.rule)).toBe('ok')
     // Nothing guarded follows either yet
     expect(await p.log.say(p.admin, goesBy(9))).toBe('ok')
-    await onlyApproved(p, follow('desk'))
+    await onlyApproved(p, follow(p, 'desk'))
     await onlyApproved(p, goesBy(6))
     expect(await p.log.say(p.admin, goesBy(5, 'other'))).toBe('ok')
-    await onlyApproved(p, follow('other'))
+    await onlyApproved(p, follow(p, 'other'))
     expect(await p.log.say(p.admin, goesBy(4))).toBe('ok')
     await onlyApproved(p, { relation: 'source', name: 'other', rule: null })
   })
@@ -252,6 +255,26 @@ describe('what a log lets change only with an approval', () => {
     expect(await p.log.say(p.owner, byOne)).toBe('ok')
     expect(await p.log.say(p.owner, { relation: 'propose', nonce: '1'.repeat(32), expiresAtMs: T0 + 100_000, assertions: [{ relation: 'approval', approval: null }] })).toBe('APPROVAL_REQUIRED')
     expect(p.log.regs.approval).not.toBeNull()
+  })
+
+  it('nor does one of two, whatever they change by a proposal that says nothing of it itself', async () => {
+    const p = await owned(['topic:source']), { log, owner, admin } = p
+    for (const change of [goesBy(7), goesBy(9, 'other'), p.rule]) expect(await log.say(owner, change)).toBe('ok')
+    expect(await log.say(p.yes, follow(p, 'desk'))).toBe('ok')
+    const changes = [goesBy(8), goesBy(7), { relation: 'source', name: 'desk', rule: null }, follow(p, 'other'), { relation: 'approval', approval: null }] as const satisfies readonly AuthorityAssertion[]
+    let nonce = 0
+    const propose = (change: AuthorityAssertion): AuthorityAssertion => ({ relation: 'propose', nonce: (++nonce).toString(16).padStart(32, '0'), expiresAtMs: log.time + 100_000, assertions: [change] })
+    expect(await log.say(owner, byOne)).toBe('ok')
+    // The proposal carries it out by itself
+    for (const change of changes) expect(await log.say(owner, propose(change))).toBe('APPROVAL_REQUIRED')
+    expect(await log.say(owner, propose({ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }))).toBe('ok')
+    // The second one does
+    const before = log.regs.sources.get('desk')
+    for (const change of changes) {
+      expect(await log.say(owner, propose(change))).toBe('ok')
+      expect(await log.say(admin, { relation: 'endorse', proposalId: [...log.regs.proposals.keys()].at(-1)! })).toBe('APPROVAL_REQUIRED')
+    }
+    expect([log.regs.sources.get('desk'), log.regs.bindingOf('source')?.follows?.source, log.regs.approval === null]).toEqual([before, 'desk', false])
   })
 })
 

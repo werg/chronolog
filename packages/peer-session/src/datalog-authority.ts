@@ -85,6 +85,7 @@ import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './la
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { Approver } from './log-approver.js'
+import type { SourceRecord } from '@chronolog/state-tree/shown'
 import type { DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { afterOpening, type Draws } from './member-groups.js'
@@ -3342,9 +3343,9 @@ function guardedChange(rule: ApprovalRule, regs: AuthorityRegisters, next: Autho
   const released = says.length > 0 && says.every(({ relation, value }) => relation === 'rebind' && (value as { readonly release?: unknown }).release !== undefined)
   for (const topic of topics) {
     if (!released && next.bindingOf(topic) !== regs.bindingOf(topic)) return `the program of ${topic}`
-    // What a log's signers say moves the record too, but only somebody here puts another log there
-    const line = regs.bindingOf(topic)?.follows?.source
-    if (line !== undefined && says.some(({ relation }) => relation === 'source') && next.sources.get(line)?.record !== regs.sources.get(line)?.record) return `where the releases for ${topic} come from`
+    // What a log's signers say moves the record too, but keeps its rule: that is a new one only once somebody here said it, whatever way it came
+    const line = regs.bindingOf(topic)?.follows?.source, ruleOf = (r: AuthorityRegisters) => (r.sources.get(line!)?.record as SourceRecord | undefined)?.rule
+    if (line !== undefined && ruleOf(next) !== ruleOf(regs)) return `where the releases for ${topic} come from`
   }
   for (const branch of branches) if (next.releases.get(branch) !== regs.releases.get(branch)) return `the release of ${branch}`
   // Another branch could be sent to everybody in its place
