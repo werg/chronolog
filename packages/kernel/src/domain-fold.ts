@@ -1751,7 +1751,7 @@ export class DomainFoldEngine {
           for (const [i, shown] of writing.shown.entries()) {
             const topic = typeof shown.of === 'string' ? SOURCE_TOPICS + shown.of : null
             if (topic !== null) note(topic)
-            const before = topic === null ? undefined : getStagedState(topic), taken = this.#shown.take(shown, before, effectiveTimeMs)
+            const before = topic === null ? undefined : getStagedState(topic), taken = this.#shown.take(shown, before, clockOf(row))
             const refused = 'refused' in taken ? taken.refused : taken.ended && writing.commands.length > 0 ? 'shown:ended' : null
             // Without a command nothing else asks whether its author may write here
             const mayNot = writing.commands.length > 0 || topic === null || row.authority.can(authorHex, 'write', topic, row.authorityPosition) ? null : `UNAUTHORIZED_WRITE:${topic}`
