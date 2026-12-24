@@ -35,7 +35,7 @@ async function world() {
   clock.t += 1
   expect(await writer.bindTopic({ domain: DOMAIN, topic: TOPICS, module, interpreter: 'batch', config: batchConfig(own), initialState: await putGenesis(cas, rows(PEOPLE.map(p => [utf8(p), amount(1_000)] as const))) })).toMatchObject({ ok: true })
   await gossip(all)
-  return { clock, writer, reader, voters, all, module }
+  return { clock, open, writer, reader, voters, all, module }
 }
 type World = Awaited<ReturnType<typeof world>>
 
@@ -94,6 +94,49 @@ describe('a batch program in a domain that settles each topic by itself', () => 
     expect(w.all.map(s => s.lasts(DOMAIN, id))).toEqual(w.all.map(() => false))
     expect(await until(w, w.all, is(w.all, 'final', id), 1_000)).toBeLessThanOrEqual(63_000)
   }, 60_000)
+
+  it('is the same to who was away for many closings and to a new device, which fold all of it at once', async () => {
+    const w = await world(), { writer, reader, clock } = w, away = w.voters[3]!, here = w.all.filter(s => s !== away), ids: string[] = [], refused: string[] = []
+    await nextPeriod(w)
+    await gossip(w.all)
+    // Topics that close at different times: some have entries in every minute, some in one
+    for (let round = 0; round < 5; round++) {
+      const [from, to, other] = [PEOPLE[1 + round % 3]!, PEOPLE[4 + round % 4]!, PEOPLE[4 + (round + 1) % 4]!]
+      const sent = [await send(writer, pays(from, to, 10 + round))]
+      clock.t += 7
+      sent.push(await send(w.voters[round % 3]!, pay(to, other, 3)))
+      await gossip(here)
+      await until(w, here, is(here, 'accepted', ...sent))
+      if (round === 2) {
+        // Two that spend the same money: whoever hears of the earlier one second counts it first
+        const early = await send(reader, pays('ada', 'ben', 800)), others = here.filter(s => s !== reader)
+        clock.t += 7
+        const later = await send(writer, pays('ada', 'cleo', 700))
+        await gossip(others)
+        await gossip(here)
+        await until(w, here, is(here, 'accepted', early, later))
+        // And one that reaches nobody before its topic is settled past it
+        const tooLate = await send(reader, pays('hal', 'gus', 5))
+        clock.t += 500
+        const beside = await send(writer, pays('hal', 'gus', 6))
+        await gossip(others)
+        await until(w, others, is(others, 'accepted', beside))
+        await gossip(here)
+        sent.push(early, later, beside)
+        refused.push(tooLate)
+      }
+      await until(w, here, is(here, 'final', ...sent), 1_000)
+      ids.push(...sent)
+    }
+    const told = await balances(writer), outcomes = (s: LogSession) => ids.map(id => s.getEngine(DOMAIN).getOutcome(id, 0)?.status)
+    expect([outcomes(writer).filter(o => o !== 'accepted').length, refused.map(id => writer.factStatus(DOMAIN, id))]).toEqual([1, ['refused']])
+    const fresh = await w.open(createLogIdentity())
+    for (const s of [away, fresh]) await reconcilePeerSessions(writer, s)
+    for (const s of [away, fresh]) {
+      await expect.poll(() => [[...s.interruptedFolds.values()], ids.map(id => s.factStatus(DOMAIN, id))], { timeout: 10_000 }).toEqual([[], ids.map(() => 'final')])
+      expect([await balances(s), outcomes(s), refused.map(id => s.factStatus(DOMAIN, id))]).toEqual([told, outcomes(writer), ['refused']])
+    }
+  }, 120_000)
 
   it('goes by another program only from the next period on, so none that somebody has not heard of changes what is in', async () => {
     const w = await world(), [a, b, ...rest] = w.voters as [LogSession, LogSession, ...LogSession[]]
