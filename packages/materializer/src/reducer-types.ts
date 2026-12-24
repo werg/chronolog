@@ -30,8 +30,8 @@ export interface ReducerEvent {
 export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue> {
   /** This command's own id: nobody else's has it, nor one of the same author that does something else. */
   readonly opId: string
-  /** In `applyFrom` alone: the topic that sent these commands (`applies`), and the hash of its program. Only the fold sets it. */
-  readonly from?: { readonly topic: string; readonly program: string }
+  /** In `applyFrom` alone: the topic that sent these commands (`applies`), the hash of its program, and the id of the command it sent them with. Only the fold sets it. */
+  readonly from?: { readonly topic: string; readonly program: string; readonly opId: string }
   readonly factId?: string
   readonly author: string
   readonly authorTimestampMs: number
