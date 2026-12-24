@@ -466,6 +466,12 @@ export class VoteBook implements Votes {
     return u?.c.listed.get(id)?.some(({ place }) => place < u.n) === true
   }
 
+  /** Whether a vote that counts lists the copy `id`. */
+  lists(id: string): boolean {
+    for (const by of this.#chains.keys()) if (this.listedBy(by, id)) return true
+    return false
+  }
+
   vote(by: string, id: string, t: number): 'accept' | 'veto' | null {
     const u = this.#of(by)
     return u === null ? null : says(u.c, u.n, id, t)

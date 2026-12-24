@@ -89,7 +89,7 @@ describe('checkpoints from peers', () => {
     // carries the two sets apart), the signed roots are checked, each vote that came, and no entry behind the cuts
     expect(reduces()).toBeGreaterThanOrEqual(10)
     expect(reduces()).toBeLessThanOrEqual(2 * 10 + 3)
-    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + ['authority', 'feed', 'secret'].reduce((n, domain) => n + joiner.session.votesOn(domain).length, 0))
+    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + owner.peers.list()[0]!.facts.votesSent)
     // What it started from, it offers its own peers
     expect((await joiner.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(joiner.session.checkpointBaseOf('feed')!.throughMs)
 
