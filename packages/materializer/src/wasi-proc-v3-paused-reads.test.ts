@@ -5,6 +5,7 @@ import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@
 import { CAS_BLOB_CHUNK_BYTES, ContentAddressedStore, computeBlobDagHash, MemoryBytesStore, parseCasRef, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { afterEach, expect, it } from 'vitest'
+import { HostFaultError } from './sandbox-errors.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -56,7 +57,7 @@ function walker(paths: readonly string[], depth: number): Uint8Array {
   (func (export "_start") ${note(`(call $below (i32.const ${depth}))`)}))`)
 }
 
-const engine = WebAssembly as { Suspending?: unknown }
+const engine = WebAssembly as { Suspending?: unknown, readonly SuspendError?: new (message: string) => Error }
 const { Suspending } = engine
 afterEach(() => { engine.Suspending = Suspending })
 
@@ -165,6 +166,16 @@ it('a store that fails while a step is paused is the device\'s failure, not an o
   const offline = stored(step.all, async key => { if (key.endsWith(unread)) throw new Error('offline'); return step.all.get(key) })
   await expect(step.pausing(offline)).rejects.toThrow('offline')
   await expect(step.startingAgain(offline)).rejects.toThrow('offline')
+})
+
+it('an engine that refuses to pause a step is the device\'s failure, not an outcome of the program', async () => {
+  const d = await device()
+  // A program no other test runs: an instance kept from one would still pause
+  const step = await stepOf(d, paths(5), await d.drive(files(5)))
+  engine.Suspending = function () { return () => { throw new engine.SuspendError!('words of some engine') } }
+  await expect(step.pausing()).rejects.toBeInstanceOf(HostFaultError)
+  engine.Suspending = Suspending
+  expect((await step.pausing()).result).toEqual(await step.inMemory())
 })
 
 it('an answer from the web whose body is not loaded yet is read once it is, and not asked for again', async () => {
