@@ -1,5 +1,5 @@
 import { MemoryBytesStore } from '@chronolog/records'
-import { ANYONE, SIGNED_IN } from '@chronolog/authority'
+import { ANYONE, SIGNED_IN, accountSubject } from '@chronolog/authority'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
@@ -45,6 +45,25 @@ async function ownerGone(grants: Grants) {
   return { host, genesis }
 }
 
+/** The same with its notes under a group's key, and one written in it. */
+async function sealedPage(grants: Grants) {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity(), key = generateEpochKey(), group = 'b2'.repeat(32)
+  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
+    domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
+    trustedIssuers: [host.identity.publicKeyHex], ...(grants !== undefined ? { grants } : {}),
+    initialGroups: [groupEpoch(group, key)] })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  app.session.setGroupKey(group, 1, key)
+  await app.sync()
+  const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+  expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+  expect((await (await app.write('notes', 'add', { text: 'before you came' })).materialized()).outcome).toBe('accepted')
+  await app.sync()
+  await app.close()
+  return { host, genesis, key, group }
+}
+
 describe('a device joins and writes with no other device online', () => {
   it('an open page: the join resolves and the first write is accepted and reaches the host', async () => {
     const page = await ownerGone([{ subject: ANYONE, role: 'writer', target: 'page' }])
@@ -68,21 +87,7 @@ describe('a device joins and writes with no other device online', () => {
     // A host that keeps a key courier (Tendriller's central access) answers the join with the page
     // keys sealed to the new device; the device opens them before it pulls on, so nothing it reads
     // stops for a key and it fetches none
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity(), key = generateEpochKey(), group = 'b2'.repeat(32)
-    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
-      domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
-      trustedIssuers: [host.identity.publicKeyHex], grants: [{ subject: SIGNED_IN, role: 'writer', target: 'page' }],
-      initialGroups: [groupEpoch(group, key)] })
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    app.session.setGroupKey(group, 1, key)
-    await app.sync()
-    const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
-    expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
-    expect((await (await app.write('notes', 'add', { text: 'before you came' })).materialized()).outcome).toBe('accepted')
-    await app.sync()
-    await app.close()
-
+    const { host, genesis, key, group } = await sealedPage([{ subject: SIGNED_IN, role: 'writer', target: 'page' }])
     const identity = createLogIdentity()
     const { proxy, calls } = countedHost(host)
     const courier = new Proxy(proxy, {
@@ -112,6 +117,41 @@ describe('a device joins and writes with no other device online', () => {
     } finally {
       await device.close()
     }
+  }, 60_000)
+
+  it('waits for no request it does not need: what opens beside the join adds none to it', async context => {
+    // The owner's own new device on a private page. Each answer takes a while, so whatever starts
+    // meanwhile (the signal stream opens once the device is a member, and catches up) shows
+    const { host, genesis, key, group } = await sealedPage([{ subject: accountSubject('acct:solo'), role: 'owner', target: 'page' }])
+    const identity = createLogIdentity()
+    const { proxy, calls } = countedHost(host)
+    const slow = new Proxy(proxy, {
+      get(target, name) {
+        const value = Reflect.get(target, name, target)
+        if (typeof value !== 'function' || name === 'watchSignals') return value
+        if (name === 'selfAdmit') return async (...args: Parameters<LogService['selfAdmit']>) => {
+          const answer = await target.selfAdmit(...args)
+          await new Promise(resolve => { setTimeout(resolve, 30) })
+          if (!answer.ok) return answer
+          return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: identity.publicKeyHex, recipientWrapPublicKey: identity.wrapPublicKey })] }
+        }
+        return (...args: unknown[]) => {
+          const answer: unknown = value.apply(target, args)
+          return answer instanceof Promise ? answer.then(async result => { await new Promise(resolve => { setTimeout(resolve, 30) }); return result as unknown }) : answer
+        }
+      },
+    })
+    const device = await LogApplicationSession.open({ genesis, identity, host: slow, store: new MemoryBytesStore(), syncIntervalMs: 3_000 })
+    context.onTestFinished(() => device.close())
+    await device.sync()
+    calls.length = 0
+    await device.join({ accountId: 'acct:solo', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: identity.publicKeyHex, accountId: 'acct:solo', issuedAtMs: Date.now() }) })
+    expect(device.isAdministrator()).toBe(true)
+    // The log's authority after the admission, then the topics: two pulls, in that order
+    const waited = calls.filter(name => ['selfAdmit', 'pullAfter', 'boot'].includes(name))
+    expect(waited, calls.join(' ')).toEqual(['selfAdmit', 'pullAfter', 'boot', 'pullAfter'])
+    // The stream opens all the same, and at once
+    await expect.poll(() => device.status.signalStream, { timeout: 5_000 }).toBe(true)
   }, 60_000)
 
   it('a page with a checkpoint, its read held: the join resolves, the first write is accepted and reaches the host, and the data comes from the checkpoint once read', async context => {

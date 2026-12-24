@@ -1495,8 +1495,10 @@ export class LogApplicationSession {
     // Whichever way either came, this device may owe somebody a key now
     const stopAuthority = session.onPeerFacts(event => {
       if (event.domain !== AUTHORITY_DOMAIN || this.#closed) return
-      // Also when something other than this session's own sync pulled it (`LogSession.syncWithHost`)
-      if (event.source === 'peer' || this.#syncing === null) this.#emitStatus()
+      // Also when something other than this session's own sync pulled it (`LogSession.syncWithHost`). A
+      // join says it with its sync: said before, it opens the signal stream, whose catch-up the
+      // join's sync would find under way and wait for before it starts its own
+      if (event.source === 'peer' || (this.#syncing === null && this.#joining === 0)) this.#emitStatus()
       this.#lookAtKeys(event.source === 'author' || event.factIds.some(id => session.isOwnFact(event.domain, id)))
     })
     const stopKeys = session.onPeerKeys(() => { this.#emitStatus(); this.#lookAtKeys() })
