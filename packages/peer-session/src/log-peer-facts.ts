@@ -42,7 +42,7 @@
  * Nothing from a peer is trusted: entries need their author's signature, those of private domains travel
  * only sealed and are opened with the group's key, votes need their
  * voter's signature and chain. A member sends a domain only to a peer the log lets read it (a
- * private domain only to holders of its key group). Finality comes from the votes of the
+ * private domain only to holders of its key group), or that votes on it: a voter without the key lists the sealed copies. Finality comes from the votes of the
  * domain's signers (docs/FINALITY.md), wherever they travel.
  *
  * Wire: each message is CBOR binary (`encodeKernelCbor`), `{ t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
@@ -406,9 +406,9 @@ export interface PeerFactStats {
 export interface PeerFactLinkOptions {
   readonly session: LogSession
   readonly lane: Pick<PeerFrameLane, 'send' | 'frames'>
-  /** Whether the peer may be sent this domain (a private domain only to holders of its key group). */
+  /** Whether the peer may be sent this domain: a private one only if it holds the group's key, or votes on what it can't open. */
   readonly peerMayRead: (domain: string) => boolean
-  /** Whether this device reads the domain (a private one: it holds the group's key). */
+  /** Whether this device takes the domain: it reads it (a private one: it holds the group's key), or votes on it. */
   readonly selfReads: (domain: string) => boolean
   /** The lower key of the pair starts each reconciliation. */
   readonly initiator: boolean
@@ -1485,7 +1485,7 @@ export async function reconcilePeerSessions(a: LogSession, b: LogSession, option
   const signal = options.signal === undefined ? stop.signal : AbortSignal.any([stop.signal, options.signal])
   const reads = (session: LogSession) => (domain: string) => {
     const spec = session.peerDomain(domain)
-    return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null)
+    return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null || session.votesOnDomain(domain))
   }
   const shows = (from: LogSession, to: LogSession) => (domain: string) => reads(to)(domain) && (domain !== AUTHORITY_DOMAIN || from.showsRightsTo(to.identity.id))
   // A link that one of them cut brought only a part

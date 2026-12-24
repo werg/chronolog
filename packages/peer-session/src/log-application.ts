@@ -1651,9 +1651,9 @@ export class LogApplicationSession {
         if (spec === undefined) return false
         return domainLabel(spec) === 'public'
           ? app.canPeerLink(device)
-          : app.isReader(device) && app.holdsGroup(domainLabel(spec), device)
+          : app.isReader(device) && (app.holdsGroup(domainLabel(spec), device) || app.session.votesOnDomain(domain, device))
       },
-      selfReads: domain => app.#readable(domain) && !app.session.heldForCheckpoint(domain),
+      selfReads: domain => app.#takes(domain) && !app.session.heldForCheckpoint(domain),
       connect: async (peer, peerSession, signal) => {
         const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
         const configuration = await app.#iceConfiguration()
@@ -4154,7 +4154,8 @@ export class LogApplicationSession {
     ])
     clearTimeout(settleTimer)
     this.#peerWaitsForAuthority = false
-    const released: string[] = []
+    // What it only votes on, it needs no state for
+    const released = this.session.peerDomains().map(spec => spec.domain).filter(d => this.session.heldForCheckpoint(d) && !this.#readable(d) && this.#takes(d))
     await Promise.all(this.#heldReadable().map(async domain => {
       let offers = this.#peerOffers.get(domain)
       if (offers === undefined) {
@@ -4254,6 +4255,9 @@ export class LogApplicationSession {
     return spec !== undefined && (domainLabel(spec) === 'public' || this.session.getGroupKey(domainLabel(spec)) !== null)
   }
 
+  /** Whether it takes its entries: to read them, or to vote on them as they are sealed. */
+  #takes(domain: string): boolean { return this.#readable(domain) || this.session.votesOnDomain(domain) }
+
   /**
    * Hold every empty domain for its checkpoint (`LogSession.holdForCheckpoint`): a device that
    * holds nothing of a domain starts it from the newest trusted checkpoint, never from what a peer
@@ -4273,7 +4277,7 @@ export class LogApplicationSession {
     for (const spec of this.session.peerDomains()) {
       // (What a held domain holds is what this device wrote meanwhile, after any checkpoint's cut)
       if (!this.session.heldForCheckpoint(spec.domain)) continue
-      if (this.#readable(spec.domain)) { perfCount('session.checkpoint.due'); return true }
+      if (this.#takes(spec.domain)) { perfCount('session.checkpoint.due'); return true }
     }
     return false
   }
@@ -5499,9 +5503,10 @@ export class LogApplicationSession {
     } finally {
       this.#readingCheckpoints -= 1
       // Tried with the domain readable (installed, refused or none offered): the domain reads on
-      // from here, and from the linked peers too. One this device cannot read yet stays held until its key arrives.
+      // from here, and from the linked peers too. One this device cannot read yet stays held until its key arrives,
+      // unless it votes on it: then it starts from no state, and takes the sealed entries.
       for (const spec of this.session.peerDomains()) {
-        if (!this.#readable(spec.domain) || !this.session.heldForCheckpoint(spec.domain)) continue
+        if (!this.#takes(spec.domain) || !this.session.heldForCheckpoint(spec.domain)) continue
         // Released with no checkpoint under it: the domain replays from its genesis
         if (this.session.checkpointBaseOf(spec.domain) === undefined) perfCount('session.checkpoint.replayFromGenesis')
         this.session.holdForCheckpoint(spec.domain, false)
@@ -5790,7 +5795,8 @@ export class LogApplicationSession {
       now,
       mayUseSignals: author => app.#mayUseSignals(author),
       keyOf: app.session.keyOf,
-      missesKey: id => { void app.session.wantKeys([id]) },
+      // Whoever relays signals answers, whatever else of the service is out: a new device finds the others by it
+      missesKey: id => { void app.session.wantKeys([id], true) },
       isReader: device => app.canPeerLink(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
@@ -5941,7 +5947,7 @@ export class LogApplicationSession {
       if (votesBefore !== null && this.session.votesTaken === votesBefore) { this.#moved(); return }
       // Anything named that no link brought (or a notice that could not say) is fetched now
       // (a domain this member cannot read is not fetched by a sync either)
-      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#moved(); return }
+      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))) { this.#moved(); return }
       const now = Date.now()
       if (this.#changeSyncAt <= now) this.#changeSyncAt = Math.max(now, this.#changeSyncAt + CHANGE_SYNC_LINKED_MS)
       this.#kick(this.#changeSyncAt - now)
@@ -5960,7 +5966,7 @@ export class LogApplicationSession {
   #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null): void {
     const flagged = isRecordLike(notice) && (notice.votes === true || (notice.lockboxes === true && this.#lacksKeys()))
     if (this.session.signsFinality || flagged || named === null) { this.#moved(); return }
-    const lacking = () => named.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))
+    const lacking = () => named.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))
     void Promise.all([this.#syncing, this.session.ownWritesSettled()]).catch(() => undefined).then(() => {
       if (this.#closed) return
       if (lacking()) this.#moved()

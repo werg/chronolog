@@ -11,7 +11,7 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
-import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
+import { checksOf, EntryLogs, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
@@ -221,6 +221,7 @@ import { OutboxWriters, platformLocks } from './outbox-writers.js'
 import { compareFolded, FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, positioned, positionOf, outcomeParts, earlierParts, OWN_BASE_EVERY, OWN_BASE_TAIL, partsNamed, readableFoldSnapshot, readEarlier, readOutcomes, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 import {
   type LogPrincipalIdentity,
+  pseudonymHash,
   type OrderingKey,
   type GroupLockbox,
   sealGroupLockbox,
@@ -684,6 +685,9 @@ function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { r
     interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
   }
 }
+
+/** What a voter may list (`#votable`): the entry, or what is seen of one that this device can't open. */
+interface Votable { readonly copy: string; readonly t: number; readonly last: number; readonly at: number | null; readonly entry: LogEntry | SealedCopy }
 
 /** Uncommitted public commands. A scheduling hint only, never a proof or an entry. */
 export interface OperationHint {
@@ -5674,15 +5678,15 @@ export class LogSession {
     return () => { this.#keysCame.delete(listener) }
   }
 
-  /** Get the keys of `ids`, from the service and over the links at once: whoever has one is enough. */
-  async wantKeys(ids: readonly string[]): Promise<void> {
+  /** Get the keys of `ids`, from the service and over the links at once: whoever has one is enough. `heard`: something just came by the service, so it is asked whatever else of it fails. */
+  async wantKeys(ids: readonly string[], heard = false): Promise<void> {
     const wanted = this.keys.lacks(ids).filter(id => !this.#keysWanted.has(id))
     // Who asks for one member's key has just read something by them. The other readers may know that, but not the service of a log
     // that hides its authors: there it is asked for all members' keys, whatever this device came across (`#askForMissingKeys`)
     const members = this.#hidesAuthors() ? this.#authorityView!.latest().registers.devices : null
     this.#expectKeys(this.#keysWanted, wanted)
     for (let from = 0; from < wanted.length; from += MAX_KEYS_ASKED) for (const ask of this.#keyHolders) ask(wanted.slice(from, from + MAX_KEYS_ASKED))
-    await this.#askServiceForKeys(wanted.filter(id => members?.has(id) !== true))
+    await this.#askServiceForKeys(wanted.filter(id => members?.has(id) !== true), heard)
   }
 
   /** Whether an epoch of this log has hidden authors. */
@@ -5696,8 +5700,8 @@ export class LogSession {
     if (ids.length > 0) (setTimeout(() => { for (const id of ids) where.delete(id) }, KEYS_WAIT_MS) as { unref?: () => void }).unref?.()
   }
 
-  async #askServiceForKeys(ids: readonly PrincipalId[]): Promise<void> {
-    if (!this.host || !this.#online) return
+  async #askServiceForKeys(ids: readonly PrincipalId[], heard = false): Promise<void> {
+    if (!this.host || !(this.#online || heard)) return
     this.#expectKeys(this.#keysWanted, ids)
     try {
       for (let from = 0; from < ids.length; from += MAX_KEYS_ASKED) {
@@ -6200,7 +6204,7 @@ export class LogSession {
     if (why === 'broken') this.#noteVoidEntry(domain, copy)
   }
 
-  /** Per domain, the copies no reader can read as an entry: a batch naming one goes on without it. */
+  /** Per domain, the copies no reader can read as an entry: votes and batches that name one go on without it. */
   readonly #voidEntries = new Map<string, Set<string>>()
 
   #noteVoidEntry(domain: string, copy: string): void {
@@ -6208,7 +6212,8 @@ export class LogSession {
     if (ids === undefined) this.#voidEntries.set(domain, ids = new Set())
     if (ids.has(copy)) return
     ids.add(copy)
-    if (this.#laneSegments(domain) !== null) this.#store?.putVoidEntry(domain, copy)
+    this.#votesMoved.add(domain)
+    this.#store?.putVoidEntry(domain, copy)
   }
 
   /** Per domain, the service's own page cursor (it only pages: nothing rests on it). */
@@ -6559,9 +6564,10 @@ export class LogSession {
 
   /** Whether an entry dated `t` is past this device's clock plus the domain's skew (held until due). */
   #isFuture(domain: string, t: number): boolean {
-    const skew = (this.#sequencePolicy(domain) ?? this.#settlement(domain))?.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs
-    return t > this.#now() + skew
+    return t > this.#now() + this.#maxFutureSkew(domain)
   }
+
+  #maxFutureSkew(domain: string): number { return (this.#sequencePolicy(domain) ?? this.#settlement(domain))?.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs }
 
   /**
    * Take entries of a domain of the log, each checked whoever gave it. Those of this device's own store were checked before
@@ -6579,6 +6585,8 @@ export class LogSession {
       // No service drops these: nothing is judged without them
       if (domain === AUTHORITY_DOMAIN) throw new Error('AUTHORITY_ENTRY_WITHOUT_BODY')
       this.#prunedBehind.add(domain)
+      // Who can't open the domain shows no state that lacks it, and votes on what comes after
+      if (this.#blindOn(domain)) continue
       stopped = true
       break
     }
@@ -7111,6 +7119,8 @@ export class LogSession {
     }
     // Listed without their dates, so the list alone doesn't show that these lie behind the base
     if (base) for (const [copy, t] of this.#hiddenDates.get(domain) ?? []) if (t <= base.throughMs) elsewhere.add(copy)
+    // What is in such a copy is no entry, for every reader alike: whoever listed it could not know
+    for (const copy of this.#voidEntries.get(domain) ?? []) elsewhere.add(copy)
     const book = this.#votes.book(domain)
     // A segment after another lane's has a verifier instance of its own, seeded from the one book
     const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
@@ -7118,7 +7128,7 @@ export class LogSession {
     const segmentsOf = (policy: ResolvedSettlement) => view?.signerSegments(policy, floors.length > 0 ? Math.max(...floors) + 1 : Number.NEGATIVE_INFINITY) ?? staticSignerSegments(policy)
     const held = [...facts, ...gone]
     let decidedHere = excluded
-    // A withdrawn entry has no effect, and a replica that lacks it never gets it. So its listings hold
+    // A withdrawn entry has no effect, and a replica that lacks it never gets it; one that nobody can read is none. So their listings hold
     // nothing, at whatever time they name (one it may be sealed under names none): on every replica,
     // whether it holds the entry or not, it counts as decided under each binding
     if (elsewhere.size > 0) {
@@ -8834,11 +8844,12 @@ export class LogSession {
    * Whether the content that an entry of `domain` declares is here whole, or, where nobody is reckoned to lie, in one
    * of the log's places. No other is ordered, nor voted for: also no `bind` whose program is missing.
    */
-  #contentHere(domain: string, entry: LogEntry): boolean {
-    return this.#declaredContent.holds(domain, entry.id, !this.#liesReckoned(domain), () => {
+  #contentHere(domain: string, entry: LogEntry | SealedCopy): boolean {
+    const sealed = 'row' in entry ? entry.row : null
+    return this.#declaredContent.holds(domain, sealed?.id ?? (entry as LogEntry).id, !this.#liesReckoned(domain), () => {
       const label = domainLabel(this.#specOf(domain))!
-      if (label === 'public') return declaredContent(entry, label)
-      const row = this.#rowOf(domain, entry.id)
+      if (label === 'public') return declaredContent(entry as LogEntry, label)
+      const row = sealed ?? this.#rowOf(domain, (entry as LogEntry).id)
       return row?.entry === undefined ? [] : contentOf({ label, entry: row.entry })
     })
   }
@@ -9447,9 +9458,16 @@ export class LogSession {
     return null
   }
 
-  /** The last time this device is a signer of `policy` for: +Infinity for a key it lists or a role it holds, -Infinity where it never was one. */
-  #signsUntil(policy: ResolvedSettlement): number {
-    const me = this.identity.id, view = this.#authorityView
+  /** Whether `id` votes on `domain` now, or this device still owes it votes: it is given the domain's entries for that, also where it can't open them. */
+  votesOnDomain(domain: string, id: PrincipalId = this.identity.id): boolean {
+    if (id === this.identity.id) return this.#votingPolicy(domain) !== null
+    const binding = this.#finalityBindings(domain).at(-1), policy = binding === undefined ? null : settlementOf(binding.verifier)
+    return policy !== null && this.#signsUntil(policy, id) === Number.POSITIVE_INFINITY
+  }
+
+  /** The last time that `me` is a signer of `policy` for: +Infinity for a key it lists or a role it holds, -Infinity where it never was one. */
+  #signsUntil(policy: ResolvedSettlement, me: PrincipalId = this.identity.id): number {
+    const view = this.#authorityView
     if (policy.keys.includes(me)) return Number.POSITIVE_INFINITY
     if (policy.roles.length === 0 || view === null) return Number.NEGATIVE_INFINITY
     // From where the authority starts here: what lies before its checkpoint is final
@@ -9458,19 +9476,68 @@ export class LogSession {
     return last < 0 ? Number.NEGATIVE_INFINITY : last + 1 < segments.length ? segments[last + 1]!.from - 1 : Number.POSITIVE_INFINITY
   }
 
-  /** What a voter may still list of `domain`: copies of held entries, with their times. */
-  * #votable(domain: string): Generator<{ readonly copy: string; readonly t: number; readonly entry: LogEntry }> {
+  /**
+   * What a voter may still list of `domain` in a vote dated `atMs`: copies of held entries, with their times. One that hides its date (`at`) has any
+   * from the start to `last`, and counts as dated when this device first listed it (`t`).
+   */
+  * #votable(domain: string, atMs = this.#now()): Generator<Votable> {
     if (domain === AUTHORITY_DOMAIN) {
-      for (const [id, entry] of this.#authorityView?.entries() ?? []) yield { copy: id, t: entry.head.at!, entry }
+      for (const [id, entry] of this.#authorityView?.entries() ?? []) { const t = entry.head.at!; yield { copy: id, t, last: t, at: t, entry } }
       return
     }
-    const base = this.#checkpointBases.get(domain), heldBack = this.#heldBackWrites(domain)
+    const base = this.#checkpointBases.get(domain), heldBack = this.#heldBackWrites(domain), openly = this.#votesOpenly(domain)
     for (const [id, entry] of this.#entries.known.get(domain) ?? []) {
       const t = entry.head.at!
-      // A vote naming a write kept back would hand it out. One past the guest limits is no part of the log
-      if ((base && t <= base.throughMs) || heldBack.has(id) || this.#quotaRefused.has(id)) continue
-      for (const copy of this.#copiesOf(domain, [id])) yield { copy, t, entry }
+      // A vote naming a write kept back would hand it out
+      if ((base && t <= base.throughMs) || heldBack.has(id)) continue
+      for (const copy of this.#copiesOf(domain, [id])) yield { copy, t, last: t, at: openly && this.#entries.row(domain, copy)!.at === 0 ? null : t, entry }
     }
+    yield* this.#sealedVotable(domain, atMs)
+  }
+
+  /** Those of them that this device can't open. */
+  * #sealedVotable(domain: string, atMs = this.#now()): Generator<Votable> {
+    const base = this.#checkpointBases.get(domain), book = this.#votes.held(domain), skew = this.#maxFutureSkew(domain)
+    for (const sealed of this.#entries.sealed(domain)) {
+      const { at, row: { copy } } = sealed
+      if (base && at !== null && at <= base.throughMs) continue
+      const t = at ?? book?.datesListed(this.#votes.self, copy)?.first ?? atMs
+      yield { copy, t, last: at ?? t + skew, at, entry: sealed }
+    }
+  }
+
+  /** Whether `domain` is private and this device has no key of its group. */
+  #blindOn(domain: string): boolean { const label = domainLabel(this.#specOf(domain)); return label !== undefined && label !== 'public' && this.getGroupKey(label) === null }
+
+  /** Whether this device's votes on `domain` can be read by everybody: it has no key that the group still writes under. They say no more then than anybody sees. */
+  #votesOpenly(domain: string): boolean {
+    const label = domainLabel(this.#specOf(domain))!
+    return this.#blindOn(domain) || (label !== 'public' && this.getGroupKey(label)!.epoch < this.#lowestEpochAt(label, Number.MAX_SAFE_INTEGER))
+  }
+
+  /**
+   * Whether this device's next vote lists this copy for the first time. One whose content isn't here isn't listed: it is closed over all the same,
+   * so it doesn't hold up the others. Nor is one past the guest limits, which is no part of the log.
+   */
+  #unlisted(domain: string, { copy, at, entry }: Votable): boolean {
+    const book = this.#votes.held(domain), self = this.#votes.self
+    // Listed without its date, it is listed again where that turns out later than the vote
+    if (at === null ? book?.listedBy(self, copy) === true : book?.vote(self, copy, at) === 'accept') return false
+    return ('row' in entry ? this.#mayStand(domain, entry) : !this.#quotaRefused.has(entry.id)) && this.#contentHere(domain, entry)
+  }
+
+  /**
+   * Whether a sealed entry that this device can't open has a place in the log, as the log's service checks one: its author may write at its date,
+   * under a key that the group still wrote under then. Its signature and that it isn't dated ahead were checked before it was held.
+   */
+  #mayStand(domain: string, { row, by, at, epoch }: SealedCopy): boolean {
+    const view = this.#authorityView, label = domainLabel(this.#specOf(domain))!, group = view?.latest().registers.groups.get(label)
+    if (view === null || group?.commitments.has(epoch) !== true || view.withdrawn(domain, row.id)) return false
+    const t = at ?? this.#now()
+    if (t < this.#genesis!.createdAtMs || t < view.startsAtMs || this.#sealedTooOld(domain, row.copy, epoch, t)) return false
+    if (at !== null) return view.can(by, 'write', this.logId, t)
+    const key = this.keyOf(by)
+    return key !== null && group.pseudonyms.get(epoch)?.has(pseudonymHash(key)) === true
   }
 
   /**
@@ -9483,22 +9550,27 @@ export class LogSession {
     const book = this.#votes.book(domain), closed = this.#closedHere(domain), writing = this.#oldestWriting(domain)
     // This device's own write, dated and still being written, is listed by the next vote: none closes past it
     const through = closableThrough(policy, Math.min(atMs - policy.slackMs, writing === undefined ? Number.POSITIVE_INFINITY : writing - 1))
-    const list: { readonly copy: string; readonly t: number }[] = []
+    const list: { readonly copy: string; readonly t: number; readonly at: number | null }[] = []
     let needsClose = closeThrough > closed || until <= through
-    for (const { copy, t, entry } of this.#votable(domain)) {
+    // A listing says nothing about a date later than its vote: before a hidden one is closed over, it is listed again
+    const again: { readonly copy: string; readonly t: number; readonly at: null }[] = []
+    for (const one of this.#votable(domain, atMs)) {
+      const { copy, t, last, at } = one
       // What it has closed it can't list any more. Until then it accepts, also as a signer who was away
       // One dated ahead of its clock waits: a vote counts for nothing dated later than itself
-      if (t <= closed || t > atMs) continue
-      // One whose content isn't here is closed over all the same: it must not hold up the others
-      if (!book.listedBy(this.#votes.self, copy) && this.#contentHere(domain, entry)) list.push({ copy, t })
-      if (t <= through) needsClose = true
+      if (last <= closed || t > atMs) continue
+      if (this.#unlisted(domain, one)) list.push({ copy, t, at })
+      else if (at === null && (book.datesListed(this.#votes.self, copy)?.last ?? Number.POSITIVE_INFINITY) < Math.min(last, through)) again.push({ copy, t, at })
+      if (last <= through || (t <= through && t > closed)) needsClose = true
     }
     // The oldest go first, since a later vote would be too late for them
     list.sort((a, b) => a.t - b.t || (a.copy < b.copy ? -1 : 1))
-    const closes = list.length <= LISTED_AT_ONCE && needsClose && through >= 0 && through > closed
-    if (list.length === 0 && !closes) return null
+    const closing = needsClose && through >= 0 && through > closed
+    if (closing) list.push(...again)
+    if (list.length === 0 && !closing) return null
+    const closes = closing && list.length <= LISTED_AT_ONCE
     return {
-      list: list.slice(0, LISTED_AT_ONCE).map(({ copy, t }) => ({ copy: hexToBytes(copy), at: t })),
+      list: list.slice(0, LISTED_AT_ONCE).map(({ copy, at }) => ({ copy: hexToBytes(copy), at })),
       closed: closes ? through : null,
     }
   }
@@ -9523,7 +9595,7 @@ export class LogSession {
           if (tip !== undefined && this.#now() < tip.atMs + Math.max(policy.intervalMs, 1)) continue
           // Declared content that lies here already counts at once
           const closed = this.#closedHere(domain)
-          for (const { t, entry } of this.#votable(domain)) if (t > closed) this.#contentHere(domain, entry)
+          for (const { last, entry } of this.#votable(domain)) if (last > closed) this.#contentHere(domain, entry)
           await this.#declaredContent.looked()
           for (let last = Number.NEGATIVE_INFINITY; this.#now() > last;) {
             const vote = await this.#votes.vote(domain, atMs => this.#say(domain, policy, until, closing.get(policy)!, atMs))
@@ -9554,13 +9626,16 @@ export class LogSession {
       // A batch settles an entry only once the authority is final past it: a lane's entry asks for that at once
       const slack = this.#sequencePolicy(domain) !== null ? 0 : this.#settlement(domain)?.slackMs
       if (slack === undefined) continue
-      const facts = domain === AUTHORITY_DOMAIN ? this.#authorityView?.entries().values() ?? [] : this.#entries.known.get(domain)?.values() ?? []
-      for (const f of facts) {
-        const t = f.head.at!
-        for (const [policy, through] of closing) if (t > through && closesAt(policy, t, slack) <= nowMs) closing.set(policy, t)
-      }
+      for (const t of this.#heldTimes(domain)) for (const [policy, through] of closing) if (t > through && closesAt(policy, t, slack) <= nowMs) closing.set(policy, t)
     }
     return closing
+  }
+
+  /** The dates of what is held of `domain`, to close past. One that is hidden here has two: when it was listed, and the latest it can be. */
+  * #heldTimes(domain: string): Generator<number> {
+    if (domain === AUTHORITY_DOMAIN) { for (const f of this.#authorityView?.entries().values() ?? []) yield f.head.at!; return }
+    for (const f of this.#entries.known.get(domain)?.values() ?? []) yield f.head.at!
+    for (const { t, last } of this.#sealedVotable(domain)) { yield t; if (last > t) yield last }
   }
 
   /**
@@ -9571,34 +9646,22 @@ export class LogSession {
    */
   nextVoteDueAt(): number | null {
     const domains = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()], now = this.#now()
-    // Held entries by domain, with that domain's window: every domain this device votes on is closed past them
-    const times: { readonly t: number; readonly slack: number; readonly domain: string; readonly entry: LogEntry; readonly copies: readonly string[] }[] = []
-    for (const domain of domains) {
-      const slack = this.#sequencePolicy(domain) !== null ? 0 : this.#settlement(domain)?.slackMs
-      if (slack === undefined) continue
-      const base = this.#checkpointBases.get(domain)
-      const facts: ReadonlyMap<string, LogEntry> = (domain === AUTHORITY_DOMAIN ? this.#authorityView?.entries() : this.#entries.known.get(domain)) ?? new Map()
-      for (const [id, entry] of facts) {
-        const t = entry.head.at!
-        if (base && t <= base.throughMs) continue
-        // One past the guest limits is never listed, only closed over
-        times.push({ t, slack, domain, entry, copies: this.#quotaRefused.has(id) ? [] : domain === AUTHORITY_DOMAIN ? [id] : this.#copiesOf(domain, [id]) })
-      }
-    }
+    // The dates held by domain, with that domain's window: every domain this device votes on is closed past them
+    const times = domains.flatMap(domain => {
+      const slack = this.#sequencePolicy(domain) !== null ? 0 : this.#settlement(domain)?.slackMs, base = this.#checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY
+      return slack === undefined ? [] : [...this.#heldTimes(domain)].flatMap(t => (t > base ? [{ t, slack }] : []))
+    })
     let next = Number.POSITIVE_INFINITY
     if (this.#votes.error === null) for (const domain of domains) {
       const voting = this.#votingPolicy(domain)
       if (voting === null) continue
-      const { policy, until } = voting, book = this.#votes.book(domain), closed = this.#closedHere(domain), tip = book.tip(this.#votes.self)
+      const { policy, until } = voting, closed = this.#closedHere(domain), tip = this.#votes.book(domain).tip(this.#votes.self)
       const earliest = Math.max(tip === undefined ? now : tip.atMs + Math.max(policy.intervalMs, 1), this.#votes.leftUntil)
       // A signer that is none any more closes its time
       if (Number.isFinite(until)) next = Math.min(next, Math.max(earliest, closesAt(policy, until)))
-      for (const { t, slack, domain: of, entry, copies } of times) {
-        if (t <= closed) continue
-        // Unlisted here: list it at the next interval, once its date and its content have come. Not closed: close past it once its window passed
-        if (of === domain && copies.some(copy => !book.listedBy(this.#votes.self, copy)) && this.#contentHere(domain, entry)) next = Math.min(next, Math.max(earliest, t))
-        next = Math.min(next, Math.max(earliest, closesAt(policy, t, slack)))
-      }
+      // Unlisted here: list it at the next interval, once its date and its content have come. Not closed: close past it once its window passed
+      for (const one of this.#votable(domain, now)) if (one.last > closed && this.#unlisted(domain, one)) next = Math.min(next, Math.max(earliest, one.t))
+      for (const { t, slack } of times) if (t > closed) next = Math.min(next, Math.max(earliest, closesAt(policy, t, slack)))
     }
     if (this.#votes.error === null) next = Math.min(next, this.#closings.dueAt() ?? Number.POSITIVE_INFINITY)
     next = Math.min(next, this.#nextBatchDueAt() ?? Number.POSITIVE_INFINITY)
@@ -11818,7 +11881,7 @@ export class LogSession {
     const label = domainLabel(this.#specOf(domain))
     if (label === undefined || label === 'public') throw new Error(`VOTE_NOT_SEALED: everybody reads ${domain}`)
     const newest = this.getGroupKey(label)
-    return newest === null ? null : sealFor(label, newest.epoch, newest.key, contents, id)
+    return newest === null || this.#votesOpenly(domain) ? null : sealFor(label, newest.epoch, newest.key, contents, id)
   }
 
   /** The votes on `domain` held here whose signature holds and that this device can read, in no order. */

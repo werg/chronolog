@@ -25,7 +25,7 @@ const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequence
 export interface Gate {
   paused: boolean
   refused: number
-  /** The service answers this device nothing but signals, by which devices find each other. */
+  /** The service answers this device nothing but signals and the keys that they are checked with, by which devices find each other. */
   off?: boolean
   /** Rewrite what the relay hands this device (a forging relay). */
   relay?: (signals: readonly RelayedSignal[]) => readonly RelayedSignal[]
@@ -63,7 +63,7 @@ function pushHub(service: LogService) {
 function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, gate: Gate): LogServiceApi {
   const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => {
     gate.requests.push(m)
-    if (gate.off === true && !/signal|presence/iu.test(m)) return Promise.reject(new Error('SERVICE_OFF'))
+    if (gate.off === true && !/signal|presence|^keys$/iu.test(m)) return Promise.reject(new Error('SERVICE_OFF'))
     if (gate.paused && PULLS.has(m)) {
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))

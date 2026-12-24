@@ -14,7 +14,7 @@ import { notaryPolicy } from './log-anchors.js'
 closePagesAfterEach()
 
 const pair = () => meshPage(3, {
-  finality: (_, [a, b]) => ({ signers: { keys: [a!.publicKeyHex, b!.publicKeyHex] }, quorum: 2, slackMs: 2_000, intervalMs: 0 }),
+  finality: (_, [a, b]) => ({ signers: { keys: [a!.id, b!.id] }, quorum: 2, slackMs: 2_000, intervalMs: 0 }),
   roots: { by: [0, 1], quorum: 2 }, firstQueries: [{ topic: 'feed', input: null }],
 })
 
@@ -96,6 +96,6 @@ it('a checkpoint that waits for the service keeps its state, however much is wri
   expect((await service.getLatestCheckpoint(genesis.logId, 'feed'))?.throughMs).toBeLessThanOrEqual(through)
   const fresh = await open(createLogIdentity())
   await fresh.sync()
-  expect(fresh.session.checkpointBaseOf('feed')?.entryCount).toBe(3)
+  await vi.waitFor(() => { expect(fresh.session.checkpointBaseOf('feed')?.entryCount).toBe(3) }, { timeout: 10_000 })
   expect(await fresh.query('feed', null)).toBe(123)
 }, 60_000)

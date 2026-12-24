@@ -475,6 +475,12 @@ export class VoteBook implements Votes {
     return u?.c.listed.get(id)?.some(({ place }) => place < u.n) === true
   }
 
+  /** The dates of the first and the last vote of `by` that count and list the copy `id`. */
+  datesListed(by: string, id: string): { readonly first: number; readonly last: number } | null {
+    const u = this.#of(by), places = u?.c.listed.get(id)?.filter(({ place }) => place < u.n)
+    return places === undefined || places.length === 0 ? null : { first: u!.c.dates[places[0]!.place]!, last: u!.c.dates[places.at(-1)!.place]! }
+  }
+
   /** Whether a vote that counts lists the copy `id`. */
   lists(id: string): boolean {
     for (const by of this.#chains.keys()) if (this.listedBy(by, id)) return true
