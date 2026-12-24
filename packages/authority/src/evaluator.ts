@@ -22,6 +22,7 @@ import {
   accountSubject,
   directGrant,
   domainTarget,
+  fromOf,
   isOwnCohort,
   isSomebody,
   isUnboundedSubject,
@@ -90,6 +91,8 @@ export interface AuthorityFacts {
   isPrivateDomain(domain: string): boolean
   /** The grants of `subject` (a set of people) on `target` (`[role, until]`), for `explain`. */
   grantsOf(subject: string, target: string): readonly Until[]
+  /** Whether the log goes by another one that it calls `source`. */
+  goesBy(source: string): boolean
   /** The device subjects in a circle (`isCircle`), or undefined when there is none of that name. */
   circleOf(circle: string): readonly string[] | undefined
   /** `agent` when the account's issuer marks it an agent. */
@@ -515,7 +518,7 @@ export function undominated(state: AuthorityState, author: string, subject: stri
 
 /**
  * The non-bricking probe: whether some live principal holds `govern` on the page with no expiry (a
- * device not revoked or banned, an account not banned, a group with such a member, or an unbounded
+ * device not revoked or banned, an account not banned, a group with such a member, an audience of a log this one goes by, or an unbounded
  * set), through grants and memberships that never expire. A change that leaves none is refused
  * unless `govern` is sealed; an expiring grant cannot brick the page later either.
  */
@@ -527,6 +530,9 @@ export function governable(state: AuthorityState): boolean {
     if (kind === 'account') return !state.isRevoked(subject) && !state.isBanned(subject)
     // Only an admitter adds keyrings: a scope none is left in governs nothing
     if (kind === 'keyring') return state.keyringsOf(subject.slice(8)).some(d => !state.isRevoked(d) && !state.isBanned(d))
+    // Who is in it now another log decides, and no change here is refused for that
+    const from = fromOf(subject)
+    if (from !== null) return state.goesBy(from.source)
     if (kind === 'group') return depth < MAX_GROUP_DEPTH && state.membersOf(subject).some(([m, until]) => until === NEVER && alive(m, depth + 1))
     if (isOwnCohort(subject)) return state.inDirect(subject).some(([who, until]) => until === NEVER && alive(who, depth))
     return kind !== null && isUnboundedSubject(subject)

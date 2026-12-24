@@ -1,5 +1,5 @@
 import { throwHostFault } from '@chronolog/canonical'
-import { readEntry, type LogEntry } from '@chronolog/kernel'
+import { readEntry, type LogEntry, type ShownCheck } from '@chronolog/kernel'
 import { entryHolds, entryRow, type OuterEntry } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
 import { AuthorityFoldSession, AuthorityRegisters, applyAuthorityEntry } from './datalog-authority.js'
@@ -31,6 +31,7 @@ export function foldLogAuthority(
   entries: readonly LogEntry[],
   atTimeMs?: number,
   base?: { readonly throughMs: number; readonly registers: AuthorityRegisters },
+  check?: ShownCheck,
 ) {
   const rules = authorityGenesisOf(genesis)
   let registers = base ? base.registers.clone() : AuthorityRegisters.initial(rules)
@@ -48,15 +49,15 @@ export function foldLogAuthority(
     if (seen.has(id)) continue
     seen.add(id)
     latestTimeMs = Math.max(latestTimeMs, t)
-    const result = applyAuthorityEntry(rules, registers, placeholder, entry, t, fold)
+    const result = applyAuthorityEntry(rules, registers, placeholder, entry, t, fold, check)
     if (result.ok) registers = result.registers
     snapshots.set(t, registers)
   }
   return { registers, evaluation: fold.snapshot(), latestTimeMs, snapshots, fold }
 }
 
-export function evaluateLogAuthority(genesis: DomainLogGenesis, entries: readonly LogEntry[], atTimeMs?: number) {
-  const { registers, evaluation, latestTimeMs, snapshots } = foldLogAuthority(genesis, entries, atTimeMs)
+export function evaluateLogAuthority(genesis: DomainLogGenesis, entries: readonly LogEntry[], atTimeMs?: number, check?: ShownCheck) {
+  const { registers, evaluation, latestTimeMs, snapshots } = foldLogAuthority(genesis, entries, atTimeMs, undefined, check)
   return { registers, evaluation, latestTimeMs, snapshots }
 }
 

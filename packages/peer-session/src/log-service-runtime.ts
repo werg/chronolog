@@ -6,7 +6,7 @@ import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-key
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'
+import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage, type ShownCheck } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
@@ -28,7 +28,7 @@ import { workerOf, worksForPersonOf } from './authority-members.js'
 import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, assertionOf, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners, type KeyLimit, mayRestore } from './datalog-authority.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
-import { accountSubject, can as canOn, PAGE, holdsWithin } from '@chronolog/authority'
+import { accountSubject, can as canOn, fromOf, PAGE, holdsWithin } from '@chronolog/authority'
 import { readStatement } from './authority-relations.js'
 import { contentOf } from './log-programs.js'
 import { commandTopics } from './log-session-derivations.js'
@@ -37,10 +37,16 @@ import { entryHolds, entryRow, outerEntry, signerKeys, signersOf as entrySigners
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { hkdfSha256 } from '@chronolog/crypto'
 import { voteOf, type Vote } from './vote-book.js'
+import { shownCheck } from './shown-check.js'
+import { logOf } from './authority-sources.js'
+import { AuthorityRoots } from './authority-roots.js'
+import { newsBetween, type SignedAuthority } from './seats-between-logs.js'
+import type { ShowRowsAccess } from './show-rows.js'
+import { keysChanged } from './layered-map.js'
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
-import { checkpointBeside, rootNamed, rootsList, signersOf } from './signed-root.js'
+import { checkpointBeside, rootNamed, rootsList, showRoot, signersOf } from './signed-root.js'
 import { checkRoot, type ShownEntry } from '@chronolog/state-tree/signers'
 import { MAX_SIGNERS } from '@chronolog/authority'
 import { isSeatGroup } from './authority-seats.js'
@@ -194,6 +200,10 @@ async function readTogether<T extends readonly unknown[]>(...reads: { [K in keyo
 }
 
 /** Where entries, their author-time index and what this service owes as a voter live, beside `LogStoreKeys`. */
+/** So many logs' authorities stand ready as trees for the logs that go by them. */
+const MAX_TREES = 8
+/** A root of the authority that a signer signed, and the vote it stands in. */
+interface SignedRights { readonly copy: string; readonly under: StepName; readonly through: number; readonly root: string }
 const EntryKeys = {
   /** Entries in storage order (the service's own sequence, an unsigned paging cursor). */
   entries: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/e/`,
@@ -214,6 +224,10 @@ const EntryKeys = {
   /** The logs that owe a vote with no further write, and when (service clock): a service that starts wakes just these. */
   owed: 'vote-owed/',
   nextVote: (logId: string) => `vote-owed/${logId}`,
+  /** The logs that go by this one's authority (docs/SHOWN.md §4), by their ids; the latest root of it that each signer signed; and those whose followers are owed news. */
+  followers: (logId: string) => `followers/${logId}/`,
+  signedRights: (logId: string) => `${LogStoreKeys.log(logId)}rights/`,
+  newsOwed: 'news-owed/',
   /** What waits for this service's word on who signs (`CountedDays`). */
   counted: (logId: string) => `${LogStoreKeys.log(logId)}signers-counted`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
@@ -810,7 +824,106 @@ export class LogService {
     }
     const version = bytesToHex(sha256Sync(utf8(encodeLogWire([before, changes.map(row => [registerRowPath(row), row.value ?? null])]))))
     this.#put(LogStoreKeys.auth(logId), { version } satisfies StoredAuthority)
+    if (stored?.sources !== registers.sources || stored.groupMembers !== registers.groupMembers) this.#follow(logId, stored, registers)
     return version
+  }
+
+  /** Which logs this one goes by, for them. What it goes by now, or somebody who came in by it, may be news already. */
+  #follow(logId: string, stored: AuthorityRegisters | null, registers: AuthorityRegisters): void {
+    const [had, has] = [stored, registers].map(regs => new Map([...regs?.sources ?? []].map(([name, { record }]) => [name, logOf(record).split('/')[0]!])))
+    for (const log of had!.values()) if (![...has!.values()].includes(log)) this.#del(EntryKeys.followers(log) + logId)
+    const came = stored === null ? registers.groupMembers.keys() : keysChanged(stored.groupMembers, registers.groupMembers), moved = new Set<string>()
+    if (has!.size > 0) for (const key of came) {
+      const member = registers.groupMembers.get(key), from = member?.seen === undefined ? null : fromOf(member.group)
+      if (from !== null && member !== stored?.groupMembers.get(key)) moved.add(has!.get(from.source)!)
+    }
+    for (const [name, log] of has!) {
+      if (had!.get(name) !== log) { this.#put(EntryKeys.followers(log) + logId, 1); moved.add(log) }
+    }
+    for (const log of moved) this.#oweNews(log)
+  }
+
+  /** The logs whose followers hear of them once this call is over (`tell`). */
+  readonly #telling = new Set<string>()
+  #oweNews(logId: string): void {
+    this.#put(EntryKeys.newsOwed + logId, 1)
+    this.#telling.add(logId)
+  }
+
+  /** A vote on the authority came: the root it signs is its signer's latest. */
+  async #rightsSigned(logId: string, { entry, copy }: StoredLogEntry): Promise<void> {
+    const outer = decodeAnyEntry(entry!), vote = 'sealing' in outer ? null : voteOf({ id: hexToBytes(copy), ...outer }), root = vote?.root ?? null
+    if (vote === null || root === null || root.through === null || root.authority !== root.through) return
+    const place = EntryKeys.signedRights(logId) + vote.by, had = await this.#get<SignedRights>(place)
+    if (had !== null && had.through > root.through && sameStep(had.under, vote.under)) return
+    this.#put(place, { copy, under: vote.under, through: root.through, root: root.root } satisfies SignedRights)
+    this.#oweNews(logId)
+  }
+
+  /** The trees of the authorities that others go by, those asked for last. */
+  readonly #trees = new Map<string, AuthorityRoots>()
+  #treesOf(logId: string): AuthorityRoots {
+    const trees = this.#trees.get(logId) ?? new AuthorityRoots()
+    this.#trees.delete(logId)
+    this.#trees.set(logId, trees)
+    for (const [id, old] of this.#trees) { if (this.#trees.size <= MAX_TREES) break; old.close(); this.#trees.delete(id) }
+    return trees
+  }
+
+  /** The newest state of a log's authority that enough of its signers signed, and what shows rows of it. */
+  async #signedAuthority(log: HostLogState): Promise<{ readonly signed: SignedAuthority; readonly access: ShowRowsAccess } | null> {
+    const { logId } = log.genesis, { lists } = signersOf(logId, log.authority), { need, signers } = lists.get(rootsList(lists, AUTHORITY_DOMAIN))!, { step } = log.authority.signers
+    const prefix = EntryKeys.signedRights(logId), given = new Map<string, { weight: number; at: SignedRights[] }>()
+    for (const { key, value } of await this.#scan(prefix)) {
+      const at = decodeRecord<SignedRights>(value), signer = signers[key.slice(prefix.length)]
+      if (signer === undefined || signer.since > step.number || !sameStep(at.under, step) || at.through >= signer.until * 60_000) continue
+      const one = given.get(`${at.through}/${at.root}`) ?? { weight: 0, at: [] }
+      given.set(`${at.through}/${at.root}`, { weight: one.weight + signer.weight, at: [...one.at, at] })
+    }
+    const last = [...given.values()].filter(g => g.weight >= need).sort((a, b) => b.at[0]!.through - a.at[0]!.through)[0]?.at
+    if (last === undefined) return null
+    const throughMs = last[0]!.through, registers = this.#registersBeforeInFold(log, await this.#authorityFold(log), throughMs + 1), trees = this.#treesOf(logId)
+    // It says of the log what this service doesn't find in it: not all is here, or its signers lie
+    if (trees.rootOf(registers) !== last[0]!.root) return null
+    const open = async (domain: string, ids: Iterable<string>) => (await Promise.all([...ids].map(id => this.#storedCopy(logId, domain, id)))).flatMap(row => row?.entry === undefined ? [] : [{ entry: row.entry, sealing: null }])
+    const votes = (await open(votesDomain(AUTHORITY_DOMAIN), last.map(v => v.copy))).map(showRoot)
+    const made = await open(AUTHORITY_DOMAIN, [...log.authority.signerSteps.values()].flatMap(s => [s.ask, ...s.words]))
+    const by = [...votes.map(v => v.head.by), ...made.flatMap(({ entry }) => signersIn(readEntry(decodeEntry(entry))))], known = await this.#keysOf(logId, [...new Set(by.map(id => bytesToHex(id) as PrincipalId))])
+    return {
+      signed: { throughMs, votes, registers },
+      access: {
+        logId, keyOf: id => known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null,
+        states: { reading: () => Promise.reject(new Error('SHOW_STATE: a service shows only the authority')) },
+        logGenesis: () => Promise.resolve(log.genesis), registers: () => log.authority, treeOf: regs => trees.treeOf(regs),
+        authorityEntries: ids => open(AUTHORITY_DOMAIN, ids),
+      },
+    }
+  }
+
+  /**
+   * Tell the logs here that go by this one what its signed authority says of people who are in them: who lost a right, or has it for longer
+   * (docs/SHOWN.md §4). Devices that have both logs do the same where they lie with different services. Returns how many entries that made.
+   */
+  async tell(logId: string): Promise<number> {
+    const prefix = EntryKeys.followers(logId), followers = (await this.#run(async () => {
+      this.#del(EntryKeys.newsOwed + logId)
+      return this.#keys(prefix)
+    })).map(key => key.slice(prefix.length))
+    let told = 0
+    // A call for each: nobody waits for all of them
+    for (const follower of followers) told += await this.#run(async () => {
+      const [log, page] = [await this.#findLog(logId), await this.#findLog(follower)], from = log === null || page === null ? null : await this.#signedAuthority(log)
+      if (page === null) this.#del(prefix + follower)
+      if (from === null || page === null) return 0
+      const news = await newsBetween(page.authority, from.access, from.signed)
+      for (const [i, { says, shown }] of news.entries()) {
+        const { entry, keys } = createAuthorityEntry({ logId: follower, author: this.identity, authorTimeMs: Math.max(this.#now(), page.authority.timeMs) + i, assertions: says, shown })
+        const res = await this.#submitAuthorityEntry(follower, { entry, keys })
+        if (!res.ok) { perfCount(`service.news.refused.${res.code}`); return i }
+      }
+      return news.length
+    })
+    return told
   }
 
   /** Registers each cached log's store rows hold (a log stored before this call writes only rows that changed). */
@@ -851,6 +964,7 @@ export class LogService {
     const logs = [...this.#appended]
     this.#appended.clear()
     for (const logId of logs) this.#scheduleVote(logId, 0)
+    this.#tellSoon()
     if (this.signalListener === null && this.#watchers.size === 0) {
       for (const logId of logs) this.#announced.delete(logId)
       return
@@ -892,9 +1006,15 @@ export class LogService {
 
   /** A log, loaded from the store on first use. */
   async #getLog(logId: string): Promise<HostLogState> {
+    const log = await this.#findLog(logId)
+    if (log === null) throw new Error(`LOG_NOT_FOUND:${logId}`)
+    return log
+  }
+
+  async #findLog(logId: string): Promise<HostLogState | null> {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
-    if (log === null || log.deleted) throw new Error(`LOG_NOT_FOUND:${logId}`)
+    if (log === null || log.deleted) return null
     if (log.authorityEvalFor !== log.authority) {
       log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
       log.authorityEvalFor = log.authority
@@ -1441,6 +1561,7 @@ export class LogService {
     // starting after a checkpoint's cut still gets it
     const indexMs = shownAuthorTime(entry) ?? this.#now() + maxFutureSkewMs
     this.#put(EntryKeys.byTime(logId, entry.domain) + logTimeKey(indexMs) + '-' + copy, key)
+    if (domain === votesDomain(AUTHORITY_DOMAIN)) await this.#rightsSigned(logId, entry)
     this.#appended.add(logId)
     const announced = this.#announce(logId)
     const tag = noticeTag(logId, domain, copy)
@@ -1677,10 +1798,20 @@ export class LogService {
     return entries
   }
 
-  /** The authored-order fold of a log's authority facts (`evaluateLogAuthority`), at `time` if given. */
-  async #authorityAt(log: Pick<HostLogState, 'genesis'>, time?: number, more: readonly LogEntry[] = []) {
-    if (more.length > 0) await prepareAuthorityHooks({ entries: more })
-    return evaluateLogAuthority(log.genesis, [...await this.#authorityEntries(log.genesis.logId), ...more], time)
+  /** What checks what these entries of the authority show of other logs: with `keys` and those that came with earlier ones (`#storeEntry`). */
+  async #checkOfShown(logId: string, entries: readonly LogEntry[], keys: readonly WholeKey[] = []): Promise<ShownCheck | undefined> {
+    const showing = entries.filter(bringsSource)
+    if (showing.length === 0) return undefined
+    const known = await this.#keysOf(logId, [...new Set(showing.flatMap(e => signersIn(e).map(id => bytesToHex(id) as PrincipalId)))])
+    const beside = keysBeside(keys)
+    return shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null)
+  }
+
+  /** The authored-order fold of a log's authority facts (`evaluateLogAuthority`), at `time` if given, with `more` that aren't stored yet. */
+  async #authorityAt(log: Pick<HostLogState, 'genesis'>, time?: number, more: readonly Pick<ReadEntry, 'said' | 'keys'>[] = []) {
+    const { logId } = log.genesis, late = more.map(({ said }) => said!), entries = [...await this.#authorityEntries(logId), ...late]
+    if (late.length > 0) await prepareAuthorityHooks({ entries: late })
+    return evaluateLogAuthority(log.genesis, entries, time, await this.#checkOfShown(logId, entries, more.flatMap(({ keys }) => keys)))
   }
 
   /** The fold behind `log.authority`, rebuilt after an authority fact arrives. */
@@ -1746,9 +1877,9 @@ export class LogService {
   }
 
   /** Whether a member writes anything in `domain` (without it, on the page) under `registers`, those in force at an authored time (`#registersAt`). A sealed entry does not say where: the fold judges its topic. */
-  #writesIn(log: HostLogState, registers: AuthorityRegisters, principalHex: PrincipalId, domain?: string): boolean {
+  #writesIn(log: HostLogState, registers: AuthorityRegisters, principalHex: PrincipalId, at: number, domain?: string): boolean {
     const evaluation = registers === log.authority ? log.authorityEval : undefined
-    return holdsWithin(authorityStateOf(authorityGenesisOf(log.genesis), registers, evaluation), deviceSubjectOf(principalHex), 'write', this.#now(), domain)
+    return holdsWithin(authorityStateOf(authorityGenesisOf(log.genesis), registers, evaluation), deviceSubjectOf(principalHex), 'write', at, domain)
   }
 
   /**
@@ -1900,8 +2031,11 @@ export class LogService {
     if (authorTime < this.#now() - skew && !isJoined(prior, said.by) && !said.says.every(s => s.relation.startsWith('signers_'))) {
       return { ok: false, code: 'FACT_STALE', nowMs: this.#now(), reason: 'FACT_STALE: a key that is not on the page yet dates its entries by the service clock' }
     }
+    // Whose word it shows, their keys are here or come with it
+    const check = await this.#checkOfShown(logId, [said], keys), beside = keysBeside(keys)
+    if (said.shown.length > 0 && signersIn(said).some(id => beside(id) === null)) return KEY_NEEDED
     await prepareAuthorityHooks({ entries: [said], registers: prior })
-    const res = applyAuthorityEntry(genesis, prior, evaluateAuthority(genesis, prior), said, authorTime)
+    const res = applyAuthorityEntry(genesis, prior, evaluateAuthority(genesis, prior), said, authorTime, undefined, check)
     if (!res.ok) return res
     // A key that comes to the log for such an account
     if (this.#isSuspended({ genesis: log.genesis, authority: res.registers }, said.by)) return suspended(said.by)
@@ -1950,7 +2084,7 @@ export class LogService {
     // facts is folded again from the start, taking the held facts on the store's word (they were
     // checked when admitted, and this one just now)
     const atTip = authorTime > fold.latestTimeMs
-    const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityEntries(logId)), said]).registers
+    const registers = atTip ? res.registers : (await this.#authorityAt(log, undefined, [checked])).registers
     // An entry whose key epoch another one took stays valid where it is held already (`applyAuthorityEntry`).
     // One that comes only now is asked for again, with a key for the epoch after
     for (const a of said.says.map(assertionOf)) {
@@ -2580,7 +2714,7 @@ export class LogService {
       const taken = said === null || said.takes === null ? null : writingOf(said), writers = [{ by, entry: said }, ...taken === null ? [] : [{ by: taken.by, entry: taken }]]
       const registers = await this.#registersAt(log, row.at, evaluations)
       for (const writer of writers) {
-        if (isJoined(registers, writer.by) && this.#writesIn(log, registers, writer.by, domain)) continue
+        if (isJoined(registers, writer.by) && this.#writesIn(log, registers, writer.by, row.at, domain)) continue
         const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
         if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)
         if (standing.joins === undefined) guest = standing
@@ -3050,7 +3184,15 @@ export class LogService {
   #resumeVotes(): Promise<void> {
     return this.#run(async () => {
       for (const row of await this.#scan(EntryKeys.owed)) this.#wakeVote(row.key.slice(EntryKeys.owed.length), decodeRecord<number>(row.value) - this.#now())
+      for (const key of await this.#keys(EntryKeys.newsOwed)) this.#telling.add(key.slice(EntryKeys.newsOwed.length))
+      this.#tellSoon()
     })
+  }
+
+  #tellSoon(): void {
+    const logs = [...this.#telling]
+    this.#telling.clear()
+    if (this.#autoVote && logs.length > 0) queueMicrotask(() => { for (const logId of logs) void this.tell(logId).catch(() => { perfCount('service.news.failed') }) })
   }
 
   #wakeVote(logId: string, delayMs: number): void {
@@ -3703,7 +3845,7 @@ export class LogService {
       for (const { row, keys } of entries) if (await this.#storedCopy(logId, AUTHORITY_DOMAIN, row.copy) === null) this.#put(waiting + row.copy, { row, keys } satisfies WaitingEntry)
       const rows = await this.#scan(waiting)
       const added = rows.map(({ value }) => { const { row, keys } = decodeRecord<WaitingEntry>(value); return { row, keys, said: readEntry(decodeEntry(row.entry!)) } })
-      const { registers } = await this.#authorityAt(log, undefined, added.map(({ said }) => said))
+      const { registers } = await this.#authorityAt(log, undefined, added)
       if (!this.#governs({ genesis, authority: registers }, by)) return {}
       for (const row of rows) this.#del(row.key)
       await this.#addAuthority(log, added)
@@ -4041,7 +4183,7 @@ export class LogService {
     const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
     let guest: { readonly account: string | null } | undefined
     let guestNowMs = 0
-    if (!isJoined(log.authority, checked.signerHex) || !this.#writesIn(log, log.authority, checked.signerHex)) {
+    if (!isJoined(log.authority, checked.signerHex) || !this.#writesIn(log, log.authority, checked.signerHex, this.#now())) {
       guestNowMs = this.#now()
       guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, guestNowMs)
       if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')

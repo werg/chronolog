@@ -2,6 +2,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { decodeAnyEntry, decodeEntry, readEntry } from '@chronolog/kernel'
+import { shownCheck } from './shown-check.js'
 import { contentOf } from './log-programs.js'
 import { type AuthorityRegisters, domainFactKey, AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
 import { evaluateLogAuthority } from './log-entries.js'
@@ -155,7 +156,7 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   // A sibling may have persisted a withdrawal this session has not polled yet. Use the cut we restored.
   const authority = history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.entry !== undefined ? [readEntry(decodeEntry(e.entry))] : [])
   await prepareAuthorityHooks({ entries: authority })
-  const { registers } = evaluateLogAuthority(history.genesis, authority)
+  const { registers } = evaluateLogAuthority(history.genesis, authority, undefined, shownCheck(session.keyOf))
   await restoreDeclaredContent(session, history.entries, new Set([...registers.withdrawn.keys(), ...registers.hidden.keys()]))
   return { restored: true, entries: res.entries, lockboxes: await storeOwnKeys(session, registers) }
 }

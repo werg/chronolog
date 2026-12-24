@@ -5,12 +5,13 @@
  *
  * One table does both ways, so that whatever is written can be read.
  */
-import { areSignerChanges, capabilityProblem, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind} from '@chronolog/authority'
+import { areSignerChanges, capabilityProblem, fromOf, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind} from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
 import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
 import type { AudienceQuestion } from './authority-seats.js'
+import type { SeatShown } from './authority-sources.js'
 import {
   canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
@@ -36,6 +37,10 @@ export const MAX_WITHDRAW_FACTS = 256
 /** Seats one `refresh` writes anew, and capabilities one audience asks for together. */
 export const MAX_REFRESH = 256
 const MAX_AUDIENCE_CAPS = 8
+/** People one entry shows the seats of: as many as rows go into it. */
+export const MAX_SEATED = 1024
+/** Two slots of a seat, opened: a salt, a place and at most 11 digests each. */
+const MAX_SLOT_BYTES = 1024
 /** Principals one `revoke_keyring` keeps at most. */
 export const MAX_KEYRING_KEEPS = 4096
 export const MODULE_REF = /^cas:sha256-[0-9a-f]{64}$/u
@@ -72,6 +77,7 @@ const wholeKey: Kind<string> = {
   read: v => (Array.isArray(v) && v.length === 2 && v[0] === KEY_SCHEME && v[1] instanceof Uint8Array && v[1].length === 1952 ? bytesToHex(v[1]) : undefined),
 }
 const key: Kind<string> = { write: v => hexToBytes(principalOf(v)), read: hash.read }
+const keyId: Kind<PrincipalId> = { write: hexToBytes, read: v => hash.read(v) as PrincipalId | undefined }
 /** Somebody a grant can name: a key as its id in bytes, all others as they are called. */
 const subject = (is: (subject: string) => boolean = s => subjectKind(s) !== null): Kind<string> => ({
   write: v => (subjectKind(v) === 'device' ? hexToBytes(v.slice(4)) : v),
@@ -162,6 +168,9 @@ const module = matching(v => MODULE_REF.test(v))
 const account = text(256)
 const role = matching(v => ROLE_NAME.test(v))
 const name = text(256)
+/** A number of 32 bits: of a seat or a cohort, or minutes. */
+const minutes = count(0, 0xffff_ffff)
+const SOURCE_NAME = /^[A-Za-z0-9._-]{1,64}$/u, sourceName = matching(v => SOURCE_NAME.test(v))
 const time = count()
 const wrapKey = bytes(1184)
 /** What one binding names. */
@@ -277,7 +286,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     name: must('name', matching(v => !isRuntimeCapability(v) && capabilityProblem(v) === null)), label: must('label', text(64)), description: may('about', text(512)), defaultRoles: may('roles', set(role, Infinity, 1)),
   }),
   group_member: record({
-    group: must('group', matching(v => subjectKind(v) === 'group')), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))), untilMs: may('until', time), remove: may('remove', yes),
+    group: must('group', matching(v => subjectKind(v) === 'group' && fromOf(v) === null)), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))), untilMs: may('until', time), remove: may('remove', yes),
   }, m => m.member !== m.group && m.remove !== false && (m.remove === undefined || m.untilMs === undefined)),
   target_policy: record({ target: must('target', matching(v => isTarget(v) && targetKind(v) !== 'page')), inherit: must('inherit', yes) }),
   join: record({ accountId: must('account', account), ...attestation }, a => a.limit === undefined || a.inviteId === undefined),
@@ -285,8 +294,13 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   guest_limits: record({ limits: orNull('limits', own<GuestLimits>(parseGuestLimits, parseGuestLimits)) }),
   history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
   ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),
-  remove_person: record({ accountId: must('account', account) }),
+  remove_person: record({ accountId: may('account', account), seat: may('seat', of((v): v is readonly [string, number] => Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && SOURCE_NAME.test(v[0]) && Number.isSafeInteger(v[1]) && v[1] >= 0)) }, a => (a.accountId === undefined) !== (a.seat === undefined)),
   audience: record({ name: must('name', role), question: orNull('question', record<AudienceQuestion>({ caps: must('caps', caps(MAX_AUDIENCE_CAPS, 1)), target: must('target', target) })) }),
+  source: record({ name: must('name', sourceName), rule: orNull('rule', of((v): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array) && !Object.hasOwn(v, 'name'))) }),
+  seated: record({
+    source: must('source', sourceName), audience: must('audience', role),
+    people: must('people', list(record<SeatShown>({ deviceHex: must('device', keyId), seat: must('seat', minutes), cohort: must('cohort', minutes), until: must('until', minutes), slots: must('slots', of((v): v is Uint8Array => v instanceof Uint8Array && v.length > 0 && v.length <= MAX_SLOT_BYTES)) }), 1, MAX_SEATED)),
+  }),
   signers_ask: record({ changes: must('changes', of(areSignerChanges)), step: must('step', step) }),
   signers_say: record({ ask: must('ask', hash), word: must('word', of(isSignersWord)), step: must('step', step) }),
   refresh: record({ people: must('people', set(subject(isSomebody), MAX_REFRESH)) }),

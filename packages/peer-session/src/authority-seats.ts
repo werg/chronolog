@@ -8,8 +8,8 @@
  * evaluator's own `cohortsOf` and `cohortUntil`: there is no second rule for who may do what.
  */
 import {
-  ACCOUNT_COHORT, AGENT_COHORT, ANYONE, COHORT_BITS, MAX_SLOTS, MINUTE, NEVER, NOT_HELD, PAGE, SIGNED_IN, UNNAMED, UNNAMED_COHORT, actsAs, cohortsOf, cohortUntil, directGrant, endMinute,
-  isSomebody, jobCohort, jobOf, startMinute, type AuthorityFacts, type AuthorityState, type RoleDefinition,
+  ACCOUNT_COHORT, AGENT_COHORT, ANYONE, COHORT_BITS, MAX_LEFT, MAX_SLOTS, MINUTE, NEVER, NOT_HELD, PAGE, SIGNED_IN, UNNAMED, UNNAMED_COHORT, actsAs, cohortsOf, cohortUntil, directGrant, endMinute,
+  isSomebody, jobCohort, jobOf, startMinute, type AuthorityFacts, type AuthorityState, type LeftSeats, type RoleDefinition,
 } from '@chronolog/authority'
 import { memberCommitment, vacantSeat } from '@chronolog/crypto'
 import type { Members } from './authority-members.js'
@@ -53,6 +53,8 @@ export interface AudienceRegister extends AudienceQuestion {
   readonly cohorts: CohortEnds
   /** The author time of the last act by which anybody lost the right. */
   readonly lost: number
+  /** Whose seats did, those after some time (`LeftSeats`). */
+  readonly left: LeftSeats
 }
 
 /** A cohort's number, for good. */
@@ -86,6 +88,8 @@ export interface SeatSide {
   readonly state: Pick<AuthorityFacts, 'accountOf' | 'devicesOf' | 'isRevoked' | 'isBanned'>
   /** Whether a key belongs to the page: it joined, or a list names it. */
   readonly knows: (device: string) => boolean
+  /** Whether a key is here on a sign-in's word alone. Its seat says so. */
+  readonly onSignIn: (device: string) => boolean
 }
 
 /** The keys a person acts with, those removed or banned left out. */
@@ -141,11 +145,11 @@ export function settleSeats(next: SeatRegisters, before: SeatSide, after: SeatSi
     const old = fact.anew.has(who) && devices.length > 0 ? undefined : stood
     if (stood !== undefined && old === undefined) {
       // Nobody passes with the old one and the new one: every pass that one of their rights led to is looked at again
-      losses.push({ had: stood.cohorts, has: [] })
+      losses.push({ seat: stood.seat, had: stood.cohorts, has: [] })
       next.seats.delete(who)
       next.seats.set(leftSeat(stood.seat), { seat: stood.seat, fact: fact.id, who: vacantSeat(stood.who, fact.id), cohorts: [], since: 0, secretSince: 0 })
     }
-    const had = old === undefined || old.since === 0 ? [] : liveDevices(before, who)
+    const had = old === undefined || old.since === 0 ? [] : liveDevices(before, who), confirmed = had.some(d => before.onSignIn(d) !== after.onSignIn(d))
     if (old === undefined && devices.length === 0) continue
     const gone = had.some(d => !devices.includes(d))
     const cohorts = devices.length === 0 ? [] : ownCohorts(next.cohorts, after.state, who, fact.atMs)
@@ -153,9 +157,9 @@ export function settleSeats(next: SeatRegisters, before: SeatSide, after: SeatSi
     const emptied = old === undefined || gone
     const given = devices.length === 0 ? undefined : fact.secrets.get(who) ?? (emptied || old.secretSince === 0 ? fact.offered.get(who) : undefined)
     const lasting = old?.lasting ?? given?.lasting, changing = lasting === undefined ? undefined : given?.changing
-    if (old !== undefined && had.join() === devices.join() && changing === undefined && same(old.cohorts, cohorts)) continue
+    if (old !== undefined && !confirmed && had.join() === devices.join() && changing === undefined && same(old.cohorts, cohorts)) continue
     // Whoever lost a device lost all they had on it
-    if (gone || (old?.cohorts ?? []).some(([number, until]) => until >= now && endIn(cohorts, number) < until)) losses.push({ had: old!.cohorts, has: gone ? [] : cohorts })
+    if (gone || (old?.cohorts ?? []).some(([number, until]) => until >= now && endIn(cohorts, number) < until)) losses.push({ seat: old!.seat, had: old!.cohorts, has: gone ? [] : cohorts })
     const since = devices.length === 0 ? 0 : old === undefined || old.since === 0 ? startMinute(fact.atMs) : old.since
     next.seats.set(who, {
       seat: old?.seat ?? next.seats.size,
@@ -206,29 +210,36 @@ function settleAudiences(next: SeatRegisters, state: AuthorityState, members: Me
     const row = other || fact.ways ? answer(next.cohorts, all ??= [...next.cohorts.keys()].filter(c => members.leading.has(c) || directGrant(c) !== null || jobOf(c) !== null || c === UNNAMED), state, question, now)
       : anew.length > 0 ? merged(old, answer(next.cohorts, anew, state, question, now), new Set(jobs.map(c => next.cohorts.get(c)!.number))) : old
     // Passes under another question of this name end too
-    const taken = other || (old.anyone ?? NOT_HELD) >= now && (row.anyone ?? NOT_HELD) < old.anyone! ||
-      old.cohorts.some(([number, until]) => until >= now && endIn(row.cohorts, number) < until) || losesRight(losses, old.cohorts, row.cohorts, now)
+    const wide = other || (old.anyone ?? NOT_HELD) >= now && (row.anyone ?? NOT_HELD) < old.anyone! || old.cohorts.some(([number, until]) => until >= now && endIn(row.cohorts, number) < until)
+    const gone = wide ? [] : whoLost(losses, old.cohorts, row.cohorts, now), taken = wide || gone.length > 0
     if (!fact.roles.has(name)) giveBits(next.cohorts, row.cohorts)
-    if (taken || !same(row.cohorts, old.cohorts) || row.anyone !== old.anyone) next.audiences.set(name, { ...row, lost: taken ? fact.atMs : old.lost })
+    if (taken || !same(row.cohorts, old.cohorts) || row.anyone !== old.anyone) next.audiences.set(name, { ...row, ...(taken ? { lost: fact.atMs, left: leftAfter(old?.left, gone, fact.atMs) } : { lost: old.lost, left: old.left }) })
   }
 }
 
 /** Somebody's cohorts before and after a fact that took one from them. */
-interface Loss { readonly had: CohortEnds; readonly has: CohortEnds }
+interface Loss { readonly seat: number; readonly had: CohortEnds; readonly has: CohortEnds }
 
-/** Whether one of them has the right for less long now. Whoever keeps it through another cohort lost nothing. */
-function losesRight(losses: readonly Loss[], was: CohortEnds, is: CohortEnds, now: number): boolean {
-  if (losses.length === 0) return false
+/** The seats that have the right for less long now. Whoever keeps it through another cohort lost nothing. */
+function whoLost(losses: readonly Loss[], was: CohortEnds, is: CohortEnds, now: number): readonly number[] {
+  if (losses.length === 0) return []
   const [before, after] = [new Map(was), new Map(is)]
   const until = (cohorts: CohortEnds, row: ReadonlyMap<number, number>): number =>
     cohorts.reduce((end, [number, own]) => Math.max(end, Math.min(own, row.get(number) ?? NOT_HELD)), NOT_HELD)
-  return losses.some(({ had, has }) => {
+  return losses.filter(({ had, has }) => {
     const end = until(had, before)
     return end >= now && until(has, after) < end
-  })
+  }).map(l => l.seat)
 }
 
-type Answer = Omit<AudienceRegister, 'lost'>
+/** `gone`: whose seats lost the right by this act alone; none: it wasn't theirs alone. */
+function leftAfter(old: LeftSeats | undefined, gone: readonly number[], atMs: number): LeftSeats {
+  if (old === undefined || gone.length === 0 || gone.length > MAX_LEFT) return { since: atMs, seats: [] }
+  const all = [...old.seats.filter(([seat]) => !gone.includes(seat)), ...gone.map(seat => [seat, atMs] as const)], over = all.length - MAX_LEFT
+  return over <= 0 ? { since: old.since, seats: all } : { since: all[over - 1]![1], seats: all.slice(over) }
+}
+
+type Answer = Omit<AudienceRegister, 'lost' | 'left'>
 
 /** Until when each of `among` leads to `question`, asked of the evaluator. */
 function answer(numbers: ReadonlyMap<string, CohortRegister>, among: readonly string[], state: AuthorityState, { caps, target }: AudienceQuestion, now: number): Answer {

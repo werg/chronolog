@@ -143,4 +143,64 @@ await session.authorSource('app', { rule: sourceValue('shop', rule) })
 await app.submit({ updates: [{ topic: 'payments', command: 'pay', input }], shown })
 ```
 
-Bytes that came another way are checked with `checkShown(bytes, record)`, where the bytes are CBOR `[part, keys]`.
+Bytes that came another way are checked with `checkShown(bytes, record, at)`, where the bytes are CBOR `[part, keys]` and `at` is the date they are judged for. Rust has
+the same in `rust/core/shown`.
+
+## 8. Rights from another log
+
+People can be in a page because of what they are somewhere else: in their Home, or in their team's log. The page's owner says so once:
+
+```
+source  home  { rule: { of: [<the Home>, "authority"], … } }     the page goes by that log, and calls it "home"
+grant   from:home/writer  editor                                  whoever is in its audience `writer` is an editor here
+```
+
+`from:<source>/<audience>` is a group like any other, but nobody is put into it by name. **Whoever has a seat in that audience shows it and is in,** with nobody
+else there: their join holds `seated` and the rows of their seat and of the cohort that leads to the audience ([AUTHORITY_MODEL](AUTHORITY_MODEL.md) §2.10). The page keeps
+the seat's record and until when it leads there. It learns the seat's number, that one cohort and the device, and never the list of people.
+
+**What the other log takes away ends here** as soon as anybody shows the page a newer root. The audience's row says when somebody last lost the right (`lost`) and whose seats
+those were (`left`). An entry that shows `lost` has to show those seats too, or it is refused, so whoever brings the news leaves nobody out. Three bring it:
+
+- the service, where it holds both logs, unasked and with nobody online (`LogService.tell`);
+- a device that has both open (`app.hearFrom(home)`), which waits up to 2 s and says only what nobody has said;
+- whoever comes in next: with a root from after the loss.
+
+For that the other log's state has to be signed. Its signers do so from the first time that somebody asks for a seat to show it elsewhere (`refresh`, which a session writes
+by itself): after each change of people's rights, with one vote for all that happens within a second or so, and once a day without one. A log that nobody goes by signs
+nothing for this.
+
+**How long can somebody go on here whom the other log removed?** Where the service has both logs, or one device has both open: some seconds. Otherwise until the next time
+that one of these three brings a newer root, and **nothing says when that is.** Mostly it is soon, since everybody else who is in by that log has both. A page that can't
+rely on it sets `age` in the source's rule: whoever is in by the other log is then out so long after the last root that showed them in it. It is off by default; a page
+that approves every device (`approvalScope: 'every'`) gets it with 14 days (`setSource`, `setApprovalScope`). While both logs are in use nobody notices, for once half the
+time is gone whoever brings the news shows everybody again. Whoever was away for longer comes back with nobody else there: their own device has both logs, shows the page the
+newer root and then sends what they wrote meanwhile.
+
+- **Give the other log at least three signers who don't go away together.** If all of them are away for longer than `age`, everybody who is in by that log is out until one is back.
+- **The page's owner is in by their own right** and never only by a seat, so that somebody can always change the rule.
+- Take days, not hours: the other log signs at least once a day while one of its signers is there.
+
+**Whether news still comes** shows in `app.sources()`: `heardMs` is the time of the newest root the page has seen of each log, to stand in its list of people. A root is shown at
+least once a week, also if nothing changed. (`stronger: 'stop'` is about something else: a log
+whose signers were replaced against their will.)
+
+| | |
+|---|---|
+| The other log moves on while somebody joins | Nobody is refused for it. Only a root from before somebody's loss of *that* audience counts no more |
+| Somebody loses a device there | That device is out here, and their others stay |
+| `removePerson` here, by their seat | They stay out, whatever the other log says, until somebody who may let people in shows their seat |
+| `removeDevice` here | That device alone |
+| Somebody waits for approval, and loses the right there meanwhile | Their request goes, with the same news. Whoever it isn't about waits on and need not ask again |
+| The page approves who comes in | Adding a source is the owner's act and names everybody in the audiences that are given something: **they get in without asking,** with each of their devices. With `approvalScope: 'every'` each device waits. Whoever waits is in by their seat once approved |
+| A device that is in the other log on a sign-in's word alone | It is so here too, by what its seat says, and counts like one that a sign-in let in here: where the page approves, its person waits once. As soon as somebody confirms it there, whoever has both logs says so here |
+| The source goes, or is another log from now on | Everybody who came by it is out |
+| It splits, or ends by a stronger step (`stop`) | The same, by the entry that shows it |
+
+```ts
+await page.setSource('home', { logId: home.logId })
+// Somebody comes in, by the Home that is open on this device
+await new LogEntrance({ host, logId, identity }).join({ seatOf: home.session, source: 'home', audiences: ['writer'] }, home.session.seatSecrets)
+// And while both are open
+const stop = page.hearFrom(home)
+```

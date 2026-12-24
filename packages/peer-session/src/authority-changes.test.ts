@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { PAGE, signMLDSA65Sync, type SignerChange } from '@chronolog/authority'
+import type { ShownCheck } from '@chronolog/kernel'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
@@ -14,6 +15,7 @@ import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecover
 import { recoveryOf } from './authority-standing.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import type { ShownWithKeys } from './log-session-types.js'
 import { programRef } from './program-bodies.js'
 import { REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
 import { defaultTrackRule } from './release-track.js'
@@ -29,6 +31,16 @@ const PROGRAM = programRef(utf8('export default {}'))
 const OTHER = programRef(utf8('export default { other: true }'))
 const program = (module: string) => ({ module, exportName: 'default', imports: {}, builtins: {}, initialState: null })
 const hex = 'c'.repeat(64)
+
+/** Takes any root and any seat: what is asked here is what comes of them. */
+const believes: ShownCheck = {
+  source: v => ({ name: 'home', record: { rule: v, steps: [], roots: [] } }), seated: () => true,
+  take: ({ of, root, rows }, record) => ({ record, takes: [], ended: false, given: { of, root, by: { throughMs: T0, authorityMs: T0, step: { number: 0, hash: hex }, weight: 1 },
+    rows: rows.map(({ path }) => (path[0] === 'seats' ? { path, found: 'record' as const, value: new Uint8Array(64), taken: null } : { path, found: 'value' as const, value: 0xffff_ffff, taken: null })) } }),
+}
+const goesBy: AuthorityAssertion = { relation: 'source', name: 'home', rule: { of: [hex, 'authority'] } }
+const gives = (role: string) => (log: Log) => log.act(owner, [{ relation: 'grant', subject: 'from:home/staff', role, target: PAGE }])
+const seat: ShownWithKeys = { rows: [{ of: 'home', root: new Uint8Array(32), word: null, rows: [{ path: ['seats', 1], taker: null }, { path: ['audience', 'staff', 'cohorts', '4'], taker: null }], proof: new Uint8Array() }], keys: [] }
 
 /** A log with a ledger and a page: two people decide about the rules, and somebody writes. */
 class Log {
@@ -48,10 +60,10 @@ class Log {
   }
 
   /** Applies a fact, which has to be accepted. */
-  act(by: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], after = 1): this {
+  act(by: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], after = 1, shown?: ShownWithKeys): this {
     this.time += after
-    const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions })
-    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time)
+    const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions, ...(shown === undefined ? {} : { shown }) })
+    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time, undefined, believes)
     if (!result.ok) throw new Error(`${assertions.map(a => a.relation).join()}: ${result.code}: ${result.reason}`)
     this.regs = result.registers
     return this
@@ -167,6 +179,13 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   delegate: {
     waits: delegateBy({ boss: 'owner' }, 'owner'),
     atOnce: delegateBy({ staff: 'reader' }, 'reader'),
+  },
+  source: { waits: after(gives('owner'), by(owner, goesBy)), atOnce: after(gives('writer'), by(owner, goesBy)) },
+  seated: {
+    atOnce: after(log => gives('owner')(log.act(owner, [goesBy])), log => {
+      log.act(stranger, [{ relation: 'seated', source: 'home', audience: 'staff', people: [{ deviceHex: stranger.id, seat: 1, cohort: 4, until: 0xffff_ffff, slots: new Uint8Array(1) }] }], 1, seat)
+      return stranger
+    }),
   },
   invite: { waits: by(owner, invite('owner')), atOnce: by(owner, invite('writer')) },
   approve_join: {

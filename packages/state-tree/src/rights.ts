@@ -2,7 +2,7 @@
  * A right shown by name (docs/AUTHORITY_MODEL.md §2.10), for a reader that keeps no state: it holds a root of the log's authority, and one short proof tells
  * it that the holder of a key may do what an audience of that log is about. The rows are in packages/authority/src/seats.ts.
  */
-import { endMs, rightPaths } from '@chronolog/authority/seats'
+import { endMs, onSignIn, rightPaths } from '@chronolog/authority/seats'
 import { checkAll, seated } from './check.js'
 import { WitnessError } from './module.js'
 import type { Plain } from './value.js'
@@ -20,6 +20,8 @@ export interface HeldRight {
   readonly until: number
   /** `AudienceRow.lost` under this root. */
   readonly lost: number
+  /** Whether the log let this device in by more than a sign-in's word. */
+  readonly confirmed: boolean
 }
 
 /**
@@ -32,10 +34,11 @@ export function checkRight(root: Uint8Array, ask: { readonly audience: string; r
   const place = whole(lost!)
   if (place === null) throw new WitnessError(`the log has no audience ${JSON.stringify(ask.audience)}`)
   const until = whole(cohort!)
-  if (until === null || seat!.found !== 'record') return null
-  if (!seated(seat!.bytes, ask.device, shown.cohort, shown.until, shown.slots)) throw new WitnessError('the seat has not this key and this cohort')
+  if (until === null || seat?.found !== 'record') return null
+  const { bytes } = seat, has = (device: Uint8Array): boolean => seated(bytes, device, shown.cohort, shown.until, shown.slots), confirmed = has(ask.device)
+  if (!confirmed && !has(onSignIn(ask.device))) throw new WitnessError('the seat has not this key and this cohort')
   const end = Math.min(endMs(until), endMs(shown.until))
-  return end >= ask.at ? { until: end, lost: place } : null
+  return end >= ask.at ? { until: end, lost: place, confirmed } : null
 }
 
 function whole(answer: { readonly found: unknown; readonly value?: Plain }): number | null {

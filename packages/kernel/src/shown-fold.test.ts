@@ -10,6 +10,7 @@ const LOG = 'b'.repeat(64), PROG = '2'.repeat(64), ann = new Uint8Array(32).fill
 const root = (n: number) => new Uint8Array(32).fill(n), hex = (n: number) => bytesToHex(root(n))
 interface Held { readonly rule: number; readonly roots: readonly string[]; readonly ended: boolean }
 const check: ShownCheck = {
+  seated: () => false,
   source: value => (typeof value === 'object' && value !== null && 'name' in value ? { name: value.name as string, record: { rule: (value as unknown as { rule: number }).rule, roots: [], ended: false } } : null),
   take: ({ of, root, word, rows }, record) => {
     const held = record as Held | undefined, name = bytesToHex(root), given = { of, root, by: null, rows: rows.map(r => ({ path: r.path, found: false as const, value: null, taken: r.taker })) }

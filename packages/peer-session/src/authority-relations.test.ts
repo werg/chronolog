@@ -55,7 +55,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   guest_limits: [{ limits: { perKey: 3 } }, { limits: null }],
   history_retention: [{ retention: { keep: 'auto', minAgeMs: 86_400_000 } }, { retention: null }],
   ban: [{ subject: 'acct:ann', banned: true }, { subject: `pid:${ann}`, banned: false }],
-  remove_person: [{ accountId: 'ann' }],
+  remove_person: [{ accountId: 'ann' }, { seat: ['home', 7] }],
   audience: [{ name: 'editors', question: { caps: ['write'], target: PAGE } }, { name: 'editors', question: null }],
   signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: null, waitMs: 0 }], step }],
   signers_say: [{ ask: hash('ask'), word: { yes: {} }, step }],
@@ -94,6 +94,8 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
     },
   }, { id: 'main', rule: null }],
   track_activate: [{ trackId: 'main', key: 'stable', seq: 1 }],
+  source: [{ name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'], at: [['seats'], ['audience']], stronger: 'stop' } }, { name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'] } }, { name: 'home', rule: null }],
+  seated: [{ source: 'home', audience: 'admins', people: [{ deviceHex: ann, seat: 7, cohort: 12, until: 29_000_000, slots: new Uint8Array(80).fill(4) }] }],
   delegate: [{ alias: 'home', delegation: { map: { admin: 'writer' }, max: 'writer' } }, { alias: 'home', delegation: null }],
   bind: [{ topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null }],
   rebind: [

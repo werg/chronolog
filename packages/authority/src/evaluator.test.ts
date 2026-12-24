@@ -39,6 +39,8 @@ interface Page {
   agents?: string[]
   /** What works for somebody: a key or a job, and the person's account (null: nobody answers for it). */
   worksFor?: Record<string, string | null>
+  /** The other logs it goes by. */
+  sources?: readonly string[]
   /** The private domains of a key group. */
   keyDomains?: Record<string, string[]>
 }
@@ -70,6 +72,7 @@ function stateOf(page: Page): AuthorityState {
     keyringScopeOf: d => page.keyrings?.find(([k]) => k === d)?.[1],
     keyringsOf: scope => (page.keyrings ?? []).filter(([, s]) => s === scope).map(([d]) => d).sort(),
     attestedGroupsOf: a => pick(page.orgs ?? [], r => r[0] === a, r => [`org:${r[1]}`, r[2] ?? NEVER]),
+    goesBy: source => page.sources?.includes(source) ?? false,
     membersOf: g => pick(groupMembers, r => r[0] === g, r => [r[1], r[2]]),
     memberOf: m => pick(groupMembers, r => r[1] === m, r => [r[0], r[2]]),
     directOf: w => pick(direct, r => r[0] === w, r => [r[1], r[2]]),
@@ -435,6 +438,8 @@ describe('holders, explain, principal and the non-bricking probe', () => {
     expect(governable(stateOf({ grants: [['acct:alice', 'owner', PAGE]] }))).toBe(true)
     expect(governable(stateOf({ grants: [['grp:board', 'owner', PAGE]] }))).toBe(false)
     expect(governable(stateOf({ grants: [['grp:board', 'owner', PAGE]], members: [['grp:board', owner]] }))).toBe(true)
+    // Another log says who governs, whoever that is now
+    expect([['home'], []].map(sources => governable(stateOf({ grants: [['from:home/admins', 'owner', PAGE]], sources })))).toEqual([true, false])
     expect(governable(stateOf({ grants: [[owner, 'owner', PAGE, 100]] }))).toBe(false)
   })
 })

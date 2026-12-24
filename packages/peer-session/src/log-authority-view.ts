@@ -5,7 +5,7 @@ import type { DomainLogGenesis } from './log-session-types.js'
 import { staticSignerSegments, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import type { GuestStanding, LogEntry } from '@chronolog/kernel'
+import type { GuestStanding, LogEntry, ShownCheck } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
@@ -113,10 +113,13 @@ export class LogAuthorityView {
   readonly programs = new ProgramBodies()
 
   readonly #onEntry: ((id: string) => void) | undefined
+  /** What checks an entry that shows another log. */
+  readonly #check: () => ShownCheck | undefined
 
   /** `onEntry` hears the id of each entry as it is first taken. */
-  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void) {
+  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void, check: () => ShownCheck | undefined = () => undefined) {
     this.#genesis = genesis
+    this.#check = check
     this.#onEntry = onEntry
     this.#initial = AuthorityRegisters.initial(authorityGenesisOf(genesis))
   }
@@ -183,7 +186,7 @@ export class LogAuthorityView {
   completeHistory(entries = this.pastEntries()): 'complete' | 'other' | 'wrong' {
     const base = this.#base
     if (base === null || this.#pastSnapshots !== null) return 'complete'
-    const history = foldLogAuthority(this.#genesis, entries)
+    const history = foldLogAuthority(this.#genesis, entries, undefined, undefined, this.#check())
     if (history.registers.history !== base.registers.history) return 'other'
     if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return 'wrong'
     this.#past.clear()
@@ -231,7 +234,7 @@ export class LogAuthorityView {
     const snapshots = new Map(timeline.snapshots)
     for (const { entry, t } of rows) {
       latestTimeMs = Math.max(latestTimeMs, t)
-      const result = applyAuthorityEntry(rules, registers, evaluation, entry, t, fold)
+      const result = applyAuthorityEntry(rules, registers, evaluation, entry, t, fold, this.#check())
       if (result.ok) {
         registers = result.registers
         if (fold === undefined) evaluation = result.evaluation
@@ -313,6 +316,7 @@ export class LogAuthorityView {
       [...this.#entries.values()].filter(e => !this.#excluded.has(e.id)),
       undefined,
       this.#base ?? undefined,
+      this.#check(),
     ))
     this.#timeline = folded
     this.#fold = folded.fold

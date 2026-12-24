@@ -234,6 +234,10 @@ describe('seats and audiences', () => {
     p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'reader', 'ann'), grant('acct:ann', 'writer', PAGE, START + HOUR), ...admitAs(ben.publicKeyHex, 'reader', 'ben')])
     const seat = p.seat('acct:ann')!
     const lost = p.regs().audiences.get('writer')!.lost
+    // The first that asks for a seat as it is now says with it that other logs go by this one
+    expect(p.regs().askedMs).toBe(0)
+    p.ok(ben, [{ relation: 'refresh', people: [] }])
+    expect(p.regs().askedMs).toBe(p.now())
     // Too early, and nothing of Ben's ever ends
     expect(p.submit(ann, [{ relation: 'refresh', people: [] }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     p.ok(p.owner, only(grant('acct:ben', 'courier')), START + 2 * HOUR)

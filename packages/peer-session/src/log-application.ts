@@ -26,9 +26,11 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry } from '@chronolog/kernel'
 import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
+import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
+import { heardOf } from './authority-sources.js'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
 import { grantsHeld } from './grants-held.js'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
@@ -42,13 +44,13 @@ import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns } from './signer-steps.js'
-import { workerOf, worksForPersonOf } from './authority-members.js'
+import { personOf, workerOf, worksForPersonOf } from './authority-members.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor } from './datalog-authority.js'
 import { authorityGenesisOf, defaultDomainOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
 import { commandsOf, commandTopics } from './log-session-derivations.js'
-import { ANYONE, PAGE, type RoleDefinition, type SignerChange, accountSubject } from '@chronolog/authority'
+import { ANYONE, PAGE, type RoleDefinition, type SignerChange, accountSubject, fromOf, subjectKind } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import {
@@ -107,6 +109,21 @@ import { encodeLogWire, decodeLogWire } from './log-wire.js'
 /** What `LogApplicationSession.openSealed` found. */
 export type OpenedCell = { readonly ok: true; readonly value: JsonValue } | { readonly ok: false; readonly reason: 'no-key' | 'damaged' }
 
+/** A log this one goes by for people's rights. */
+export interface LogSource {
+  readonly name: string
+  readonly logId: string
+  /** As of when this log knows who has what there: a list of people says it, so that everybody sees if news has stopped coming. Null: nothing was shown yet. */
+  readonly heardMs: number | null
+  /** How long that lasts, in ms (docs/SHOWN.md §8). Null: until there is news. */
+  readonly age: number | null
+  /** Why it counts for nothing any more. */
+  readonly ended: SourceRecord['ended']
+}
+
+/** Somebody by their seat in a log this one goes by: what this one calls that log, and the seat's number there. */
+export type SeatOfPerson = readonly [source: string, seat: number]
+
 export interface LogMember {
   readonly principalHex: PrincipalId
   /** The page role whose every capability it holds there (`pageRoleOf`), for display; null: none fits. */
@@ -122,6 +139,8 @@ export interface LogMember {
   readonly attested?: true
   /** The keyring it came in through, and when its person came back with it (`ReturnRegister`). */
   readonly returned?: ReturnRegister
+  /** The seats in other logs by which it is here (docs/SHOWN.md §8). */
+  readonly seats?: readonly SeatOfPerson[]
   readonly capabilities: readonly string[]
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
   readonly wrapKey: boolean
@@ -1041,6 +1060,12 @@ interface CheckpointOwed { readonly by: 'facts' | 'votes'; readonly atOnce: bool
 export const DEFAULT_CHECKPOINT_QUIET_MS = 15_000
 /** Administrators' devices take turns at that, one more quiet time apart, up to this many. */
 const CHECKPOINT_TURNS = 4
+/** Where every device is approved, whoever is in by another log is out so long after the last word of it. */
+const STRICT_AGE_MS = 14 * 86_400_000
+/** How long each further signer waits for the ones before it to sign what changed in people's rights. */
+const RIGHTS_TURN_MS = 1000, MAX_RIGHTS_TURNS = 5
+/** Within this time a device says what it has heard of another log, unless somebody else does. */
+const HEAR_SPREAD_MS = 2000
 /** How long an empty domain waits for the service's checkpoint before it reads from its linked peers (`checkpoints.serviceWaitMs`). */
 export const DEFAULT_CHECKPOINT_SERVICE_WAIT_MS = 10_000
 /** How long a peer checkpoint attempt waits for the links to carry the authority in first. */
@@ -2907,12 +2932,16 @@ export class LogApplicationSession {
     const at = this.session.authority?.latest()
     if (at === undefined) return []
     const grants = this.session.authority!.grants(Number.MAX_SAFE_INTEGER)
-    const out: LogMember[] = []
+    const out: LogMember[] = [], seats = new Map<string, Map<string, SeatOfPerson>>()
+    for (const { group, member, seen } of at.registers.groupMembers.values()) if (seen !== undefined) {
+      const { source } = fromOf(group)!
+      seats.set(member, (seats.get(member) ?? new Map<string, SeatOfPerson>()).set(`${source}/${seen.seat}`, [source, seen.seat]))
+    }
     for (const [principalHex, capabilities] of (Object.entries(grants) as [PrincipalId, readonly string[]][])) {
       const accountId = at.registers.accounts.get(principalHex)
       const keyringScope = at.registers.keyringScopes.get(principalHex)
       const displayName = at.registers.displayNames.get(displayNameKey(principalHex, accountId))
-      const worksFor = workerOf(at.registers, principalHex)
+      const worksFor = workerOf(at.registers, principalHex), from = seats.get(personOf(at.registers, deviceSubjectOf(principalHex)))
       out.push({
         principalHex,
         role: pageRoleOf(this.#authorityGenesis, at.registers, principalHex),
@@ -2922,6 +2951,7 @@ export class LogApplicationSession {
         ...(at.registers.keyringOwners.has(principalHex) ? { keyringOwner: at.registers.keyringOwners.get(principalHex)! } : {}),
         ...(at.registers.settledJoins.get(principalHex) === false ? { attested: true as const } : {}),
         ...(at.registers.returned.has(principalHex) ? { returned: at.registers.returned.get(principalHex)! } : {}),
+        ...(from !== undefined ? { seats: [...from.values()] } : {}),
         capabilities: capabilities.filter(c => !isCircle(c)),
         wrapKey: at.registers.wrapKeys.has(principalHex),
         ...(displayName !== undefined ? { displayName } : {}),
@@ -3564,9 +3594,41 @@ export class LogApplicationSession {
     return this.session.authority?.latest().registers.approvalScope ?? 'unnamed'
   }
 
-  /** Hold every account back while approval is required (`every`), or only unnamed ones (`unnamed`). */
+  /**
+   * Hold every account back while approval is required (`every`), or only unnamed ones (`unnamed`). With `every` the word of the logs this one goes
+   * by ages, unless their rule says already how fast (`setSource`).
+   */
   async setApprovalScope(scope: ApprovalScope): Promise<void> {
-    await this.#authority([{ relation: 'approval_scope', scope }])
+    const ageless = scope === 'every' ? this.sources().filter(s => s.age === null) : []
+    await this.#authority([{ relation: 'approval_scope', scope }, ...await Promise.all(ageless.map(async ({ name }) => this.#sourceWith(name, { age: STRICT_AGE_MS })))])
+  }
+
+  /** The logs this one goes by for people's rights (docs/SHOWN.md §8), by name. */
+  sources(): readonly LogSource[] {
+    return [...this.session.authority?.latest().registers.sources ?? []].map(([name, { record }]) => {
+      const { rule, ended } = record as SourceRecord
+      return { name, logId: rule.of[0], heardMs: heardOf(record), age: rule.age, ended }
+    }).sort((a, b) => (a.name < b.name ? -1 : 1))
+  }
+
+  /**
+   * Go by another log under this name: whoever is in its audience `writer` is in the group `from:<name>/writer` here. Null: no longer, and whoever came
+   * in by it is out. Where every device is approved its word ages in 14 days, unless `age` says otherwise.
+   */
+  async setSource(name: string, source: { readonly logId: string } & Partial<Pick<SourceRule, 'age' | 'need' | 'who' | 'stronger' | 'from'>> | null): Promise<void> {
+    if (source === null) return this.#authority([{ relation: 'source', name, rule: null }])
+    const { logId, ...rule } = source, { sourceValue } = await import('@chronolog/state-tree/shown')
+    const { name: _, ...said } = sourceValue(name, {
+      of: [logId, AUTHORITY_DOMAIN], at: [['seats'], ['audience']], need: null, who: null, sample: null, old: null, age: this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
+    })
+    await this.#authority([{ relation: 'source', name, rule: said }])
+  }
+
+  /** What is said of a source with another rule: it goes on from the last step seen. */
+  async #sourceWith(name: string, more: Partial<SourceRule>): Promise<AuthorityAssertion> {
+    const { record } = this.session.authority!.latest().registers.sources.get(name)!, { rule, steps } = record as SourceRecord, { number, hash } = steps.at(-1)!
+    const { name: _, ...said } = (await import('@chronolog/state-tree/shown')).sourceValue(name, { ...rule, from: number === 0 ? rule.from : { number, hash }, ...more })
+    return { relation: 'source', name, rule: said }
   }
 
   /**
@@ -4355,26 +4417,35 @@ export class LogApplicationSession {
 
   /**
    * Take a person off the page: all their devices and keyrings, what they were granted and their groups
-   * (`removeDevice` takes one device and leaves them the rest). No sign-in, list or older invitation
+   * (`removeDevice` takes one device and leaves them the rest). `person`: their account, or a seat of theirs in another log
+   * (`LogMember.seats`), by which they don't come in again. No sign-in, list or older invitation
    * brings them back, only a new grant to the account or a new invitation. An administrator does it who
    * holds everything they hold, or they do it themselves from a device the page approved. `proofs`, `views` and the answer as there.
    */
-  async removePerson(accountId: string, options: RemovalOptions = {}): Promise<{ readonly refusedFromMs: number | null }> {
+  async removePerson(person: string | SeatOfPerson, options: RemovalOptions = {}): Promise<{ readonly refusedFromMs: number | null }> {
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) throw new Error('SESSION_NOT_SYNCED')
-    const all = new Set([...regs.accounts].flatMap(([hex, account]) => (account === accountId ? [hex] : [])))
-    for (const [hex, owner] of regs.keyringOwners) if (owner.accountId === accountId) all.add(hex)
+    const by = typeof person === 'string' ? [accountSubject(person)] : this.#whoHas(person)
+    const accounts = new Set(by.flatMap(who => (subjectKind(who) === 'account' ? [who.slice('acct:'.length)] : [])))
+    const all = new Set([...regs.accounts].flatMap(([hex, account]) => (accounts.has(account) ? [hex] : [])))
+    for (const who of by) if (subjectKind(who) === 'device') all.add(who.slice('pid:'.length) as PrincipalId)
+    for (const [hex, owner] of regs.keyringOwners) if (owner.accountId !== undefined && accounts.has(owner.accountId)) all.add(hex)
     // What works for them goes too
-    const theirs = new Set([...regs.worksFor].flatMap(([subject, w]) => (w.person === accountId ? [subject] : [])))
+    const theirs = new Set([...regs.worksFor].flatMap(([subject, w]) => (w.person !== undefined && accounts.has(w.person) ? [subject] : [])))
     for (const hex of regs.devices) if (theirs.has(deviceSubjectOf(hex)) || theirs.has(accountSubject(regs.accounts.get(hex) ?? ''))) all.add(hex)
     const keys = new Set([...all].filter(hex => !regs.revoked.has(hex)))
-    const removal: AuthorityAssertion = { relation: 'remove_person', accountId }
+    const removal: AuthorityAssertion = { relation: 'remove_person', ...(typeof person === 'string' ? { accountId: person } : { seat: person }) }
     for (const view of options.views ?? []) for (const hex of keys) await this.updateViewSigners(view, { without: hex })
     // Whoever leaves starts no epoch any more: the groups are stale until somebody who stays does
     if (keys.has(this.id)) await this.#authority([removal])
-    else if (keys.size > 0 || !regs.removedPeople.has(accountId)) await this.#remove(keys, removal)
+    else if (keys.size > 0 || typeof person !== 'string' || !regs.removedPeople.has(person)) await this.#remove(keys, removal)
     if (!keys.has(this.id)) for (const view of options.views ?? []) await this.updateViewSigners(view)
     return this.#signsNoMore([...all], options.proofs)
+  }
+
+  /** Who is here by this seat: accounts, and keys without one. */
+  #whoHas([source, seat]: SeatOfPerson): readonly string[] {
+    return [...new Set([...this.session.authority!.latest().registers.groupMembers.values()].flatMap(m => (m.seen?.seat === seat && fromOf(m.group)!.source === source ? [m.member] : [])))]
   }
 
   /** The step that takes keys off the lists, and from when on every reader has it. This device takes their place where it signs nothing yet. */
@@ -5393,6 +5464,7 @@ export class LogApplicationSession {
         this.#needsBoot = false
       }
       const waited = this.#waitingFor()
+      await this.#hearFirst()
       let res = await this.session.syncWithHost(afterBoot)
       if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
@@ -5406,6 +5478,7 @@ export class LogApplicationSession {
       await this.#addToRestored()
       if (this.isAdministrator()) for (const { domain, ids, height } of this.session.entriesToForget()) await this.#forget(domain, ids, height)
       await this.#checkpointIfDue()
+      await this.#signRights()
       await this.#ensureWrapKey()
       // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
       if (await this.#rotateStale() && this.session.pendingCount > 0) this.#syncAgain = true
@@ -5435,6 +5508,7 @@ export class LogApplicationSession {
       else this.#heardOutside(known)
     } finally {
       for (const w of [...this.#settleWaiters]) w()
+      this.#hearSoon()
       this.#emitStatus()
     }
   }
@@ -5769,6 +5843,72 @@ export class LogApplicationSession {
       if (limit < throughMs) { throughMs = limit; held = first !== null || published !== Number.NEGATIVE_INFINITY ? domain : held }
     }
     return { throughMs, domain: held }
+  }
+
+  #rightsTimer: ReturnType<typeof setTimeout> | null = null
+  /** Whatever goes by this log's rights hears of a change as soon as it is final: enough of its signers sign that state (`LogSession.signRights`), and the others only if those don't. */
+  async #signRights(): Promise<void> {
+    if (!this.#signsStates()) return
+    const { need } = this.session.authority!.latest().registers.signerLists.get('roots')!, turn = Math.max(0, this.#stateSigners().indexOf(this.id) + 1 - need)
+    const left = await this.session.signRights(Math.min(turn, MAX_RIGHTS_TURNS) * RIGHTS_TURN_MS).catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-signed'); return null })
+    if (left === null || this.#rightsTimer !== null) return
+    this.#rightsTimer = setTimeout(() => { this.#rightsTimer = null; void this.#cycle() }, left + 1)
+    ;(this.#rightsTimer as { unref?: () => void }).unref?.()
+  }
+
+  readonly #beside = new Map<LogApplicationSession, { readonly stop: () => void; heard: readonly unknown[] }>()
+  #hearTimer: ReturnType<typeof setTimeout> | null = null
+
+  /**
+   * Go by `there` from now on while both are open here: this log goes by its authority (`source`), and hears from this device who
+   * lost a right there, and that this device's person has one (docs/SHOWN.md §4). A service that holds both logs does the same
+   * without anybody; so this waits a little, and says only what nobody has said. Returns how to stop.
+   */
+  hearFrom(there: LogApplicationSession): () => void {
+    this.#beside.get(there)?.stop()
+    const off = there.onStatus(() => { this.#hearSoon() }), stop = (): void => { off(); this.#beside.delete(there) }
+    this.#beside.set(there, { stop, heard: [] })
+    this.#hearSoon()
+    return stop
+  }
+
+  #hearSoon(): void {
+    if (this.#beside.size === 0 || this.#hearTimer !== null || this.#closed) return
+    this.#hearTimer = setTimeout(() => {
+      this.#hearTimer = null
+      void this.#hearNow().catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-heard') })
+    }, Math.random() * HEAR_SPREAD_MS)
+    ;(this.#hearTimer as { unref?: () => void }).unref?.()
+  }
+
+  /**
+   * Whose time here is over because the word of the other log aged (`age`) shows their seat anew before what they wrote meanwhile goes out, or
+   * that would be refused. This device does it alone, as long as it has the other log.
+   */
+  async #hearFirst(): Promise<void> {
+    if (this.#beside.size === 0 || !this.session.owesSeat) return
+    for (const there of this.#beside.keys()) if (!there.#closed) {
+      await there.session.syncWithHost()
+      await there.#signRights()
+    }
+    await this.#hearNow()
+    // What was written in between is dated now, or its date would be one at which they were out
+    await this.session.requeueQuotaWrites()
+  }
+
+  async #hearNow(): Promise<void> {
+    for (const [there, at] of this.#beside) {
+      // Nothing is looked at twice: neither log has moved since
+      const now = [there.session.rightsMark, this.session.authority?.latest().registers]
+      if (this.#closed || there.#closed || !(this.isReader() || this.session.owesSeat) || now.every((v, i) => v === at.heard[i])) continue
+      try {
+        if (await this.session.hearFrom(there.session) > 0) { this.#hearSoon(); continue }
+      } catch (error) {
+        // Refused is refused until something changes; what the network lost comes with the next sync
+        if (!String((error as { readonly code?: unknown }).code).startsWith('AUTHORITY_')) throw error
+      }
+      at.heard = now
+    }
   }
 
   /** Publish the checkpoints owed (`#checkpointOwed`; owner and admin devices). */
@@ -6536,6 +6676,9 @@ export class LogApplicationSession {
     if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
     if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
     if (this.#checkTimer !== null) clearTimeout(this.#checkTimer)
+    if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
+    if (this.#hearTimer !== null) clearTimeout(this.#hearTimer)
+    for (const { stop } of [...this.#beside.values()]) stop()
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     await this.#checkpointRun
     this.#unsubscribe()

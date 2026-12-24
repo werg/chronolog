@@ -6,7 +6,7 @@
  * can: an act that changes it waits, and `CHANGES` says for every relation which of the two it is, and why.
  */
 import { principalOf, templateOf, type PrincipalId } from '@chronolog/canonical'
-import { keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
+import { fromOf, keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, delegatedGrants, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
 import type { RegistrySegment } from './program-registry.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
@@ -54,6 +54,8 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   group_member: { waitsIf: 'the group may change the rules', otherwise: 'the group has no say over the rules' },
   target_policy: { waitsIf: 'it cuts off a say over the rules, or lets it through', otherwise: 'it cuts off no say over the rules' },
   delegate: { waitsIf: 'the other log could name somebody who may change the rules, or names somebody who may as anybody signed in', otherwise: 'the other log can give no say over the rules and takes none' },
+  source: { waitsIf: 'whom the other log names in an audience may change the rules', otherwise: 'the page gives no audience of that log a say' },
+  seated: { carriesOut: "what the page gave the other log's audience, which waited if it had to" },
   invite: { waitsIf: 'whoever takes it may change the rules, or could before as anybody signed in', otherwise: 'it gives no say over the rules and takes none' },
   approve_join: { waitsIf: 'the role it gives may change the rules, or the page names by it somebody who may change them as anybody signed in', otherwise: "it gives no say, and a device signs in a ledger by the ledger's own list" },
   ban: { waitsIf: "one alone bans somebody with a say over the rules; the governors' quorum does it at once", otherwise: "it does not count for a ledger's entries" },
@@ -133,6 +135,8 @@ export interface DomainRules {
   /** Governors who are banned: they keep their place and cannot use it. */
   readonly silenced: readonly string[]
   readonly delegations: readonly (readonly [string, unknown])[]
+  /** The other logs that say who is in a group with a say, and by which rule. */
+  readonly sources: readonly (readonly [string, unknown])[]
 }
 
 const byName = <T>(entries: Iterable<readonly [string, T]>): (readonly [string, T])[] => [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -202,6 +206,7 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
     governors: governors.map(g => ({ ...g, caps: sayOf(regs, g.role) })),
     silenced: [...new Set([...governors.map(g => g.subject).filter(s => regs.banned.has(s)),
       ...[...regs.banned].filter(b => b.startsWith('acct:') && hasSay(governors, b.slice(5)))])].sort(),
+    sources: byName([...regs.sources].filter(([name]) => governors.some(g => fromOf(g.subject)?.source === name)).map(([name, s]) => [name, (s.record as { readonly rule: unknown }).rule] as const)),
     delegations: byName([...regs.delegations].filter(([, d]) => Object.values(d.map).some(r => roles.has(r) || sayOf(regs, r).length > 0))),
   }
 }
