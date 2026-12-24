@@ -1,13 +1,15 @@
 // A run that reads more drive paths than a read set holds names the drive instead, and is recorded
 // like any other: `grep -r` over a project of a thousand files is everyday use. Listings, output and writes past a limit have an outcome too.
-import { expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { describe, expect, it } from 'vitest'
+import { HostFaultError, utf8 } from '@chronolog/canonical'
 import { JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
+import { ContentAddressedStore } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
 import type { DeriveView } from './derive-bridge.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { putWasiProcV3Descriptor, storedWasiProcV3Reads, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { describeWasiProcV3Reads, putWasiProcV3Descriptor, storedWasiProcV3Reads, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { getCommittedVfsChildren, getCommittedVfsEntry, listingDigest, vfsEntryDigest, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
 
 /** The file names the programs count through: aaa, baa, … */
@@ -72,6 +74,47 @@ it('the queries and accounts of such a run still have to answer the same', async
   const claims = [await d.claim(first.known.output, first.known.reads)]
   expect(await d.table(fn, claims)(drive, view(1))).toMatchObject({ ran: false })
   expect(await d.table(fn, claims)(drive, view(2))).toMatchObject({ ran: true })
+})
+
+describe('the reads of an earlier run, checked against a drive this device has only in its store', () => {
+  const drive = async (n: number) => {
+    const d = await device(), context = await d.drive(files(n)), root = wasiDriveRoot(context)!
+    const missing = (hash: string): never => { throw new Error(`missing:${hash}`) }
+    const entries = Object.fromEntries(Object.keys(files(n)).map(path => [path, vfsEntryDigest(getCommittedVfsEntry(d.cas, root, path, 'public', missing))]))
+    const dirs = { '/a/b/c': listingDigest(getCommittedVfsChildren(d.cas, root, '/a/b/c', 'public', missing)) }
+    await d.cas.looseSettled
+    const loaded = new Set<string>()
+    const check = (reads: { entries?: Record<string, string | null>; dirs?: Record<string, string> }, maxCacheBytes?: number) => {
+      const cas = new ContentAddressedStore({ store: d.bytes, ...(maxCacheBytes === undefined ? {} : { maxCacheBytes }) }), load = cas.ensureLoaded.bind(cas)
+      cas.ensureLoaded = (hash, ...rest) => { loaded.add(hash); return load(hash, ...rest) }
+      return validateWasiProcV3Reads(cas, 'public', context, { entries: {}, dirs: {}, log: [], pure: false, ...reads })
+    }
+    return { d, context, entries, dirs, check, loaded }
+  }
+
+  it('checks every path, also with a cache that holds only some of the drive', async () => {
+    const { entries, check } = await drive(2000), last = Object.keys(entries).at(-1)!
+    expect(await check({ entries }, 128 * 1024)).toBe(true)
+    expect(await check({ entries: { ...entries, [last]: '0'.repeat(64) } }, 128 * 1024)).toBe(false)
+  })
+
+  it('checks a listing of more nodes than 256, and does not take one the cache cannot hold', async () => {
+    const { dirs, check, loaded } = await drive(17_000)
+    expect(await check({ dirs })).toBe(true)
+    expect(loaded.size).toBeGreaterThan(256)
+    expect(await check({ dirs: { '/a/b/c': '0'.repeat(64) } })).toBe(false)
+    expect(await check({ dirs }, 128 * 1024)).toBe(false)
+  })
+
+  it('describes the same entries whatever the cache holds, and is not answered where it holds too little', async () => {
+    const { d, context, entries } = await drive(17_000)
+    const paths = Object.keys(entries).sort().filter((_, i) => i % 17 === 0), reads = { entries: Object.fromEntries(paths.map(path => [path, entries[path]!])), dirs: {}, log: [], pure: true }
+    const describe = (maxCacheBytes: number) => describeWasiProcV3Reads(new ContentAddressedStore({ store: d.bytes, maxCacheBytes }), 'public', context, reads)
+    const whole = await describe(64 << 20)
+    expect(Object.keys(whole!.entries)).toEqual(paths)
+    expect(await describe(128 * 1024)).toEqual(whole)
+    await expect(describe(1)).rejects.toThrow(new HostFaultError('WASI_PROC_V3_READS_UNDESCRIBED'))
+  })
 })
 
 it('a read set keeps its form while it fits; queries alone past the limit hold for no other context', async () => {
