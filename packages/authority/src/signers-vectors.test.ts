@@ -66,7 +66,7 @@ const CHAIN: readonly { readonly by: readonly string[]; readonly changes: readon
 function make(): Vectors {
   const state: SignersState = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
   const list = (...keys: string[]): SignerList => signerList('rules', USUAL_LIST, Object.fromEntries(keys.map(k => [k, { weight: 1, until: NO_END, since: 0 }]))) as SignerList
-  state.signers = firstSigners({ devices: { [phone]: 0, [laptop]: 0 }, proofs: { [passkey]: 'passkey', [code]: 'code' }, helpers: null, by: service, waitMs: USUAL_WAIT_MS, need: null },
+  state.signers = firstSigners({ devices: { [phone]: 0, [laptop]: 0 }, proofs: { [passkey]: 'passkey', [code]: 'code' }, helpers: null, by: service, waitMs: USUAL_WAIT_MS, need: null, handed: {} },
     [['roots', list(phone, laptop, service)], ['closings', list(phone, laptop)], ['closings:später', list(laptop)]], state)
   const now = () => {
     const { step: _step, former: _former, ...signers } = state.signers

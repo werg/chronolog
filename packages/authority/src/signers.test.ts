@@ -58,7 +58,7 @@ class Owned {
     for (const d of [...devices, 'new', 'other']) this.known.set(id(d), 'device')
     this.state = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
     this.state.signers = firstSigners({
-      devices: Object.fromEntries(devices.map(d => [id(d), 0])), proofs: proofs ? { [id('passkey')]: 'passkey', [id('code')]: 'code' } : {}, helpers, by: by === null ? null : id(by), waitMs: USUAL_WAIT_MS, need,
+      devices: Object.fromEntries(devices.map(d => [id(d), 0])), proofs: proofs ? { [id('passkey')]: 'passkey', [id('code')]: 'code' } : {}, helpers, by: by === null ? null : id(by), waitMs: USUAL_WAIT_MS, need, handed: {},
     }, Object.entries(lists).map(([purpose, names]) => [purpose, listed(names)] as const), this.state)
   }
 
@@ -130,6 +130,49 @@ describe('a step of a log', () => {
       const p = three(), [ask] = p.ask(who, changes)
       expect([p.say(who === 'phone' ? 'laptop' : 'phone', ask), p.state.signers.step.number]).toEqual(['waits', 0])
     }
+  })
+
+  it('whoever removes a stolen key removes the one it handed its place on to, also when both happen at once', () => {
+    const lists = { roots: ['phone', 'laptop', 'tablet'], closings: ['phone', 'laptop', 'tablet', 'service'] }, open = () => new Owned(['phone', 'laptop', 'tablet'], { lists })
+    const swap = (from: string, to: string): SignerChange[] => [remove(from), admit(to)], service = (from: string, to: string | null): SignerChange[] => [{ service: id(from), with: to === null ? null : id(to) }]
+    const hand = (p: Owned, changes: SignerChange[], by: string, yes = 'laptop') => { const [ask] = p.ask(by, changes); expect(made(p.say(yes, ask))).toBe(true) }
+    const all = (p: Owned) => [p.on('closings'), Object.keys(p.state.signers.devices).length, p.state.signers.by]
+    const without = [['laptop', 'service', 'tablet'], 2, id('service')]
+
+    // A thief has the phone and hands its place on, twice
+    const p = open()
+    hand(p, swap('phone', 'new'), 'phone')
+    hand(p, swap('new', 'other'), 'new')
+    expect(p.state.signers.handed).toEqual({ [id('phone')]: id('other'), [id('new')]: id('other') })
+    // Neither of them comes back
+    expect([p.ask('passkey', [admit('phone')])[1], p.ask('passkey', [admit('new')])[1]]).toEqual(['SIGNERS_INVALID', 'SIGNERS_INVALID'])
+    hand(p, [remove('phone')], 'passkey', 'code')
+    expect([all(p), p.state.signers.handed]).toEqual([without, {}])
+
+    // The same with a service: with another one in its place, or none
+    for (const [next, on, by] of [['own', ['laptop', 'own', 'phone', 'tablet'], id('own')], [null, ['laptop', 'phone', 'tablet'], null]] as const) {
+      const p = open()
+      hand(p, service('service', 'service 2'), 'service', 'phone')
+      hand(p, service('service', next), 'passkey', 'code')
+      expect([p.on('closings'), p.state.signers.by, p.state.signers.handed]).toEqual([on, by, {}])
+    }
+
+    // Both after the same list: the removal has more keys behind it, whichever comes first
+    for (const first of ['removal', 'thief'] as const) {
+      const p = open(), before = p.step
+      const removal = () => { const [ask] = p.ask('laptop', [remove('phone')], before); p.say('tablet', ask, { yes: {} }, before); return p.say('passkey', ask, { yes: {} }, before) }
+      const thief = () => { const [ask, out] = p.ask('phone', swap('phone', 'new'), before); return out === 'waits' ? p.say('tablet', ask, { yes: {} }, before) : out }
+      if (first === 'thief') { expect(made(thief())).toBe(true); expect(made(removal())).toBe(true) } else { expect(made(removal())).toBe(true); expect(made(thief())).toBe(false) }
+      expect([first, all(p), p.state.signers.handed]).toEqual([first, without, {}])
+    }
+  })
+
+  it('in a group no member makes the place of another one theirs, and a service still hands on its own', () => {
+    const p = group(['a', 'b', 'c', 'd'], 3), [ask] = p.ask('a', [remove('a'), admit('new', { roots: 1 })])
+    expect([p.say('b', ask), p.state.signers.step.number, made(p.say('c', ask))]).toEqual(['waits', 0, true])
+    expect(p.state.signers.handed).toEqual({})
+    const q = new Owned(['a', 'b', 'c', 'd'], { lists: { roots: ['a', 'b', 'c', 'd'], closings: ['a', 'b', 'c', 'd', 'service'] }, by: null, proofs: false, need: 3 }), [on] = q.ask('service', [{ service: id('service'), with: id('service 2') }])
+    expect([made(q.say('b', on)), q.on('closings')]).toEqual([true, ['a', 'b', 'c', 'd', 'service 2']])
   })
 
   it('says yes once with each key', () => {

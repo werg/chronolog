@@ -205,6 +205,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *`quorum: { gated, approvers: 'signers' }`* has the same devices approve proposals, with no `threshold` of its own. `app.quorumThreshold` says how many it takes in either case.
 - **A person's devices get onto the signers' lists by themselves.** Breaking. A device that governs the log asks for it, `letSign(device, { proofs })` settles it in the dialog that adds the device, and `whoSigns()`, `signersWaiting()`, `changeSigners()` and `answerSigners()` are for everything else.
   `removeDevice` and `removePerson` take `proofs` (a passkey, a recovery code) and make the removal and the step in one act. They return `{ refusedFromMs }`: from when on everybody refuses what the removed device signs, not only the service.
+- **A key on the signers' lists can put another in its own place.** Its owner opens a new browser, or a service gets a new key: the new one takes over exactly what the old one had, at once, with one yes of another of the owner's devices or one of their proofs. A device outside those lists has no say in it, whoever it belongs to.
+  Whoever removes the old key, because it was stolen say, removes the one it handed its place to as well, also when both happen at the same time. In a group of owners' devices a service does it this way, and a device takes a step of the group. `signers` in a genesis and in a checkpoint has a new field `handed`.
 - **A log goes back over a weaker step of its signers.** When two of the owner's three keys were behind a step and passkey and code are behind another after the same list, the second takes its place, within the days that one key alone waits.
   Whoever asks for it names the step before. The lists and who orders are then what they would have been without the weaker one.
 - **Only a step of the log's signers changes who orders a domain.** Breaking.
@@ -242,6 +244,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A copy learns what was taken back.** `session.takenBack(domain)` gives the ids of all withdrawn and all hidden writes, once final. A copy fed from `finalCommands` asks after each sync and removes those rows, however long it was away. It replaces the mark `withdrawn: true` in those lists.
 
+- **A member could keep a private page from becoming final.** They only had to send an entry that opens to nothing, or that carries other keys than it needs. A service that can't read the page listed it in good faith, every device refused it, and then everybody waited for it. Now whoever opens such an entry knows that it is none, for everybody alike, and counts it as settled.
 - **A withdrawn write no longer holds up finality.** Signers who disagreed about a write for good kept their domain from becoming final, also after an administrator had withdrawn it. Now it counts for nothing once the withdrawal is final, on devices that hold it and on those that don't.
 
 - **A log can import any exported view.** `importExportedView` failed with `EXPORT_VIEW_NOT_ENUMERABLE` for a view whose keys are hashed, which is the default. `readExportedView` with `limit: 0` gives the newest cut of any view without its entries.

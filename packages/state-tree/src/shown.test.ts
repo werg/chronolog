@@ -45,6 +45,18 @@ describe('a log that introduces itself', () => {
     expect(code(() => take({ ...good, word: [start, steps, said] }))).toBe('taken')
   })
 
+  it('nor with a list that names a signer twice, or out of order: each has one place', () => {
+    const good = show(src.of, src), [[kind, now, lists, part], steps, said] = good.word as [unknown[], unknown[], unknown[]], list = (lists as [string, unknown[]][])[0]![1], members = list[7] as unknown[][]
+    const why = (twisted: unknown[][]): string => {
+      try { take({ ...good, word: [[kind, now, [['roots', list.with(7, twisted)]], part], steps, said] }); return 'taken' } catch (error) { return (error as { reason?: string }).reason ?? String(error) }
+    }
+    expect(members.length).toBeGreaterThan(1)
+    // Refused for its form, so also from a log whose genesis has such a list
+    expect(why([members[0]!, members[0]!.with(0, members[1]![0])])).toBe('a signer is wrong')
+    expect(why([members[1]!.with(0, members[0]![0]), members[0]!.with(0, members[1]![0])])).toBe('a signer is wrong')
+    expect(why(members)).toBe('taken')
+  })
+
   it('says which kinds this version does not know', () => {
     const good = show(src.of, src), [start, steps, said] = good.word as unknown[][]
     expect(code(() => take({ ...good, word: [start, steps, ['sample', ...said!.slice(1)]] }))).toBe('shown:kind')

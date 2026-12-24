@@ -5,7 +5,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
 import { afterEach, describe, expect, it } from 'vitest'
 import { sealed, written } from './entries.fixture.js'
-import { notaryPolicy } from './log-anchors.js'
+import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
 import type { ShownWithKeys } from './log-session-types.js'
@@ -19,11 +19,11 @@ const PROGRAM = `export default {
 const open: LogApplicationSession[] = []
 afterEach(async () => { for (const app of open.splice(0)) await app.close() })
 
-/** A page with one owner. Its service says what is final. */
-async function page(topic: string, sealed: boolean) {
+/** A page with one owner. Its service says what is final, or with `both` the service and the owner, neither without the other. */
+async function page(topic: string, sealed: boolean, both = false) {
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() }), [owner, key] = [createLogIdentity(), generateEpochKey()]
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { slackMs: 300, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
+    finality: both ? committeePolicy([owner.publicKeyHex, service.publicKeyHex], 2, { slackMs: 300, intervalMs: 0 }) : notaryPolicy(host.info().voterId, { slackMs: 300, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
     domains: [{ domain: 'app', ...(sealed ? { privacy: { content: { group: TEAM } } } : {}), isDefaultDomain: true, topics: [topic] }], ...(sealed ? { initialGroups: [groupEpoch(TEAM, key)] } : {}),
   })
   const device = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
@@ -86,11 +86,14 @@ describe.each([[false, false], [true, false], [false, true]])('a page goes by an
   }, 60_000)
 })
 
-it('an entry whose sealed keys are not exactly those it needs is none, for everybody alike, and nobody waits for it', async () => {
-  const shop = await page('prices', false), here = await page('payments', true), other = createLogIdentity()
+it.each([['the service, which can\'t read', false], ['the service and the owner, who can', true]])('an entry whose sealed keys are not exactly those it needs is none, for everybody alike, and nobody waits for it (votes: %s)', async (_, both) => {
+  const shop = await page('prices', false), here = await page('payments', true, both), other = createLogIdentity()
   await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
   await shop.final(1)
-  const shown = await shows(shop, [PRICE]), second = await here.device(here.owner)
+  // They read and have no vote: a key that votes from two devices stops voting
+  const reader = createLogIdentity()
+  await here.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+  const shown = await shows(shop, [PRICE]), second = await here.device(reader)
   const write = async (key: string, change: (keys: readonly unknown[]) => unknown) => {
     const entry = written(here.owner, { logId: here.log, domain: 'app', at: Date.now(), commands: [{ topic: 'payments', command: 'pay', input: { key } }], shown: shown.rows })
     const contents = (bytes: Uint8Array) => { const [seed, parts, keys] = decodeKernelCbor(bytes) as [unknown, unknown, unknown[]]; return encodeKernelCbor([seed, parts, change(keys)]) }
@@ -107,15 +110,17 @@ it('an entry whose sealed keys are not exactly those it needs is none, for every
   expect(await after.materialized()).toMatchObject({ outcome: 'accepted' })
   await second.sync()
   // Also a device that comes later, whom nobody told which ones the others left out
-  const third = await here.device(here.owner)
+  const third = await here.device(reader)
   for (const app of [here.app, second, third]) {
     await expect.poll(async () => { await app.sync(); return Object.keys(await app.query<object>('payments', null)).sort() }, { timeout: 20_000 }).toEqual(['after', 'good'])
     expect(app.session.invalidEntries().map(e => e.reason.split(':')[0])).toEqual(Object.keys(bent).map(() => 'ENTRY_BROKEN'))
   }
-  // And the domain closes over them
-  await expect.poll(async () => { await here.app.sync(); return here.app.session.finality('app').finalCount }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(2)
-  expect(await second.query('payments', null)).toEqual(await here.app.query('payments', null))
-}, 60_000)
+  // The service lists them in good faith and the owner leaves them out. The domain closes over them, for whoever opened them and whoever begins with a state in which they are over, at the same root
+  const apps = [here.app, second, third], cut = (app: LogApplicationSession): number => app.session.finality('app').finalThroughMs ?? 0, last = Number((await after.inspect()).authorTimestampMs)
+  await expect.poll(async () => { for (const app of apps) await app.sync(); return Math.min(...apps.map(cut)) }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(last)
+  const roots = await Promise.all(apps.map(async app => (await app.session.exportCheckpoint('app', { throughMs: last }))!.base.stateRoot))
+  expect(new Set(roots).size).toBe(1)
+}, 90_000)
 
 it('the rule of a source is said by whoever may bind, and its record stands in the state', async () => {
   const shop = await page('prices', false), here = await page('payments', false)

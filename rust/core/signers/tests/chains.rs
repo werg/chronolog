@@ -98,6 +98,7 @@ fn now(v: &Value) -> Now {
         by: some(&v["by"], of),
         wait_ms: n(&v["waitMs"]),
         need: some(&v["need"], n),
+        handed: by_id(&v["handed"], of),
     }
 }
 fn change(v: &Value) -> Change {

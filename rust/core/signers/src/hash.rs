@@ -153,6 +153,7 @@ pub fn now_hash(n: &Now) -> Id {
         ("by", or_null(&n.by, hex)),
         ("waitMs", number(n.wait_ms)),
         ("need", or_null(&n.need, |n| number(*n))),
+        ("handed", by_id(&n.handed, hex)),
     ]);
     hashed("chronolog/signers/v1", value)
 }
