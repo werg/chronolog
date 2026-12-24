@@ -1,9 +1,9 @@
-/** Random chains of steps, for two programs that have the rule (`tools/compare-rust.ts`, rust/core/signers): what is asked and said, and what the log makes of it. */
+/** Random chains of steps, for two programs that have the rule (`tools/compare-rust.ts`, rust/core/signers): what is asked and said, and what somebody makes of it who only reads the steps (`vouchedInSteps`). */
 import { bytesToHex } from '@chronolog/canonical'
 import { NO_END } from './seats.js'
 import {
-  askSigners, firstSigners, saySigners, signerList, USUAL_LIST,
-  type KeyKind, type ListSettings, type SignerChange, type SignerList, type Signers, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord,
+  askSigners, firstSigners, saySigners, signerList, standsAlone, USUAL_LIST, vouchedInSteps,
+  type KeyKind, type ListSettings, type SignerChange, type SignerList, type Signers, type SignersAsk, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord,
 } from './signers.js'
 import type { StepName } from '@chronolog/canonical'
 
@@ -28,7 +28,7 @@ export interface ChainFact {
   readonly under: StepName
   readonly say: { readonly changes: readonly SignerChange[] } | { readonly ask: string; readonly word: SignersWord }
   /** What came of it, and what the log then has: its last step, the steps it can go back over, and what waits, each since when. */
-  readonly out: 'waits' | 'stopped' | { readonly step: string } | { readonly refused: SignersRefusal['code'] }
+  readonly out: 'waits' | 'stopped' | 'confirmed' | { readonly step: string } | { readonly refused: SignersRefusal['code'] }
   readonly has: { readonly step: string; readonly former: readonly number[]; readonly before: readonly number[]; readonly asks: readonly (readonly [string, number, number | null])[] }
 }
 export interface Chain { readonly start: { readonly signers: Now; readonly lists: Readonly<Record<string, SignerList>> }; readonly facts: readonly ChainFact[] }
@@ -43,6 +43,8 @@ export function dice(seed: number): () => number {
     return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32
   }
 }
+
+const vouchedOf = (ask: SignersAsk | undefined) => (ask === undefined ? null : vouchedInSteps(ask.changes, ask.author))
 
 /** Who counts the days: one, either of two, or two of three. */
 const COUNTING: readonly (readonly string[])[] = [[SERVICES[0]!], [...SERVICES].sort(), [...SERVICES, STRANGER].sort()]
@@ -95,7 +97,20 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
     const by = chance(0.93) && theirs.length > 0 ? pick(theirs) : pick([...DEVICES, ...PROOFS, ...SERVICES, STRANGER])
     const open = [...state.asks].filter(([, a]) => a.after === under.number), waiting = open.length > 0 && chance(0.7) ? pick(open) : null
     let say: ChainFact['say'], author = by
-    if (pair) author = Object.keys(signers.proofs).find(p => waiting === null || !(p in waiting[1].yes)) ?? by
+    // A new device that nothing but a sign-in stands behind, and what becomes of its step
+    const claimed = signers.former.find(f => standsAlone(signers, f.number)), was = claimed && state.before.get(String(claimed.number))!.signers
+    const comes = DEVICES.filter(d => !(d in signers.devices)), bare = signers.need === null && signers.helpers === null && Object.keys(signers.proofs).length === 0 && comes.length > 0
+    if (was !== undefined && chance(0.3)) {
+      const known = [...Object.keys(was.devices), STRANGER], name = { number: was.step.number, hash: was.step.hash }
+      took(fact, pick(known), name, chance(0.5) ? { ask: state.steps.get(String(claimed!.number))!.ask, word: { yes: true } } : { changes: [{ by: was.by, waitMs: was.waitMs + (chance(0.1) ? DAY : 0) }] })
+      continue
+    }
+    if (bare && waiting === null && chance(0.4)) {
+      const device = pick(comes), out = [...Object.keys(signers.devices), DEVICES[4]!].filter(d => d !== device && chance(0.5))
+      took(fact, chance(0.95) ? device : pick(whose), { number: signers.step.number, hash: signers.step.hash }, { changes: [{ admit: device, lists: { roots: 1, closings: 1, list: 1 } }, ...out.length > 0 ? [{ remove: out }] : [], ...chance(0.2) ? [{ proofs: { [PROOFS[2]!]: 'passkey' as const }, helpers: null }] : []] })
+      continue
+    }
+    if (pair) author = Object.keys(signers.proofs).find(p => waiting === null || !waiting[1].yes.includes(p)) ?? by
     if (pair && waiting !== null) say = { ask: waiting[0], word: { yes: true } }
     else if (!pair && (waiting !== null || chance(0.03))) {
       const [ask, about] = waiting ?? [id('no ask'), null], days = about !== null && about.since !== null && signers.by.length > 0 && chance(0.4)
@@ -110,9 +125,12 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
         : [{ service: author, with: pick([...SERVICES, DEVICES[3]!, PROOFS[2]!]) }], ...more] }
     } else if (pair) say = { changes: [{ by: signers.by, waitMs: signers.waitMs === 6 * DAY ? 7 * DAY : 6 * DAY }] }
     else say = { changes: chance(0.03) ? [{ admit: by, lists: { roots: 1 } }] : Array.from({ length: chance(0.8) ? 1 : 1 + below(3) }, change) }
-    const own: SignersState = { signers, lists: new Map(state.lists), steps: new Map(state.steps), asks: new Map(state.asks), before: new Map(state.before) }
-    const name = { number: under.number, hash: under.hash }
-    const came: SignersOutcome | SignersRefusal = 'changes' in say ? askSigners(CHAIN_LOG, own, fact, author, say.changes, name, at, kindOf) : saySigners(CHAIN_LOG, own, say.ask, fact, author, say.word, name, at, kindOf)
+    took(fact, author, { number: under.number, hash: under.hash }, say)
+  }
+  function took(fact: string, author: string, name: StepName, say: ChainFact['say']): void {
+    const own: SignersState = { signers: state.signers, lists: new Map(state.lists), steps: new Map(state.steps), asks: new Map(state.asks), before: new Map(state.before) }
+    const came: SignersOutcome | SignersRefusal = 'changes' in say ? askSigners(CHAIN_LOG, own, fact, author, say.changes, name, at, kindOf, vouchedInSteps(say.changes, author), new Set([author]))
+      : saySigners(CHAIN_LOG, own, say.ask, fact, author, say.word, name, at, kindOf, vouchedOf(state.asks.get(say.ask)))
     // A refused fact leaves everything as it was
     if (typeof came === 'string' || !('code' in came)) {
       Object.assign(state, { signers: own.signers })

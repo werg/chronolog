@@ -17,8 +17,7 @@ import type { ShownRight } from '@chronolog/state-tree/rights'
 import { registerRowChanges, registerRowPath } from './authority-index.js'
 import type { AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
 import { keysChanged } from './layered-map.js'
-import { principalOfSubject } from './authority-values.js'
-import { seatDevices, type AuthorityRegisters } from './datalog-authority.js'
+import { seatDevices, withheldFrom, type AuthorityRegisters } from './datalog-authority.js'
 
 /** Registers that stand in the tree in a form of their own. */
 const SHAPED: ReadonlySet<string> = new Set(['seats', 'audiences'])
@@ -56,10 +55,10 @@ function unnamed(seat: SeatRegister, bits: ReadonlyMap<number, number>, k: numbe
 
 const seated = (registers: AuthorityRegisters, who: string, seat: SeatRegister): Seated =>
   ({ fact: seat.fact, seat: seat.seat, devices: seatDevices(registers, who).map(d => inSlot(registers, d)), cohorts: seat.cohorts })
-/** What stands in a device's slot: its key's id, or what says that it is here on a sign-in's word alone. */
+/** What stands in a device's slot: its key's id, or what says that nothing but a host's word stands behind it (`withheldFrom`). */
 function inSlot(registers: AuthorityRegisters, device: string): Uint8Array {
   const id = hexToBytes(device.slice(4))
-  return registers.settledJoins.get(principalOfSubject(device)) === false ? onSignIn(id) : id
+  return withheldFrom(registers, device) !== null ? onSignIn(id) : id
 }
 
 /** The records of these people in list `k`. The later lists serve only proofs without a name: their other half is a seat with no slot taken. */

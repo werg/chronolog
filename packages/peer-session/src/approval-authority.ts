@@ -4,16 +4,18 @@ import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeEntry, encodeKernelCbor, readEntry, type EntryStatement } from '@chronolog/kernel'
 import { casRef, computeBlobDagHash, computeCasHash, encodeTreeNode } from '@chronolog/records'
 import { readSourceRule } from '@chronolog/state-tree/shown'
-import type { EntryReader } from './approval-entry.js'
-import type { ShownChange, ShownWrite } from './approval-view.js'
+import type { EntryReader, ReadWrite } from './approval-entry.js'
+import type { ShownChange } from './approval-view.js'
 import { NotShown, type ObjectReader } from './approval-window.js'
 import { AUTHORITY_DOMAIN } from './authority-values.js'
 import { readStatement } from './authority-relations.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
+import { deviceNumber, deviceNumberTopic } from './device-number.js'
 import { readProgram, readProposal, readRelease, type BoundProgram } from './named-bytes.js'
+import { NO_NUMBERS, NumberAttempts, NumberError, type NumberHistory } from './short-number.js'
 
 type Said<Relation extends AuthorityAssertion['relation']> = Extract<AuthorityAssertion, { readonly relation: Relation }>
-type Write = ShownWrite & { readonly yes: string }
+type Write = ReadWrite
 
 const inWords = (of: unknown): string => JSON.stringify(of, (_, v: unknown) => (v instanceof Uint8Array ? bytesToHex(v) : typeof v === 'bigint' ? String(v) : v), 2) ?? 'nothing'
 /** A value as its text, where it is another than before. */
@@ -128,6 +130,28 @@ async function signers(a: Said<'signers_ask'> | Said<'signers_say'>, object: Obj
   }
 }
 
+/** The numbers this window has shown for a log, kept at its own address: opened anew it gives nobody another guess. */
+function numbersOf(log: string): NumberAttempts {
+  const key = `chronolog/device-numbers/${log}`, kept = localStorage.getItem(key)
+  return new NumberAttempts(deviceNumberTopic(log), kept === null ? NO_NUMBERS : JSON.parse(kept) as NumberHistory, history => { localStorage.setItem(key, JSON.stringify(history)) })
+}
+
+/** A device that only signed in gets all that its person may do. */
+async function confirms({ principalHex: device, accountId }: Said<'admit'>, object: ObjectReader, log: string): Promise<Write> {
+  const shown = { title: 'Confirm that this device belongs to this account?', yes: 'Confirm it' }, may = 'After this it may do all that its person may do there, such as letting people in and removing devices.'
+  const facts = [['Account', accountId!], ['Key of the device', device]] as const, numbers = numbersOf(log)
+  // Where the other device isn't there, the page has nothing of it to hand over
+  const there = await object({ number: device }).catch((error: unknown) => { if (error instanceof NotShown) return null; throw error })
+  if (there === null) return { ...shown, facts, warnings: [may, 'Say yes only if you have just signed in on that device yourself. No number was compared, so this window can\'t tell whether it is the one in front of you.'], agreed: () => { numbers.provenOtherwise() } }
+  try {
+    const { number, attempt } = await deviceNumber(async answer => (answer === null ? there : object({ number: device, answer: bytesToHex(answer) })), device, numbers)
+    return { ...shown, facts: [['The other device shows', number], ...facts], warnings: ['Say yes only if the other device shows this very number.', may], agreed: () => { numbers.compared(attempt, true) } }
+  } catch (error) {
+    if (!(error instanceof NumberError)) throw error
+    throw new NotShown(error.code === 'NUMBER_LINK_ONLY' ? 'This was broken off too often: somebody may be in between. Confirm the device with your recovery code or your passkey on that device itself.' : 'The other device shows another number, or none. Nothing was approved.')
+  }
+}
+
 const statementOf = ({ relation, value }: EntryStatement) => readStatement(relation, value)
 
 export const readAuthority: EntryReader = async ({ log, domain, entry, object }) => {
@@ -163,6 +187,7 @@ async function change(a: AuthorityAssertion, object: ObjectReader, log: string):
     case 'bind': case 'rebind': return program(a, object)
     case 'approval': return approval(a)
     case 'source': return source(a)
+    case 'admit': return a.accountId === undefined || a.keyringScope !== undefined ? null : confirms(a, object, log)
     case 'signers_ask': case 'signers_say': return signers(a, object, log)
     default: return null
   }

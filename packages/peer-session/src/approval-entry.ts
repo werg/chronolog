@@ -25,13 +25,17 @@ export interface EntryAsked {
   readonly object: ObjectReader
 }
 /** What this entry does, for whoever has to agree. Null: another reader's. Whatever it doesn't fully understand is `NotShown`. */
-export type EntryReader = (asked: EntryAsked) => Promise<(ShownWrite & { readonly yes: string }) | null>
+export type EntryReader = (asked: EntryAsked) => Promise<ReadWrite | null>
+/** `agreed`: runs once somebody said yes to it. */
+export type ReadWrite = ShownWrite & { readonly yes: string; readonly agreed?: () => void }
 
 /** Whether `bytes` are what the hash names. */
 export function objectHolds(what: ApprovalObject, bytes: Uint8Array): boolean {
   if ('git' in what) return sha1Hex(new Uint8Array([...utf8(`${what.git} ${bytes.length}\0`), ...bytes])) === what.sha
   if ('sha256' in what) return bytesToHex(sha256Sync(bytes)) === what.sha256
   if ('module' in what) return programRef(bytes) === what.module
+  // Checked against what it commits to, by whoever answers
+  if ('number' in what) return bytes.length === 32
   if ('entry' in what) return readEntry(decodeEntry(bytes)).id === what.entry
   return bytesToHex(sha256Sync(bytes)) === what.program
 }
@@ -43,7 +47,7 @@ const isDigest = (v: unknown): v is Uint8Array => v instanceof Uint8Array && v.l
 const MAX_WRITES = 8
 const unreadable = () => new NotShown('The page asks for something that can\'t be read.')
 
-interface ReadEntry { readonly log: string; readonly creator: string; readonly domain: string; readonly entry: LogEntry; readonly shown: ShownWrite & { readonly yes: string } }
+interface ReadEntry { readonly log: string; readonly creator: string; readonly domain: string; readonly entry: LogEntry; readonly shown: ReadWrite }
 
 /** Whether it counts only once, however often it is asked for (`EntryRequest.ends`). */
 const once = ({ request }: LogEntry): (readonly [string, string])[] =>
@@ -82,6 +86,7 @@ export function entryKind(readers: readonly EntryReader[], now: () => number = D
       return {
         shown: { writes: writes.map(w => w.shown), yes },
         async yes(secret) {
+          for (const { shown } of writes) shown.agreed?.()
           const seed = await secret.derive(approvalPurpose(creator)), publicKey = mldsa65PublicKeyFromSeedSync(seed), by = principalIdSync(publicKey), left = new Set(writes)
           return {
             answer: publicKey,

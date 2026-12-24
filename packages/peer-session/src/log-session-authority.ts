@@ -13,6 +13,7 @@ import type { LogBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 import type { ServiceCursor } from './log-session-store.js'
 import { isGenesisOf } from './genesis-parts.js'
+import { errorMessage } from './log-session-wire-limits.js'
 
 export interface LogSessionAuthorityAccess {
   passKeys(keys: readonly WholeKey[]): void
@@ -55,6 +56,10 @@ export interface LogSessionAuthorityAccess {
   boxesListed(boxes: readonly GroupLockbox[]): void
   entrance(): Promise<LogEntrance>
   readonly seatSecrets: LogSession['seatSecrets']
+  /** The host in use doesn't have the log: open it there, if this device made it and no host ever had it. */
+  beginAtHost(): Promise<boolean>
+  /** A host has it. */
+  begun(): void
   pullAuthority(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }): Promise<number>
   /**
    * Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): an authority pull
@@ -116,7 +121,7 @@ export function bootFirstPage(response: BootResponse, domain: string): PullAfter
   const page = response.firstPages[domain], next = response.cursors[domain], nextVotes = response.voteCursors?.[domain]
   const entries = response.deltaEntries[domain], votes = response.votes?.[domain]
   if (page === undefined || next === undefined || nextVotes === undefined || entries?.length !== page.entries || votes?.length !== page.votes) return undefined
-  return { entries, votes, keys: response.keys, next, nextVotes, more: page.more }
+  return { entries, votes, keys: response.keys, next, nextVotes, more: page.more, ...(page.since === undefined ? {} : { since: page.since }) }
 }
 
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
@@ -163,7 +168,11 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     })
   }
   // What came along is kept in the store and not with the answer
-  const { content, ...answer } = await session.withHostClock(bootOnce)
+  const { content, ...answer } = await session.withHostClock(bootOnce).catch(async (err: unknown) => {
+    if (!errorMessage(err).startsWith('LOG_NOT_FOUND') || !await session.beginAtHost()) throw err
+    return session.withHostClock(bootOnce)
+  })
+  session.begun()
   const bestCheckpoints = Object.fromEntries(Object.entries(answer.bestCheckpoints).map(([domain, cp]) => [domain, cp === null ? null : checkpointWhole(cp, answer.votes[domain] ?? [])]))
   const response: BootResponse = { ...answer, bestCheckpoints, content: [] }
   session.lastBootResponse = response

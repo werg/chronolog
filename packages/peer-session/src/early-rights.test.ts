@@ -205,9 +205,9 @@ it('a thief with the passkey puts a device in the place of the owner\'s phone, a
   const fresh = createLogIdentity()
   expect((await n.changeSigners([{ proofs: { [fresh.id]: 'passkey', [code.id]: 'code' }, helpers: null }], { with: [anew, code] })).step).not.toBe(null)
   const third = createLogIdentity(), x = await signIn(home, third)
-  // With nobody there who signs. The passkey that was replaced says nothing
+  // With nobody there who signs. The passkey that was replaced says nothing, not even whose this device is
   await n.close()
-  expect((await x.removeDevice(anew.id, { proofs: [passkey] })).stands.in).toBe('here')
+  await expect(x.removeDevice(anew.id, { proofs: [passkey] })).rejects.toMatchObject({ code: 'AUTHORITY_UNCONFIRMED' })
   await new Promise(r => setTimeout(r, 1_500))
   await b.sync()
   expect(stands(anew)).toEqual([true])

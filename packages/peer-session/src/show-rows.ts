@@ -1,6 +1,7 @@
 /** What a log shows of itself to another one, to a page or to Postgres (docs/SHOWN.md): rows under a root that enough of its signers signed, and whose word that is. */
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import { bytesToHex, hexToBytes, NO_STEP, type Path, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
+import type { StepRecord } from '@chronolog/authority'
 import { MAX_SHOWN_ROWS, shownSigners, type ShownRow, type ShownRows } from '@chronolog/kernel'
 import { type EarlyVote, pathsOf, readRows, ShownError, wordValues, type WordStart } from '@chronolog/state-tree/shown'
 import { type OpenedEntry, readOpened } from './entry-log.js'
@@ -36,10 +37,14 @@ export interface ShowRowsOptions {
   readonly neighbours?: boolean
 }
 
-/** One step for somebody who sees nothing else of the authority. */
-async function stepShown(session: ShowRowsAccess, registers: AuthorityRegisters, number: number): Promise<ShownStep> {
-  const made = registers.signerSteps.get(String(number)), missing = () => new Error(`SHOW_STEP_MISSING:${number}`)
-  if (made === undefined) throw missing()
+/** One step for somebody who sees nothing else of the authority, after the one that it went back over where one act was enough for that. */
+async function stepsShown(session: ShowRowsAccess, registers: AuthorityRegisters, number: number): Promise<ShownStep[]> {
+  const made = registers.signerSteps.get(String(number))
+  if (made === undefined) throw new Error(`SHOW_STEP_MISSING:${number}`)
+  return Promise.all([...(made.over === undefined ? [] : [made.over]), made].map(step => stepShown(session, registers, number, step)))
+}
+async function stepShown(session: ShowRowsAccess, registers: AuthorityRegisters, number: number, made: Pick<StepRecord, 'ask' | 'words'>): Promise<ShownStep> {
+  const missing = () => new Error(`SHOW_STEP_MISSING:${number}`)
   const names = [made.ask, ...made.words], entries = new Map((await session.authorityEntries(new Set(names))).map(e => [bytesToHex(readOpened(session.logId, AUTHORITY_DOMAIN, e).id), e]))
   const [ask, ...words] = names.map((name): ShownEntry => {
     const entry = entries.get(name)
@@ -60,11 +65,11 @@ export async function showRows(session: ShowRowsAccess, { domain, votes }: { rea
   if (!sameStep(named.under, last)) throw new Error('SHOW_STEP_OLD: these votes stand under an earlier step of the log')
   if (as === undefined && from.number !== 0) throw new Error('SHOW_FROM: who does not know this log begins at its genesis')
   const steps: ShownStep[] = []
-  for (let n = from.number + 1; n <= last.number; n++) steps.push(await stepShown(session, registers, n))
+  for (let n = from.number + 1; n <= last.number; n++) steps.push(...await stepsShown(session, registers, n))
   let at: LogSigners = signersOf(session.logId, registers), start: WordStart
   if (steps.length > 0) {
     at = signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis)))
-    for (let n = 1; n <= from.number; n++) at = walkSteps(at, [await stepShown(session, registers, n)], session.keyOf)
+    for (let n = 1; n <= from.number; n++) at = walkSteps(at, await stepsShown(session, registers, n), session.keyOf, undefined, true)
   }
   if (from.number === 0) start = { genesis: showGenesis(genesis, 'start') }
   else {

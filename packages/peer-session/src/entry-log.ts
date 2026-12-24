@@ -571,12 +571,16 @@ export class EntryLogs {
   }
 
   /** The same as somebody can check them who lacks the group's key: all, or those of `only` by their ids. */
-  async opened(domain: string, only?: ReadonlySet<string>): Promise<OpenedEntry[]> {
+  opened(domain: string, only?: ReadonlySet<string>): Promise<OpenedEntry[]> {
+    return this.open(domain, [...this.#held.get(domain)?.values() ?? []].flatMap(({ row, entry }) => (entry === null || only?.has(entry.id) === false ? [] : [row.entry!])))
+  }
+
+  /** These entries of `domain`, as `opened` gives those held here. One whose key isn't here is left out. */
+  async open(domain: string, entries: readonly Uint8Array[]): Promise<OpenedEntry[]> {
     const record = this.#host.record(domain), keyOf = this.#keysOf(record, false), out: OpenedEntry[] = []
-    for (const { row, entry } of this.#held.get(domain)?.values() ?? []) {
-      if (entry === null || only?.has(entry.id) === false) continue
-      const { entry: sent, id } = entryRow(this.#host.logId, record, row.entry!).outer
-      if (!('sealing' in sent)) { out.push({ entry: row.entry!, sealing: null }); continue }
+    for (const entry of entries) {
+      const { entry: sent, id } = entryRow(this.#host.logId, record, entry).outer
+      if (!('sealing' in sent)) { out.push({ entry, sealing: null }); continue }
       const secret = await keyOf(bytesToHex(sent.sealing.epoch)), contents = secret === null ? null : await openSealing(sent, id, secret), inside = contents === null ? null : readContents(sent, contents)
       if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, seed: inside.seed, parts: inside.parts, seal: sent.seal }), sealing: sealingDigest(sent.sealing) })
     }

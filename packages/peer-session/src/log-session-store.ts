@@ -3,7 +3,7 @@ import { KeptParts } from './kept-parts.js'
 import { ownBaseOn, partsNamed, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import type { KeptEntry } from './entry-log.js'
 import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
-import type { DomainLogGenesis, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
+import type { DomainLogGenesis, GivenEntry, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { WholeKey } from './log-keys.js'
 import type { HeldSeatSecret } from './seat-secrets.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -160,6 +160,8 @@ export interface LoadedSessionState {
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly addedToRestored: AddedToRestored | null
   readonly genesis: DomainLogGenesis
+  /** The first entries of a log made here that no host has yet; null: one has it. */
+  readonly begins: readonly GivenEntry[] | null
   /** `putWaiting`. */
   readonly waiting: readonly KeptEntry[]
   readonly outbox: readonly StoredOutboxItem[]
@@ -261,13 +263,17 @@ export class LogSessionStore {
     await this.flush()
   }
 
-  /** Kept once: a store that has one keeps it, with the number of the build that wrote it, for `load` to judge. */
-  putGenesis(genesis: DomainLogGenesis): void {
+  /** Kept once: a store that has one keeps it, with the number of the build that wrote it, for `load` to judge. `begins`: `LogSessionOptions.begins`, which a log that was here before has no need of. */
+  putGenesis(genesis: DomainLogGenesis, begins?: readonly GivenEntry[]): void {
     const key = this.#prefix + 'g'
     this.#write(async () => {
-      if (await this.#store.get(key) === null) await this.#store.put(key, encodeKernelCbor({ protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis) } satisfies StoredGenesis))
+      if (await this.#store.get(key) !== null) return
+      if (begins !== undefined) await this.#store.put(this.#prefix + 'bg', encodeKernelCbor(begins.map(({ entry, keys }) => ({ entry, keys }))))
+      await this.#store.put(key, encodeKernelCbor({ protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis) } satisfies StoredGenesis))
     })
   }
+  /** A host has the log now. */
+  dropBegins(): void { this.#del('bg') }
 
   /** A copy as it was given, under the id and the time that its readers know the entry by: a hidden author's are inside. */
   putEntry(row: KeptEntry, { id, head }: LogEntry): void { this.#putAt(this.#at(row.domain, head.at!, `e/${id}/${row.copy}`), row) }
@@ -658,7 +664,7 @@ export class LogSessionStore {
     const peerCheckpoints = new Map<string, LogCheckpoint>()
     const setAside = new Map<string, number>()
     const serviceCursors = new Map<string, ServiceCursor>()
-    let addedToRestored: AddedToRestored | null = null
+    let addedToRestored: AddedToRestored | null = null, begins: readonly GivenEntry[] | null = null
     const outbox: StoredOutboxItem[] = []
     const waiting: KeptEntry[] = []
     const refusals: StoredRefusal[] = []
@@ -688,6 +694,7 @@ export class LogSessionStore {
         case 'pc': pastCheckpoints.push({ domain: decodeURIComponent(parts[1]!), throughMs: Number(parts[2]), base: readCheckpointBaseRecord(value) }); break
         case 'gp': setAside.set(decodeURIComponent(parts[1]!), value as number); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
+        case 'bg': begins = value as readonly GivenEntry[]; break
         case 'ar': addedToRestored = value as AddedToRestored; break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'w': waiting.push(value as KeptEntry); break
@@ -724,7 +731,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, setAside, serviceCursors, addedToRestored, genesis, waiting, outbox, refusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, setAside, serviceCursors, addedToRestored, genesis, begins, waiting, outbox, refusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

@@ -4,8 +4,8 @@ import { bytesToHex, NO_STEP } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, shownPart, type EntryPart, type ShownRow, type ShownRows } from '@chronolog/kernel'
 import { dice } from '../../authority/src/signers-chains.fixture.js'
 import { Tree } from './index.js'
-import { A, AT, F, fill, KEYS, laptop, madeStep, passkey, phone, service, shown as signed, tablet, thief, took, vote, type Person } from './path-check.fixture.js'
-import type { LogSigners, ShownStep } from './signers.js'
+import { A, AT, claimedSteps, F, fill, KEYS, keyOf, laptop, madeStep, passkey, phone, service, shown as signed, tablet, thief, took, vote, type Person } from './path-check.fixture.js'
+import { walkSteps, type LogSigners, type ShownStep } from './signers.js'
 import { after, AGAIN, KINDS, RULE, src, SWAP } from './shown.fixture.js'
 import { checkShown, firstRecord, pathsOf, ShownError, shownValues, wordValues, type SourceRecord, type SourceRule, type WordStart } from './shown.js'
 
@@ -29,12 +29,15 @@ function chains(): Chain[] {
   // Where the time before the step ends too
   const ends: readonly SignerChange[] = [...SWAP, { goesOn: { authority: [F, [fill(1), fill(2)].map(bytesToHex)], notes: [0, []] } }], ended = took(src.from, ends)
   const weak = (changes: readonly SignerChange[], at: number, kinds = {}) => madeStep(changes, NO_STEP, { asks: phone, says: [laptop, passkey], kinds, log: src.log, at })
+  // A step that a sign-in alone made, by itself, with its late yes, and gone back over
+  const { bare, alone, late, back } = claimedSteps(src.from), claims = (steps: readonly ShownStep[], ...by: Person[]) => ({ ...begin, steps: [bare, ...steps], under: walkSteps(src.from, [bare, ...steps], keyOf, undefined, true), by })
   return [
     { ...begin, steps: [], under: src.from, by: [phone, laptop, service] }, { ...begin, steps: [first], under: one, by: [phone, tablet, service] }, { ...begin, steps: [first, second], under: two, by: [tablet, service] },
     { from: after(src.from, SWAP, one), at: one, steps: [], under: one, by: [phone, tablet, service] }, { from: after(src.from, SWAP, one), at: one, steps: [second], under: two, by: [tablet, service] },
     { ...begin, steps: [weak(thiefs, AT, KINDS)], under: bad, by: [tablet] }, { ...begin, steps: [madeStep(owners, NO_STEP, { log: src.log })], under: good, by: [phone, service] },
     { ...begin, steps: [weak(owners, AT)], under: good, by: [phone, service] }, { ...begin, steps: [madeStep(others, NO_STEP, { log: src.log, at: AT + 6 * DAY })], under: gone, by: [laptop, service] },
     { ...begin, steps: [madeStep(others, NO_STEP, { log: src.log, at: AT + 8 * DAY })], under: gone, by: [laptop, service] },
+    claims([alone], tablet, phone), claims([late], tablet, phone), claims([alone, back], phone, laptop),
     { ...begin, steps: [madeStep(ends, NO_STEP, { kinds: KINDS, log: src.log })], under: ended, by: [phone, tablet, service] },
   ]
 }

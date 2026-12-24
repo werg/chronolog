@@ -1,7 +1,10 @@
 import type { LogServiceApi } from './log-service-runtime.js'
+import type { HostLacks } from './log-restore.js'
 import type { SignedHostRequest } from './datalog-authority.js'
 import type { BootResponse } from './log-session-types.js'
 import type { ChainEnd } from './sequence-runtime.js'
+
+const LEFT = 'HOST_LEFT: this device goes no further with this host'
 
 /** Who chooses among the hosts of a log (`HostChoice`). */
 export interface HostWatch {
@@ -29,13 +32,18 @@ export class AtHost {
     this.api = api === null ? null : this.#leavable(api, watch)
   }
 
-  readonly #calls = new Set<(why: Error) => void>()
+  #left = false
+  /** What waits for an answer: how it ends without one, and how it begins to be watched. */
+  readonly #calls = new Map<(why: Error) => void, () => void>()
 
   /** Go no further with this host: whatever still waits for it ends now. */
   leave(): void {
-    const why = new Error('HOST_LEFT: it gave no answer, and another host of the log did')
-    for (const end of [...this.#calls]) end(why)
+    this.#left = true
+    for (const end of [...this.#calls.keys()]) end(new Error(LEFT))
   }
+
+  /** The log has another host to go to from now on: what waits already is watched too. */
+  watched(): void { for (const watch of [...this.#calls.values()]) watch() }
 
   /** `api`, whose calls end as this device leaves. One that waits long is told to whoever watches. */
   #leavable(api: LogServiceApi, watch: () => HostWatch | null): LogServiceApi {
@@ -44,15 +52,21 @@ export class AtHost {
         const value = Reflect.get(target, prop, target) as unknown
         if (typeof value !== 'function' || prop === 'at') return value
         return (...args: unknown[]): unknown => {
+          // What was on its way to it as this device left asks it nothing more
+          if (this.#left) return Promise.reject(new Error(LEFT))
           const answer = (value as (...a: unknown[]) => unknown).apply(target, args)
           if (!(answer instanceof Promise)) return answer
           return new Promise((resolve, reject) => {
-            const watching = watch()
-            const again = (ms: number) => { timer = setTimeout(() => { again(2 * ms); watching!.silent() }, ms); (timer as { unref?: () => void }).unref?.() }
             let timer: ReturnType<typeof setTimeout> | undefined
-            // A stream of signals stays open, and says nothing for hours
-            if (watching !== null && prop !== 'watchSignals') again(watching.patienceMs)
-            this.#calls.add(reject)
+            const begin = (): void => {
+              const watching = watch()
+              // A stream of signals stays open, and says nothing for hours
+              if (watching === null || timer !== undefined || prop === 'watchSignals') return
+              const again = (ms: number) => { timer = setTimeout(() => { again(2 * ms); watching.silent() }, ms); (timer as { unref?: () => void }).unref?.() }
+              again(watching.patienceMs)
+            }
+            this.#calls.set(reject, begin)
+            begin()
             answer.then(resolve, reject).finally(() => { this.#calls.delete(reject); clearTimeout(timer) })
           })
         }
@@ -86,14 +100,16 @@ export class AtHost {
 
   /** They compared, and what was missing here is here. */
   met = false
-  /** What it lacks of what is here, as they compared (`meetHost`), until it is given: by domain, the names of the copies. */
-  owed: ReadonlyMap<string, ReadonlySet<string>> | null = null
+  /** What it lacks of what is here, as they compared (`meetHost`), until it is given. */
+  owed: HostLacks | null = null
 
   /** How far its clock is ahead of this device's: requests are signed in its time. */
   skewMs = 0
   /** The signed read request in use: only here, never in the store or in a message. */
   reading: SignedHostRequest<null> | null = null
   lastBoot: BootResponse | null = null
+  /** Domains that a new device can't open there for want of a state to start from (`BootResponse.startless`), and that nobody here has given it since. */
+  startless: ReadonlySet<string> = new Set()
   /** It gives content that belongs to no log to whoever asks without naming one. */
   get givesContent(): boolean { return this.lastBoot?.givesContent === true }
   /** Whether its votes were read by a pull. */

@@ -127,14 +127,14 @@ const CHAINS = new URL('../vectors/signer-chains-v1.json', import.meta.url)
 
 describe('the vectors of random chains', () => {
   const said = (chain: Chain): string[] => chain.facts.map(({ out }) => typeof out === 'string' ? out : 'refused' in out ? out.refused : 'step')
-  const usual = chainFile(1, 24, 40), rare = Array.from({ length: 5000 }, (_, i) => 1000 + i).find(seed => said(randomChain(seed, 40)).includes('SIGNERS_FULL'))!
-  const made = { ...usual, chains: [...usual.chains, randomChain(rare, 40)] }
+  const usual = chainFile(1, 24, 40), seeds = Array.from({ length: 5000 }, (_, i) => 1000 + i), rare = ['SIGNERS_FULL', 'confirmed'].map(way => seeds.find(seed => said(randomChain(seed, 40)).includes(way))!)
+  const made = { ...usual, chains: [...usual.chains, ...rare.map(seed => randomChain(seed, 40))] }
   if (process.env['SIGNERS_VECTORS'] === 'write') writeFileSync(CHAINS, `${JSON.stringify(made)}\n`)
 
   it('are what the log makes of them, with every way a fact can go', () => {
     expect(JSON.parse(readFileSync(CHAINS, 'utf8'))).toEqual(made)
     const ways = new Set(made.chains.flatMap(said))
-    expect([...ways].sort()).toEqual(['SIGNERS_ASK_UNKNOWN', 'SIGNERS_FULL', 'SIGNERS_INVALID', 'SIGNERS_STEP_TAKEN', 'SIGNERS_UNAUTHORIZED', 'SIGNERS_WAITS', 'step', 'stopped', 'waits'])
+    expect([...ways].sort()).toEqual(['SIGNERS_ASK_UNKNOWN', 'SIGNERS_FULL', 'SIGNERS_INVALID', 'SIGNERS_STEP_TAKEN', 'SIGNERS_UNAUTHORIZED', 'SIGNERS_WAITS', 'confirmed', 'step', 'stopped', 'waits'])
     // Some of the steps took the place of another one
     expect(made.chains.flatMap(({ facts }) => facts.filter((f, i) => typeof f.out === 'object' && 'step' in f.out && i > 0 && f.under.hash !== facts[i - 1]!.has.step)).length).toBeGreaterThan(0)
   })

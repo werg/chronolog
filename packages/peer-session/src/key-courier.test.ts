@@ -97,6 +97,10 @@ describe('Milestone 3: narrow courier role', () => {
       }),
     }
     await agentApp.join({ accountId: 'agent:helper', attestation: agentAttest })
+    // Only the service says so far that this device is the agent's
+    expect(agentApp.can('deliver_keys')).toBe(false)
+    await ownerApp.sync()
+    await ownerApp.confirmDevice(agent.id)
     await keysOut(ownerApp) // Owner delivers current epoch key to the agent once its join is final
     await agentApp.sync()
 

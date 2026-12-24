@@ -5,11 +5,11 @@
  *
  * All of it follows from the entry and the source's record, and from nothing that only this device has: everybody comes to the same.
  */
-import { firstListsHash, goesOver, isListSettings, isSignerKey, isSignerList, isSignersNow, listHeadHash, MAX_WEIGHT, memberDigest, membersRoot, signerListHash, signersNowHash, stepHash, type OwnerKeys, type Signer, type SignerList, type SignersNow } from '@chronolog/authority/signers'
+import { firstListsHash, goesOver, isListSettings, isSignerKey, isSignerList, isSignersNow, listHeadHash, MAX_WEIGHT, memberDigest, membersRoot, signerListHash, signersNowHash, standsAlone, stepHash, type OwnerKeys, type Signer, type SignerList, type SignersNow } from '@chronolog/authority/signers'
 import { bytesToHex, equalBytes, hexToBytes, HostFaultError, NO_STEP, sameStep, type Path, type StepName } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, keysBeside, onceMark, readHeadAndSeal, readShown, sealValues, shownGenesisValue, type EntryPart, type EarlyWord, type Given, type HeldRoot, type KeyOf, type OnceMark, readVote, type SeatOpened, type ShownMay, type ShownPart, type ShownRows, type SourceOf, type WholeKey } from '@chronolog/kernel'
 import { checkAll, type Answer } from './check.js'
-import { checkRoot, opened, PathError, rootsList, walkSteps, yesOf, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
+import { checkRoot, opened, PathError, removedBy, rootsList, walkSteps, yesOf, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
 // What a domain keeps of a source
 
@@ -280,15 +280,26 @@ export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknow
   const through: SeenStep[] = [{ ...plainStep(from.signers.step), made: null }], madeBy: (readonly string[] | null)[] = [null]
   try {
     let last = from
+    /** Whom steps put out that nothing but a sign-in stands behind, as long as there are any. */
+    let lost: readonly string[] | null = null
     for (const step of steps as unknown[]) {
       const read = stepOf(step), { signers: before } = last
-      last = walkSteps(last, [read], key)
+      last = walkSteps(last, [read], key, undefined, true)
       const { signers: { step: { number, hash, keys } } } = last
-      if (number !== before.step.number + 1) throw no('its steps do not follow one another')
-      through.push({ number, hash, made: { keys, at: (read.words.at(-1) ?? read.ask).head.at!, waitMs: before.need !== null || (keys.passkey && keys.code) ? 0 : before.waitMs } })
+      // One that a sign-in alone made counts for nothing, so it is only shown with what goes back over it
+      if (number === before.step.number && standsAlone(before, number)) { through.pop(); madeBy.pop() }
+      else if (number !== before.step.number + 1) throw no('its steps do not follow one another')
+      // Nor does any step take the place of one that got its yes late
+      const firm = before.need !== null || (keys.passkey && keys.code) || !(keys.passkey || keys.code || keys.half)
+      through.push({ number, hash, made: { keys, at: (read.words.at(-1) ?? read.ask).head.at!, waitMs: firm ? 0 : before.waitMs } })
       madeBy.push(before.need !== null || Object.values(keys).filter(Boolean).length > 1 ? null : yesOf(read))
+      lost = last.signers.former.some(f => standsAlone(last.signers, f.number)) ? [...lost ?? [], ...standsAlone(last.signers, number) ? removedBy(read) : []] : null
     }
-    if (votes[0] === 'early') return { through, madeBy, by: [], weight: 0, need: 0, total: 0, ...earlyOf(last, domain, votes, root, key) }
+    if (votes[0] === 'early') {
+      const said = earlyOf(last, domain, votes, root, key), signIn = lost === null ? {} : { signIn: { lost, step: plainStep(last.signers.step) } }
+      return { through, madeBy, by: [], weight: 0, need: 0, total: 0, ...said, early: { ...said.early, ...signIn } }
+    }
+    walkSteps(last, [], key)
     const { root: signed, signedBy, asOf } = checkRoot(last, domain, votes.slice(1).map(v => voteOf(v)), key)
     if (!equalBytes(signed, root)) throw no('its votes are for another root')
     return { through, madeBy, root: bytesToHex(root), ...asOf, by: Object.keys(signedBy.keys), weight: signedBy.weight, need: signedBy.need, total: signedBy.all }
@@ -346,6 +357,8 @@ export function takeWord(record: SourceRecord, word: Word, at: number | null = n
     // It adds no root to the record: the next one of enough signers comes after it, whatever it said
     if (on.fell.length > 0) throw new ShownError('shown:step', 'who signs there has changed')
     if (throughMs <= (record.roots[0]?.throughMs ?? 0)) throw new ShownError('shown:old', 'enough signers said a newer one')
+    // The record goes no such step: a service that lies about a sign-in could make one up
+    if (word.early.signIn !== undefined) return { record, held, settled: false }
     return { record: on.steps === record.steps ? record : { ...record, steps: on.steps, ended: null, roots: ended !== null ? [] : record.roots.filter(r => !overtaken(on.steps, r)) }, held, settled }
   }
   if (on.fell.length > 0 && rule.stronger === 'stop') return { record: { ...record, ended: { step } }, held, settled }

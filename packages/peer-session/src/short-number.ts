@@ -27,7 +27,7 @@ export interface NumberAnswer { readonly commitment: Uint8Array; readonly says: 
 export interface NumberOpening { readonly says: Uint8Array; readonly value: Uint8Array }
 
 export class NumberError extends Error {
-  constructor(readonly code: 'NUMBER_CHANGED' | 'NUMBER_USED' | 'NUMBER_INVALID' | 'NUMBER_LINK_ONLY', reason: string) { super(`${code}: ${reason}`) }
+  constructor(readonly code: 'NUMBER_CHANGED' | 'NUMBER_USED' | 'NUMBER_INVALID' | 'NUMBER_LINK_ONLY' | 'NUMBER_AWAY', reason: string) { super(`${code}: ${reason}`) }
 }
 
 /** What an asker has to keep to go on after its page was opened anew: its value, and the answer it opened to, as a hash. */

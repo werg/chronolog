@@ -62,6 +62,7 @@ export interface LogSessionPersistenceAccess {
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
   genesis: DomainLogGenesis | null
+  begins: LoadedSessionState['begins']
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<string, Uint8Array>>
@@ -134,6 +135,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   if (genesis.logId !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   assertGenesis(genesis, session.logId)
   session.genesis = genesis
+  session.begins = loaded.begins
   for (const [key, programRef] of loaded.builds) session.ownBuilds.set(key, programRef)
   for (const k of loaded.groupKeys) {
     if (k.pseudonymSeed !== undefined) session.pseudonymSeeds.set(`${k.group}@${k.epoch}`, k.pseudonymSeed)

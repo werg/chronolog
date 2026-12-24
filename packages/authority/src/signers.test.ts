@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { NO_END } from './seats.js'
 import {
-  areSignerChanges, askSigners, firstSigners, goesOver, isSignersWord, MAX_FORMER, mayStop, mayWeaken, saySigners, signerChange, signerList, signerListHash, stepHash, USUAL_LIST, USUAL_WAIT_MS,
-  type Helpers, type KeyKind, type OwnerKeys, type SignerChange, type SignerList, type Signers, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord,
+  areSignerChanges, askNow, askSigners, firstSigners, goesOver, isSignersWord, MAX_FORMER, mayStop, mayWeaken, saySigners, signerChange, signerList, signerListHash, stepHash, USUAL_LIST, USUAL_WAIT_MS,
+  type Helpers, type KeyKind, type OwnerKeys, type SignerChange, type SignerList, type Signers, type SignersOutcome, type SignersRefusal, type SignersState, type Vouched, type SignersWord,
 } from './signers.js'
 import type { StepName } from '@chronolog/canonical'
 
@@ -47,7 +47,7 @@ function listed(names: readonly string[]): SignerList {
 /** What a log begins with, where it isn't the usual. */
 interface Begins { readonly lists?: Readonly<Record<string, readonly string[]>>; readonly by?: readonly string[]; readonly proofs?: boolean; readonly helpers?: Helpers | null; readonly need?: number | null }
 /** What a fact did, or the code of its refusal. */
-type Did = Exclude<SignersOutcome, string> | 'waits' | 'stopped' | SignersRefusal['code']
+type Did = SignersOutcome | SignersRefusal['code']
 
 /** A log of one owner: `devices` that sign roots and closings together with the service, a passkey and a code. */
 class Owned {
@@ -64,6 +64,9 @@ class Owned {
   }
 
   get step(): StepName { return { number: this.state.signers.step.number, hash: this.state.signers.step.hash } }
+  /** Where a device stands on its person's sign-in alone, and whose word goes back over that. */
+  vouched: Vouched | null = null
+  older: ReadonlySet<string> = new Set()
   /** Keys of one person each. */
   readonly persons: string[][] = []
   readonly kind: KeyKind = (key, beside = []) => this.persons.some(p => p.includes(key) && beside.some(b => p.includes(b))) ? 'again' : this.known.get(key) ?? null
@@ -75,10 +78,10 @@ class Owned {
     return out
   }
   ask(who: string, changes: readonly SignerChange[], step = this.step, name = `ask ${++this.#facts}`): readonly [string, Did] {
-    return [id(name), this.#do(s => askSigners(LOG, s, id(name), id(who), changes, step, ++this.now, this.kind))]
+    return [id(name), this.#do(s => askSigners(LOG, s, id(name), id(who), changes, step, ++this.now, this.kind, this.vouched, this.older))]
   }
   say(who: string, ask: string, word: SignersWord = { yes: true }, step = this.step): Did {
-    return this.#do(s => saySigners(LOG, s, ask, id(`word ${++this.#facts}`), id(who), word, step, ++this.now, this.kind))
+    return this.#do(s => saySigners(LOG, s, ask, id(`word ${++this.#facts}`), id(who), word, step, ++this.now, this.kind, this.vouched))
   }
   /** The service says it had `ask` since its first key, once the days are over. */
   waited(ask: string, from = this.state.asks.get(ask)!.since ?? 0): Did {
@@ -406,6 +409,76 @@ describe('a step of a log', () => {
 
 /** A log of a group: `need` of `names` make a step. They sign its roots. */
 const group = (names: readonly string[], need: number): Owned => new Owned(names, { lists: { roots: names }, by: [], proofs: false, need })
+
+describe('a device that has nothing but its person\'s sign-in', () => {
+  /** The owner set up neither passkey nor code. `counts`: others who may let people in. */
+  const owned = (counts: readonly string[] = []) => {
+    const p = new Owned(['phone'], { proofs: false })
+    p.vouched = { stops: new Set(['phone', 'tablet', ...counts].map(id)), counts: new Set(counts.map(id)), own: new Set(['phone', 'tablet'].map(id)) }
+    return p
+  }
+
+  it('is let in once the days are over, and any key that was there before stops it', () => {
+    const p = owned(), [ask, out] = p.ask('new', [admit('new')])
+    expect([out, p.state.asks.get(ask)!.since]).toEqual(['waits', p.now])
+    expect(askNow(p.state, p.state.asks.get(ask)!)).toMatchObject({ dueMs: p.now + USUAL_WAIT_MS })
+    expect(p.say('new', ask)).toBe('SIGNERS_UNAUTHORIZED')
+    expect(p.say('service', ask, { from: p.now, to: p.now + 6 * DAY })).toBe('SIGNERS_UNAUTHORIZED')
+    const copy = p.state, now = p.now
+    // One that never signed for the log stops it too
+    for (const who of ['phone', 'tablet']) { p.state = copy; p.now = now; expect(p.say(who, ask, { no: true })).toBe('stopped') }
+    p.state = copy
+    expect(p.waited(ask)).toMatchObject({ step: { number: 1 } })
+    expect(p.state.signers.devices).toHaveProperty(id('new'))
+    // It has more than half of nothing: the phone still counts
+    expect([p.state.signers.step.keys, p.ask('new', [remove('phone')])[1]]).toEqual([{ passkey: false, code: false, half: false }, 'waits'])
+  })
+
+  it('asks for nothing but itself and proofs of its person', () => {
+    const p = owned()
+    for (const changes of [[admit('other')], [admit('new'), remove('service')], [remove('phone')], [admit('new'), { by: [], waitMs: 0 }]] as SignerChange[][]) expect([changes, p.ask('new', changes)[1]]).toEqual([changes, 'SIGNERS_UNAUTHORIZED'])
+    const [ask] = p.ask('new', [admit('new'), { proofs: { [id('passkey')]: 'passkey', [id('code')]: 'code' }, helpers: null }])
+    expect(made(p.waited(ask))).toBe(true)
+    // The proofs are its own now, and none of who was there before
+    p.vouched = null
+    expect(made(p.say('code', p.ask('passkey', [admit('other')])[0]))).toBe(true)
+    // An owner with proofs is not in this case
+    expect(p.ask('new', [admit('new')])[1]).not.toBe('waits')
+  })
+
+  it('puts out lost devices of its person with the same step, also one that never signed, and one of them still takes it back', () => {
+    const p = owned(), start = p.step, [ask] = p.ask('new', [admit('new'), remove('phone', 'tablet')])
+    expect(made(p.waited(ask))).toBe(true)
+    expect(Object.keys(p.state.signers.devices)).toEqual([id('new')])
+    p.older = new Set([id('phone')])
+    expect(p.ask('phone', [{ by: [id('service')], waitMs: USUAL_WAIT_MS }], start)[1]).toMatchObject({ step: { number: 1 } })
+    expect(Object.keys(p.state.signers.devices)).toEqual([id('phone')])
+  })
+
+  it('waits for the word of somebody else who may let people in, if there is one', () => {
+    const p = owned(['ben']), [ask] = p.ask('new', [admit('new')]), from = p.now
+    expect(p.waited(ask)).toBe('waits')
+    expect(p.say('ben', ask, { from, to: from + 6 * DAY })).toBe('SIGNERS_UNAUTHORIZED')
+    expect(made(p.say('ben', ask, { from, to: from + 7 * DAY }))).toBe(true)
+  })
+
+  it('gives way to one word of a key from before, however late and whatever it did since', () => {
+    const p = owned(), start = p.step
+    p.waited(p.ask('new', [admit('new'), { proofs: { [id('p2')]: 'passkey', [id('c2')]: 'code' }, helpers: null }])[0])
+    p.vouched = null
+    const both = (changes: readonly SignerChange[]) => expect(made(p.say('c2', p.ask('p2', changes)[0]))).toBe(true)
+    both([remove('phone')])
+    for (let i = 0; i < 100; i++) both([i % 2 === 0 ? admit('other') : remove('other')])
+    // What was before it is kept once, not once for each step since
+    expect([p.state.before.size, p.state.signers.former.map(f => f.number)]).toEqual([1, [1]])
+    p.now += 4000 * DAY
+    const back: SignerChange = { by: [id('service')], waitMs: USUAL_WAIT_MS }
+    expect(p.ask('tablet', [back], start)[1]).toBe('SIGNERS_UNAUTHORIZED')
+    p.older = new Set([id('tablet')])
+    expect(p.ask('tablet', [back], start)[1]).toMatchObject({ step: { number: 1 }, gone: { length: 102 } })
+    expect([p.state.signers.proofs, Object.keys(p.state.signers.devices), p.on('roots'), [...p.state.steps.keys()]]).toEqual([{}, [id('phone')], ['phone'], ['1']])
+  })
+})
 
 describe('going over to a stronger step', () => {
   /** Phone and laptop, and a thief with the phone, the laptop left lying open and the passkey, who takes the log over. */

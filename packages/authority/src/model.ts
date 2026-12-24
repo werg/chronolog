@@ -31,6 +31,14 @@ export function capabilityProblem(cap: unknown): string | null {
 /** What nobody lends to a key or a job that works for them: a say over who is in, over the rules, and over what is final. */
 export const OWN_CAPABILITIES: ReadonlySet<string> = new Set(['admit', 'courier', 'bind', 'govern', 'seal', 'anchor'])
 
+/**
+ * What a device doesn't have while only a sign-in service says whose it is, whatever that person may do: the same, and hiding what others wrote.
+ * It reads and writes as they do, and has what programs define (docs/AUTHORITY_MODEL.md §2.15).
+ */
+export const CONFIRMED_CAPABILITIES: ReadonlySet<string> = new Set([...OWN_CAPABILITIES, 'moderate'])
+/** The same for a keyring whose secret a host has, or had. It lets devices in and gives them keys, or it would be there for nothing. */
+export const KEPT_CAPABILITIES: ReadonlySet<string> = new Set([...CONFIRMED_CAPABILITIES].filter(cap => cap !== 'admit' && cap !== 'courier'))
+
 /** Expiry never reached: a grant or membership without `until`. */
 export const NEVER = Number.MAX_SAFE_INTEGER
 

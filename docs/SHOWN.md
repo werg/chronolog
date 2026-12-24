@@ -83,6 +83,10 @@ state of its log's authority is now, and the pages act on it at once. Its vote s
   stolen phone let in here by a root that its log never had stays until they are named, or somebody takes them off this page.
 - **The new device takes the place of the one it locked out.** By the same word it comes in here, once and for this one alone: with the audiences that the other had on this page, for no longer than that one
   had them. It isn't among the signers by that, and a page that approves every device (`approvalScope: 'every'`) approves it first. `members()` names the device it replaced (`replaces`), so nobody takes it for somebody new. The other log's next root looks at it like at everybody else.
+- **Whoever has nothing left but their sign-in** asks. In their own Home the days do it: after them a new device has the Home, and those that its person said are lost are out ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.15).
+  A page doesn't go by that step, since a service that lies about a sign-in could make one up. So the new device asks there to be let in, with `join({ seatOf, … })`, and `standing()` says that it `waits`. `joinRequests()` names the
+  devices it says are lost (`signIn.lost`), and one `approveJoin` lets it in with what they had there and puts them out. Whoever approves needs every right that they had, or as many people as the page wants for it. What
+  the new device says of others in its Home counts here once somebody who governs the page takes its step up: `setSource(name, { logId, from: request.signIn.step })`.
 - The next root of enough signers that is newer goes over all of it again. Whom an early word put out wrongly comes in by their own device then.
 - Until then nobody comes in by a root from before the loss, except in that one place. Whoever joined the other log after its last signed root comes in, or removes somebody here, only after the next one.
 

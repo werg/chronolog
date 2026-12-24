@@ -47,6 +47,30 @@ if (joined.genesis !== null) app = await LogApplicationSession.open({ ...joined,
 
 More in [the authority model](../../docs/AUTHORITY_MODEL.md), chapter 11.
 
+**A page can begin without a service.** `createLog` asks the service for its keys and its time. Without a connection, build the
+log on the device with the answer of `host.info()` that you kept from the last time:
+
+```ts
+const { genesis, entries } = buildLogGenesis({ creator: identity, domains }, { voterId, issuerPublicKeyHex })
+const app = await LogApplicationSession.open({ genesis, begins: entries, identity, host, store })
+```
+
+It works at once: bind programs, write, let people in. The device keeps `begins` until the service answers. Then it opens the log
+there and sends the rest. Nobody else can find the page before that. A page that the service had once and has lost is never begun
+again this way (`status.hostMissing`). `app.addHost()` without an address gives it back.
+
+**A page can be kept at more than one service.** Whoever governs it lists them, and the first is the one that everybody uses:
+
+```ts
+await app.addHost('https://second.example/log')
+await app.hostStates()     // whether each has all of it, and what it lacks
+```
+
+The second one fetches the page by itself, if its process runs with `openLogServiceHost({ …, copies: {} })`. If the first one
+refuses or stays silent, devices go on at the second. A new device finds it only if its invitation link names it: put `also` of
+what `createInvite` answers into the link, and open the page with `hosts: { also }`. More in
+[the architecture](../../docs/ARCHITECTURE.md).
+
 ## Application reads and writes
 
 ### First reads and writes

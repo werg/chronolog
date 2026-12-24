@@ -1,4 +1,4 @@
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, sameStep } from '@chronolog/canonical'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { decodeAnyEntry, decodeEntry, NegentropyReconciler, readEntry, type NegentropyItem } from '@chronolog/kernel'
 import { shownCheck } from './shown-check.js'
@@ -13,11 +13,13 @@ import {SUBMIT_BATCH_ENTRIES} from './log-session-wire-limits.js'
 import { entriesNamed, type NamedEntries } from './log-session-reconcile.js'
 import { entryRow, votesDomain, votesRecord } from './entry-log.js'
 import { genesisRecordOf } from './log-session-genesis.js'
-import type {GivenEntry,StoredLogEntry} from './log-session-types.js'
+import type { GivenEntry, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
+import { encodeCheckpointBundle, type LogCheckpointBase } from './log-session-checkpoint-format.js'
+import { rootNamed, rootsList, showRoot, signersOf } from './signed-root.js'
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
-import { compareCopies, endCopy, sendCopy, type CopiesDiffer, type CopyRequest } from './log-restore.js'
+import { compareCopies, endCopy, sendCopy, type CopiesDiffer, type CopyRequest, type HostLacks } from './log-restore.js'
 import { asSent, shownOpenly, signerKeys, type EntryLogs, type KeptEntry } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
 
@@ -34,13 +36,23 @@ export interface LogSessionRecoveryAccess {
   readonly logId: LogSession['logId']
   unrestorable(): string | null
   mayRestore(): boolean
-  /** Up to where a domain starts from a signed state here, or -1. */
-  startsAfter(domain: string): number
   /** Take what came of a domain and the votes on it, and go on pulling it from `next`. */
   takeFrom(domain: string, next: string, entries: NamedEntries | null, votes: NamedEntries | null): Promise<void>
   /** Note what the host in use lacks, by domain, until it is given. */
-  owe(lacked: ReadonlyMap<string, ReadonlySet<string>>): void
-  owed(): ReadonlyMap<string, ReadonlySet<string>> | null
+  owe(owed: HostLacks): void
+  owed(): HostLacks | null
+  /** From when on this device has all of `domain`: later than this (-1: from the beginning). Null where it can't say. */
+  since(domain: string): number | null
+  /** The host has a domain only from there on. Whether this device can go on with that. */
+  reaches(domain: string, since: number): boolean
+  /** `BootResponse.startless` of the host in use. */
+  startless(domain: string): boolean
+  /** The state that enough signers signed and that this device started `domain` from. */
+  publishedBase(domain: string): LogCheckpointBase | undefined
+  /** Keep the hints of a checkpoint as content, for its readers (`encodeCheckpointBundle`). */
+  keepBundle(domain: string, bytes: Uint8Array): Promise<NonNullable<LogCheckpoint['bundle']> | null>
+  /** Give the host a checkpoint, now or as soon as somebody within reach has all of its state. */
+  offerCheckpoint(said: LogCheckpoint, state: string | null): Promise<void>
   /** The service lets this device read the log. */
   reads(): boolean
   /** `LogSession.onlyHere`, durably. */
@@ -71,6 +83,25 @@ async function wholeLog(session: LogSessionRecoveryAccess, store: LogSessionStor
     entries: domains.flatMap(d => d.entries).filter(e => !waiting.has(e.copy)),
     votes: new Map([...loaded.domains].map(([domain, { votes }]) => [domain, votes.filter(v => v.unchecked !== true && v.entry !== undefined && keyed(v.entry)).sort((a, b) => a.at - b.at).map(v => v.entry!)])),
   }
+}
+
+/** Only a vote with a root keeps its signature wherever it goes (`votesTogether`), so the others may come without. */
+const namesRoot = (vote: ReturnType<typeof decodeAnyEntry>): boolean => vote.seal !== null && 'parts' in vote && vote.parts.some(([name]) => name === 'root')
+
+/** Give the host the signed state that this device started `domain` from, as others start from it: with the votes for it, if enough of those who sign now gave them. Otherwise who signs states makes a new one (`owesStart`). */
+async function offerStart(session: LogSessionRecoveryAccess, registers: AuthorityRegisters, domain: string, votes: readonly Uint8Array[]): Promise<void> {
+  const base = session.publishedBase(domain)
+  if (base === undefined) return
+  const { lists, signers: { step } } = signersOf(session.logId, registers), { need, signers } = lists.get(rootsList(lists, domain))!, shown = new Map<string, ReturnType<typeof showRoot>>()
+  for (const vote of (await session.entries.open(votesDomain(domain), votes)).filter(({ entry }) => namesRoot(decodeAnyEntry(entry))).map(showRoot)) {
+    const by = bytesToHex(vote.head.by), named = rootNamed([vote])
+    if (Object.hasOwn(signers, by) && signers[by]!.until * 60_000 > Math.max(vote.head.at ?? 0, base.cut.throughMs) && named !== null && sameStep(named.under, step) && named.stateRoot === base.stateRoot && named.cut.throughMs === base.cut.throughMs && named.cut.authorityMs === base.cut.authorityMs) shown.set(by, vote)
+  }
+  const enough: ReturnType<typeof showRoot>[] = []
+  let left = need
+  for (const [by, vote] of [...shown].sort(([a], [b]) => signers[b]!.weight - signers[a]!.weight || (a < b ? -1 : 1))) if (left > 0) { enough.push(vote); left -= signers[by]!.weight }
+  const bundle = left > 0 ? null : await session.keepBundle(domain, encodeCheckpointBundle({ base }))
+  if (bundle !== null) await session.offerCheckpoint({ domain, throughMs: base.throughMs, before: base.before, votes: enough, bundle }, base.state?.hash ?? null)
 }
 
 /** Export the locally held entries and the votes on their domains, by time range or id, without those the log withdrew or hid. Sealed ones named by id are shown opened. */
@@ -187,7 +218,7 @@ export async function addToRestored(session: LogSessionRecoveryAccess): Promise<
 function copiesHere(session: LogSessionRecoveryAccess, genesis: DomainLogGenesis, loaded: { readonly entries: readonly KeptEntry[]; readonly votes: ReadonlyMap<string, readonly Uint8Array[]> }, domains: readonly string[], votes: boolean): Map<string, CopyHere> {
   const out = new Map<string, CopyHere>()
   for (const domain of domains) {
-    const fromMs = session.startsAfter(domain) + 1, items = (rows: readonly StoredLogEntry[]) => rows.map(e => ({ timestamp: e.at, id: e.copy }))
+    const fromMs = (session.since(domain) ?? -1) + 1, items = (rows: readonly StoredLogEntry[]) => rows.map(e => ({ timestamp: e.at, id: e.copy }))
     out.set(domain, { fromMs, items: items(loaded.entries.filter(e => e.domain === domain)) })
     if (votes) out.set(votesDomain(domain), { fromMs, items: items(voteRows(session, genesis, domain, loaded.votes.get(domain) ?? [])) })
   }
@@ -227,13 +258,14 @@ export async function meetHost(session: LogSessionRecoveryAccess): Promise<boole
   const loaded = await wholeLog(session, store)
   if (loaded === null) return false
   const domains = [AUTHORITY_DOMAIN, ...[...session.domainSpecs.keys()].filter(domain => domain !== AUTHORITY_DOMAIN)]
-  const { lacked, missing, next } = await compareWithHost(session, copiesHere(session, genesis, loaded, domains, true))
+  const { lacked, missing, next, since } = await compareWithHost(session, copiesHere(session, genesis, loaded, domains, true))
   for (const domain of domains) {
+    if (since[domain] !== undefined && !session.reaches(domain, since[domain])) continue
     const names = missing.get(domain)!, votes = missing.get(votesDomain(domain))!
     const entries = names.size > 0 ? await entriesNamed(session, domain, [...names]) : null, given = votes.size > 0 ? await entriesNamed(session, votesDomain(domain), [...votes]) : null
     await session.takeFrom(domain, next, entries, given)
   }
-  session.owe(lacked)
+  session.owe({ lacked, since })
   return true
 }
 
@@ -258,20 +290,26 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
   await session.syncClock()
   const sign: CopyRequest = step => session.request('give_copy', logId, step)
   // What a session found as it met this host is known already (`meetHost`)
-  let lacked = missing === null ? session.owed() : null
+  let owed = missing === null ? session.owed() : null
   const compared = async (domains: readonly string[]): Promise<void> => {
-    lacked ??= (await compareWithHost(session, copiesHere(session, genesis, loaded, [AUTHORITY_DOMAIN, ...others], mayGive))).lacked
-    for (const domain of domains) lacks.set(domain, held(domain).filter(e => lacked!.get(domain)!.has(e.copy)))
+    owed ??= await compareWithHost(session, copiesHere(session, genesis, loaded, [AUTHORITY_DOMAIN, ...others], mayGive))
+    for (const domain of domains) lacks.set(domain, held(domain).filter(e => owed!.lacked.get(domain)!.has(e.copy)))
   }
   // One the log doesn't know yet can compare nothing: its authority entries go whole, and show who it is
   if (!knowsMe) session.noteOnlyHere(loaded.entries.length)
   const lacks = new Map<string, readonly KeptEntry[]>([[AUTHORITY_DOMAIN, held(AUTHORITY_DOMAIN)]])
   if (knowsMe) await compared([AUTHORITY_DOMAIN, ...others])
   const added: KeptEntry[] = []
+  /** Up to where the host's copy goes back with this one's, if that is further than it did, or not to the beginning. */
+  const goesBackTo = (domain: string): number | undefined => {
+    const here = domain === AUTHORITY_DOMAIN ? null : session.since(domain)
+    if (here === null) return undefined
+    return (missing === null ? here < (owed!.since[domain] ?? -1) : here >= 0) ? here : undefined
+  }
   const give = async (domain: string) => {
-    const rows = lacks.get(domain)!
+    const rows = lacks.get(domain)!, since = goesBackTo(domain)
     if (mayGive) {
-      if (rows.length > 0 || (missing !== null && domain === AUTHORITY_DOMAIN)) await session.withHostClock(() => sendCopy(host, logId, domain, { ...(missing === null || domain !== AUTHORITY_DOMAIN ? {} : { genesis: missing }), entries: rows.map(e => givenBack(e, gone)) }, session.keyOf, sign))
+      if (rows.length > 0 || since !== undefined || (missing !== null && domain === AUTHORITY_DOMAIN)) await session.withHostClock(() => sendCopy(host, logId, domain, { ...(missing === null || domain !== AUTHORITY_DOMAIN ? {} : { genesis: missing }), entries: rows.map(e => givenBack(e, gone)), ...(since === undefined ? {} : { since }) }, session.keyOf, sign))
       added.push(...rows)
       lacks.set(domain, [])
       return
@@ -294,8 +332,13 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
   for (const domain of others) { await give(domain); note() }
   if (mayGive) for (const [domain, votes] of loaded.votes) {
     if (votes.length === 0) continue
-    const known = lacked?.get(votesDomain(domain)), left = known === undefined ? votes : voteRows(session, genesis, domain, votes).flatMap(row => known.has(row.copy) ? row.entry! : [])
+    const known = owed?.lacked.get(votesDomain(domain)), left = known === undefined ? votes : voteRows(session, genesis, domain, votes).flatMap(row => known.has(row.copy) ? row.entry! : [])
     if (left.length > 0) await session.withHostClock(() => sendCopy(host, logId, domain, { votes: left }, session.keyOf, sign))
+  }
+  // Whoever comes first finds a state to start from. One whose parts aren't all here goes there as soon as somebody has them
+  if (mayGive) for (const domain of [AUTHORITY_DOMAIN, ...others]) {
+    if (missing === null && !session.startless(domain)) continue
+    await offerStart(session, registers, domain, loaded.votes.get(domain) ?? [])
   }
   if (missing !== null) await session.withHostClock(() => endCopy(host, logId, sign))
   if (added.length > 0) await restoreDeclaredContent(session, added, gone)

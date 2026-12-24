@@ -7,6 +7,7 @@ import { isHostAddress, type LogHost } from './log-hosts.js'
 import { LogKeys } from './log-keys.js'
 import { compareCopies, sendCopy } from './log-restore.js'
 import type { CopySize, LogServiceApi } from './log-service-runtime.js'
+import { infoInTime } from './log-host-choice.js'
 import type { LogSession } from './log-session.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { CopyMessages, DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
@@ -67,17 +68,19 @@ export interface HostState {
   readonly whole: boolean
   /** What it lacks of that: entries and votes, and content by its hash. */
   readonly lacks: { readonly entries: number; readonly content: readonly string[] }
+  /** The domains that it doesn't have from their beginning, since it got the log from a device that started from a signed state: with the date of that state. */
+  readonly since: Readonly<Record<string, number>>
   /** Why it couldn't be asked. Then it isn't known what it lacks. */
   readonly error: string | null
 }
 
 /** Compare the hosts that keep all of the log with each other: one request to each where they are equal. */
-export async function hostStates(session: LogSession, genesis: DomainLogGenesis, first: LogServiceApi): Promise<readonly HostState[]> {
+export async function hostStates(session: LogSession, genesis: DomainLogGenesis, first: LogServiceApi, patienceMs?: number): Promise<readonly HostState[]> {
   const { logId, identity } = session, inUse = session.host!.url ?? session.host!.address, addresses = session.hosts.length > 0 ? session.hosts : [first.url ?? first.address]
   const sides = await Promise.all(addresses.map(async address => {
-    const api = address === (first.url ?? first.address) ? first : first.at!(address), lacks = { entries: new Set<string>(), content: [] as readonly string[] }
+    const api = address === (first.url ?? first.address) ? first : first.at!(address), lacks = { entries: new Set<string>(), content: [] as readonly string[], since: {} as Readonly<Record<string, number>> }
     try {
-      const { nowMs } = await api.info(), reader = signHostRequest({ to: api.address, action: 'read', logId, body: null, issuedAtMs: nowMs, signer: identity })
+      const { nowMs } = await infoInTime(api, patienceMs), reader = signHostRequest({ to: api.address, action: 'read', logId, body: null, issuedAtMs: nowMs, signer: identity })
       return { address, lacks, error: null as string | null, ask: (messages: CopyMessages) => api.compareCopies(logId, messages, { reader }) }
     } catch (err) { return { address, lacks, error: errorMessage(err), ask: null } }
   }))
@@ -87,15 +90,16 @@ export async function hostStates(session: LogSession, genesis: DomainLogGenesis,
   if (one !== undefined) {
     const own = await one.ask(nothing), says = Object.fromEntries(names.map(d => [d, own.domains[d]!.nextMessage ?? NOTHING_HELD])), others = order.filter(s => s !== one && s.ask !== null)
     one.lacks.content = own.lacks
+    one.lacks.since = own.since ?? {}
     const differ = await Promise.all(others.map(async other => {
       try { return await compareCopies(one.ask, other.ask!, says) } catch (err) { other.error = errorMessage(err); return null }
     }))
     const all = (sets: ReadonlyMap<string, ReadonlySet<string>>) => [...sets].flatMap(([domain, set]) => [...set].map(copy => `${domain}/${copy}`))
-    for (const [i, d] of differ.entries()) if (d !== null) { for (const copy of all(d.missing)) one.lacks.entries.add(copy); others[i]!.lacks.content = d.lacks }
+    for (const [i, d] of differ.entries()) if (d !== null) { for (const copy of all(d.missing)) one.lacks.entries.add(copy); others[i]!.lacks.content = d.lacks; others[i]!.lacks.since = d.since }
     // What one of the others has beyond it is missing at the rest too, unless they have it as well
     for (const [i, d] of differ.entries()) if (d !== null) { const had = new Set(all(d.missing)); for (const copy of [...all(d.lacked), ...one.lacks.entries]) if (!had.has(copy)) others[i]!.lacks.entries.add(copy) }
   }
-  return sides.map(({ address, lacks: { entries, content }, error }) => ({ address, inUse: address === inUse, whole: error === null && entries.size === 0 && content.length === 0, lacks: { entries: entries.size, content }, error }))
+  return sides.map(({ address, lacks: { entries, content, since }, error }) => ({ address, inUse: address === inUse, whole: error === null && entries.size === 0 && content.length === 0, lacks: { entries: entries.size, content }, since, error }))
 }
 
 /** Delete the log at every host that has it, the first of them last, so that whoever does it can ask again. Gives the addresses of those that didn't do it, with why. */
