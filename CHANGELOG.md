@@ -691,6 +691,8 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A program kept in memory may touch many pages in one step.** Its next checkpoint compared them with the last one by loading each from the store, one at a time, and the step failed with `WASI_PROC_V3_MERKLE_MEMORY_WRITE_LIMIT` after 256. They are compared by their hash now.
 - **A call that reads more than the device keeps in memory fails as the device's failure** (`HOST_FAULT`, naming `maxCacheBytes`), and no longer as missing content.
 - **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
+- **`rm -rf` of a folder with thousands of files works.** A one-shot run whose deletions are too many to name one by one records the outermost folders it removed. Before, it was refused (`wasi:output_too_large`) from about 800 files on.
+- **A folder can take a file's name in the run that removed the file, and a file a folder's.** The run deletes the old one first. Before, `rm f && mkdir f` in one run was refused with `vfs:path_is_file`, and `rm -r d && echo > d` with `vfs:path_is_dir`.
 ### On-log modules
 
 ## [0.3.13] - 2026-12-24

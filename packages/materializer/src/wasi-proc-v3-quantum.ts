@@ -1860,6 +1860,8 @@ function buildQuantumWasiHost(init: {
   const overlayDirs = new Set(treeRoot === null ? (init.state.overlayDirs ?? []).filter(p => allowed(mountPath(p))) : [])
   const quantumWritten = new Map<string, PagedFile>()
   const quantumDeleted = new Set<string>()
+  /** Those of them that were directories: a file is not written over one. */
+  const removedDirs = new Set<string>()
   const quantumDirs = new Set<string>()
   // Files this step put on the drive by reference (`/dev/chronolog` `link`), each staged with the
   // others of its link as one `writeTree`: `links` holds each link's directory, `group` its index.
@@ -2345,6 +2347,7 @@ function buildQuantumWasiHost(init: {
     otherPaths = changedPaths()
     quantumWritten.clear()
     quantumDeleted.clear()
+    removedDirs.clear()
     quantumDirs.clear()
     phaseLinks = links.length
   }
@@ -2429,7 +2432,7 @@ function buildQuantumWasiHost(init: {
     const file = entry.content!.snapshot()
     overlay.set(sub, file)
     quantumWritten.set(sub, file)
-    quantumDeleted.delete(sub)
+    if (!removedDirs.has(sub)) quantumDeleted.delete(sub)
     if (treeRoot === null) flushedPaths.add(sub)
     entry.dirty = false
     pathChanged()
@@ -3206,7 +3209,10 @@ function buildQuantumWasiHost(init: {
       quantumDirs.delete(sub)
       linkedDirs.delete(sub)
       deleted.add(sub)
-      if (atPhaseStart(sub)) quantumDeleted.add(sub) // a directory there as the phase began
+      if (atPhaseStart(sub) && !quantumDeleted.has(sub)) { // a directory there as the phase began
+        quantumDeleted.add(sub)
+        removedDirs.add(sub)
+      }
       pathChanged()
       return 0
     },
@@ -3285,7 +3291,7 @@ function buildQuantumWasiHost(init: {
       driveRemoveFile(fromSub)
       overlay.set(toSub, file)
       quantumWritten.set(toSub, file)
-      quantumDeleted.delete(toSub)
+      if (!removedDirs.has(toSub)) quantumDeleted.delete(toSub)
       deleted.delete(toSub)
       linked.delete(toSub)
       if (treeRoot === null) flushedPaths.add(toSub)

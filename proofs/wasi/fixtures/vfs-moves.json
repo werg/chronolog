@@ -163,6 +163,199 @@
           "dirs": {}
         }
       }
+    },
+    {
+      "name": "what is replaced by another kind is deleted first, in each phase",
+      "drive": [
+        {"path": "/", "kind": "dir"},
+        {"path": "/d", "kind": "dir"},
+        {"path": "/d/x", "kind": "file", "size": 1, "pageRoot": "cas:sha256-1111111111111111111111111111111111111111111111111111111111111111"},
+        {"path": "/f", "kind": "file", "size": 1, "pageRoot": "cas:sha256-2222222222222222222222222222222222222222222222222222222222222222"},
+        {"path": "/g", "kind": "file", "size": 1, "pageRoot": "cas:sha256-3333333333333333333333333333333333333333333333333333333333333333"},
+        {"path": "/h", "kind": "dir"},
+        {"path": "/m", "kind": "file", "size": 1, "pageRoot": "cas:sha256-4444444444444444444444444444444444444444444444444444444444444444"}
+      ],
+      "ops": [
+        ["unlink", "/mnt/f"],
+        ["mkdir", "/mnt/f"],
+        ["write", "/mnt/f/n", "X"],
+        ["rmdir", "/mnt/d"],
+        ["unlink", "/mnt/d/x"],
+        ["rmdir", "/mnt/d"],
+        ["write", "/mnt/d", "Y"],
+        ["unlink", "/mnt/g"],
+        ["write", "/mnt/g", "Z"],
+        ["rmdir", "/mnt/h"],
+        ["mkdir", "/mnt/h"],
+        ["rename", "/mnt/m", "/mnt/h/m"],
+        ["unlink", "/mnt/f/n"],
+        ["rmdir", "/mnt/f"],
+        ["write", "/mnt/f", "W"]
+      ],
+      "expect": {
+        "results": [
+          0,
+          0,
+          0,
+          55,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "commands": [
+          {
+            "command": "delete",
+            "arguments": {
+              "path": "/d/x"
+            }
+          },
+          {
+            "command": "delete",
+            "arguments": {
+              "path": "/d"
+            }
+          },
+          {
+            "command": "delete",
+            "arguments": {
+              "path": "/f"
+            }
+          },
+          {
+            "command": "mkdir",
+            "arguments": {
+              "path": "/f",
+              "mode": 493
+            }
+          },
+          {
+            "command": "mkdir",
+            "arguments": {
+              "path": "/h",
+              "mode": 493
+            }
+          },
+          {
+            "command": "writeFile",
+            "arguments": {
+              "path": "/d",
+              "base64": "WQ==",
+              "mode": 420
+            }
+          },
+          {
+            "command": "writeFile",
+            "arguments": {
+              "path": "/f/n",
+              "base64": "WA==",
+              "mode": 420
+            }
+          },
+          {
+            "command": "writeFile",
+            "arguments": {
+              "path": "/g",
+              "base64": "Wg==",
+              "mode": 420
+            }
+          },
+          {
+            "command": "move",
+            "arguments": {
+              "from": "/m",
+              "to": "/h/m"
+            }
+          },
+          {
+            "command": "delete",
+            "arguments": {
+              "path": "/f/n"
+            }
+          },
+          {
+            "command": "delete",
+            "arguments": {
+              "path": "/f"
+            }
+          },
+          {
+            "command": "writeFile",
+            "arguments": {
+              "path": "/f",
+              "base64": "Vw==",
+              "mode": 420
+            }
+          }
+        ],
+        "reads": {
+          "entries": {
+            "/": "f96bbc347de6a9cdb17e0cb7098993c3cb1fe00f21d5f3ee191951c59dff3da8",
+            "/d": "f96bbc347de6a9cdb17e0cb7098993c3cb1fe00f21d5f3ee191951c59dff3da8",
+            "/d/x": "ab8f421eb5f2aef1002969f5d91c5aa05ec12a069e739a44ad9ee976b870e90b",
+            "/f": "37fbc5054f86dfe19d6185754ef45332868232782eb3e8b1226faff31dd84c94",
+            "/f/n": null,
+            "/g": "be67fa78a7d40ae14582a63c9c9b30ae6f22ac5dde3b0537659be1d79fed441b",
+            "/h": "f96bbc347de6a9cdb17e0cb7098993c3cb1fe00f21d5f3ee191951c59dff3da8",
+            "/h/m": null,
+            "/m": "c4c0956dba385ddcce51adb8484532d2903874a2b0db5c2240e468b5adf38f9c"
+          },
+          "dirs": {
+            "/d": "cd65ea2c2ad99e94a85b1b6df72efef9cb2ed0ae933a60c32ce16317f7d7d6aa",
+            "/f": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "/h": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+          }
+        },
+        "witness": {
+          "entries": {
+            "/": {
+              "kind": "dir"
+            },
+            "/d": {
+              "kind": "dir"
+            },
+            "/d/x": {
+              "kind": "file",
+              "size": 1,
+              "pageRoot": "cas:sha256-1111111111111111111111111111111111111111111111111111111111111111"
+            },
+            "/f": {
+              "kind": "file",
+              "size": 1,
+              "pageRoot": "cas:sha256-2222222222222222222222222222222222222222222222222222222222222222"
+            },
+            "/f/n": null,
+            "/g": {
+              "kind": "file",
+              "size": 1,
+              "pageRoot": "cas:sha256-3333333333333333333333333333333333333333333333333333333333333333"
+            },
+            "/h": {
+              "kind": "dir"
+            },
+            "/h/m": null,
+            "/m": {
+              "kind": "file",
+              "size": 1,
+              "pageRoot": "cas:sha256-4444444444444444444444444444444444444444444444444444444444444444"
+            }
+          },
+          "dirs": {
+            "/d": [
+              "x"
+            ],
+            "/f": [],
+            "/h": []
+          }
+        }
+      }
     }
   ]
 }

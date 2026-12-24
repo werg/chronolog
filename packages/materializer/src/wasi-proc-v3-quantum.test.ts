@@ -261,6 +261,26 @@ it('returns stat and dirent metadata, stages mkdir and unlink, and hides deleted
   expect(await validateWasiProcV3Reads(cas, 'public', { drive: drive('B') }, result.reads as unknown as JsonValue)).toBe(false)
 })
 
+it('deletes a directory before it writes a file of its name, and a file before it makes a directory', async () => {
+  const unlink = check('(call $unlink (i32.const 3) (i32.const 64) (i32.const 11))')
+  // /mnt/note was a directory, and is now a file
+  const file = await fixture(`${unlink} ${check('(call $rmdir (i32.const 3) (i32.const 112) (i32.const 9))')}
+    ${write.replace(open(64, 11, 9), open(112, 9, 9))} ${check(`(call $close ${fd})`)} ${wait}`)
+  expect((await file.run(file.drive('A'), { vfsAllow: ['/mnt/note'] })).output).toMatchObject({ status: 'suspended', commands: [
+    { command: 'delete', arguments: { path: '/note/a' } },
+    { command: 'delete', arguments: { path: '/note' } },
+    { command: 'writeFile', arguments: { path: '/note', base64: 'WA==' } },
+  ] })
+  const directory = await fixture(`${unlink} ${check('(call $mkdir (i32.const 3) (i32.const 64) (i32.const 11))')} ${wait}`)
+  expect((await directory.run(directory.drive('A'), { vfsAllow: ['/mnt/note'] })).output).toMatchObject({ status: 'suspended', commands: [
+    { command: 'delete', arguments: { path: '/note/a' } }, { command: 'mkdir', arguments: { path: '/note/a' } },
+  ] })
+  // A file is written over a file: nothing is deleted
+  const again = await fixture(`${unlink} ${write} ${check(`(call $close ${fd})`)} ${wait}`)
+  const output = (await again.run(again.drive('A'), { vfsAllow: ['/mnt/note'] })).output as { commands: { command: string }[] }
+  expect(output.commands.map(c => c.command)).toEqual(['writeFile'])
+})
+
 it('moves a committed drive file by reference, and removes a directory only once it is empty', async () => {
   const rename = (from: number, to: number) => `(call $rename (i32.const 3) (i32.const ${from}) (i32.const 11) (i32.const 3) (i32.const ${to}) (i32.const 11))`
   const rmdir = '(call $rmdir (i32.const 3) (i32.const 112) (i32.const 9))'

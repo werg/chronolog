@@ -168,3 +168,23 @@ it('a query of 100,000 characters is recorded, for its own context', async () =>
     (drop (call $query (i32.const 160) (i32.const 4) (i32.const 4096) (i32.const 100000) (i32.const 110000) (i32.const 64)))`, QUERY), undefined, true)
   expect(await d.table(fn)({}, { topics: { meta: 1 }, imports: {} })).toMatchObject({ outcome: 0, known: { reads: { pure: false } } })
 })
+
+const REMOVE = `(import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_remove_directory" (func $rmdir (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))`
+const at = (call: string, length: number): string => must(`(call ${call} (i32.const 3) (i32.const 2048) (i32.const ${length}))`)
+
+it('a run that removes a tree of two thousand files is recorded, as one command', async () => {
+  const d = await device()
+  const drive = async (n: number) => d.drive({ '/a': null, '/a/b': null, '/a/b/c': null, ...files(n), '/a/kept': utf8('k') })
+  const commands = async (n: number, then = '') => {
+    const table = d.table(await d.describeProgram(program(`${times(n, at('$unlink', 14))} ${at('$rmdir', 10)} ${then}`, REMOVE)))
+    const { known } = await table(await drive(n))
+    return (known.output as { commands?: { command: string; arguments: JsonValue }[]; rejected?: string })
+  }
+  expect((await commands(2000)).commands).toEqual([{ command: 'delete', arguments: { path: '/a/b/c' } }])
+  // While they have room, each is named
+  expect((await commands(3)).commands!.map(c => (c.arguments as { path: string }).path)).toEqual(['/a/b/c/aaa', '/a/b/c/baa', '/a/b/c/caa', '/a/b/c'])
+  // And made anew
+  expect((await commands(2000, at('$mkdir', 10))).commands).toEqual([{ command: 'delete', arguments: { path: '/a/b/c' } }, { command: 'mkdir', arguments: { path: '/a/b/c', mode: 0o755 } }])
+})

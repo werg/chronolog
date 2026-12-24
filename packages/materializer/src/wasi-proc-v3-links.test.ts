@@ -157,3 +157,23 @@ it('reads a command\'s program in /bin and /usr/bin, and finds none where there 
   expect((await run([['cat', 'bin/tool'], ['cat', 'usr/bin/tool'], ['cat', 'bin/none']], { cas, over: { packages: { tool: tool.ref } } })).stdout)
     .toBe('00 its bytes 00 its bytes 44  ')
 })
+
+it('deletes first what is replaced by something of another kind, which the drive writes over nothing else', async () => {
+  const entries: Entry[] = [
+    { path: '/', kind: 'dir' }, { path: '/f', kind: 'file', text: 'old' },
+    { path: '/d', kind: 'dir' }, { path: '/d/x', kind: 'file', text: 'x' },
+    { path: '/l', kind: 'symlink', target: 'f' },
+  ]
+  const did = async (...steps: Step[]) => (await run(steps, { entries, posix: false })).commands!.map(c => `${c.command} ${(c.arguments as { path: string }).path}`)
+  const gone: Step[] = [['unlink', 'mnt/d/x'], ['rmdir', 'mnt/d']]
+  expect(await did(['unlink', 'mnt/f'], ['mkdir', 'mnt/f'], ['make', 'mnt/f/n'])).toEqual(['delete /f', 'mkdir /f', 'writeFile /f/n'])
+  expect(await did(...gone, ['make', 'mnt/d'])).toEqual(['delete /d/x', 'delete /d', 'writeFile /d'])
+  expect(await did(['unlink', 'mnt/l'], ['mkdir', 'mnt/l'])).toEqual(['delete /l', 'mkdir /l'])
+  expect(await did(['unlink', 'mnt/l'], ['make', 'mnt/l'])).toEqual(['delete /l', 'writeFile /l'])
+  // What stood there first counts, whatever was there between
+  expect(await did(['unlink', 'mnt/f'], ['mkdir', 'mnt/f'], ['rmdir', 'mnt/f'], ['make', 'mnt/f'])).toEqual(['writeFile /f'])
+  expect(await did(...gone, ['make', 'mnt/d'], ['unlink', 'mnt/d'], ['mkdir', 'mnt/d'])).toEqual(['delete /d/x', 'mkdir /d'])
+  // Of the same kind it is written over, and what the run made itself leaves nothing to delete
+  expect(await did(['unlink', 'mnt/f'], ['make', 'mnt/f'])).toEqual(['writeFile /f'])
+  expect(await did(['mkdir', 'mnt/n'], ['rmdir', 'mnt/n'], ['make', 'mnt/n'])).toEqual(['writeFile /n'])
+})

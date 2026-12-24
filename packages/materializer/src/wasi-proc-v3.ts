@@ -32,7 +32,7 @@ import { HostFaultError, MissingContentNodesError, MissingDependencyError, Pendi
 import type { FetchMissing } from './derivation-job.js'
 import { loadedReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -1228,8 +1228,8 @@ export class DemandVfs {
    * file it read stays older than the change, for `make` in a later run.
    */
   readonly #times = new UndoMap<bigint>(this.#journal)
-  /** The current phase's deletes: those of `mntDeleted` the phase made. */
-  readonly #phaseDeleted = new UndoSet(this.#journal)
+  /** What the current phase deleted and no other of its kind replaced, by the kind that stood there first: a file is written over a file, but not over a directory or a link. */
+  readonly #phaseDeleted = new UndoMap<OverlayNode['kind']>(this.#journal)
   readonly #sealed: DriveCommand[] = []
   readonly #sealedBlobs: StagedContent[] = []
   /** The same phases with every file by reference. */
@@ -1391,7 +1391,7 @@ export class DemandVfs {
       visit.bytes(NODE_BYTES + 2 * (path.length + (node.target?.length ?? 0)))
       node.file?.walk(visit)
     }
-    for (const paths of [this.mntDeleted, this.#read, this.#phaseDeleted, this.#sealedPresent, this.#sealedGone, this.#times.keys(), this.readEntries.keys(), this.readDirs.keys()]) {
+    for (const paths of [this.mntDeleted, this.#read, this.#phaseDeleted.keys(), this.#sealedPresent, this.#sealedGone, this.#times.keys(), this.readEntries.keys(), this.readDirs.keys()]) {
       for (const path of paths) visit.bytes(ENTRY_BYTES + 2 * path.length)
     }
     for (const blobs of [this.#sealedBlobs, this.#sealedByReferenceBlobs]) for (const blob of blobs) walkStaged(blob, visit)
@@ -1570,7 +1570,7 @@ export class DemandVfs {
     map.set(s.sub, { kind: 'file', ino: cur?.ino ?? this.#nextIno++, mode: unset ? mode : cur?.mode ?? mode, ...(unset ? { unset } : {}), file, updatedAtMs: this.#timeMs, ...this.#touched(s.ns, s.sub), ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
     if (s.ns === 'mnt') {
       this.mntDeleted.delete(s.sub)
-      this.#phaseDeleted.delete(s.sub)
+      if (this.#phaseDeleted.get(s.sub) === 'file') this.#phaseDeleted.delete(s.sub)
     }
     return ERRNO_SUCCESS
   }
@@ -1593,7 +1593,7 @@ export class DemandVfs {
     map.set(s.sub, { kind: 'dir', ino: this.#nextIno++, mode, updatedAtMs: this.#timeMs, ...this.#touched(s.ns, s.sub), ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
     if (s.ns === 'mnt') {
       this.mntDeleted.delete(s.sub)
-      this.#phaseDeleted.delete(s.sub)
+      if (this.#phaseDeleted.get(s.sub) === 'dir') this.#phaseDeleted.delete(s.sub)
     }
     return ERRNO_SUCCESS
   }
@@ -1658,7 +1658,7 @@ export class DemandVfs {
     } else {
       this.mntOverlay.delete(s.sub)
       this.mntDeleted.add(s.sub)
-      this.#phaseDeleted.add(s.sub)
+      if (!this.#phaseDeleted.has(s.sub)) this.#phaseDeleted.set(s.sub, cur.kind as OverlayNode['kind'])
       this.#times.delete(s.sub)
     }
     return ERRNO_SUCCESS
@@ -1760,10 +1760,10 @@ export class DemandVfs {
   /** The commands for what the run did on the drive in its current phase; `blobs` receives the files recorded by reference. */
   #phaseCommands(blobs: StagedContent[], byReference = false): DriveCommand[] {
     const cmds: DriveCommand[] = []
-    for (const p of [...this.#phaseDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
-      // What replaces it is written over it; a link is not written over a directory
-      const written = this.mntOverlay.get(p)
-      if (written !== undefined && written.kind !== 'symlink') continue
+    const deleted = new Set(this.#phaseDeleted.keys())
+    // Of a directory made anew each file it had is named, or in the fewest commands the directory
+    if (byReference) for (const [p, n] of this.mntOverlay) if (n.phase === this.#phase && n.kind === 'dir') deleted.add(p)
+    for (const p of [...deleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
       // Whether the run deletes a path depends on the drive: a committed lookup is recorded.
       if (!this.#atPhaseStart(p)) continue
       cmds.push({ command: 'delete', arguments: { path: p } })
@@ -1782,14 +1782,14 @@ export class DemandVfs {
     // A writeTree makes the directories above its files: a mkdir of one of them, of its mode, is not staged.
     const made = driveTreeDirs(trees)
     const kept = cmds.filter(c => c.command !== 'mkdir' || c.arguments.mode !== 0o755 || !made.has(c.arguments.path as string))
-    return [...kept, ...driveTreeCommands(trees, blobs), ...writes]
+    return [...(byReference ? outermostDeletes(kept) : kept), ...driveTreeCommands(trees, blobs), ...writes]
   }
 
   /** Stage the phase's commands, and begin the next phase on the drive they leave. */
   #seal(): void {
     pushAll(this.#sealedByReference, this.#phaseCommands(this.#sealedByReferenceBlobs, true))
     pushAll(this.#sealed, this.#phaseCommands(this.#sealedBlobs))
-    for (const p of this.#phaseDeleted) {
+    for (const p of this.#phaseDeleted.keys()) {
       this.#sealedGone.add(p)
       this.#sealedPresent.delete(p)
     }

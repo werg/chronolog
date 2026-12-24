@@ -319,7 +319,8 @@ pub struct Vfs {
     moves: Vec<(String, String)>,
     phase: i64,
     /// The current phase's deletes: those of `mnt_deleted` the phase made.
-    phase_deleted: BTreeSet<String>,
+    /// What the phase deleted and no other of its kind replaced, by the kind that stood there first.
+    phase_deleted: BTreeMap<String, NodeKind>,
     sealed: Vec<Json>,
     sealed_present: BTreeSet<String>,
     sealed_gone: BTreeSet<String>,
@@ -361,7 +362,7 @@ impl Vfs {
             next_ino: 1_000_000,
             moves: Vec::new(),
             phase: 0,
-            phase_deleted: BTreeSet::new(),
+            phase_deleted: BTreeMap::new(),
             sealed: Vec::new(),
             sealed_present: BTreeSet::new(),
             sealed_gone: BTreeSet::new(),
@@ -720,7 +721,9 @@ impl Vfs {
             self.tmp_nodes.insert(sub, node);
         } else {
             self.mnt_deleted.remove(&sub);
-            self.phase_deleted.remove(&sub);
+            if self.phase_deleted.get(&sub) == Some(&NodeKind::File) {
+                self.phase_deleted.remove(&sub);
+            }
             self.mnt_overlay.insert(sub, node);
         }
         Ok(ERRNO_SUCCESS)
@@ -751,7 +754,9 @@ impl Vfs {
             self.tmp_nodes.insert(sub, node);
         } else {
             self.mnt_deleted.remove(&sub);
-            self.phase_deleted.remove(&sub);
+            if self.phase_deleted.get(&sub) == Some(&NodeKind::Dir) {
+                self.phase_deleted.remove(&sub);
+            }
             self.mnt_overlay.insert(sub, node);
         }
         Ok(ERRNO_SUCCESS)
@@ -784,7 +789,7 @@ impl Vfs {
         } else {
             self.mnt_overlay.remove(&sub);
             self.mnt_deleted.insert(sub.clone());
-            self.phase_deleted.insert(sub);
+            self.phase_deleted.entry(sub).or_insert(cur.kind);
         }
         Ok(ERRNO_SUCCESS)
     }
@@ -841,7 +846,7 @@ impl Vfs {
             move_keys(&mut self.tmp_nodes, &from, &to);
             return Ok(ERRNO_SUCCESS);
         }
-        let phase_owns = from_ns == Ns::Mnt && (self.mnt_overlay.get(&from).is_some_and(|n| n.phase == Some(self.phase)) || self.phase_deleted.contains(&from));
+        let phase_owns = from_ns == Ns::Mnt && (self.mnt_overlay.get(&from).is_some_and(|n| n.phase == Some(self.phase)) || self.phase_deleted.contains_key(&from));
         if from_ns == Ns::Mnt && (st.kind == NodeKind::Dir || (self.drive.mounted && !phase_owns && self.at_phase_start(&from)?)) {
             self.seal()?;
             let mut args = alloc::vec![(String::from("from"), Json::Str(from.clone())), (String::from("to"), Json::Str(to.clone()))];
@@ -882,12 +887,9 @@ impl Vfs {
             ])
         };
         let len16 = |s: &str| s.encode_utf16().count();
-        let mut deleted: Vec<String> = self.phase_deleted.iter().cloned().collect();
+        let mut deleted: Vec<String> = self.phase_deleted.keys().cloned().collect();
         deleted.sort_by(|a, b| len16(b).cmp(&len16(a)).then_with(|| if js_cmp(a, b) == core::cmp::Ordering::Less { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }));
         for p in deleted {
-            if self.mnt_overlay.contains_key(&p) {
-                continue;
-            }
             if !self.at_phase_start(&p)? {
                 continue;
             }
@@ -923,7 +925,7 @@ impl Vfs {
     fn seal(&mut self) -> Result<(), Stop> {
         let cmds = self.phase_commands()?;
         self.sealed.extend(cmds);
-        for p in core::mem::take(&mut self.phase_deleted) {
+        for (p, _) in core::mem::take(&mut self.phase_deleted) {
             self.sealed_present.remove(&p);
             self.sealed_gone.insert(p);
         }

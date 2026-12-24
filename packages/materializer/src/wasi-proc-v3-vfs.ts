@@ -174,6 +174,20 @@ export function readContentList(cas: ContentAddressedStore, ref: string, partiti
   })
 }
 
+/**
+ * `commands` of one phase without the `delete`s below another: a directory's takes all that is in it.
+ * A run that removes a tree names each file it removed while its output has room for them.
+ */
+export function outermostDeletes(commands: readonly DriveCommand[]): DriveCommand[] {
+  const gone = new Set<string>()
+  for (const { command, arguments: { path } } of commands) if (command === 'delete') gone.add(path as string)
+  const below = (path: string): boolean => {
+    for (let at = path.lastIndexOf('/'); at > 0; at = path.lastIndexOf('/', at - 1)) if (gone.has(path.slice(0, at))) return true
+    return false
+  }
+  return commands.filter(c => c.command !== 'delete' || !below(c.arguments.path as string))
+}
+
 /** The directories a `writeTree` of `trees` makes: every directory above one of their files. */
 export function driveTreeDirs(trees: readonly DriveTree[]): Set<string> {
   const made = new Set<string>()
