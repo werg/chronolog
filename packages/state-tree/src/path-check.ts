@@ -175,6 +175,9 @@ export function walkSteps(from: LogSigners, steps: readonly ShownStep[], keyOf: 
   return signers
 }
 
+/** Who signs the roots of `domain`: a list of its own where the log has one. */
+export const rootsList = (lists: { has(purpose: string): boolean }, domain: string): string => lists.has(`roots:${domain}`) ? `roots:${domain}` : 'roots'
+
 /** What enough of a log's signers signed of a domain. */
 export interface RootAnswer extends Omit<PathAnswer, 'answer' | 'signers'> {
   /** The root of its state (docs/STATE_TREE.md §2). */
@@ -185,7 +188,7 @@ export interface RootAnswer extends Omit<PathAnswer, 'answer' | 'signers'> {
 
 /** The root that `votes` stand for, by who signs for the log now. `seenMs`: how new one was that was seen before. Throws if they aren't enough, or one is wrong. */
 export function checkRoot({ log, signers: { step }, lists }: LogSigners, domain: string, votes: readonly ShownEntry[], keyOf: KeyOf, seenMs = Number.NEGATIVE_INFINITY): RootAnswer {
-  const list = lists.get('roots')
+  const list = lists.get(rootsList(lists, domain))
   if (list === undefined) throw new PathError('PATH_TOO_FEW', 'nobody signs roots here')
   const no = (reason: string) => new PathError('PATH_VOTE', reason)
   const keys: Record<string, number> = {}
@@ -212,7 +215,7 @@ export function checkRoot({ log, signers: { step }, lists }: LogSigners, domain:
   const picture = [...pictures].find(([, by]) => by >= list.need)?.[0]
   return {
     root: agreed.root, picture: picture === undefined ? null : hexToBytes(picture),
-    signedBy: { keys, weight, need: list.need, all: sum(Object.values(list.signers).map(s => s.weight)) },
+    signedBy: { keys, weight, need: list.need, all: list.total },
     asOf: { throughMs: agreed.through, authorityMs: agreed.authority },
     step: { number: step.number, hash: step.hash },
   }

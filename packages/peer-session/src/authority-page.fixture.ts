@@ -60,12 +60,25 @@ export function page(overrides?: Partial<AuthorityGenesis>) {
   }
   const state = (r = regs) => authorityStateOf(genesis, r)
   const seat = (who: string) => regs.seats.get(who)
-  return { genesis, owner, issuer, submit, ok, join, history, state, seat, regs: () => regs, now: () => now }
+  /** Another course of the same page: from here, or with other registers. */
+  const fork = (other = regs) => {
+    let [mine, time] = [other, now]
+    const facts = [...history]
+    return {
+      genesis, history: facts, regs: () => mine, now: () => time,
+      submit: (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
+        const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: time += MIN, assertions }).said, res = applyAuthorityEntry(genesis, mine, evaluationOf(genesis, mine), entry, time)
+        if (res.ok) { mine = res.registers; facts.push({ entry, timeMs: time }) }
+        return res
+      },
+    }
+  }
+  return { genesis, owner, issuer, submit, ok, join, history, state, seat, fork, regs: () => regs, now: () => now }
 }
 export type Page = ReturnType<typeof page>
 
 /** Replaying the facts, by the engine that is kept from one to the next, gives the same registers. */
-export function expectReplay(p: Page): void {
+export function expectReplay(p: Pick<Page, 'genesis' | 'history' | 'regs'>): void {
   const replayed = replayAuthority(p.genesis, p.history)
   expect(replayed.rejected).toBe(0)
   expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(p.regs().toRecord()))

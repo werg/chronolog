@@ -4,7 +4,7 @@
  */
 import { bytesToHex, compareBytes, type StepName } from '@chronolog/canonical'
 import { decodeEntry, readVoteRoot, showParts } from '@chronolog/kernel'
-import { type LogSigners, type ShownEntry, type ShownStep, walkSteps } from '@chronolog/state-tree/path-check'
+import { type LogSigners, rootsList, type ShownEntry, type ShownStep, walkSteps } from '@chronolog/state-tree/path-check'
 import type { OpenedEntry } from './entry-log.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { LogCheckpoint, OfferedCheckpoint, StoredLogEntry } from './log-session-types.js'
@@ -23,10 +23,13 @@ export interface WrongRoot {
 }
 
 /** The vote with its root and nothing else. */
-export function showRoot({ entry, sealing }: Pick<OpenedEntry, 'entry' | 'sealing'>): ShownEntry {
+export const showRoot = (vote: Pick<OpenedEntry, 'entry' | 'sealing'>): ShownEntry => showEntry(vote, ['under', 'root'])
+
+/** An entry with these of its parts, for somebody who gets no others. */
+export function showEntry({ entry, sealing }: Pick<OpenedEntry, 'entry' | 'sealing'>, names: readonly string[]): ShownEntry {
   const { head, seed, parts, seal: { signatures, together } } = decodeEntry(entry)
   return {
-    head, parts: showParts(seed, parts, ['under', 'root'].map(name => parts.findIndex(p => p[0] === name))),
+    head, parts: showParts(seed, parts, names.map(name => parts.findIndex(p => p[0] === name))),
     seal: { signatures: [signatures[0]!], ...(together === undefined ? {} : { together }) }, ...(sealing === null ? {} : { sealing }),
   }
 }
@@ -62,4 +65,4 @@ export const signersOf = (log: string, { signers, signerLists, signersBefore }: 
 /** Of two, the one after more steps. Both go back to the log's genesis. */
 export const laterSigners = (a: LogSigners, b: LogSigners): LogSigners => (b.signers.step.number > a.signers.step.number ? b : a)
 
-export { type LogSigners, type ShownEntry, type ShownStep, walkSteps }
+export { type LogSigners, rootsList, type ShownEntry, type ShownStep, walkSteps }

@@ -418,6 +418,8 @@ export interface ReducerInvocationInput {
     readonly operationId: string
     readonly visibility?: 'public' | 'encrypted'
     readonly updates?: readonly { readonly topic: string; readonly input: JsonValue }[]
+    /** What the write shows of other logs, checked. */
+    readonly shown?: readonly JsonValue[]
   }
   /** Visible topic states; read lazily by `ctx.topic()` / `ctx.query()` through host calls. */
   readonly topics: Readonly<Record<string, JsonValue>>

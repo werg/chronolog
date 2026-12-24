@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes, KEY_SCHEME, principalIdSync, principalOf } from '@chronolog/canonical'
-import { readVote, voteParts, type LogEntry, type Vote } from '@chronolog/kernel'
+import { readVote, voteParts, wholeKeys, type LogEntry, type Vote } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, signHostRequest, type SignedHostRequest } from './datalog-authority.js'
 import { votesDomain } from './entry-log.js'
 import { signVote } from './own-votes.js'
@@ -22,7 +22,7 @@ export const votesOf = (session: LogSession, domain: string, which: (vote: LogEn
   session.peerVotes(domain, session.votesOn(domain).filter(which).map(v => v.copy))
 /** `to` gets what `from` holds of the votes on these domains. */
 export async function giveVotes(from: LogSession, to: LogSession, domains: readonly string[] = [AUTHORITY_DOMAIN]): Promise<void> {
-  for (const domain of domains) await to.ingestPeerVotes(domain, votesOf(from, domain))
+  for (const domain of domains) await to.ingestPeerVotes(domain, votesOf(from, domain), { keys: wholeKeys(from.votesOn(domain).map(v => v.head.by), from.keyOf) })
 }
 /** The votes for a certificate of `domain`. */
 export const votesFor = async (session: LogSession, domain: string) =>

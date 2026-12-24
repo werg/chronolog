@@ -7,7 +7,7 @@ import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
 import { entrySalt, entryUse, isDigest, partsTree, shownPartRoot, type EntryPart, type ShownPart } from './entry.js'
 
 /** The parts every genesis has, in this order, with `null` where a log has none. One `domain/<name>` for each domain follows. */
-export const GENESIS_PARTS = ['creator', 'account', 'created', 'rules', 'roles', 'grants', 'signers', 'finality', 'signals', 'issuers', 'skew', 'rate', 'origin', 'domains'] as const
+export const GENESIS_PARTS = ['creator', 'account', 'created', 'rules', 'roles', 'grants', 'signers', 'start', 'finality', 'signals', 'issuers', 'skew', 'rate', 'origin', 'domains'] as const
 /** With the fixed parts this leaves a way of 10 digests, as in an entry. */
 export const MAX_GENESIS_DOMAINS = 1000
 
