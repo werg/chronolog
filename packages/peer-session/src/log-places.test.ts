@@ -3,10 +3,9 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { admitAs, AUTHORITY_DOMAIN } from './datalog-authority.js'
-import { saidBy } from './checkpoint-state-fixture.js'
+import { handedOver, saidBy } from './checkpoint-state-fixture.js'
 import { give } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy, settlementPolicyProblem } from './log-anchors.js'
-import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { LogService } from './log-service.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogSession } from './log-session.js'
@@ -167,7 +166,7 @@ describe('domains that settle each topic by itself', () => {
     await give(fourth, AUTHORITY_DOMAIN, entries)
     fourth.keys.add(owner.publicKey)
     await giveVotes(here[0]!, fourth)
-    expect(await fourth.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['notes'], refused: [] })
+    expect(await fourth.installCheckpoints([handedOver(fourth, checkpoint, bundle)])).toEqual({ installed: ['notes'], refused: [] })
     const all = [...here, fourth]
     await gossip(all)
     await pay(here[2]!, 'e', all)

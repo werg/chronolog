@@ -61,6 +61,7 @@ import { encodeLogWire } from './log-wire.js'
 import { contentFrom, contentInStore, type ContentHost } from './content-host.js'
 import { isLogHost, type LogHost } from './log-hosts.js'
 import { NegentropyIndex } from './negentropy-index.js'
+import { NAMED_PARTS } from './log-session-checkpoint-format.js'
 import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, CopyCompared, CopiesCompared, CopyMessages, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable, AuthorityRefusal, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
@@ -1649,21 +1650,20 @@ export class LogService {
       forgot = true
     }
     if (!forgot) return
+    const current = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
+    if (current !== null) {
+      // The states of the earlier ones, and the pictures, may show what these entries said. Whoever starts from the current one does without its picture
+      const { picture, ...rest } = current
+      if (picture !== undefined) this.#put(EntryKeys.checkpoint(logId, domain), rest)
+      await this.#nameContent(logId, contentNamer.checkpoint(domain, current.throughMs), rest.bundle?.roots ?? [])
+      this.#put(EntryKeys.outdatedCheckpoint(logId, domain), 1)
+      await this.#dropCheckpoints(logId, domain, current.throughMs)
+    }
     if (options.withdrawn === true && roots.size > 0) {
       const marks = await this.#getMany<ContentMark>([...roots].map(root => LogStoreKeys.content(logId, root))), namer = contentNamer.state(domain)
       const state = marks.some(mark => mark !== null && mark[1] > 0) ? await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, namer)) : null
       if (state !== null) await this.#nameContent(logId, namer, await this.#stateWithout(state, new Map([...roots].map((root, i) => [root, marks[i]?.[1] ?? 0]))))
     }
-    const current = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
-    if (current === null) return
-    if (current.picture !== undefined) {
-      // It may show what these entries said, and whoever starts from the checkpoint does without
-      const { picture: _, ...rest } = current
-      this.#put(EntryKeys.checkpoint(logId, domain), rest)
-      await this.#nameContent(logId, contentNamer.checkpoint(domain, current.throughMs), rest.bundle?.roots ?? [])
-    }
-    this.#put(EntryKeys.outdatedCheckpoint(logId, domain), 1)
-    await this.#dropCheckpoints(logId, domain, current.throughMs)
   }
 
   /**
@@ -2227,14 +2227,17 @@ export class LogService {
             const key = await this.#getCommitted<string>(LogStoreKeys.fact(logId, votesDomain(domain), copy))
             return key && this.#getCommitted<StoredLogEntry>(key)
           }))
-          return { domain, best, known, page, voted: { ...voted, entries: [...before.flatMap(vote => vote || []), ...voted.entries] } }
+          return { domain, best, known, back: own !== undefined, page, voted: { ...voted, entries: [...before.flatMap(vote => vote || []), ...voted.entries] } }
         })),
         principalHex ? this.#lockboxesForCommitted(log, principalHex) : Promise.resolve([]),
       )
       const offered = domainResults.flatMap(({ best, known }) => known === undefined && best !== null ? [best] : [])
       const roots = [...(request.pictures === true ? offered.flatMap(({ picture }) => picture === undefined ? [] : [contentRootOf(picture)]) : []), ...offered.flatMap(({ bundle }) => bundle?.roots ?? [])]
+      // Who comes back has the programs from when it was here
+      const has = new Set(Array.isArray(request.has) ? request.has : []), parts = domainResults.flatMap(({ best, known, back }) => (known === undefined && best?.bundle !== undefined ? [...best.bundle.first ?? [], ...back ? [] : best.bundle.programs ?? []] : [])).filter(hash => !has.has(hash))
       // Without it the device asks for the same, one round later
-      const content = roots.length === 0 ? [] : (await this.getContent(logId, roots, { encodings: ['deflate-raw'], closure: true }).catch(() => ({ nodes: [] }))).nodes
+      const give = async (hashes: readonly string[], closure: boolean) => (hashes.length === 0 ? [] : (await this.#contentOf(logId, hashes, { encodings: ['deflate-raw'], closure }).catch(() => ({ nodes: [] }))).nodes)
+      const content = (await Promise.all([give(roots, true), give([...new Set(parts)], false)])).flat()
       const signed: Record<string, readonly StoredLogEntry[]> = {}
       const told = new Map(domainResults.flatMap(({ domain, known, voted }) => (known === undefined ? [[domain, votesTogether(voted.entries)] as const] : []))), ofAuthority = told.get(AUTHORITY_DOMAIN)
       // A vote that one on the authority is signed for comes with that one, also where the authority starts later
@@ -2713,9 +2716,10 @@ export class LogService {
       const signers = signersOf(logId, log.authority), purpose = rootsList(signers.lists, domain), list = signers.lists.get(purpose)!, by = idOf(request.signer)
       if (!Object.hasOwn(list.signers, by) && !isLogHost(log.authority.hosts, by) && !capable(authorityGenesisOf(log.genesis), log.authority, asked.signerHex, 'anchor', domain === AUTHORITY_DOMAIN ? PAGE : `domain:${domain}`, this.#now())) throw new Error('CHECKPOINT_UNAUTHORIZED')
       if (bundle !== undefined) {
-        const roots: unknown = bundle.roots, refs: unknown = bundle.refs
+        const roots: unknown = bundle.roots, refs: unknown = bundle.refs, along: readonly unknown[] = [bundle.first ?? [], bundle.programs ?? []]
         if (!Array.isArray(roots) || !Array.isArray(refs) || roots.length === 0 || roots.length > 256 || refs.length !== roots.length
-          || roots.some(r => typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) || JSON.stringify(refs).length > 256 * 1024) {
+          || roots.some(r => typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) || JSON.stringify(refs).length > 256 * 1024
+          || !along.every(names => Array.isArray(names) && names.length <= NAMED_PARTS && names.every(name => typeof name === 'string' && /^[0-9a-f]{64}$/u.test(name)))) {
           throw new Error('CHECKPOINT_BUNDLE_INVALID')
         }
         for (const r of roots as string[]) {
@@ -2737,7 +2741,8 @@ export class LogService {
       }
       const cp: LogCheckpoint = { domain, throughMs, before, votes, ...(bundle ? { bundle } : {}), ...(picture ? { picture } : {}) }
       const key = EntryKeys.checkpoint(logId, domain), prev = await this.#get<LogCheckpoint>(key)
-      const names = [...bundle?.roots ?? [], ...(cp.picture === undefined ? [] : [contentRootOf(cp.picture)])]
+      // Its state stays too, for who reads the past from there; the programs do by the bindings that name them
+      const names = [...bundle?.roots ?? [], ...(cp.picture === undefined ? [] : [contentRootOf(cp.picture)]), ...(state === null ? [] : [state])]
       if (names.length > 0) await this.#nameContent(logId, contentNamer.checkpoint(domain, throughMs), names)
       if (this.#standing(log, prev) === null || throughMs >= prev!.throughMs) {
         this.#put(key, cp)
@@ -4166,6 +4171,14 @@ export class LogService {
    * does not hold is left out, never reported absent.
    */
   getContent(
+    logId: string | null,
+    hashes: readonly string[],
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },
+  ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
+    return this.#contentOf(logId, hashes, options)
+  }
+
+  #contentOf(
     logId: string | null,
     hashes: readonly string[],
     options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },

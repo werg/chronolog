@@ -7,7 +7,8 @@ import { authorityRoot } from './authority-roots.js'
 import { AuthorityRegisters, signHostRequest, type AuthorityRegistersRecord } from './datalog-authority.js'
 import { DomainTree, type StateKey, type StateNode } from './domain-tree.js'
 import { votesDomain } from './entry-log.js'
-import type { LogCheckpointBase, LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import { checkpointPartsOf, encodeCheckpointBundle, type LogCheckpointBase, type LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import type { LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { BootCheckpoint, LogCheckpoint } from './log-session-types.js'
 import { signVote } from './own-votes.js'
@@ -54,3 +55,10 @@ export function otherAuthority(bundle: LogCheckpointBundle, change: Partial<Auth
 /** Give `said` (`saidBy`) to the service, as the device of `key` would. */
 export const offerSaid = (host: Pick<LogServiceApi, 'publishCheckpoint' | 'address'>, base: LogCheckpointBase, said: LogCheckpoint, key: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, nowMs: number): Promise<BootCheckpoint | null> =>
   host.publishCheckpoint(base.logId, signHostRequest({ action: 'publish_checkpoint', to: host.address, logId: base.logId, body: { ...said, state: base.state?.hash ?? null }, issuedAtMs: nowMs, signer: key }))
+
+/** What `to` needs to start from `checkpoint` when somebody hands it over, who gives it what goes along as well. */
+export function handedOver(to: LogSession, checkpoint: LogCheckpoint, bundle: LogCheckpointBundle): { readonly checkpoint: LogCheckpoint; readonly bundle: Uint8Array } {
+  const nodes = new Map([...bundle.first, ...bundle.programs].map(encoded => [hashCasNode(encoded), encoded]))
+  to.attachBodyPeer({ fetchBody: () => Promise.resolve(null), fetchNodes: hashes => Promise.resolve(hashes.flatMap(hash => { const encoded = nodes.get(hash); return encoded === undefined ? [] : [{ hash, encoded }] })) })
+  return { checkpoint: { ...checkpoint, bundle: { roots: [], refs: [], ...checkpointPartsOf(bundle) } }, bundle: encodeCheckpointBundle(bundle) }
+}
