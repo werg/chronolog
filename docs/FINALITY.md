@@ -1001,7 +1001,8 @@ device: the state after the last final entry dated through `throughMs`, with eve
 - **A state it started from** on others' signatures is looked at once, in idle time (`checkpoints.checkAfterMs`, 10 s after opening): a
   session of its own reads the log from the genesis on, starts from no signed state and keeps nothing
   (`LogSession.checkBases`). If the state comes out as it was signed, it is from then on the device's own word. In a log with more
-  than `checkpoints.checkEntries` entries (5,000) the signatures stand until the device has the entries for another reason.
+  than `checkpoints.checkEntries` entries (5,000) the signatures stand until the device has the entries for another reason. The
+  session of this check only reads: it signs no vote, since a key's votes are one chain.
 - **If another state comes out, those who signed said what the log doesn't hold.** `status.wrongRoots` names the domain, the cut, the
   root and the signers. A device that had started there folds the log from the start and shows that.
 - **No verdict** where the service no longer has all of the entries, or this device lacks a key. Then the signatures are all there is.

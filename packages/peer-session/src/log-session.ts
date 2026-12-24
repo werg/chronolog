@@ -10486,7 +10486,9 @@ export class LogSession {
       if (rest.length === 0) return
       await alone.bootFromHost({ checkpoints: false })
       for (const [group, epochs] of this.#groupKeys) for (const key of epochs.values()) alone.setGroupKey(group, key)
-      await alone.syncWithHost()
+      // It only reads. This key's votes are one chain, and a second session that signed some would begin another
+      if (!await alone.#refreshAuthority()) return
+      for (const domain of alone.#domainSpecs.keys()) await alone.#pullDomain(domain).catch((err: unknown) => { if (!isReadRefused(err)) throw err })
       await alone.foldsHeld()
       let wrong = false
       for (const [domain, base] of rest) {
