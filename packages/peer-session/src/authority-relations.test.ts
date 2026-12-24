@@ -62,7 +62,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   redeem: [{ inviteId: hash('invite'), signatureHex: some(3309, 3) }],
   group_epoch: [{ group: 'team', epoch: hash('key'), pseudonyms: [] }, { group: 'team', epoch: hash('key'), pseudonyms: [], left: hash('gone') }, { group: 'team', epoch: hash('key'), pseudonyms: [], number: 3 }],
   group_pseudonyms: [{ group: 'team', epoch: hash('key'), pseudonyms: [hash('p')] }],
-  source: [{ name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'], at: [['seats'], ['audience']], stronger: 'stop' } }, { name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'] } }, { name: 'home', rule: null }],
+  source: [{ name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'], at: [['seats'], ['audience'], ['registers']], stronger: 'stop' } }, { name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'] } }, { name: 'home', rule: null }],
   seated: [{ source: 'home', audience: 'admins', people: [{ deviceHex: ann, seat: 7, cohort: 12, until: 29_000_000, slots: new Uint8Array(80).fill(4) }] }],
   bind: [{ topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null }],
   rebind: [

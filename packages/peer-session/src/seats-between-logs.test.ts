@@ -2,55 +2,14 @@
 import { fromSubject, PAGE } from '@chronolog/authority'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { sourceValue } from '@chronolog/state-tree/shown'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
-import { LogApplicationSession } from './log-application.js'
-import type { AuthorityAssertion } from './datalog-authority.js'
 import { LogEntrance } from './log-entrance.js'
-import { createLog, createLogIdentity, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { createLogIdentity, LogSession } from './log-session.js'
+import { both, closeAll, grant, log, says, service, SLACK, until } from './seats-between-logs.fixture.js'
 
-const SLACK = 200
-const open: LogApplicationSession[] = [], services: LogService[] = []
-afterEach(async () => { for (const app of open.splice(0)) await app.close(); services.length = 0 })
-
-const service = (now?: () => number) => { const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), ...(now === undefined ? {} : { now, autoVote: false }) }); services.push(host); return host }
-async function log(host: LogService, owner: LogPrincipalIdentity, now?: () => number) {
-  const genesis = await createLog(host, {
-    creator: owner, ...(now === undefined ? {} : { createdAtMs: now() }), finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex],
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
-  })
-  const device = async (identity: LogPrincipalIdentity) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, ...(now === undefined ? {} : { now }) })
-    open.push(app)
-    await app.sync()
-    return app
-  }
-  return { genesis, host, device, owner: await device(owner) }
-}
-const says = async (app: LogApplicationSession, ...assertions: AuthorityAssertion[]) => { expect(await app.session.submitAuthority(assertions)).toMatchObject({ ok: true }); await app.sync() }
-const goesBy = (home: string): AuthorityAssertion => {
-  const { name, ...rule } = sourceValue('home', { of: [home, 'authority'], at: [['seats'], ['audience']], need: null, who: null, sample: null, old: null, age: null, stronger: 'follow', from: null })
-  return { relation: 'source', name: name as string, rule }
-}
-const grant = (subject: string, role: string): AuthorityAssertion => ({ relation: 'grant', subject, role, target: PAGE })
-const until = (what: () => unknown, is: unknown, timeout = 20_000) => expect.poll(what, { timeout, interval: 50 }).toEqual(is)
-
-/** Somebody's Home with Ann and Ben as members, and a page that lets in whoever is a writer there. */
-async function both(there = service(), here = there) {
-  const owner = createLogIdentity(), [ann, ben] = [createLogIdentity(), createLogIdentity()]
-  const home = await log(there, owner), page = await log(here, owner)
-  for (const who of [ann, ben]) await says(home.owner, { relation: 'admit', principalHex: who.id }, grant(`pid:${who.id}`, 'writer'))
-  await says(page.owner, goesBy(home.genesis.logId), grant(fromSubject('home', 'writer'), 'writer'))
-  const joins = async (who: LogPrincipalIdentity) => {
-    const own = await home.device(who)
-    await until(async () => { await home.owner.sync(); await own.sync(); return (await own.session.seatFor('home', ['writer'])) !== null }, true)
-    const way = new LogEntrance({ host: here, logId: page.genesis.logId, identity: who })
-    return { own, came: await way.join({ seatOf: own.session, source: 'home', audiences: ['writer'] }, own.session.seatSecrets) }
-  }
-  const writes = async (app: LogApplicationSession) => { await app.sync(); return app.can('write') }
-  return { home, page, ann, ben, joins, writes }
-}
+afterEach(closeAll)
 
 it('with nobody else there somebody comes in by their seat, and is out within seconds once they lost it, by the service alone', async () => {
   const { home, page, ann, ben, joins, writes } = await both()
@@ -158,10 +117,7 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
 }, 60_000)
 
 it('the other log hears of a change within two seconds also where the voters have just voted, at the pace pages have', async () => {
-  const host = service(), owner = createLogIdentity(), ann = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(host.info().voterId), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
-  const home = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-  open.push(home)
+  const host = service(), ann = createLogIdentity(), { owner: home } = await log(host, createLogIdentity(), undefined, { finality: notaryPolicy(host.info().voterId) })
   await home.session.tellFollowed()
   await says(home, { relation: 'admit', principalHex: ann.id })
   const voted = vi.spyOn(home.session, 'voteRoot'), took: number[] = []

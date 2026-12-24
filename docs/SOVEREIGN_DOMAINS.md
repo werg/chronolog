@@ -616,7 +616,8 @@ interface DomainPrivacy {
   `atMs`, `authorityMs`, the roots of the programs and of the authority, how many facts it orders, their ids, the root of the
   application's state and its key's number if the policy asks for them, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
   holders of the key and a service only to readers it may serve, but the service itself sees it. A
-  checkpoint's bundle is sealed; its claim shows the domain, `throughMs` and state root.
+  checkpoint's header is sealed; its claim shows the domain, `throughMs`, the state root and the names of the
+  programs and of the first parts of the state. Bindings name the programs in the open anyway.
 - **Pseudonymous authors.** Voting rights, rate limits and admission checks that need the principal run
   over the pseudonym's registered epoch commitment.
 

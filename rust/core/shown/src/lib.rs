@@ -40,6 +40,7 @@ pub enum Refused {
     Path,
     Step,
     Few,
+    Early,
     Old,
     Ended,
     Root,
@@ -55,6 +56,7 @@ impl Refused {
             Refused::Path => "shown:path",
             Refused::Step => "shown:step",
             Refused::Few => "shown:few",
+            Refused::Early => "shown:early",
             Refused::Old => "shown:old",
             Refused::Ended => "shown:ended",
             Refused::Root => "shown:root",
@@ -172,7 +174,7 @@ pub fn take(
                 record.held(&root)?
             } else {
                 let word = word::read(&record.rule.of, &root, word, &keys, verify)?;
-                record.take(root, &word)?
+                record.take(root, &word, at)?
             };
             if record.ended.is_none() {
                 record.fits(paths(), at)?;

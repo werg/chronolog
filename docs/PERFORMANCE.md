@@ -795,16 +795,19 @@ Ported from the uncommitted 2026-12-12 work (`wip/main-checkout-2026-12-12`, `53
 current checkpoint and boot path. Each one spares work on a trusted path and keeps the check that
 makes it safe.
 
-- **A checkpoint brings its programs along.** `exportCheckpoint` puts the modules, imports and
-  configuration the domain's bindings name at the cut (and every node they link) into the bundle, up
-  to 2 MiB; a derivation descriptor goes without the program, image or packages it links, which a
-  trusting reader never runs. *Trusted:* nothing. A reader takes a node only when a binding it checked
-  names its hash; it passes over any other and fetches what it lacks.
+- **A checkpoint brings its programs along.** It names the modules, imports and configuration the
+  domain's bindings name at the cut (and every node they link), up to 2 MiB, and the service puts them
+  into a new device's first answer. A derivation descriptor goes without the program, image or packages
+  it links, which a trusting reader never runs. *Trusted:* nothing. Each node is checked against its
+  hash, a topic runs only what its binding names, and a reader fetches what it lacks.
+- **No checkpoint sends a program.** They are content of the log since the binding. A checkpoint after a
+  small write came to 392 kB in a private domain with all standard programs and 100 kB in a public one,
+  and comes to 2 kB now (`checkpoint-parts.test.ts`).
 - **Bindings wait for the checked checkpoint.** On a boot that offers an empty public domain a
-  checkpoint bundle, `bootFromHost` binds none of that domain's topics during the authority pull,
+  checkpoint, `bootFromHost` binds none of that domain's topics during the authority pull,
   and the builtin hints do not read its programs. It binds them once the checkpoint is installed or
-  refused, so a cold device fetches no program from the service that the bundle carries.
-  After a refused bundle the bindings fetch what they lack.
+  refused, so a cold device fetches no program from the service that comes along with it.
+  After a refused one the bindings fetch what they lack.
 - **Read-ahead of 64 nodes in parallel requests.** A content fault in a public fold reads up to 64
   sibling nodes ahead, in parallel requests of 24 (one request's limit), each charged to the fold's
   budget of 16 requests. A scratchpad branch reads ahead into its own overlay, never the session's

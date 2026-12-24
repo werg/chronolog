@@ -510,9 +510,16 @@ export interface DomainFoldContext {
  * How a domain goes by other logs (docs/SHOWN.md). It decides from the entry and the source's record alone; what a signature check said once may be remembered.
  * A key that isn't here is a fault of this device: it throws a `FoldInterruptedError`.
  */
+/** What an authority lets a word do beside what everybody does. */
+export interface ShownMay {
+  /** It takes an early word too. */
+  readonly early: boolean
+  /** Signers of the source whose word counts here no more. */
+  readonly barred: readonly string[]
+}
 export interface ShownCheck {
   /** One shown part against the record of its source, undefined where the domain has none. `ended`: by this very part the source stopped counting, and only that is kept. */
-  readonly take: (shown: ShownRows, record: unknown, atMs: number) => { readonly refused: string } | { readonly given: Given; readonly record: unknown; readonly takes: readonly OnceMark[]; readonly ended: boolean }
+  readonly take: (shown: ShownRows, record: unknown, atMs: number, may?: ShownMay) => { readonly refused: string } | { readonly given: Given; readonly record: unknown; readonly takes: readonly OnceMark[]; readonly ended: boolean; readonly settled?: true }
   /** What `["say/n", "source", value]` makes: a source with a new record. Null where it says none. */
   readonly source: (value: unknown) => { readonly name: string; readonly record: unknown } | null
   /** Whether a seat's record, 64 bytes from another log's authority, has this device and this cohort until then, by the two slots shown. */

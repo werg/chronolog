@@ -4,11 +4,10 @@ import { bytesToHex } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { saidBy } from './checkpoint-state-fixture.js'
+import { handedOver, saidBy } from './checkpoint-state-fixture.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { committeePolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
 import { SLACK, TALLY, tallyPage } from './tally-page.fixture.js'
 import { votesBy } from './votes.fixture.js'
@@ -89,7 +88,7 @@ it('a voter that checks the state it started from signs nothing for that: its vo
   // Ben's key hasn't voted yet, and a vote of it is due: whichever session of it votes begins its chain
   const b = await LogSession.open({ logId: genesis.logId, genesis, identity: ben, host, domains: genesis.domains, now, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
   onTestFinished(() => b.close())
-  await b.bootFromHost({ beforeCatchUp: async () => { expect(await b.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(made) }])).toEqual({ installed: ['app'], refused: [] }) } })
+  await b.bootFromHost({ beforeCatchUp: async () => { expect(await b.installCheckpoints([handedOver(b, checkpoint, made)])).toEqual({ installed: ['app'], refused: [] }) } })
   const bens = async () => { await a.sync(); return [AUTHORITY_DOMAIN, 'app'].flatMap(d => votesBy(a.session, d, ben.publicKeyHex)).length }
   expect([b.startsAfter('app') > 0, b.entriesUnchecked() > 0, b.nextVoteDueAt()! <= clock.t, await bens()]).toEqual([true, true, true, 0])
   await b.checkBases()

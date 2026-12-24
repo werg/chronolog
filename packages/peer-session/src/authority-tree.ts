@@ -153,8 +153,19 @@ export class AuthorityTree {
 
   /** The same without the proof, for whoever shows many seats with one (`seat-news.ts`). */
   seat(audience: string, person: string, device: string, at: number): Omit<ShownRight, 'proof'> | null {
-    const cohort = this.#leads(audience, person, at), seat = this.registers.seats.get(person)
-    if (cohort === null || seat === undefined) return null
+    const cohort = this.#leads(audience, person, at)
+    return cohort === null ? null : this.#open(person, device, cohort)
+  }
+
+  /** That this key has this seat, by whichever of its person's cohorts lasts longest: for whoever doesn't ask what they may do. */
+  sits(person: string, device: string): Omit<ShownRight, 'proof'> | null {
+    const last = this.registers.seats.get(person)?.cohorts.toSorted((a, b) => b[1] - a[1] || a[0] - b[0])[0]
+    return last === undefined ? null : this.#open(person, device, last[0])
+  }
+
+  #open(person: string, device: string, cohort: number): Omit<ShownRight, 'proof'> | null {
+    const seat = this.registers.seats.get(person)
+    if (seat === undefined) return null
     const slots = showSeat(seated(this.registers, person, seat), inSlot(this.registers, device), cohort)
     return slots === null ? null : { seat: seat.seat, cohort, until: seat.cohorts.find(c => c[0] === cohort)![1], slots }
   }

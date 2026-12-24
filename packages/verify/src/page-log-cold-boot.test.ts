@@ -21,7 +21,6 @@ import {
   admitPrincipal,
   createLog,
   createLogIdentity,
-  encodeCheckpointBundle,
   notaryPolicy,
 } from '@chronolog/peer-session/log-service'
 import { stateRootOf } from '../../peer-session/src/domain-tree.js'
@@ -119,17 +118,11 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
       expect(stateRootOf(warm.session.getEngine('app'))).toBe(root)
       expect(reduces() - before).toBe(0)
 
-      // The same claim over a bundle with one of the programs altered: the reader asks for that one
-      const altered = await publisher.content.put(encodeCheckpointBundle({
-        ...bundle, programs: bundle.programs.map(encoded => (hashCasNode(encoded) === step ? utf8('export const step = 4') : encoded)),
-      }), { visibility: 'public' })
-      const alteredRoot = (altered as { hash: string }).hash
-      await publisher.session.publishContent([alteredRoot])
+      // One of the programs comes altered: the reader starts from the checkpoint all the same, and asks for what didn't come
       const boot = host.boot.bind(host)
       const bootSpy = vi.spyOn(host, 'boot').mockImplementation(async request => {
         const response = await boot(request)
-        const cp = response.bestCheckpoints['app']
-        return cp ? { ...response, bestCheckpoints: { ...response.bestCheckpoints, app: { ...cp, bundle: { roots: [alteredRoot], refs: [altered] } } } } : response
+        return { ...response, content: response.content.map(node => (node.hash === step ? { ...node, encoded: utf8('export const step = 4') } : node)) }
       })
       try {
         const other = await open(createLogIdentity())

@@ -47,6 +47,8 @@ export interface LogSessionAuthorityAccess {
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   lastBootResponse: BootResponse | null
   takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void>
+  /** The standard programs in this device's store. */
+  standardHere(): Promise<readonly string[]>
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: string): Promise<Uint8Array>
   readRequest(): SignedHostRequest<null>
@@ -147,6 +149,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   const cursors: Record<string, string> = {}
   for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
 
+  // Who asks without a name takes the answer that a cache has for everybody
+  const has = wantAuth && options?.checkpoints !== false && Object.keys(cursors).length === 0 ? await session.standardHere() : []
   const bootOnce = (): Promise<BootResponse> => {
     const reader = wantAuth ? session.readRequest() : undefined
     return session.host!.boot({
@@ -154,6 +158,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       ...(reader !== undefined ? { reader } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
       ...(options?.pictures === true ? { pictures: true } : {}),
+      ...(has.length > 0 ? { has } : {}),
       cursors,
     })
   }
