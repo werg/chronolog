@@ -96,7 +96,9 @@ describe('checkpoints from peers', () => {
     expect(came.length).toBeGreaterThan(0)
     // Each came once
     expect(new Set(came).size).toBe(came.length)
-    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + came.length)
+    // The votes that show a checkpoint's root come with it, and then needn't come again by themselves
+    const shown = (await Promise.all(['authority', 'feed', 'secret'].map(domain => joiner.session.peerCheckpoint(domain, 1 << 30)))).flatMap(offered => offered?.checkpoint.votes.map(bytesToHex) ?? [])
+    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + new Set([...came, ...shown]).size)
     // What it started from, it offers its own peers
     expect((await joiner.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(joiner.session.checkpointBaseOf('feed')!.throughMs)
 
