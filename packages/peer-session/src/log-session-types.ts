@@ -822,6 +822,11 @@ export interface LogSessionOptions {
    */
   readonly gatherMs?: number
   /**
+   * Whether this device votes where members vote while they are there (docs/FINALITY.md#members-who-validate-while-present), as far as it may. Default true. Say false on a
+   * battery or mobile data, say; `LogSession.validates` changes it at any time.
+   */
+  readonly validates?: boolean
+  /**
    * How to load what voters agree by, for closings (docs/FINALITY.md): `loadCommitteeEngine` of `./native`, or
    * `createCommitteeEngine` over bytes the caller fetches. Asked for only when a domain of this device needs a closing.
    * Without it this device counts closings and votes, and leaves the agreeing on them to other voters.

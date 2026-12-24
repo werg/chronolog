@@ -394,6 +394,18 @@ describe('the roots signers give', () => {
     expect([book.twoRoots, latest(book, 1), latest(book, 1, rival)]).toEqual([[], [100, R, 1], [100, Q, 1]])
   })
 
+  it('what came in counts whatever is missing before the vote, and of a voter who says two things neither does', () => {
+    const says = (by: string, digest: string, over: Partial<Vote> = {}): Vote => ({ ...vote(by, null, 500), id: id(++cames + 0xf000), after: id(0xffff), came: { key: '100/0/400', from: 100, group: 0, span: { afterMs: 99, throughMs: 400 }, digest }, ...over })
+    let cames = 0
+    const a = says(alice, R), other = says(alice, Q), again = says(alice, R)
+    for (const order of orders([a, other, again, says(bob, R)])) {
+      const book = filled(order), words = book.came.get('100/0/400')!
+      expect([words.get(alice), words.get(bob)?.digest]).toEqual([null, R])
+      expect(new Set(book.cameKeys)).toEqual(new Set(['100/0/400']))
+    }
+    expect(filled([a, again]).came.get('100/0/400')!.get(alice)?.digest).toBe(R)
+  })
+
   it('a signer counts until its right ends, by the date of its vote and by the cut', () => {
     const a = gives(alice, 100, R), again = gives(alice, 100, R, { after: a }), book = filled([again, a, gives(bob, 100, R), gives(carol, 100, R)])
     const by = (untilMs: number, enough = 3) => book.latestRoot({ under: step, signers: new Map([[alice, { weight: 5, untilMs }], [bob, { weight: 1 }], [carol, { weight: 2 }]]), enough })?.votes.length ?? null

@@ -921,7 +921,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'orderingKey', 'gatherMs', 'engine', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
@@ -953,6 +953,8 @@ export interface OpenLogApplicationOptions {
   /** The key this session orders with (`LogSessionOptions.orderingKey`). */
   readonly orderingKey?: LogSessionOptions['orderingKey']
   readonly gatherMs?: LogSessionOptions['gatherMs']
+  /** Whether this device votes where members vote while they are there; `validate` changes it later. */
+  readonly validates?: LogSessionOptions['validates']
   readonly engine?: LogSessionOptions['engine']
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
@@ -1695,6 +1697,7 @@ export class LogApplicationSession {
       identity: options.identity,
       ...(options.orderingKey !== undefined ? { orderingKey: options.orderingKey } : {}),
       ...(options.gatherMs !== undefined ? { gatherMs: options.gatherMs } : {}),
+      ...(options.validates !== undefined ? { validates: options.validates } : {}),
       ...(options.engine !== undefined ? { engine: options.engine } : {}),
       ...(options.host !== undefined ? { host: options.host } : {}),
       domains: options.genesis.domains,
@@ -2827,11 +2830,13 @@ export class LogApplicationSession {
     },
     /**
      * A stored write is retried by every sync until the service settles or refuses it: retrying syncs now.
+     * One refused for good is signed again on the current state, under the same operation id.
      * Where it waits for a step this device lets rest after several faults (`pending.resting`), that step runs again.
      */
     retry: async (operationId: string): Promise<LogOperation | null> => {
       const op = await this.operations.get(operationId)
       if (op === null) return null
+      if (await this.#own.signAgain(operationId)) return this.operations.get(operationId)
       this.#asked()
       const { domain } = this.#operations.get(operationId)!
       if (this.session.interruptedFolds.has(domain)) void this.session.retryFold(domain).catch(() => undefined)
@@ -5611,6 +5616,12 @@ export class LogApplicationSession {
   #voteTimerAt = Number.POSITIVE_INFINITY
   /** Consecutive wakes that found the vote already overdue (backs the timer off). */
   #voteOverdue = 0
+
+  /** Whether this device votes from the next period on, where members vote while they are there (`LogSession.validates`). An app decides it by its battery and connection, say. */
+  validate(on: boolean): void {
+    this.session.validates = on
+    this.#scheduleVoteDue()
+  }
 
   /**
    * A signer's votes fall due with time alone (a closing one once a window passes),

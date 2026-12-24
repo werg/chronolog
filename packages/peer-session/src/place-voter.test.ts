@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
-import { NEXT_CLOSING, settlementDigest, type AgreementStep } from '@chronolog/kernel'
+import { closingDigest, NEXT_CLOSING, settlementDigest, type AgreementStep } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
@@ -79,6 +79,39 @@ describe('members settle what comes next in each topic', () => {
     net.stop()
   })
 
+  it.each([0, 1, 1_000, 1_999, 2_500])('what is written %i ms after a closing, while the voters before are still being settled without one who left, doesn\'t wait for the next closing', async ms => {
+    const net = new PlaceNetwork(() => Promise.resolve(engine), 5, 1), next = GENESIS + 30 * 60_000, [a, b, c, gone, came] = net.devices as [Device, Device, Device, Device, Device], there = [a, b, c, came]
+    net.voters([GENESIS, [a, b, c, gone]], [next, there])
+    gone.awake = false
+    // An exchange takes so long that the first closing of the new voters is due before they reach their first place
+    net.delayMs = () => 700
+    net.start(...there)
+    await net.run(next + 60_000 - net.clock.time + ms)
+    const e = net.write(came, ['account/ada']), from = net.clock.time
+    await net.run(20_000)
+    expect(at(e, there)).toEqual(['in', 'in', 'in', 'in'])
+    expect(Math.max(...there.map(d => d.decided.get(e.id)!.atMs)) - from).toBeLessThan(15_000)
+    net.stop()
+  })
+
+  it('waits hardly at all for a proposal of one who left, whoever is the first to propose', async () => {
+    const took: number[] = []
+    for (let i = 0; i < 5; i++) {
+      const net = network(5, 1), next = GENESIS + 30 * 60_000, gone = net.devices[i]!, there = net.devices.filter(d => d !== gone)
+      net.voters([GENESIS, net.devices], [next, there])
+      gone.awake = false
+      net.start(...there)
+      await net.run(next + 30_000 - net.clock.time)
+      const e = net.write(there[0]!, ['account/ada']), from = net.clock.time
+      await net.run(20_000)
+      expect(at(e, there)).toEqual(['in', 'in', 'in', 'in'])
+      took.push(Math.max(...there.map(d => d.decided.get(e.id)!.atMs)) - from)
+      net.stop()
+    }
+    if (process.env['PLACE_COST'] !== undefined) console.log('left', JSON.stringify(took))
+    expect(Math.max(...took)).toBeLessThan(3_000)
+  })
+
   it.each([0, 1_000, 1_999, 2_500])('what is written %i ms after a closing is decided, also where nobody knows for minutes who votes', async ms => {
     const net = network(4, 1), known = GENESIS + 4 * 60_000, groupsAt = net.groupsAt.bind(net)
     net.groupsAt = at => net.clock.time < known ? null : groupsAt(at)
@@ -148,10 +181,13 @@ async function lie(net: PlaceNetwork, liar: Device, random: (below: number) => n
     const answer = heard.length === 0 || random(3) === 0 ? null : heard[random(heard.length)]!.answer
     for (const step of ['prevote', 'precommit'] as const) if (random(2) === 0) agreements.push({ ...question, try: round, step, answer })
   }
+  // Something else than what came in, also where it hasn't closed yet
+  const due = other.histories.cameIn(stretch).at(-1), at = due?.span.throughMs ?? stretch.from + 59_999
+  const came = random(3) === 0 && at <= liar.now() ? { came: { from: stretch.from, group: stretch.group ?? 0, span: due?.span ?? { afterMs: stretch.from - 1, throughMs: at }, digest: closingDigest({ afterMs: 1, throughMs: at }, []) } } : {}
   const closed = random(6) === 0 ? { closed: net.clock.time + 100_000 - random(200_000) } : {}
   // Now and then from an earlier vote: a second history
   const after = votes.length > 0 && random(8) === 0 ? hexToBytes(votes[random(votes.length)]!) : liar.last
-  const { bytes } = await liar.sign({ places, agreements, ...closed }, after)
+  const { bytes } = await liar.sign({ places, agreements, ...closed, ...came }, after)
   liar.take(bytes)
   net.send(liar, { vote: bytes }, random(3) === 0 ? net.devices.filter(() => random(2) === 0) : net.devices)
 }
@@ -161,7 +197,7 @@ describe('whatever liars, lines and clocks do', () => {
   const RUNS = Number(process.env['PLACE_RUNS'] ?? 20)
   it.each([['all together', RUNS], ['in two groups that are drawn anew after a minute', Math.ceil(RUNS / 2)]] as const)('nothing is in for one and out for another, and all is decided: %s (%i runs)', async (how, runs) => {
     const grouped = how !== 'all together'
-    let contested = 0, settled = 0, out = 0, starts = 0, whole = 0
+    let contested = 0, settled = 0, out = 0, starts = 0, whole = 0, heard = 0, asked = 0, behind = 0
     for (let seed = Number(process.env['PLACE_SEED'] ?? 1), end = seed + runs; seed < end; seed++) {
       // The clock is made up, so without this the test's worker never answers its runner
       await new Promise(resolve => setImmediate(resolve))
@@ -172,6 +208,7 @@ describe('whatever liars, lines and clocks do', () => {
         net.voters([GENESIS, net.devices, of([0, 2, 4, 6], [1, 3, 5, 7])], [GENESIS + 60_000, net.devices, of([0, 3, 4, 7], [1, 2, 5, 6])])
       }
       const liars = net.devices.slice(0, random(l + 1)), asleep = net.devices.slice(liars.length, l), honest = net.devices.slice(l)
+      net.saysCame = true
       const slow = net.devices.map(() => 20 + random(400))
       net.delayMs = (a, b) => slow[a.index]! + slow[b.index]! + random(200)
       for (const d of honest) d.aheadMs = random(1_000) - 500
@@ -195,6 +232,11 @@ describe('whatever liars, lines and clocks do', () => {
       const meet = () => { for (const a of honest) for (const b of honest) if (a.index < b.index) net.meet(a, b) }
       const done = () => honest.every(d => made.every(e => d.decided.has(e.id) || !honest.some(x => x.entries.has(e.id))))
       for (let i = 0; i < 60 && !done(); i++) { meet(); await net.run(10_000, done) }
+      // And on past the next closing, so that all of it is closed for everybody
+      const throughMs = net.clock.time - (net.clock.time - GENESIS) % 60_000 + 59_999, closed = () => honest.every(d => d.histories.closedMs >= throughMs)
+      net.write(honest[0]!, ['shop'])
+      for (let i = 0; i < 30 && !closed(); i++) { await net.run(10_000, closed); meet() }
+      await net.run(2_000)
       const why = `seed ${seed}: ${n} members, ${l} may lie, ${liars.length} do, ${asleep.length} away`
       expect(honest.map(d => d.voter!.error), why).toEqual(honest.map(() => null))
       for (const e of made) {
@@ -224,11 +266,19 @@ describe('whatever liars, lines and clocks do', () => {
         if (same) for (const stretch of net.groupsAt(net.clock.time)!.all) expect(started.question(stretch), `${why}, from ${at - GENESIS}`).toEqual(first.histories.question(stretch))
         if (same) whole++
       }
+      // Whoever only hears what came in goes by one more than may lie, and never by the liars, whom it hears as well. In each group two that are honest say it here
+      const speak = [...new Set([GENESIS, net.clock.time].flatMap(ms => net.groupsAt(ms)!.all.flatMap(({ voters }) => honest.filter(d => voters.signers.includes(d.id)).slice(0, (grouped ? 1 : l) + 1))))]
+      const { histories: outside, lists } = first.listening(new Set([...liars, ...speak].map(d => d.id)))
+      for (const e of made) if (first.entries.has(e.id) && e.atMs <= outside.closedMs) { expect(outside.standing(e), `${why}, ${e.id.slice(0, 4)} on ${e.writes.join()} from outside`).toBe(first.decided.get(e.id)?.is); heard++ }
+      asked += lists
+      if (outside.closedMs < Math.min(...speak.map(d => d.histories.closedMs))) behind++
       settled += first.histories.settlements.length
       contested += first.histories.settlements.filter(s => s.listed.size > 0).length
       net.stop()
     }
-    console.log({ settled, contested, out, starts, whole })
+    console.log({ settled, contested, out, starts, whole, heard, asked, behind })
+    expect(heard).toBeGreaterThan(runs)
+    expect(behind).toBe(0)
     expect(settled).toBeGreaterThan(runs)
     expect(contested).toBeGreaterThan(0)
     expect(whole).toBeGreaterThan(starts / 2)

@@ -85,7 +85,7 @@ import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookA
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
-import { afterOpening, type Draws } from './member-groups.js'
+import { afterOpening, type Draws } from './member-draw.js'
 import { afterChange, ANSWER_MS, presentSegment, type Enrolled, type PresenceChange, type PresentVoters } from './member-presence.js'
 import { nextCall, VOTING_PERIODS } from './periods.js'
 import { EVERY_ORG, gatedCaps, INVITED, isGatedSubject } from './authority-values.js'
@@ -1938,7 +1938,7 @@ export function signsAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, pri
   return caps.includes('anchor') && roles.some(r => STANDARD_ROLES.find(d => d.name === r)?.caps.every(c => caps.includes(c)) ?? false)
 }
 
-/** Whoever votes while they are there, if they hold `anchor` on the page: each key with the person whose vote it gives. */
+/** Whoever votes while they are there, if they hold `anchor` on the page: each key with the person whose vote it gives. What works for somebody never holds it. */
 export function enrolledIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, at: number = regs.timeMs): Enrolled {
   return new Map([...authorityPrincipals(regs)].filter(key => capable(genesis, regs, key, 'anchor', PAGE, at)).map(key => [key, approverKey(regs, key)]))
 }

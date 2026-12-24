@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -8,10 +8,15 @@ import { give } from './entries.fixture.js'
 import { settlementOf, type SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
-import { groupsOf, openersAt } from './member-groups.js'
+import type * as GroupSize from './group-size.js'
+import { AGED, nextSeed, OPENERS, openersAt } from './member-draw.js'
+import { drawGroups, groupsOf, ownNumber } from './member-groups.js'
 import { loadCommitteeEngine } from './native.js'
 import { CALL_MS, VOTING_PERIODS } from './periods.js'
 import { said } from './votes.fixture.js'
+
+/** Really it takes more than a hundred voters for two groups. */
+vi.mock('./group-size.js', async original => ({ ...await original<typeof GroupSize>(), groupCount: (present: number) => present >= 12 ? 2 : 1 }))
 
 /** Voters draw themselves into groups by numbers they fixed before (docs/FINALITY.md#members-who-validate-while-present), in sessions without any service. */
 const LIST: DomainProgram = {
@@ -21,7 +26,7 @@ const LIST: DomainProgram = {
 const { periodMs: HOUR, noticeMs } = VOTING_PERIODS, NEXT = Math.ceil(1_766_400_000_000 / HOUR) * HOUR, TOPICS = Array.from({ length: 6 }, (_, i) => `t${i}`)
 
 describe('a log whose voters are enough for two groups', () => {
-  it('draws them by itself from the fourth draw on, and each group decides its topics alone', async () => {
+  it('draws them by itself once three draws came before it, and each group decides its topics alone', async () => {
     const clock = { t: NEXT - HOUR / 2 }, owner = createLogIdentity(), k = Array.from({ length: 12 }, () => createLogIdentity())
     const settles = (more: object): SettlementPolicy => ({ signers: { keys: k.map(x => x.id), present: { oneLiarIn: 10 } }, ...more })
     const { genesis, entries: first } = buildLogGenesis({
@@ -52,17 +57,24 @@ describe('a log whose voters are enough for two groups', () => {
     await run(clock.t + 2_000, 1_000)
     // Each begins its chain at once, and says nothing more until it is drawn
     expect(sessions.map(s => spoken(s).length)).toEqual(sessions.map(() => 12))
-    for (let i = 0; i <= 4; i++) {
+    const LAST = 2 * AGED
+    for (let i = 0; i <= LAST; i++) {
       const fixed = NEXT + i * HOUR - noticeMs
       await run(fixed - CALL_MS, HOUR / 2)
-      // At the last draw one of the eight keeps its number to itself
-      const { registers } = sessions[0]!.authority!.latest(), eight = openersAt(registers, { signers: k.map(x => x.id).sort(), liars: 1 }, NEXT + i * HOUR, VOTING_PERIODS), silent = i < 4 ? -1 : k.findIndex(x => x.id === eight[0])
+      // At the last draw one of the eight keeps its number to itself: the one without whom the groups are most alike in size
+      const { registers } = sessions[0]!.authority!.latest(), from = NEXT + i * HOUR, voters = { from, signers: k.map(x => x.id).sort(), liars: 1 }, openers = openersAt(registers, voters, from, VOTING_PERIODS)
+      const smaller = (without: string) => {
+        const { base, opened } = registers.draw!, said = openers.filter(id => id !== without).map(id => [id, ownNumber(k.find(x => x.id === id)!.signingSeed, genesis.logId, { first: registers.chains.get(id)!.first, from }, VOTING_PERIODS)] as const)
+        return Math.min(...drawGroups(nextSeed(nextSeed(base, opened), said), voters).map(g => g.signers.length))
+      }
+      const quiet = i < LAST ? undefined : [...openers].sort((a, b) => smaller(b) - smaller(a))[0], silent = k.findIndex(x => x.id === quiet)
       await run(fixed, 5_000)
       await run(fixed + 65_000, 5_000, sessions.filter((_, j) => j !== silent))
       await run(fixed + 70_000, 5_000)
-      expect([eight.length, ...sessions.map(s => spoken(s).length)]).toEqual([i === 0 ? 0 : 8, ...sessions.map(() => 12 + 8 * i - (i < 4 ? 0 : 1))])
+      // Nobody while the chains are new, all twelve for the first draw of the row, and eight for each one after it
+      expect([openers.length, ...sessions.map(s => spoken(s).length)]).toEqual([i < AGED ? 0 : i === AGED ? 12 : OPENERS, ...sessions.map(() => 12 + (i < AGED ? 0 : 12 + OPENERS * (i - AGED)) - (i < LAST ? 0 : 1))])
     }
-    clock.t = NEXT + 4 * HOUR + 60_000
+    clock.t = NEXT + LAST * HOUR + 60_000
     /** Each of `who` writes in a topic of its own, all at once: how long it took until all of them were in, and lasted, and in how many votes and bytes. */
     const writes = async (who: readonly LogSession[]) => {
       const written: { readonly topic: string; readonly id: string }[] = [], fromMs = clock.t, held = who[0]!.votesOn('notes').length
@@ -78,14 +90,15 @@ describe('a log whose voters are enough for two groups', () => {
     }
     const all = await writes(sessions)
     // Who named something in a topic belongs to the group that decides it
-    const view = sessions[0]!.authority!, from = NEXT + 4 * HOUR, policy = settlementOf(anchorBinding(settles({ settles: 'topics' })))!, voters = view.presentVoters(policy, 10, from, from - noticeMs), drawn = view.drawnBy(voters, from, from - noticeMs, clock.t) as { readonly seed: string }
+    const view = sessions[0]!.authority!, from = NEXT + LAST * HOUR, policy = settlementOf(anchorBinding(settles({ settles: 'topics' })))!, voters = view.presentVoters(policy, 10, from, from - noticeMs), drawn = view.drawnBy(voters, from, from - noticeMs, clock.t) as { readonly seed: string }
     const groups = groupsOf({ from, untilMs: from + HOUR - 1, policy, voters: { ...voters, from } }, drawn.seed), named = new Map<string, Set<string>>()
-    expect(groups.all.map(g => g.voters.signers.length)).toEqual([6, 6])
+    expect(groups.all.flatMap(g => g.voters.signers).sort()).toEqual([...voters.signers])
+    expect(groups.all).toHaveLength(2)
     for (const vote of sessions[0]!.votesOn('notes')) for (const { topic } of said(vote).places ?? []) named.set(topic, (named.get(topic) ?? new Set()).add(vote.by))
     expect([...named.keys()].sort()).toEqual(TOPICS)
     for (const [topic, who] of named) expect([...who].filter(by => !groups.of(topic).voters.signers.includes(by as never))).toEqual([])
-    // One of a group falls asleep after it has answered: five of six are enough for one exchange still
-    const asleep = groups.of(TOPICS[0]!).voters.signers[0]!, awake = sessions.filter((_, i) => k[i]!.id !== asleep)
+    // One of the larger group falls asleep after it has answered: the others are enough for one exchange still
+    const asleep = [...groups.all].sort((a, b) => b.voters.signers.length - a.voters.signers.length)[0]!.voters.signers[0]!, awake = sessions.filter((_, i) => k[i]!.id !== asleep)
     const less = await writes(awake)
     // Away at the next call, it doesn't vote in the next period: eleven are too few for two groups, and decide together
     const fixed = from + HOUR - noticeMs
