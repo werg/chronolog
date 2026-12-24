@@ -8,7 +8,7 @@ import {
   decodeAnyEntry, decodeEntry, decodeKernelCbor, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
   MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, showPart,
   type AuthorityOracle, type CommandOutcomeRecord, type DomainFoldEngine, type Entry, type EntryCommand, type EntryDraft, type EntryExpectation, type EntryPart, type EntryRequest,
-  type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldRow, type KeyOf, type LogEntry, type PendingStep, type SentEntry,
+  type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldInterruption, type FoldRow, type KeyOf, type LogEntry, type PendingStep, type SentEntry,
 } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
@@ -42,6 +42,8 @@ export interface LogSessionAuthoringAccess {
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
+  readonly keyOf: LogSession['keyOf']
+  readonly keyInLog: LogSession['keyInLog']
   readonly service: LogServiceApi | null
   readonly online: boolean
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
@@ -66,6 +68,7 @@ export interface LogSessionAuthoringAccess {
   foldMoves(domain: string): number
   /** The steps each stopped fold waits for. */
   readonly pendingSteps: ReadonlyMap<string, readonly PendingStep[]>
+  readonly interruptedFolds: ReadonlyMap<string, FoldInterruption>
   readonly deferredAttestFacts: Set<string>
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
@@ -209,6 +212,8 @@ export interface AuthoredWrite {
   readonly provisionalOutcome: CommandOutcomeRecord | undefined
   /** Every command's outcome, in order. */
   readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
+  /** Why it has no outcome yet: what the fold here stopped at before it (`interruptedFolds`). Null for one that has, or that is folded in a moment. */
+  readonly pending: FoldInterruption | null
 }
 
 /** An entry of this device before anybody signed it. `seal`: a hidden author's own, made already. */
@@ -330,7 +335,7 @@ export function ownEntryOf(row: KeptEntry): OwnEntry {
   const entry = decodeAnyEntry(row.entry!)
   if (!('sealing' in entry)) { const { seal, ...open } = entry; return { domain: row.domain, open, seal } }
   const inside = readContents(entry, row.contents!)!
-  if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, ...inside } }
+  if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, seed: inside.seed, parts: inside.parts } }
   const { seal, ...open } = entryFromPart(inside.parts.at(-1)!)
   return { domain: row.domain, open, seal }
 }
@@ -521,7 +526,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       await stageAuthored(session, domain, claims, { origin: options.origin, attest: false, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}) }, group)
     }
   }
-  return { entry, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
+  return { entry, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes, pending: outcomes.length < topics.length ? session.interruptedFolds.get(domain) ?? null : null }
 }
 
 /** A write of this device said again at another time (`LogSession.#writeAgain`): the same request, a new entry. */

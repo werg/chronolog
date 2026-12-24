@@ -51,7 +51,7 @@ export const liarsAmong = (policy: Pick<PresencePolicy, 'oneLiarIn'>, enrolled: 
 
 export interface Presence {
   readonly segments: readonly SignerSegment<string>[]
-  /** The signers are settled for times up to here (`decideDomain`'s `signersKnownThrough`). */
+  /** The signers are settled for times up to here (`decideVotes`'s `signersKnownThrough`). */
   readonly knownThrough: number
   /** Periods in which too few would have been present, so that those of the period before went on, by when they begin. */
   readonly carriedOver: readonly number[]

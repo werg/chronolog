@@ -2,7 +2,7 @@
 import { writeFileSync } from 'node:fs'
 import { principalIdSync, bytesToHex as hex, hexToBytes, KEY_SCHEME, utf8, NO_STEP } from '@chronolog/canonical'
 import { encryptEpochPayload, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, requestMark, programEntryId, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, decodeKernelCbor, effectId, keysBeside, requestId, STEPS_TOPIC, type AgreementStep } from '@chronolog/kernel'
+import { alongMessage, closingDigest, copyPath, decodeEntry, decodeKernelCbor, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, keysBeside, MAX_REQUEST_MS, onceMark, requestId, requestMark, sealEntries, showPart, STEPS_TOPIC, voteParts, type EntryHead, type EntryPart, type EntrySealing, type AgreementStep } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -77,15 +77,15 @@ const vote: EntryPart[] = [['request', 'v-1'], ['after', null], ...placed]
 entries.push(await entry('public, a vote on places in two topics', headOf({ domain: 'votes/ledger' }), fill(0x6a), vote, [null]),
   await entry('private, the same vote', headOf({ domain: 'votes/secret' }), fill(0x6b), vote, [first]))
 // Votes in one chain: one that closes nothing, one that closes up to its own date and says all there is, one that closes less, and one whose values are wrong
-const at = 1_766_500_000_000, inClosing = [0x84, 0x85, 0x86, 0x87, 0x88].map(n => fill(n)), closing = closingDigest(at - 5, inClosing)
+const at = 1_766_500_000_000, inClosing = [0x84, 0x85, 0x86, 0x87, 0x88].map(n => fill(n)), span = { afterMs: at - 600_000, throughMs: at - 5 }, closing = closingDigest(span, inClosing)
 const place = { ...cash, after: then }, window = { under: NO_STEP, topic: null, after: HISTORY_START, from: cash.from }, firstVotes = [fill(0xa1), fill(0xa2), fill(0xa3)]
 const agreed = voteParts({ agreements: [
   { ...place, try: 1, step: 'precommit', answer: e2 }, { ...place, try: 1, step: 'prevote', answer: e2 },
-  { ...place, try: 1, step: 'propose', answer: e2, backed: 0, votes: firstVotes, throughMs: null }, { ...place, try: 0, step: 'precommit', answer: null },
-  { ...window, try: 0, step: 'propose', answer: closing, backed: null, votes: firstVotes, throughMs: at - 5 },
+  { ...place, try: 1, step: 'propose', answer: e2, backed: 0, votes: firstVotes, span: null }, { ...place, try: 0, step: 'precommit', answer: null },
+  { ...window, try: 0, step: 'propose', answer: closing, backed: null, votes: firstVotes, span },
 ] })
 // Several parties settle the first step of their log and then the second. Nobody names one beforehand, so the proposal rests on no votes
-const steps = { under: NO_STEP, topic: STEPS_TOPIC, after: HISTORY_START, from: 0 }, firstStep = { number: 1, hash: hex(fill(0x9b)) }, proposal = { step: 'propose', backed: null, votes: [], throughMs: null } as const
+const steps = { under: NO_STEP, topic: STEPS_TOPIC, after: HISTORY_START, from: 0 }, firstStep = { number: 1, hash: hex(fill(0x9b)) }, proposal = { step: 'propose', backed: null, votes: [], span: null } as const
 const onSteps = [
   { ...steps, try: 0, step: 'prevote', answer: null }, { ...steps, try: 1, ...proposal, answer: hexToBytes(firstStep.hash) }, { ...steps, try: 1, step: 'prevote', answer: hexToBytes(firstStep.hash) }, { ...steps, try: 1, step: 'precommit', answer: hexToBytes(firstStep.hash) },
 ] satisfies AgreementStep[]
@@ -101,7 +101,7 @@ const chained: { readonly name: string; readonly parts: EntryPart[]; readonly sa
   { name: 'one that only says which votes it had', says: true, parts: voteParts({ seen: [fill(0x96)] }) },
   { name: 'one with an early root', says: true, parts: voteParts({ list: [{ copy: fill(0x89), at: at + 6 }], root: { through: null, authority: at - 7, root: fill(0x97) } }) },
   { name: 'one under the log\'s second step', says: true, parts: voteParts({ under: { number: 2, hash: hex(fill(0x9a)) }, places: [{ ...place, under: { number: 2, hash: hex(fill(0x9a)) }, entry: e1 }], root: { through: at - 5, authority: at - 7, root: fill(0x99) } }) },
-  { name: 'the next one agrees on the closing that everything under this step goes on from', says: true, parts: voteParts({ agreements: [{ under: { number: 2, hash: hex(fill(0x9a)) }, topic: null, after: fill(0x9a), from: 0, try: 0, step: 'propose', answer: closing, backed: null, votes: [], throughMs: at - 5 }] }) },
+  { name: 'the next one agrees on the closing that everything under this step goes on from', says: true, parts: voteParts({ agreements: [{ under: { number: 2, hash: hex(fill(0x9a)) }, topic: null, after: fill(0x9a), from: 0, try: 0, step: 'propose', answer: closing, backed: null, votes: [], span }] }) },
   { name: 'one under another second step', says: true, parts: voteParts({ places: [{ ...place, under: { number: 2, hash: hex(fill(0x9d)) }, entry: e2 }] }) },
   { name: 'one under the first step, after a stronger one came', says: true, parts: voteParts({ places: [{ ...place, under: { number: 1, hash: hex(fill(0x9e)) }, entry: e1 }] }) },
   { name: 'one with an early root of the authority', says: true, parts: voteParts({ root: { through: null, authority: null, root: fill(0x98) } }) },
@@ -173,7 +173,9 @@ const refused = ([
   ['a proposal that rests on no votes', [stepOf(0, 2, { 7: [] })]],
   ['a proposal that names a vote twice', [stepOf(0, 2, { 7: [e1, e1] })]],
   ['a proposal for a place with a time', [stepOf(0, 2, { 8: 5 })]],
-  ['a proposal for a closing without a time', [stepOf(0, 0, { 8: null })]],
+  ['a proposal for a closing without a time', [stepOf(0, 0, { 9: null })]],
+  ['a proposal for a closing that doesn\'t say where it starts', [stepOf(0, 0, { 8: null })]],
+  ['a proposal for a closing that ends before it starts', [stepOf(0, 0, { 9: span.afterMs - 1 })]],
   ['a proposal of a step that names a vote', [stepOf(0, 2, { 0: STEPS_TOPIC, 1: HISTORY_START, 2: 0 })], 'votes/authority'],
   ['a step with the start of a segment', [stepOf(0, 3, { 0: STEPS_TOPIC, 1: HISTORY_START })], 'votes/authority'],
   ['a first word on a step', [rowOf(0, 0, { 0: STEPS_TOPIC, 1: HISTORY_START, 2: 0 })], 'votes/authority'],
@@ -215,7 +217,6 @@ const refusedEntries = [
 
 const copies = [1, 2, 3, 4, 5].map(n => fill(0xa0 + n)), seals = sealEntries(copies, ada.signingSeed)
 const message = seals.map(s => s.together!)
-const payload = utf8('a payment as the program reads it'), programHead = headOf({ domain: 'ledger', by: ben.id })
 const { blake3Key, blake3Keyed, blake3Sync } = await import('@chronolog/canonical')
 const key = blake3Key(blake3Sync(utf8('chronolog/entry/v2/together'))), pair = (a: Uint8Array, b: Uint8Array) => blake3Keyed(key, Uint8Array.of(...a, ...b))
 const togetherRoot = pair(pair(pair(copies[0]!, copies[1]!), pair(copies[2]!, copies[3]!)), copies[4]!)
@@ -251,6 +252,5 @@ writeFileSync(new URL('../packages/kernel/vectors/entry-v2.json', import.meta.ur
   },
   effects: ([[e1, 0, 'send'], [e1, 1, 'send'], [e1, 0, 'send/1'], [e2, 0, 'send']] as const).map(([entry, command, slot]) => ({ entry: hex(entry), command, slot, id: hex(effectId(entry, command, slot)) })),
   votes: { histories: [{ entries: [], digest: hex(HISTORY_START) }, { entries: [hex(e1)], digest: hex(then) }, { entries: [e1, e2].map(hex), digest: hex(historyAfter(then, e2)) }], sayNothing: refused, roots,
-    closings: [[], inClosing.slice(0, 1), inClosing].map(copies => ({ throughMs: at - 5, copies: copies.map(hex), digest: hex(closingDigest(at - 5, copies)), paths: copies.map((_, i) => copyPath(copies, i).map(hex)) })) },
-  program: { values: values(programHead), head: hex(headBytes(programHead)), payload: hex(payload), id: hex(programEntryId(programHead, payload)) },
+    closings: [[], inClosing.slice(0, 1), inClosing].map(copies => ({ ...span, copies: copies.map(hex), digest: hex(closingDigest(span, copies)), paths: copies.map((_, i) => copyPath(copies, i).map(hex)) })) },
 }, null, 1) + '\n')

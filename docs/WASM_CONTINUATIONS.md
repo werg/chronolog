@@ -374,8 +374,8 @@ initial task authorization, permission to adopt state or permission to release a
 
 Production integration must declare the authority of its starting state and the computation it
 claims to verify. Page-log readers (`LogSession` / `LogApplicationSession`) start from an acceptable
-owner/admin-trusted checkpoint by default, after checking its statement chain, authority root,
-claimer, content and claimed root. They fetch and fold the needed tail. Full genesis replay is
+owner/admin-trusted checkpoint by default, after checking the votes that give its root, authority cut,
+content and root. They fetch and fold the needed tail. Full genesis replay is
 opt-in (`checkpoints: { trust: 'none' }`, including Paranoid pages), or the fallback when no
 acceptable checkpoint exists. Continuation work must preserve that policy: accepting an explicitly
 authorized trusted seed does not require independently reconstructing the history before it.

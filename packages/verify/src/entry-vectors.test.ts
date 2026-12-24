@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, requestMark, programEntryId, readContents, readRequest, requestId, readVote, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot } from '@chronolog/kernel'
+import { byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, sealHolds, shownPartRoot, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 type Step = string | number | Uint8Array
@@ -60,10 +60,12 @@ describe('vectors/entry-v2.json', () => {
       expect(read !== null).toBe(c.good)
       if (read === null) continue
       expect(read.parts.map(p => hex(encodeKernelCbor(p)))).toEqual(v.parts.map(p => p.cbor))
-      // The third thing inside: whose votes it shows, ascending by their keys
-      const [, , keys] = decodeKernelCbor(contents) as [unknown, unknown, [string, Uint8Array][]]
-      const shown = v.parts.flatMap(p => { const [name, , , word] = JSON.parse(p.json) as [string, unknown, unknown, [unknown, unknown, [string, ...[[unknown, unknown, unknown, { hex: string }]][]]] | null]; return name.startsWith('shown/') && word !== null ? word[2].slice(1).map(vote => (vote as [[unknown, unknown, unknown, { hex: string }]])[0][3].hex) : [] })
-      expect(keys.map(([scheme, key]) => [scheme, hex(key)])).toEqual(shown.map(id => ['ml-dsa-65', hex(keyOf(file.signers.find(s => s.id === id)!.name))]).sort(([, a], [, b]) => (a! < b! ? -1 : 1)))
+      // The keys of all who signed inside, by their bytes
+      const inside = v.parts.flatMap(({ cbor }) => {
+        const [name, ids, , word] = decodeKernelCbor(hexToBytes(cbor)) as [string, unknown[], unknown, [unknown, unknown, [string, ...[[unknown, unknown, unknown, Uint8Array]][]]] | null]
+        return name === 'with' ? ids as Uint8Array[] : name === 'entry' ? [ids[3] as Uint8Array] : name.startsWith('shown/') ? (word?.[2] ?? []).slice(1).map(vote => (vote as [[unknown, unknown, unknown, Uint8Array]])[0][3]) : []
+      }).map(hex)
+      expect(read.keys.map(([scheme, key]) => [scheme, hex(key)])).toEqual(file.signers.filter(s => inside.includes(s.id)).map(s => ['ml-dsa-65', hex(keyOf(s.name))]).sort((a, b) => a[1]! < b[1]! ? -1 : 1))
     }
     for (const s of v.shown) {
       let digest = leaves[leaves.indexOf(hex(keyed('part', hexToBytes(v.parts[s.part]!.salt), blake3(hexToBytes(v.parts[s.part]!.cbor)))))]!
@@ -112,11 +114,11 @@ describe('vectors/entry-v2.json', () => {
     expect(first.under).toEqual(NO_STEP)
     expect(first.agreements.map(a => [a.topic, hex(a.after), a.from, a.try, a.step, a.answer === null ? null : hex(a.answer)])).toEqual([
       ['steps', zeros, 0, 0, 'prevote', null], ['steps', zeros, 0, 1, 'propose', hash], ['steps', zeros, 0, 1, 'prevote', hash], ['steps', zeros, 0, 1, 'precommit', hash]])
-    expect(first.agreements[1]).toMatchObject({ backed: null, votes: [], throughMs: null })
+    expect(first.agreements[1]).toMatchObject({ backed: null, votes: [], span: null })
     expect(second.under).toEqual({ number: 1, hash })
     expect(second.agreements).toMatchObject([{ after: hexToBytes(hash), from: 0, answer: new Uint8Array(32).fill(0x9c) }])
     for (const [said, parts] of [[first, one], [second, two]] as const) expect(voteParts(said).map(p => hex(encodeKernelCbor(p)))).toEqual(parts.slice(2).map(p => hex(encodeKernelCbor(p))))
-    expect(file.votes.sayNothing.length).toBe(53)
+    expect(file.votes.sayNothing.length).toBe(55)
     for (const r of file.votes.sayNothing) {
       expect(hex(encodeKernelCbor(read(r.json))), r.name).toBe(r.cbor)
       expect(readVote({ domain: r.domain, at: 1_766_500_000_000 }, read(r.json) as EntryPart[]), r.name).toBeNull()
@@ -148,16 +150,17 @@ describe('vectors/entry-v2.json', () => {
     expect(file.votes.closings.map(c => c.copies.length)).toEqual([0, 1, 5])
     for (const c of file.votes.closings) {
       const copies = c.copies.map(hexToBytes), count = copies.length
-      const digest = keyed('closing', blake3(encodeKernelCbor([c.throughMs, count])), count === 0 ? new Uint8Array(32) : tree(copies))
+      const digest = keyed('closing', blake3(encodeKernelCbor([c.afterMs, c.throughMs, count])), count === 0 ? new Uint8Array(32) : tree(copies))
       expect(hex(digest)).toBe(c.digest)
-      expect(hex(closingDigest(c.throughMs, copies))).toBe(c.digest)
+      expect(hex(closingDigest(c, copies))).toBe(c.digest)
       for (const [index, copy] of copies.entries()) {
         const place = { count, index, path: c.paths[index]!.map(hexToBytes) }
-        expect(closingHolds(digest, c.throughMs, copy, place)).toBe(true)
-        expect(closingHolds(digest, c.throughMs + 1, copy, place)).toBe(false)
-        expect(closingHolds(digest, c.throughMs, new Uint8Array(32), place)).toBe(false)
-        expect(closingHolds(digest, c.throughMs, copy, { ...place, count: count + 1 })).toBe(false)
-        if (count > 1) expect(closingHolds(digest, c.throughMs, copy, { ...place, index: (index + 1) % count })).toBe(false)
+        expect(closingHolds(digest, c, copy, place)).toBe(true)
+        expect(closingHolds(digest, { ...c, throughMs: c.throughMs + 1 }, copy, place)).toBe(false)
+        expect(closingHolds(digest, { ...c, afterMs: c.afterMs - 1 }, copy, place)).toBe(false)
+        expect(closingHolds(digest, c, new Uint8Array(32), place)).toBe(false)
+        expect(closingHolds(digest, c, copy, { ...place, count: count + 1 })).toBe(false)
+        if (count > 1) expect(closingHolds(digest, c, copy, { ...place, index: (index + 1) % count })).toBe(false)
       }
     }
   })
@@ -188,7 +191,7 @@ describe('vectors/entry-v2.json', () => {
     expect(said[7]!.places).toEqual([{ ...said[1]!.places[0], under: step, entry: new Uint8Array(32).fill(0x81) }])
     expect(said[1]!.places[0]!.entry).not.toEqual(said[7]!.places[0]!.entry)
     // Whom the step names, they agree on where everything goes on, and nobody names a first word there
-    expect(said[8]!.agreements).toEqual([{ under: step, topic: null, after: hexToBytes(step.hash), from: 0, try: 0, step: 'propose', answer: said[1]!.agreements[0]!.answer, backed: null, votes: [], throughMs: 1_766_499_999_995 }])
+    expect(said[8]!.agreements).toEqual([{ under: step, topic: null, after: hexToBytes(step.hash), from: 0, try: 0, step: 'propose', answer: said[1]!.agreements[0]!.answer, backed: null, votes: [], span: { afterMs: 1_766_499_400_000, throughMs: 1_766_499_999_995 } }])
     expect([said[8]!, said[1]!].map(v => byStep(v.agreements[0]!))).toEqual([true, false])
     // Neither the same number nor a lower one makes it the same step or a wrong one
     expect([said[9]!, said[10]!].map(v => v.places)).toEqual([[{ ...said[1]!.places[0], under: other }], [{ ...said[7]!.places[0], under: first }]])
@@ -275,11 +278,6 @@ describe('vectors/entry-v2.json', () => {
     for (const r of file.refused) expect(() => decodeEntry(hexToBytes(r.bytes)), r.name).toThrow(r.code ?? undefined)
   })
 
-  it('an entry that a program vouches for', () => {
-    const v = file.program, headCbor = hexToBytes(v.head)
-    expect(hex(keyed('id/program', blake3(headCbor), blake3(encodeKernelCbor(['do/0', hexToBytes(v.payload)]))))).toBe(v.id)
-  })
-
   it('the module makes the same, from the same values', () => {
     for (const v of [...file.entries, ...file.chain]) {
       const list = v.parts.map(p => partOf(p.json)), h = headOf(v.values)
@@ -295,7 +293,6 @@ describe('vectors/entry-v2.json', () => {
       for (const c of v.copies) if (c.sealing === null) expect(hex(encodeEntry(decodeEntry(hexToBytes(c.bytes))))).toBe(c.bytes)
         else expect(hex(encodeSentEntry(decodeSentEntry(hexToBytes(c.bytes))))).toBe(c.bytes)
     }
-    expect(hex(programEntryId(headOf(file.program.values), hexToBytes(file.program.payload)))).toBe(file.program.id)
   })
 })
 
@@ -337,7 +334,6 @@ interface Vectors {
       readonly name: string; readonly holds: boolean; readonly values: HeadValues; readonly author: string; readonly id: string; readonly signature: string
       readonly parts: readonly { readonly name: string; readonly json: string; readonly salt: string; readonly place: number; readonly way: readonly string[] }[]
     }[]
-    readonly closings: readonly { readonly throughMs: number; readonly copies: readonly string[]; readonly digest: string; readonly paths: readonly (readonly string[])[] }[]
+    readonly closings: readonly { readonly afterMs: number; readonly throughMs: number; readonly copies: readonly string[]; readonly digest: string; readonly paths: readonly (readonly string[])[] }[]
   }
-  readonly program: { readonly values: HeadValues; readonly head: string; readonly payload: string; readonly id: string }
 }

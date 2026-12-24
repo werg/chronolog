@@ -30,6 +30,9 @@ export interface TopicPlace extends VoteQuestion {
   readonly entry: Uint8Array
 }
 
+/** Everything dated after `afterMs` and up to `throughMs`. */
+export interface ClosingSpan { readonly afterMs: number; readonly throughMs: number }
+
 /** One step of an agreement on a question that the first votes left open. */
 export type AgreementStep = VoteQuestion & {
   /** Counted from 0. */
@@ -42,8 +45,8 @@ export type AgreementStep = VoteQuestion & {
   readonly backed: number | null
   /** The first votes it rests on, one of each voter. For a closing they say what is in it. None `byStep`. */
   readonly votes: readonly Uint8Array[]
-  /** Up to when the closing goes; `null` in a topic's history. */
-  readonly throughMs: number | null
+  /** What the closing is about; `null` in a topic's history. */
+  readonly span: ClosingSpan | null
 } | {
   readonly step: 'prevote' | 'precommit'
   /** `null`: none in this try. It never says that nothing comes there. */
@@ -88,17 +91,14 @@ const PLACE = entryUse('place'), CLOSING = entryUse('closing')
 export const HISTORY_START: Uint8Array = new Uint8Array(32)
 /** What stands for a history that `entry` went on from `after`. */
 export const historyAfter = (after: Uint8Array, entry: Uint8Array): Uint8Array => hashPair(PLACE, after, entry)
-/** The digest of a closing from what it says: up to when it goes, how many copies are in and their root (`HISTORY_START` for none). */
-export const overClosing = (throughMs: number, count: number, root: Uint8Array): Uint8Array => hashPair(CLOSING, blake3Sync(encodeKernelCbor([throughMs, count])), root)
-/**
- * A closing: everything of a domain after the closing before it and up to `throughMs`. Of that these
- * copies are in, ascending, and all others are out.
- */
-export const closingDigest = (throughMs: number, copies: readonly Uint8Array[]): Uint8Array => overClosing(throughMs, copies.length, copies.length === 0 ? HISTORY_START : copiesRoot(copies))
+/** The digest of a closing from what it says: which time it is about, how many copies are in and their root (`HISTORY_START` for none). */
+export const overClosing = ({ afterMs, throughMs }: ClosingSpan, count: number, root: Uint8Array): Uint8Array => hashPair(CLOSING, blake3Sync(encodeKernelCbor([afterMs, throughMs, count])), root)
+/** A closing: of everything of a domain dated in `span` these copies are in, ascending, and all others are out. */
+export const closingDigest = (span: ClosingSpan, copies: readonly Uint8Array[]): Uint8Array => overClosing(span, copies.length, copies.length === 0 ? HISTORY_START : copiesRoot(copies))
 /** Whether `copy` is in the closing `digest` stands for: the `index`-th of `count`, with its way (`copyPath`). */
-export function closingHolds(digest: Uint8Array, throughMs: number, copy: Uint8Array, { count, index, path }: { readonly count: number; readonly index: number; readonly path: readonly Uint8Array[] }): boolean {
+export function closingHolds(digest: Uint8Array, span: ClosingSpan, copy: Uint8Array, { count, index, path }: { readonly count: number; readonly index: number; readonly path: readonly Uint8Array[] }): boolean {
   const root = index >= 0 && index < count ? copiesRootBy(copy, index, count, path) : null
-  return root !== null && compareBytes(overClosing(throughMs, count, root), digest) === 0
+  return root !== null && compareBytes(overClosing(span, count, root), digest) === 0
 }
 
 const STEPS = ['propose', 'prevote', 'precommit'] as const
@@ -131,7 +131,7 @@ export function voteParts(vote: Partial<Vote>): EntryPart[] {
     ...seen.length === 0 ? [] : [['seen', [...seen].sort(compareBytes)] as EntryPart],
     ...[...places].sort(compareQuestions).map((p, n): EntryPart => [`place/${n}`, p.topic, p.after, p.from, p.entry]),
     ...[...agreements].sort(compareSteps).map((a, n): EntryPart => [`agree/${n}`, a.topic, a.after, a.from, a.try, a.step, a.answer,
-      ...a.step === 'propose' ? [a.backed, [...a.votes].sort(compareBytes), a.throughMs] : []]),
+      ...a.step === 'propose' ? [a.backed, [...a.votes].sort(compareBytes), a.span?.afterMs ?? null, a.span?.throughMs ?? null] : []]),
   ]
 }
 
@@ -142,14 +142,14 @@ function readQuestion([topic, after, from]: readonly unknown[], under: StepName,
   return (onSteps || (topic === null && !sameStep(under, NO_STEP))) && bytesToHex(after) === under.hash ? question : null
 }
 function readStep(values: readonly unknown[], under: StepName, ofAuthority: boolean): AgreementStep | null {
-  const question = readQuestion(values, under, ofAuthority), [, , , number, step, answer, backed, votes, throughMs] = values
+  const question = readQuestion(values, under, ofAuthority), [, , , number, step, answer, backed, votes, afterMs, throughMs] = values
   if (question === null || !isCount(number)) return null
   const at = { ...question, try: number }
   if (step === 'prevote' || step === 'precommit') return values.length === 6 && (answer === null || isDigest(answer)) ? { ...at, step, answer } : null
-  if (step !== 'propose' || values.length !== 9 || !isDigest(answer) || !isDigests(votes) || (votes.length === 0) !== byStep(question)) return null
+  if (step !== 'propose' || values.length !== 10 || !isDigest(answer) || !isDigests(votes) || (votes.length === 0) !== byStep(question)) return null
   if (backed !== null && !(isCount(backed) && backed < number)) return null
-  return question.topic === null ? isCount(throughMs) ? { ...at, step, answer, backed, votes, throughMs } : null
-    : throughMs === null ? { ...at, step, answer, backed, votes, throughMs } : null
+  if (question.topic !== null) return afterMs === null && throughMs === null ? { ...at, step, answer, backed, votes, span: null } : null
+  return isCount(afterMs) && isCount(throughMs) && afterMs <= throughMs ? { ...at, step, answer, backed, votes, span: { afterMs, throughMs } } : null
 }
 
 /** A part shown alone can't tell that `under` is missing, so a vote from before the first step says so. Null where it is missing or malformed. */

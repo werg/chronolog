@@ -25,6 +25,8 @@ const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequence
 export interface Gate {
   paused: boolean
   refused: number
+  /** The service answers this device nothing but signals and the keys that they are checked with, by which devices find each other. */
+  off?: boolean
   /** Rewrite what the relay hands this device (a forging relay). */
   relay?: (signals: readonly RelayedSignal[]) => readonly RelayedSignal[]
   /** Fail this device's relay sends (it dropped off the network). */
@@ -61,6 +63,7 @@ function pushHub(service: LogService) {
 function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, gate: Gate): LogServiceApi {
   const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => {
     gate.requests.push(m)
+    if (gate.off === true && !/signal|presence|^keys$/iu.test(m)) return Promise.reject(new Error('SERVICE_OFF'))
     if (gate.paused && PULLS.has(m)) {
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
@@ -155,7 +158,10 @@ export interface MeshPageOptions {
   readonly lingerMs?: number
   readonly workers?: readonly number[]
   readonly iceProvider?: boolean
-  readonly finality?: (service: LogService) => SettlementPolicy
+  readonly finality?: (service: LogService, devices: readonly Identity[]) => SettlementPolicy
+  /** Those who sign the states others start from, and how many of them it takes; without it the owner alone. */
+  readonly roots?: { readonly by: readonly number[]; readonly quorum: number }
+  readonly firstQueries?: OpenLogApplicationOptions['firstQueries']
   readonly retry?: { readonly baseMs: number; readonly maxMs: number }
   readonly timeoutMs?: number
   readonly unlinkable?: readonly number[]
@@ -163,7 +169,7 @@ export interface MeshPageOptions {
   readonly clockOffsetsMs?: readonly number[]
 }
 
-const MESH_PAGE_OPTIONS = optionKeys<MeshPageOptions>()(['writers', 'mesh', 'presenceTtlMs', 'lingerMs', 'workers', 'iceProvider', 'finality', 'retry', 'timeoutMs', 'unlinkable', 'clockOffsetsMs'])
+const MESH_PAGE_OPTIONS = optionKeys<MeshPageOptions>()(['writers', 'mesh', 'presenceTtlMs', 'lingerMs', 'workers', 'iceProvider', 'finality', 'roots', 'firstQueries', 'retry', 'timeoutMs', 'unlinkable', 'clockOffsetsMs'])
 
 export async function meshPage(n: number, options: MeshPageOptions = {}): Promise<Page> {
   assertKnownOptions(options, MESH_PAGE_OPTIONS, 'meshPage')
@@ -173,7 +179,8 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
   const secretKey = generateEpochKey()
   const genesis = await createLog(service, {
     creator: owner,
-    ...(options.finality !== undefined ? { finality: options.finality(service) } : {}),
+    ...(options.finality !== undefined ? { finality: options.finality(service, identities) } : {}),
+    ...(options.roots !== undefined ? { signers: { roots: { keys: options.roots.by.map(i => identities[i]!.id), quorum: options.roots.quorum } } } : {}),
     domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
       { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
@@ -239,6 +246,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
       const app = await LogApplicationSession.open({
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0, ...clockOf(i),
         ...(checkpoints !== undefined ? { checkpoints } : {}),
+        ...(options.firstQueries !== undefined ? { firstQueries: options.firstQueries } : {}),
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
         ...(peers ? { peers: { ...connector(i), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 } } : {}),
       })
