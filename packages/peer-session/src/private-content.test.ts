@@ -36,15 +36,20 @@ it('is not sealed or sent again because the key changed, and whoever comes later
   const put = vi.spyOn(p.host, 'putContent'), app = await p.open(p.member)
   await p.run(p.a)
   await p.settle(p.a, app)
-  await p.a.publishCheckpoint('os')
+  const parts = new Set<string>()
+  const publish = async (from: LogApplicationSession) => {
+    for (const { bundle } of await from.publishCheckpoint('os')) for (const root of bundle!.roots) for (const part of [root, ...decodeCasNode((await from.cas.getRaw(root, 'public'))!).links]) parts.add(part)
+  }
+  await publish(p.a)
   await p.rotate(2, p.a, app)
-  // Each file is one node of its size, with a few bytes around it
-  const files = () => put.mock.calls.flatMap(([request]) => request.body.nodes).filter(({ encoded }) => encoded.length >= 60 * KB && encoded.length < 61 * KB)
+  // Each file is one node of its size, with a few bytes around it. The last part of a checkpoint can be as long
+  const files = () => put.mock.calls.flatMap(([request]) => request.body.nodes).filter(({ hash, encoded }) => !parts.has(hash) && encoded.length >= 60 * KB && encoded.length < 61 * KB)
+  expect(parts.size).toBeGreaterThan(1)
   expect(files()).toHaveLength(4)
   put.mockClear()
   await p.run(app, { program: 1 })
   await p.settle(p.a, app)
-  await app.publishCheckpoint('os')
+  await publish(app)
   expect(files().length).toBe(0)
   // It gets the keys of both epochs, and needs the first for what was sealed then
   const later = await p.open(p.member, 2)
