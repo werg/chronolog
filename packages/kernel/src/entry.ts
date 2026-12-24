@@ -402,20 +402,21 @@ export interface SentEntry {
 }
 
 /** What gets sealed: the seed and all parts but `content`. */
-export function entryContents(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {
+export function entryContents(seed: Uint8Array, parts: readonly EntryPart[], keys: readonly WholeKey[] = []): Uint8Array {
   assertNames(parts)
-  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts])
+  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts, ...keys.length === 0 ? [] : [keys]])
 }
 
 /** What was sealed in `sent`, or null if it doesn't give the root in clear: then this copy is none, for every member alike. */
-export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents: Uint8Array): { readonly seed: Uint8Array; readonly parts: readonly EntryPart[] } | null {
+export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents: Uint8Array): { readonly seed: Uint8Array; readonly parts: readonly EntryPart[]; readonly keys: readonly WholeKey[] } | null {
   try {
     const value = decodeKernelCbor(contents)
-    if (!Array.isArray(value) || value.length !== 2) return null
-    const [seed, sealed] = value as [Uint8Array, EntryPart[]]
+    if (!Array.isArray(value) || value.length < 2 || value.length > 3) return null
+    const [seed, sealed, keys = []] = value as [Uint8Array, EntryPart[], WholeKey[]?]
+    if (value.length === 3 && (!Array.isArray(keys) || keys.length === 0 || keys.some(key => idOfKey(key) === null))) return null
     if (!Array.isArray(sealed) || !sealed.every(Array.isArray) || sealed.some(([name]) => name === 'content')) return null
     const parts = sent.content === null ? sealed : [sent.content.part, ...sealed]
-    return compareBytes(entryRoot(seed, parts), sent.root) === 0 ? { seed, parts } : null
+    return compareBytes(entryRoot(seed, parts), sent.root) === 0 ? { seed, parts, keys } : null
   } catch { return null }
 }
 

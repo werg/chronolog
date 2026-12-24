@@ -41,6 +41,8 @@ export interface LogSessionAuthoringAccess {
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
+  readonly keyOf: LogSession['keyOf']
+  readonly keyInLog: LogSession['keyInLog']
   readonly service: LogServiceApi | null
   readonly online: boolean
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
@@ -275,7 +277,7 @@ const idOf = (open: Omit<Entry, 'seal'>): Uint8Array => entryId(open.head, entry
  * Entries of this device, of domains with one label, as everybody gets them: signed, and in a private
  * domain sealed for its readers. Without a key of the group they stay here (`unsealed`) until it comes.
  */
-export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'identity' | 'getGroupKey' | 'privacyAt' | 'pseudonymFor'>, own: readonly OwnEntry[]): Promise<KeptEntry[]> {
+export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'identity' | 'getGroupKey' | 'privacyAt' | 'pseudonymFor' | 'keyOf' | 'keyInLog'>, own: readonly OwnEntry[]): Promise<KeptEntry[]> {
   const labelOf = (domain: string) => domainLabel(session.domainSpecs.get(domain))!, { signingSeed } = session.identity
   if (own.length === 0) return []
   const label = labelOf(own[0]!.domain), ids = own.map(({ open }) => idOf(open))
@@ -303,7 +305,8 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
       seed = as.seed
       open = hiddenAround({ ...open, seal }, as.by)
     }
-    const id = idOf(open), contents = entryContents(open.seed, open.parts), sealing = await sealFor(label, epoch, key, contents, id), copy = entryCopy(id, sealing)
+    const id = idOf(open), said = readEntry(own[i]!.open, { id: ids[i]!, copy: ids[i]! })
+    const contents = entryContents(open.seed, open.parts, keysInside(said, open.head.by, session.keyOf, session.keyInLog)), sealing = await sealFor(label, epoch, key, contents, id), copy = entryCopy(id, sealing)
     const sent = { head: open.head, root: entryRoot(open.seed, open.parts), content: open.parts[0]![0] === 'content' ? showPart(open.seed, open.parts, 0) : null, sealing }
     bySigner.set(seed, [...bySigner.get(seed) ?? [], { i, at: open.head.at ?? 0, id, copy, sent, contents }])
   }
@@ -326,7 +329,7 @@ export function ownEntryOf(row: KeptEntry): OwnEntry {
   const entry = decodeAnyEntry(row.entry!)
   if (!('sealing' in entry)) { const { seal, ...open } = entry; return { domain: row.domain, open, seal } }
   const inside = readContents(entry, row.contents!)!
-  if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, ...inside } }
+  if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, seed: inside.seed, parts: inside.parts } }
   const { seal, ...open } = entryFromPart(inside.parts.at(-1)!)
   return { domain: row.domain, open, seal }
 }

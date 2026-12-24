@@ -123,6 +123,8 @@ export interface InnerEntry {
   readonly entry: LogEntry
   /** What was sealed (`entryContents`). */
   readonly contents?: Uint8Array
+  /** Whole keys that were sealed with it, of those who signed inside. */
+  readonly keys?: readonly WholeKey[]
 }
 /**
  * Why one can't be read: the group's key isn't here, or that of somebody who signed it. `broken`: this copy is none, for everybody.
@@ -140,11 +142,14 @@ export async function openEntry({ entry, id, copy }: OuterEntry, groupKey: (epoc
   }
   const inside = contents === null ? null : readContents(entry, contents)
   if (inside === null) return 'broken'
-  if (entry.head.at === null) return hiddenEntry({ head: entry.head, copy }, inside.parts, contents!, keyOf)
-  const read = readEntry({ head: entry.head, ...inside }, { id, copy })
+  const { seed, parts, keys } = inside, known = keysBeside(keys, keyOf)
+  if (entry.head.at === null) return withKeys(hiddenEntry({ head: entry.head, copy }, parts, contents!, known), keys)
+  const read = readEntry({ head: entry.head, seed, parts }, { id, copy })
   // The service couldn't check who signed along
-  return signedAlong(read, entry.seal, { id, copy }, keyOf) ?? { entry: read, contents: contents! }
+  return withKeys(signedAlong(read, entry.seal, { id, copy }, known) ?? { entry: read, contents: contents! }, keys)
 }
+
+const withKeys = (opened: InnerEntry | NotOpened, keys: readonly WholeKey[]): InnerEntry | NotOpened => keys.length > 0 && typeof opened !== 'string' && 'entry' in opened ? { ...opened, keys } : opened
 
 /** Whether what nobody but the group could check holds too: who signs along, and an entry taken over. */
 function signedAlong(entry: LogEntry, seal: EntrySeal, ids: { readonly id: Uint8Array; readonly copy: Uint8Array }, keyOf: KeyOf): NotOpened | null {
@@ -213,6 +218,10 @@ export const signerKeys = (entries: readonly Uint8Array[], keyOf: KeyOf): WholeK
 export const signersIn = ({ head, along, takes }: LogEntry): Uint8Array[] =>
   [...new Map([head.by, ...along, ...takes === null ? [] : [takes.entry.head.by, ...takes.entry.along]].map(id => [bytesToHex(id), id])).values()]
 
+/** Of those who signed inside a sealed entry, whom nobody outside sees: the keys that the log isn't known to have (`inLog`). They are sealed with it. */
+export const keysInside = (said: LogEntry, by: Uint8Array, keyOf: KeyOf, inLog: (id: string) => boolean): WholeKey[] =>
+  wholeKeys(signersIn(said).filter(id => !equalBytes(id, by) && !inLog(bytesToHex(id))), keyOf)
+
 /** What the log has of an entry: nothing this device alone could add. */
 export const asSent = ({ domain, label, id, copy, at, entry, pruned }: StoredLogEntry): StoredLogEntry =>
   ({ domain, label, id, copy, at, ...(entry === undefined ? {} : { entry }), ...(pruned === true ? { pruned } : {}) })
@@ -248,7 +257,7 @@ export function keptEntry(row: KeptEntry): LogEntry | null {
   if (!('sealing' in entry)) return readEntry(entry, ids)
   const inside = row.contents === undefined ? null : readContents(entry, row.contents)
   if (inside === null) return null
-  if (entry.head.at !== null) return readEntry({ head: entry.head, ...inside }, ids)
+  if (entry.head.at !== null) return readEntry({ head: entry.head, seed: inside.seed, parts: inside.parts }, ids)
   const inner = entryFromPart(inside.parts.at(-1)!)
   return readEntry(inner, { id: entryId(inner.head, entryRoot(inner.seed, inner.parts)), copy: ids.copy })
 }
@@ -442,7 +451,7 @@ export class EntryLogs {
       const { entry: sent, id } = entryRow(this.#host.logId, record, row.entry!).outer
       if (!('sealing' in sent)) { out.push({ entry: row.entry!, sealing: null }); continue }
       const secret = await keyOf(sent.sealing.epoch), contents = secret === null ? null : await openSealing(sent, id, secret), inside = contents === null ? null : readContents(sent, contents)
-      if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, ...inside, seal: sent.seal }), sealing: sealingDigest(sent.sealing) })
+      if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, seed: inside.seed, parts: inside.parts, seal: sent.seal }), sealing: sealingDigest(sent.sealing) })
     }
     return out
   }
@@ -504,7 +513,7 @@ export class EntryLogs {
         // It may have come twice while it was opened
         if (held.has(copy)) continue
         const kept = { ...row, ...unsent, ...contents }
-        this.#host.learn([...outerSigners(outer.entry), ...entry === null ? [] : signersIn(entry)], keyOf, source === 'service' || (stored && one.unsent !== true))
+        this.#learn(outer, opened, keyOf, source === 'service' || (stored && one.unsent !== true))
         this.hold(domain, kept, entry)
         if (source === 'peer') held.get(copy)!.byPeer = true
         if (!('entry' in opened)) this.#unread.set(copy, { domain, missing: missingIn(opened) })
@@ -606,6 +615,7 @@ export class EntryLogs {
         if (verdict === 'later' || verdict === 'too old') { this.#unread.set(copy, of); continue }
         if (verdict !== 'take') { held.delete(copy); this.#leave(one.row); continue }
         const row = { ...one.row, ...opened.contents === undefined ? {} : { contents: opened.contents } }
+        this.#learn(outer, opened, this.#host.keyOf, false)
         this.hold(domain, row, opened.entry)
         // It may have stood under another id until now
         this.#host.drop(one.row, null)
@@ -616,6 +626,12 @@ export class EntryLogs {
       this.#tell(domain, readable)
     }
     return more
+  }
+
+  /** Whose signatures are held with an entry is known by key from now on. Of those inside a sealed one the service knows nothing. */
+  #learn(outer: OuterEntry, opened: InnerEntry | { readonly missing: unknown }, keyOf: KeyOf, there: boolean): void {
+    this.#host.learn(outerSigners(outer.entry), keyOf, there)
+    if ('entry' in opened && 'sealing' in outer.entry) this.#host.learn(signersIn(opened.entry), keysBeside(opened.keys ?? [], keyOf), false)
   }
 
   /** The service gave `given` of a domain, and that was all it has: what is held here beside them goes to it again, at best effort. */

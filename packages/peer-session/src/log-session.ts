@@ -5610,6 +5610,8 @@ export class LogSession {
   /** Whose keys the service has, as far as this device knows: what they signed goes to it without. */
   readonly #keysThere = new Set<string>()
   readonly #keysCame = new Set<() => void>()
+  /** Whether any reader of the log can ask for this key: the service has it, or it is a member's. */
+  readonly keyInLog = (id: string): boolean => this.#keysThere.has(id) || this.#authorityView?.latest().registers.devices.has(id) === true
 
   /** `ask` is asked for keys that are missing here, until the returned function is called. */
   askForKeys(ask: (ids: readonly PrincipalId[]) => void): () => void {
