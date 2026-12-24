@@ -8,7 +8,7 @@
 import { readFile } from 'node:fs/promises'
 import { authorId, bytesToHex, NO_STEP } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
+import { decodeEntry, encodeEntry, entryId, entryRoot, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
@@ -22,9 +22,10 @@ const idOf = (...at: (string | number)[]) => new Uint8Array(Buffer.from(at.join(
 
 const engine = await createWasiProtocolEngine({ bytes: await readFile(new URL('../packages/materializer/wasm/engine.wasm', import.meta.url)), manifest: PROTOCOL_ENGINE_MANIFESTS.bft })
 const ids = Array.from({ length: n }, (_, i) => { const id = new Uint8Array(32); new DataView(id.buffer).setUint32(0, i + 1); return id })
-const questions = Array.from({ length: count }, (_, i): VoteQuestion => ({ under: NO_STEP, topic: `account/${i}`, after: HISTORY_START, from: FROM }))
+const questions = Array.from({ length: count }, (_, i): VoteQuestion => ({ under: NO_STEP, topic: null, after: idOf('question', i), from: FROM }))
 const voters = { from: FROM, signers: ids.map(bytesToHex) }
 const first = new Map(questions.map(q => [q, firstToPropose(DOMAIN, q, voters, 0)]))
+const span = { afterMs: FROM - 1, throughMs: FROM }
 const answer = new Uint8Array(32).fill(0xab), named = Array.from({ length: Math.min(1_024, Math.ceil(n * 2 / 3)) }, (_, i) => idOf('first', String(i).padStart(4, '0')))
 
 const store = new MemoryBytesStore(), log: AgreeingVote[] = [], own: AgreementStep[][] = [], agreed: AgreedAnswer[] = []
@@ -36,9 +37,9 @@ const driver = new VoteAgreements({
   clock: { now: () => 0, after: (_, run) => { timers.add(run); return () => { timers.delete(run) } } },
   host: {
     votes: () => log.filter(v => v.by === ids[SELF]),
-    propose: () => ({ answer, votes: named, span: null }),
+    propose: () => ({ answer, votes: named, span }),
     judge: () => 'valid',
-    vote: said => { own.push([...said.agreements]); return Promise.resolve([{ id: idOf('own', own.length), by: ids[SELF]!, places: [], agreements: said.agreements }]) },
+    vote: said => { own.push([...said]); return Promise.resolve([{ id: idOf('own', own.length), by: ids[SELF]!, agreements: said }]) },
     askOwn: heard => { for (const id of ids) heard(id) },
     handOn: () => undefined,
     agreed: (_, a) => { agreed.push(a) },
@@ -51,9 +52,9 @@ async function others(step: AgreementStep['step'], round: number, say: Uint8Arra
   for (const [i, by] of ids.entries()) {
     if (i === SELF) continue
     const agreements = questions.filter(q => step !== 'propose' || (first.get(q)! + round) % n === i).map((q): AgreementStep => step === 'propose'
-      ? { ...q, try: round, step, answer, backed: null, votes: named, span: null } : { ...q, try: round, step, answer: say })
+      ? { ...q, try: round, step, answer, backed: null, votes: named, span } : { ...q, try: round, step, answer: say })
     if (agreements.length === 0) continue
-    driver.receive({ id: idOf(step, round, i), by, places: [], agreements })
+    driver.receive({ id: idOf(step, round, i), by, agreements })
     received++
     await driver.settled()
   }

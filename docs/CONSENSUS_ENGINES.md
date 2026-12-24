@@ -53,10 +53,10 @@ to a session and changes it with a rotation. Both work alike:
 record in the journal, one answer. `VoteAgreements` (`vote-agreements.ts`) runs one for each open question.
 There are two kinds, and **a vote says the same thing in both: only where it is kept differs.**
 
-- **In a log, whatever first votes left open:** what comes next in a topic's
-  [history](FINALITY.md#histories-by-topic), or a closing. The votes are entries (`agree/n`, [ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). They
+- **In a log, whatever first votes left open:** a closing, or a settlement of what comes next in many topics'
+  [histories](FINALITY.md#histories-by-topic) at once. On one topic alone there is no agreement. The votes are entries (`agree/n`, [ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). They
   travel, are kept and are shown to others like any vote, and one vote carries this device's steps on all open
-  questions. What was agreed is shown by the votes that precommit it (`agreedBy`), without the engine. **No session opens it yet.**
+  questions. What was agreed is shown by the votes that precommit it (`agreedBy`), without the engine. A session opens it for the closings of windows. **Not wired yet:** settlements, which `PlaceVoter` asks for by itself.
 - **For batches, which one comes after the last** (`BatchVoter`). Nobody gives a first word on that. Each step is a short
   signed message, sent from member to member and gone once the batch is settled. The precommits make the
   certificate. A log would otherwise get two votes of each member for every batch.
@@ -66,20 +66,17 @@ What follows goes for both, if it doesn't say otherwise.
 - **The voters come with each question,** and may be others for the next one. Nobody is named beforehand,
   and they take turns to propose. A vote on one question counts for no other. Whoever has no vote in a question
   counts the precommits and never loads the engine.
-- **The first vote goes through the same journal** (`first`). It is written down before it goes out, so after a
-  crash the same one goes out again and never another.
+- **First words are no business of the driver.** They stand in the voter's own chain of votes, where only the first one on a place counts. `OwnVotes` writes each vote
+  into the same journal before it goes out, so after a crash the same one goes out again and never another.
 - **After every start a voter first asks the others what it said before** (`askOwn`), and says nothing until they answer.
   Its journal may be an old copy, and several voters restored from one backup would otherwise all
   contradict themselves at once. It takes answers of more than two thirds of the weight, its own included, however long that
   takes: with fewer nothing gets agreed anyway. Whoever votes alone waits for anybody who holds the log, 5 s at most.
-- **Where the quorum needs everybody, as in a log of three, more than half are enough for a first word after 30 s.** Such a log goes on by
-  first words while one is away. It opens no way to two results: a second one would take a second vote from every voter, so
-  one intact journal rules it out, whoever answered.
 - **A voter that knows of a loss is silent on everything that could have been open.** It writes an entry of its own with a
   random number, and votes again only on what has that entry in its past (`after`): behind the batch that holds it, or a closing that covers it.
   That was made after the loss, so it can't have voted there before. No clock is asked, and any number of voters may have lost theirs.
   If too few are left to settle what is open, only a step of the log helps.
-- **If the others show it a vote that its journal doesn't know, the journal is an old copy,** and counts as lost. The vote is never taken over:
+- **If the others show it a vote that its journal doesn't know, the journal is an old copy,** and counts as lost, also where the question is decided already. The vote is never taken over:
   there may be others that nobody has yet. If one turns up only after it has spoken since the start, it says nothing more at all until the next start: somebody else may be using its key.
 - **An old copy that nobody notices counts like a liar.** That takes a copy of a whole running machine, put back while the votes it gave since were still on
   their way, or had reached only those who are silent. Asking makes that rarer and can't rule it out: nobody shows a vote that nobody has.
@@ -89,14 +86,14 @@ What follows goes for both, if it doesn't say otherwise.
   itself (`named`). First they agree on the closing that everything goes on from, and then they have the say from there (`follow`), each with a new first word.
   One vote is given under one step. A device that changes sides leaves its open questions (`leave`) and can take them up again.
 - **A proposal leaves its proposer no choice.** It names the first votes it rests on, and these allow one
-  answer (`placeProposal`). A voter who lacks one of those votes, an entry they name, or what tells whether that
+  answer (`placeSettled` for topics). A voter who lacks one of those votes, an entry they name, or what tells whether that
   entry may come next gives no vote. The host asks for it, first of all the proposer, who has to have it.
   An entry dated too far ahead by the voter's own clock doesn't count, unless more than half of the named votes are for it. That
   can come out otherwise in the next try, so voters whose clocks differ agree as soon as the slowest is there.
-- **The turn to propose moves on by one with every place** of a history, also with a refused entry. The signed state counts them, so whoever starts from a checkpoint counts the same. Between closings it follows from the digest of the last one. A
-  liar is first no more often than anybody else, whatever it writes there.
-- **The wait for a proposal follows the voter.** It begins with 3 s. After that it goes by how long this voter's first
-  votes take to get here, which come in every place: there and back, and half as much again, between 0.5 and 6 s. One that proposes nothing at its turn gets half as long each time, until a proposal of its comes.
+- **The turn to propose moves on by one with every answer.** Between closings it follows from the digest of the last one, and a settlement says its own number. After a settlement those
+  whose votes it went by have their turns before all others (`ahead`), so somebody who is asleep is waited for once. A liar that votes all the time gets no more turns than any other that does.
+- **The wait for a proposal follows the voter.** It begins with 3 s. After that it goes by how long this voter's
+  words take to get here after the own ones (`took`), which come all the time: there and back, and half as much again, between 0.5 and 6 s. One that proposes nothing at its turn gets half as long each time, until a proposal of its comes.
   *Nobody gets more than three times what the middle one of the voters needs,* so a liar that is always just in time
   holds up little, and one on a far slower line leaves its turn to the others. Every further try adds half a second, so an answer comes also when all lines get slow at once.
 - **Something missing never ends in silence.** The driver looks again when something arrives (`poke`), and by

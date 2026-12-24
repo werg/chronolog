@@ -1,0 +1,290 @@
+/**
+ * The histories of a domain's topics as the votes held show them (chronolog-ledger,
+ * docs/specs/10-MEMBER-CONSENSUS.md section 3). Needs no engine, no clock and no judgement of any entry: whoever
+ * holds the votes and the entries they name comes to the same.
+ *
+ * **What a voter says of a place** is one word, the first that its chain gives: the entry it named there, or the
+ * closing that comes next there, once it closed so far. So one `closed` is its word in every topic, also in those that
+ * nobody here has heard of, and nothing is listed by topic.
+ *
+ * **Closings come by the calendar** (`PlaceTimes.everyMs`), and at the end of a stretch of voters. A topic that is closed
+ * through a time has one history up to there, so its digest is made of the time alone (`historyClosed`).
+ *
+ * **What is final in a place** is what enough voters name (`placeWeight`), or what the first settlement says that
+ * covers it. A settlement names a vote of all voters but the weight that may lie, each with its chain up to there, and
+ * covers every place where all of them have a word: it is what more than half of them name, or else what the
+ * settlement lists. The settlements of a stretch follow one another, so everybody finds the same one first.
+ */
+import { bytesToHex, compareBytes, hexToBytes, NO_STEP } from '@chronolog/canonical'
+import { HISTORY_START, historyAfter, historyClosed, NEXT_CLOSING, type Settles, type VoteQuestion } from '@chronolog/kernel'
+import type { Stretch } from './log-anchors.js'
+import { CLOSES, comesNext, finalByVotes, inHistories, namedByMost, placeWeight, type TopicEntry } from './topic-histories.js'
+import { agreedBy, type AgreeingVote } from './vote-agreements.js'
+import { placeKey, type VoteBook } from './vote-book.js'
+import { reachedBy } from './vote-decision.js'
+
+/** A closing every `everyMs`. Voters name what is dated before one until `waitMs` after it. */
+export interface PlaceTimes { readonly everyMs: number; readonly waitMs: number }
+
+export const closingAt = (topic: string, atMs: number): TopicEntry => ({ id: CLOSES, atMs, writes: [topic], closes: true })
+
+/** Where a topic's history goes on. */
+export interface Place {
+  readonly stretch: Stretch
+  readonly question: VoteQuestion & { readonly topic: string }
+  readonly key: string
+  /** The last entry or closing in it. */
+  readonly last: TopicEntry
+  /** The closing that comes next here. */
+  readonly closesMs: number
+}
+
+/** The entries that may come before the closing that is next here: a little later ones too, but none of the next voters' time. */
+export const mayStand = (place: Place, entry: TopicEntry, { waitMs }: PlaceTimes): boolean =>
+  comesNext(entry, place.question.topic, place.last) && entry.atMs <= place.closesMs + (place.closesMs === place.stretch.untilMs ? 0 : waitMs)
+
+/** The first closing of the calendar at `ms` or later, and the last one up to it. */
+export const closingFrom = ({ everyMs }: PlaceTimes, ms: number): number => Math.ceil((ms + 1) / everyMs) * everyMs - 1
+export const closingUpTo = ({ everyMs }: PlaceTimes, ms: number): number => Math.floor((ms + 1) / everyMs) * everyMs - 1
+
+export interface Settlement {
+  readonly question: VoteQuestion
+  readonly answer: Uint8Array
+  readonly number: number
+  readonly stretch: Stretch
+  /** What the named votes say, and whose they are. */
+  readonly book: VoteBook
+  readonly voters: readonly string[]
+  readonly listed: ReadonlyMap<string, string>
+  /** What closes every topic in which none of them named anything. */
+  readonly closedMs: number
+  /** The votes that show it: those who agreed, the one that proposed it, and those it names. */
+  readonly votes: readonly string[]
+}
+
+export interface PlaceHistoriesHost {
+  readonly times: PlaceTimes
+  readonly genesisMs: number
+  /** Who votes on what is dated then, or null while that isn't known. */
+  stretchAt(ms: number): Stretch | null
+  /** An entry held and checked, by its id. */
+  entryOf(id: string): TopicEntry | undefined
+}
+
+interface Topic {
+  /** After the last closing that all topics have behind them (`forget`). */
+  readonly entries: TopicEntry[]
+  place: Place | null
+}
+
+/** The words of `voters` on a place; one without a word is left out. */
+export function wordsOn(book: VoteBook, place: Place, voters: readonly string[] = place.stretch.voters.signers): Map<string, string> {
+  const words = new Map<string, string>()
+  for (const by of voters) { const word = book.word(by, place.key, place.closesMs); if (word !== undefined) words.set(by, word.entry) }
+  return words
+}
+
+export class PlaceHistories {
+  readonly #host: PlaceHistoriesHost
+  readonly #topics = new Map<string, Topic>()
+  /** By topic, the digests of the histories after which some voter named something. */
+  readonly #named = new Map<string, Set<string>>()
+  /** The digests of the closings gone by, with their times. */
+  readonly #closings = new Map<string, number>()
+  #closingsMs: number
+  readonly #settlements: Settlement[] = []
+  readonly #asked: AgreeingVote[] = []
+  #read = 0
+  #book: VoteBook | null = null
+  #quietMs: number
+  readonly #wanted = new Set<string>()
+  /** What came in the places gone by after which somebody named something. */
+  readonly #answers = new Map<string, string>()
+
+  constructor(host: PlaceHistoriesHost) {
+    this.#host = host
+    this.#quietMs = this.#closingsMs = host.genesisMs - 1
+  }
+
+  /** Take what is new: `all` is every vote held with a step on a settlement, in the order they came. */
+  read(book: VoteBook, all: readonly AgreeingVote[]): void {
+    this.#book = book
+    this.#named.clear()
+    this.#name(book)
+    // What a settlement goes by counts there, also what a voter said that has shown another history since
+    for (const s of this.#settlements) this.#name(s.book)
+    for (; this.#read < all.length; this.#read++) this.#asked.push(all[this.#read]!)
+    this.#wanted.clear()
+    for (;;) {
+      this.#quiet()
+      for (const topic of this.#named.keys()) this.#advance(this.#topic(topic), topic)
+      if (!this.#settle()) return
+    }
+  }
+
+  #name(book: VoteBook): void {
+    for (const { key, topic } of book.named()) {
+      const after = key.slice(0, 64), afters = this.#named.get(topic)
+      if (afters === undefined) this.#named.set(topic, new Set([after]))
+      else afters.add(after)
+    }
+  }
+
+  get settlements(): readonly Settlement[] { return this.#settlements }
+  /** The question that the next settlement among the voters of `stretch` answers, and who proposes before the others: whose votes the last one went by. */
+  question(stretch: Stretch): { readonly question: VoteQuestion; readonly number: number; readonly ahead: readonly string[] } {
+    const last = this.#settlements.findLast(s => s.stretch.from === stretch.from)
+    return { question: { under: NO_STEP, topic: null, after: last?.answer ?? HISTORY_START, from: stretch.from }, number: (last?.number ?? -1) + 1, ahead: last?.voters ?? [] }
+  }
+  votesOn({ topic, after, from }: VoteQuestion): AgreeingVote[] {
+    return this.#asked.filter(v => v.agreements.some(s => s.topic === topic && s.from === from && compareBytes(s.after, after) === 0))
+  }
+
+  /** Through which time a topic is closed in which nobody named anything. */
+  get quietMs(): number { return this.#quietMs }
+  /** Through which time every topic is closed: everything dated up to then is in or out. */
+  get closedMs(): number {
+    let ms = this.#quietMs
+    for (const topic of this.#named.keys()) {
+      const { last } = this.place(topic) ?? {}
+      if (last !== undefined) ms = Math.min(ms, last.closes === true ? last.atMs : last.atMs - 1)
+    }
+    return ms
+  }
+  /** Entries that votes made final here and that are missing. What comes after them waits. */
+  get wanted(): readonly string[] { return [...this.#wanted] }
+
+  /** Every topic in which some voter named something. */
+  topics(): Iterable<string> { return this.#named.keys() }
+  /** Where the history of `topic` goes on, or null while nobody knows who votes there. */
+  place(topic: string): Place | null {
+    const t = this.#topic(topic)
+    this.#advance(t, topic)
+    return t.place
+  }
+  /** The history of `topic` after the closing that was forgotten last. */
+  history(topic: string): readonly TopicEntry[] {
+    const place = this.place(topic), { entries } = this.#topic(topic)
+    return place?.last.closes === true ? [...entries, place.last] : entries
+  }
+  /** What came in a place gone by, where that was said of it: an entry's id, or `CLOSES`. */
+  answered(key: string): string | undefined { return this.#answers.get(key) }
+  /** Whether an entry counts: `in` once it is in the history of every topic it writes, `out` once one of them has gone past it. */
+  standing(entry: TopicEntry): 'in' | 'out' | 'open' { return inHistories(entry, topic => this.history(topic)) }
+
+  /**
+   * The place after the closing of `ms`, for a voter whose word on all before it is that they close: a quiet topic then
+   * needs one exchange and not two. If enough name something there, all of them said so of what is before, and it closed.
+   */
+  placeAhead(place: Place, ms: number): Place | null {
+    const ahead = this.#closedAt(place.question.topic, ms)
+    return ahead?.stretch.from === place.stretch.from ? ahead : null
+  }
+
+  #topic(topic: string): Topic {
+    let t = this.#topics.get(topic)
+    if (t === undefined) this.#topics.set(topic, t = { entries: [], place: this.#closedAt(topic, this.#host.genesisMs - 1) })
+    return t
+  }
+  #closedAt(topic: string, ms: number): Place | null { return this.#placeAt(topic, historyClosed(ms), closingAt(topic, ms)) }
+  #placeAt(topic: string, after: Uint8Array, last: TopicEntry): Place | null {
+    const nextMs = last.closes === true ? last.atMs + 1 : last.atMs, stretch = this.#host.stretchAt(nextMs)
+    if (stretch === null) return null
+    const question = { under: NO_STEP, topic, after, from: stretch.from }
+    return { stretch, question, key: placeKey(question), last, closesMs: Math.min(stretch.untilMs, closingFrom(this.#host.times, nextMs)) }
+  }
+
+  #advance(t: Topic, topic: string): void {
+    // Who votes there may have come to be known
+    if (t.place === null) { const last = t.entries.at(-1); if (last === undefined) t.place = this.#closedAt(topic, this.#host.genesisMs - 1) }
+    const named = this.#named.get(topic)
+    for (let place = t.place; place !== null; t.place = place) {
+      const { question: { after }, closesMs } = place, here = bytesToHex(after)
+      if (named?.has(here) !== true) {
+        // Up to the next closing after which somebody named something, all is as in a topic where nobody did
+        let through = Math.min(this.#quietMs, place.stretch.untilMs)
+        for (const other of named ?? []) { const at = this.#closings.get(other); if (at !== undefined && at >= closesMs) through = Math.min(through, at) }
+        if (through < closesMs) return
+        place = this.#closedAt(topic, through)
+        if (place === null) return
+        continue
+      }
+      const answer = this.#answer(place)
+      if (answer === null) return
+      if (answer !== CLOSES && this.#host.entryOf(answer) === undefined) { this.#wanted.add(answer); return }
+      this.#answers.set(place.key, answer)
+      if (answer === CLOSES) place = this.#closedAt(topic, closesMs)
+      else {
+        const entry = this.#host.entryOf(answer)!
+        t.entries.push(entry)
+        place = this.#placeAt(topic, historyAfter(after, hexToBytes(answer)), entry)
+      }
+      if (place === null) return
+    }
+  }
+
+  /** What is final in a place, or null. */
+  #answer(place: Place): string | null {
+    const { policy, voters } = place.stretch, final = finalByVotes(policy, voters, wordsOn(this.#book!, place))
+    if (final !== null) return final
+    for (const s of this.#settlements) {
+      if (s.stretch.from !== place.stretch.from) continue
+      const listed = s.listed.get(place.key)
+      if (listed !== undefined) return listed
+      const words = wordsOn(s.book, place, s.voters), most = words.size < s.voters.length ? null : namedByMost(voters, words)
+      if (most !== null) return most
+    }
+    return null
+  }
+
+  /** How far enough voters closed, or all that a settlement names. */
+  #quiet(): void {
+    const host = this.#host, { times } = host
+    for (let stretch = host.stretchAt(this.#quietMs + 1); stretch !== null; stretch = host.stretchAt(this.#quietMs + 1)) {
+      const { policy, voters, from, untilMs } = stretch
+      let ms = reachedBy(voters, by => this.#book!.closedThrough(by), placeWeight(policy, voters))
+      for (const s of this.#settlements) if (s.stretch.from === from) ms = Math.max(ms, s.closedMs)
+      const through = ms >= untilMs ? untilMs : closingUpTo(times, ms)
+      if (through <= this.#quietMs) break
+      this.#quietMs = through
+    }
+    for (;;) {
+      const stretch = host.stretchAt(this.#closingsMs + 1)
+      if (stretch === null) return
+      const next = Math.min(stretch.untilMs, closingFrom(times, this.#closingsMs + 1))
+      if (next > this.#quietMs) return
+      this.#closings.set(bytesToHex(historyClosed(next)), this.#closingsMs = next)
+    }
+  }
+
+  /** Count the settlement that comes next, if the votes show one and those that it names are here. */
+  #settle(): boolean {
+    const froms = new Set(this.#asked.flatMap(v => v.agreements.map(s => s.from)))
+    for (const from of froms) {
+      const stretch = this.#host.stretchAt(from)
+      if (stretch?.from !== from) continue
+      const { question, number } = this.question(stretch), votes = this.votesOn(question), agreed = agreedBy(question, { ...stretch.voters, from }, votes)
+      if (agreed === null) continue
+      for (const vote of votes) for (const step of vote.agreements) {
+        if (step.step !== 'propose' || step.settles === undefined || compareBytes(step.answer, agreed.answer) !== 0) continue
+        const made = settledBy(this.#book!, stretch, step.votes.map(bytesToHex), step.settles)
+        if (made === null || step.settles.number !== number) continue
+        this.#name(made.book)
+        this.#settlements.push({ question, answer: agreed.answer, number, stretch, ...made, votes: [...new Set([...agreed.votes, vote.id, ...step.votes].map(bytesToHex))].sort() })
+        return true
+      }
+    }
+    return false
+  }
+}
+
+/** What a settlement among the voters of `stretch` says, or null while a vote it names is missing. */
+function settledBy(book: VoteBook, stretch: Stretch, votes: readonly string[], { places }: Settles): Pick<Settlement, 'book' | 'voters' | 'listed' | 'closedMs'> | null {
+  const named = book.asOf(votes)
+  if (named === 'invalid' || 'missing' in named) return null
+  const voters = named.voters(), question = { under: NO_STEP, from: stretch.from }
+  return {
+    book: named, voters, closedMs: Math.min(...voters.map(by => named.closedThrough(by))),
+    listed: new Map(places.map(p => [placeKey({ ...question, topic: p.topic, after: p.after }), compareBytes(p.answer, NEXT_CLOSING) === 0 ? CLOSES : bytesToHex(p.answer)])),
+  }
+}

@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { SignerSegment } from './log-anchors.js'
-import { comesBefore, comesNext, finalByVotes, finalHistory, inHistories, placeProposal, placeVote, placeWeight, type TopicEntry } from './topic-histories.js'
+import { comesBefore, comesNext, finalByVotes, inHistories, placeSettled, placeVote, placeWeight, type TopicEntry } from './topic-histories.js'
 
 const random = (seed: number) => () => { seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9) | 0; return ((seed ^ (seed >>> 13)) >>> 0) / 2 ** 32 }
 const names = (n: number, p: string) => Array.from({ length: n }, (_, i) => p + i)
 const segment = (n: number, liars: number): SignerSegment<string> => ({ from: 0, signers: names(n, 's'), liars })
 const POLICY = { quorum: 'majority', equivocators: null } as const
 const next = (after: string, id: string) => `${after}>${id}`
+/** The votes of those who named something. */
+const given = (votes: Iterable<readonly [string, string | null]>) => new Map([...votes].flatMap(([s, id]) => id === null ? [] : [[s, id] as const]))
 
 interface Setting {
   readonly honest: number
@@ -59,7 +61,8 @@ function run(seed: number, o: Setting) {
   const done = new Map<string, { readonly entries: readonly string[]; readonly after: string }>()
   const history = (who: string, topic: string) => {
     const so = done.get(`${who}|${topic}`) ?? { entries: [], after: '' }, mine = seen.get(who)!
-    const more = finalHistory({ after: so.after, next, final: after => mine.settled.get(`${topic}|${after}`) ?? finalByVotes(POLICY, seg, mine.votes.get(`${topic}|${after}`) ?? new Map<string, null>()) })
+    const more = { entries: [] as string[], after: so.after }, final = () => mine.settled.get(`${topic}|${more.after}`) ?? finalByVotes(POLICY, seg, given(mine.votes.get(`${topic}|${more.after}`) ?? []))
+    for (let id = final(); id !== null; id = final()) { more.entries.push(id); more.after = next(more.after, id) }
     const now = more.entries.length === 0 ? so : { entries: [...so.entries, ...more.entries], after: more.after }
     done.set(`${who}|${topic}`, now)
     // An honest signer hands on what made a place final: a liar may have shown its vote to some only
@@ -86,10 +89,10 @@ function run(seed: number, o: Setting) {
     // A liar shows whichever votes suit it, its own for anything
     for (let tries = 0; tries < 200; tries++) {
       const all = [...[...votes].map(v => ({ v, by: rnd() })), ...liars.map(x => ({ v: [x, lie(topic, after)] as const, by: rnd() }))].sort((a, b) => a.by - b.by)
-      const entry = placeProposal({ policy: POLICY, segment: seg, topic, last: lastOf(after), entryOf: id => byId.get(id), mayComeNext: () => ({ waitMs: 0 }), clock: clock(pick(honest)), votes: new Map(all.slice(0, seg.signers.length - o.reckoned).map(a => a.v)) })
-      if (entry === null) continue
+      const entry = placeSettled({ policy: POLICY, segment: seg, topic, last: lastOf(after), entryOf: id => byId.get(id), mayComeNext: () => ({ waitMs: 0 }), clock: clock(pick(honest)), votes: given(all.slice(0, seg.signers.length - o.reckoned).map(a => a.v)) })
+      if (typeof entry !== 'string') continue
       settled.add(place)
-      for (const to of seers) post.push({ to, settled: { place, entry: entry.id } })
+      for (const to of seers) post.push({ to, settled: { place, entry } })
       return true
     }
     return false
@@ -179,25 +182,25 @@ describe('the histories of topics', () => {
     // The honest alone are enough exactly where there are more than five times as many signers as liars
     for (let l = 0; l < 20; l++) for (let n = 3 * l + 1; n < 150; n++) expect(placeWeight(POLICY, segment(n, l)) <= n - l).toBe(n > 5 * l)
   })
-  it('leave a proposer no choice: what may be final, else the earliest named', () => {
+  it('leave a settlement no choice: what may be final, else the earliest named', () => {
     const at = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes })
     const all = new Map([at('q', 1, 'A'), at('p', 2, 'A'), at('b', 0, 'B')].map(e => [e.id, e]))
     let may: Record<string, false | null> = {}
     const mayComeNext = (e: TopicEntry) => e.id in may ? may[e.id]! : { waitMs: 0 }
     const of = (votes: readonly (string | null)[], last: TopicEntry | null = null, weights?: readonly number[]) =>
-      placeProposal({ policy: POLICY, segment: { ...segment(6, 1), ...weights === undefined ? {} : { weights } }, topic: 'A', last, entryOf: id => all.get(id), mayComeNext, clock: { nowMs: 9, aheadMs: 0 }, votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
-    expect([of(['p', 'p', 'p', 'q', 'q']), of(['p', 'p', 'q', 'q', null]), of(['p', 'p', 'b', 'b', 'q'])]).toEqual(['p', 'q', 'q'])
-    // Four of six leave out more than may lie, and with all six two could have more than half
-    expect([of(['p', 'p', 'p', 'p']), of(['p', 'p', 'p', 'p', 'p', 'q'])]).toEqual([null, null])
+      placeSettled({ policy: POLICY, segment: { ...segment(6, 1), ...weights === undefined ? {} : { weights } }, topic: 'A', last, entryOf: id => all.get(id), mayComeNext, clock: { nowMs: 9, aheadMs: 0 }, votes: given(votes.map((v, i) => ['s' + i, v])) })
+    expect([of(['p', 'p', 'p', 'q', 'q']), of(['p', 'p', 'q', 'q', 'b']), of(['p', 'p', 'b', 'b', 'q'])]).toEqual(['p', 'q', 'q'])
+    // Four of six leave out more than may lie, and all six may be named
+    expect([of(['p', 'p', 'p', 'p']), of(['p', 'p', 'p', 'p', null]), of(['p', 'p', 'p', 'p', 'p', 'q']), of(['p', 'p', 'p', 'q', 'q', 'q'])]).toEqual([null, null, 'p', 'q'])
     // What was passed or writes another topic never, and none by votes that name an entry nobody shows
-    expect([of(['q', 'q', 'p', 'b', null], at('z', 1, 'A')), of(['b', 'b', null, null, null]), of(['p', 'p', 'q', 'q', 'unknown'])]).toEqual(['p', null, null])
+    expect([of(['q', 'q', 'p', 'b', 'b'], at('z', 1, 'A')), of(['b', 'b', 'q', 'q', 'q'], at('z', 1, 'A')), of(['p', 'p', 'q', 'q', 'unknown'])]).toEqual(['p', 'q', { missing: 'unknown' }])
     // With weights: s0 has three of eight, and one may lie
     expect([of(['p', 'p', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1]), of(['p', 'q', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1])]).toEqual(['p', 'q'])
     // One whose author may not write there counts as none named, and nobody can say while that is unknown for one named
     may = { q: false }
-    expect([of(['p', 'p', 'q', 'q', null]), of(['q', 'q', 'q', 'p', 'p'])]).toEqual(['p', null])
+    expect(of(['p', 'p', 'q', 'q', 'b'])).toBe('p')
     may = { q: null }
-    expect([of(['p', 'p', 'q', 'q', null]), of(['p', 'p', null, null, null])]).toEqual([null, 'p'])
+    expect([of(['p', 'p', 'q', 'q', 'b']), of(['p', 'p', 'b', 'b', 'b'])]).toEqual([{ unjudged: 'q' }, 'b'])
     // Once more than half name another, it doesn't matter, in whatever order they stand
     expect([of(['q', 'q', 'p', 'p', 'p']), of(['p', 'p', 'p', 'unknown', 'q'])]).toEqual(['p', 'p'])
   })
@@ -289,7 +292,7 @@ describe('the histories of topics', () => {
     expect(placeVote({ topic: 'A', last: null, held: far, mayComeNext, clock, sinceMs: () => 0, unknownMs: 0 })).toEqual({ entry: null, againMs: 101 })
     // One liar names a change in a year. It counts for nothing, unless enough named it
     const all = new Map([pay, one, ...far].map(e => [e.id, e]))
-    const proposal = (...votes: string[]) => placeProposal({ policy: POLICY, segment: segment(6, 1), topic: 'A', last: null, entryOf: id => all.get(id), mayComeNext, clock, votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
+    const proposal = (...votes: string[]) => placeSettled({ policy: POLICY, segment: segment(6, 1), topic: 'A', last: null, entryOf: id => all.get(id), mayComeNext, clock, votes: new Map(votes.map((v, i) => ['s' + i, v])) })
     expect([proposal('pay', 'pay', 'soon', 'soon', 'far2'), proposal('pay', 'pay', 'one', 'soon', 'far2'), proposal('far2', 'far2', 'far2', 'pay', 'pay')]).toEqual(['pay', 'one', 'far2'])
   })
   describe('where a thing is sold, whole or in parts', () => {
@@ -330,7 +333,7 @@ describe('the histories of topics', () => {
       expect(naming(200, held, first)).toEqual(['alone', null])
       expect(naming(200, [...held, [change, 200]], first)).toEqual(['change', null])
       // A proposal goes by the same order, unless more than half have named another one
-      const propose = (...votes: string[]) => placeProposal({ policy: POLICY, segment: seg, topic: 'row', last: null, votes: new Map(votes.map((v, i) => [`s${i}`, v])), entryOf: byId([...several, alone]), clock: { nowMs: 200, aheadMs: 5_000 }, ...first })?.id
+      const propose = (...votes: string[]) => placeSettled({ policy: POLICY, segment: seg, topic: 'row', last: null, votes: new Map(votes.map((v, i) => [`s${i}`, v])), entryOf: byId([...several, alone]), clock: { nowMs: 200, aheadMs: 5_000 }, ...first })
       expect(propose('many0', 'alone', 'many1')).toBe('alone')
       expect(propose('many0', 'alone', 'many0')).toBe('many0')
     })
@@ -339,9 +342,9 @@ describe('the histories of topics', () => {
       const gone = e('gone', 100), other = e('other', 200), pointless = (x: TopicEntry) => x === gone
       expect(naming(200, [[gone, 100]], { pointless })).toEqual([null, null])
       expect(naming(200, [[gone, 100], [other, 200]], { pointless })).toEqual(['other', null])
-      const propose = (...votes: string[]) => placeProposal({ policy: POLICY, segment: seg, topic: 'row', last: null, votes: new Map(votes.map((v, i) => [`s${i}`, v])), entryOf: byId([gone, other]), clock: { nowMs: 200, aheadMs: 5_000 }, mayComeNext: () => may })?.id
+      const propose = (...votes: string[]) => placeSettled({ policy: POLICY, segment: seg, topic: 'row', last: null, votes: new Map(votes.map((v, i) => [`s${i}`, v])), entryOf: byId([gone, other]), clock: { nowMs: 200, aheadMs: 5_000 }, mayComeNext: () => may })
       expect(propose('gone', 'gone', 'other')).toBe('gone')
-      expect(propose('gone', 'other', 'nothing')).toBeUndefined()
+      expect(propose('gone', 'other', 'nothing')).toEqual({ missing: 'nothing' })
     })
 
     it('leave a topic out of a closing while a payment for it is being decided, and never for one that nobody can judge', () => {

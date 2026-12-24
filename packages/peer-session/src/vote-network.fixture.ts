@@ -1,20 +1,35 @@
-import { principalIdSync, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { principalIdSync, sha256Sync, bytesToHex, compareBytes, hexToBytes, NO_STEP, utf8, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type ClosingSpan, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
+import type { AnswerVerdict } from './agreement.js'
 import { Clock } from './committee-network.fixture.js'
-import type { SignerSegment } from './log-anchors.js'
-import { judgeForPlace, proposeForPlace, type PlaceAsked, type PlaceMissing, type PlaceVote } from './place-agreements.js'
-import { firstToPropose, questionKey, VoteAgreements, type AgreedAnswer, type AgreeingVote, type SegmentShown, type VoteAgreementsHost } from './vote-agreements.js'
+import { voteWeight, type SignerSegment } from './log-anchors.js'
+import { namedByMost, placeSettled } from './topic-histories.js'
+import { firstToPropose, questionKey, VoteAgreements, type AgreedAnswer, type AgreeingVote, type AnswerProposal, type SegmentShown, type VoteAgreementsHost } from './vote-agreements.js'
+import { mayLie, type VotePolicy } from './vote-decision.js'
 
 export const DOMAIN = 'pay', START = 1_766_400_000_000
 const LOG_ID = new Uint8Array(32).fill(0xaa)
 export const filled = (n: number) => new Uint8Array(32).fill(n)
-export const place = (topic: string, from = START, under = NO_STEP): VoteQuestion & { topic: string } => ({ under, topic, after: HISTORY_START, from })
+/** A question of its own for each name. What voters agree on here is an entry, by a first word each; the driver knows neither. */
+export const place = (name: string, from = START, under = NO_STEP): VoteQuestion => ({ under, topic: null, after: sha256Sync(utf8(name)), from })
+/** A proposal has to be about something, which no voter here looks at. */
+export const SPAN: ClosingSpan = { afterMs: START - 1, throughMs: START }
+const ROW = 'row', POLICY: VotePolicy = { quorum: 'majority', equivocators: null }
+/** A voter's first word on `question`. */
+export const named = (question: VoteQuestion, entry: Uint8Array): TopicPlace => ({ ...question, topic: ROW, entry })
+/** The question that a first word is about. */
+export const asks = ({ under, after, from }: TopicPlace): VoteQuestion => ({ under, topic: null, after, from })
+const isClosing = (q: VoteQuestion): boolean => byStep(q) || compareBytes(q.after, HISTORY_START) === 0
+interface Missing { readonly votes: string[]; readonly entries: string[]; readonly unjudged: string[] }
 /** Where everything under `under` goes on. */
 export const goesOn = (under: StepName): VoteQuestion => ({ under, topic: null, after: hexToBytes(under.hash), from: 0 })
+
+/** A vote as the driver takes it, with the first words in it. */
+type HeldVote = AgreeingVote & { readonly places: readonly TopicPlace[]; readonly bytes: Uint8Array }
 
 export interface Voter {
   readonly index: number
@@ -23,7 +38,7 @@ export interface Voter {
   readonly id: Uint8Array
   store: MemoryBytesStore
   /** Every vote it holds, by id, with its bytes. */
-  readonly log: Map<string, AgreeingVote & { readonly bytes: Uint8Array }>
+  readonly log: Map<string, HeldVote>
   readonly agreed: Map<string, AgreedAnswer>
   readonly lies: { readonly by: number; readonly votes: readonly [Uint8Array, Uint8Array] }[]
   driver: VoteAgreements | null
@@ -36,9 +51,11 @@ export interface Voter {
   /** Entries it doesn't hold, and those of which it can't say whether they may come next, by their first byte. */
   readonly lacks: Set<number>
   readonly cannotJudge: Set<number>
-  readonly asked: { readonly of: number; readonly missing: PlaceMissing }[]
+  readonly asked: { readonly of: number; readonly missing: Missing }[]
   /** How often it asked for the engine. */
   engines: number
+  /** When it gave its first word on each question. */
+  readonly saidMs: Map<string, number>
 }
 
 /** Voters over a network that loses whatever `cut` says. Votes are real entries, signed and checked. */
@@ -77,20 +94,24 @@ export class VoteNetwork {
       const seed = new Uint8Array(32).fill(index + 1)
       new DataView(seed.buffer).setUint32(0, index)
       const key = mldsa65PublicKeyFromSeedSync(seed)
-      return { index, seed, key, id: principalIdSync(key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], engines: 0 }
+      return { index, seed, key, id: principalIdSync(key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], engines: 0, saidMs: new Map() }
     })
   }
   /** These voters from `START` on, of whom fewer than a third may lie. */
   of(...indexes: number[]): SignerSegment<string> { return this.since(START, ...indexes) }
   since(from: number, ...indexes: number[]): SignerSegment<string> { return { from, signers: indexes.map(i => bytesToHex(this.voters[i]!.id)).sort(), liars: Math.floor((indexes.length - 1) / 3) } }
+  /** The turn of a question where nobody says another one. */
+  readonly #turns = new Map<string, number>()
+  #turn(question: VoteQuestion): number { return this.#turns.get(questionKey(DOMAIN, question)) ?? 0 }
   /** The one of `voters` that proposes first. */
-  first(question: VoteQuestion, voters: SignerSegment<string>, turn = 0): number {
+  first(question: VoteQuestion, voters: SignerSegment<string>, turn = this.#turn(question)): number {
     const id = voters.signers[firstToPropose(DOMAIN, question, voters, turn)]
     return this.voters.find(v => bytesToHex(v.id) === id)!.index
   }
   /** A question in which `index` proposes first. */
-  placeWhere(index: number, voters: SignerSegment<string>, topic = 'account/ada'): VoteQuestion & { topic: string } {
-    for (let n = 0; ; n++) { const question = place(`${topic}/${n}`); if (this.first(question, voters) === index) return question }
+  placeWhere(index: number, voters: SignerSegment<string>, name = 'account/ada'): VoteQuestion {
+    const question = place(name)
+    for (let turn = 0; ; turn++) if (this.first(question, voters, turn) === index) { this.#turns.set(questionKey(DOMAIN, question), turn); return question }
   }
 
   /** A vote signed by `voter`, wherever it goes. */
@@ -104,12 +125,12 @@ export class VoteNetwork {
     return bytes
   }
   /** Everybody gets the same bytes, and reads them alike. */
-  read(bytes: Uint8Array): (AgreeingVote & { readonly bytes: Uint8Array }) | null {
+  read(bytes: Uint8Array): HeldVote | null {
     let vote = this.#votes.get(bytes)
     if (vote === undefined) this.#votes.set(bytes, vote = this.#checked(bytes))
     return vote
   }
-  #checked(bytes: Uint8Array): (AgreeingVote & { readonly bytes: Uint8Array }) | null {
+  #checked(bytes: Uint8Array): HeldVote | null {
     const entry = decodeEntry(bytes), id = entryId(entry.head, entryRoot(entry.seed, entry.parts)), voter = this.voters.find(v => bytesToHex(v.id) === bytesToHex(entry.head.by))
     const vote = readVote(entry.head, entry.parts)
     if (voter === undefined || vote === null || !sealHolds(entry.seal, { id, copy: id }, voter.key)) return null
@@ -122,6 +143,10 @@ export class VoteNetwork {
     to.log.set(bytesToHex(vote.id), vote)
     if (vote.by === to.id) to.last = vote.id
     to.driver?.receive(vote)
+    for (const word of vote.places) {
+      const key = questionKey(DOMAIN, asks(word)), said = to.saidMs.get(key)
+      if (vote.by === to.id) { if (said === undefined) to.saidMs.set(key, this.clock.time) } else if (said !== undefined) to.driver?.took(bytesToHex(vote.by), this.clock.time - said)
+    }
     if (vote.places.length > 0) to.driver?.poke()
     if (this.naysayers.has(to.index)) for (const { under, topic, after, from, try: round } of vote.agreements) {
       const question = { under, topic, after, from }, key = `${to.index}/${round}/${questionKey(DOMAIN, question)}`
@@ -145,18 +170,53 @@ export class VoteNetwork {
     return bytes
   }
 
-  #first(voter: Voter, question: VoteQuestion): PlaceVote[] {
-    return [...voter.log.values()].flatMap(v => v.places.filter(p => questionKey(DOMAIN, p) === questionKey(DOMAIN, question)).map(p => ({ id: bytesToHex(v.id), by: bytesToHex(v.by), entry: bytesToHex(p.entry) })))
+  /** What keeps a voter from judging an entry, or null. */
+  #lacks(voter: Voter, id: string): 'entries' | 'unjudged' | null {
+    const first = Number.parseInt(id.slice(0, 2), 16)
+    return voter.lacks.has(first) ? 'entries' : voter.cannotJudge.has(first) ? 'unjudged' : null
   }
-  /** Entries are dated by their first byte, or by `dated`. */
-  #asking(voter: Voter, question: VoteQuestion): PlaceAsked {
-    const topic = question.topic!, first = (id: string) => Number.parseInt(id.slice(0, 2), 16)
-    return {
-      policy: { quorum: 'majority', equivocators: null }, segment: this.#asked.get(questionKey(DOMAIN, question))!.voters, topic, last: null,
-      entryOf: id => voter.lacks.has(first(id)) ? undefined : { id, atMs: this.dated.get(first(id)) ?? first(id), writes: [topic], ...this.changes.has(first(id)) ? { changes: { [topic]: 2 as const } } : {} },
-      mayComeNext: e => voter.cannotJudge.has(first(e.id)) ? null : this.strangers.has(first(e.id)) ? false : { waitMs: 0 },
+  /** What first words allow (`placeSettled`). Entries are dated by their first byte, or by `dated`. */
+  #settled(voter: Voter, question: VoteQuestion, words: ReadonlyMap<string, string>): string | null {
+    const first = (id: string) => Number.parseInt(id.slice(0, 2), 16)
+    const answer = placeSettled({
+      policy: POLICY, segment: this.#asked.get(questionKey(DOMAIN, question))!.voters, topic: ROW, last: null, votes: words,
+      entryOf: id => ({ id, atMs: this.dated.get(first(id)) ?? first(id), writes: [ROW], ...this.changes.has(first(id)) ? { changes: { [ROW]: 2 as const } } : {} }),
+      mayComeNext: e => this.strangers.has(first(e.id)) ? false : { waitMs: 0 },
       clock: { nowMs: this.clock.time + (this.ahead.get(voter.index) ?? 0), aheadMs: 5_000 },
+    })
+    return typeof answer === 'string' ? answer : null
+  }
+  #word(vote: { readonly places: readonly TopicPlace[] }, question: VoteQuestion): string | null {
+    const key = questionKey(DOMAIN, question), word = vote.places.find(p => questionKey(DOMAIN, asks(p)) === key)
+    return word === undefined ? null : bytesToHex(word.entry)
+  }
+  /** By the first words of as many as needed, without those that nobody here could judge. */
+  #propose(voter: Voter, question: VoteQuestion): AnswerProposal | null {
+    const { voters } = this.#asked.get(questionKey(DOMAIN, question))!, words = new Map<string, { readonly id: Uint8Array; readonly entry: string }>()
+    for (const vote of voter.log.values()) {
+      const by = bytesToHex(vote.by), entry = this.#word(vote, question)
+      if (entry !== null && voters.signers.includes(by) && !words.has(by) && this.#lacks(voter, entry) === null) words.set(by, { id: vote.id, entry })
     }
+    const used = voters.signers.flatMap((by, i) => { const word = words.get(by); return word === undefined || voteWeight(voters, i) === 0 ? [] : [[by, word] as const] }).slice(0, voters.signers.length - mayLie(POLICY, voters))
+    const answer = this.#settled(voter, question, new Map(used.map(([by, w]) => [by, w.entry])))
+    return answer === null ? null : { answer: hexToBytes(answer), votes: used.map(([, w]) => w.id).sort(compareBytes), span: SPAN }
+  }
+  #judge(voter: Voter, question: VoteQuestion, proposal: AnswerProposal, by: Uint8Array): AnswerVerdict {
+    const { voters } = this.#asked.get(questionKey(DOMAIN, question))!, words = new Map<string, string>(), missing: Missing = { votes: [], entries: [], unjudged: [] }
+    for (const id of proposal.votes) {
+      const vote = voter.log.get(bytesToHex(id)), entry = vote === undefined ? null : this.#word(vote, question)
+      if (vote === undefined) { missing.votes.push(bytesToHex(id)); continue }
+      if (entry === null || words.has(bytesToHex(vote.by))) return 'invalid'
+      words.set(bytesToHex(vote.by), entry)
+    }
+    // With all the votes here, one that more than half of them name needs no look at the others
+    const most = missing.votes.length > 0 ? null : namedByMost(voters, words)
+    for (const id of new Set(most === null ? words.values() : [most])) { const lacks = this.#lacks(voter, id); if (lacks !== null) missing[lacks].push(id) }
+    if (missing.votes.length + missing.entries.length + missing.unjudged.length > 0) {
+      voter.asked.push({ of: this.voters.findIndex(v => bytesToHex(v.id) === bytesToHex(by)), missing })
+      return 'wait'
+    }
+    return this.#settled(voter, question, words) === bytesToHex(proposal.answer) ? 'valid' : 'invalid'
   }
   host(voter: Voter): VoteAgreementsHost {
     const fails = (call: string) => {
@@ -167,18 +227,16 @@ export class VoteNetwork {
       votes: () => voter.log.values(),
       propose: q => {
         fails('propose')
-        return q.topic === null ? this.closing && { ...this.closing, votes: byStep(q) ? [] : [voter.log.values().next().value!.id] } : proposeForPlace(this.#asking(voter, q), this.#first(voter, q))
+        return isClosing(q) ? this.closing && { ...this.closing, votes: byStep(q) ? [] : [voter.log.values().next().value!.id] } : this.#propose(voter, q)
       },
       judge: (q, proposal, by) => {
         fails('judge')
-        if (q.topic === null) return this.closing !== null && proposal.span?.throughMs === this.closing.span.throughMs && bytesToHex(proposal.answer) === bytesToHex(this.closing.answer) ? 'valid' : 'invalid'
-        const judged = judgeForPlace(this.#asking(voter, q), proposal, id => voter.log.has(id) ? this.#first(voter, q).find(v => v.id === id) ?? null : undefined)
-        if (judged.verdict === 'wait') voter.asked.push({ of: this.voters.findIndex(v => bytesToHex(v.id) === bytesToHex(by)), missing: judged.missing })
-        return judged.verdict
+        if (isClosing(q)) return this.closing !== null && proposal.span?.throughMs === this.closing.span.throughMs && bytesToHex(proposal.answer) === bytesToHex(this.closing.answer) ? 'valid' : 'invalid'
+        return this.#judge(voter, q, proposal, by)
       },
-      vote: said => {
+      vote: agreements => {
         if (voter.crash === 'before') return new Promise(() => undefined)
-        const bytes = this.sign(voter, said), vote = this.read(bytes)!
+        const bytes = this.sign(voter, { agreements }), vote = this.read(bytes)!
         voter.log.set(bytesToHex(vote.id), vote)
         if (voter.crash === 'after') return new Promise(() => undefined)
         this.send(voter, bytes)
@@ -237,7 +295,7 @@ export class VoteNetwork {
     this.#shown.push(next)
     for (const v of this.voters) v.driver?.follow(next.voters, next.shown)
   }
-  ask(question: VoteQuestion, voters: SignerSegment<string>, turn = 0): void {
+  ask(question: VoteQuestion, voters: SignerSegment<string>, turn = this.#turn(question)): void {
     this.#asked.set(questionKey(DOMAIN, question), { question, voters, turn })
     for (const v of this.voters) if (v.journal !== null) this.drive(v, voters).open(question, voters, turn)
   }

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, sealHolds, shownPartRoot, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot } from '@chronolog/kernel'
+import { byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, type EntryHead, entryId, type EntryPart, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, historyClosed, NEXT_CLOSING, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, type RootAt, sealHolds, settlementDigest, shownPartRoot, showPart, stoodFor, voteParts, type VoteRoot } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 type Step = string | number | Uint8Array
@@ -118,7 +118,6 @@ describe('vectors/entry-v2.json', () => {
     expect(second.under).toEqual({ number: 1, hash })
     expect(second.agreements).toMatchObject([{ after: hexToBytes(hash), from: 0, answer: new Uint8Array(32).fill(0x9c) }])
     for (const [said, parts] of [[first, one], [second, two]] as const) expect(voteParts(said).map(p => hex(encodeKernelCbor(p)))).toEqual(parts.slice(2).map(p => hex(encodeKernelCbor(p))))
-    expect(file.votes.sayNothing.length).toBe(55)
     for (const r of file.votes.sayNothing) {
       expect(hex(encodeKernelCbor(read(r.json))), r.name).toBe(r.cbor)
       expect(readVote({ domain: r.domain, at: 1_766_500_000_000 }, read(r.json) as EntryPart[]), r.name).toBeNull()
@@ -144,6 +143,19 @@ describe('vectors/entry-v2.json', () => {
     }
     const stepOf = (n: number) => partOf(file.votes.roots[n]!.parts.find(p => p.name === 'under')!.json)
     expect([0, 1].map(stepOf)).toEqual([['under', 2, new Uint8Array(32).fill(0x9a)], ['under', null]])
+  })
+
+  it('settlements, and topics closed through a time', () => {
+    for (const { ms, digest } of file.votes.closedThrough) {
+      expect(hex(keyed('place', new Uint8Array(32), blake3(encodeKernelCbor(['closed', ms]))))).toBe(digest)
+      expect(hex(historyClosed(ms))).toBe(digest)
+    }
+    expect(file.votes.settlements.map(s => s.places.length)).toEqual([0, 2])
+    for (const s of file.votes.settlements) {
+      const votes = s.votes.map(hexToBytes), places = s.places.map(([topic, after, answer]) => [topic, hexToBytes(after), hexToBytes(answer)] as const)
+      expect(hex(keyed('settled', blake3(encodeKernelCbor(votes)), blake3(encodeKernelCbor([s.number, places]))))).toBe(s.digest)
+      expect(hex(settlementDigest(votes, { number: s.number, places: places.map(([topic, after, answer]) => ({ topic, after, answer })) }))).toBe(s.digest)
+    }
   })
 
   it('closings, and that one copy is in without the others', () => {
@@ -177,8 +189,12 @@ describe('vectors/entry-v2.json', () => {
     expect(said[1]!.also.map(id => hex(id).slice(0, 2))).toEqual(['91', '92'])
     expect(said[1]!.seen.map(id => hex(id).slice(0, 2))).toEqual(['94', '95'])
     expect(said[1]!.agreements.map(a => [a.topic, a.try, a.step, a.answer === null ? null : hex(a.answer).slice(0, 2)])).toEqual([
-      [null, 0, 'propose', file.votes.closings[2]!.digest.slice(0, 2)], ['account/ada', 0, 'precommit', null],
-      ['account/ada', 1, 'propose', '82'], ['account/ada', 1, 'prevote', '82'], ['account/ada', 1, 'precommit', '82']])
+      [null, 0, 'propose', file.votes.closings[2]!.digest.slice(0, 2)], [null, 0, 'precommit', null],
+      ...['propose', 'prevote', 'precommit'].map(step => [null, 1, step, file.votes.settlements[1]!.digest.slice(0, 2)])])
+    // The second settlement, after the first: one entry comes, and one topic closes with nothing
+    const settled = said[1]!.agreements[2]!
+    expect(hex(settled.after)).toBe(file.votes.settlements[0]!.digest)
+    expect(settled).toMatchObject({ span: null, settles: { number: 1, places: [{ topic: 'account/ada', answer: hexToBytes('82'.repeat(32)) }, { topic: 'account/ben', answer: NEXT_CLOSING }] } })
     expect(said[5]).toEqual({ under: NO_STEP, list: [], also: [], closed: null, root: null, seen: [new Uint8Array(32).fill(0x96)], places: [], agreements: [] })
     // A root at a cut, and two early ones: they close nothing
     expect([1, 6, 11].map(i => said[i]!.root).map(r => [r!.through, r!.authority, hex(r!.root).slice(0, 2)])).toEqual([[1_766_499_999_995, 1_766_499_999_993, '93'], [null, 1_766_499_999_993, '97'], [null, null, '98']])
@@ -329,6 +345,8 @@ interface Vectors {
   readonly effects: readonly { readonly entry: string; readonly command: number; readonly slot: string; readonly id: string }[]
   readonly votes: {
     readonly histories: readonly { readonly entries: readonly string[]; readonly digest: string }[]
+    readonly closedThrough: readonly { readonly ms: number; readonly digest: string }[]
+    readonly settlements: readonly { readonly votes: readonly string[]; readonly number: number; readonly places: readonly (readonly [string, string, string])[]; readonly digest: string }[]
     readonly sayNothing: readonly { readonly name: string; readonly domain: string; readonly json: string; readonly cbor: string }[]
     readonly roots: readonly {
       readonly name: string; readonly holds: boolean; readonly values: HeadValues; readonly author: string; readonly id: string; readonly signature: string

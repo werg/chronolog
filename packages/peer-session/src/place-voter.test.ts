@@ -1,0 +1,173 @@
+import { readFile } from 'node:fs/promises'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { NEXT_CLOSING, settlementDigest, type AgreementStep } from '@chronolog/kernel'
+import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
+import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
+import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
+import { GENESIS, PlaceNetwork, type Device } from './place-network.fixture.js'
+import type { TopicEntry } from './topic-histories.js'
+
+let engine: ProtocolEngineFactory
+beforeAll(async () => {
+  engine = await createWasiProtocolEngine({ bytes: await readFile(new URL('../../materializer/wasm/engine.wasm', import.meta.url)), manifest: PROTOCOL_ENGINE_MANIFESTS.bft })
+})
+const network = (count: number, liars: number) => new PlaceNetwork(() => Promise.resolve(engine), count, liars)
+const at = (e: TopicEntry, who: readonly Device[]) => who.map(d => d.decided.get(e.id)?.is)
+
+describe('members settle what comes next in each topic', () => {
+  it('four who are all there: a payment is in after one exchange, and the time closes by itself', async () => {
+    const net = network(4, 1), [a] = net.devices as [Device]
+    net.start()
+    await net.run(1_000)
+    const e = net.write(a, ['account/ada'])
+    await net.run(300)
+    expect(at(e, net.devices)).toEqual(['in', 'in', 'in', 'in'])
+    expect(net.made.steps).toBe(0)
+    await net.run(70_000)
+    expect(net.devices.map(d => d.histories.closedMs)).toEqual(net.devices.map(() => GENESIS + 59_999))
+    expect(net.made).toMatchObject({ votes: 8, steps: 0, closings: 4 })
+    // Nothing more is said while nothing happens
+    await net.run(3_600_000)
+    expect(net.made.votes).toBe(8)
+    const more = await payments(net, net.devices, 3)
+    expect(more.took).toEqual([200, 200, 200])
+    if (process.env['PLACE_COST'] !== undefined) console.log(JSON.stringify(more))
+    net.stop()
+  })
+
+  /** `count` payments, one each 90 s by whoever is next: how long each took, and what all of it cost. */
+  async function payments(net: PlaceNetwork, awake: readonly Device[], count: number) {
+    const took: number[] = [], cost: (typeof net.made)[] = []
+    for (let i = 0; i < count; i++) {
+      const from = net.clock.time, before = { ...net.made }, e = net.write(awake[i % awake.length]!, [`account/${i % awake.length}`])
+      await net.run(30_000, () => awake.every(d => d.decided.has(e.id)))
+      expect(at(e, awake)).toEqual(awake.map(() => 'in'))
+      took.push(net.clock.time - from)
+      await net.run(90_000 - (net.clock.time - from))
+      cost.push(Object.fromEntries(Object.entries(net.made).map(([k, v]) => [k, v - before[k as keyof typeof before]])) as typeof net.made)
+    }
+    return { took, cost }
+  }
+
+  it('four of whom one sleeps for half an hour: only the first payment waits for it', async () => {
+    const net = network(4, 1), awake = net.devices.slice(0, 3)
+    net.devices[3]!.awake = false
+    net.start(...awake)
+    await net.run(1_000)
+    const { took, cost } = await payments(net, awake, 20)
+    if (process.env['PLACE_COST'] !== undefined) console.log(JSON.stringify({ took, cost: cost.slice(0, 3).concat(cost.slice(-1)), total: net.made }))
+    // The way there, the wait of an exchange, a proposal and two votes: 100 ms each way
+    expect(Math.max(...took.slice(1))).toBeLessThanOrEqual(1_200)
+    expect(took[0]).toBeLessThanOrEqual(5_000)
+    expect(awake.map(x => x.voter!.error)).toEqual([null, null, null])
+    // It wakes, hears what it missed, and has its say
+    const late = net.devices[3]!
+    late.awake = true
+    net.meet(late, awake[0]!)
+    late.start()
+    await net.run(1_000)
+    expect(late.histories.closedMs).toBe(awake[0]!.histories.closedMs)
+    const all = await payments(net, net.devices, 4)
+    expect(Math.max(...all.took)).toBeLessThanOrEqual(1_200)
+    net.stop()
+  })
+
+  it('and all at once share one settlement', async () => {
+    const net = network(4, 1), awake = net.devices.slice(0, 3)
+    net.devices[3]!.awake = false
+    net.start(...awake)
+    const entries = awake.flatMap((d, i) => Array.from({ length: 10 }, (_, k) => net.write(d, [`account/${i}/${k}`])))
+    await net.run(10_000)
+    for (const e of entries) expect(at(e, awake)).toEqual(['in', 'in', 'in'])
+    expect(awake[0]!.histories.settlements.length).toBeLessThanOrEqual(2)
+    net.stop()
+  })
+})
+
+/** Numbers that follow from `seed` alone. */
+function numbers(seed: number): (below: number) => number {
+  let x = seed * 2_654_435_761 >>> 0 || 1
+  return below => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x % below }
+}
+const TOPICS = ['account/ada', 'account/ben', 'shop', 'row/1']
+
+/** Says anything: words on any place, a second history to some, steps on any settlement, a time closed early. */
+async function lie(net: PlaceNetwork, liar: Device, random: (below: number) => number): Promise<void> {
+  const other = net.devices[random(net.devices.length)]!, entries = [...liar.entries.keys()], anyId = () => entries.length === 0 || random(3) === 0 ? NEXT_CLOSING : hexToBytes(entries[random(entries.length)]!)
+  const stretch = net.stretchAt(net.clock.time)!, { question, number } = other.histories.question(stretch), votes = [...liar.votes.keys()]
+  const places = TOPICS.filter(() => random(2) === 0).flatMap(topic => { const place = other.histories.place(topic); return place === null ? [] : [{ ...place.question, entry: anyId() }] })
+  const agreements: AgreementStep[] = []
+  if (random(2) === 0) {
+    const named = net.devices.filter(d => d !== liar || random(2) === 0).flatMap(d => { const tip = liar.book.tip(d.id); return tip === undefined ? [] : [hexToBytes(tip.id)] }).sort((a, b) => bytesToHex(a) < bytesToHex(b) ? -1 : 1)
+    const settles = { number, places: places.filter(() => random(2) === 0).map(p => ({ topic: p.topic, after: p.after, answer: anyId() })).sort((a, b) => a.topic < b.topic ? -1 : 1) }
+    const round = random(3), heard = net.devices.flatMap(d => d.agreeing.flatMap(v => v.agreements)).filter(s => s.answer !== null && bytesToHex(s.after) === bytesToHex(question.after))
+    if (named.length > 0 && random(2) === 0) agreements.push({ ...question, try: round, step: 'propose', answer: settlementDigest(named, settles), backed: null, votes: named, span: null, settles })
+    const answer = heard.length === 0 || random(3) === 0 ? null : heard[random(heard.length)]!.answer
+    for (const step of ['prevote', 'precommit'] as const) if (random(2) === 0) agreements.push({ ...question, try: round, step, answer })
+  }
+  const closed = random(6) === 0 ? { closed: net.clock.time - random(100_000) } : {}
+  // Now and then from an earlier vote: a second history
+  const after = votes.length > 0 && random(8) === 0 ? hexToBytes(votes[random(votes.length)]!) : liar.last
+  const { bytes } = await liar.sign({ places, agreements, ...closed }, after)
+  liar.take(bytes)
+  net.send(liar, { vote: bytes }, random(3) === 0 ? net.devices.filter(() => random(2) === 0) : net.devices)
+}
+
+describe('whatever liars, lines and clocks do', () => {
+  // Each a run of its own: members, how many may lie, how many do, and how many are away
+  const RUNS = Number(process.env['PLACE_RUNS'] ?? 40)
+  it(`nothing is in for one and out for another, and all is decided (${RUNS} runs)`, async () => {
+    let contested = 0, settled = 0, out = 0
+    for (let seed = Number(process.env['PLACE_SEED'] ?? 1), end = seed + RUNS; seed < end; seed++) {
+      // The clock is made up, so without this the test's worker never answers its runner
+      await new Promise(resolve => setImmediate(resolve))
+      const random = numbers(seed), [n, l] = ([[4, 1], [6, 1], [7, 2], [5, 1]] as const)[random(4)]!, net = network(n, l)
+      const liars = net.devices.slice(0, random(l + 1)), asleep = net.devices.slice(liars.length, l), honest = net.devices.slice(l)
+      const slow = net.devices.map(() => 20 + random(400))
+      net.delayMs = (a, b) => slow[a.index]! + slow[b.index]! + random(200)
+      for (const d of honest) d.aheadMs = random(1_000) - 500
+      for (const d of asleep) d.awake = false
+      net.mayComeNext = e => ({ waitMs: e.writes.length > 1 || e.writes[0] === 'shop' ? 600 : 0 })
+      net.start(...honest)
+      const made: TopicEntry[] = []
+      const split = random(3) === 0 ? random(honest.length) : 0
+      for (let i = 0; i < 25; i++) {
+        net.cut = split > 0 && i > 8 && i < 14 ? (a, b) => a.index < l + split !== b.index < l + split : () => false
+        if (random(3) > 0) {
+          const by = net.devices[random(net.devices.length)]!, writes = TOPICS.filter(() => random(3) === 0), own = writes.length === 0 ? ['shop'] : writes
+          // Some date theirs back, or show it to some only
+          if (by.awake) made.push(net.write(by, own, { ...random(4) === 0 ? { atMs: by.now() - random(3_000) } : {}, ...own.length > 1 ? { turns: [own.slice(0, 1), own.slice(1)] } : {} }, liars.includes(by) && random(2) === 0 ? net.devices.filter(() => random(2) === 0) : undefined))
+        }
+        for (const liar of liars) if (random(2) === 0) await lie(net, liar, random)
+        await net.run(random(6_000))
+      }
+      net.cut = () => false
+      // Whoever lacked something gets it from the others, as every log does
+      const meet = () => { for (const a of honest) for (const b of honest) if (a.index < b.index) net.meet(a, b) }
+      const done = () => honest.every(d => made.every(e => d.decided.has(e.id) || !honest.some(x => x.entries.has(e.id))))
+      for (let i = 0; i < 60 && !done(); i++) { meet(); await net.run(10_000, done) }
+      const why = `seed ${seed}: ${n} members, ${l} may lie, ${liars.length} do, ${asleep.length} away`
+      expect(honest.map(d => d.voter!.error), why).toEqual(honest.map(() => null))
+      for (const e of made) {
+        const is = new Set(honest.map(d => d.decided.get(e.id)?.is))
+        if (!honest.some(d => d.entries.has(e.id))) continue
+        expect([...is], `${why}, ${e.id.slice(0, 4)} on ${e.writes.join()}`).toHaveLength(1)
+        expect(is.has(undefined), `${why}, ${e.id.slice(0, 4)} on ${e.writes.join()} is open`).toBe(false)
+        if (is.has('out')) out++
+      }
+      for (const topic of TOPICS) {
+        const histories = honest.map(d => d.histories.history(topic).filter(e => e.closes !== true).map(e => e.id.slice(0, 4)).join())
+        // One is the beginning of the other
+        const longest = histories.reduce((a, b) => b.length > a.length ? b : a)
+        for (const h of histories) expect(longest.startsWith(h), `${why}, ${topic}: ${histories.join(' | ')}`).toBe(true)
+      }
+      settled += honest[0]!.histories.settlements.length
+      contested += honest[0]!.histories.settlements.filter(s => s.listed.size > 0).length
+      net.stop()
+    }
+    console.log({ settled, contested, out })
+    expect(settled).toBeGreaterThan(RUNS)
+    expect(contested).toBeGreaterThan(0)
+  }, 280_000)
+})

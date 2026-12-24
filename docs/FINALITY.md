@@ -340,16 +340,21 @@ stands in the topics' order like an entry that writes all of them: once it is fi
 itself, but the next place in the domain's own history, and its digest says which copies are in ([the edge of a window](#the-edge-of-a-window)).
 A voter doesn't name one as long as an entry before it is being decided in its author's topic, or the closing would overtake a payment.
 
-If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
-just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is
-the entry with more than half of them, else the first one they name that isn't dated too far ahead by the clock of whoever checks it. So whatever is final by
-votes is all that can be proposed, and a proposer that lies cannot prefer a later entry. Both steps
-together are Bosco (Song and van Renesse, 2008).
+**Topics close by a calendar** (`place-histories.ts`). The end of every so many milliseconds is a closing, and it comes in each topic behind all entries dated up to it.
+A voter says once for all topics that nothing more comes up to a time (`closed`), wherever it has named nothing. It does so once nothing with a claim is open there any more, and an entry has one if it
+came before the closing was due. A quiet domain says nothing. In a topic that has been quiet for long a voter says in one vote that it closed and what comes next after that.
+What stands for a topic's history that is closed through a time follows from the time alone, so whoever starts at a closing knows it for every topic.
+
+**What the signers' words leave open they settle for all topics at once,** with one agreement of Malachite and one chain of settlements for each stretch of voters. A settlement
+names the last votes of signers that leave out no more than may lie. In every place where all of these have a word they leave no choice (`placeSettled`): it is
+the entry with more than half of them, else the first one they name that isn't dated too far ahead, by the dates of these votes and no clock of a reader. So whatever is final by
+votes is all that can be settled, and a proposer that lies cannot prefer a later entry. Only the places without such a majority are listed. Both steps
+together are Bosco (Song and van Renesse, 2008). Whoever names an entry that nobody has is left out of the next proposal, and so holds up nothing.
 
 One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
 results, however late votes are, since nothing that keeps them apart goes by time. Clocks only say from
-when an entry may be voted for. **Not wired yet:** the
-second step has its driver ([one question at a time](CONSENSUS_ENGINES.md#one-question-at-a-time)), and no session opens it. A domain that takes entries written long ago keeps its windows, since a
+when an entry may be voted for. **Not wired yet:**
+`PlaceVoter` (`place-voter.ts`) names, closes and settles by itself, and no session opens it. A domain that takes entries written long ago keeps its windows, since a
 history does not go back.
 
 ### The draw
