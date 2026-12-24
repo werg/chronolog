@@ -183,6 +183,30 @@ it('an orderer takes in what such a key pays, once it is final what program runs
   for (const s of [a, stranger]) expect([s.factStatus(DOMAIN, paid.factId), await balance(s, 'p2')]).toEqual(['final', 1_030])
 }, 60_000)
 
+it('a payment counts at the time of its batch: one dated before those of the batch before it stops nobody who folds both batches at once', async () => {
+  const { a, clock, open } = await setUp(false, PEOPLE, undefined, true, createLogIdentity()), far = open(writer)
+  onTestFinished(async () => { await a.close(); await far.close() })
+  const settles = async () => { for (let round = 0; round < 3; round++) { clock.t += SLACK + 10; await a.publishBatches(); await a.publishVotes() } }
+  await settles()
+  await reconcilePeerSessions(a, far)
+  // Written first, on a device that is away
+  const y = await send(far, pay('p1', 'p2', 1_000), clock.t)
+  clock.t += 50
+  const x = await send(a, pay('p1', 'p3', 600), clock.t)
+  await settles()
+  await reconcilePeerSessions(a, far)
+  await settles()
+  const placed = a.sequenceCertificates(DOMAIN).filter(c => c.batch.ids.length > 0).map(c => c.batch.ids)
+  expect(placed).toEqual([[x.factId], [y.factId]])
+  const cold = await coldCopy(a, open)
+  onTestFinished(() => cold.close())
+  for (const s of [a, cold]) {
+    expect([x, y].map(({ factId }) => s.factStatus(DOMAIN, factId))).toEqual(['final', 'final'])
+    // What was ordered first has the money, whatever its date
+    expect([await balance(s, 'p1'), await balance(s, 'p2'), await balance(s, 'p3')]).toEqual([400, 1_000, 1_600])
+  }
+}, 60_000)
+
 describe.each([['public', false], ['private', true]])('a session with a batch program in a %s domain', (_, sealed) => {
   it('folds a payment, answers what is asked, and tells what changed', async () => {
     const { a, clock } = await setUp(sealed)
