@@ -653,6 +653,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A write into a directory of many files no longer starts over for each file the device has only in storage.** A range read asks for everything it lacks at once. One step of a large `npm install` took minutes before.
 - **A resident process waits where it lacks a file and goes on there.** Before, its step started again for each file, or few files, that were in the device's store and not in memory. This needs Chrome 137, Firefox 153, Safari 27 or Node 24. Older engines start again as before, with the same results. So does every step that lacks content only the log's host has.
 - **A program that loads libraries waits for each and goes on there.** Before, its step started again for each library whose build wasn't loaded yet. In Node, `import scipy.linalg` in the OS's Python took 22 s instead of 37 s in one run, `import numpy` 16 s instead of 20 s. Results stay the same.
+- **A program that loaded libraries stays in memory between two steps**, as one without them did. At most 160 MB are kept, for at most 90 seconds, and they are let go when a program that starts needs them. Results stay the same.
 - **A call that reads more than the device keeps in memory fails as the device's failure** (`HOST_FAULT`, naming `maxCacheBytes`), and no longer as missing content.
 - **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
 
