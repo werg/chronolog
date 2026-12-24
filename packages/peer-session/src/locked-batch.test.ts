@@ -31,12 +31,11 @@ const read = (frame: Uint8Array) => {
 describe('a change that comes while a batch without it is voted on', () => {
   it.each([[2, 3], [1, 3], [3, 0]])('bft-qc: member %i knew of it, member %i is silent after its first vote, the others hold to the batch: the height ends', async (holder, silent) => {
     const knows = [false, false, false, false]
-    const net!: Network<Driver>
     const kind: Kind<Driver> = { policy: bftPolicy, engine: () => engines['bft-qc'], open: (o: SequenceCommitteeOptions) => {
       const i = net.members.findIndex(m => m.driver === null)
       return BatchVoter.open({ ...o, host: aware(o.host, () => knows[i]!) })
     } }
-    net = new Network(kind, [1, 1, 1, 1])
+    const net: Network<Driver> = new Network(kind, [1, 1, 1, 1])
     for (const m of net.members) await net.start(m.index)
     knows[holder] = true
     const others = [0, 1, 2, 3].filter(i => i !== holder && i !== silent)
@@ -58,12 +57,11 @@ describe('a change that comes while a batch without it is voted on', () => {
 
   it.each([false, true])('crash-quorum: it comes to the others before they sign; the member who signed is alone with it (one away: %s)', async away => {
     const knows = [false, false, false]
-    const net!: Network<Driver>
     const kind: Kind<Driver> = { policy: crashQuorumPolicy, engine: () => engines['crash-quorum'], open: (o: SequenceCommitteeOptions) => {
       const i = net.members.findIndex(m => m.driver === null)
       return CrashCommittee.open({ ...o, host: aware(o.host, () => knows[i]!) })
     } }
-    net = new Network(kind, [1, 1, 1])
+    const net: Network<Driver> = new Network(kind, [1, 1, 1])
     for (const m of net.members) await net.start(m.index)
     net.fact(1)
     let signer = -1
