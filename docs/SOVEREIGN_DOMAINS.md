@@ -656,6 +656,8 @@ come from the authority domain's final cut:
     `{ lane: 'settled-sequence', height, head, atMs, authorityMs }`, whose evidence is the batch
     certificates from height 1 to that height; the digest and times are the last batch's, and are
     checked against it);
+  - `keys`: the whole keys of all who signed an entry or vote in it, each once. Everything else names them
+    by id;
   - `segments: [{ from, binding, authority: [factRef] }]`, where `binding` is the canonical
     `VerifierBinding` the authority facts fix (read `ref` and `profile`). An `anchor-quorum`
     binding states its policy resolved: roles, keys (`{ key, weight }` past weight 1), quorum,

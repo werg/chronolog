@@ -703,6 +703,7 @@ another log can all use it. (In workerd install `tree-check.wasm` and the ML-DSA
 
 - *The log's steps,* each with the entries that made it: the ask and the words to it. The function takes them by the same rule as the log (`askSigners`, `saySigners`), so in the end it knows who signs now.
 - *Votes* under the last step, each with only its parts `under` and `root` ([The format of an entry, §11](ENTRY_FORMAT.md)). Who counts is on the domain's list `roots:<domain>`, or on `roots` where it has none of its own.
+- *The keys* of those who signed the steps' entries and the votes, whole and each once (`keys`). The function hashes each and matches it to the id it is named by.
 - *The path's proof* against the root that the votes agree on (§8.7).
 
 In a domain that a committee orders in batches it is the same: its members sign such votes too, and the cut is the date of a batch. They may leave some out, so the cut can be older than the last batch.
@@ -716,7 +717,7 @@ In a domain that a committee orders in batches it is the same: its members sign 
 | `step` | The step of the log that names these signers |
 | `signers` | Where the next check can start, so that a long chain is walked once |
 
-**The steps alone:** `walkSteps(from, steps)` gives who signs after them, for whoever has no path yet, such as a new device. `checkPath` calls the same function. Before anybody believes that list, enough
+**The steps alone:** `walkSteps(from, steps, keyOf)` gives who signs after them, for whoever has no path yet, such as a new device. `keyOf` finds a whole key by its id. `checkPath` calls the same function. Before anybody believes that list, enough
 of its signers have to have signed a root under its step.
 
 **What it doesn't show:**
