@@ -549,7 +549,7 @@ describe('batches and the authority', () => {
   }, 120_000)
 
   it('asks the voters of the authority for the time it needs, also for an entry that nobody else has', async () => {
-    const { clock, a, m, w, q } = await governedLog(), asked: (readonly [string, number])[] = []
+    const { clock, a, w, q } = await governedLog(), asked: (readonly [string, number])[] = []
     onTestFinished(q.onAsk((domain, throughMs) => { asked.push([domain, throughMs]); a.heardAsk(domain, throughMs, q.identity.id) }))
     clock.t += WINDOW + SLACK
     const x = held(w, 'notes', await write(w, 'x'))!
