@@ -354,7 +354,7 @@ describe('a change of rights the log refused as late', () => {
     await member.write('counter', 'inc', {})
     await p.settle(app, member)
     // Without the writer: what it writes from here on folds to nothing under it
-    await p.publish(app, otherAuthority((await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, { revoked: new Map([[p.writer.id, { byHex: p.writer.id, atMs: 0 }]]) }))
+    await p.publish(app, otherAuthority((await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, { revoked: new Map([[p.writer.id, { byHex: p.writer.id, atMs: 0, keys: 1 }]]) }))
     expect(await app.publishCheckpoint('app')).toHaveLength(1)
     await app.write('counter', 'inc', {})
     await app.caughtUp()

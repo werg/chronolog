@@ -98,7 +98,7 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   top of the settled base, in authored order. When a batch settles in another order than the device
   showed, the change comes back as an ordinary revision (`onChange`, `LogRevision`).
 - **What a batch settles.** Its ids in order, less those settled before, those dated before the
-  floor, and those dated after `authorityMs` (which stay pending). The floor is the highest
+  floor, and those dated after the batch itself, `atMs` (which stay pending). The floor is the highest
   `atMs - windowMs` of the chain's batches.
 - **Time goes up.** A batch is dated later than the one before it, by the verifier's rule, so a time
   names at most one height. A producer waits for its clock to pass the last batch's time, and at least
@@ -117,12 +117,37 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   That one batch ends every write from before it, so later ones from as long ago bring no other.
 - **Refusal.** A fact dated before the floor and not settled is refused (`late`), whether a batch
   names it or not. A fact a batch leaves out is otherwise still pending.
-- **The authority cut.** `authorityMs` is the authority domain's final cut that the batch folds
-  under, and a replica waits for it. So a domain on this lane settles no sooner than the authority
-  domain does. Its voters close it at once for an entry of such a domain, without the half second (`quietMs`) that others wait.
-  A sequencer never closes the window of a timely fact it holds while it waits.
-- **One authority for a whole batch.** Settled facts fold under the programs bound at their batch's
-  `authorityMs`, not at their own author times. So a program changes between two batches and never
+- **Two times.** `authorityMs` says up to where the batch goes by the authority: a time up to which that is final, and it
+  never goes back. `atMs` is the batch's own time. Every entry in it is judged by the programs, rights and keys as of
+  `authorityMs`, and a right that ends by the clock by `atMs`. The date its author gave it decides neither.
+- **An entry waits for no vote on the authority.** The orderer names what it holds, whatever the authority has
+  closed meanwhile. Only a batch that names entries may be no more than `windowMs` past its `authorityMs`; every device checks
+  that by the header. So nobody orders by rights from long ago, and a log whose authority nobody closes any more
+  comes to a stop after that time. The authority's voters close it past the entries of such a domain as past any others, at the latest
+  `intervalMs` after them, so that should be shorter than the domain's `windowMs` (by default ten seconds and ten minutes).
+- **A removal counts from its place in the order.** So does every other change of the authority. A device that was removed still gets in
+  whatever reaches the orderer before the removal does, however it dates that. Once a batch has the removal under its
+  `authorityMs`, nothing of that device gets in any more, whenever it says it wrote it.
+- **How long a removed device can still get something in.** Until those who order have the removal as final, which takes them about a second
+  while they are connected, as in a domain that voters close. They then make a batch that goes by it, also when no entry is
+  waiting, and from there on every device refuses what the removed one brings, however few have heard of the removal. What got in before stays.
+  A service judges what it is given by its author's rights at the entry's date, so it may refuse one that whoever orders had taken by then. The
+  batch decides: a device keeps what a batch names and gives it again, and a service takes it once it has the batch, whoever brings it.
+  Where so many of a committee are cut off from the authority that the others can't make a batch without them, or a sole orderer is, it ends
+  with the batches dated `windowMs` after the removal (by default ten minutes), since none with entries goes by an older authority. A
+  domain that voters close has no such limit: what a removed device dates before its removal counts there until its voters hear of that.
+- **The orderer waits for a change that is on its way**, if an entry in the next batch would come out otherwise by it: its
+  author loses or changes a right, or the domain gets another program, key or orderer. A name, or somebody who joins, holds
+  nobody up. It asks the authority's voters for that change at once and waits until it is final or refused, at most as long as they
+  take without being asked (`intervalMs` and twice `quietMs`), and never longer than half the domain's window. Then the batch goes without it. No height waits longer than that in all, and
+  the changes of one author hold a domain up for no longer than that in each window. So nobody who may propose changes can stop a log.
+- **In a committee nobody votes for a batch that leaves out a final change it knows of**, if an entry in it would come out
+  otherwise. One orderer who keeps quiet about a removal finds no votes, and the next one names it. A member stops asking for
+  that once more than two thirds were for a batch in one round: some of them hold to it then, and the height
+  could not end otherwise. The members of a `crash-quorum` don't lie, so only its leader looks at this, when it proposes.
+- **An entry whose author is not let in yet,** or whose topic runs no program yet, as far as `authorityMs`, stays out of the batch and stays open, as long as
+  the change that it needs is on its way. It holds nobody up, and it is late like any other once its window has passed.
+- **One authority for a whole batch.** A program changes between two batches and never
   inside one. `programs` names what ran: the root of the domain's topics with the program each is
   bound to at that cut. A member that finds another root there refuses the batch.
 - **Every batch names the log's last step.** A step changes who signs or orders in the log. `step` is
@@ -152,7 +177,8 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   height and digest (`CertificatePage.tip`), under the log's last step once there is a batch of it. Whoever does
   not know that batch asks from further down, twice as deep each time, until the two chains meet. A service keeps two
   batches of each step at one height, so nobody can fill a height up before the next orderer's batch comes.
-  When it is given batches, it says which one below them it lacks (`putCertificates`, `lacks`).
+  When it is given batches, it says which one below them it lacks (`putCertificates`, `lacks`). It also says which entries they name
+  that it doesn't hold (`wants`, with `certificatesAfter` too), and whoever has one gives it.
 - **An orderer that a step names in place of another gathers first.** For ten minutes (`gatherMs`) it takes what
   others hold, then reads the service's batches once more, and goes on from the newest one it was shown. What it
   holds of batches that fell away it enters first and by itself, in its old order. So a removal or a freeze is back
@@ -301,7 +327,10 @@ on that evidence.
 
 The standard verifier programs are compiled from one
 Rust crate (`rust/core/finality-verifiers`) with the pinned toolchain and recorded in a manifest of
-source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
+source and artifact hashes (`node tools/build-finality-verifiers.mjs --check`/`--update`), like `nanoda-lean4.wasm`.
+They are built on **Linux on x64** (GitHub's `ubuntu-latest`, say): there everybody gets the same bytes, in any folder. On an ARM machine the
+same functions come out in another order, because Cargo puts the kind of machine into the names of some crates. `--check` says so there, and
+then only compares the committed files with each other. The state tree's modules (`tools/build-tree-wasm.mjs`) are built there too.
 
 | Program | For | Evidence |
 | --- | --- | --- |
@@ -603,7 +632,9 @@ come from the authority domain's final cut:
   `from = r + 1` (for `authored-order`), or from the next height after the batch that settles the
   rotation's authority cut (for `settled-sequence`).
 - On `settled-sequence` that means: a rotation takes effect after the batch whose `authorityMs`
-  includes it. The old binding certifies that last batch, without facts if there are none. After a step it is the
+  includes it. The old binding certifies that last batch, without facts if there are none. So `authorityMs` decides under which binding an entry
+  is ordered, and not the date of the entry; the next stretch leaves out what the last one settled. The first batch under a binding has an
+  `authorityMs` at or past it, and every device refuses another. After a step it is the
   new orderer's first batch that counts (§2), and nobody waits for the old one. A committee's id covers its members and the position of its
   binding, so votes of one committee mean nothing in the next.
 - A change of lane is a step that names the domain's new finality. A log that did not bind the verifier at its
@@ -665,8 +696,8 @@ stay opt-in.
   refused, and that rotations apply only behind the authority cut, for an adversarial verifier that
   may propose anything.
 - `SettledSequence.tla`: one settled history, extended only by certificates the binding in force
-  accepts, a shown decision never taken back, only held facts, and nothing past the authority cut
-  the batch names.
+  accepts, a shown decision never taken back, only held facts, and nothing dated after
+  the batch.
 - `PrivacyRotation.tla`: a fact's exposure is fixed by the privacy segment at its author time,
   a later change never widens it, and an epoch rotation excludes removed members from later epochs.
 - `PageLogCheckpoint.tla`: a checkpoint carries the decision record (verifier state root).

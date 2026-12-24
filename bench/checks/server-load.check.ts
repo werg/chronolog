@@ -5,7 +5,7 @@
  * A page of `BENCH_LOAD_SIZES` members (default `2,6,12`; add 30 for the large page) with the peer
  * mesh on, the default settlement policy and default sync settings, each member holding one pushed
  * stream (`watchSignals`, a hibernating WebSocket in Tendriller). Simulated time (fake timers):
- *  - setup (reported, not gated): the minute after opening, then until the setup window closed (the
+ *  - setup (reported, not gated): from half a minute after opening until the setup window closed (the
  *    owner's closing vote for the setup facts, `quietMs` after them, and each member's one sync
  *    after it): a one-off cost per page, in requests per member, store reads and writes,
  *  - idle: `BENCH_LOAD_MINUTES` minutes (default 15) with nothing written or sent, from then on,
@@ -30,6 +30,8 @@ import { BUDGET } from './budgets.js'
 
 const SIZES = (process.env.BENCH_LOAD_SIZES ?? '2,6,12').split(',').map(Number)
 const MINUTES = Number(process.env.BENCH_LOAD_MINUTES ?? 15)
+/** `CHANGE_SYNC_LINKED_MS` of `log-application.ts`: a linked member fetches what can wait so late at the latest. */
+const LINKED_NEWS_MS = 10 * 60_000
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 /** Calls the page Durable Object serves in Tendriller (the relay); the rest are the Worker and R2. */
 const DO_METHODS = new Set(['relaySignalFrame', 'sendSignal'])
@@ -159,18 +161,17 @@ async function scenario(members: number) {
   // The setup window, measured and reported apart (`setup`): the opening settles (first votes,
   // presence), and the owner owes a closing vote `quietMs` after the last fact it holds (the
   // setup facts, any opening facts). It hands that in, the service pushes a change notice and each
-  // member syncs once (at once, or deferred up to `CHANGE_SYNC_LINKED_MS` while its links carry
-  // news). The window has closed once no voter owes a vote and every member synced after the
-  // last moment one was owed. Capped: a page that never settles goes on to the idle minutes as it is.
+  // member syncs once (at once, or deferred up to `LINKED_NEWS_MS` while its links carry
+  // news). All of that may be over by now, or some of it. So the window has closed once no voter owes a vote and nobody
+  // has asked the service for anything for so long. Capped: a page that never settles goes on to the idle minutes as it is.
   begin()
   const setupFrom = Date.now()
-  await advance(60_000)
-  let owedAt = setupFrom
-  let setupSettled = false
-  for (let waited = 0; waited < 20 * 60_000; waited += 1_000) {
-    if (apps.some(app => app.session.nextVoteDueAt() !== null)) owedAt = Date.now()
-    else if (apps.every(app => (app.status.lastSyncAtMs ?? Number.NEGATIVE_INFINITY) > owedAt)) { setupSettled = true; break }
+  let busyAt = setupFrom, requests = 0, setupSettled = false
+  for (let waited = 0; waited < 3 * LINKED_NEWS_MS && !setupSettled; waited += 1_000) {
     await advance(1_000)
+    const now = meterTotals(meters).requests
+    if (now !== requests || apps.some(app => app.session.nextVoteDueAt() !== null)) { busyAt = Date.now(); requests = now }
+    setupSettled = Date.now() - busyAt > LINKED_NEWS_MS
   }
   const setupTotals = meterTotals(meters)
   const setupReport = {

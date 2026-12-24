@@ -1,7 +1,8 @@
-import { bytesToHex, compareBytes, equalBytes, hexToBytes, principalIdSync, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, compareBytes, equalBytes, hexToBytes, principalIdSync, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { headValues, onceRefusal, readHead, shownPartRoot, showParts, alongMessage, approvalOf, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest, commandId, commandsBase } from './entry.js'
+import { readVoteRoot, voteParts, type RootAt } from './vote.js'
 import { readShown, shownFits, shownPart, type ShownRows } from './shown.js'
 
 /** One command of an entry (`do/n`). */
@@ -16,6 +17,9 @@ export interface EntryCommand {
 export interface EntryStatement { readonly relation: string; readonly value: unknown }
 /** The author relied on `topic`'s last accepted write being `entry`; `null`: on there being none yet. */
 export interface EntryExpectation { readonly topic: string; readonly entry: string | null }
+
+/** A vote for one root and nothing else, as somebody can approve it. `after`: the vote of the same key before it, null for its first. */
+export interface RootVote { readonly after: Uint8Array | null; readonly under: StepName; readonly root: Omit<RootAt, 'picture'> & { readonly root: Uint8Array } }
 
 /** An entry as a log holds it once it is open, with what its parts say. */
 export interface LogEntry {
@@ -37,10 +41,12 @@ export interface LogEntry {
   /** What it shows of other logs (docs/SHOWN.md), not checked yet. */
   readonly shown: readonly ShownRows[]
   /**
-   * The author was asked about exactly these commands, by an app that doesn't leave it to a page (part `approved`). It holds for this
+   * The author was asked about exactly these commands or statements, by an app that doesn't leave it to a page (part `approved`). It holds for this
    * log alone: one that takes the entry over asks for itself.
    */
   readonly approved: boolean
+  /** The origin of the page that asked for it, as the browser told the window that signed (part `approved`). Null: none is named. */
+  readonly askedFrom: string | null
   /** Those who sign along, ascending. */
   readonly along: readonly Uint8Array[]
   /** Whose signatures its programs check beside its author's, by the ids of their keys, ascending. The log looks at none of them, and has all their keys before it takes the entry. */
@@ -49,6 +55,8 @@ export interface LogEntry {
   readonly family: string | null
   /** An entry of another log of the family that this one takes over. Its own seal is the session's to check. */
   readonly takes: { readonly entry: LogEntry; readonly signed: Entry } | null
+  /** Where it is a vote for one root and nothing else. */
+  readonly vote: RootVote | null
   /** The first part whose value isn't of the kind its name asks for. The entry has its place, and is refused as a whole. */
   readonly wrong: string | null
 }
@@ -59,6 +67,8 @@ export const MAX_ENTRY_SIGNERS = 512
 
 class WrongValue extends Error {}
 const must = (holds: boolean): void => { if (!holds) throw new WrongValue() }
+/** An origin as browsers write it: scheme, host, and a port that isn't the scheme's own. */
+export const isOrigin = (value: unknown): value is string => typeof value === 'string' && value.length <= 255 && /^https?:\/\/[a-z0-9.-]+(?::[1-9][0-9]{0,4})?$/u.test(value)
 const isName = (value: unknown): value is string => typeof value === 'string' && value.length > 0
 const only = (part: EntryPart, count: number) => { must(part.length === count + 1); return part.slice(1) }
 
@@ -102,6 +112,12 @@ function takenOf(part: EntryPart, parts: readonly EntryPart[]): NonNullable<LogE
   return { entry, signed }
 }
 
+const ROOT_VOTE: ReadonlySet<string> = new Set(['request', 'after', 'under', 'root', 'approved', 'with'])
+function rootVoteOf(parts: readonly EntryPart[]): RootVote | null {
+  const said = parts.every(([name]) => ROOT_VOTE.has(name)) ? readVoteRoot(parts) : null, after = parts.find(([name]) => name === 'after')?.[1]
+  return said === null || said.root.picture !== undefined || after === undefined ? null : { after: after as Uint8Array | null, ...said }
+}
+
 /**
  * What the parts of an entry say. Its names were checked when it was decoded. An entry with a wrong
  * value says nothing but that. `known`: its id and that of the copy it was opened from, by default its own for one in clear.
@@ -110,8 +126,8 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
   const { head, parts } = entry, id = known?.id ?? entryId(head, entryRoot(entry.seed, parts))
   const commands: EntryCommand[] = [], says: EntryStatement[] = [], notes: EntryStatement[] = []
   const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by) as PrincipalId, parts, request: readRequest(parts) }
-  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], shown: [], approved: false, along: [], signers: [], family: null, takes: null }
-  let expects: EntryExpectation[] = [], content: string[] = [], approved = false, along: Uint8Array[] = [], signers: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
+  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], shown: [], approved: false, askedFrom: null, along: [], signers: [], family: null, takes: null, vote: null }
+  let expects: EntryExpectation[] = [], content: string[] = [], approved = false, askedFrom: string | null = null, along: Uint8Array[] = [], signers: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
   const shown: ShownRows[] = []
   if (base.request === null) return { ...base, ...nothing, wrong: 'request' }
   if (!shownFits(parts)) return { ...base, ...nothing, wrong: 'shown' }
@@ -125,9 +141,11 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
       else if (name === 'expects') expects = expectationsOf(part)
       else if (name === 'content') content = digestsOf(part, MAX_ENTRY_CONTENT).map(bytesToHex)
       else if (name === 'approved') {
-        const [named] = only(part, 1), commands = approvalOf(entry.seed, parts)
-        must(Array.isArray(named) && commands.length > 0 && named.length === commands.length && commands.every((digest, i) => isDigest(named[i]) && equalBytes(digest, named[i])))
+        const [, named, from] = part, asked = approvalOf(entry.seed, parts)
+        must(part.length === 2 || (part.length === 3 && isOrigin(from)))
+        must(Array.isArray(named) && asked.length > 0 && named.length === asked.length && asked.every((digest, i) => isDigest(named[i]) && equalBytes(digest, named[i])))
         approved = true
+        if (part.length === 3) askedFrom = from as string
       }
       else if (name === 'with') along = digestsOf(part, MAX_ENTRY_CONTENT)
       else if (name === 'signers') signers = digestsOf(part, MAX_ENTRY_SIGNERS)
@@ -139,7 +157,7 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
       return { ...base, ...nothing, wrong: name }
     }
   }
-  return { ...base, commands, says, notes, expects, content, shown, approved, along, signers, family, takes, wrong: null }
+  return { ...base, commands, says, notes, expects, content, shown, approved, askedFrom, along, signers, family, takes, vote: rootVoteOf(parts), wrong: null }
 }
 
 /**
@@ -166,7 +184,7 @@ export function readShownRequest(id: Uint8Array, shown: Uint8Array): LogEntry | 
     const hex = bytesToHex(id)
     return {
       id: hex, copy: hex, head, by: bytesToHex(head.by) as PrincipalId, parts: [first, ...note === undefined ? [] : [note]], request, notes: note === undefined ? [] : [statementOf(note)],
-      commands: [], says: [], expects: [], content: [], shown: [], approved: false, along: [], signers: [], family: null, takes: null, wrong: null,
+      commands: [], says: [], expects: [], content: [], shown: [], approved: false, askedFrom: null, along: [], signers: [], family: null, takes: null, vote: null, wrong: null,
     }
   } catch { return null }
 }
@@ -182,8 +200,8 @@ export interface EntryDraft {
   readonly shown?: readonly ShownRows[]
   /** Hex ids, in any order. */
   readonly content?: Iterable<string>
-  /** Its author was shown its commands and agreed to them. Never set for what a page alone asked for. */
-  readonly approved?: boolean
+  /** Its author was shown its commands or statements and agreed to them. Never set for what a page alone asked for. `from`: the origin of the page that asked. */
+  readonly approved?: boolean | { readonly from: string }
   readonly along?: readonly Uint8Array[]
   /** In any order. */
   readonly signers?: readonly Uint8Array[]
@@ -191,6 +209,14 @@ export interface EntryDraft {
   /** The id of the author's entry before this one. */
   readonly after?: Uint8Array | null
   readonly takes?: Entry
+  /** It says nothing else. */
+  readonly vote?: RootVote
+}
+
+/** What `entry` says, for one that says it again. */
+export function draftOf(entry: LogEntry): EntryDraft {
+  const { request, commands, says, notes, expects, content, shown, approved, askedFrom, along, signers, family, takes, vote } = entry
+  return { request: request!, commands, says, notes, expects, content, shown, approved: askedFrom === null ? approved : { from: askedFrom }, along, signers, family, ...(takes === null ? {} : { takes: takes.signed }), ...(vote === null ? {} : { vote }) }
 }
 
 const random = (): Uint8Array => globalThis.crypto.getRandomValues(new Uint8Array(32))
@@ -219,6 +245,10 @@ export function commandIdOf(entry: LogEntry, ...place: readonly number[]): strin
 /** The parts that say it, in an entry with this seed. */
 export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
   const { request = { id: bytesToHex(random()) } } = draft, content = [...new Set(draft.content ?? [])].sort()
+  if (draft.vote !== undefined) {
+    const { request: _, approved: __, along: ___, vote, ...more } = draft
+    if (Object.values(more).some(v => v !== null && v !== undefined && !(Array.isArray(v) && v.length === 0))) throw new Error('VOTE_ALONE: a vote for a root says nothing else')
+  }
   const parts: EntryPart[] = [
     ...(content.length > 0 ? [['content', content.map(hexToBytes)] as const] : []),
     'ends' in request ? ['request', request.id, request.ends] : ['request', request.id],
@@ -232,9 +262,11 @@ export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
     ...(draft.takes !== undefined ? [entryPart(draft.takes)] : []),
     ...(typeof draft.family === 'string' ? [['family', hexToBytes(draft.family)] as const] : []),
     ...(draft.after !== undefined ? [['after', draft.after] as const] : []),
+    ...(draft.vote !== undefined ? [['after', draft.vote.after] as const, ...voteParts({ under: draft.vote.under, root: draft.vote.root })] : []),
   ]
   // What the entry of another log asks for was agreed to there, if at all
-  if (draft.approved === true && (draft.commands?.length ?? 0) > 0) parts.push(['approved', approvalOf(seed, parts)])
+  const { approved } = draft
+  if (approved !== undefined && approved !== false && (draft.commands?.length ?? 0) + (draft.says?.length ?? 0) + (draft.vote === undefined ? 0 : 1) > 0) parts.push(['approved', approvalOf(seed, parts), ...(approved === true ? [] : [approved.from])])
   return parts
 }
 

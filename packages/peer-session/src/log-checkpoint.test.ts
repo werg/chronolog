@@ -16,7 +16,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
 import {
   LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey,
-  type DomainLogGenesis, type LogPrincipalIdentity,
+  type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi,
 } from './log-session.js'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
@@ -521,6 +521,42 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     expect(perfCounters()['session.checkpoint.read']).toBe(1)
     expect(perfCounters()['session.checkpoint.replayFromGenesis'] ?? 0).toBe(0)
     expect(reduces()).toBeLessThan(15)
+  }, 120_000)
+
+  it('a sync that runs while a new device takes up the checkpoint never reads what lies under it', async context => {
+    const { host, owner, writer, genesis, now, settle } = await publicPage()
+    const open = async (identity: LogPrincipalIdentity, given: LogServiceApi = host, publishEvery = 0) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host: given, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery } })
+      context.onTestFinished(() => app.close())
+      return app
+    }
+    const app = await open(owner, host, 20)
+    for (let i = 0; i < 45; i++) await app.write('counter', 'inc', { i })
+    await settle(app)
+    const { throughMs } = (await host.getLatestCheckpoint(genesis.logId, 'app'))!
+    await app.close()
+    const other = await open(writer)
+    for (let i = 0; i < 10; i++) await other.write('counter', 'inc', { i })
+    await other.caughtUp()
+    const given: number[] = []
+    const watched: LogServiceApi = new Proxy(host, { get: (target, name) => {
+      const value = Reflect.get(target, name, target) as unknown
+      if (typeof value !== 'function') return value
+      return async (...args: unknown[]) => {
+        const answer = await (value as (...args: unknown[]) => unknown).apply(target, args)
+        if (name === 'pullAfter' && args[1] === 'app') given.push(...(answer as { entries: readonly { at?: number }[] }).entries.map(e => e.at!))
+        return answer
+      }
+    } })
+    const device = await open(createLogIdentity(), watched)
+    // The state is in place, and what the boot's answer brought after it not yet taken
+    const catchUp = device.session.catchUpFromBoot.bind(device.session)
+    const between = vi.spyOn(device.session, 'catchUpFromBoot').mockImplementation(async (...args) => { await device.session.syncWithHost(); await catchUp(...args) })
+    await device.caughtUp()
+    expect(between).toHaveBeenCalled()
+    expect((await device.query<{ n: number }>('counter', null)).n).toBe(55)
+    expect(device.session.checkpointBaseOf('app')?.throughMs).toBe(throughMs)
+    expect(given.filter(at => at <= throughMs)).toEqual([])
   }, 120_000)
 
   it('a role ends between two entries: a device that was there all along and one that starts after it fold the same', async () => {

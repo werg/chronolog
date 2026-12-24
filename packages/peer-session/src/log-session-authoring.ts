@@ -3,10 +3,10 @@ import { domainLabel } from './domain-records.js'
 import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
 import type { FoldScratch } from './log-session-types.js'
-import { hexToBytes, bytesToHex } from '@chronolog/canonical'
+import { hexToBytes, bytesToHex, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
 import {
-  decodeAnyEntry, decodeEntry, decodeKernelCbor, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
-  MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, showPart,
+  decodeAnyEntry, decodeEntry, decodeKernelCbor, draftOf, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
+  MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, sealingDigest, showPart,
   type AuthorityOracle, type CommandOutcomeRecord, type DomainFoldEngine, type Entry, type EntryCommand, type EntryDraft, type EntryExpectation, type EntryPart, type EntryRequest,
   type EntrySeal, type EntryStatement, type FoldInterruptedError, type FoldInterruption, type FoldRow, type KeyOf, type LogEntry, type PendingStep, type SentEntry,
 } from '@chronolog/kernel'
@@ -15,12 +15,12 @@ import type { ModulePrograms } from './log-programs.js'
 import { declaredContent, sealedEntryContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.js'
-import type { ActUntil, AttestedFold, OwnDraft, PreparedFold } from './log-session-derivations.js'
-import { claimNote } from '@chronolog/derivations'
-import { claimContext, commandTopics } from './log-session-derivations.js'
+import type { ApprovedSigner, Approver } from './log-approver.js'
+import type { ActUntil, AttestedFold, LogSessionDerivationsAccess, OwnDraft, PreparedFold } from './log-session-derivations.js'
+import { claimsFor, commandTopics } from './log-session-derivations.js'
 import type { FoldedCut, PendingOutboxItem, ShownWithKeys } from './log-session-types.js'
 import type { DomainRecord } from './log-session-types.js'
-import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
+import { checkEntrySize } from './log-session-wire-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
@@ -45,6 +45,11 @@ export interface LogSessionAuthoringAccess {
   readonly wantKeys: LogSession['wantKeys']
   /** The keys of these are here from now on: something that stays names them. */
   keepKeys(ids: readonly Uint8Array[]): void
+  /** Who began the log. */
+  readonly creator: () => PrincipalId
+  /** An approver, with this device's key beside it where the log takes two (`ApprovalRule.need`). */
+  /** Keep the whole key of somebody whose entry goes out from here. */
+  learnKey(publicKey: Uint8Array): void
   readonly service: LogServiceApi | null
   readonly online: boolean
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
@@ -104,6 +109,8 @@ export interface LogSessionAuthoringAccess {
   readonly modulePrograms: ModulePrograms | null
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
+  readonly claimed: LogSessionDerivationsAccess['claimed']
+  readonly claimAnySize: boolean
 }
 
 /**
@@ -142,8 +149,12 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   readonly content?: readonly string[]
   /** What it shows of other logs, and the keys behind the words in it. */
   readonly shown?: ShownWithKeys
-  /** The person was shown these commands and agreed to them: only an app that asked them itself says so (`LogEntry.approved`). */
-  readonly approved?: boolean
+  /**
+   * The person was shown these commands and agreed to them: only an app that asked them itself says so (`LogEntry.approved`). An
+   * `Approver` is asked, and signs it with a key this session doesn't hold: such a write is dated then, goes to this log alone, claims
+   * nothing it computed, and is never written again by itself.
+   */
+  readonly approved?: boolean | Approver
   /**
    * Previews of what the author saw, each on a topic the write commands (public domains only): a
    * signed reference to at most `PREVIEW_MAX_BYTES` of public content (`log-previews.ts`).
@@ -176,8 +187,6 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     // A time the caller chose (not this device's clock): one before a topic's binding fails now
     if (params.datedByClock !== true) session.assertBoundAt(params.domain, [params.topic, ...(params.more ?? []).map(m => m.topic)], params.authorTimeMs)
   }
-  const at = params.authorTimeMs ?? session.authorNow(params.domain)
-
   // A device that holds no write here writes as a guest where the page opens writes (`opensWrites`):
   // to this log only, with its sign-in credential when it has one (`writeAsGuest`)
   const asGuest = domainLabel(spec) === 'public' && session.authorityView !== null && !session.mayWriteIn(spec.domain) &&
@@ -190,13 +199,29 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   })
   // Further commands in the same domain commit with the first, or not at all
   const commands: EntryCommand[] = [{ topic: params.topic, command: params.command, input: params.input, ...(params.fuel !== undefined ? { fuel: params.fuel } : {}) }, ...params.more ?? []]
-  return commitAuthored(session, params.domain, {
-    at, commands, notes: [...previews, ...session.guestCredentialNotes(spec)],
-    ...(asGuest || params.family == null ? {} : { family: params.family }),
+  const approver = typeof params.approved === 'object' ? params.approved : undefined
+  const said: EntryDraft = {
+    commands,
     ...(params.request !== undefined ? { request: params.request } : {}),
     ...(params.expects !== undefined ? { expects: params.expects } : {}),
     ...(params.content !== undefined ? { content: params.content } : {}),
     ...(params.shown !== undefined ? { shown: params.shown.rows } : {}),
+  }
+  if (approver !== undefined) {
+    if (params.authorTimeMs !== undefined && params.datedByClock !== true) throw new Error('APPROVAL_DATED: whoever approves a write dates it')
+    const signers = session.engines.get(params.domain)?.signersOf(openOwn(session, params.domain, { ...said, at: session.authorNow(params.domain) }).entry) ?? []
+    if (signers.length > 0) await haveKeys(session, signers)
+    const { draft, signer } = await (await import(/*! @chronolog-lazy */ './session-approvals.js')).askApprover(session, approver, params.domain, { ...said, ...(signers.length > 0 ? { signers } : {}) })
+    params.signal?.throwIfAborted()
+    return commitAuthored(session, params.domain, { ...draft, at: session.authorNow(params.domain) }, {
+      signer, attest: false,
+      ...(params.signal !== undefined ? { signal: params.signal } : {}),
+      ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
+    })
+  }
+  return commitAuthored(session, params.domain, {
+    ...said, at: params.authorTimeMs ?? session.authorNow(params.domain), notes: [...previews, ...session.guestCredentialNotes(spec)],
+    ...(asGuest || params.family == null ? {} : { family: params.family }),
     ...(params.approved === true ? { approved: true } : {}),
   }, {
     ...(params.authorTimeMs !== undefined && params.datedByClock !== true ? { backdated: true } : {}),
@@ -218,7 +243,7 @@ export interface AuthoredWrite {
 }
 
 /** An entry of this device before anybody signed it. `seal`: a hidden author's own, made already. */
-interface OwnEntry { readonly domain: string; readonly open: Omit<Entry, 'seal'>; readonly seal?: EntrySeal; readonly epoch?: string }
+interface OwnEntry { readonly domain: string; readonly open: Omit<Entry, 'seal'>; readonly seal?: EntrySeal; readonly epoch?: string; readonly signer?: ApprovedSigner }
 
 interface PendingSignature {
   readonly own: OwnEntry
@@ -255,6 +280,8 @@ const pendingSignatures = new WeakMap<LogSessionAuthoringAccess['engines'], Map<
  * label sees the shape of another's writes.
  */
 function signAuthored(session: LogSessionAuthoringAccess, own: OwnEntry): Promise<KeptEntry> {
+  // Somebody else signs it, so no other write waits for them
+  if (own.signer !== undefined) return signOwn(session, [own]).then(([row]) => row!)
   return new Promise((resolve, reject) => {
     let labels = pendingSignatures.get(session.engines)
     if (labels === undefined) {
@@ -283,27 +310,34 @@ const idOf = (open: Omit<Entry, 'seal'>): Uint8Array => entryId(open.head, entry
 
 /**
  * Entries of this device, of domains with one label, as everybody gets them: signed, and in a private
- * domain sealed for its readers. Without a key of the group they stay here (`unsealed`) until it comes.
+ * domain sealed for its readers. Without a key of the group they stay here (`unsealed`) until it comes. An entry that
+ * somebody else signs (`signer`) comes alone.
  */
 export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'identity' | 'getGroupKey' | 'privacyAt' | 'pseudonymFor' | 'keyOf'>, own: readonly OwnEntry[]): Promise<KeptEntry[]> {
   const labelOf = (domain: string) => domainLabel(session.domainSpecs.get(domain))!, { signingSeed } = session.identity
   if (own.length === 0) return []
   const label = labelOf(own[0]!.domain), ids = own.map(({ open }) => idOf(open))
   const row = (i: number, id: Uint8Array, copy: Uint8Array, at: number) => ({ domain: own[i]!.domain, label, id: bytesToHex(id), copy: bytesToHex(copy), at })
-  const inClear = (which: readonly number[], field: 'entry' | 'unsealed'): Map<number, KeptEntry> => {
-    const seals = sealAll(which.map(i => ids[i]!), signingSeed)
+  const { signer } = own[0]!
+  /** By the author: this device, or whoever signs for it. */
+  const byAuthor = async (copies: readonly Uint8Array[], sealing?: Uint8Array): Promise<EntrySeal[]> =>
+    signer === undefined ? sealAll(copies, signingSeed) : copies.length === 0 ? [] : [await (await import(/*! @chronolog-lazy */ './session-approvals.js')).sealApproved(signer, own[0]!.open, sealing && { copy: copies[0]!, sealing })]
+  const inClear = async (which: readonly number[], field: 'entry' | 'unsealed'): Promise<Map<number, KeptEntry>> => {
+    const seals = await byAuthor(which.map(i => ids[i]!))
     return new Map(which.map((i, n) => [i, { ...row(i, ids[i]!, ids[i]!, own[i]!.open.head.at!), [field]: encodeEntry({ ...own[i]!.open, seal: seals[n]! }) }]))
   }
   const all = own.map((_, i) => i)
-  if (label === 'public') return [...inClear(all, 'entry').values()]
+  if (label === 'public') return [...(await inClear(all, 'entry')).values()]
 
   const hides = own.map(({ domain, open }) => metadataHiddenAt(session, domain, open.head.at!))
   // One who hides needs a pseudonym as much as the key
   const keys = own.map(({ epoch }, i) => { const held = session.getGroupKey(label, epoch); return held !== null && hides[i] && session.pseudonymFor(label, held.epoch) === null ? null : held })
-  const rows = inClear(all.filter(i => keys[i] === null), 'unsealed'), sealed = all.filter(i => keys[i] !== null)
+  // It would be signed once more when the key comes, and nobody else is there to do it then
+  if (signer !== undefined && keys[0] === null) throw new Error(`EPOCH_KEY_MISSING:${label}`)
+  const rows = await inClear(all.filter(i => keys[i] === null), 'unsealed'), sealed = all.filter(i => keys[i] !== null)
   const hidden = sealed.filter(i => hides[i]), unsigned = hidden.filter(i => own[i]!.seal === undefined)
   const inner = new Map(hidden.map(i => [i, own[i]!.seal]))
-  sealAll(unsigned.map(i => ids[i]!), signingSeed).forEach((seal, n) => { inner.set(unsigned[n]!, seal) })
+  ;(await byAuthor(unsigned.map(i => ids[i]!))).forEach((seal, n) => { inner.set(unsigned[n]!, seal) })
   const bySigner = new Map<Uint8Array, { i: number; at: number; id: Uint8Array; copy: Uint8Array; sent: Omit<SentEntry, 'seal'>; contents: Uint8Array }[]>()
   for (const i of sealed) {
     const { epoch, key } = keys[i]!, seal = inner.get(i)
@@ -317,10 +351,10 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
     const sent = { head: open.head, root: entryRoot(open.seed, open.parts), content: open.parts[0]![0] === 'content' ? showPart(open.seed, open.parts, 0) : null, sealing }
     bySigner.set(seed, [...bySigner.get(seed) ?? [], { i, at: open.head.at ?? 0, id, copy, sent, contents }])
   }
-  for (const [seed, some] of bySigner) sealAll(some.map(e => e.copy), seed).forEach((seal, n) => {
-    const { i, at, id, copy, sent, contents } = some[n]!
-    rows.set(i, { ...row(i, id, copy, at), entry: encodeSentEntry({ ...sent, seal }), contents })
-  })
+  for (const [seed, some] of bySigner) {
+    const copies = some.map(e => e.copy), seals = seed === signingSeed ? await byAuthor(copies, sealingDigest(some[0]!.sent.sealing)) : sealAll(copies, seed)
+    for (const [n, { i, at, id, copy, sent, contents }] of some.entries()) rows.set(i, { ...row(i, id, copy, at), entry: encodeSentEntry({ ...sent, seal: seals[n]! }), contents })
+  }
   return all.map(i => rows.get(i)!)
 }
 
@@ -334,7 +368,7 @@ function hiddenAround(inner: Entry, by: Uint8Array): Omit<Entry, 'seal'> {
 export function ownEntryOf(row: KeptEntry): OwnEntry {
   if (row.unsealed !== undefined) { const { seal, ...open } = decodeEntry(row.unsealed); return { domain: row.domain, open, seal } }
   const entry = decodeAnyEntry(row.entry!)
-  if (!('sealing' in entry)) { const { seal, ...open } = entry; return { domain: row.domain, open, seal } }
+  if (!('sealing' in entry)) { const { seal, ...open } = decodeEntry(row.entry!); return { domain: row.domain, open, seal } }
   const inside = readContents(entry, row.contents!)!
   if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, seed: inside.seed, parts: inside.parts } }
   const { seal, ...open } = entryFromPart(inside.parts.at(-1)!)
@@ -355,6 +389,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly onFactId?: (factId: string, entry: LogEntry) => void
   /** Dated at a time the caller asked for (`authorTimeMs`), not the clock's. */
   readonly backdated?: boolean
+  /** Somebody else is its author, and signs it. */
+  readonly signer?: ApprovedSigner
 }): Promise<AuthoredWrite> {
   options.signal?.throwIfAborted()
   // Dated already: its window must stay open for it while it is written (a loaded device can take
@@ -391,20 +427,14 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
 }
 
 /** `draft` as an entry of this device, as every reader finds it: decoded from its canonical bytes, never the caller's objects. `seed`: only of one nobody else gets. */
-export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'logId' | 'identity'>, domain: string, draft: OwnDraft, seed: Uint8Array = globalThis.crypto.getRandomValues(new Uint8Array(32))): { readonly open: Omit<Entry, 'seal'>; readonly entry: LogEntry } {
+export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'logId' | 'identity'>, domain: string, draft: OwnDraft, seed: Uint8Array = globalThis.crypto.getRandomValues(new Uint8Array(32)), by: PrincipalId = session.identity.id): { readonly open: Omit<Entry, 'seal'>; readonly entry: LogEntry } {
   const { at, ...says } = draft, content = declarations(domainLabel(session.domainSpecs.get(domain))!, says, [...draft.content ?? []])
-  const head = { log: hexToBytes(session.logId), domain, by: hexToBytes(session.identity.id), at }
+  const head = { log: hexToBytes(session.logId), domain, by: hexToBytes(by), at }
   const parts = decodeKernelCbor(encodeKernelCbor(draftParts({ ...says, content }, seed))) as EntryPart[]
   const open = { head, seed, parts }, id = idOf(open)
   const entry = readEntry(open, { id, copy: id })
   if (entry.wrong !== null) throw new Error(`ENTRY_VALUE_WRONG:${entry.wrong}`)
   return { open, entry }
-}
-
-/** What `entry` says, for one that says it again. */
-export function draftOf(entry: LogEntry): EntryDraft {
-  const { request, commands, says, notes, expects, content, shown, approved, along, signers, family, takes } = entry
-  return { request: request!, commands, says, notes, expects, content, shown, approved, along, signers, family, ...(takes === null ? {} : { takes: takes.signed }) }
 }
 
 /** Whoever takes an entry needs the keys of all whom it names, so its author has to have them first. */
@@ -422,14 +452,16 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     options.signal?.throwIfAborted()
     throw error
   })
+  if (options.signer !== undefined) session.learnKey(options.signer.publicKey)
   const deferExecution = options.attest === 'deferred' && session.service !== null && session.online
   // One request, however often the entry is made anew here
   const draft = { ...asked, request: asked.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) } }
-  let { open, entry } = openOwn(session, domain, draft)
+  const author = options.signer === undefined ? undefined : principalIdHexSync(options.signer.publicKey)
+  let { open, entry } = openOwn(session, domain, draft, undefined, author)
   const signers = (session.engines.get(domain)?.signersOf(entry) ?? []).filter(id => bytesToHex(id) !== session.identity.id)
   if (signers.length > 0) {
     await haveKeys(session, signers)
-    ;({ open, entry } = openOwn(session, domain, { ...draft, signers }))
+    ;({ open, entry } = openOwn(session, domain, { ...draft, signers }, undefined, author))
   }
   // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
   const said = { ...draftOf(entry), at: draft.at }
@@ -456,21 +488,16 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   let placed: { readonly folded: Awaited<ReturnType<LogSessionAuthoringAccess['appendLive']>> | null; readonly row: KeptEntry }
   try {
     if (attesting) {
-      // In a private domain only runs whose output and reads are sealed content of their own
-      const publishable = (answers: AttestedFold['answers']) => new Map([...answers].filter(([, a]) => label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)))
-      const claimsOf = (answers: AttestedFold['answers']) => [...answers.values()].map(a => claimNote({
-        kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: a.profile, context: claimContext(a),
-      }))
       const initial = await attest(entry)
-      let executions = publishable(initial.answers)
+      let executions = initial.answers, claims = await claimsFor(session, domain, executions, draft.at)
       prepared = initial.prepared
       // Its id changes with the claims in it, and a program may read that: checked with them before anybody gets it.
       // A run that goes by the request finds its answer.
-      if (entry.family !== null) separateClaims = claimsOf(executions)
-      else for (let tries = 0; executions.size > 0; tries++) {
-        const claiming = openOwn(session, domain, { ...said, notes: [...said.notes ?? [], ...claimsOf(executions)] })
+      if (entry.family !== null) separateClaims = claims
+      else for (let tries = 0; claims.length > 0; tries++) {
+        const claiming = openOwn(session, domain, { ...said, notes: [...said.notes ?? [], ...claims] })
         const final = await attest(claiming.entry)
-        const confirmed = publishable(final.answers)
+        const confirmed = final.answers
         if (executions.size === confirmed.size && [...executions].every(([key, a]) => {
           const b = confirmed.get(key)
           return b?.outputRoot === a.outputRoot && b.readsRoot === a.readsRoot
@@ -484,20 +511,18 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
         if (now === movedAt) throw new Error('ATTESTATION_REQUEST_CHANGED')
         movedAt = now
         executions = confirmed
+        claims = await claimsFor(session, domain, executions, draft.at)
         prepared = undefined
         if (tries === ATTEST_TRIES) {
           // They keep coming: its claims follow it, as true wherever it folds
-          separateClaims = claimsOf(executions)
+          separateClaims = claims
           break
         }
       }
     }
-    const row = await signAuthored(session, { domain, open, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}) })
+    const row = await signAuthored(session, { domain, open, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}), ...(options.signer !== undefined ? { signer: options.signer } : {}) })
     entry = { ...entry, copy: row.copy }
-    // It has to fit one request: refused here, before it is stored or acknowledged, rather than left in
-    // an outbox that every sync fails to deliver
-    const bytes = (row.entry ?? row.unsealed!).length
-    if (bytes > LOG_BATCH_BYTES) throw new Error(`ENTRY_TOO_LARGE:${bytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
+    checkEntrySize(row.entry ?? row.unsealed!)
     placed = await session.inDomain(domain, async () => {
       // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.
       options.signal?.throwIfAborted()
@@ -505,7 +530,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`).
       // A write of commands: an entry of claims alone answers to the write it serves
       options.onFactId?.(entry.id, entry)
-      if (topics.length > 0) session.ownWrite(domain, entry.id, options.origin)
+      if (topics.length > 0 && options.signer === undefined) session.ownWrite(domain, entry.id, options.origin)
       session.storing.add(entry.id)
       session.entries.hold(domain, row, entry)
       if (entry.signers.length > 0) session.keepKeys(entry.signers)
@@ -558,7 +583,8 @@ export async function signAgain(session: LogSessionAuthoringAccess, domain: stri
 export async function sealForNow(session: LogSessionAuthoringAccess, items: readonly PendingOutboxItem[]): Promise<void> {
   const old = items.flatMap(item => {
     const { row } = item
-    if (row.label === 'public') return []
+    // What somebody else signed stays as they signed it, unless its author hides: then only a pseudonym of this device seals it again
+    if (row.label === 'public' || (item.entry.by !== session.identity.id && !metadataHiddenAt(session, row.domain, row.at))) return []
     const newest = session.getGroupKey(row.label)
     if (newest === null || (metadataHiddenAt(session, row.domain, row.at) && session.pseudonymFor(row.label, newest.epoch) === null)) return []
     const sent = row.entry === undefined ? null : decodeAnyEntry(row.entry)

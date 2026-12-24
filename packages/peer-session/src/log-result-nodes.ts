@@ -1,4 +1,4 @@
-import { claimsIn } from '@chronolog/derivations'
+import { claimsIn, sealedClaim } from '@chronolog/derivations'
 import { declaredContent } from './log-programs.js'
 import type { LogEntry } from '@chronolog/kernel'
 import { casNodeHashMatches, contentResourceHashes, decodeCasNode, encodeCasNode, type ContentAddressedStore } from '@chronolog/records'
@@ -11,6 +11,14 @@ export const RESULT_COUNT = 192
 export const NOTICE_RESULT_BYTES = 40 * 1024
 export const NOTICE_RESULT_COUNT = 32
 export interface ResultNode { readonly hash: string; readonly bytes: Uint8Array }
+
+/**
+ * What the claims of an entry name, by the hashes it lies under for whoever may read the entry: outputs, read sets and advice, in a private domain the sealed
+ * copies. It comes when it comes. Whoever looks for it and finds nothing runs the step.
+ */
+export function claimedContent(entry: LogEntry, label: string): readonly string[] {
+  return label === 'public' ? contentResourceHashes(claimsIn(entry).map(({ outputRoot, context }) => [outputRoot, context])) : claimsIn(entry).flatMap(({ context }) => sealedClaim((context as { readonly sealed?: unknown } | null)?.sealed) ?? [])
+}
 
 // All of these take entries of public domains only.
 
@@ -32,7 +40,7 @@ export function resultRoots(entries: readonly LogEntry[], limit = RESULT_COUNT):
 function publicRoots(entries: readonly LogEntry[], limit = RESULT_COUNT): string[] {
   const roots = new Set<string>()
   for (const entry of entries) {
-    for (const hash of declaredContent(entry, 'public')) {
+    for (const hash of [...declaredContent(entry, 'public'), ...resultRoots([entry], limit)]) {
       roots.add(hash)
       if (roots.size === limit) return [...roots]
     }

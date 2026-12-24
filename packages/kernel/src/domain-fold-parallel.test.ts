@@ -89,11 +89,12 @@ describe('DomainFoldEngine: the parallel window', () => {
 /** `src` sends `value` to each topic of `applies`; `dst` takes it from `src` alone, or refuses `deny`. */
 function applying(flags: { parallel: boolean }) {
   const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['src', 'dst', 'other'], logId: LOG_ID })
-  const calls: string[] = []
+  const calls: string[] = [], senders = new Set<string>()
   e.registerProgram({
     hash: SRC, ...flags,
     async reduce(state, command, input, ctx) {
       calls.push(`src:${command}`)
+      senders.add(ctx.opId)
       await Promise.resolve()
       ctx.meter.charge('wasmOps', 3)
       const { applies, value } = input as { applies?: string[]; value: unknown }
@@ -111,7 +112,9 @@ function applying(flags: { parallel: boolean }) {
         const values = (input as { arguments: { commands: { arguments: unknown }[] } }).arguments.commands.map(c => c.arguments)
         if (values.includes('deny')) throw new ProgramRejectedError('dst:denied')
         expect(ctx.updates[ctx.updateIndex]).toMatchObject({ topic: ctx.topic, command: 'applyFrom' })
-        expect(ctx.from).toEqual({ topic: 'src', program: SRC })
+        expect(ctx.from).toEqual({ topic: 'src', program: SRC, opId: expect.any(String) as string })
+        expect(senders).toContain(ctx.from!.opId)
+        expect(ctx.opId).not.toBe(ctx.from!.opId)
         return { state: [...list, ...values] }
       }
       return { state: [...list, command] }

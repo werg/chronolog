@@ -1,10 +1,14 @@
 /** Whoever takes somebody's right away takes it everywhere, also where nobody who signs for their log is there (docs/SHOWN.md §1). */
 import { PAGE } from '@chronolog/authority'
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { decodeKernelCbor, draftParts, entryId, entryRoot, readShown, sealEntries, type EntryPart } from '@chronolog/kernel'
+import { readRows } from '@chronolog/state-tree/shown'
 import { afterEach, expect, it } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { both, closeAll, grant, says, service, until } from './seats-between-logs.fixture.js'
 import { votesDomain } from './entry-log.js'
+import type { ApprovalAsk, Approver } from './log-approver.js'
 import { LogEntrance } from './log-entrance.js'
 import { signedVote } from './votes.fixture.js'
 
@@ -52,6 +56,15 @@ it('of three devices only the third is there, which signs nothing: whom it remov
   expect(late === null ? undefined : b.session.knownFact('app', late.id)).toBeUndefined()
 }, 60_000)
 
+it('whoever signs takes somebody out by one call, though nothing syncs after it', async () => {
+  const { home, ann, cem, laptop, tablet, stands, b } = await olgas()
+  for (const { id } of [tablet, laptop, cem, ann]) {
+    await home.owner.removeDevice(id)
+    await until(async () => { await b.sync(); return b.session.authority!.can(id, 'write', PAGE, Date.now()) }, false, 5_000)
+  }
+  expect(stands(tablet, laptop, cem, ann)).toEqual([false, false, false, false])
+}, 60_000)
+
 it('the same between two services, by a device that has both logs open', async () => {
   const { page, ann, ben, tablet, alone, stands, b } = await olgas(service(), service()), t = await alone(tablet), there = await page.device(tablet)
   await t.removeDevice(ann.id)
@@ -75,6 +88,49 @@ it('a phone that signs is lost, and a new one with nothing but the passkey locks
   await new Promise(r => setTimeout(r, 1_500))
   await hears([ann, phone, tablet], [true, false, true])
   expect(stands(laptop)).toEqual([true])
+}, 90_000)
+
+/** A window with this passkey: one yes for all that it is asked together, or a no. */
+function windowOf(key: LogPrincipalIdentity, agrees = true) {
+  const asked: ApprovalAsk[] = [], from = 'https://namlu.example'
+  let sealed = 0, answer!: () => void, refuse!: (why: Error) => void
+  const yes = new Promise<void>((resolve, reject) => { answer = resolve; refuse = reject })
+  const approver: Approver = { async ask(ask) {
+    asked.push(ask)
+    if (ask.more !== true) { if (agrees) answer(); else refuse(new Error('declined')) }
+    await yes
+    return { publicKey: key.publicKey, askedFrom: from, seal: async ({ at, seed }) => {
+      sealed++
+      const parts = draftParts({ ...ask.draft, approved: { from } }, seed)
+      return sealEntries([entryId({ log: hexToBytes(ask.log), domain: ask.domain, by: hexToBytes(key.id), at }, entryRoot(seed, parts))], key.signingSeed)[0]!
+    } }
+  } }
+  return { approver, asked, sealed: () => sealed }
+}
+
+it('the passkey in the approval window is asked once for the word and the step, and sees whom that puts out', async () => {
+  const { ben, phone, tablet, alone, hears } = await olgas(), t = await alone(tablet)
+  const no = windowOf(passkey, false)
+  await expect(t.removeDevice(phone.id, { approved: no.approver })).rejects.toThrow('declined')
+  // Gone at home, and nothing was signed for anybody else
+  expect([no.sealed(), no.asked.length]).toEqual([0, 2])
+  await hears([phone], [true])
+  const other = windowOf(createLogIdentity())
+  await expect(t.removeDevice(phone.id, { approved: other.approver })).rejects.toThrow('APPROVAL_OTHER_PASSKEY')
+  expect(other.sealed()).toBe(0)
+  const yes = windowOf(passkey), done = t.removeDevice(phone.id, { approved: yes.approver })
+  await until(async () => yes.asked.length, 2)
+  const [word, step] = yes.asked as [ApprovalAsk, ApprovalAsk], root = bytesToHex(word.draft.vote!.root.root)
+  expect([word.domain, word.more, step.domain, step.more, step.draft.says?.length]).toEqual([votesDomain('authority'), true, 'authority', undefined, 1])
+  const shown = readShown(decodeKernelCbor((await t.approvalObject({ row: root }))!) as EntryPart)!
+  expect([shown.of, shown.word, bytesToHex(shown.root), shown.rows]).toEqual([null, null, root, [{ path: ['registers', `m/revoked/${phone.id}`], taker: null }]])
+  expect(readRows(shown, null).given.rows.map(r => r.found !== false)).toEqual([true])
+  expect(await t.approvalObject({ row: 'ab'.repeat(32) })).toBe(null)
+  const { stands, refusedFromMs } = await done
+  expect([stands, yes.sealed()]).toEqual([{ in: 'everywhere', waitsFor: [] }, 2])
+  // One key alone: the step waits for its days
+  expect(refusedFromMs).toBeGreaterThan(Date.now() + 86_400_000)
+  await hears([phone, tablet, ben], [false, true, true])
 }, 90_000)
 
 it('a passkey is asked once, also with no service within reach: its word goes out with the removal', async () => {

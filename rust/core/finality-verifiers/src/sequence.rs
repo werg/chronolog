@@ -45,12 +45,13 @@
 //!
 //! Rules. A certificate extends the chain only at `height + 1`, over the current head, with an `atMs`
 //! past the last one's, an `authorityMs` not before it, `authorityMs <= atMs`, distinct ids and a valid proof; anything else changes
-//! nothing. Its ids are the header's: as many, under its root. It carries a state exactly when the
+//! nothing. Its `authorityMs` is not before the binding itself (`epoch - 1`), and one that names ids is at most `windowMs` behind its
+//! `atMs`: whoever makes batches cannot go by an authority from long ago. Its ids are the header's: as many, under its root. It carries a state exactly when the
 //! context says so. The ceiling is the authority domain's final cut: a batch whose `authorityMs` is past it
 //! waits. A batch raises the floor to `atMs - windowMs` (it never falls, whatever window a later
 //! binding declares, so a fact refused on one replica is refused on all). Of the ids a batch names, in
 //! its order: one not proposed (decided already) is skipped; one dated before the floor is refused
-//! (`late`); one dated past `authorityMs` is left pending; every other one is settled. A proposed fact
+//! (`late`); one dated past `atMs` is left pending; every other one is settled. A proposed fact
 //! no batch settled that is dated before the floor is refused too, now or whenever it comes to be held.
 
 use crate::{add, put_i64, put_len, put_u32, trap, write_output, Call, Id, Reader};
@@ -272,6 +273,8 @@ impl Header {
         self.height > 0
             && self.step == ctx.step
             && self.authority <= self.at
+            && self.authority >= add(ctx.epoch, -1)
+            && (self.count == 0 || self.authority >= add(self.at, -ctx.window))
             && self.count as usize <= MAX_BATCH
             && self.state.as_ref().map(|s| s.format) == ctx.state_format
     }
@@ -426,7 +429,7 @@ fn settle(ctx: &Context, chain: &mut Chain, call: &Call) -> (Vec<Id>, BTreeSet<I
                     if !call.proposal.contains(&fact.id) || placed.contains(&fact.id) {
                         continue;
                     }
-                    if fact.t >= chain.floor && fact.t <= c.authority {
+                    if fact.t >= chain.floor && fact.t <= c.at {
                         placed.insert(fact.id);
                         order.push(fact.id);
                     }

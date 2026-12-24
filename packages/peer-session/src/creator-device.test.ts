@@ -114,18 +114,16 @@ describe('the device that made the page', () => {
     await p.close()
   }, 180_000)
 
-  it('gone, neither opens nor drops a restore of the page', async () => {
+  it('gone, does not give the page to another service', async () => {
     const p = await page()
     const logId = p.genesis.logId
     await p.phone.removeDevice(p.laptop.publicKeyHex)
-    const authority = await p.host.pullAfter(logId, AUTHORITY_DOMAIN, '')
+    const { entries, keys } = await p.host.pullAfter(logId, AUTHORITY_DOMAIN, '')
     const other = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const request = (step: 'begin' | 'records' | 'complete' | 'abort', by: LogPrincipalIdentity) => signHostRequest({ to: other.address, action: 'restore_log', logId, body: { step }, issuedAtMs: Date.now(), signer: by })
-    await other.beginRestore({ genesis: p.genesis, request: request('begin', p.laptop) })
-    await other.restoreRecords(logId, { domain: AUTHORITY_DOMAIN, entries: authority.entries, keys: authority.keys }, request('records', p.laptop))
-    await expect(other.completeRestore(logId, request('complete', p.laptop))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
-    await expect(other.abortRestore(logId, request('abort', p.laptop))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
-    await other.completeRestore(logId, request('complete', p.phoneIdentity))
+    const give = (by: LogPrincipalIdentity) => other.giveCopy(logId, { genesis: p.genesis, domain: AUTHORITY_DOMAIN, entries, keys }, signHostRequest({ to: other.address, action: 'give_copy', logId, body: { domain: AUTHORITY_DOMAIN, end: 'log' }, issuedAtMs: Date.now(), signer: by }))
+    await expect(give(p.laptop)).rejects.toThrow(/COPY_UNAUTHORIZED/u)
+    await expect(other.genesisOf(logId)).rejects.toThrow(/LOG_NOT_FOUND/u)
+    await give(p.phoneIdentity)
     expect((await other.genesisOf(logId)).logId).toBe(logId)
     await p.close()
   }, 180_000)

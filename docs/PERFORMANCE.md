@@ -32,7 +32,7 @@ on them is also an AES-256-GCM record under the link's own ML-KEM-768 key (`log-
 [page peers](PAGE_PEERS.md)). That key hides the lane and authenticates the linked device; it does
 not vouch for what the lane carries: entries and votes carry their authors' ML-DSA-65 signatures,
 private ones travel sealed, as the service holds them (ciphertext under the group's key), and
-checkpoint nodes are checked by hash. Messages are CBOR, at most 1 MiB each.
+checkpoint nodes are checked by hash. Messages are CBOR, at most 1 MiB each; an entry larger than that goes in parts.
 
 1. **Reconciliation:** on open, for each domain both sides may read (the authority domain
    included), Negentropy finds the exact difference of two sets in O(difference · log n): the
@@ -119,13 +119,21 @@ count the calls. Three host-side reductions:
 A page that pins a large public graph many pages share (an OS image: about 10,000 nodes, 137 MB)
 stores only its own nodes. Two pieces make that so:
 
-- **The service reads through to shared content.** `LogServiceOptions.sharedContent` is a
-  read-only CAS store of public nodes held for every log of a host (an operator admits whole image
-  roots into it; `holdsWhole(hash)` answers from the operator's index, never by a walk, and says yes
-  only for a graph that was checked down to its last node).
-  `getContent` serves its nodes to any log before the log's own, and a declared root under a shared root
-  counts as held (`#absentContent` does not walk it). The
-  service never writes or sweeps it.
+- **The service reads through to shared content.** `LogServiceOptions.content` lists where public content is
+  that belongs to no log here (`ContentHost`), each asked for what those before it lack: an operator's store of
+  images (`contentInStore`), the log that one is a copy of (`contentOfLog`), another host over the network
+  (`contentAt`). `whole(hashes)` answers from an index, never by a walk, and says yes only for a graph that was
+  checked down to its last node. `getContent` serves its nodes to any log before the log's own, and a declared
+  root under a shared root counts as held (`#absentContent` does not walk it). The service writes and sweeps
+  nothing there. While such a host is out, the log's own content is served and written as before; a read of what
+  only that host has fails with its error.
+- **Nobody says which page an image is for.** `getContent`, `holdsContent` and `fetchBlob` take null for the log:
+  then they answer from shared content alone. A device asks that way for the images that programs name and for all
+  they link (`UnnamedContent`), where the host says that it gives this (`givesContent` in the answer to `boot`) or
+  the log lists a host of content. So whoever serves images doesn't learn which programs a private page runs, and
+  one answer serves all pages from a cache. Such an answer goes to anybody, so an operator's store holds only what was
+  published for everybody, and a host whose content may be taken back (`contentWhile`, such as a parent page that can be
+  made private) answers only requests that name a log. It costs no request more: what the answer lacks is asked for by the log.
 - **What is missing is named.** A graph is held when each node lies in the log or under one that shared
   content vouches for. A refused write or upload names the others (`CONTENT_UNAVAILABLE`, `missing`:
   up to 256 nodes), with the entry, the declared root, the node that links the first one and where the
@@ -164,14 +172,13 @@ none of the image, and a reader running one package fetches that package's nodes
 
 **When the host fails a read.** `fetchContent` checks each node the host sends against its name. A
 node that does not hash, one the host lacks, or every node of a request the host fails (it is
-down) is asked next of the page's linked peers, all at once, and then of
-`LogSessionOptions.contentSources` in order (another host's shared store of the image, a mirror;
-`ContentFallback.getNodes`). Each answer is checked node by node; a wrong node is dropped and the
+down) is asked next of the page's linked peers, all at once, and then of the other hosts that the
+log lists, in order. One that fails is left alone for a minute. Each answer is checked node by node; a wrong node is dropped and the
 next source asked. Only what no source gives fails the read, with the host's own error. A peer
 answers a `node-want` (at most 64 hashes) from its own store only, never fetching for it, within
 the link's byte budget for bodies (`PEER_BODY_BUDGET_BYTES` a minute), and names at once what it
 does not give (`node-none`); a node it sends that does not hash to its name, or that was not asked
-for, closes the link. Without a peer or source, a read fails as before
+for, closes the link. Without a peer or another host, a read fails
 (`CAS_NODE_HASH_MISMATCH`, `CONTENT_MISSING` or the host's error). A read that succeeds at the host
 costs nothing more: the hash check is the one the store makes anyway (its memo of verified bytes).
 
@@ -240,8 +247,8 @@ all three to a limit and fails when something meant for later is in the first tw
 - **What members need who vote and may lie** (43 KB unpacked, and 21 KB of the agreement among them): closings, histories by topic,
   presence and groups load while a session opens whose log's policy asks for them (`log-session-members.ts`).
 - **What few pages do**: the check of P-256 signatures in a program, direct
-  connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, and the
-  runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.
+  connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, content of
+  private domains, recovery through guardians, and the runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.
 
 Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
 for use offline. When a part arrives never changes a result.
@@ -508,7 +515,8 @@ anchor-quorum program compiles once per process in the background (`WebAssembly.
 the first binding on. Meanwhile its jet answers. A session's open costs that one load, and later
 work costs none.
 
-**The authority-cut latency.** An application domain's cut never passes the authority domain's
+**The authority-cut latency.** This is about domains ordered by the authors' dates. One with an orderer doesn't
+wait for the authority (docs/SOVEREIGN_DOMAINS.md §2). Such a domain's cut never passes the authority domain's
 final cut (§7), and its signer sets and bindings are known only that far. A fact a committee
 domain's quorum lists in time is therefore accepted only once the authority domain is final past
 it. The authority's signers close it past the entries of every domain, at the same pace as those: `quietMs` after the last one, or for one that somebody waits

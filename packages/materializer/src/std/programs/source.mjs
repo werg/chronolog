@@ -1,6 +1,7 @@
-import { canonicalJson, sha256, verifyMLDSA65 } from 'chronolog:crypto';
+import { sha256 } from 'chronolog:crypto';
 import { branchAdmissionOf, branchWriteAllowed } from '../../../../protocol/src/branch-policy.ts';
-import { KEY_ID, WHOLE_KEY, idOf } from './shared/key-id.mjs';
+import { causeOf } from './shared/cause.mjs';
+import { nameContent } from './shared/content-map.mjs';
 import { withDb } from './shared/sqlite-db.mjs';
 
 /**
@@ -14,7 +15,8 @@ import { withDb } from './shared/sqlite-db.mjs';
  *
  * File bytes never enter the log: a commit names its root directory (`treeRef`, `cas:sha256-…`), a
  * content list, as each directory below it is. The list links all it names, so a commit is taken
- * only once all its files are stored. Readers verify each directory and file against the Git SHAs in
+ * only once all its files are stored. The state names the directories of all commits (`content`), so
+ * whoever has it finds all files without looking into tables. Readers verify each directory and file against the Git SHAs in
  * the commit, so the reducer only bounds the declared tree size.
  *
  * A push always stores its commits; only the ref moves. When a ref moved since the pusher read it
@@ -28,7 +30,7 @@ import { withDb } from './shared/sqlite-db.mjs';
  * administrator; the mirror setting needs a publisher.
  */
 
-const FORMAT = 'chronolog-source/v3';
+const FORMAT = 'chronolog-source/v4';
 const SHA1_HEX = /^[0-9a-f]{40}$/;
 const LIST_REF = /^cas:sha256-([0-9a-f]{64})$/;
 const B64 = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -255,7 +257,6 @@ function ensureSchema(db) {
       raw TEXT NOT NULL,
       tree_sha TEXT NOT NULL,
       tree_ref TEXT NOT NULL,
-      tree_hash TEXT NOT NULL,
       files INTEGER NOT NULL,
       bytes INTEGER NOT NULL,
       committed_at INTEGER NOT NULL,
@@ -353,10 +354,10 @@ function resolve(db, ctx, name, peel) {
   return peel ? peelToCommit(db, sha) : sha;
 }
 
-const COMMIT_COLUMNS = 'c.sha, c.raw, c.tree_sha, c.tree_ref, c.tree_hash, c.files, c.bytes, c.committed_at, c.generation';
+const COMMIT_COLUMNS = 'c.sha, c.raw, c.tree_sha, c.tree_ref, c.files, c.bytes, c.committed_at, c.generation';
 function commitRow(db, row) {
   const parents = db.query('SELECT parent FROM parents WHERE child = ? ORDER BY idx', [row[0]]).rows.map(r => r[0]);
-  return { sha: row[0], raw: row[1], treeSha: row[2], treeRef: JSON.parse(row[3]), treeHash: row[4], files: row[5], bytes: row[6], committedAt: row[7], generation: row[8], parents };
+  return { sha: row[0], raw: row[1], treeSha: row[2], treeRef: row[3], treeHash: row[3].slice('cas:sha256-'.length), files: row[4], bytes: row[5], committedAt: row[6], generation: row[7], parents };
 }
 
 function boundedLimit(value, fallback) {
@@ -366,7 +367,7 @@ function boundedLimit(value, fallback) {
 function push(db, ctx, tx, input) {
   const batch = input.commits === undefined ? [] : input.commits;
   if (!Array.isArray(batch) || batch.length > MAX_COMMITS_PER_PUSH) return { ok: false, code: 'source:batch_too_large' };
-  const added = [];
+  const added = [], trees = [];
   for (const item of batch) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return { ok: false, code: 'source:invalid_commit' };
     const raw = base64Bytes(item.raw);
@@ -389,10 +390,11 @@ function push(db, ctx, tx, input) {
       generation = Math.max(generation, row[0] + 1);
       listedAt = Math.max(listedAt, row[1] + 1);
     }
-    db.exec('INSERT INTO commits(sha, raw, tree_sha, tree_ref, tree_hash, files, bytes, committed_at, listed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [parsed.sha, item.raw, parsed.treeSha, JSON.stringify(item.treeRef), tree[1], item.files, item.bytes, parsed.committedAt, listedAt, generation, tx.opId], { mode: 'admin' });
+    db.exec('INSERT INTO commits(sha, raw, tree_sha, tree_ref, files, bytes, committed_at, listed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [parsed.sha, item.raw, parsed.treeSha, item.treeRef, item.files, item.bytes, parsed.committedAt, listedAt, generation, causeOf(tx)], { mode: 'admin' });
     parsed.parents.forEach((p, idx) => db.exec('INSERT INTO parents(child, idx, parent) VALUES(?, ?, ?)', [parsed.sha, idx, p], { mode: 'admin' }));
     added.push(parsed.sha);
+    trees.push(['commits', 1, item.treeRef]);
   }
 
   const tagBatch = input.tags === undefined ? [] : input.tags;
@@ -412,11 +414,11 @@ function push(db, ctx, tx, input) {
       return { ok: false, code: 'source:missing_tag_target', detail: parsed.targetSha };
     }
     db.exec('INSERT INTO tags(sha, raw, target_sha, target_type, op_id) VALUES(?, ?, ?, ?, ?)',
-      [parsed.sha, item.raw, parsed.targetSha, parsed.targetType, tx.opId], { mode: 'admin' });
+      [parsed.sha, item.raw, parsed.targetSha, parsed.targetType, causeOf(tx)], { mode: 'admin' });
     added.push(parsed.sha);
   }
 
-  if (input.ref === undefined) return { ok: true, ref: null, sha: null, outcome: 'stored', conflictRef: null, oldSha: null, added };
+  if (input.ref === undefined) return { ok: true, ref: null, sha: null, outcome: 'stored', conflictRef: null, oldSha: null, added, trees };
 
   const ref = input.ref;
   if (!validRefName(ref) || ref.startsWith(CONFLICT_PREFIX)) return { ok: false, code: 'source:invalid_ref' };
@@ -457,10 +459,10 @@ function push(db, ctx, tx, input) {
       if (outcome !== 'conflict') return { ok: false, code: 'source:too_many_refs' };
       conflictRef = null; // the commits stay stored and addressable by SHA
     } else {
-      db.exec('INSERT INTO refs(name, sha, op_id) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET sha = excluded.sha, op_id = excluded.op_id', [target, newSha, tx.opId], { mode: 'admin' });
+      db.exec('INSERT INTO refs(name, sha, op_id) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET sha = excluded.sha, op_id = excluded.op_id', [target, newSha, causeOf(tx)], { mode: 'admin' });
     }
   }
-  return { ok: true, ref, sha: newSha, outcome, conflictRef, oldSha: current, added };
+  return { ok: true, ref, sha: newSha, outcome, conflictRef, oldSha: current, added, trees };
 }
 
 /** The recorded request `(author, operationId)`, if any. */
@@ -483,52 +485,18 @@ function cleanMirrorUrl(url) {
   return scheme && scheme[2].includes('@') ? null : url;
 }
 
-const MAIN = 'refs/heads/main';
-const protection = db => JSON.parse(setting(db, 'mainApproval') || 'null');
-
-// The server and the offline key sign a message each, so the policy has them whole; the owner is named by an id.
-function distinctKeys(owner, ...keys) {
-  return KEY_ID.test(owner) && keys.every(k => typeof k === 'string' && WHOLE_KEY.test(k)) && new Set([owner, ...keys.map(idOf)]).size === keys.length + 1;
-}
-
-// The replacement owner signs the transaction as a current administrator.
-// The independent offline key signs only this repository and policy transition.
-function recoveryReview(ctx, policy, topic, owner, server, recovery) {
-  if (!policy || !ctx.logId || topic !== policy.topic || !distinctKeys(owner, server, recovery) ||
-      !distinctKeys(policy.owner, policy.server, policy.recovery, recovery) ||
-      [idOf(policy.recovery), idOf(policy.server)].includes(owner) || [idOf(policy.recovery), policy.owner].includes(idOf(server))) return null;
-  const body = { log: ctx.logId, topic, mode: policy.mode, revision: policy.revision,
-    previous: idOf(policy.recovery), owner, server: idOf(server), recovery: idOf(recovery) };
-  return { body, message: 'chronolog/source/recover/v1:' + sha256(canonicalJson(body)) };
-}
-
-// A branch is the proposal. Bind both ref revisions (including a move away and
-// back), the content commitment and the repository identity to the confirmation.
-function mergeReview(db, ctx, policy, topic, from, author) {
-  if (!policy || !ctx.logId || topic !== policy.topic || !validRefName(from) || !from.startsWith('refs/heads/') || from === MAIN ||
-      typeof author !== 'string' || !KEY_ID.test(author) || (policy.mode === 'dual' && author !== policy.owner)) return null;
-  const tip = name => one(db, 'SELECT sha, op_id FROM refs WHERE name = ?', [name]);
-  const source = tip(from);
-  const target = tip(MAIN);
-  if (!source || (target && (source[0] === target[0] || !isAncestor(db, target[0], source[0])))) return null;
-  const tree = one(db, 'SELECT tree_hash, tree_ref FROM commits WHERE sha = ?', [source[0]]);
-  if (!tree) return null;
-  const body = { log: ctx.logId, topic, from, source, target, to: MAIN, treeHash: tree[0],
-    content: sha256(tree[1]), author, mode: policy.mode, revision: policy.revision, server: idOf(policy.server) };
-  return { from, head: source[0], base: target?.[0] ?? null, treeHash: tree[0], mode: policy.mode,
-    server: policy.server, body, message: 'chronolog/source/merge/v1:' + sha256(canonicalJson(body)) };
-}
-
-function approvedMerge(db, ctx, tx, policy, input) {
-  const review = mergeReview(db, ctx, policy, tx.updates?.[tx.updateIndex]?.topic, input.from, tx.author);
-  if (!review || input.message !== review.message) return { ok: false, code: 'source:review_changed' };
-  const age = tx.authorTimestampMs - input.issued;
-  if (!Number.isSafeInteger(input.issued) || age < 0 || age > 300000 ||
-      typeof input.signature !== 'string' || !/^[0-9a-f]{6618}$/.test(input.signature) ||
-      !verifyMLDSA65(policy.server, review.message + ':' + input.issued, input.signature)) {
-    return { ok: false, code: 'source:invalid_approval' };
-  }
-  return push(db, ctx, tx, { ref: MAIN, expectedOldSha: review.base, newSha: review.head, cas: true });
+/**
+ * What needs an approval where the log guards this topic (docs/APPROVALS.md): the branch that everybody gets, and which one that is.
+ * A push to it names the revision it goes on from, so an approval doesn't count for a branch that went away and came back.
+ */
+function unapproved(db, ctx, tx, action, input) {
+  if (tx.approved === undefined) return null;
+  const guarded = action === 'setDefaultBranch' || ((action === 'push' || action === 'deleteRef') && input.ref === 'refs/heads/' + defaultBranch(db, ctx));
+  if (!guarded) return null;
+  if (!tx.approved) return { ok: false, code: 'source:approval_required' };
+  if (action !== 'push') return null;
+  const tip = one(db, 'SELECT op_id FROM refs WHERE name = ?', [input.ref]);
+  return input.expectedRevision === (tip ? tip[0] : null) ? null : { ok: false, code: 'source:review_changed', detail: input.ref };
 }
 
 export const sourceRepo = {
@@ -552,11 +520,8 @@ export const sourceRepo = {
       }
       return { ok: true, state: next, events };
     }
-    if (!['protectMain', 'recoverMain', 'mergeMain', 'push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
-    if (action === 'mergeMain' && (input.ref !== MAIN || tx.updates?.length !== 1 || tx.updates[0].input?.action !== 'mergeMain')) {
-      return { ok: false, code: 'source:invalid_input' };
-    }
-    if (action === 'setDefaultBranch' || action === 'protectMain' || action === 'recoverMain') {
+    if (!['push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
+    if (action === 'setDefaultBranch') {
       if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
     } else if (action === 'setMirror') {
       if (!isPublisherOrAdmin(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
@@ -574,37 +539,17 @@ export const sourceRepo = {
         return { ok: true, state };
       }
       let events;
-      // The directories of the commits pushed: what an answer names, the write has to declare
-      let content = [];
-      const policy = protection(db);
-      if (policy && (action === 'setDefaultBranch' || ((action === 'push' || action === 'deleteRef') && input.ref === MAIN))) {
-        return { ok: false, code: 'source:approval_required' };
-      }
-      if (action === 'protectMain') {
-        const topic = tx.updates?.[tx.updateIndex]?.topic;
-        if (policy || !ctx.logId || defaultBranch(db, ctx) !== 'main' || typeof topic !== 'string' || !['dual', 'server'].includes(input.mode) ||
-            !distinctKeys(tx.author, input.server, input.recovery)) {
-          return { ok: false, code: 'source:invalid_policy' };
-        }
-        const enrolled = { topic, mode: input.mode, server: input.server, recovery: input.recovery, owner: tx.author, revision: tx.opId };
-        db.exec('INSERT INTO settings(key, value) VALUES(?, ?)', ['mainApproval', JSON.stringify(enrolled)], { mode: 'admin' });
-        events = [{ topic: 'source.protected', payload: { mode: input.mode } }];
-      } else if (action === 'recoverMain') {
-        const review = recoveryReview(ctx, policy, tx.updates?.[tx.updateIndex]?.topic, tx.author, input.server, input.recovery);
-        if (!review || tx.updates.length !== 1 || typeof input.signature !== 'string' || !/^[0-9a-f]{6618}$/.test(input.signature) ||
-            !verifyMLDSA65(policy.recovery, review.message, input.signature)) {
-          return { ok: false, code: 'source:invalid_recovery' };
-        }
-        const nextPolicy = { ...policy, owner: tx.author, server: input.server, recovery: input.recovery, revision: tx.opId };
-        db.exec('UPDATE settings SET value = ? WHERE key = ?', [JSON.stringify(nextPolicy), 'mainApproval'], { mode: 'admin' });
-        events = [{ topic: 'source.recovered', payload: review.body }];
-      } else if (action === 'push' || action === 'mergeMain') {
+      // The directories of the commits pushed
+      let trees = [];
+      const refused = unapproved(db, ctx, tx, action, input);
+      if (refused !== null) return refused;
+      if (action === 'push') {
         /** @type {any} */
-        const result = action === 'push' ? push(db, ctx, tx, input) : approvedMerge(db, ctx, tx, policy, input);
+        const result = push(db, ctx, tx, input);
         if (!result.ok) return result;
         if (byRelease(ctx, tx) && result.outcome === 'conflict') return { ok: false, code: 'source:release_conflict' };
         recordRequest(db, tx, result);
-        content = (input.commits ?? []).map(commit => commit.treeRef);
+        trees = result.trees;
         events = [{ topic: 'source.push', payload: { ref: result.ref, oldSha: result.oldSha, newSha: result.sha, outcome: result.outcome, conflictRef: result.conflictRef, added: result.added.length } }];
       } else if (action === 'deleteRef') {
         const ref = input.ref;
@@ -632,7 +577,8 @@ export const sourceRepo = {
         } else db.exec('DELETE FROM settings WHERE key = ?', ['mirror'], { mode: 'admin' });
         events = [{ topic: 'source.mirror', payload: mirror }];
       }
-      return { ok: true, state: { format: FORMAT, dbRoot: db.commit() }, events, content };
+      const content = nameContent(rootOf(state) === null ? null : state.content ?? null, trees, input);
+      return { ok: true, state: { format: FORMAT, dbRoot: db.commit(), ...(content === null ? {} : { content }) }, events };
     });
   },
 
@@ -654,9 +600,6 @@ export const sourceRepo = {
       return null;
     }
     return withDb(root, db => {
-      if (kind === 'mainApproval') return protection(db);
-      if (kind === 'recoveryReview') return recoveryReview(ctx, protection(db), q.topic, q.owner, q.server, q.recovery);
-      if (kind === 'mergeReview') return mergeReview(db, ctx, protection(db), q.topic, q.from, q.author);
       if (kind === 'summary') {
         const mirror = setting(db, 'mirror');
         return {
@@ -709,7 +652,7 @@ export const sourceRepo = {
           cursor ? [head, Number(cursor[0]), Number(cursor[0]), cursor[1], limit + 1] : [head, limit + 1]).rows;
         const page = rows.slice(0, limit).map(row => commitRow(db, row));
         const last = rows[page.length - 1];
-        return { head, commits: page, cursor: rows.length > limit ? last[9] + ':' + last[0] : null };
+        return { head, commits: page, cursor: rows.length > limit ? last[8] + ':' + last[0] : null };
       }
       if (kind === 'ancestry') {
         const ancestor = resolve(db, ctx, q.ancestor, true), descendant = resolve(db, ctx, q.descendant, true);

@@ -140,10 +140,13 @@ Whoever waits for an entry to be final asks its signers to vote soon (`LogSessio
 a program's final state: an effect, a payment, a merge. So a neighbour who types without a pause holds up nobody who waits, and nobody pays for ten times as many votes
 where nobody waits.
 
-The request names the entry by its copy and goes to linked devices and to the log's service, which tells the signers it reaches in its
-notice. It only makes things faster. If it gets lost, the entry is final after `intervalMs` at most, and nobody hears back what became of it.
+The request names a time, the entry's date, and goes to linked devices and to the log's service, which tells the signers it reaches in its
+notice. Of an entry that hides its date it says only that it lies before now. It only makes things faster. If it gets lost, the entry is final after `intervalMs` at most, and nobody hears back what became of it.
 
-Only who may write in the domain can ask, and only for an entry that is there and still open. A signer votes at most once each `quietMs`, whoever
+A signer closes that time also where it holds nothing dated then. So a device learns within a second that a write of its own can't count any more,
+also where nobody else writes ([the wait](#late-writes-keep-their-order)).
+
+Only who may write in the domain can ask, and only for a time that has come. A signer votes at most once each `quietMs`, whoever
 asks. One person can ask eight times at once and then once more each `intervalMs` (`AskBudget`). At worst one person who asks without pause doubles
 how often the signers of a busy domain vote, from about 1.3 to 2.6 MB an hour for each signer. Many people together can have them vote every half second, which they could as
 well by writing.
@@ -211,13 +214,13 @@ the same on every device. Somebody else's write under the same id takes nothing 
 
 **The wait.** A newer write that was handed to a link, or sent without an answer, may still count.
 Until its signers decide it, the late write waits, and with it everything newer on those topics: it
-shows on the device, counts in `status.pendingOperations`, and is given to nobody. Other topics are
-not held up. The device asks the signers for the newer one ([asking for it](#asking-for-it)), which takes a moment where they are there.
+counts in `status.pendingOperations`, and is given to nobody. The newer ones show on the device; of the late one `inspect()` and
+`operations.subscribe` say `pending: { reason: 'voters' }`. Other topics are not held up. The device asks the signers to close the date
+of the newest one ([asking for it](#asking-for-it)), which takes a moment where they are there, whether they ever got it or not.
 
 - The signers refuse it: all go out in their old order.
 - They accept it: somebody had it. The late write stays refused, and the others go out at once.
-- Nobody says anything for a minute (`LATE_HOLD_MS`): the signers are away, or the newer one never reached anybody and nobody else
-  writes. All go out as they are, and once the signers accepted them the late write is refused and named.
+- Nobody says anything for a minute (`LATE_HOLD_MS`): the signers are away. All go out as they are, and once the signers accepted them the late write is refused and named.
 
 ### Votes and decisions
 
@@ -855,7 +858,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `LogCheckpoint` at the final cut `F`, whose root enough of the log's signers gave in votes. Facts dated `<= F` can't appear later, so reinsertion can't happen |
 | Persistence | Facts, votes, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). While it is restored, the service checks votes with the entries they name (`RestorePage`), and nothing of it counts before the end. What becomes of its own votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
+| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). Each vote is checked as any vote is. What becomes of its own votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
 | Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). Nothing that is closed refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
 | Guest attestation clock | Author time in both. Expiry is bounded by what is closed |
@@ -1001,7 +1004,8 @@ device: the state after the last final entry dated through `throughMs`, with eve
 - **A state it started from** on others' signatures is looked at once, in idle time (`checkpoints.checkAfterMs`, 10 s after opening): a
   session of its own reads the log from the genesis on, starts from no signed state and keeps nothing
   (`LogSession.checkBases`). If the state comes out as it was signed, it is from then on the device's own word. In a log with more
-  than `checkpoints.checkEntries` entries (5,000) the signatures stand until the device has the entries for another reason.
+  than `checkpoints.checkEntries` entries (5,000) the signatures stand until the device has the entries for another reason. The
+  session of this check only reads: it signs no vote, since a key's votes are one chain.
 - **If another state comes out, those who signed said what the log doesn't hold.** `status.wrongRoots` names the domain, the cut, the
   root and the signers. A device that had started there folds the log from the start and shows that.
 - **No verdict** where the service no longer has all of the entries, or this device lacks a key. Then the signatures are all there is.

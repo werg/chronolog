@@ -13,6 +13,7 @@ import type { AnswerVerdict } from './agreement.js'
 import type { CommitteeClock } from './clock.js'
 import { sameStretch, voteWeight, type Stretch } from './log-anchors.js'
 import type { Groups } from './member-groups.js'
+import { VOTE_AGAIN_MS } from './own-votes.js'
 import { closingAt, mayStand, votesIn, wordOn, wordsOn, type Place, type PlaceHistories } from './place-histories.js'
 import { closingFrom, closingUpTo, type PlaceTimes } from './periods.js'
 import { enoughToSettle, firstNamed, namedByMost, placeSettled, placeVote, type MayComeNext, type PlaceJudging, type PlaceVotes, type TopicEntry } from './topic-histories.js'
@@ -300,10 +301,13 @@ export class PlaceVoter {
       const { clock } = this.#host, said = whatToSay(this.#host, this.#host.book(), clock.now())
       this.#dueMs = said.againMs
       if (said.places.length === 0 && said.closed === null && said.came === null) break
-      if (await this.#host.vote({ places: said.places, ...said.closed === null ? {} : { closed: said.closed }, ...said.came === null ? {} : { came: said.came } }) === null) return
+      if (await this.#host.vote({ places: said.places, ...said.closed === null ? {} : { closed: said.closed }, ...said.came === null ? {} : { came: said.came } }) === null) { this.#later(); return }
     }
     await this.#settle()
   }
+
+  /** It couldn't say something: its clock is behind its last vote, say. */
+  #later(): void { this.#dueMs = Math.min(this.#dueMs, this.#host.clock.now() + VOTE_AGAIN_MS) }
 
   /** How fast the others are, for how long to wait for their proposals. */
   #hear(): void {
@@ -388,7 +392,7 @@ export class PlaceVoter {
         },
         vote: async agreements => {
           const made = await this.#host.vote({ agreements })
-          if (made === null) { this.#leave(stretch.from); throw new Error('PLACES_LEFT: this key votes no more, or not now') }
+          if (made === null) { this.#leave(stretch.from); this.#later(); throw new Error('PLACES_LEFT: this key votes no more, or not now') }
           return [{ id: hexToBytes(made.id), by: hexToBytes(self), agreements }]
         },
         // The session votes only once it has read what this key gave

@@ -1,12 +1,12 @@
 /**
- * The `chronolog:machine` provider. The bridge itself is small and part of the sandbox; what is
+ * The `chronolog:machine` provider. The sandbox loads the bridge itself; what is
  * heavy is content a binding's derivation descriptor names (the emulator reactor, the device-host
  * package) and the disk and RAM images a run starts from. A page log prefetches the first when a
  * binding declares derivations this device may run, and the second when this device will run the
  * machine soon (docs/PERFORMANCE.md, "Lazy builtins").
  */
 import type { BuiltinContent, BuiltinLoadContext, BuiltinProvider, BuiltinUse, MachineBuiltinDriver } from '@chronolog/materializer'
-import { MACHINE_BUILTIN_ID } from '@chronolog/materializer/machine-bridge'
+import { MACHINE_BUILTIN_ID } from '@chronolog/materializer/machine-name'
 import { parseCasRef } from '@chronolog/records'
 
 export interface MachineProviderOptions {

@@ -2,6 +2,9 @@ import { parseCasRef } from './cas-objects.js'
 
 const HASH = /^[0-9a-f]{64}$/u
 
+/** What describes a map of all content that a program's tables name, by hash (`std/programs/shared/content-map.mjs`). */
+const CONTENT_MAP = 'chronolog-content-map/v1'
+
 /** A reference that is an object has at most so many fields, all of them plain, and so many characters in them: then it lies in one part of a state (docs/STATE_TREE.md). */
 const REFERENCE_FIELDS = 16, REFERENCE_CHARACTERS = 1_024
 
@@ -21,7 +24,19 @@ export function contentHash(value: unknown): string | null {
   if (value === null || typeof value !== 'object' || !('profile' in value) || !small(value)) return null
   const { profile, applicationId, id, hash } = value as Record<string, unknown>
   if (profile === 'authored-content-v1') return typeof applicationId === 'string' && HASH.test(applicationId) && typeof id === 'string' && HASH.test(id) ? id : null
-  return profile === 'chronolog-blob-v2' && typeof hash === 'string' && HASH.test(hash) ? hash : null
+  return (profile === 'chronolog-blob-v2' || profile === CONTENT_MAP) && typeof hash === 'string' && HASH.test(hash) ? hash : null
+}
+
+/** The maps of content that `values` name. */
+export function contentMaps(values: readonly unknown[]): readonly string[] {
+  const maps = new Set<string>()
+  const scan = (value: unknown): void => {
+    if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value)) return
+    if ((value as { profile?: unknown }).profile === CONTENT_MAP) { const hash = contentHash(value); if (hash !== null) maps.add(hash) }
+    for (const child of Object.values(value)) scan(child)
+  }
+  for (const value of values) scan(value)
+  return [...maps]
 }
 
 /**

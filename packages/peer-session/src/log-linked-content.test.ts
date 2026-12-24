@@ -1,5 +1,6 @@
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { contentInStore } from './content-host.js'
 import { LogApplicationSession } from './log-application.js'
 import type { PutContentRequest } from './log-session-types.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
@@ -19,7 +20,7 @@ async function linkImage(files: number, whole: (image: { readonly root: string; 
   const root = await shared.put(utf8('the image'), hashes, 'public')
   const holds = whole({ root, files: hashes })
   await before?.({ files: hashes, store })
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: { store, holdsWhole: hash => Promise.resolve(holds(hash)) } })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [contentInStore({ store, whole: async hashes => hashes.map(holds) })] })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: 'none', creator: identity,
     domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })
@@ -70,7 +71,7 @@ async function setting(vouched: (tree: Tree) => readonly string[], put: (tree: T
   const store = new MemoryBytesStore(), shared = new ContentAddressedStore({ store })
   for (const hash of put(tree)) { const node = (await cas.get(hash, 'public'))!; await shared.put(node.bytes, node.links, 'public') }
   const vouches = new Set(vouched(tree))
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: { store, holdsWhole: async hash => vouches.has(hash) } })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [contentInStore({ store, whole: async hashes => hashes.map(hash => vouches.has(hash)) })] })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: 'none', creator: identity,
     domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })

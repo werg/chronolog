@@ -181,6 +181,9 @@ export class SessionPlaces {
     for (const { voter } of [...this.#lines.values()]) await voter.look()
   }
 
+  /** Resolves when it has named and settled what there is by now. */
+  async settled(): Promise<void> { for (const { voter } of [...this.#lines.values()]) await voter.settled() }
+
   /** When this device has to look again if nothing comes, or null. */
   dueAt(): number | null {
     const due = Math.min(this.#wantsMs, ...[...this.#lines.values()].map(line => line.voter.dueAt() ?? Number.POSITIVE_INFINITY))

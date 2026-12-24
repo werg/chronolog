@@ -32,6 +32,13 @@ export type DerivationJob =
     readonly programRef: string
     readonly partition: CasPartition
   }
+  | {
+    /** The build a process of `descriptor` takes of the library `file` (`cas:sha256-…`), made ahead. */
+    readonly kind: 'side-build'
+    readonly descriptor: WasiProcV3Descriptor
+    readonly file: string
+    readonly partition: CasPartition
+  }
 
 /** What the session lends a run: its CAS, and the log queries a descriptor that queries the log makes. */
 export interface DerivationJobEnv {
@@ -44,6 +51,8 @@ export interface DerivationJobEnv {
   readonly priority?: ComputePriority
   /** The asking call waits on this run: a pooled host never queues it (`DeriveScheduling.nested`). */
   readonly nested?: boolean
+  /** Nobody waits on this run: a pooled host runs it on a worker or not at all (`ComputeSkippedError`). */
+  readonly background?: boolean
   /** On this thread only: the verifier's loader, for a job that names none (loaded on its first `zk_verify`). */
   readonly zkVerifier?: () => Promise<WasiProcessVerifierSource>
   /** Builds kept beyond one run (`WasiProgramBuilds`; host reads on a reducer worker). */
@@ -58,6 +67,8 @@ export interface DerivationJobResult {
   readonly reads?: JsonValue
   /** The pages a resident program's quantum touched (advice for a later resume, never output). */
   readonly workingSet?: QuantumWorkingSet
+  /** The libraries a quantum put on its drive (advice for `BuildsAhead`, never output). */
+  readonly libraries?: readonly string[]
   readonly observed?: QuantumObservations
 }
 
@@ -82,7 +93,13 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),
       ...(job.memoScope === undefined ? {} : { memoScope: job.memoScope }),
     })
-    return { ...(observed === undefined ? {} : { observed }), output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }) }
+    return { ...(observed === undefined ? {} : { observed }), output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }),
+      ...(res.libraries === undefined ? {} : { libraries: res.libraries }) }
+  }
+  if (job.kind === 'side-build') {
+    if (env.programBuilds === undefined) return { output: false }
+    const { buildSideModuleAhead } = await import('./side-build-job.js')
+    return { output: await buildSideModuleAhead(env.cas, job.descriptor, job.file, job.partition, env.programBuilds) }
   }
   const { warmWasiContinuationProgram } = await import('./wasi-proc-v3-quantum.js')
   return { output: await warmWasiContinuationProgram(env.cas, job.programRef, job.partition) !== null }

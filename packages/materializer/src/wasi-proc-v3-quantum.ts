@@ -804,7 +804,7 @@ export async function warmWasiContinuationProgram(
   return precompileWasmContinuation(program)
 }
 
-async function readContinuationProgram(
+export async function readContinuationProgram(
   cas: ContentAddressedStore,
   programRef: string,
   partition: CasPartition | 'any',
@@ -985,6 +985,8 @@ const unkept = new Set<string>()
  * here, so a run gets one only when its own builds name that program again.
  */
 const takenSideBuilds = new Map<string, { readonly root: string; readonly program: WasmContinuationProgram }>()
+/** A file named as a library a program may load. */
+const LIBRARY_RE = /\.so(?:\.\d+)*$/u
 const NO_PINS: ReadonlyMap<string, string> = new Map()
 
 /** Forget the side module builds of this process (tests of `ProgramBuilds`). */
@@ -1068,7 +1070,8 @@ class StepSideBuilds {
     if (root === undefined) return null
     let program: WasmContinuationProgram
     try { program = await readContinuationProgram(this.cas, casRef(root), this.#readPart) } catch (error) {
-      if (error instanceof MissingDependencyError && this.pinned.get(key) !== casRef(root)) throw error
+      // One this device made for a private step stays there: a public one makes its own
+      if (error instanceof MissingDependencyError && this.pinned.get(key) !== casRef(root) && await this.cas.get(root, 'any') === null) throw error
       return null
     }
     if (!isContinuationBuildOf(program, sideHash, sideCompileOptions(main))) return null
@@ -1786,9 +1789,11 @@ function buildQuantumWasiHost(init: {
   /** The process's `/tmp` now, for its checkpoint. */
   readonly tmp: () => ProcTmp
   readonly flushOpenFiles: () => void
-  readonly flushChronologWrites: (blobs: StagedContent[]) => Promise<void>
+  readonly flushChronologWrites: (blobs: StagedContent[]) => void
   /** The drive writes of this step, with the blobs they name that the answer stores. */
   readonly stagedCommands: (source: readonly StagedContent[]) => StagedStep
+  /** The libraries among the staged files, by blob (`cas:sha256-…`): those a later `dlopen` may load. */
+  readonly libraries: () => string[]
   readonly streams: { readonly stdout: StepStream; readonly stderr: StepStream }
   /** The process's output as text (`terminalText`): all of it, and what this step added to stdout. */
   readonly outputText: (ended: boolean) => { readonly stdout: string; readonly stdoutDelta: string; readonly stderr: string }
@@ -2111,7 +2116,7 @@ function buildQuantumWasiHost(init: {
   const askTopic = (topic: string, query: JsonValue): TopicAnswer => {
     if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
     if (writes[topic] !== undefined) return { error: 'vm:read_after_write' }
-    // The sealed content of a private domain is for `/src` to read and write (`RunContent`)
+    // The sealed content of a private domain is for `/src` to read (`RunContent`)
     if (topic === '$content' && content !== undefined) return { error: 'content:unavailable' }
     const key = topicQueryKey(topic, query)
     queries.ask(key)
@@ -2265,6 +2270,8 @@ function buildQuantumWasiHost(init: {
     flushedPaths.delete(sub)
     pathChanged()
   }
+  /** Files named as libraries that were staged by reference: one written inline, or in pages (over 16 MiB), is built when it is loaded. */
+  const libraries = new Set<string>()
   /** The commands for what the step did in its current phase; `blobs` receives the files by reference. */
   const phaseCommands = (blobs: StagedContent[], inlineBytes?: number): DriveCommand[] => {
     const cmds: DriveCommand[] = []
@@ -2277,6 +2284,8 @@ function buildQuantumWasiHost(init: {
     const scopes = init.vfsAllow?.map(stripMnt).filter((r): r is string => r !== null)
     const written = [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([p, bytes]) => [p, bytes, 0o644] as const)
     const { trees, writes } = stageDriveFiles(written, scopes, blobs, inlineBytes)
+    for (const { files } of [...linkTrees, ...trees]) for (const [p, ref] of files) if (LIBRARY_RE.test(p)) libraries.add(ref)
+    for (const { arguments: { path, casRef: ref } } of writes) if (typeof ref === 'string' && typeof path === 'string' && LIBRARY_RE.test(path)) libraries.add(ref)
     // Deepest first, as a one-shot run stages them: a removed directory's files go before it
     for (const p of [...quantumDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
       cmds.push({ command: 'delete', arguments: { path: p } })
@@ -2639,7 +2648,7 @@ function buildQuantumWasiHost(init: {
       const node = init.packages.stat(pkg)
       if (node === null) return 44
       if (extended) writePosixMode(dv(), outPtr, { kind: node.kind, readOnly: true })
-      writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.kind === 'file' ? node.reader.byteLength : 0 })
+      writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.kind === 'file' ? node.size : 0 })
       return 0
     }
     if (tmpSub(full) !== null) {
@@ -3625,7 +3634,7 @@ function buildQuantumWasiHost(init: {
     },
     stateContent: () => ({ blobs: stateBlobs, links: stateLinks }),
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry, true) },
-    flushChronologWrites: async (blobs: StagedContent[]) => { await chronologFs?.flushWrites(blobs) },
+    flushChronologWrites: (blobs: StagedContent[]) => { chronologFs?.flushWrites(blobs) },
     stagedCommands: (source: readonly StagedContent[]) => {
       const blobs = [...source, ...sealedBlobs]
       const last = phaseCommands(blobs)
@@ -3637,6 +3646,7 @@ function buildQuantumWasiHost(init: {
         return { commands: [...sealedByReference, ...last], blobs }
       } }
     },
+    libraries: () => [...libraries],
     streams: { stdout, stderr },
     outputText: ended => ({
       // Whole at every step, so a process stopped before the rest of a character arrived shows U+FFFD
@@ -3649,6 +3659,11 @@ function buildQuantumWasiHost(init: {
     ttyMode: () => tty === undefined ? undefined
       : { ...(termios.lflag & ICANON ? {} : { raw: true as const }), ...(termios.lflag & ECHO ? { echo: true as const } : {}) },
   }
+}
+
+const librariesOf = (host: { readonly libraries: () => string[] } | null): { readonly libraries?: readonly string[] } => {
+  const libraries = host?.libraries() ?? []
+  return libraries.length > 0 ? { libraries } : {}
 }
 
 /** A program a resident process spawns: it runs to completion inside the parent's step. */
@@ -3730,6 +3745,8 @@ interface QuantumResult {
   /** Why a run failed, in the engine's words: for a person reading logs, never in the output or any digest. */
   readonly diagnostic?: string
   readonly workingSet?: QuantumWorkingSet
+  /** The libraries it put on the drive (`BuildsAhead`). */
+  readonly libraries?: readonly string[]
 }
 
 /**
@@ -4385,12 +4402,13 @@ async function runQuantum(
       output: await fitStepOutput(cas, partition, output, staged, wasiHost?.streams),
       reads,
       ...(workingSet !== undefined ? { workingSet } : {}),
+      ...librariesOf(wasiHost),
     }
   }
 
   wasiHost?.flushOpenFiles()
   const source: StagedContent[] = []
-  await wasiHost?.flushChronologWrites(source)
+  wasiHost?.flushChronologWrites(source)
   const staged = wasiHost?.stagedCommands(source)
   const commands = staged?.commands ?? []
   const exitCode = useWasi && typeof res.value === 'number' ? res.value : 0
@@ -4419,5 +4437,6 @@ async function runQuantum(
     output: await fitStepOutput(cas, partition, output, staged, wasiHost?.streams),
     reads,
     ...(workingSet !== undefined ? { workingSet } : {}),
+      ...librariesOf(wasiHost),
   }
 }

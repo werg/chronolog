@@ -75,7 +75,8 @@ state of its log's authority is now, and the pages act on it at once. Its vote s
   out devices of their own person alone. So no administrator puts out the owner, whatever they sign.
 - **One of the owner's proofs** (a passkey, a recovery code) puts out anybody, also a device that signs. From then on nothing that this device signs counts on the
   page, until the other log makes a step with two of the owner's keys. A step of one key that waited its days doesn't do it. So whoever lost their phone locks it out everywhere with a new one and the passkey,
-  at once and with nobody else there: `removeDevice(phone, { proofs: [passkey] })`.
+  at once and with nobody else there: `removeDevice(phone, { proofs: [passkey] })`. Where the passkey is in the approval window it is `removeDevice(phone, { approved })`: the window is asked once, for the
+  word and for the step that takes the phone off the lists, and it checks itself whom that puts out ([approvals](APPROVALS.md)).
 - **The new device takes the place of the one it locked out.** By the same word it comes in here, once and for this one alone: with the audiences that the other had on this page, for no longer than that one
   had them. It isn't among the signers by that, and a page that approves every device (`approvalScope: 'every'`) approves it first. `members()` names the device it replaced (`replaces`), so nobody takes it for somebody new. The other log's next root looks at it like at everybody else.
 - The next root of enough signers that is newer goes over all of it again. Whom an early word put out wrongly comes in by their own device then.
@@ -85,7 +86,7 @@ The service passes on only an early word that says what it finds in the log itse
 only the log itself has it, until one of those devices is open or a proof says it (`waitsFor` is empty where only a proof can). An app should show that and not just "removed". `removalStands(device)` asks again.
 
 **Whoever has the passkey can do this to the owner too.** So the device that was put out has to say so, plainly and at once: `wasRemoved()` gives who did it (`byHex`, `name`), when (`atMs`), whether it was a
-device of the same person (`own`), and whether this one still stands among the signers (`signs`). It works also where the device is let in nowhere any more. While `signs` is true its key and the recovery
+device of the same person (`own`), how many of the owner's keys stood behind it (`keys`: more of them take it back), and whether this one still stands among the signers (`signs`). It works also where the device is let in nowhere any more. While `signs` is true its key and the recovery
 code are two of the owner's keys. A new device on the same phone then puts the other out with them and signs from there on, with nobody to wait for:
 
 ```ts

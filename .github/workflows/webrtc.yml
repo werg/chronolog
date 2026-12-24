@@ -66,6 +66,14 @@ jobs:
         env:
           CHRONOLOG_STORAGE_BROWSER: webkit
         run: pnpm exec tsx tools/test-browser-storage.ts
+      - name: Approve in a window of its own in Chromium, Firefox and WebKit
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: pnpm test:approval-window
+      - name: The same from the built package
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        env:
+          CHRONOLOG_BROWSERS: chromium
+        run: pnpm test:approval-window --package artifacts/session-relay/package
       - uses: actions/upload-artifact@v7
         if: always()
         with:

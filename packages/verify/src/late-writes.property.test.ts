@@ -140,6 +140,13 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
   }
 }
 
+/** The later write is kept back, nobody else writes: whoever votes has nothing to close it past unless they are asked. */
+const QUIET_PAGE: Step[] = [
+  { kind: 'write', by: 1, topics: ['x'], dated: false }, { kind: 'write', by: 0, topics: ['x'], dated: true }, { kind: 'reopen', by: 1 }, { kind: 'deliver', by: 0 },
+  { kind: 'time', ms: 700, sign: false }, { kind: 'time', ms: 400, sign: false }, { kind: 'time', ms: 50, sign: true }, { kind: 'write', by: 1, topics: ['x'], dated: false },
+  { kind: 'sync', by: 0, answer: 'yes' }, { kind: 'sync', by: 0, answer: 'yes' },
+]
+
 it('no write counts twice, and none is lost unseen, whatever the way back', async () => {
-  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 8, maxLength: 24 }), fc.constantFrom(0, 300), run), { numRuns: 25, plugins: [fc.interruptAfterTimeLimit(400_000)] })
+  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 8, maxLength: 24 }), fc.constantFrom(0, 300), run), { examples: [[QUIET_PAGE, 0]], numRuns: 25, plugins: [fc.interruptAfterTimeLimit(400_000)] })
 }, 600_000)

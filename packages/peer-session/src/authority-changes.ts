@@ -7,7 +7,7 @@
  */
 import { principalOf, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { fromOf, keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
+import { approvalKeys, AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type ApprovalRule, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
 import type { RegistrySegment } from './program-registry.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 
@@ -38,6 +38,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   signers_ask: { atOnce: 'it only asks: it takes another key, or days, to make a step of it' },
   signers_say: { waitsIf: 'it makes the step that changes who closes the domain', otherwise: 'it is one word of several, or the step changes who signs for something else' },
   domain_privacy: { waits: 'who can read the domain' },
+  approval: { waitsIf: 'it guards a topic of the domain, or did', otherwise: 'it guards nothing of the domain' },
   history_retention: { waits: 'how long anybody can check the past' },
   authority_rules: { waits: 'the rules by which rights are derived, and their hooks' },
   seal: { waitsIf: 'it freezes a rule', otherwise: 'it freezes a page' },
@@ -77,6 +78,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   approval_scope: { atOnce: 'how one comes to a page, not what one may do there' },
   default_role: { atOnce: 'it gives nobody anything: the approval that uses it has its own row' },
   domain_guest_limits: { atOnce: "a ledger's entries are not counted against them" },
+  hosts: { atOnce: 'where the log lies, not what it says' },
   recovery_request: { atOnce: 'it only asks' },
   recovery_number: { atOnce: 'it only lets two people compare' },
   recovery_share: { atOnce: 'it only hands on a share' },
@@ -123,6 +125,8 @@ export interface DomainRules {
   readonly registry: readonly (readonly [string, RegistrySegment])[]
   readonly authorityRules: unknown
   readonly retention: AuthorityRegisters['historyRetention']
+  /** What of the domain changes only with an approval, and whose: its programs are told (`tx.approved`). */
+  readonly approval: { readonly rule: ApprovalRule; readonly by: readonly string[] } | null
   readonly seals: readonly string[]
   readonly quorum: AuthorityRegisters['quorum']
   readonly guardians: AuthorityRegisters['guardians']
@@ -191,6 +195,7 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
     registry: uses.flatMap(name => { const entry = regs.registry.get(name)?.at(-1); return entry === undefined ? [] : [[name, entry] as const] }),
     authorityRules: regs.authorityRules.at(-1),
     retention: regs.historyRetention,
+    approval: regs.approval?.on.some(t => t.startsWith('topic:') && names(topics, t.slice(6))) ? { rule: regs.approval, by: approvalKeys(regs, regs.approval) } : null,
     seals: [...regs.seals, ...[...regs.cuts].filter(cutHere).map(t => `cut:${t}`)].filter(s => !s.startsWith('release:')).sort(),
     quorum: regs.quorum,
     guardians: regs.guardians,

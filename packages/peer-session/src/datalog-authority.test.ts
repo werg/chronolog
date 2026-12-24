@@ -67,7 +67,8 @@ import {
   rotateGroupEpoch,
 } from './log-session.js'
 import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-session.js'
-import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, RECOVERY_COMMITMENTS, sealRecoveryShare } from './log-recovery.js'
+import { RECOVERY_COMMITMENTS } from './log-recovery.js'
+import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './recovery-shares.js'
 import type { DomainProgram } from '@chronolog/kernel'
 import { recoveryOf, type StandingRecovery } from './authority-standing.js'
 import { newestNo, keyNo, keptLockbox } from './log-testing.js'

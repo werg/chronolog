@@ -296,7 +296,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect(other).toBeDefined()
     const forged: StoredLogEntry[] = history.get('app')!.entries.map(e => { if (e !== other) return e; const { entry: _dropped, ...rest } = e; return rest })
     await expect(restoreLog({ service: new LogService({ identity: sequencer, store: new MemoryBytesStore() }), history: sourceOf(genesis, new Map([...history, ['app', { ...history.get('app')!, entries: forged }]])), signer: owner }))
-      .rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
+      .rejects.toThrow(/COPY_ENTRY_INVALID/u)
     const fresh = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await Promise.all([g1.close(), g2.close(), fresh.close(), owned.close()])
   }, 120_000)

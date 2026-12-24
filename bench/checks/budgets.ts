@@ -18,12 +18,12 @@ export const BUDGET = {
    * per notice heard.
    */
   opCosts: {
-    authorPublic: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2700, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
-    uploadPublic: { signs: 1.31, verifiesDeployed: 3.81, verifyRequests: 5.06, requests: 2.25, serviceStoreReads: 4.12, signedBytes: 700, wireSent: 8800, wireReceived: 13400, linkBytes: 0, noticeTags: 1 },
-    receivePublicViaService: { signs: 1.62, verifiesDeployed: 2.88, verifyRequests: 2.88, requests: 2.25, serviceStoreReads: 2.56, signedBytes: 2500, wireSent: 6900, wireReceived: 6800, linkBytes: 0, noticeTags: 1 },
-    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
-    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0, noticeTags: 1 },
-    receivePrivateViaService: { signs: 1.62, verifiesDeployed: 6, verifyRequests: 7.25, requests: 2.25, serviceStoreReads: 4.44, signedBytes: 2000, wireSent: 5000, wireReceived: 25100, linkBytes: 0, noticeTags: 2 },
+    authorPublic: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 100, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
+    uploadPublic: { signs: 1.31, verifiesDeployed: 2.56, verifyRequests: 2.56, requests: 2.25, serviceStoreReads: 4.12, signedBytes: 100, wireSent: 8800, wireReceived: 700, linkBytes: 0, noticeTags: 1 },
+    receivePublicViaService: { signs: 1.62, verifiesDeployed: 2.25, verifyRequests: 2.25, requests: 1.62, serviceStoreReads: 2.25, signedBytes: 100, wireSent: 200, wireReceived: 6500, linkBytes: 0, noticeTags: 1 },
+    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 100, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
+    uploadPrivate: { signs: 2.56, verifiesDeployed: 2.56, verifyRequests: 2.88, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 100, wireSent: 11600, wireReceived: 6600, linkBytes: 0, noticeTags: 1 },
+    receivePrivateViaService: { signs: 1.31, verifiesDeployed: 3.19, verifyRequests: 3.19, requests: 2.25, serviceStoreReads: 2.88, signedBytes: 100, wireSent: 4300, wireReceived: 7900, linkBytes: 0, noticeTags: 1.5 },
     // Relayed frames name a listed author by key id (2026-12-14): 2,172 and 2,099 signed bytes before
     presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 310, wireSent: 8900, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
     signalFrame: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 220, wireSent: 8800, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
@@ -31,8 +31,8 @@ export const BUDGET = {
     // its key id. 8,704 bytes up per frame with the whole key, 4,864 after
     signalFrameAddressed: { signs: 1.25, verifiesDeployed: 2.5, relayedBytes: 5_000, pushedBytes: 5_200, noticeTags: 0 },
     // An admission costs the same at 5 and at 50 members (was 30.5 and 164.5 verification requests)
-    admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
-    admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0, noticeTags: 2 },
+    admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 3.5, requests: 2.25, serviceStoreReads: 6, signedBytes: 100, wireSent: 6600, wireReceived: 700, linkBytes: 0, noticeTags: 2 },
+    admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 3.5, requests: 2.25, serviceStoreReads: 6, signedBytes: 100, wireSent: 6600, wireReceived: 700, linkBytes: 0, noticeTags: 2 },
     // A burst of N writes in one turn, uploaded and received by a reader (2026-12-14, batch-signed
     // facts): one root signature and one verification for the burst, besides the requests' two.
     // Signed one by one, N = 8 took 10 signs and 18 verifications; N = 64 took 66 and 130. A
@@ -53,12 +53,12 @@ export const BUDGET = {
     // measured 9.7k to 25k (echoed facts and votes, the last window's votes, presence),
     // gated at 16,500 and 11,700.
     // Store reads (2026-12-24): 4 each, the entry's three rows and the pull of it. What a voting service owes it looks up once for all writes of `quietMs`.
-    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 6, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
+    receivePublicViaPeer: { signs: 2.25, verifiesDeployed: 4.12, verifyRequests: 6, requests: 9.75, serviceStoreReads: 6, signedBytes: 100, wireSent: 26600, wireReceived: 10300, dataLaneBytes: 4856, noticeTags: 3 },
     // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.
     // Before, each was one signed frame: 1 sign, 1 verification, 5,502 and 5,411 link bytes.
     presenceUpdateViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 240, noticeTags: 0 },
     signalFrameViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 135, noticeTags: 0 },
-    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, dataLaneBytes: 4861, noticeTags: 3 },
+    receivePublicViaPeerOnly: { signs: 2.25, verifiesDeployed: 3.81, verifyRequests: 4.75, requests: 7.25, serviceStoreReads: 6, signedBytes: 100, wireSent: 16500, wireReceived: 1000, dataLaneBytes: 4861, noticeTags: 3 },
   } as Record<string, Record<string, number>>,
   /**
    * A device the service does not answer joining from a linked peer's checkpoint
@@ -98,7 +98,7 @@ export const BUDGET = {
    * (measured 70-80 ms cold, 15 ms warm), against order-of-magnitude regressions only.
    */
   pageLog: {
-    coldJoin: { reducesPerTailFact: 1, verifies: 24.75, requests: 8.5 },
+    coldJoin: { reducesPerTailFact: 1, verifies: 21, requests: 6 },
     coldRead: { readMs: 3_000, requests: 8.5 },
     warmOpen: { reduces: 0, verifies: 0, requests: 0, reopenMs: 2_000 },
   } as Record<string, Record<string, number>>,
@@ -107,5 +107,5 @@ export const BUDGET = {
    * session is open. Set 2026-12-24 from the measured size plus 3%. Room for something new comes from
    * loading it when it is used, not from a higher limit.
    */
-  pageSize: { tab: 39_700, worker: 674_500, open: 734_000 },
+  pageSize: { tab: 37_500, worker: 668_500, open: 728_500 },
 } as const

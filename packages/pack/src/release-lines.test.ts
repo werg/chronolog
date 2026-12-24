@@ -6,6 +6,7 @@ import { casRef, MemoryBytesStore } from '@chronolog/records'
 import {
   createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy, type AuthorityAssertion, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
+import { approvedBy } from '@chronolog/peer-session/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createReleaseChannelLog, RELEASE_DOMAIN, RELEASE_STREAMS, ReleaseChannelClient, type StageEntryInput } from './index.js'
 
@@ -35,7 +36,7 @@ async function syncing<T>(app: LogApplicationSession, what: Promise<T>): Promise
   try { return await what } finally { clearInterval(syncs) }
 }
 
-async function world() {
+async function world(signers?: Parameters<typeof createLog>[1]['signers']) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const session = async (genesis: Parameters<typeof LogApplicationSession.open>[0]['genesis'], identity: LogPrincipalIdentity, kept = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: kept, syncIntervalMs: 0, sandbox: new QuickJsSandbox() })
@@ -47,7 +48,7 @@ async function world() {
   const finality = notaryPolicy(host.info().voterId, { quietMs: 200, intervalMs: 0 })
   const lineGenesis = await createReleaseChannelLog(host, { creator: maker, finality }), line = await session(lineGenesis, maker), channel = await ReleaseChannelClient.bind(line)
   const genesis = await createLog(host, {
-    creator: owner, finality, trustedIssuers: [host.identity.publicKeyHex],
+    creator: owner, finality, trustedIssuers: [host.identity.publicKeyHex], ...(signers === undefined ? {} : { signers }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
   })
   const page = await session(genesis, owner)
@@ -123,6 +124,23 @@ describe('a binding that follows a release line', () => {
     expect(w.page.followedReleases()).toEqual([])
     await a.sync()
     expect(await tries(a, {})).toBe('AUTHORITY_RELEASE')
+  }, 90_000)
+
+  it('brings its releases without an approval where the topic asks for one, and only the owner\'s approval changes the line', async () => {
+    const passkey = createLogIdentity(), origin = 'https://home.example', approved = approvedBy(passkey, origin)
+    const w = await world({ proofs: { [passkey.id]: 'passkey' } }), a = await w.session(w.genesis, w.writer)
+    await w.page.setApproval({ origin, on: ['topic:notes'] }, { approved })
+    await w.page.sync()
+    await w.release('1.1.0', notes(1, '!'), { stateSchemaVersion: '1' })
+    await w.hears(a, 1)
+    await w.write(a, 'one')
+    expect(a.topic('notes')).toEqual({ form: 1, notes: ['one!'] })
+    await w.page.sync()
+    const mine = { topic: 'notes', module: await w.store(w.page, notes(1, ' (mine)')), config: { kept: true } }, elsewhere = { logId: 'ab'.repeat(32), domain: RELEASE_DOMAIN, topics: ['releases'] }
+    await expect(w.page.rebindTopic(mine)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(w.page.setSource('desk', elsewhere)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await w.page.setSource('desk', elsewhere, { approved })
+    expect(w.page.followedReleases()).toMatchObject([{ line: { source: 'desk', seq: 1 } }])
   }, 90_000)
 
   it('converts the state with every device, once for those who come later, and an entry for the former state is refused', async () => {

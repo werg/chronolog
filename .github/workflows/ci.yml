@@ -57,9 +57,12 @@ jobs:
         shell: bash
         run: |
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
+          rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
       - run: node tools/protocol-cargo.mjs clippy --locked --manifest-path protocols/Cargo.toml --all-targets -- -D warnings
       - run: node tools/protocol-cargo.mjs clippy --locked --manifest-path rust/core/Cargo.toml --all-targets -- -D warnings
+      # The committed WebAssembly is what these sources give on this kind of machine (tools/lib/built-on.mjs)
+      - run: node tools/build-finality-verifiers.mjs --check
+      - run: node tools/build-tree-wasm.mjs && git diff --exit-code -- packages/state-tree
       - run: npx tsx tools/compare-rust.ts signers 1000 && npx tsx tools/compare-rust.ts shown 600
       - run: pnpm test:protocols
 

@@ -3,7 +3,7 @@
  * owner's proofs. It is an ordinary vote on the authority. The logs that go by this one act on it at once. Loads with first use.
  */
 import { bytesToHex, hexToBytes, type PrincipalId, sameStep } from '@chronolog/canonical'
-import { voteParts } from '@chronolog/kernel'
+import { voteParts, type RootVote } from '@chronolog/kernel'
 import { personOf } from './authority-members.js'
 import type { AuthorityRoots } from './authority-roots.js'
 import { AUTHORITY_DOMAIN, type AuthorityRegisters, deviceSubjectOf } from './datalog-authority.js'
@@ -58,28 +58,48 @@ export async function earlyAuthority({ view, book, roots, entries }: EarlyAccess
   return out
 }
 
-/** `LogSession.signEarly`. `tookMs`: when this device last took a right away that nobody has lost since. */
-export async function signEarly(access: () => EarlyAccess, tookMs: number, proof?: LogPrincipalIdentity, again = true): Promise<boolean> {
-  const { logId, identity, view, book, roots, entries, served, now, signedMs, vote, passKey, refresh, sendVotes } = access()
-  // The service takes such a word for a change it has. A proof is at hand now and not later: its word waits here with the change
-  if (view === null || (proof === undefined && served && entries.anyUnsent(AUTHORITY_DOMAIN))) return false
-  const { registers } = view.latest(), { step, proofs } = registers.signers, by = proof?.id ?? identity.id, through = registers.timeMs
-  if (proof === undefined ? !registers.devices.has(by) || registers.revoked.has(by) : !(by in proofs)) return false
-  if (proof === undefined && tookMs <= await signedMs()) return false
+/** What a vote of `by` for the authority as it is now says; `said`: it stands already; null: nobody would take it. */
+export async function earlyVote(access: () => EarlyAccess, by: string, again = true): Promise<RootVote | 'said' | null> {
+  const { view, book, roots, entries, refresh } = access()
+  if (view === null) return null
+  const { registers } = view.latest(), { step } = registers.signers, through = registers.timeMs
   const last = [...book?.rootsBy(by) ?? []].filter(r => sameStep(r.under, step)).sort((a, b) => b.through - a.through)[0]
   if (last !== undefined && last.through >= through) {
-    if (roots.rootOf(view.atTime(last.through).registers) === last.root) return true
+    if (roots.rootOf(view.atTime(last.through).registers) === last.root) return 'said'
     // Something dated before has come since, and of one time a key says one thing
-    return again && await refresh() && signEarly(access, tookMs, proof, false)
+    return again && await refresh() ? earlyVote(access, by, false) : null
   }
-  const root = { through, authority: through, root: hexToBytes(roots.rootOf(view.atTime(through).registers)) }
+  return {
+    after: lastVote(entries, by)?.id ?? null, under: { number: step.number, hash: step.hash },
+    root: { through, authority: through, root: hexToBytes(roots.rootOf(view.atTime(through).registers)) },
+  }
+}
+
+/** The newest vote of `by` that this device has. */
+function lastVote(entries: Pick<EntryLogs, 'of'>, by: string): { readonly id: Uint8Array; readonly at: number } | null {
+  const last = entries.of(votesDomain(AUTHORITY_DOMAIN)).filter(v => bytesToHex(v.head.by) === by).sort((a, b) => b.head.at! - a.head.at!)[0]
+  return last === undefined ? null : { id: hexToBytes(last.id), at: last.head.at! }
+}
+
+/** The date of `by`'s next vote. */
+export const earlyVoteAt = ({ entries, now }: Pick<EarlyAccess, 'entries' | 'now'>, by: string): number => Math.max(now(), (lastVote(entries, by)?.at ?? 0) + 1)
+
+/** `LogSession.signEarly`. `tookMs`: when this device last took a right away that nobody has lost since. */
+export async function signEarly(access: () => EarlyAccess, tookMs: number, proof?: LogPrincipalIdentity): Promise<boolean> {
+  const held = access(), { logId, identity, view, entries, served, signedMs, vote, passKey, sendVotes } = held
+  // The service takes such a word for a change it has. A proof is at hand now and not later: its word waits here with the change
+  if (view === null || (proof === undefined && served && entries.anyUnsent(AUTHORITY_DOMAIN))) return false
+  const { registers } = view.latest(), by = proof?.id ?? identity.id
+  if (proof === undefined ? !registers.devices.has(by) || registers.revoked.has(by) : !(by in registers.signers.proofs)) return false
+  if (proof === undefined && tookMs <= await signedMs()) return false
+  const says = await earlyVote(access, by)
+  if (says === null || says === 'said') return says === 'said'
   if (proof === undefined) {
-    if (!await vote(root)) return false
+    if (!await vote(says.root)) return false
   } else {
-    const domain = votesDomain(AUTHORITY_DOMAIN), before = entries.of(domain).filter(v => bytesToHex(v.head.by) === by).sort((a, b) => b.head.at! - a.head.at!)[0]
-    const head = { log: hexToBytes(logId), domain, by: hexToBytes(by), at: Math.max(now(), (before?.head.at ?? 0) + 1) }
+    const domain = votesDomain(AUTHORITY_DOMAIN), head = { log: hexToBytes(logId), domain, by: hexToBytes(by), at: earlyVoteAt(held, by) }
     passKey(proof.publicKey)
-    await entries.give(domain, (await signVote(proof, head, [['after', before === undefined ? null : hexToBytes(before.id)], ...voteParts({ under: { number: step.number, hash: step.hash }, root })])).entry)
+    await entries.give(domain, (await signVote(proof, head, [['after', says.after], ...voteParts(says)])).entry)
   }
   await sendVotes()
   return true

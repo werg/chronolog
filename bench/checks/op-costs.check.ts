@@ -191,6 +191,8 @@ describe('signatures and bytes per page-log operation', () => {
       record('receivePublicViaService', perFact(await page.measure(1, async () => { await reader.sync() }), REPS))
       expect((await reader.query<unknown[]>('feed', null)).length).toBe(1 + REPS)
 
+      // Another device reads the private ones: what came before them isn't theirs
+      await owner.sync()
       const sendPrivate = await author('authorPrivate', r => writer.write('notes', 'add', { text: `private ${r}` }))
       record('uploadPrivate', perFact(await page.measure(1, async () => { sendPrivate(); await writer.sync() }), REPS))
       record('receivePrivateViaService', perFact(await page.measure(1, async () => { await owner.sync() }), REPS))

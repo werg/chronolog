@@ -1,9 +1,8 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
-import { hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { commandRequestKey } from '@chronolog/protocol'
+import { sha256Sync, utf8 } from '@chronolog/canonical'
 import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
-import type { AuthorityOracle, CommandOutcomeRecord, EntryDraft, EntryStatement, FactLabel, FoldRow, LogEntry } from '@chronolog/kernel'
+import type { AuthorityOracle, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
 import type { GuestEntry } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type {
@@ -12,7 +11,9 @@ import type {
   DerivationAnswer,
 } from '@chronolog/materializer/derivation-table'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
-import { claimNote } from '@chronolog/derivations'
+import type { ContentAddressedStore } from '@chronolog/records'
+import type * as Claims from './derivation-claims.js'
+import type { DomainStates } from './log-session-states.js'
 import type { DomainRecord } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 
@@ -66,6 +67,9 @@ export interface LogSessionDerivationsAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly logId: string
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
+  /** Where what a claim names is on this device, and what the service gives anyone. */
+  readonly claimed: { cas(): ContentAddressedStore | undefined; readonly states: DomainStates; readonly hostHolds: ReadonlySet<string> }
+  readonly claimAnySize: boolean
   commitAuthored(domain: string, draft: OwnDraft, options: { readonly attest: boolean | 'deferred' }): Promise<{
     readonly entry: LogEntry
     readonly factId: string
@@ -222,9 +226,6 @@ export const commandTopics = (entry: Pick<LogEntry, 'commands' | 'takes'>): read
 /** The commands an entry carries out: its own, or those of the entry it takes over. */
 export const commandsOf = (entry: Pick<LogEntry, 'commands' | 'takes'>) => entry.takes?.entry.commands ?? entry.commands
 
-/** The hash by which the log names what `entry` asks for: the ids of its effects are made from it, as `ctx.effectId` makes them. */
-export const requestHash = (logId: string, label: FactLabel, entry: LogEntry): string =>
-  commandRequestKey({ logId, topic: 'application', partition: label === 'public' ? 'public' : `encrypted/${label}`, author: entry.by, commandId: entry.request!.id })
 /** The steps a stopped fold waits for: that of the fact it stopped at, then those behind it. */
 export function stepsOf(err: FoldInterruptedError): readonly PendingStep[] {
   return [...(err.factId !== undefined && err.derivation !== undefined ? [{ factId: err.factId, derivation: err.derivation }] : []), ...err.behind]
@@ -233,71 +234,13 @@ export function stepsOf(err: FoldInterruptedError): readonly PendingStep[] {
 /** Steps left pending that one write of this device runs in a row before it folds (each pass folds the domain on). */
 export const MAX_PENDING_PASSES = 64
 
-/**
- * What an execution claim says of its run besides the output: the read set (`reads`), and for a
- * machine run the pages it touched (`hotPages`, advice a replica that runs the next step prefetches
- * by; no claim key, output or read set commits to it: docs/LAZY_MEMORY.md, D).
- */
-export function claimContext(a: Pick<DerivationAnswer, 'readsRoot' | 'hotPagesRef' | 'outputContentRef' | 'readsContentRef'>): {
-  readonly reads: string
-  readonly hotPages?: string
-  readonly outputContentRef?: unknown
-  readonly readsContentRef?: unknown
-} {
-  return {
-    reads: a.readsRoot,
-    ...(a.hotPagesRef !== undefined ? { hotPages: a.hotPagesRef } : {}),
-    ...(a.outputContentRef !== undefined ? { outputContentRef: a.outputContentRef } : {}),
-    ...(a.readsContentRef !== undefined ? { readsContentRef: a.readsContentRef } : {}),
-  }
+/** Loaded with the first step that this device ran and may claim. */
+const claiming = () => import('./derivation-claims.js')
+export async function claimsFor(session: Claims.Claiming, domain: string, answers: ReadonlyMap<string, DerivationAnswer>, atMs: number): Promise<readonly EntryStatement[]> {
+  return answers.size === 0 ? [] : (await claiming()).claimsFor(session, domain, answers.values(), atMs)
 }
-
-/**
- * Sign and queue an execution claim for each derivation this device executed while folding and
- * has not claimed yet (`modules.derive.attest`): one entry with nothing but claims per domain. Returns how
- * many claims it queued.
- */
 export async function publishAttestations(session: LogSessionDerivationsAccess): Promise<number> {
-  const mine = session.identity.id
-  const byDomain = new Map<string, EntryStatement[]>()
-  for (const [key, { domain, answer: a, factId }] of session.pendingAttestations) {
-    if (session.derivationUses.has(domain)) continue
-    session.pendingAttestations.delete(key)
-    const spec = session.domainSpecs.get(domain)
-    if (spec === undefined) continue
-    const label = domainLabel(spec)
-    if (label !== 'public' && (a.outputContentRef === undefined || a.readsContentRef === undefined)) continue
-    const claimed = session.derivationClaims?.claims(a.keys.drvHash, label).some(c => c.signerHex === mine && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
-    if (claimed) continue
-    let notes = byDomain.get(domain)
-    if (notes === undefined) byDomain.set(domain, notes = [])
-    notes.push(claimNote({
-      kind: 'execution',
-      derivationHash: a.keys.drvHash,
-      outputRoot: a.outputRoot,
-      runtime: a.profile,
-      // Which entry's command it ran: who is no member claims only for their own (`#guestOf` in the service)
-      context: { ...claimContext(a), ...(factId === undefined ? {} : { of: factId }) },
-    }))
-  }
-  // A build is a derivation too: its key, the program it gave, the build format
-  for (const [key, { domain, programRef, format }] of session.pendingBuildClaims) {
-    session.pendingBuildClaims.delete(key)
-    const spec = session.domainSpecs.get(domain)
-    if (spec === undefined || domainLabel(spec) !== 'public') continue
-    if (session.derivationClaims?.claims(key, 'public').some(c => c.signerHex === mine && c.runtime === format && c.outputRoot === programRef) === true) continue
-    let notes = byDomain.get(domain)
-    if (notes === undefined) byDomain.set(domain, notes = [])
-    notes.push(claimNote({ kind: 'execution', derivationHash: key, outputRoot: programRef, runtime: format }))
-  }
-  let queued = 0
-  for (const [domain, claims] of byDomain) {
-    const at = session.now(), notes = [...claims, ...session.guestCredentialNotes(session.domainSpecs.get(domain)!)]
-    if (!canIAttest(session, { by: mine, head: { log: hexToBytes(session.logId), domain, by: hexToBytes(mine), at }, notes, family: null })) continue
-    await session.commitAuthored(domain, { at, notes }, { attest: false })
-    queued += claims.length
-  }
-  return queued
+  return session.pendingAttestations.size + session.pendingBuildClaims.size === 0 ? 0 : (await claiming()).publishAttestations(session)
 }
 
 /**

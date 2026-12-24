@@ -39,6 +39,8 @@ const host = openLogServiceHost({ identity, store, origins: ['https://pages.exam
 If all are private, only its readers see them, and a new device joins before it can read anything:
 
 ```ts
+import { LogEntrance } from '@chronolog/peer-session/entrance'
+
 const joined = await new LogEntrance({ host, logId, identity }).join(how, seat)
 if (joined.genesis !== null) app = await LogApplicationSession.open({ ...joined, identity, host, store })
 ```
@@ -171,13 +173,15 @@ device's write that was authored earlier arrives and moves a topic the write ass
 session follows each write it made until the write is final, and keeps that record
 in the device store so it survives a reopen. A refused write is never lost unseen:
 
-- `submit({ ..., onLateRefusal: 'rebase', operationId })`: when the late refusal's
-  code is one of `rebaseOn` (default `['ASSUMPTION_FAILED']`), the session signs the
-  same updates again on the current state, under the same operation id. Each topic
-  the write assumed is assumed again at its current last write. A rebase happens at
-  once, with no wait for finality. It applies once: the session rebases only while
-  none of the write's attempts is accepted. If the earlier write is refused after
-  all, the new assumptions refuse the rebased attempt, so only one attempt applies.
+- `submit({ ..., onLateRefusal: 'rebase' })`: when the late refusal's code is one of
+  `rebaseOn` (default `['ASSUMPTION_FAILED']`), the session signs the same updates
+  again on the current state, as the same request. Each topic the write assumed is
+  assumed again at its current last write. A rebase happens at once, with no wait for
+  finality, and only while none of the write's attempts is accepted. What the first
+  attempt was refused for can still fall away, by a late refusal or a withdrawal.
+  Then both attempts would be right, so the log counts the request once: for 32 days
+  from the write's date, or until the end that `once` names. A write that a device
+  signs again after that is refused with `operation:over`, and reported.
   Each tab claims an attempt in the store before signing it. Use `rebase` only for a
   write that is right on any state its assumptions allow, such as append-only input.
   After `MAX_REBASES` attempts, the write is reported instead.
@@ -242,6 +246,7 @@ button.onclick = async () => {
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
 | `/webrtc`, `/webrtc-native` | Browser and Node transports |
 | `/link-stream` | A link to another member over a byte stream, such as TCP between two services |
+| `/entrance` | Join a log, or come back to it with helpers, before a page is open: `LogEntrance`, `RecoveryNumbers`. A session loads it when it needs it |
 | `/passkey` | Ask for or make a passkey, and derive, lock and unlock with it for a named purpose |
 | `/effects` | Bind the closed effects program and deliver verified releases |
 | `/testing` | Create log session fixtures with `createLogSessionTest`; connect two sessions in one process with `memoryFrameLanePair` and a `PeerFactLink` on each end |

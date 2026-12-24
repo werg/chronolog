@@ -10,9 +10,7 @@ import {
   createAuthorityEntry, inviteIdOf, PROPOSAL_TTL_MS, signHostRequest, signInviteRedeem, validDisplayName,
   type AuthorityAssertion, type HostRequestAction, type JoinAttestation,
 } from './datalog-authority.js'
-import {
-  answerRecoveryNumber, openRecoveryShare, rebuildRecoveryKeyring, recoveryCode, sealRecoveryShare, type RecoveryAnswer, type RecoveryNumber, type RecoveryNumbers,
-} from './log-recovery.js'
+import { answerRecoveryNumber, recoveryCode, type RecoveryAnswer, type RecoveryNumber, type RecoveryNumbers } from './log-recovery.js'
 import { isGenesisOf } from './genesis-parts.js'
 import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.js'
 import type { NewSeatSecret } from './seat-secrets.js'
@@ -21,6 +19,7 @@ import type { DomainLogGenesis, GivenEntry, SelfAdmitted, ShownWithKeys, SubmitR
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { NumberAttempts } from './short-number.js'
 
+/** Hardly ever needed: no page starts with it. */
 /** How a device not yet a member joins a log. */
 export type LogJoin = (
   /** The page host's sign-in attestation for the device's account (attested admission). */
@@ -219,6 +218,7 @@ export class LogEntrance {
    * delay has passed; the number needn't be compared again then.
    */
   async approveRecovery(requestDeviceHex: string, by: { readonly attempts: NumberAttempts } | { readonly code: string }): Promise<void> {
+    const { openRecoveryShare, sealRecoveryShare } = await import('./recovery-shares.js')
     const { logId, identity } = this.#o, { guards, request, exchange } = await this.#guards(requestDeviceHex), device = request.principalHex
     if ('code' in by) {
       if (by.code !== recoveryCode(logId, device, request.wrapKeyHex)) throw refused('RECOVERY_CODE_OTHER', 'the code is of another device')
@@ -252,7 +252,7 @@ export class LogEntrance {
   async completeRecovery(): Promise<LogPrincipalIdentity> {
     const { logId, identity } = this.#o, { recovery } = await this.standing()
     if (recovery === null) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
-    const keyring = await rebuildRecoveryKeyring({ logId, recovery, recipient: identity })
+    const keyring = await (await import('./recovery-shares.js')).rebuildRecoveryKeyring({ logId, recovery, recipient: identity })
     await this.#settle(keyring, () => [{ relation: 'recover', principalHex: identity.id }])
     return keyring
   }

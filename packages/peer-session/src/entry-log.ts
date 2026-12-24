@@ -10,8 +10,8 @@
 import { concatBytes, utf8, bytesToHex, equalBytes, hexToBytes, throwHostFault, type PrincipalId } from '@chronolog/canonical'
 import { epochKeyCommitment, decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
-  copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest, shownSigners,
-  signatureHolds, type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type FactLabel, type LogEntry, type SentEntry, type SignatureCheck,
+  copyBySealing, decodeAnyEntry, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest, shownSigners,
+  signatureHolds, withoutSeal, type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type FactLabel, type LogEntry, type MaybeSealed, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
@@ -36,8 +36,9 @@ export const votesRecord = (record: DomainRecord): DomainRecord =>
 export interface OpenedEntry { readonly entry: Uint8Array; readonly sealing: Uint8Array | null }
 
 /** What an opened entry is known by. Throws where it is none of this domain. The signature is not looked at. */
-export function readOpened(logId: string, domain: string, { entry: bytes, sealing }: OpenedEntry): OuterEntry & { readonly entry: Entry } {
-  const entry = decodeEntry(bytes), { head } = entry
+export function readOpened(logId: string, domain: string, { entry: bytes, sealing }: OpenedEntry): OuterEntry & { readonly entry: MaybeSealed<Entry> } {
+  const entry = decodeAnyEntry(bytes), { head } = entry
+  if ('sealing' in entry) throw new Error('ENTRY_ELSEWHERE: it is sealed')
   if (bytesToHex(head.log) !== logId || head.domain !== domain) throw new Error('ENTRY_ELSEWHERE: it names another log or domain')
   const id = entryId(head, entryRoot(entry.seed, entry.parts))
   return { entry, id, copy: sealing === null ? id : copyBySealing(id, sealing) }
@@ -49,12 +50,12 @@ const groupOf = (label: FactLabel): Uint8Array => label === 'default' ? new Uint
 /** A sealed copy as somebody without the group's key sees it. `at` is null where its author hides, and `by` a pseudonym then. */
 export interface SealedCopy { readonly row: KeptEntry; readonly by: PrincipalId; readonly at: number | null; readonly epoch: string }
 
-export interface OuterEntry { readonly entry: Entry | SentEntry; readonly id: Uint8Array; readonly copy: Uint8Array }
+export interface OuterEntry { readonly entry: MaybeSealed<Entry> | MaybeSealed<SentEntry>; readonly id: Uint8Array; readonly copy: Uint8Array }
 
 /** An entry's bytes as anybody finds them, whatever log or domain it names. */
 export const outerEntry = (bytes: Uint8Array): OuterEntry => { const entry = decodeAnyEntry(bytes); return { entry, ...entryIds(entry) } }
 
-function entryIds(entry: Entry | SentEntry): { readonly id: Uint8Array; readonly copy: Uint8Array } {
+function entryIds(entry: OuterEntry['entry']): { readonly id: Uint8Array; readonly copy: Uint8Array } {
   const sealed = 'sealing' in entry, id = entryId(entry.head, sealed ? entry.root : entryRoot(entry.seed, entry.parts))
   return { id, copy: entryCopy(id, sealed ? entry.sealing : null) }
 }
@@ -77,15 +78,15 @@ export function entryRow(logId: string, record: DomainRecord, bytes: Uint8Array)
 export type Checks = readonly SignatureCheck[] | { readonly missing: Uint8Array } | null
 
 /** The signatures of an entry that is open: its author's, of those who sign along, and the same of an entry it takes over. The keys of its `signers` are its programs' to use, and have to be here too. */
-function sealsOf(entry: LogEntry, seal: EntrySeal, ids: { readonly id: Uint8Array; readonly copy: Uint8Array }, keyOf: KeyOf): Checks {
+function sealsOf(entry: LogEntry, seal: EntrySeal | null, ids: { readonly id: Uint8Array; readonly copy: Uint8Array }, keyOf: KeyOf): Checks {
   const checks: SignatureCheck[] = [], taken = entry.takes
-  const all: (readonly [LogEntry, EntrySeal, typeof ids])[] = [[entry, seal, ids]]
+  const all: (readonly [LogEntry, EntrySeal | null, typeof ids])[] = [[entry, seal, ids]]
   if (taken !== null) { const id = hexToBytes(taken.entry.id); all.push([taken.entry, taken.signed.seal, { id, copy: id }]) }
   for (const [{ head, along, signers, shown }, seal, ids] of all) {
     // An entry that shows a word waits for the keys behind it too, or the fold couldn't judge it
     const missing = [head.by, ...along, ...signers, ...shownSigners(shown)].find(by => keyOf(by) === null)
     if (missing !== undefined) return { missing }
-    const own = sealChecks(seal, ids, keyOf(head.by)!, along.map(by => keyOf(by)!))
+    const own = seal === null ? null : sealChecks(seal, ids, keyOf(head.by)!, along.map(by => keyOf(by)!))
     if (own === null) return null
     checks.push(...own)
   }
@@ -96,7 +97,7 @@ function sealsOf(entry: LogEntry, seal: EntrySeal, ids: { readonly id: Uint8Arra
 export function outerChecks({ entry, id, copy }: OuterEntry, keyOf: KeyOf): Checks {
   if (!('sealing' in entry)) return sealsOf(readEntry(entry, { id, copy }), entry.seal, { id, copy }, keyOf)
   const author = keyOf(entry.head.by)
-  return author === null ? { missing: entry.head.by } : sealChecks(entry.seal, { id, copy }, author, null)
+  return author === null ? { missing: entry.head.by } : entry.seal === null ? null : sealChecks(entry.seal, { id, copy }, author, null)
 }
 
 /** The signatures of `entries` that can be checked ahead, with whole keys that came along. */
@@ -121,6 +122,51 @@ const hold = (checks: Checks): boolean => checks !== null && !('missing' in chec
 
 /** Whether they hold with `keys`: each has to be the whole key of whom the entry names. */
 export const entryHolds = (outer: OuterEntry, keyOf: KeyOf): boolean => hold(outerChecks(outer, keyOf))
+
+// ── One signature for a voter's whole chain (docs/ENTRY_FORMAT.md §3, §11) ──
+
+/** A vote as those after it name it. */
+export const voteName = (by: Uint8Array, id: Uint8Array): string => `${bytesToHex(by)}/${bytesToHex(id)}`
+/** The vote that this one stands for too, where anybody can read which: the one before it by the same voter. */
+export function voteBefore({ head: { by }, parts }: Pick<Entry, 'head' | 'parts'>): string | null {
+  const after = parts.find(([name]) => name === 'after')?.[1]
+  return after instanceof Uint8Array ? voteName(by, after) : null
+}
+
+/**
+ * Those of `votes` that a signature stands for: their own, or without one that of a later vote of the same voter that names
+ * them, directly or through others. `named`: what votes name that were taken before (`voteBefore`).
+ */
+export function votesStanding(votes: readonly OuterEntry[], keyOf: KeyOf, named: ReadonlySet<string> = new Set()): ReadonlySet<OuterEntry> {
+  const out = new Set<OuterEntry>(), here = new Set(named)
+  for (const vote of [...votes].sort((a, b) => b.entry.head.at! - a.entry.head.at!)) {
+    const { entry, id } = vote
+    if (entry.seal === null ? !here.has(voteName(entry.head.by, id)) : !entryHolds(vote, keyOf)) continue
+    out.add(vote)
+    const before = 'parts' in entry ? voteBefore(entry) : null
+    if (before !== null) here.add(before)
+  }
+  return out
+}
+
+/**
+ * Rows of votes as they go out in one answer: without the signature where a later one in it stands for them. It is most of a vote's bytes, and
+ * whoever gets them checks one for each voter. One with a root keeps its own, since a checkpoint shows it alone. So does one whose follower is
+ * sealed: nobody here can tell. Whoever needs one all the same asks for it by name (`entriesNamed`). `signed`: those that keep theirs, which
+ * are by all the voters there are in `rows`.
+ */
+export function votesTogether<T extends Pick<StoredLogEntry, 'entry' | 'copy'>>(rows: readonly T[]): { readonly rows: T[]; readonly signed: T[] } {
+  const read = rows.map(({ entry }) => { const vote = entry === undefined ? null : decodeAnyEntry(entry); return vote === null || 'sealing' in vote ? null : vote })
+  const named = new Set(read.flatMap(vote => (vote === null ? null : voteBefore(vote)) ?? []))
+  const signed: T[] = []
+  const all = rows.map((row, i) => {
+    const vote = read[i]
+    // Of what is open the copy is the entry
+    if (vote == null || vote.parts.some(([name]) => name === 'root') || !named.has(`${bytesToHex(vote.head.by)}/${row.copy}`)) { signed.push(row); return row }
+    return { ...row, entry: withoutSeal(row.entry!, vote.seal) }
+  })
+  return { rows: all, signed }
+}
 
 /** What an entry of a private domain says, opened. */
 export interface InnerEntry {
@@ -157,8 +203,8 @@ export async function openEntry({ entry, id, copy }: OuterEntry, groupKey: (epoc
 const withKeys = (opened: InnerEntry | NotOpened, keys: readonly WholeKey[]): InnerEntry | NotOpened => keys.length > 0 && typeof opened !== 'string' ? { ...opened, keys } : opened
 
 /** Whether what nobody but the group could check holds too: who signs along, and an entry taken over. */
-function signedAlong(entry: LogEntry, seal: EntrySeal, ids: { readonly id: Uint8Array; readonly copy: Uint8Array }, keyOf: KeyOf): NotOpened | null {
-  if (entry.along.length === 0 && entry.takes === null) return seal.signatures.length === 1 ? null : 'unsigned'
+function signedAlong(entry: LogEntry, seal: EntrySeal | null, ids: { readonly id: Uint8Array; readonly copy: Uint8Array }, keyOf: KeyOf): NotOpened | null {
+  if (entry.along.length === 0 && entry.takes === null) return seal?.signatures.length === 1 ? null : 'unsigned'
   const checks = sealsOf(entry, seal, ids, keyOf)
   // Those inside are always here with it. Its author's was, when this copy was checked
   return checks !== null && 'missing' in checks ? 'locked' : hold(checks) ? null : 'unsigned'
@@ -197,7 +243,7 @@ export async function sealAgain(label: FactLabel, bytes: Uint8Array, contents: U
   const old = decodeAnyEntry(bytes)
   if (!('sealing' in old) || newest.epoch === bytesToHex(old.sealing.epoch)) return null
   const { seal, ...rest } = old, id = entryId(old.head, old.root), sealing = await sealFor(label, newest.key, contents, id)
-  return { sent: { ...rest, sealing }, copy: entryCopy(id, sealing), along: seal.signatures.slice(1) }
+  return { sent: { ...rest, sealing }, copy: entryCopy(id, sealing), along: seal?.signatures.slice(1) ?? [] }
 }
 
 /** What this device has to do with a change of the authority that it made (`LogSession.ownChanges`). */
@@ -229,7 +275,7 @@ export function signersOf(entries: readonly Uint8Array[]): Uint8Array[] {
   return [...new Map(entries.flatMap(bytes => outerSigners(decodeAnyEntry(bytes))).map(id => [bytesToHex(id), id])).values()]
 }
 
-function outerSigners(outer: Entry | SentEntry): Uint8Array[] {
+function outerSigners(outer: OuterEntry['entry']): Uint8Array[] {
   return !('sealing' in outer) && outer.parts.some(([name]) => name === 'with' || name === 'signers' || name === 'entry' || name === 'shown/0') ? namedIn(readEntry(outer)) : [outer.head.by]
 }
 
@@ -511,21 +557,30 @@ export class EntryLogs {
       try { placed = entryRow(logId, record, one.entry!) } catch (err) { throwHostFault(err); rejected++; continue }
       const { row, outer } = placed
       const here = held.get(row.copy)
-      if (here !== undefined) { if (source === 'service') here.byPeer = false; accepted.push(row.copy); if (here.entry !== null && (source === 'service' || source === 'peer')) this.#host.again(domain, here.entry, source); continue }
+      if (here !== undefined) {
+        // It came without its signature, and somebody has it
+        if (here.row.entry !== undefined && here.row.entry.length < one.entry!.length && decodeAnyEntry(here.row.entry).seal === null && hold(outerChecks(outer, keyOf))) { here.row = { ...here.row, entry: one.entry! }; this.#host.keep(here.row, here.entry) }
+        if (source === 'service') here.byPeer = false; accepted.push(row.copy); if (here.entry !== null && (source === 'service' || source === 'peer')) this.#host.again(domain, here.entry, source)
+        continue
+      }
       if (source !== 'store' && row.at > 0 && this.#host.behind(domain, row.at)) { accepted.push(row.copy); continue }
       coming.push({ one, row, outer, checks: source === 'store' && one.unchecked !== true ? 'stored' : one.signed === true ? [] : outerChecks(outer, keyOf) })
     }
     if (coming.length > 0 && (source === 'service' || source === 'peer')) {
       await this.#host.coming(domain, coming.map(({ row }) => row), coming.flatMap(({ checks }) => checks === null || checks === 'stored' || 'missing' in checks ? [] : checks))
     }
+    // Votes stand for those before them, also for some that came earlier and wait
+    const votes = votedOn(domain) === null || coming.length === 0 ? null : coming.filter(({ checks }) => checks !== 'stored').map(({ outer }) => outer)
+    const standing = votes === null ? null : votesStanding(votes, keyOf, votes.every(({ entry }) => entry.seal !== null) ? undefined : new Set(this.of(domain).flatMap(vote => voteBefore(vote) ?? [])))
     try {
       for (const { one, row, outer, checks } of coming) {
         const { copy } = row, stored = checks === 'stored', waited = this.#waiting.has(copy) || one.unchecked === true
         const unsent = { ...one.unsent === true ? { unsent: true as const } : {}, ...one.mine === undefined ? {} : { mine: one.mine } }, refuse = () => { rejected++; if (source === 'store' || waited) this.#leave(row) }
         if (!stored) {
           const keyMissing = checks !== null && 'missing' in checks
-          if (!keyMissing && !hold(checks)) { refuse(); continue }
-          if (keyMissing || this.#host.isFuture(domain, row.at)) { this.#wait({ ...row, ...unsent, unchecked: true }, source, options.from); continue }
+          const alone = outer.entry.seal === null && standing !== null && !standing.has(outer)
+          if (!keyMissing && !alone && !(standing?.has(outer) ?? hold(checks))) { refuse(); continue }
+          if (keyMissing || alone || this.#host.isFuture(domain, row.at)) { this.#wait({ ...row, ...unsent, unchecked: true }, source, options.from); continue }
         }
         const opened = await openEntry(outer, groupKey, keyOf, one.contents)
         if (opened === 'broken' || opened === 'unsigned') { this.#host.unreadable(row, opened); broken++; refuse(); continue }
@@ -562,6 +617,7 @@ export class EntryLogs {
       if (added.length > 0) await this.#host.taken(domain, added, source, options)
       this.#tell(domain, readable)
     }
+    if (standing !== null && added.length > 0 && [...this.#waiting.values()].some(({ row }) => row.domain === domain && decodeAnyEntry(row.entry!).seal === null)) await this.takeWaiting(domain)
     return { accepted, added, rejected, broken }
   }
 
@@ -719,6 +775,11 @@ export class EntryLogs {
       if (votedOn(row.domain) === null) continue
       const keys = signerKeys([row.entry!], this.#host.keyOf)
       if (keys.length > 0) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], { row, keys }])
+    }
+    // Whoever takes one that came here without its signature has to have the one after it first
+    for (const [domain, items] of byDomain) {
+      const bare = new Set(items.filter(({ row }) => decodeAnyEntry(row.entry!).seal === null))
+      if (bare.size > 0) byDomain.set(domain, [...items.filter(item => !bare.has(item)), ...[...bare].sort((a, b) => b.row.at - a.row.at)])
     }
     const all = [...byDomain].flatMap(([domain, items]) => items.map(({ row, keys }) => ({ row, given: { domain, entry: row.entry!, keys } })))
     if (byDomain.size > 1 && all.length <= SENT_TOGETHER && await to.all(all.map(e => e.given))) {

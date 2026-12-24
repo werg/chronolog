@@ -1,0 +1,105 @@
+import type { LogServiceApi } from './log-service-runtime.js'
+import type { SignedHostRequest } from './datalog-authority.js'
+import type { BootResponse } from './log-session-types.js'
+import type { ChainEnd } from './sequence-runtime.js'
+
+/** Who chooses among the hosts of a log (`HostChoice`). */
+export interface HostWatch {
+  /** How long a call may wait before the others are asked. */
+  readonly patienceMs: number
+  /** A call has waited that long. */
+  silent(): void
+}
+
+/**
+ * What this device knows of one host that keeps the log: where it stood reading there, what that host has, and its clock. Nothing
+ * of it holds for another host, so a session that goes to the next one begins with a new one of these.
+ */
+export class AtHost {
+  /** Null for a session that has no host at all. */
+  readonly api: LogServiceApi | null
+
+  constructor(
+    api: LogServiceApi | null,
+    /** Whether this device read the log at another host, and hasn't compared what it has with this one yet (`LogSession.useHost`). */
+    public unmet = false,
+    /** What watches the calls, where the log has another host to go to. */
+    watch: () => HostWatch | null = () => null,
+  ) {
+    this.api = api === null ? null : this.#leavable(api, watch)
+  }
+
+  readonly #calls = new Set<(why: Error) => void>()
+
+  /** Go no further with this host: whatever still waits for it ends now. */
+  leave(): void {
+    const why = new Error('HOST_LEFT: it gave no answer, and another host of the log did')
+    for (const end of [...this.#calls]) end(why)
+  }
+
+  /** `api`, whose calls end as this device leaves. One that waits long is told to whoever watches. */
+  #leavable(api: LogServiceApi, watch: () => HostWatch | null): LogServiceApi {
+    return new Proxy(api, {
+      get: (target, prop) => {
+        const value = Reflect.get(target, prop, target) as unknown
+        if (typeof value !== 'function' || prop === 'at') return value
+        return (...args: unknown[]): unknown => {
+          const answer = (value as (...a: unknown[]) => unknown).apply(target, args)
+          if (!(answer instanceof Promise)) return answer
+          return new Promise((resolve, reject) => {
+            const watching = watch()
+            const again = (ms: number) => { timer = setTimeout(() => { again(2 * ms); watching!.silent() }, ms); (timer as { unref?: () => void }).unref?.() }
+            let timer: ReturnType<typeof setTimeout> | undefined
+            // A stream of signals stays open, and says nothing for hours
+            if (watching !== null && prop !== 'watchSignals') again(watching.patienceMs)
+            this.#calls.add(reject)
+            answer.then(resolve, reject).finally(() => { this.#calls.delete(reject); clearTimeout(timer) })
+          })
+        }
+      },
+    })
+  }
+
+  /** Per domain, this host's own page cursor (it only pages: nothing rests on it). */
+  readonly cursors = new Map<string, string>()
+  /** Per domain, its cursor over the votes. */
+  readonly voteCursors = new Map<string, string>()
+  /**
+   * Content it has: what this session put there (`publishContent`), what it said it holds whole (`holdsContent`), and the nodes it
+   * served. Later publications send only what lies outside it. That it served a node says nothing of what the node links: it may
+   * still be filling that graph. What this device lacks itself it doesn't send and doesn't ask about (a demand-faulted machine tree
+   * fetches a few branches and publishes its next state without its untouched siblings). Where any of this is wrong, the host names
+   * the missing nodes when it refuses (`CONTENT_UNAVAILABLE`, `putContent` or `submitEntries`): the set is cleared and they are
+   * sent (`NamedContent`).
+   */
+  readonly holds = new Set<string>()
+  /** Whose keys it has, as far as this device knows: what they signed goes to it without. */
+  readonly keys = new Set<string>()
+  /** What this device handed to it and didn't get back yet, by the domain it goes with, then by copy: a pull leaves out its bytes. */
+  readonly handedIn = new Map<string, Map<string, Uint8Array>>()
+  /** Domains whose certificates it was asked for. */
+  readonly certificates = new Set<string>()
+  /** Where each domain's certificates end there, as it last said (`CertificatePage.tip`). */
+  readonly tips = new Map<string, ChainEnd | null>()
+  /** Domains whose history it dropped past what this device has read: they start again from a checkpoint. */
+  readonly prunedBehind = new Set<string>()
+
+  /** They compared, and what was missing here is here. */
+  met = false
+  /** What it lacks of what is here, as they compared (`meetHost`), until it is given: by domain, the names of the copies. */
+  owed: ReadonlyMap<string, ReadonlySet<string>> | null = null
+
+  /** How far its clock is ahead of this device's: requests are signed in its time. */
+  skewMs = 0
+  /** The signed read request in use: only here, never in the store or in a message. */
+  reading: SignedHostRequest<null> | null = null
+  lastBoot: BootResponse | null = null
+  /** It gives content that belongs to no log to whoever asks without naming one. */
+  get givesContent(): boolean { return this.lastBoot?.givesContent === true }
+  /** Whether its votes were read by a pull. */
+  pulledVotes = false
+  /** Whether it answered this session's last requests: only then does a new write count as given to it at once. */
+  answers = true
+  /** It got the log back from a copy and signs nothing in it: the name of its store (`StoredLogMeta.store`). */
+  restored: string | null = null
+}

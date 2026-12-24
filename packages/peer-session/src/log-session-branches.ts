@@ -21,7 +21,8 @@ import {
   type LogEntry,
 } from '@chronolog/kernel'
 import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
-import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-authority.js'
+import { opensWrites, type BindRegister } from './datalog-authority.js'
+import { bindingProgramHash } from './named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
@@ -139,10 +140,10 @@ async function foldIsolated(
   if (signal) session.abortable.set(factId, signal)
   if (!scratch) session.suppressPendingAttestations++
   try {
-    const outcomes = await session.fold(engine, [{ entry, authorityPosition: Number.MAX_SAFE_INTEGER, authority: policy.authority }], undefined, scratch)
+    const outcomes = await session.fold(engine, [{ entry, authorityPosition: Number.MAX_SAFE_INTEGER, authority: policy.authority, applies: true }], undefined, scratch)
     signal?.throwIfAborted()
-    // Each with what its command answered (`CommandOutcomeRecord.result`)
-    return { factId, outcomes: outcomes.map(o => engine.getOutcome(o.factId, o.index) ?? o), key }
+    // Each with what its command answered (`CommandOutcomeRecord.result`) and sent to other topics
+    return { factId, outcomes: outcomes.map(o => ({ ...engine.getOutcome(o.factId, o.index) ?? o, ...(o.applies === undefined ? {} : { applies: o.applies }) })), key }
   } catch (error) {
     signal?.throwIfAborted()
     throw error

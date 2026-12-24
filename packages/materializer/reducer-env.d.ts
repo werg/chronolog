@@ -19,24 +19,6 @@ declare module 'chronolog:crypto' {
   export function verifyP256(pubKeyHex: string, message: string | Uint8Array, sigHex: string, format?: 'der' | 'compact'): boolean
   /** `limits`, when given, names all three bounds (at most 2 MiB, 65,536 nodes and depth 32). */
   export function canonicalJson(value: unknown, limits?: { readonly maxDepth: number; readonly maxBytes: number; readonly maxNodes: number }): string
-  export function applicationEffectId(
-    request: {
-      readonly logId: string
-      readonly owner: string
-      readonly scope: string
-      readonly author: string
-      readonly commandId: string
-    },
-    slot: string,
-    generation?: number,
-  ): string
-  export function commandRequestKey(request: {
-    readonly logId: string
-    readonly owner: string
-    readonly scope: string
-    readonly author: string
-    readonly commandId: string
-  }): string
 }
 
 declare module 'chronolog:cas' {
@@ -229,8 +211,8 @@ declare module 'chronolog/reducer' {
      * What another topic made for this write comes with `applies`, never by comparing ids in a state.
      */
     readonly opId: string
-    /** In `applyFrom` alone: the topic that sent these commands, and the hash of its program. Only the fold sets it. */
-    readonly from?: { readonly topic: string; readonly program: string }
+    /** In `applyFrom` alone: the topic that sent these commands, the hash of its program, and the id of the command it sent them with. Only the fold sets it. */
+    readonly from?: { readonly topic: string; readonly program: string; readonly opId: string }
     /**
      * Page log: the fact id of the write being folded, shared by every part of a multi-part write.
      * It is the id the fold's last writes name once the write is accepted (`ctx.topicLastOpId`,
@@ -257,7 +239,8 @@ declare module 'chronolog/reducer' {
     topicLastOpId(topic: string): string | null
     authorLastOpId(author: string): string | null
     authorLastOpTime(author: string): number | null
-    effectId(slot: string, generation?: number): string
+    /** The id of what this command sets off, by its place in the entry and the slot. Another write has another one. */
+    effectId(slot: string): string
     /**
      * What this topic's newest commands returned as their `result`, oldest first. For a query an
      * application asks; null in a command and in a query a program asks: no write depends on results.

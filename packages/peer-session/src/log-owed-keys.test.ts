@@ -1,5 +1,5 @@
 import { bytesToHex } from '@chronolog/canonical'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import type { LogApplicationSession } from './log-application.js'
 import { admitAs, deviceSubjectOf, signHostRequest, type AuthorityAssertion } from './datalog-authority.js'
@@ -13,6 +13,7 @@ import { closePagesAfterEach, meshPage, SECRET, type MeshPageOptions, type Page 
  * has to reach the third member, who has no link to anybody.
  */
 closePagesAfterEach()
+afterEach(() => { vi.restoreAllMocks() })
 
 interface Three { readonly page: Page; readonly owner: LogApplicationSession; readonly admin: LogApplicationSession; readonly third: LogApplicationSession }
 
@@ -165,6 +166,51 @@ describe('keys a device owes', () => {
     await expect.poll(() => boxOf(page, third), { timeout: 15_000 }).not.toBeNull()
     await new Promise(resolve => setTimeout(resolve, 4_000))
     expect(order.map(app => asked(app, 'storeLockboxes'))).toEqual([0, 1, 0])
+  }, 90_000)
+
+  /**
+   * The owner's device, which nobody's presence reaches (chance says when its turn is), and a second
+   * administrator without a link who lets others in. The secret group is at its second epoch.
+   */
+  async function alone() {
+    const { page, owner, admin, third } = await three()
+    const { id: gone, publicKeyHex } = createLogIdentity()
+    await owner.admitMember({ principalHex: publicKeyHex, role: 'reader' })
+    await owner.grant({ subject: gone, role: 'reader', target: `keys:${SECRET}` })
+    await owner.revokeGrant({ subject: gone, role: 'reader', target: `keys:${SECRET}` })
+    expect(heldNo(owner)).toBe(2)
+    await admin.close()
+    const apart = await page.open(1, false)
+    givesNone(apart)
+    await expect.poll(() => [page.network.links(), owner.presence.online()], { timeout: 30_000 }).toEqual([[], []])
+    // What setting up owes is done
+    await new Promise(resolve => setTimeout(resolve, 1_500))
+    expect(owner.status.owedKeys).toEqual([])
+    return { page, owner, apart, third }
+  }
+
+  it('a member gets the keys of every epoch at once, not the newest one first', async () => {
+    const { page, apart, third } = await alone()
+    const stored = vi.spyOn(page.service, 'storeLockboxes')
+    // Whatever draws its turn later comes sooner
+    let draw = 1
+    vi.spyOn(Math, 'random').mockImplementation(() => (draw = draw > 0.1 ? draw - 0.05 : 0.95))
+    expect(await apart.session.submitAuthority(reads(third.id))).toMatchObject({ ok: true })
+    await expect.poll(() => boxOf(page, third, 2), { timeout: 10_000 }).not.toBeNull()
+    expect(await boxOf(page, third)).not.toBeNull()
+    expect(stored).toHaveBeenCalledTimes(1)
+  }, 90_000)
+
+  it('delivers when its turn comes while its sync still runs', async () => {
+    const { page, owner, apart, third } = await alone()
+    // It hears of this alone: no later notice gives it another reason to look
+    let heard = 0
+    page.gates[0]!.relay = signals => signals.filter(s => s.topic !== LOG_CHANGED_SIGNAL || heard++ === 0)
+    vi.spyOn(Math, 'random').mockReturnValue(0.2)
+    const fetchKeys = owner.session.fetchGroupKeys.bind(owner.session)
+    vi.spyOn(owner.session, 'fetchGroupKeys').mockImplementation(async () => { await new Promise(resolve => setTimeout(resolve, 1_000)); return fetchKeys() })
+    expect(await apart.session.submitAuthority(reads(third.id))).toMatchObject({ ok: true })
+    await expect.poll(() => boxOf(page, third), { timeout: 10_000 }).not.toBeNull()
   }, 90_000)
 
   it('of several devices online, one starts the next epoch of a group a member left', async () => {

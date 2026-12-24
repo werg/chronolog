@@ -27,6 +27,7 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import { packageNodeOf } from './decoded-nodes.js'
+import { DESCRIPTOR_CONTENT, WASI_PROC_V3_DESCRIPTOR_FORMAT } from './named-content.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
@@ -87,7 +88,7 @@ import {
  *   context-free global pure-derivation memoization when `reads.pure === true`.
  */
 
-export const WASI_PROC_V3_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor/v4' as const
+export { WASI_PROC_V3_DESCRIPTOR_FORMAT }
 export const WASI_PROC_V3_PROFILE = 'wasi-proc-v3' as const
 /**
  * The `processes` profile of a run that builds software: a `configure` script starts thousands of
@@ -243,15 +244,6 @@ const FILETYPE_REGULAR_FILE = 4
 const FILETYPE_SYMBOLIC_LINK = 7
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
-
-/**
- * The fields of a descriptor, and how each holds content: `linked` is stored and copied with the
- * descriptor, `named` is not (`WasiProcV3Descriptor.image`), null is none.
- */
-const DESCRIPTOR_CONTENT = {
-  format: null, profile: null, program: 'linked', packages: 'linked', image: 'named',
-  queriesLog: null, processes: null, maxMemoryBytes: null, maxFuel: null,
-} as const satisfies Readonly<Record<keyof WasiProcV3Descriptor, 'linked' | 'named' | null>>
 
 export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descriptor {
   if (!isRecord(value) || value.format !== WASI_PROC_V3_DESCRIPTOR_FORMAT || value.profile !== WASI_PROC_V3_PROFILE) {
@@ -834,7 +826,7 @@ class RunBuilds {
  * nothing here (the run builds what it needs). Kept per descriptor once every root was read: a
  * descriptor names its packages by content, so its pins never change.
  */
-async function descriptorPins(cas: ContentAddressedStore, descriptor: WasiProcV3Descriptor, partition: CasPartition | 'any'): Promise<ReadonlyMap<string, string>> {
+export async function descriptorPins(cas: ContentAddressedStore, descriptor: WasiProcV3Descriptor, partition: CasPartition | 'any'): Promise<ReadonlyMap<string, string>> {
   const id = JSON.stringify([descriptor.program, descriptor.image ?? null, descriptor.packages ?? {}])
   const known = descriptorPinsCache.get(id)
   if (known !== undefined) return known
@@ -1377,8 +1369,8 @@ export class DemandVfs {
     return this.#chronologFs
   }
 
-  async flushChronologWrites(blobs: StagedContent[]): Promise<void> {
-    await this.#chronologFs?.flushWrites(blobs)
+  flushChronologWrites(blobs: StagedContent[]): void {
+    this.#chronologFs?.flushWrites(blobs)
   }
 
   /** The path to what the run writes at `sub`: the drive's are kept without `/mnt`. */
@@ -1440,14 +1432,14 @@ export class DemandVfs {
     if (s.ns === 'bin') {
       if (s.sub === '/') return { kind: 'dir', ino: 22, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
       const command = this.#pkg.command(s.sub.slice(1))
-      return command === null ? null : { kind: 'file', ino: command.ino, size: command.reader.byteLength, mode: 0o555, updatedAtMs: 0, readOnly: true }
+      return command === null ? null : { kind: 'file', ino: command.ino, size: command.size, mode: 0o555, updatedAtMs: 0, readOnly: true }
     }
     if (s.ns === 'pkg') {
       const node = this.#pkg.stat(s.sub)
       if (node === null) return null
       return node.kind === 'dir'
         ? { kind: 'dir', ino: node.ino, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-        : { kind: 'file', ino: node.ino, size: node.reader.byteLength, mode: 0o444, updatedAtMs: 0, readOnly: true }
+        : { kind: 'file', ino: node.ino, size: node.size, mode: 0o444, updatedAtMs: 0, readOnly: true }
     }
     // /mnt
     const o = this.mntOverlay.get(s.sub)
@@ -2387,7 +2379,7 @@ function recordableQuery(topic: string, query: JsonValue): string {
 function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } {
   if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }
   if (shared.stagedWrites[topic] !== undefined) return { error: 'vm:read_after_write' }
-  // The sealed content of a private domain is for `/src` to read and write (`RunContent`)
+  // The sealed content of a private domain is for `/src` to read (`RunContent`)
   if (topic === '$content' && shared.content !== undefined) return { error: 'content:unavailable' }
   const key = recordableQuery(topic, query)
   shared.queries.ask(key)
@@ -3585,6 +3577,8 @@ type WasiProcV3RunResult = {
   readonly reads: WasiProcV3Reads
   /** For a quantum of a resident program: the memory pages it touched (advice, never in the output). */
   readonly workingSet?: QuantumWorkingSet
+  /** For a quantum: the libraries it put on its drive (advice, never in the output). */
+  readonly libraries?: readonly string[]
 }
 
 async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined, writes: RunWrites | undefined): Promise<WasiProcV3RunResult> {
@@ -3897,7 +3891,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const blobs: StagedContent[] = []
           let drive: StagedContent[] = []
           const commands = vfs.stagedVfsCommands(drive)
-          await vfs.flushChronologWrites(blobs)
+          vfs.flushChronologWrites(blobs)
           const reads = readsSoFar(vfs, shared)
           const cwdFile = vfs.tmpNodes.get('/tmp/.chronolog_cwd')?.file
           // A path is short (PATH_MAX)

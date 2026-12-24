@@ -23,7 +23,7 @@ const cleanups: (() => unknown)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close() })
 
 /** What two builds have to agree on, as recorded for one number. */
-const RECORDED = { protocol: 4, digest: 'e40b1719aa3902ccb1d003ca72b3dba796782afb71851e2262c202b400ca1053' }
+const RECORDED = { protocol: 4, digest: '77d8ea10a12099b0238af9702f86950d9719d189a12ef53d7db54125c5e0b2c3' }
 
 it('has another number once anything two builds must agree on is another', () => {
   const seed = new Uint8Array(32).fill(7)
@@ -139,7 +139,8 @@ it('a tab and the owner it talks to say so when they come from different builds,
   const genesis = await createLog(host, { creator: owner, domains: DOMAINS })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   cleanups.push(() => app.close(), serveLogApplication(app, answered.port1))
-  const reply = new Promise(resolve => { answered.port2.onmessage = event => { resolve(event.data) } })
+  // The owner also tells what changes in the log meanwhile
+  const reply = new Promise(resolve => { answered.port2.onmessage = event => { if ((event.data as { id?: number }).id === 1) resolve(event.data) } })
   answered.port2.postMessage({ protocol: 'chronolog/log-owner/3', id: 1, method: 'snapshot', args: [] })
   expect(await reply).toMatchObject({ protocol: LOG_OWNER_PROTOCOL, id: 1, ok: false, code: 'PROTOCOL_MISMATCH' })
   const asked = new MessageChannel()

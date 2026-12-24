@@ -37,7 +37,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
 | `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
 | `content` | ids of the content its programs may read | everywhere |
-| `approved` | the leaf (section 2) of each `do/n`, in their order: the author was shown these commands and agreed to them | domains whose program asks for it |
+| `approved` | the leaf (section 2) of each `do/n` and `say/n`, in their order: the author was shown these and agreed to them. Then, as text, the origin of the page that asked, if one did | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
 | `signers` | ids of those beside the author whose signatures stand in a command for its program to check, ascending, each once, at most 512 | domains with a batch program, section 4 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
@@ -47,7 +47,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 
 **Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without
 `approved` is refused there with `ENTRY_NEEDS_APPROVAL:<topic>`, at its place, before the program runs and without a fee. The part comes from the app that holds the author's key, after
-it asked them. A page in that app can't get it signed. Where the page itself holds the key, as a web page does whose own Worker signs, `approved` is only the page's word: it says something only where the key is held by an app, or by a window of another origin, which asks before it signs. It names the commands by their leaves, so it is of no use to other commands or to another entry, and
+it asked them. A page in that app can't get it signed. Where the page itself holds the key, as a web page does whose own Worker signs, `approved` is only the page's word: it says something only where the key is held by an app, or by a window of another origin, which asks before it signs. The window takes the asking page's origin from the browser and writes it into the part, and a log can take approvals from one origin only ([approvals](APPROVALS.md)). It names the commands by their leaves, so it is of no use to other commands or to another entry, and
 whoever is shown it learns nothing of a command they aren't shown. An entry taken over from another log was approved there at most, never here.
 
 Numbered parts stand in their order, from 0 without a gap. `content` is the first part where there is one.
@@ -162,25 +162,26 @@ it fixes every byte of the ciphertext.
 | Hidden author | The same by the inner id, which all members see |
 
 **An entry's author stands for it by their own signature, or by that under a later entry of theirs which names it by `after`, directly or through others**
-(`stoodFor`). The id in `after` covers everything in the earlier one. So a new device checks one signature for each author and not one for each entry, and
-gets the entries before it without theirs:
+(`stoodFor`). The id in `after` covers everything in the earlier one, so the earlier one can go out with `null` for its seal beside the later one.
 
-```
-run = [ entry, … ]     by one author in one domain, the earlier first; the last has its seal, the others may have null
-```
+**Only votes travel that way.** They are many, nearly all of their bytes are the signature (3.3 KB, which doesn't compress), and nobody needs most of them
+alone: a new device checks one signature for each voter and not one for each vote. Any other entry keeps its own, since it is also shown alone (to another
+log, in a link, to whoever takes it over). An answer leaves out a vote's signature where a later vote in the same answer names it and both are in clear
+(`votesTogether`). A vote with a `root` keeps its own, since a checkpoint shows it alone. Whoever needs the signature of one vote, to prove a lie to
+somebody who has nothing else, asks the service for that vote by name (`entriesNamed`) and gets it whole.
 
 - **One without either isn't none, it is not there yet.** It counts as soon as such a later one arrives, or a right signature of its own. So the rule is
   the same for everybody, whatever came first.
 - **The later entry only has to be signed.** It may be refused, late or withdrawn itself, or what counts would depend on its outcome.
 - Both have the same log, domain and author. Somebody else's entry never stands for one.
 - Validators list only what they could check in one of the two ways.
-- Outside a run an entry with `null` for its seal is none. The service answers a request with one run for each author.
-- **Those who sign along** are checked for each entry, so one with the part `with` keeps its whole seal in a run.
+- **Those who sign along** are checked for each entry, so one with the part `with` always keeps its seal.
 - **A hidden author:** the inner `after` counts. The entry outside has none, or it would tie the pseudonyms together.
 - **Contents taken back** end the chain: nobody can go on behind an entry whose contents were taken back, so the one before it needs its own signature.
-- **A run may have gaps.** In a private domain `after` is sealed like any part, so the service can't tell whether a run hangs together: it only leaves out
-  signatures. The device finds the gaps (contents taken back, two tabs, an entry it lacks) and asks for the signatures of those entries. Until then they
-  are missing.
+- **A sealed vote doesn't show whom it names,** so the service can't tell what it stands for and leaves nothing out. Voters that lack the group's key
+  vote in clear (section 11), the service among them, and on most pages it is the one that votes.
+- **A device keeps a vote as it came.** One that came without its signature gets it as soon as somebody sends the vote whole. Whoever passes such votes on
+  sends the newest first, or in one lot with the one that stands for them.
 
 **Several signers.** `with` names those who sign along. Each of them signs `chronolog/entry-with/v2 ‖ id`, in a private domain too: only the author
 covers the sealing, so a new sealing needs nobody else again. `signatures` has the author's first and then theirs in the order of `with`. If one is
@@ -212,7 +213,8 @@ counts. All others are refused with `operation:counted` and the id of that one, 
 - **The person** is the account that the key belongs to at the entry's date, or the key itself where it has none.
 - **Refused by its date:** an end earlier than the entry's date (`operation:over`), or more than 32 days after it (`operation:too_far`).
 - **Signed anew,** a late entry keeps id and end. If the new date is past the end, it is refused with `operation:over`, and the person is told so.
-- **In an application** it is `submit({ …, once: { name, ends } })`: the device works out the id from the name.
+- **In an application** it is `submit({ …, once: { name, ends } })`: the device works out the id from the name. A write that the device may sign again
+  while the first entry isn't out for good (`onLateRefusal: 'rebase'`) has an end by itself, 32 days after its date.
 - **The mark** is that of a row which can be taken once: `K(once)` over `BLAKE3(CBOR([taker, [log, domain], map])) ‖ place`. `map` is the path of the map
   that the row stands in, `place` where the state tree keeps the row's own key (`STATE_TREE.md` §1). For a request `taker` is the person, log and domain
   are its own, `map` is `["request", ends]` and the key is the request's id. For a row of another log ([Going by another log](SHOWN.md)) `taker` is where
@@ -283,7 +285,8 @@ Every signature is ML-DSA-65 (FIPS 204) over the message itself, with the contex
 
 **Whatever is signed names its signer by this id:** entries, votes and the roots in them, live signals, the authority's statements, and the genesis with
 its settlement policies. Whole keys stand in three places only: the genesis's `issuers`, who are not on the log and could not be asked for theirs, the
-members of an ordering policy (a pure verifier checks their batches, whose certificates name them by their place there), and an invitation, whose key signs
+members of an ordering policy (every reader needs all of them to check a batch, whose certificate names them by their place there, and whoever orders
+need not be a device of the log, so nobody could be asked for theirs; ids would save nothing), and an invitation, whose key signs
 once and belongs to nobody.
 
 **Keys travel beside, each once.** Whoever sends something signed adds a list of whole keys, `[scheme, key]`: those the other side lacks as far as the
@@ -464,7 +467,7 @@ Otherwise everything after it would wait for good. (`packages/kernel/src/vote.ts
 
 **One signature stands for a voter's whole chain,** as for all entries (section 3): a vote counts if it is signed, or if a later signed one of the same
 voter names it by `after`. Two votes after the same one prove a lie once each branch has a signed vote. Somebody else's vote never stands for one, also not
-by `also`. Whoever passes on votes without their signatures sends the signed one along.
+by `also`. Whoever passes on votes without their signatures sends the signed one along (section 3).
 
 **`under`, the step a vote is given under.** A step changes who decides in the log or orders it. Steps count from 1, and each names the one before it.
 This part goes for the whole vote:
@@ -666,6 +669,7 @@ enters it in the authority first.
 | `open_join` | |
 | `domain_guest_limits` | `domain`, `limits?` (*none*: unset) |
 | `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
+| `hosts` | `hosts?`: 1 to 8 of [address, `"all"`, key] or [address, `"content"`], one of them with `"all"` (*none*: only the host it was opened at) |
 | `ban` | `who`, `banned` |
 | `remove_person` | `account`, or `seat` [source, number]: somebody who came in by their seat in another log |
 | `audience` | `name`, `question?` { `caps`, `target` } (*none*: it goes) |
@@ -690,7 +694,8 @@ enters it in the authority first.
 | `seated` | `source`, `audience`, `people` [{ `device`, `seat`, `cohort`, `until`, `slots` }]. The rows stand in the entry's `shown` parts |
 | `seal` | `action`, `resource` |
 | `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |
-| `release` | `branch`, `tree`, `entry`, `files` |
+| `release` | `branch`, `tree`, `entry`, `files`, `replaces?` |
+| `approval` | `approval?` { `origin`, `on`, `by?`, `need?` } (*none*: it goes) |
 | `unrelease` | `branch` |
 | `route` | `who`, `branch?` (*none*: it goes) |
 | `branch_policy` | `branch`, `policy?` (*none*: it goes) |

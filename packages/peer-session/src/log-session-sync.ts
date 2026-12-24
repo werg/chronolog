@@ -52,6 +52,8 @@ export interface LogSessionSyncAccess {
   /** Whether an item had waited so long at `at`, on this device's clock (`now`), that its signers may have closed its date. */
   agedAt(item: PendingOutboxItem, at: number): boolean
   now(): number
+  /** Whether a certificate held here names the write `factId`: it has its place in the order, and nobody can refuse it any more. */
+  isOrdered(domain: string, factId: string): boolean
   readonly entries: EntryLogs
   readonly store: LogSessionStore | null
   readonly getGroupKey: LogSession['getGroupKey']
@@ -63,8 +65,10 @@ export interface LogSessionSyncAccess {
   prepareInlineDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<
     | { readonly kind: 'none' }
     | { readonly kind: 'separate' }
-    | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }
+    | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }
   >
+  /** Sends what the claims of these entries name, which the service has by now. Nothing waits for it, and what fails is let go. */
+  publishResults(domain: string, entries: readonly LogEntry[]): void
   noteHostHolds(hashes: readonly string[]): void
   clearHostHolds(): void
   obtainGroupKey(group: string, epoch: string): Promise<Uint8Array | null>
@@ -79,11 +83,12 @@ export interface LogSessionSyncAccess {
 /**
  * Send the outbox. `checkedAt`: when the writes past their window were last settled; one that came
  * past it since stops its domain there (`agedMeanwhile`), to be settled before it and the later ones go.
+ * `ordered`: the service refused one that has its place in the order already. It stays, and goes again once the service has the batch.
  */
-export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: number): Promise<SessionSyncResult & { readonly agedMeanwhile: boolean }> {
-  let agedMeanwhile = false
+export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: number): Promise<SessionSyncResult & { readonly agedMeanwhile: boolean; readonly ordered: boolean }> {
+  let agedMeanwhile = false, ordered = false
   if (!session.host || !session.online) {
-    return { agedMeanwhile, pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
+    return { agedMeanwhile, ordered, pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
   }
 
   let pushedCount = 0
@@ -105,6 +110,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
   const refuse = (domain: string, item: PendingOutboxItem, code: string, reason?: string) => {
     rejected.push({ factId: item.factId, code, ...(reason !== undefined ? { reason } : {}) })
     if (RETRYABLE_SUBMIT_CODES.has(code)) return
+    if (session.isOrdered(domain, item.factId)) { ordered = true; return }
     // Refused for good: the write leaves the outbox and this device's state (no ghost write that
     // only this device sees); its outcome stays readable by fact id
     done.add(item)
@@ -147,11 +153,12 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           if (chunk.length === 0) { if (agedMeanwhile) break; continue }
           const said = chunk.map(item => item.entry), submitItems = given(session, chunk)
           const prepared = await session.prepareInlineDeclaredContent(domain, said)
-          let results: readonly SubmitEntryResult[]
+          let results: readonly SubmitEntryResult[], whole = false
           if (prepared.kind === 'inline') {
             try {
               results = await session.submitEntries(domain, submitItems, prepared.request)
               session.noteHostHolds(prepared.hashes)
+              whole = prepared.results
             } catch (err) {
               // If inline content fails (e.g. clock skew on put_content), it goes by itself, root by root
               if ((err as { status?: unknown } | null)?.status === 429) throw err
@@ -163,6 +170,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             if (prepared.kind === 'separate') await session.publishDeclaredContent(domain, said)
             results = await session.submitEntries(domain, submitItems)
           }
+          if (!whole) session.publishResults(domain, results.flatMap((res, i) => res.ok ? [said[i]!] : []))
           // Items the service wants under a newer epoch: open that key once, seal the same
           // entries for it and send them again as one batch
           const rewrap = new Map<string, PendingOutboxItem[]>()
@@ -194,6 +202,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             }
             await session.sealForNow(list)
             const again = given(session, list), retried = await session.submitEntries(domain, again)
+            session.publishResults(domain, retried.flatMap((res, i) => res.ok ? [list[i]!.entry] : []))
             for (const [i, res] of retried.entries()) {
               const item = list[i]!
               if (res.ok) {
@@ -229,7 +238,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
   for (const domain of refusedDomains) await session.rebuildDomainEngine(domain)
 
   if (done.size) await session.store?.flush()
-  return { agedMeanwhile, pulledCount: 0, pushedCount, rewrappedCount, rejected }
+  return { agedMeanwhile, ordered, pulledCount: 0, pushedCount, rewrappedCount, rejected }
 }
 
 /** What the service is given of `items`, which are sealed by now. */

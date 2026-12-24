@@ -413,7 +413,8 @@ export function inflateCasTransferFrame(frame: Uint8Array, maxPlainBytes: number
 }
 
 /** A node's transfer body, as `getTransferBody` gives it. */
-export interface TransferBody { readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[] }
+/** `links` and `bytes`: the node itself, where whoever reads asks for its links. */
+export interface TransferBody { readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[]; readonly bytes?: Uint8Array }
 /** One hash's outcome in `getTransferBodies`: what `getTransferBody` gives, or what it throws. */
 export type TransferOutcome = { readonly ok: true; readonly value: TransferBody | null } | { readonly ok: false; readonly error: unknown }
 /** Store reads a batch of transfer bodies has out at once on a store without `getMany`. */
@@ -422,7 +423,7 @@ const TRANSFER_READS_PARALLEL = 16
 function transferOf(got: Uint8Array | { readonly plain: Uint8Array; readonly body: Uint8Array } | null, links: boolean): TransferBody | null {
   if (got === null) return null
   const plain = got instanceof Uint8Array ? got : got.plain
-  const linked = links ? { links: decodeCasNodeTrusted(plain).links } : {}
+  const linked: Partial<CasNode> = links ? decodeCasNodeTrusted(plain) : {}
   return got instanceof Uint8Array ? { body: got, plainByteLength: got.byteLength, ...linked } : { body: got.body, plainByteLength: got.plain.byteLength, ...linked }
 }
 

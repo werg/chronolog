@@ -18,10 +18,10 @@ const pair = () => meshPage(3, {
   roots: { by: [0, 1], quorum: 2 }, firstQueries: [{ topic: 'feed', input: null }],
 })
 
-it('two signers who are only linked make a checkpoint, a new device starts from it, and the service gets it when it is back', async () => {
+it.each([['refuses at once', 0], ['hangs', 2_200]])('two signers who are only linked make a checkpoint, a new device starts from it, and the service gets it when it is back: it %s', async (_, failsAfterMs) => {
   const page = await pair(), [a, b] = page.apps as [LogApplicationSession, LogApplicationSession], { logId } = a.session
   await vi.waitFor(() => { expect([a, b].map(app => app.peers.list().length)).toEqual([2, 2]) }, { timeout: 30_000, interval: 100 })
-  for (const gate of page.gates) gate.off = 'but signals'
+  for (const gate of page.gates) Object.assign(gate, { off: 'but signals', failsAfterMs })
   for (const [app, v] of [[a, 'one'], [b, 'two'], [a, 'three']] as const) await app.write('feed', 'add', v)
   await vi.waitFor(async () => {
     for (const app of [a, b]) await app.session.publishVotes()
@@ -96,5 +96,7 @@ it('a checkpoint that waits for the service keeps its state, however much is wri
   const fresh = await open(createLogIdentity())
   await fresh.sync()
   await vi.waitFor(() => { expect(fresh.session.checkpointBaseOf('feed')?.entryCount).toBe(3) }, { timeout: 10_000 })
+  // What came after that state shows as it is folded
+  await fresh.caughtUp()
   expect(await fresh.query('feed', null)).toBe(123)
 }, 60_000)

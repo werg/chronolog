@@ -90,6 +90,9 @@ export class SessionClosings {
     for (const { voter } of [...this.#lines.values()]) await voter?.look()
   }
 
+  /** Resolves when its voice in them has said what there is to say by now. */
+  async settled(): Promise<void> { for (const { voter } of [...this.#lines.values()]) await voter?.settled() }
+
   /** When this device has to look again if nothing comes, or null. */
   dueAt(): number | null {
     const due = [...this.#lines.values()].flatMap(line => line.voter?.dueAt() ?? [])
