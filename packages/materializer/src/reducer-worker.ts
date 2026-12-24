@@ -150,15 +150,28 @@ const MAX_CAS = 4
  */
 class SessionBackedStore implements BytesStore {
   readonly #fetch: (keys: readonly string[]) => Promise<readonly (Uint8Array | null)[]>
+  /** What the running job wrote, which the session stores once it ends: until then it is read from here. */
   durable: WireDurablePut[] | null = null
+  #wrote: { readonly by: WireDurablePut[]; readonly bytes: Map<string, Uint8Array> } | null = null
   constructor(fetch: (keys: readonly string[]) => Promise<readonly (Uint8Array | null)[]>) { this.#fetch = fetch }
-  async get(key: string): Promise<Uint8Array | null> { return (await this.#fetch([key]))[0] ?? null }
-  getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> { return this.#fetch(keys) }
+  async get(key: string): Promise<Uint8Array | null> { return (await this.getMany([key]))[0] ?? null }
+  async getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> {
+    const own = keys.map(key => this.#wrote !== null && this.#wrote.by === this.durable ? this.#wrote.bytes.get(key) ?? null : null)
+    const asked = keys.filter((_, i) => own[i] === null)
+    const got = asked.length === 0 ? [] : await this.#fetch(asked)
+    let next = 0
+    return own.map(bytes => bytes ?? got[next++] ?? null)
+  }
   async put(key: string, bytes: Uint8Array): Promise<void> { this.#record(key, bytes) }
   async putMany(entries: readonly BytesStoreEntry[]): Promise<void> { for (const entry of entries) this.#record(entry.key, entry.value) }
   #record(key: string, bytes: Uint8Array): void {
     const node = this.durable === null ? null : parseCasStoreKey(key)
-    if (node !== null) this.durable!.push({ hash: node.hash, bytes: bytes.slice(), partition: node.partition })
+    if (node === null) return
+    const kept = bytes.slice()
+    const durable = this.durable!
+    durable.push({ hash: node.hash, bytes: kept, partition: node.partition })
+    if (this.#wrote?.by !== durable) this.#wrote = { by: durable, bytes: new Map() }
+    this.#wrote.bytes.set(key, kept)
   }
 }
 

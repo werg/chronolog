@@ -285,6 +285,8 @@ interface QuantumObservations {
    * Such a page is unchanged, and `memory` (and the checkpoint) holds zeros there.
    */
   readonly absent?: Uint8Array
+  /** With `absent`: 1 for each page whose content the instance has. In one that was kept, also pages this step did not touch. */
+  readonly loaded?: Uint8Array
 }
 type QuantumResult<CheckpointFields> = QuantumObservations & (
   | (CheckpointFields & {
@@ -295,7 +297,7 @@ type QuantumResult<CheckpointFields> = QuantumObservations & (
      * Optional one-shot callback to park the live warm `WebAssembly.Instance` under its committed
      * content-addressed checkpoint root after all CAS writes succeed.
      */
-    readonly parkWarmInstance?: (nextCheckpointKey: string, snapshotMemory?: Uint8Array) => void
+    readonly parkWarmInstance?: (nextCheckpointKey: string, snapshotMemory?: Uint8Array, state?: unknown) => void
   })
   | {
     readonly status: 'returned'; readonly value: number | bigint | readonly (number | bigint)[] | undefined
@@ -522,6 +524,8 @@ interface WarmContinuationInstance {
   readonly residentPages: Uint8Array
   /** Optional retained snapshot of this checkpoint's linear memory for O(dirty) diffing & updates. */
   readonly snapshotMemory?: Uint8Array
+  /** What its host keeps of it beside the instance. */
+  readonly state?: unknown
   /** True when `instance` runs the form without page checks. */
   readonly unguarded: boolean
   /** With the resumed forms that have been needed. */
@@ -619,6 +623,13 @@ export function peekWarmContinuationSnapshot(
   if (entry === undefined || entry.imageBytes !== imageBytes) return undefined
   if (entry.snapshotMemory === undefined || entry.snapshotMemory.byteLength !== imageBytes) return undefined
   return entry.snapshotMemory
+}
+
+/** What the host gave with a kept instance (`parkWarmInstance`), and the memory image it gave: the last one it saved. */
+export function peekWarmContinuationState(commitment: string, warmCheckpointKey: string): { readonly state: unknown; readonly snapshot?: Uint8Array } | undefined {
+  const entry = warmInstances.get(`${commitment}:${warmCheckpointKey}`)
+  if (entry?.state === undefined) return undefined
+  return { state: entry.state, ...(entry.snapshotMemory === undefined ? {} : { snapshot: entry.snapshotMemory }) }
 }
 
 function isFullyResident(residentPages: Uint8Array): boolean {
@@ -1523,6 +1534,15 @@ export async function runContinuationParts(
       })
     }
   }
+  const loadedPages = (): Uint8Array => {
+    const count = Math.ceil(memory.buffer.byteLength / WASM_CONTINUATION_RESIDENT_PAGE)
+    if (isUnguarded || activeLazy === undefined) return new Uint8Array(count).fill(1)
+    const before = warmResident ?? absentPages.map(flag => flag === 0 ? 1 : 0)
+    // Pages the memory has grown by are the program's own
+    const loaded = new Uint8Array(count).fill(1, Math.min(before.length, count))
+    loaded.set(before.subarray(0, count))
+    return loaded
+  }
   const globalsImage = readGlobals(instance, program.globals)
   const fuelUsed = Number(BigInt(maxFuel) - (fuelGlobal.value as bigint))
   const quantumFuelUsed = Number(startingFuel - (fuelGlobal.value as bigint))
@@ -1531,7 +1551,7 @@ export async function runContinuationParts(
   const counterLimit = 1n << BigInt(program.maxCounterBytes * 8)
   if (index >= counterLimit || cumulativeFuelUsed >= counterLimit) return fail('COUNTER_EXHAUSTED')
   const observations: QuantumObservations = {
-    memory: memoryImage, globals: globalsImage, fuelUsed, quantumFuelUsed, cumulativeFuelUsed, ...(absent !== undefined ? { absent } : {}),
+    memory: memoryImage, globals: globalsImage, fuelUsed, quantumFuelUsed, cumulativeFuelUsed, ...(absent !== undefined ? { absent, loaded: loadedPages() } : {}),
   }
   if (stopped === undefined) return { status: 'returned', value, ...observations, ...(signal === undefined ? {} : { signal }) }
   const row: readonly CborValue[] = [
@@ -1545,24 +1565,11 @@ export async function runContinuationParts(
   ]
   const canPark = slot !== undefined && signal === undefined
   let parked = false
-  const parkWarmInstance = canPark ? (nextCheckpointKey: string, snapshotMemory?: Uint8Array): void => {
+  const parkWarmInstance = canPark ? (nextCheckpointKey: string, snapshotMemory?: Uint8Array, state?: unknown): void => {
     if (parked) return
     parked = true
     const nextImageBytes = memory.buffer.byteLength
-    const nextImagePages = Math.ceil(nextImageBytes / WASM_CONTINUATION_RESIDENT_PAGE)
-    const nextResident = new Uint8Array(nextImagePages)
-    if (isUnguarded || activeLazy === undefined) {
-      nextResident.fill(1)
-    } else if (warmResident !== undefined) {
-      nextResident.set(warmResident.subarray(0, Math.min(warmResident.length, nextImagePages)))
-      if (nextImagePages > warmResident.length) nextResident.fill(1, warmResident.length)
-    } else {
-      for (let p = 0; p < Math.min(absentPages.length, nextImagePages); p++) {
-        if (absentPages[p] === 0) nextResident[p] = 1
-      }
-      if (nextImagePages > absentPages.length) nextResident.fill(1, absentPages.length)
-    }
-    const validSnapshot = snapshotMemory !== undefined && snapshotMemory.byteLength === nextImageBytes
+    const validSnapshot = snapshotMemory !== undefined && (state !== undefined || snapshotMemory.byteLength === nextImageBytes)
       ? snapshotMemory : undefined
     parkWarmInstanceEntry({
       key: `${commitment}:${nextCheckpointKey}`,
@@ -1575,8 +1582,9 @@ export async function runContinuationParts(
       instance,
       modules,
       memory,
-      residentPages: nextResident,
+      residentPages: loadedPages(),
       ...(validSnapshot !== undefined ? { snapshotMemory: validSnapshot } : {}),
+      ...(state !== undefined ? { state } : {}),
       unguarded: isUnguarded,
       imageBytes: nextImageBytes,
       accountingBytes: nextImageBytes + (validSnapshot?.byteLength ?? 0),

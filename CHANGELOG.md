@@ -157,6 +157,10 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 - **A small step of a resident program takes a quarter of the time.** Each step copied the whole program and compared it with the copy, 40 MB for CPython: `x = 1` typed into it took 24 ms in Node, of which it ran for half a millisecond, and takes 6 ms now.
 - **Programs stay ready for longer.** Between two steps a program is kept as long as the page is seen and for 15 minutes, before for 90 seconds, or 30 when another worker than the first had run it. What is kept follows the device's memory (`keptProgramBytes`: 160 MB to 1 GB for all workers together, before two programs in each). The next step goes to the worker that keeps the program. A hidden page lets go of them after 30 seconds, on a phone at once.
+- **A small step of a resident program is noted instead of saved.** Its checkpoint names the last one that has the memory and what each
+  step since was given. The device that keeps the program goes on in it; another makes those steps again and checks that they
+  end there. A step's output may therefore have no `memoryRoot`. `quantum.save: true` makes a step save (docs/WASI_PROCESSES.md,
+  "What a step saves").
 - **A program that forks needs no build of its own.** `compileWasmFork` is gone. In a run with `processes: 'posix-processes-v1'` any program that imports `wasi_ext.fork` stops at the call and goes on from its frames, once in its own instance and once in the copy. The first argument of `fork` is no longer used, and the frames may be as many as calls may nest. The form such a program runs in is kept like other builds: `lowering: 'fork'` of `wasiProcV3Build` and `wasiProcV3BuildKey`.
 - **Functions with up to 16,000 locals nest as deep as any other** in a program that can be stopped. Those of more than 8,000 went only as deep as in a one-shot run.
 - **A page's worker starts without the code for links between devices.** It is a file of its own, asked for as the session opens, and nothing waits for it. Until it is there `app.peers.list()` is empty, and `connect`, `attach` and `settled` wait for it.

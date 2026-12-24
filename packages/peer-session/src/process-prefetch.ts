@@ -1,5 +1,5 @@
 /** Fetching ahead what a process of `wasi-proc-v3` needs for its first step (docs/LAZY_MEMORY.md#idle-prefetch). Loaded with the first process. */
-import { continuationProgramRest, prefetchVfsDrive, readWasiProcV3Descriptor, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream, wasiProcV3Packages } from '@chronolog/materializer/derivation-table'
+import { continuationProgramRest, prefetchVfsDrive, readWasiProcV3Descriptor, replayBase, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream, wasiProcV3Packages } from '@chronolog/materializer/derivation-table'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { IdleFetch } from './idle-prefetch.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -98,6 +98,12 @@ export class ProcessPrefetch {
         if (ckptNode === null) {
           await fetch([ckptHash], { links: false })
           ckptNode = await cas.get(ckptHash, 'public')
+        }
+        // One that saved no memory: what is read is in the saved one it names
+        const saved = ckptNode === null ? undefined : replayBase(ckptNode)
+        if (saved !== undefined) {
+          if (await cas.get(saved, 'public') === null) await fetch([saved], { links: false })
+          ckptNode = await cas.get(saved, 'public')
         }
         if (ckptNode === null || ckptNode.bytes.byteLength > 256 * 1024) return
         let parsed: {

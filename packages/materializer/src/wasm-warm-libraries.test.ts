@@ -60,7 +60,9 @@ for (const partition of ['public', 'private'] as const) {
 
       reset()
       const cold = await all(clearWarmContinuationInstances)
-      expect(counted()).toEqual({ hits: 0, misses: INPUTS.length })
+      // A step that goes on from noted ones makes them again: the first of those starts from the store, the others go on in its instance
+      expect(counted().misses).toBe(INPUTS.length)
+      expect(counted().hits).toBe(perfCounters()['wasi-proc-v3.step-repeated'] ?? 0)
       expect(cold).toEqual(warm)
 
       // Lost once in between: loaded from the store, then kept again

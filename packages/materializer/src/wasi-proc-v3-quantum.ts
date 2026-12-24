@@ -53,6 +53,7 @@ import {
   installCompiledWasmContinuation, isContinuationAdmitted,
   markPrecompiledContinuationProgram,
   peekWarmContinuationSnapshot,
+  peekWarmContinuationState,
   precompileSideModule,
   precompileWasmContinuation,
   residentBytes,
@@ -74,6 +75,9 @@ import {
   type WasmContinuationTransform,
 } from './wasm-continuation-prototype.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
+import {
+  encodeReplayCheckpoint, readReplayCheckpoint, REPLAY_MAX_FUEL, REPLAY_MAX_STEPS, type ReplayCheckpoint, type ReplayStep,
+} from './wasm-replay-checkpoint.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, MAX_CACHED_LIBRARIES, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
 import {
   compileWasmContinuation, compileWasmContinuationSide, sideCompileOptions, type WasmContinuationCompileOptions,
@@ -356,7 +360,8 @@ export interface WasiProcV3QuantumOutput {
   readonly frame?: JsonValue | null
   readonly commands?: readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
   readonly checkpointRoot?: string
-  readonly memoryRoot: string
+  /** Its memory, where the step saved it: one that `checkpointRoot` only names with what it was given has none. */
+  readonly memoryRoot?: string
   readonly stepIndex: number
   readonly cumulativeFuelUsed: string
   readonly quantumFuelUsed: number
@@ -3776,7 +3781,28 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
   /** Fetch from the log what this device lacks for the step, which waits for it. */
   readonly fetchMissing?: FetchMissing
+  /** What a repeated step is given beside its quantum (`ReplayStep`). */
+  readonly given: Pick<ReplayStep, 'descriptor' | 'rest'>
+  /** Make a step again from `checkpointRoot`, as an executor of its own (`expect`: the checkpoint it gave). */
+  readonly repeat: (step: ReplayStep, checkpointRoot: string, expect: string) => Promise<Pick<QuantumResult, 'output' | 'workingSet'>>
+  /** This step is one made again: it saves its memory, and is refused unless it would give this checkpoint. */
+  readonly expect?: string
 }
+
+/** What a kept instance has instead of a saved checkpoint: the checkpoint as it would be, with the frames beside it. */
+interface UnsavedState {
+  /** A `StoredMerkleCheckpoint`, its `memoryRoot` the image that pages the program has not touched since are read from. */
+  readonly header: string
+  readonly links: readonly string[]
+  readonly frames: Uint8Array
+  /** By page: 1 where the memory may differ from the saved one; without it any page may. */
+  readonly touched?: Uint8Array
+}
+
+/** The state a checkpoint that saved no memory stands for, once made again: where it is saved, and the pages that may have changed since the saved one. */
+interface RepeatedState { readonly root: string; readonly touched: ReadonlySet<number> }
+const repeatedStates = new WeakMap<ContentAddressedStore, Map<string, RepeatedState>>()
+const REPEATED_REMEMBERED = 64
 
 /**
  * The 4 KiB pages of its memory a resident program's quantum touched (filled or written), between
@@ -3836,6 +3862,8 @@ interface QuantumAttempts {
   lazyRestarts: number
   readonly sides: StepSideBuilds
   readonly loadMissing: (error: unknown) => Promise<void> | null
+  /** Where the state `ref` stands for is saved, after making its steps again; null where they do not end there. */
+  readonly repeated: (ref: string, checkpoint: ReplayCheckpoint) => Promise<RepeatedState | null>
 }
 
 export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
@@ -3881,6 +3909,23 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         stoppedFor.push(error)
       })
     },
+    repeated: async (ref, { base, steps }) => {
+      let kept = repeatedStates.get(cas)
+      if (kept === undefined) repeatedStates.set(cas, kept = new Map<string, RepeatedState>())
+      const key = `${partition}:${ref}`, known = kept.get(key)
+      if (known !== undefined && await cas.get(parseCasRef(known.root), readPart) !== null) return known
+      // The step before it is where this one begins: kept from an earlier time, or made again likewise
+      const before = steps.slice(0, -1)
+      const from = before.length === 0 ? base : casRef(await cas.put(encodeReplayCheckpoint({ base, steps: before })!, [parseCasRef(base)], partition))
+      perfCount('wasi-proc-v3.step-repeated')
+      const { output, workingSet } = await options.repeat(steps.at(-1)!, from, ref)
+      const out = output as unknown as Partial<WasiProcV3QuantumOutput>
+      if (out.status !== 'suspended' || typeof out.checkpointRoot !== 'string') return null
+      const state = { root: out.checkpointRoot, touched: new Set([...(kept.get(`${partition}:${from}`)?.touched ?? []), ...(workingSet?.pages ?? [])]) }
+      kept.set(key, state)
+      if (kept.size > REPEATED_REMEMBERED) kept.delete(kept.keys().next().value!)
+      return state
+    },
   }
   try {
     const before = stepStops.get(stopsKey) ?? []
@@ -3892,7 +3937,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     }
     // What a step stops for says what this device holds. Content it lacked is progress each time; a
     // compile or a page may be missing again. Its queries are counted by the step.
-    let lost = { hash: '', times: 0 }
+    let lost = { hash: '', times: 0 }, madeAgain = false
     await attempts.sides.prepare()
     for (let stops = 0; stops < 256;) {
       try {
@@ -3909,7 +3954,17 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         }
         if (!(error instanceof MissingDependencyError)) throw error
         lost = { hash: error.hash, times: error.hash === lost.hash ? lost.times + 1 : 1 }
-        if (lost.times > 8 || !await load(error)) throw error
+        const repeated = madeAgain ? undefined : repeatedStates.get(cas), at = `${partition}:${String(options.quantum.checkpointRoot)}`
+        let found = false
+        try { found = lost.times <= 8 && await load(error) } catch (cause) { if (repeated?.has(at) !== true) throw cause }
+        if (!found) {
+          // Only this device has the state it made again, and nothing names it, so its store may have let go of parts: make it again, once
+          if (repeated?.has(at) !== true) throw error
+          repeated.clear()
+          madeAgain = true
+          perfCount('wasi-proc-v3.repeated-state-lost')
+          continue
+        }
         perfCount('wasi-proc-v3.fault-restart')
         stoppedFor.push(error)
       }
@@ -4035,6 +4090,13 @@ async function runQuantum(
   const untouched: { pages?: Uint8Array | undefined } = {}
   const storedLibraries = new Map<string, WasmContinuationProgram>()
   let prevMemoryRoot: string | null = null
+  /** The last checkpoint that saved the memory: the one it goes on from, or the one that names. */
+  let saved: { readonly ref: string; readonly memoryRoot: string; readonly memoryBytes: number; readonly links: ReadonlySet<string>; readonly tmpRoot?: string } | undefined
+  /** The steps since then. */
+  let since: readonly ReplayStep[] = []
+  /** Pages that may have changed since then, before this step; undefined: any. */
+  let touchedBefore: Uint8Array | undefined
+  let resumedBytes = 0
   let prevMemory: PreviousMemory | null = null
   let lazyMemory: ReturnType<typeof lazyMerkleMemory> | undefined
   const resident = program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM
@@ -4044,32 +4106,72 @@ async function runQuantum(
   let prevTmp: ProcTmp | undefined
 
   let warmSnapshot: Uint8Array | undefined
+  let prevLink: Uint8Array | undefined
+  /** After steps that saved no memory: the image the last one that did left. */
+  let againstSaved: PreviousMemory | undefined
+  /** What `warmSnapshot` is an image of. */
+  let snapshotOf: 'resumed' | 'saved' | 'none' = 'resumed'
   const prevCheckpointKey = typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot)
     ? quantum.checkpointRoot
     : undefined
   let scopedPrevCheckpointKey: string | undefined
   if (prevCheckpointKey !== undefined) {
     const ckptHash = parseCasRef(prevCheckpointKey)
-    const ckptNode = await cas.get(ckptHash, readPart)
+    let ckptNode: { readonly bytes: Uint8Array; readonly links: readonly string[] } | null = await cas.get(ckptHash, readPart)
     if (ckptNode === null) throw new MissingDependencyError(ckptHash, 'cas')
+    const replay = readReplayCheckpoint(ckptNode)
+    if (replay === undefined) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+    let unsaved: UnsavedState | undefined, savedImage: Uint8Array | undefined, repeated: RepeatedState | undefined, standsAt = prevCheckpointKey
+    if (replay !== null) {
+      const baseHash = parseCasRef(replay.base), base = await cas.get(baseHash, readPart)
+      if (base === null) throw new MissingDependencyError(baseHash, 'cas')
+      const header = JSON.parse(decodeUtf8(base.bytes)) as Partial<StoredMerkleCheckpoint>
+      if (header.format !== WASM_MERKLE_CHECKPOINT_FORMAT || typeof header.memoryRoot !== 'string' || !CAS_REF_RE.test(header.memoryRoot) ||
+          typeof header.commitment !== 'string' || !Number.isSafeInteger(header.memoryBytes)) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+      saved = { ref: replay.base, memoryRoot: header.memoryRoot, memoryBytes: header.memoryBytes as number, links: new Set(base.links), ...(header.tmpRoot === undefined ? {} : { tmpRoot: header.tmpRoot }) }
+      since = replay.steps
+      const kept = resident && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS
+        ? peekWarmContinuationState(header.commitment, `${partition}:${prevCheckpointKey}`) : undefined
+      unsaved = kept?.state as UnsavedState | undefined
+      if (unsaved !== undefined) {
+        ckptNode = { bytes: utf8(unsaved.header), links: unsaved.links }
+        savedImage = kept?.snapshot
+        touchedBefore = unsaved.touched
+      } else {
+        const state = await attempts.repeated(prevCheckpointKey, replay)
+        if (state === null) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+        repeated = state
+        standsAt = state.root
+        ckptNode = await cas.get(parseCasRef(state.root), readPart)
+        if (ckptNode === null) throw new MissingDependencyError(parseCasRef(state.root), 'cas')
+      }
+    }
+    const ckptLinks = ckptNode.links
     const ckpt = JSON.parse(decodeUtf8(ckptNode.bytes)) as Partial<StoredMerkleCheckpoint>
     if (ckpt.format !== WASM_MERKLE_CHECKPOINT_FORMAT || typeof ckpt.memoryRoot !== 'string' || !CAS_REF_RE.test(ckpt.memoryRoot) || typeof ckpt.stackRoot !== 'string' || !CAS_REF_RE.test(ckpt.stackRoot) || !Number.isSafeInteger(ckpt.memoryBytes)) {
       return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     }
     // What it names comes with it, or it cannot be read on every device
-    if ([ckpt.memoryRoot, ckpt.stackRoot, ckpt.tmpRoot, ckpt.linkRoot].some(root => typeof root === 'string' && !ckptNode.links.includes(root.slice('cas:sha256-'.length)))) {
+    if (unsaved === undefined && [ckpt.memoryRoot, ckpt.stackRoot, ckpt.tmpRoot, ckpt.linkRoot].some(root => typeof root === 'string' && !ckptLinks.includes(root.slice('cas:sha256-'.length)))) {
       return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     }
     prevMemoryRoot = ckpt.memoryRoot
     const memoryBytes = ckpt.memoryBytes as number
-    const candidateWarmKey = `${partition}:${prevCheckpointKey}`
+    resumedBytes = memoryBytes
+    saved ??= { ref: prevCheckpointKey, memoryRoot: ckpt.memoryRoot, memoryBytes, links: new Set(ckptLinks), ...(ckpt.tmpRoot === undefined ? {} : { tmpRoot: ckpt.tmpRoot }) }
+    if (replay === null) touchedBefore = new Uint8Array(Math.ceil(memoryBytes / CHECKPOINT_PAGE_SIZE))
+    if (repeated !== undefined) {
+      touchedBefore = new Uint8Array(Math.ceil(memoryBytes / CHECKPOINT_PAGE_SIZE))
+      for (const page of repeated.touched) touchedBefore[page] = 1
+    }
+    const candidateWarmKey = `${partition}:${standsAt}`
     // Scope warm reuse by verifying this CAS actually holds the checkpoint's memoryRoot node
     // (safe across fresh reducer-worker CAS proxies and branch overlays, while never bypassing
     // missing-node checks on a cold replica that lacks the checkpoint's memory image).
     const hasMemoryRoot = (await cas.get(parseCasRef(ckpt.memoryRoot), readPart)) !== null
     if (hasMemoryRoot) {
       scopedPrevCheckpointKey = candidateWarmKey
-      warmSnapshot = typeof ckpt.commitment === 'string'
+      warmSnapshot = unsaved === undefined && typeof ckpt.commitment === 'string'
         ? peekWarmContinuationSnapshot(ckpt.commitment, candidateWarmKey, memoryBytes)
         : undefined
     }
@@ -4089,7 +4191,7 @@ async function runQuantum(
     const stackHash = parseCasRef(ckpt.stackRoot)
     let frames: Uint8Array | null
     try {
-      frames = await readBlobDag(cas, stackHash, readPart, { canonical: true, maxBytes: maxFrameBytes(program) })
+      frames = unsaved !== undefined ? unsaved.frames : await readBlobDag(cas, stackHash, readPart, { canonical: true, maxBytes: maxFrameBytes(program) })
     } catch (error) {
       if (error instanceof CasMissingNodeError) return missingInTree(stackHash)(error.hash)
       if (error instanceof Error && /^CAS_BLOB_(CANONICAL_INVALID|READ_LIMIT_EXCEEDED)$/u.test(error.message)) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
@@ -4106,7 +4208,7 @@ async function runQuantum(
       const invalid = { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
       if (prevWasiState !== undefined || typeof ckpt.wasiStateRoot !== 'string' || !CAS_REF_RE.test(ckpt.wasiStateRoot)) return invalid
       const root = parseCasRef(ckpt.wasiStateRoot)
-      if (!ckptNode.links.includes(root)) return invalid
+      if (!ckptLinks.includes(root)) return invalid
       let bytes: Uint8Array | null
       try {
         bytes = await readBlobDag(cas, root, readPart, { canonical: true, maxBytes: HOST_STATE_LIMITS.maxBytes })
@@ -4124,7 +4226,7 @@ async function runQuantum(
         prevWasiState = state
       } catch { return invalid }
     }
-    if (prevWasiState !== undefined && !keepsItsFiles(prevWasiState, new Set(ckptNode.links))) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+    if (prevWasiState !== undefined && !keepsItsFiles(prevWasiState, new Set(ckptLinks))) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     if (ckpt.tmpRoot !== undefined) {
       const restored = typeof ckpt.tmpRoot === 'string' && CAS_REF_RE.test(ckpt.tmpRoot)
         ? await readProcTmp({ cas, partition: readPart, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }, ckpt.tmpRoot, options.descriptorMaxMemoryBytes) : null
@@ -4171,6 +4273,22 @@ async function runQuantum(
       base64ToBytes(ckpt.globalsBase64!),
       ...(link !== undefined ? [link] : []),
     ]
+    prevLink = link
+    if (replay !== null) {
+      // What the memory is saved against is the last saved image, not the one this step goes on from
+      const { memoryRoot: savedRoot, memoryBytes: savedBytes } = saved
+      const savedPages = lazyMemory !== undefined && savedRoot === ckpt.memoryRoot ? lazyMemory : lazyMerkleMemory(cas, savedRoot, savedBytes, partition, options.fetchNodes)
+      againstSaved = {
+        byteLength: savedBytes, ...(savedImage === undefined ? {} : { image: savedImage }),
+        unchanged: (offset, page) => {
+          const index = offset / CHECKPOINT_PAGE_SIZE
+          const untouchedSince = touchedBefore !== undefined && touchedBefore[index] !== 1 && (unsaved === undefined ? prevMemory!.unchanged(offset, page) : untouched.pages !== undefined && untouched.pages[index] !== 0)
+          return untouchedSince || savedPages.matches(index, page)
+        },
+      }
+      snapshotOf = unsaved === undefined ? 'none' : 'saved'
+      if (savedImage !== undefined) warmSnapshot = savedImage
+    }
   }
 
   // Build WASI + chronolog_proc host state if enabled, applying any newly delivered inbox events!
@@ -4313,12 +4431,12 @@ async function runQuantum(
     if (err instanceof QuantumPipeRewind) {
       const used = err.used < 0n ? 0n : err.used
       // Its memory and step are the ones it began from (none before its first step).
-      const output: Omit<WasiProcV3QuantumOutput, 'memoryRoot'> & { readonly memoryRoot?: string } = {
+      const output: WasiProcV3QuantumOutput = {
         status: 'suspended',
         waitReason: 'pipe',
         rewound: true,
         ...(typeof quantum.checkpointRoot === 'string' ? { checkpointRoot: quantum.checkpointRoot } : {}),
-        ...(prevMemoryRoot !== null ? { memoryRoot: prevMemoryRoot } : {}),
+        ...(prevMemoryRoot !== null && since.length === 0 ? { memoryRoot: prevMemoryRoot } : {}),
         stepIndex: prevStepIndex,
         waitTimeoutMs: null,
         cumulativeFuelUsed: (prevFuelUsed + used).toString(),
@@ -4351,51 +4469,59 @@ async function runQuantum(
       prevMemory = { byteLength: lazy.byteLength, unchanged: (offset, page) => lazy.matches(offset / CHECKPOINT_PAGE_SIZE, page) }
     }
   }
-  const { rootRef: memoryRoot, dirty } = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemory, res.memory, partition)
-  let nextSnapshot: Uint8Array | undefined
-  if (res.status === 'suspended' && res.parkWarmInstance !== undefined && (!resident || options.memory === 'eager' || preferUnguardedWarm)) {
-    if (warmSnapshot !== undefined && warmSnapshot.byteLength === res.memory.byteLength) {
-      for (const page of dirty) {
-        const off = page * CHECKPOINT_PAGE_SIZE
-        const end = Math.min(off + CHECKPOINT_PAGE_SIZE, res.memory.byteLength)
-        warmSnapshot.set(res.memory.subarray(off, end), off)
-      }
-      nextSnapshot = warmSnapshot
-    } else if (warmSnapshot !== undefined && res.memory.byteLength > warmSnapshot.byteLength) {
-      nextSnapshot = new Uint8Array(res.memory.byteLength)
-      nextSnapshot.set(warmSnapshot, 0)
-      for (const page of dirty) {
-        const off = page * CHECKPOINT_PAGE_SIZE
-        const end = Math.min(off + CHECKPOINT_PAGE_SIZE, res.memory.byteLength)
-        nextSnapshot.set(res.memory.subarray(off, end), off)
-      }
-    } else if (res.memory.byteLength > 0) {
-      nextSnapshot = res.memory.slice()
+  const image = snapshotOf === 'none' ? undefined : warmSnapshot
+  const keepsSnapshot = res.status === 'suspended' && res.parkWarmInstance !== undefined && (!resident || options.memory === 'eager' || preferUnguardedWarm)
+  /** Store what changed of the memory since it was last saved. */
+  const save = async (): Promise<{ readonly memoryRoot: string; readonly dirtyPages: number; readonly snapshot?: Uint8Array }> => {
+    // A page that a noted step changed may be neither in the saved image nor, before the program touches it, in the instance
+    if (againstSaved !== undefined && lazyMemory !== undefined && res.loaded !== undefined) {
+      const owed: number[] = []
+      res.loaded.forEach((loaded, page) => { if (loaded === 0 && (touchedBefore === undefined || touchedBefore[page] === 1)) owed.push(page) })
+      if (owed.length > 0) await lazyMemory.fetch(owed)
+      for (const page of owed) res.memory.set(lazyMemory.page(page), page * CHECKPOINT_PAGE_SIZE)
     }
-  } else if (!resident && res.memory.byteLength > 0) {
-    keepCachedMemoryImage(cas, `${partition}:${parseCasRef(memoryRoot)}:${res.memory.byteLength}`, res.memory.slice())
+    const { rootRef: memoryRoot, dirty } = await writeDirtyMerkleMemory(cas, saved?.memoryRoot ?? null, againstSaved ?? prevMemory, res.memory, partition)
+    let snapshot: Uint8Array | undefined
+    if (keepsSnapshot) {
+      if (image !== undefined && image.byteLength <= res.memory.byteLength) {
+        snapshot = image
+        if (image.byteLength < res.memory.byteLength) {
+          snapshot = new Uint8Array(res.memory.byteLength)
+          snapshot.set(image, 0)
+        }
+        for (const page of dirty) {
+          const off = page * CHECKPOINT_PAGE_SIZE
+          const end = Math.min(off + CHECKPOINT_PAGE_SIZE, res.memory.byteLength)
+          snapshot.set(res.memory.subarray(off, end), off)
+        }
+      } else if (res.memory.byteLength > 0) {
+        snapshot = res.memory.slice()
+      }
+    } else if (!resident && res.memory.byteLength > 0) {
+      keepCachedMemoryImage(cas, `${partition}:${parseCasRef(memoryRoot)}:${res.memory.byteLength}`, res.memory.slice())
+    }
+    // What a resident program touched, for prefetching a later resume: pages filled, then pages written
+    if (resident) {
+      const pages = new Set<number>()
+      lazyAbsent?.forEach((flag, page) => { if (flag === 0) pages.add(page) })
+      for (const page of dirty) pages.add(page)
+      workingSet = { from: saved === undefined ? null : parseCasRef(saved.memoryRoot), to: [parseCasRef(memoryRoot)], pages: [...pages] }
+    }
+    return { memoryRoot, dirtyPages: dirty.length, ...(snapshot === undefined ? {} : { snapshot }) }
   }
-  const dirtyPages = dirty.length
-  await attempts.sides.keep()
-  // What a resident program touched, for prefetching a later resume: pages filled, then pages written
   let workingSet: QuantumWorkingSet | undefined
-  if (resident) {
-    const pages = new Set<number>()
-    lazyAbsent?.forEach((flag, page) => { if (flag === 0) pages.add(page) })
-    for (const page of dirty) pages.add(page)
-    workingSet = { from: prevMemoryRoot === null ? null : parseCasRef(prevMemoryRoot), to: [parseCasRef(memoryRoot)], pages: [...pages] }
-  }
-  const usage: UsageVector = {
+  await attempts.sides.keep()
+  const usageOf = (dirtyPages: number): UsageVector => ({
     wasmOps: res.quantumFuelUsed,
     jsTicks: 0,
     sqlSteps: 0,
     // The whole image, as for an eager resume: never what this device happened to fetch
-    pageReads: prevMemory !== null ? Math.ceil(prevMemory.byteLength / CHECKPOINT_PAGE_SIZE) : 0,
+    pageReads: Math.ceil(resumedBytes / CHECKPOINT_PAGE_SIZE),
     pageWrites: dirtyPages,
     casBytes: dirtyPages * CHECKPOINT_PAGE_SIZE,
     bytesHashed: 0,
     sigVerifies: 0,
-  }
+  })
 
   // The pipes leave the process before its checkpoint: their bytes are the process tree's.
   const pipes: WasiProcV3QuantumPipe[] = []
@@ -4406,7 +4532,6 @@ async function runQuantum(
     const maxBytes = program.maxMemoryBytes + maxFrameBytes(program) + 65_536 + (1 << 22)
     const decoded = res.row
     canonicalInvariant(canonicalCborSize(decoded) <= maxBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR input exceeds byte limit')
-    const { hash: stackHash } = await putBlobDag(cas, decoded[10] as Uint8Array, partition)
     // The loaded set and the side module programs it runs, which the checkpoint links.
     let linkHash: string | undefined
     if (decoded[12] instanceof Uint8Array) {
@@ -4415,7 +4540,8 @@ async function runQuantum(
     }
     const tmpRoot = wasiHost !== null ? await writeProcTmp(cas, wasiHost.tmp(), partition) : undefined
     if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
-    const stored: StoredMerkleCheckpoint = {
+    const wasiState = wasiHost?.snapshotState(), kept = wasiHost?.stateContent()
+    const stored = (memoryRoot: string, stackRoot: string): StoredMerkleCheckpoint => ({
       format: WASM_MERKLE_CHECKPOINT_FORMAT,
       commitment: decoded[1] as string,
       entry: decoded[2] as string,
@@ -4427,30 +4553,67 @@ async function runQuantum(
       cumulativeFuelUsed: (decoded[8] as bigint).toString(),
       memoryRoot,
       memoryBytes: res.memory.byteLength,
-      stackRoot: casRef(stackHash),
+      stackRoot,
       globalsBase64: bytesToBase64(decoded[11] as Uint8Array),
       ...(linkHash !== undefined ? { linkRoot: casRef(linkHash) } : {}),
       ...(tmpRoot !== undefined ? { tmpRoot } : {}),
-      ...(wasiHost !== null ? { wasiState: wasiHost.snapshotState() } : {}),
-    }
-    const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : [])]
-    const kept = wasiHost?.stateContent()
-    for (const blob of kept?.blobs ?? []) await putStagedContent(cas, blob, partition)
-    pushAll(links, kept?.links ?? [])
-    let encoded = utf8(canonicalJson(stored as unknown as JsonValue, {
+      ...(wasiState !== undefined ? { wasiState } : {}),
+    })
+    const headerText = (header: StoredMerkleCheckpoint): string => canonicalJson(header as unknown as JsonValue, {
       maxBytes: HOST_STATE_LIMITS.maxBytes + 65_536, maxNodes: HOST_STATE_LIMITS.maxNodes + 64, maxDepth: 32,
-    }))
-    if (encoded.byteLength > 65_536) {
-      if (!stored.wasiState) throw new Error('WASI_CHECKPOINT_HEADER_TOO_LARGE')
-      const { wasiState, ...header } = stored
-      const bytes = utf8(canonicalJson(wasiState as unknown as JsonValue, HOST_STATE_LIMITS))
-      const { hash } = await putBlobDag(cas, bytes, partition)
-      links.push(hash)
-      encoded = utf8(canonicalJson({ ...header, wasiStateRoot: casRef(hash) }))
-    }
-    const ckptHash = await cas.put(encoded, links, partition)
+    })
     const staged = wasiHost?.stagedCommands([])
     const commands = staged?.commands ?? []
+
+    // A small step that read nothing and wrote nothing outside itself is noted instead of saved. What decides is
+    // the step alone, never what this device holds: every device gives the same checkpoint.
+    const nothingRead = Object.keys(reads.entries).length === 0 && Object.keys(reads.dirs).length === 0 && reads.log.length === 0
+    let note: Uint8Array | undefined
+    if (saved !== undefined && resident && wasiHost !== null && nothingRead && commands.length === 0 && Object.keys(wasiHost.writes).length === 0 &&
+        quantum.save !== true && quantum.pipes === undefined && quantum.forks === undefined && pipes.length === 0 && wasiHost.request() === null &&
+        equalBytes(decoded[12] instanceof Uint8Array ? decoded[12] : new Uint8Array(0), prevLink ?? new Uint8Array(0)) && tmpRoot === saved.tmpRoot &&
+        kept!.blobs.length === 0 && [...kept!.links].every(link => saved.links.has(link)) &&
+        since.length < REPLAY_MAX_STEPS && since.reduce((sum, step) => sum + step.used, res.quantumFuelUsed) <= REPLAY_MAX_FUEL) {
+      const { checkpointRoot: _, ...given } = quantum
+      note = encodeReplayCheckpoint({ base: saved.ref, steps: [...since, { ...options.given, quantum: given as Record<string, JsonValue>, used: res.quantumFuelUsed }] })
+    }
+    let checkpointRoot: string, memoryRoot: string | undefined, dirtyPages = 0, snapshot: Uint8Array | undefined, state: UnsavedState | undefined
+    const noteHash = note === undefined ? undefined : await cas.put(note, [parseCasRef(saved!.ref)], partition)
+    if (options.expect !== undefined && (noteHash === undefined || casRef(noteHash) !== options.expect)) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
+    if (noteHash !== undefined && options.expect === undefined) {
+      checkpointRoot = casRef(noteHash)
+      snapshot = image
+      let touched: Uint8Array | undefined
+      if (lazyAbsent !== undefined && touchedBefore !== undefined) {
+        touched = new Uint8Array(Math.ceil(res.memory.byteLength / CHECKPOINT_PAGE_SIZE)).fill(1, lazyAbsent.length)
+        touched.set(touchedBefore)
+        lazyAbsent.forEach((flag, page) => { if (flag === 0) touched![page] = 1 })
+      }
+      state = {
+        header: headerText(stored(prevMemoryRoot!, saved!.memoryRoot)), links: [...new Set([...saved!.links, ...kept!.links])],
+        frames: decoded[10] as Uint8Array, ...(touched === undefined ? {} : { touched }),
+      }
+      const pages = lazyAbsent === undefined ? [] : [...lazyAbsent.keys()].filter(page => lazyAbsent[page] === 0)
+      if (pages.length > 0) workingSet = { from: parseCasRef(saved!.memoryRoot), to: [parseCasRef(saved!.memoryRoot)], pages }
+      perfCount('wasi-proc-v3.step-noted')
+    } else {
+      ({ memoryRoot, dirtyPages, snapshot } = await save())
+      const { hash: stackHash } = await putBlobDag(cas, decoded[10] as Uint8Array, partition)
+      const header = stored(memoryRoot, casRef(stackHash))
+      const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : [])]
+      for (const blob of kept?.blobs ?? []) await putStagedContent(cas, blob, partition)
+      pushAll(links, kept?.links ?? [])
+      let encoded = utf8(headerText(header))
+      if (encoded.byteLength > 65_536) {
+        if (!header.wasiState) throw new Error('WASI_CHECKPOINT_HEADER_TOO_LARGE')
+        const { wasiState: large, ...rest } = header
+        const bytes = utf8(canonicalJson(large as unknown as JsonValue, HOST_STATE_LIMITS))
+        const { hash } = await putBlobDag(cas, bytes, partition)
+        links.push(hash)
+        encoded = utf8(canonicalJson({ ...rest, wasiStateRoot: casRef(hash) }))
+      }
+      checkpointRoot = casRef(await cas.put(encoded, links, partition))
+    }
     const output: WasiProcV3QuantumOutput = {
       status: 'suspended',
       ...(commands.length > 0 ? { commands } : {}),
@@ -4461,8 +4624,8 @@ async function runQuantum(
       ...(wasiHost?.waitPid() !== undefined ? { waitPid: wasiHost.waitPid()! } : {}),
       ...processOutput(wasiHost, pipes, quantum.procIds !== undefined),
       waitTimeoutMs: wasiHost !== null ? wasiHost.waitTimeoutMs() : null,
-      checkpointRoot: casRef(ckptHash),
-      memoryRoot,
+      checkpointRoot,
+      ...(memoryRoot === undefined ? {} : { memoryRoot }),
       stepIndex: Number(decoded[7]),
       cumulativeFuelUsed: res.cumulativeFuelUsed.toString(),
       quantumFuelUsed: res.quantumFuelUsed,
@@ -4472,10 +4635,11 @@ async function runQuantum(
         remainingInbox: wasiHost.remainingInbox(),
         ...(wasiHost.ttyMode() !== undefined ? { tty: wasiHost.ttyMode()! } : {}),
       } : {}),
-      usage,
+      usage: usageOf(dirtyPages),
     }
     options.onQuantumObservations?.(observed)
-    res.parkWarmInstance?.(`${partition}:${casRef(ckptHash)}`, nextSnapshot)
+    // Without pages to fill and compare one by one, nothing is kept that stands for memory nobody saved
+    if (state === undefined || (options.memory !== 'eager' && lazyMemory !== undefined)) res.parkWarmInstance?.(`${partition}:${checkpointRoot}`, snapshot, state)
     return {
       output: await fitStepOutput(cas, partition, output, staged, wasiHost?.streams),
       reads,
@@ -4484,6 +4648,7 @@ async function runQuantum(
     }
   }
 
+  const { memoryRoot, dirtyPages } = await save()
   wasiHost?.flushOpenFiles()
   const source: StagedContent[] = []
   wasiHost?.flushChronologWrites(source)
@@ -4508,7 +4673,7 @@ async function runQuantum(
       remainingInbox: wasiHost.remainingInbox(),
       ...(wasiHost.ttyMode() !== undefined ? { tty: wasiHost.ttyMode()! } : {}),
     } : {}),
-    usage,
+    usage: usageOf(dirtyPages),
   }
   options.onQuantumObservations?.(observed)
   return {

@@ -1049,6 +1049,28 @@ instance if that worker is free, and to any other if not. All workers of a page 
 say, 160 MB on a phone. What ran longest ago goes first. An instance nobody uses goes after 15 minutes, after 30
 seconds while the page is hidden, and on a phone as soon as it is hidden.
 
+### What a step saves
+
+Saving a step's memory costs more than most steps: each page it changed is compared, compressed and hashed. So a small step
+is noted. Its checkpoint (`chronolog-wasm-replay-checkpoint/v1`,
+[`wasm-replay-checkpoint.ts`](../packages/materializer/src/wasm-replay-checkpoint.ts)) names the last checkpoint that has the
+memory, and what each step since then was given. The output then has a `checkpointRoot` and no `memoryRoot`, and its usage counts no written pages.
+
+- **On the device that keeps the instance** the next step goes on in it.
+- **On any other** the noted steps are made again from the saved checkpoint, and the last has to give the very checkpoint it is made for.
+  If it does not, the checkpoint is refused (`wasi:invalid_checkpoint`). What came out is remembered, so a device repeats a step once.
+
+A step is noted only if all of this holds. It depends on the step alone, never on what a device has, so each device gives the
+same checkpoint:
+
+- it goes on from a checkpoint, and the program loads its pages one by one (`residency`);
+- it read nothing of the drive, the log or the accounts' content, gave no commands and wrote no topic;
+- it has no pipe to another process and is no fork of one, and starts no process;
+- its `/tmp`, its libraries and the contents of its open files are those of the saved checkpoint;
+- the steps since the saved one, with it, are at most 32 and used at most 500,000,000 fuel, and the note is at most 32 KiB.
+
+Any other step saves. `quantum.save: true` asks for it, for a checkpoint that others are to start from, such as a template.
+
 ### Child processes
 
 A job compiled with `polls: 'io+fuel'` runs a package command it spawns (`posix_spawn` of

@@ -43,6 +43,7 @@ import {
 } from './wasi-held.js'
 import { ChildWaitsError, posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
+import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { answering, GuestCallError, guestFuelLimit, GuestMemory, guestJson, guestObject, guestString, guestText, leastFuel, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
@@ -2127,6 +2128,8 @@ export interface ExecuteWasiProcV3Options {
    * or `eager`): the host's choice, with the same outputs, reads and fuel (docs/LAZY_MEMORY.md).
    */
   readonly memory?: 'lazy' | 'eager'
+  /** The step is one made again from what a checkpoint noted: it is refused unless it gives this checkpoint. */
+  readonly expect?: string
   /** Fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
   /** Fetch from the log what this device lacks for the run, which waits for it. */
@@ -3649,6 +3652,10 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, memory, builds) } : {}),
       }
     }
+    // What a checkpoint that saved no memory needs to make this step again, wherever its process goes on
+    const { image: _image, packages: _packages, ...pinned } = descriptor
+    const { quantum: _quantum, packages: _inputs, ...rest } = inputs
+    const given: Pick<ReplayStep, 'descriptor' | 'rest'> = { descriptor: { ...pinned, packages: effectivePackages }, rest: { ...rest, context } }
     // A continuation program's exceptions were lowered when it was compiled.
     const qRes = await executeWasiProcV3Quantum({
       ...(options.onQuantumObservations === undefined ? {} : { onQuantumObservations: options.onQuantumObservations }),
@@ -3671,6 +3678,17 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       ...(queryTopic !== undefined ? { queryTopic } : {}),
       ...(typeof inputs.timeMs === 'number' ? { timeMs: inputs.timeMs } : {}),
       ...(typeof inputs.intentId === 'string' ? { intentId: inputs.intentId } : {}),
+      given,
+      ...(options.expect !== undefined ? { expect: options.expect } : {}),
+      repeat: async (step, checkpointRoot, expect) => {
+        const { context = null, ...inputs } = step.rest
+        const { drvHash: _drvHash, onQuantumObservations: _observations, ...how } = options
+        const { output, workingSet } = await runWasiProcV3({
+          ...how, descriptor: step.descriptor as unknown as WasiProcV3Descriptor, context, expect,
+          inputs: { ...inputs, quantum: { ...step.quantum, checkpointRoot } },
+        }, builds, undefined)
+        return { output, ...(workingSet === undefined ? {} : { workingSet }) }
+      },
       ...(options.memory !== undefined ? { memory: options.memory } : {}),
       ...(options.fetchNodes !== undefined ? { fetchNodes: options.fetchNodes } : {}),
       ...(options.fetchMissing !== undefined ? { fetchMissing: options.fetchMissing } : {}),

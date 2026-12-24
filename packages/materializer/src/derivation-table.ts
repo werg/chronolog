@@ -27,6 +27,8 @@ export type { MissingContent } from './derivation-job.js'
 export { clearWarmContinuationInstances, continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
+import { replayBase } from './wasm-replay-checkpoint.js'
+export { replayBase }
 import { continuationProgramRest, WASM_MERKLE_CHECKPOINT_FORMAT, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -1078,6 +1080,15 @@ export class DerivationTable implements DeriveHost {
         await fetch([ckptHash], { links: false })
         ckptNode = await cas.get(ckptHash, partition)
       }
+      // One that saved no memory: what is read is in the saved one it names
+      const saved = ckptNode === null ? undefined : replayBase(ckptNode)
+      if (saved !== undefined) {
+        ckptNode = await cas.get(saved, partition)
+        if (ckptNode === null) {
+          await fetch([saved], { links: false })
+          ckptNode = await cas.get(saved, partition)
+        }
+      }
       if (ckptNode === null || ckptNode.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return
       let parsed: {
         readonly format?: unknown
@@ -1575,11 +1586,15 @@ export class DerivationTable implements DeriveHost {
     if (hash === undefined) return []
     const partition = this.partition
     const readPart = this.#readPartition
-    let node = await this.#options.cas.get(hash, readPart)
-    if (node === null && partition === 'public' && fetch !== undefined) {
-      await fetch([hash]).catch(() => {})
-      node = await this.#options.cas.get(hash, readPart)
+    const read = async (at: string) => {
+      const node = await this.#options.cas.get(at, readPart)
+      if (node !== null || partition !== 'public' || fetch === undefined) return node
+      await fetch([at]).catch(() => {})
+      return this.#options.cas.get(at, readPart)
     }
+    let node = await read(hash)
+    const saved = node === null ? undefined : replayBase(node)
+    if (saved !== undefined) node = await read(saved)
     if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return []
     try {
       const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { readonly format?: unknown; readonly memoryRoot?: unknown; readonly memoryBytes?: unknown }
