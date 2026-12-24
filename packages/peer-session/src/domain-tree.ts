@@ -240,8 +240,11 @@ export class DomainTree {
   readonly #topics: TopicStore
   /** The states it has a tree of, the one asked for last at the end: the final state and the one shown go on side by side. */
   #points: Point[]
-  /** The one opened last. It stays while the marks of a day are only in it: a late entry can bring back a state from before that day went. */
-  #opened: Point | null = null
+  /**
+   * The marks of what was opened last. Besides the last two, the newest point stays that leads back to them: the others may have dropped a day whose marks were
+   * never loaded, and a late entry can bring back a state from before that day went.
+   */
+  #opened: OnceMarks | null = null
   /** What `topicRoots` said last. */
   #topicRoots: { readonly of: DomainRows; readonly roots: SharedMap<string> } = { of: NOTHING, roots: new SharedMap() }
   /** Parts under way, by digest: two readers wait for the same ones. */
@@ -315,7 +318,8 @@ export class DomainTree {
           return [topic, all.sort((a, b) => a - b)]
         })),
       }
-      return this.#opened = this.#keep({ rows, log: log === null ? null : readLog(log), tree })
+      this.#opened = once
+      return this.#keep({ rows, log: log === null ? null : readLog(log), tree })
     })
   }
 
@@ -541,8 +545,8 @@ export class DomainTree {
 
   #keep(point: Point): Point {
     this.#points.push(point)
-    const opened = this.#opened, stays = opened !== null && !opened.rows.once.whole && this.#points.some(p => !p.rows.once.hasAll) ? opened : null
-    while (this.#points.length > (stays === null ? 2 : 3)) this.#drop(this.#points.splice(this.#points.findIndex(p => p !== stays), 1)[0]!.tree)
+    const opened = this.#opened, stays = opened === null ? undefined : this.#points.findLast(p => opened.follows(p.rows.once))
+    for (const old of this.#points.splice(0, this.#points.length - 2)) if (old === stays) this.#points.unshift(old); else this.#drop(old.tree)
     return point
   }
 
@@ -563,9 +567,7 @@ export class DomainTree {
     const list = edits(point.rows, rows, point.log, log, this.#key !== undefined)
     if (list.length === 0) {
       this.#points = this.#points.filter(p => p !== point)
-      const same = { rows, log, tree: point.tree }
-      if (point === this.#opened) this.#opened = same
-      return this.#keep(same)
+      return this.#keep({ rows, log, tree: point.tree })
     }
     const tree = this.#parts.with(point.tree, list)
     // Used last, so it goes last
