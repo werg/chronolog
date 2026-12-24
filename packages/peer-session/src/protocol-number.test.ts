@@ -139,7 +139,8 @@ it('a tab and the owner it talks to say so when they come from different builds,
   const genesis = await createLog(host, { creator: owner, domains: DOMAINS })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   cleanups.push(() => app.close(), serveLogApplication(app, answered.port1))
-  const reply = new Promise(resolve => { answered.port2.onmessage = event => { resolve(event.data) } })
+  // The owner also tells what changes in the log meanwhile
+  const reply = new Promise(resolve => { answered.port2.onmessage = event => { if ((event.data as { id?: number }).id === 1) resolve(event.data) } })
   answered.port2.postMessage({ protocol: 'chronolog/log-owner/3', id: 1, method: 'snapshot', args: [] })
   expect(await reply).toMatchObject({ protocol: LOG_OWNER_PROTOCOL, id: 1, ok: false, code: 'PROTOCOL_MISMATCH' })
   const asked = new MessageChannel()

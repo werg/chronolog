@@ -70,13 +70,15 @@ import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
-import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHINE_PAGE_SIZE, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type MachineWorkingSet, type PendingMachineCall } from './machine-bridge.js'
+import type * as Machines from './machine-bridge.js'
+import type { MachineCallLog, MachineCallOutcome, MachineCharge, MachineGrant, MachineInstance, MachineWorkingSet, PendingMachineCall } from './machine-bridge.js'
+import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHINE_PAGE_SIZE } from './machine-name.js'
 import { PROVIDED_BUILTINS, type BuiltinRuntime, type ProvidedBuiltin } from './builtin-runtime.js'
 import { moduleBuiltins } from './builtin-need.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
-import { HostFaultError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError, isHostStackOverflow, ReducerStuckError } from './sandbox-errors.js'
+import { HostFaultError, MachineReplayDivergedError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError, isHostStackOverflow, ReducerStuckError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
@@ -927,6 +929,8 @@ export class QuickJsSandbox {
   readonly #auditMode: boolean
   /** Each running top-level invocation's machine calls, across its attempts (`MachineCallLog`). */
   readonly #machineLogs = new WeakMap<ReducerInvocationInput, MachineCallLog>()
+  /** What runs machines: loaded before the first invocation that may open one. */
+  #machines: typeof Machines | undefined
   /** The invocation tree running now: where the guarded CAS reports a host fault (`#guardCas`). */
   #faultLatch: StackLatch | null = null
   readonly #faultSink = { fault: (err: HostFaultError): void => { if (this.#faultLatch !== null) this.#faultLatch.hostFault ??= err } }
@@ -1191,9 +1195,12 @@ export class QuickJsSandbox {
     perfCount(input.startOnly === true ? 'vm.start' : `vm.${input.method}`)
     this.#adoptReady()
     if (!await this.#provideAhead(input)) provisions = PROVIDED_BUILTINS.length
+    if (input.machine !== undefined) {
+      this.#machines ??= await import('./machine-bridge.js').catch((cause: unknown) => { throw new HostFaultError('machine: its bridge did not load', { cause }) })
+      // Machine calls across the attempts: a missing node costs the reducer's JS again, never the guest's cycles
+      this.#machineLogs.set(input, new this.#machines.MachineCallLog())
+    }
     const release = input.cas.retainReads()
-    // Machine calls across the attempts: a missing node costs the reducer's JS again, never the guest's cycles
-    this.#machineLogs.set(input, new MachineCallLog())
     let diverged = 0
     let compiles = 0
     try {
@@ -2848,11 +2855,12 @@ export class QuickJsSandbox {
           if (builtin === 'chronolog:machine') {
             if ((registeredBuiltins & 64) !== 0) return
             registeredBuiltins |= 64
-            const grant = input.machine
+            const grant = input.machine, machines = this.#machines
             if (grant === undefined) throw new Error('BUILTIN_NOT_ENABLED:chronolog:machine')
+            if (machines === undefined) throw new HostFaultError('machine: its bridge is not loaded')
             // The invocation's machine calls across its attempts (`MachineCallLog`): an attempt replays
             // the calls an earlier one made and continues the one a missing node stopped
-            const log = this.#machineLogs.get(input) ?? new MachineCallLog()
+            const log = this.#machineLogs.get(input) ?? new machines.MachineCallLog()
             let cursor = 0
             /** Charges that are also written down, so a replay of the call charges exactly them. */
             const charging = (list: MachineCharge[]) => ({
@@ -2969,9 +2977,9 @@ export class QuickJsSandbox {
                 // and trips on the same missing node whichever runs (a module this thread compiled
                 // before is no reason to skip it). Loading it charges nothing: no meter runs yet.
                 if (!metered.cas.hasSync(emulator, 'any')) tripMissing(emulator, 'cas')
-                const module = useJet ? undefined : machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
+                const module = useJet ? undefined : machines.machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
                 const meter = nodesOf(charging(list))
-                const m = metered.run(meter, () => new MachineInstance({
+                const m = metered.run(meter, () => new machines.MachineInstance({
                   cas: metered.cas,
                   partition: writePartition,
                   readPartitions: readPartition === 'public' ? ['public'] : [writePartition, 'public'],

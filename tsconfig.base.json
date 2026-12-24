@@ -73,6 +73,9 @@
       "@chronolog/materializer/machine-bridge": [
         "./packages/materializer/src/machine-bridge.ts"
       ],
+      "@chronolog/materializer/machine-name": [
+        "./packages/materializer/src/machine-name.ts"
+      ],
       "@chronolog/materializer/derivation": [
         "./packages/materializer/src/derivation.ts"
       ],
@@ -189,6 +192,9 @@
       ],
       "@chronolog/peer-session/link-stream": [
         "./packages/peer-session/src/link-stream.ts"
+      ],
+      "@chronolog/peer-session/entrance": [
+        "./packages/peer-session/src/entrance.ts"
       ],
       "@chronolog/peer-session/passkey": [
         "./packages/peer-session/src/passkey.ts"

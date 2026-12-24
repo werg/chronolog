@@ -202,6 +202,14 @@ export class ReducerStuckError extends Error {
   }
 }
 
+/** A replay that asked a different machine call than the attempt before: the log is reset; run again. */
+export class MachineReplayDivergedError extends Error {
+  constructor(detail: string) {
+    super(`MACHINE_REPLAY_DIVERGED:${detail}`)
+    this.name = 'MachineReplayDivergedError'
+  }
+}
+
 /** True for the host engine's own native stack overflow (V8/JSC/SpiderMonkey `RangeError`/`InternalError`). */
 export function isHostStackOverflow(err: unknown): boolean {
   return err instanceof Error && (err.name === 'RangeError' || err.name === 'InternalError') && /call stack|too much recursion/i.test(err.message)

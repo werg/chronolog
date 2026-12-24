@@ -368,7 +368,7 @@ function hiddenAround(inner: Entry, by: Uint8Array): Omit<Entry, 'seal'> {
 export function ownEntryOf(row: KeptEntry): OwnEntry {
   if (row.unsealed !== undefined) { const { seal, ...open } = decodeEntry(row.unsealed); return { domain: row.domain, open, seal } }
   const entry = decodeAnyEntry(row.entry!)
-  if (!('sealing' in entry)) { const { seal, ...open } = entry; return { domain: row.domain, open, seal } }
+  if (!('sealing' in entry)) { const { seal, ...open } = decodeEntry(row.entry!); return { domain: row.domain, open, seal } }
   const inside = readContents(entry, row.contents!)!
   if (entry.head.at !== null) return { domain: row.domain, open: { head: entry.head, seed: inside.seed, parts: inside.parts } }
   const { seal, ...open } = entryFromPart(inside.parts.at(-1)!)

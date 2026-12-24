@@ -1,12 +1,8 @@
-import { NegentropyReconciler, type NegentropyItem, type NegentropyMessage } from '@chronolog/kernel'
 import type { SignedHostRequest } from './datalog-authority.js'
 import type { WholeKey } from './log-keys.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
-
-/** Rounds one reconciliation runs at most. */
-const MAX_NEGENTROPY_ROUNDS = 64
 
 export interface LogSessionReconcileAccess {
   readonly host: LogSession['host']
@@ -15,8 +11,10 @@ export interface LogSessionReconcileAccess {
   readRequest(): SignedHostRequest<null>
 }
 
+export interface NamedEntries { readonly entries: readonly StoredLogEntry[]; readonly keys: readonly WholeKey[] }
+
 /** Those of the entries of `domain` with these names that the service has. */
-export async function entriesNamed(session: LogSessionReconcileAccess, domain: string, wanted: readonly string[]): Promise<{ readonly entries: StoredLogEntry[]; readonly keys: WholeKey[] }> {
+export async function entriesNamed(session: LogSessionReconcileAccess, domain: string, wanted: readonly string[]): Promise<NamedEntries> {
   const entries: StoredLogEntry[] = [], keys: WholeKey[] = []
   for (let names = wanted; names.length > 0;) {
     const asked = names.slice(0, PULL_PAGE_ENTRIES)
@@ -27,21 +25,4 @@ export async function entriesNamed(session: LogSessionReconcileAccess, domain: s
     names = rest.length < names.length ? rest : names.slice(asked.length)
   }
   return { entries, keys }
-}
-
-/** The names among `items` that the service lacks in `domain` (`LogService.reconcileUnsequenced`, by date and name). */
-export async function lackedByHost(session: LogSessionReconcileAccess, domain: string, items: readonly NegentropyItem[]): Promise<ReadonlySet<string>> {
-  if (session.host === null) throw new Error('SESSION_NO_HOST')
-  const here = new NegentropyReconciler(items), lacked = new Set<string>()
-  let msg: NegentropyMessage | null = here.initiate()
-  for (let round = 0; msg !== null; round++) {
-    if (round === MAX_NEGENTROPY_ROUNDS) throw new Error(`RECONCILE_UNFINISHED: ${domain} differs in more places than ${MAX_NEGENTROPY_ROUNDS} rounds find`)
-    const sent = msg, answer = await session.withHostClock(() => session.host!.reconcileUnsequenced(session.logId, domain, sent, { reader: session.readRequest() }))
-    for (const id of answer.needIds) lacked.add(id)
-    if (answer.nextMessage === null) break
-    const mine = here.reconcile(answer.nextMessage)
-    for (const id of mine.haveIds) lacked.add(id)
-    msg = mine.nextMessage
-  }
-  return lacked
 }

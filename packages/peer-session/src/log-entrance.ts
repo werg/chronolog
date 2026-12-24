@@ -19,6 +19,7 @@ import type { DomainLogGenesis, GivenEntry, SelfAdmitted, ShownWithKeys, SubmitR
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { NumberAttempts } from './short-number.js'
 
+/** Hardly ever needed: no page starts with it. */
 /** How a device not yet a member joins a log. */
 export type LogJoin = (
   /** The page host's sign-in attestation for the device's account (attested admission). */

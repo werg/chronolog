@@ -3,7 +3,7 @@
  * step it stands under and the root, and nothing else of the vote: neither what it lists nor, in a private domain, the key it was sealed with.
  */
 import { bytesToHex, compareBytes, type StepName } from '@chronolog/canonical'
-import { decodeEntry, readVoteRoot, showParts } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, readVoteRoot, showParts } from '@chronolog/kernel'
 import { type LogSigners, rootsList, type ShownEntry, type ShownStep, walkSteps } from '@chronolog/state-tree/signers'
 import type { OpenedEntry } from './entry-log.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
@@ -38,7 +38,7 @@ export function showEntry({ entry, sealing }: Pick<OpenedEntry, 'entry' | 'seali
 export function checkpointBeside(checkpoint: LogCheckpoint, rows: readonly StoredLogEntry[]): OfferedCheckpoint {
   const among: string[] = []
   const votes = checkpoint.votes.filter(({ head, seal, sealing }) => {
-    const row = sealing !== undefined ? undefined : rows.find(({ at, entry }) => at === head.at && entry !== undefined && compareBytes(decodeEntry(entry).seal.signatures[0]!, seal.signatures[0]!) === 0)
+    const row = sealing !== undefined ? undefined : rows.find(({ at, entry }) => at === head.at && entry !== undefined && compareBytes(decodeAnyEntry(entry).seal?.signatures[0] ?? new Uint8Array(), seal.signatures[0]!) === 0)
     if (row !== undefined) among.push(row.copy)
     return row === undefined
   })

@@ -257,6 +257,8 @@ export interface DerivationTableOptions {
    * eligible claims in `trust` mode. `sealed`: in a private domain, where copies of them lie, by one claimer or several.
    */
   readonly fetchClaimNodes?: (hashes: readonly string[], sealed?: readonly (readonly [hash: string, at: string])[]) => Promise<void>
+  /** A program names this image: the image and all it links belong to no log, and are asked for without naming one. */
+  readonly imageNamed?: (hash: string) => Promise<void>
   /**
    * A claimed answer came with its claimers' working set as advice (`hotPages`, a
    * `chronolog-machine-hot-pages/v1` node): a session may prefetch the pages its machine or process
@@ -1042,6 +1044,7 @@ export class DerivationTable implements DeriveHost {
     const fetch = this.#options.fetchClaimNodes
     if (fetch === undefined || d.profile !== WASI_PROC_V3_PROFILE || d.image === undefined) return
     const hash = parseCasRef(d.image)
+    await this.#options.imageNamed?.(hash).catch(() => {})
     if ((await this.#options.cas.get(hash, this.#readPartition)) !== null) return
     await fetch([hash]).catch(() => {})
   }
@@ -1103,6 +1106,7 @@ export class DerivationTable implements DeriveHost {
     }
     const roots = async (): Promise<void> => {
       if (d.image !== undefined) {
+        await this.#options.imageNamed?.(parseCasRef(d.image)).catch(() => {})
         const image = await unheld([parseCasRef(d.image)])
         if (image.length > 0) await fetch(image, { links: false })
       }

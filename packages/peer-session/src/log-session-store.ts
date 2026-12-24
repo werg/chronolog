@@ -109,7 +109,7 @@ export type { LogCheckpointBase }
 /** A certificate this device judged valid, and the bindings it is valid under (`sequenceBindingRef`). */
 export interface StoredCertificate { readonly certificate: SequenceCertificate; readonly digest: string; readonly by: readonly string[] }
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
-export interface ServiceCursor { readonly entries: string; readonly votes: string }
+export interface ServiceCursor { readonly entries: string; readonly votes: string; /** The host they are of (`LogServiceApi.url`), where it isn't the one the log was opened at. */ readonly host?: string }
 /**
  * How far this device's entries are in a log its service got back from another copy (`LogSession.addToRestored`): the
  * service's store it compared them with ('' while it isn't through), and how many the service isn't known to have.

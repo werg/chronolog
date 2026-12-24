@@ -30,7 +30,7 @@ const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: 
 /** Calls that may store facts. */
 const COMMIT_METHODS = new Set(['submitEntries', 'submitTogether', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
 /** Requests that serve nothing the member did itself: pulls of others' facts and votes, plain relay reads. */
-const BACKGROUND_METHODS = new Set(['pullAfter', 'reconcileUnsequenced', 'entriesNamed', 'info'])
+const BACKGROUND_METHODS = new Set(['pullAfter', 'compareCopies', 'entriesNamed', 'info'])
 
 /** What one member's connection to the service did. */
 interface Meter {

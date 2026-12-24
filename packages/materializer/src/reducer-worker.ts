@@ -16,7 +16,7 @@ import type { DeriveHost } from './derive-bridge.js'
 import type { DerivationJobEnv } from './derivation-job.js'
 import type * as Continuations from './wasm-continuation-prototype.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
-import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
+import { MACHINE_BUILTIN_ID } from './machine-name.js'
 import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
 import {
   fromWireError, parseCasStoreKey, toWireError,

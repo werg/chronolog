@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
 import { bytesToHex, blake3Sync, concatBytes, equalBytes, hexToBytes, KEY_SCHEME, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { approvalOf, copyBySealing, decodeKernelCbor, encodeKernelCbor, entryContents, entryCopy, entryId, entryPart, entryRoot, headBytes, keysBeside, partDigest, sealChecks, sealEntries, sealHolds, showPart, shownPartRoot,
+import { approvalOf, copyBySealing, decodeKernelCbor, encodeKernelCbor, entryContents, entryCopy, entryId, entryPart, entryRoot, headBytes, keysBeside, partDigest, sealChecks, sealEntries, withoutSeal, sealHolds, showPart, shownPartRoot,
   type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type ShownPart } from './index.js'
 
 // `vectors/entry-seals-v2.json`: what a proof of one step is shown of an entry, for other implementations to check as this one does.
@@ -129,4 +129,15 @@ it('a step checks who signed an entry, and that they agreed to its command', asy
   const all = vectors()
   expect(all.map(v => [v.name, answer(v)])).toEqual(all.map(v => [v.name, v.answer]))
   await expect(`${JSON.stringify(all, null, 1)}\n`).toMatchFileSnapshot('../vectors/entry-seals-v2.json')
+})
+
+it('a signature is cut off an entry without a trace, whatever stands in its seal', () => {
+  const head = { log: new Uint8Array(32).fill(1), domain: 'app', by: ann.id, at: 5 }, signature = new Uint8Array(3309).fill(9), way = new Uint8Array(32).fill(3)
+  const seals: EntrySeal[] = [{ signatures: [signature] }, { signatures: Array.from({ length: 30 }, () => signature) },
+    ...[[2, 0, 1], [30, 23, 5], [300, 24, 9], [1024, 1023, 24]].map(([count, index, length]) => ({ signatures: [signature], together: { count: count!, index: index!, path: Array.from({ length: length! }, () => way) } }))]
+  for (const seal of seals) {
+    const entry = { head, seed: SEED, parts: said }
+    expect(bytesToHex(withoutSeal(encodeKernelCbor([[head.log, head.domain, head.by, head.at], entry.seed, entry.parts, seal.together === undefined ? [seal.signatures] : [seal.signatures, seal.together.count, seal.together.index, seal.together.path]]), seal)))
+      .toBe(bytesToHex(encodeKernelCbor([[head.log, head.domain, head.by, head.at], entry.seed, entry.parts, null])))
+  }
 })

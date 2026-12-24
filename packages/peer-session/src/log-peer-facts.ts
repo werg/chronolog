@@ -155,8 +155,8 @@ export type PeerFactMessage =
   /** A frame of `d`'s committee driver, opaque here. */
   | { readonly t: 'committee'; readonly d: string; readonly frame: Uint8Array }
   | { readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
-  /** The sender waits for this entry to be final: who votes on `d` votes soon (`LogSession.heardAsk`). */
-  | { readonly t: 'ask'; readonly d: string; readonly copy: string }
+  /** The sender waits until `through` is closed: who votes on `d` votes soon (`LogSession.heardAsk`). */
+  | { readonly t: 'ask'; readonly d: string; readonly through: number }
   /** When this entry of the receiver reached the sender, who votes on `d`, by the sender's clock: said where its date is another (`LogSession.noteVoterClock`). */
   | { readonly t: 'clock'; readonly d: string; readonly copy: string; readonly at: number }
   /** Ask for the keys of these ids. */
@@ -283,11 +283,14 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
       }
       return { t: 'entries', d, entries, ...beside(), ...(results.length ? { results: results as ResultNode[] } : {}) }
     }
-    case 'ask':
+    case 'ask': {
+      const d = domain(), { through } = value
+      if (!Number.isSafeInteger(through) || (through as number) < 0) fail('PEER_FACT_ASK_INVALID')
+      return { t: 'ask', d, through: through as number }
+    }
     case 'clock': {
       const d = domain(), { copy, at } = value
-      if (typeof copy !== 'string' || !FACT_ID.test(copy)) fail('PEER_FACT_ASK_INVALID')
-      if (value.t === 'ask') return { t: 'ask', d, copy }
+      if (typeof copy !== 'string' || !FACT_ID.test(copy)) fail('PEER_FACT_CLOCK_INVALID')
       if (!Number.isSafeInteger(at) || (at as number) < 0) fail('PEER_FACT_CLOCK_INVALID')
       return { t: 'clock', d, copy, at: at as number }
     }
@@ -748,7 +751,7 @@ export class PeerFactLink {
       if (!peerInterestsMatch(this.#peerInterests, commands.map(c => c.topic))) return
       this.#send({ t: 'hint', d: domain, request, commands, expects })
     })
-    const detachAsk = this.#o.session.onAsk((domain, copy, own) => { if (own && this.#accepts(domain)) this.#send({ t: 'ask', d: domain, copy }) })
+    const detachAsk = this.#o.session.onAsk((domain, through, own) => { if (own && this.#accepts(domain)) this.#send({ t: 'ask', d: domain, through }) })
     const detachCommittee = this.#o.session.attachCommitteeLink(this)
     const detach = () => { detachBody(); detachAsk(); detachHint(); detachInterests(); detachCommittee() }
     this.#o.signal.addEventListener('abort', detach, { once: true })
@@ -1170,7 +1173,7 @@ export class PeerFactLink {
         return
       }
       case 'ask':
-        if (this.#o.peer !== undefined && this.#accepts(message.d)) session.heardAsk(message.d, message.copy, this.#o.peer)
+        if (this.#o.peer !== undefined && this.#accepts(message.d)) session.heardAsk(message.d, message.through, this.#o.peer)
         return
       case 'clock': {
         if (this.#o.peer !== undefined) session.noteVoterClock(this.#o.peer, message.copy, message.at)
