@@ -174,10 +174,9 @@ const closingBefore = ({ times, groupsAt }: Pick<PlaceVoterHost, 'times' | 'grou
 /** What a voter says by what it holds. It changes nothing. */
 export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'times' | 'held' | 'mayComeNext' | 'groupsAt'>, book: VoteBook, nowMs: number): Saying {
   const { histories, times, self } = host, dueMs = closingUpTo(times, nowMs - times.waitMs), clock = { nowMs, aheadMs: times.aheadMs }
-  /** What this voter named, where its own words wait to be reached, and which places others named something for. */
-  const mine = new Set<string>(), waiting = new Set<string>(), contested = new Set<string>()
-  for (const { by, key, topic, entry } of book.named()) {
-    if (by !== self) { contested.add(key); continue }
+  /** What this voter named, and where its own words wait to be reached. */
+  const mine = new Set<string>(), waiting = new Set<string>()
+  for (const { key, topic, entry } of book.named(self)) {
     if (entry !== CLOSES) mine.add(entry)
     if (histories.answered(key) === undefined && histories.place(topic)?.key !== key) waiting.add(topic)
   }
@@ -239,9 +238,9 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
       sinceMs: id => since.get(id) ?? place.closesMs, unknownMs: times.unknownMs, decidingMs: times.decidingMs, deciding: e => mine.has(e.id),
     })
     if (said.againMs !== null) againMs = Math.min(againMs, said.againMs)
-    if (!due && contested.has(place.key)) againMs = Math.min(againMs, place.closesMs + times.waitMs)
+    if (!due && histories.namedByOthers(place.key, self)) againMs = Math.min(againMs, place.closesMs + times.waitMs)
     // That a single place closes is said only where others wait for it
-    if (said.entry !== null && (said.entry !== closing || contested.has(place.key))) places.push({ ...place.question, entry: said.entry === closing ? NEXT_CLOSING : hexToBytes(said.entry.id) })
+    if (said.entry !== null && (said.entry !== closing || histories.namedByOthers(place.key, self))) places.push({ ...place.question, entry: said.entry === closing ? NEXT_CLOSING : hexToBytes(said.entry.id) })
   }
   return { places, closed, againMs }
 }

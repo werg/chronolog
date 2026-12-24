@@ -176,6 +176,8 @@ export class VoteBook implements Votes {
   readonly #votes = new Map<string, Vote>()
   /** Votes that name one that is missing, by its id. */
   readonly #naming = new Map<string, Vote[]>()
+  /** Every vote that found its place in its voter's chain, in the order they did. */
+  readonly #linked: Vote[] = []
   /** Votes no signature stands for yet, oldest first. */
   readonly #unsigned = new Map<string, Vote>()
   /** The roots with a cut of each signer, by step, cut and authority. A lie in its history takes none of them away. */
@@ -197,6 +199,12 @@ export class VoteBook implements Votes {
   /** For each voter that lied, the proof that ends its history. */
   get forks(): readonly VoteFork[] { return [...new Map(this.#forks.map(f => [f.by, f])).values()] }
   voters(): string[] { return [...this.#chains.keys()] }
+  /** Every vote that found its place in its voter's chain, in the order they did. It only grows, so whoever reads along goes on where it was, as long as nobody new is caught lying (`lies`). */
+  get linked(): readonly Vote[] { return this.#linked }
+  /** Grows with each lie that takes votes away that counted. */
+  get lies(): number { return this.#forks.length }
+  /** Whether `v`, which is linked, counts: its voter hasn't lied up to then. */
+  counts(v: Vote): boolean { return v.atMs < this.#chain(v.by).until }
   /** For each signer that gave one cut two roots, the first proof of it found here. */
   get twoRoots(): readonly TwoRoots[] { return this.#twoRoots }
 
@@ -364,6 +372,7 @@ export class VoteBook implements Votes {
   #link(c: Chain, v: Vote): void {
     const place = c.votes.length
     this.#append(c, v)
+    this.#linked.push(v)
     this.#version++
     this.#onEvidence?.({ kind: 'vote', by: v.by, place, at: v.atMs, closed: c.closed[place]!, lists: c.lists[place]! })
   }
@@ -501,9 +510,10 @@ export class VoteBook implements Votes {
     return closed === null ? undefined : { entry: CLOSES, atMs: u.c.dates[closed]! }
   }
 
-  /** Every place that the votes that count named something for, by its key and topic. */
-  *named(): Iterable<{ readonly by: string; readonly key: string; readonly topic: string; readonly entry: string }> {
-    for (const [by, c] of this.#chains) {
+  /** Every place that the votes that count named something for, by its key and topic. `only`: those of this voter. */
+  *named(only?: string): Iterable<{ readonly by: string; readonly key: string; readonly topic: string; readonly entry: string }> {
+    const own = only === undefined ? undefined : this.#chains.get(only)
+    for (const [by, c] of only === undefined ? this.#chains : own === undefined ? [] : [[only, own] as const]) {
       const n = counting(c)
       for (const [key, words] of c.words) { const { place, topic, entry } = words[0]!; if (place < n) yield { by, key, topic, entry } }
     }
