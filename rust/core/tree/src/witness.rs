@@ -520,7 +520,7 @@ mod tests {
                     let edit = what.map(|what| Edit { path: &path, what });
                     let after = match &edit {
                         None => { store.get(tree, &path).unwrap(); None }
-                        Some(edit) => { let after = store.edit(tree, &[*edit], keys).unwrap(); Some(store.digest(after)) }
+                        Some(edit) => { let after = store.edit(tree, core::slice::from_ref(edit), keys).unwrap(); Some(store.digest(after)) }
                     };
                     let witness = store.recorded(tree, true).unwrap();
                     most_made = most_made.max(store.nodes() - before);
@@ -532,7 +532,7 @@ mod tests {
                     most_opened = most_opened.max(reader.bodies.iter().filter(|b| !matches!(b, Body::Stub { .. })).count());
                     match &edit {
                         None => assert_eq!(matches!(reader.get(part, &path).unwrap(), Answer::Value(_, [1])), has),
-                        Some(edit) => { let end = reader.edit(part, &[*edit], keys).unwrap(); assert_eq!(Some(reader.digest(end)), after) }
+                        Some(edit) => { let end = reader.edit(part, core::slice::from_ref(edit), keys).unwrap(); assert_eq!(Some(reader.digest(end)), after) }
                     }
                 }
             }

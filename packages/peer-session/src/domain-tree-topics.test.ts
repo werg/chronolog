@@ -35,7 +35,7 @@ class Maker {
   }
   begin(value: unknown): [PartsTree, TreeState] { const tree = this.#parts.of(value); return [tree, this.#state(tree)] }
   change(tree: PartsTree, key: string, value: unknown): [PartsTree, TreeState] {
-    this.#parts.begin(tree)
+    this.#parts.keep([tree.root])
     const next = this.#parts.with(tree, [{ path: [key], value }]) as PartsTree
     return [next, this.#state(next)]
   }
@@ -186,7 +186,7 @@ it('writes what a kept state needs and nothing of those in between, and throws a
   await under(saved.ref.hash)
   // Nobody wrote this one, and it needs parts of the first
   const [, unwritten] = maker.change(own, 'k399', 'only in memory')
-  const stayed = tree.onlyKept(rows)
+  const stayed = tree.onlyKept([saved.ref.hash])
   parts.keep([saved.ref.hash], async () => nodes.needed(), stayed)
   await under(saved.ref.hash)
   const later = withTopic(rows, 'account/1', new TopicTree(unwritten)), next = tree.save(later)

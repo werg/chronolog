@@ -863,6 +863,10 @@ export interface LogApplicationStatus {
    */
   readonly interruptedFolds: readonly (FoldInterruption & { readonly domain: string })[]
   /**
+   * Domains whose fold this device couldn't save, and why (`LogSession.unsavedFolds`): the log is all here and shown right, and opens slower until a save succeeds. A fault to report, not something people can do anything about.
+   */
+  readonly unsavedFolds: readonly { readonly domain: string; readonly reason: string }[]
+  /**
    * States that enough of the log's signers signed and that this device's own reading of the log contradicts (`LogSession.wrongRoots`).
    * Somebody who signs for the log lied or lost their key: this has to be shown to people.
    */
@@ -1617,8 +1621,9 @@ export class LogApplicationSession {
     const stopGivenUp = session.onGivenUp(entries => { void this.#followGivenUp(entries).catch(() => undefined) })
     // A wrong root shows in the status at once, not at the next sync
     const stopChecked = session.onWrongRoot(() => { if (!this.#closed) this.#emitStatus() })
+    const stopUnsaved = session.onUnsavedFold(() => { if (!this.#closed) this.#emitStatus() })
     const stopChanges = this.#unsubscribe
-    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopGivenUp(); stopChecked() }
+    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopGivenUp(); stopChecked(); stopUnsaved() }
   }
 
   /** Open the application session: restore the device state, then boot and sync in the background. */
@@ -5263,6 +5268,7 @@ export class LogApplicationSession {
       missingKeys,
       owedKeys: this.#owedKeys.map(({ group, epoch, member }) => ({ group, epoch, principalHex: member.principalHex })),
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
+      unsavedFolds: [...this.session.unsavedFolds].map(([domain, reason]) => ({ domain, reason })),
       wrongRoots: [...this.session.wrongRoots],
 
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,

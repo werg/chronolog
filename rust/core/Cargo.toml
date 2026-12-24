@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["shown", "signers", "tree", "tree-wasm"]
+members = ["finality-verifiers", "shown", "signers", "tree", "tree-wasm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,3 +15,19 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The finality programs: what decides counts with checked numbers
+[profile.verifier]
+inherits = "release"
+overflow-checks = true
+
+# The sequence program checks many signatures per call: its cryptography is built for speed
+[profile.sequence]
+inherits = "verifier"
+opt-level = 3
+
+[profile.sequence.package."*"]
+overflow-checks = false
+
+[profile.sequence.package.chronolog-tree]
+overflow-checks = false

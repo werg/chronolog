@@ -225,21 +225,29 @@ export class DomainStates {
     return ref
   }
 
-  /** Throws away the parts that nobody names, if there are many (`KeptParts.due`): all but what lies under `tops` and what `more` names, with `final` among it. */
-  sweep(domain: string, final: DomainRows, atMs: number, tops: readonly string[], more: () => Promise<readonly string[]>): void {
+  /**
+   * Throws away the parts that nobody names, if there are many (`KeptParts.due`): all but what lies under `tops` and what `more` names. The final state, as of `atMs`, is among `tops`, and so is every other
+   * whose parts may not all be in memory: those can't be made again.
+   */
+  sweep(domain: string, atMs: number, tops: readonly string[], more: () => Promise<readonly string[]>): void {
     const parts = this.parts(domain)
     if (!parts.due) return
     const trees = this.#trees.get(domain), epoch = this.#epoch(domain, atMs)
     // Parts that wait for their content are named by nobody yet
     if ([...trees?.values() ?? []].some(tree => tree.owes)) return
     if (trees?.has(epoch) === true) for (const old of [...trees.keys()]) if (old < epoch) { trees.get(old)!.close(); trees.delete(old) }
-    const stayed = [this.#for(domain, final, atMs).onlyKept(final), this.topics(domain).onlyKept()]
-    parts.keep([...tops, ...this.#forOthers.get(domain) ?? []], async () => [...await more(), ...this.topics(domain).needed()], kept => { for (const told of stayed) told(kept) })
+    const all = [...tops, ...this.#forOthers.get(domain) ?? []]
+    const stayed = [...[...trees?.values() ?? []].map(tree => tree.onlyKept(all)), this.topics(domain).onlyKept()]
+    parts.keep(all, async () => [...await more(), ...this.topics(domain).needed()], kept => { for (const told of stayed) told(kept) })
   }
 
-  forget(domain: string): void {
-    for (const tree of this.#trees.get(domain)?.values() ?? []) tree.close()
+  forget(domain: string): void { this.renew(domain)() }
+
+  /** What is kept of `domain` from here on is written anew, all of it. The answer lets the trees before go, once no fold reads in them any more. */
+  renew(domain: string): () => void {
+    const before = [...this.#trees.get(domain)?.values() ?? []]
     this.#trees.delete(domain)
+    return () => { for (const tree of before) tree.close() }
   }
 
   close(): void {

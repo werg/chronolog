@@ -695,7 +695,7 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
             for (place, t) in places.iter() {
                 let place = *place as usize;
                 // A vote says nothing about what is dated later than itself
-                if place < length && t.map_or(true, |t| chain.dates[place] >= t) {
+                if place < length && t.is_none_or(|t| chain.dates[place] >= t) {
                     listed.entry(*id).or_default().insert(*t);
                 }
             }

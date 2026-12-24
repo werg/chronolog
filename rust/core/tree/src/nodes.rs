@@ -158,6 +158,8 @@ pub struct Nodes {
     takes_states: bool,
     /// Nodes that were made here with what they name, and that nobody may have kept.
     made: BTreeMap<Digest, Vec<Digest>>,
+    /// Nodes that were loaded with what they name, since the last `begin`.
+    loaded: BTreeMap<Digest, Vec<Digest>>,
     /// Where a part, a row or a piece was first named.
     from: BTreeMap<Digest, (Digest, u32)>,
     /// The keys of maps by their places.
@@ -173,7 +175,7 @@ impl Nodes {
     /// For a public state.
     pub fn public() -> Self {
         Self {
-            keys: None, cut: CUT, around: Vec::new(), inner: BTreeMap::new(), closed: BTreeMap::new(), parts: BTreeMap::new(), states: BTreeSet::new(), takes_states: false, values: BTreeSet::new(), made: BTreeMap::new(), from: BTreeMap::new(),
+            keys: None, cut: CUT, around: Vec::new(), inner: BTreeMap::new(), closed: BTreeMap::new(), parts: BTreeMap::new(), states: BTreeSet::new(), takes_states: false, values: BTreeSet::new(), made: BTreeMap::new(), loaded: BTreeMap::new(), from: BTreeMap::new(),
             steps: BTreeMap::new(), older: BTreeMap::new(), long: BTreeMap::new(), pieces: BTreeMap::new(),
         }
     }
@@ -213,10 +215,12 @@ impl Nodes {
         Ok(tree)
     }
 
-    /// Begins with the state `tree`, or with none. Whoever has a state has all of its nodes. Of the others that were made here they may have thrown away any,
-    /// so each of them is handed over again when a state needs it.
+    /// Begins with the state `tree`, or with none, for a program that is told to go on from there. Whoever has a state has all of its nodes. Of the others that
+    /// were made here they may have thrown away any, so each of them is handed over again when a state needs it. This costs what was made since the last time
+    /// and no more, so nodes of states from before that still count as kept. Whoever throws nodes away says so with `keep`.
     pub fn begin(&mut self, store: &Store, tree: Option<Id>) -> Result<()> {
         let made = core::mem::take(&mut self.made);
+        self.loaded.clear();
         for value in core::mem::take(&mut self.values) {
             if made.contains_key(&value) {
                 self.states.remove(&value);
@@ -236,6 +240,28 @@ impl Nodes {
             self.values.clear();
         }
         Ok(())
+    }
+
+    /// From here on the caller keeps the nodes of the states with these roots, and may have thrown away any other. So another one that was made here is handed
+    /// over again when a state needs it, and what is kept is found by a node that is kept too. One that was only loaded can't be made again. It looks at all
+    /// nodes that are known, and is not for somebody who uses `begin`.
+    pub fn keep(&mut self, roots: &[Digest]) {
+        let (mut kept, mut from, mut next) = (BTreeSet::new(), BTreeMap::new(), roots.to_vec());
+        while let Some(node) = next.pop() {
+            if !kept.insert(node) {
+                continue;
+            }
+            for (at, link) in self.made.get(&node).or_else(|| self.loaded.get(&node)).into_iter().flatten().enumerate() {
+                from.entry(*link).or_insert((node, at as u32));
+                next.push(*link);
+            }
+        }
+        self.from = from;
+        self.parts.retain(|part, _| kept.contains(part));
+        self.made.retain(|node, _| kept.contains(node));
+        self.loaded.retain(|node, _| kept.contains(node));
+        let states = &mut self.states;
+        self.values.retain(|value| kept.contains(value) || !states.remove(value));
     }
 
     /// Where the node of a missing part is to be found: link `at` of a node that was handed over. None for the top one.
@@ -332,6 +358,7 @@ impl Nodes {
     /// Whoever has a node has what it names.
     fn named(&mut self, node: &Digest, links: Vec<(Digest, Option<Cut>)>) {
         self.made.remove(node);
+        self.loaded.insert(*node, links.iter().map(|(link, _)| *link).collect());
         for (at, (link, cut)) in links.into_iter().enumerate() {
             let from = self.from.entry(link).or_insert((*node, at as u32));
             if self.made.contains_key(&from.0) {
@@ -460,7 +487,7 @@ impl Nodes {
         Ok(to)
     }
 
-    /// The nodes of `tree` that were not there when it began (`begin`) and were not given since, the lower ones first and the top one last.
+    /// The nodes of `tree` that were not there when it began (`begin`, `keep`) and were not given since, the lower ones first and the top one last.
     ///
     /// It can lack a part (`Error::Missing`): where so much went that two nodes become one.
     pub fn write(&mut self, store: &Store, tree: Id) -> Result<Vec<Node>> {

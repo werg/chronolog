@@ -404,10 +404,23 @@ mod parts {
         let store = &mut state().store;
         match at(nodes) { Ok(nodes) => nodes.release(store, tree), Err(_) => store.release(tree) }
     }
-    /// Begins with `tree`, or with none (-1).
+    /// `root (32)` of each state that is kept.
     #[no_mangle]
-    pub extern "C" fn nodes_begin(nodes: u32, tree: i32) -> i32 {
-        call(0, |_| Ok(()), |store, (), _| at(nodes)?.begin(store, u32::try_from(tree).ok()).map(|()| 0))
+    pub extern "C" fn nodes_keep(nodes: u32, size: usize) -> i32 {
+        call(
+            size,
+            |args| {
+                let mut roots = Vec::new();
+                while !args.0.is_empty() {
+                    roots.push(args.digest()?);
+                }
+                Ok(roots)
+            },
+            |_, roots, _| {
+                at(nodes)?.keep(&roots);
+                Ok(0)
+            },
+        )
     }
     /// `digest ‖ bytes`.
     #[no_mangle]
