@@ -1,4 +1,4 @@
-import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
+import { perfCount, bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeProllyNodeCached, getProllyValueNodeSync, rangeProllyKeysSync } from '@chronolog/prolly'
 import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
@@ -8,6 +8,7 @@ import {
 import { packageNodeOf, treeNodeOf } from './decoded-nodes.js'
 import { PagedFile, type PagedFileStore, type StagedContent, type StagedFile, type StoredContent, type StoredFile } from './paged-file.js'
 import { MissingContentNodesError, MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
+import type { FetchMissing } from './derivation-job.js'
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
@@ -513,8 +514,23 @@ export function isWasmMagic(bytes: Uint8Array): boolean {
  * restarts once they are held, and goes on if the one it faulted on is. Any other fault loads the
  * node and its read-ahead. Loading never changes what a run reads, so its output and read set are
  * the same however warm the store is.
+ *
+ * What the store lacks, `fetch` asks the log for, so the run waits for it here. Where nobody gives it,
+ * or no such way is offered, the run ends for it and its caller fetches it before the next one.
  */
 export async function loadWasiFault(
+  cas: ContentAddressedStore, error: MissingDependencyError, partition: CasPartition | 'any', hydrated: Set<string>, fetch?: FetchMissing,
+): Promise<boolean> {
+  if (await loadHeld(cas, error, partition, hydrated)) return true
+  if (fetch === undefined) return false
+  perfCount('wasi-proc-v3.fault-fetch')
+  const tree = error instanceof MissingContentTreeError ? error.treeRoot : undefined
+  await fetch(tree !== undefined ? { tree } : { nodes: error instanceof MissingContentNodesError ? error.nodes : [error.hash] }).catch(() => undefined)
+  if (tree !== undefined) hydrated.delete(tree)
+  return loadHeld(cas, error, partition, hydrated)
+}
+
+async function loadHeld(
   cas: ContentAddressedStore, error: MissingDependencyError, partition: CasPartition | 'any', hydrated: Set<string>,
 ): Promise<boolean> {
   if (error instanceof MissingContentNodesError) {

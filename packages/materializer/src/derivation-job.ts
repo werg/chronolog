@@ -54,7 +54,14 @@ export interface DerivationJobEnv {
   readonly programBuilds?: WasiProgramBuilds
   /** On this thread only: fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
+  /** Fetch from the log what this device's store lacks for a run, which waits for it (a host read on a reducer worker). */
+  readonly fetchMissing?: FetchMissing
 }
+
+/** Content a run lacks: nodes it reads alone, or a tree it reads whole. */
+export type MissingContent = { readonly nodes: readonly string[] } | { readonly tree: string }
+/** Resolves once it was asked for, whether or not anybody gave it. */
+export type FetchMissing = (missing: MissingContent) => Promise<void>
 
 /** A run's answer: its output, and for `wasi-proc-v3` what it read (`reads`, a plain record). */
 export interface DerivationJobResult {
@@ -84,6 +91,7 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(job.auditMode === undefined ? {} : { auditMode: job.auditMode }),
       ...(env.programBuilds === undefined ? {} : { programBuilds: env.programBuilds }),
       ...(env.fetchNodes === undefined ? {} : { fetchNodes: env.fetchNodes }),
+      ...(env.fetchMissing === undefined ? {} : { fetchMissing: env.fetchMissing }),
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),
       ...(job.memoScope === undefined ? {} : { memoScope: job.memoScope }),
     })

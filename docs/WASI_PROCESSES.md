@@ -863,13 +863,15 @@ need no other build. The step starts again from its checkpoint, as before:
 - for a miss in any other call (a write into a stored file, `mmap`, the program of a child);
 - where a function of the host lies below the call on the stack: a constructor that `dlopen` runs, or
   calls nested deeper than one chunk ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md#calls-nested-deeply));
-- for content that is not in this device's store. The session gets it from the log between two runs of
-  the step; while nobody gives it, the process stays before the step.
+- for content that nobody gives. What is not in this device's store the session asks the log for while
+  the step waits (`fetchMissing`, on a reducer worker a host read; `wasi-proc-v3.fault-fetch` counts
+  these). If it doesn't come, the step ends for it, the session asks once more, and the process stays
+  before the step until somebody gives it.
 
 A `dlopen` pauses likewise for each library whose build is not loaded or not compiled yet
 (`wasi-proc-v3.compile-pause` counts these), so a program that imports many libraries runs once.
 
-A one-shot run always starts again.
+A one-shot run always starts again, but it waits for the log's content likewise, so the reducer that asked for it does not.
 
 Nothing tells which of these happened: output, fuel, reads and checkpoints are the same. For that a call that may
 pause changes nothing of the host's before it has read all it reads, and what it charged is given back

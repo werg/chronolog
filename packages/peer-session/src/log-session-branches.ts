@@ -28,7 +28,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
 import { forkBaseTailDigest, type LogBranchExportCasOptions, type LogBranchExportedCasNode, type SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
-import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
+import type { DerivationAnswer, MissingContent } from '@chronolog/materializer/derivation-table'
 import type { ProgramBuilds } from '@chronolog/materializer'
 import type {
   DomainRecord,
@@ -85,6 +85,8 @@ export interface LogSessionBranchesAccess {
     readonly closure?: false | 'adaptive'
     readonly isPublic?: boolean
   }): Promise<number>
+  /** What a run in `domain` lacks, while it waits. */
+  fetchForRun(cas: ContentAddressedStore, domain: string, missing: MissingContent, signal?: AbortSignal): Promise<void>
   blobOf(host: LogServiceApi, ...asked: BlobAsked): Promise<Response | null>
   /** The latest derivation answer the session learned for a descriptor (`cas:sha256-…`). */
   latestAnswer(fn: string): DerivationAnswer | undefined
@@ -292,6 +294,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
             isDeterministicCode: isDeterministicSandboxCode,
             // Into the branch overlay, as its faults are: a run's program, package roots and (on public
             // domains) the drive files the session's latest answer read, before its first attempt.
+            fetchMissing: missing => session.fetchForRun(cas, binding.domain, missing, abort.signal),
             prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes, {
               signal: abort.signal, isPublic: !isPrivate,
               ...(request?.links === false ? { links: false as const } : {}),
