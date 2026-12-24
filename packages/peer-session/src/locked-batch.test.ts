@@ -5,8 +5,8 @@ import { batchOver, Network, type Driver, type Kind } from './committee-network.
 import { CrashCommittee } from './crash-committee.js'
 import { ByteReader } from './finality-call.js'
 import { loadCommitteeEngine } from './native.js'
-import type { SequenceCommitteeHost } from './sequence-committee.js'
-import { bftPolicy, crashQuorumPolicy, type SequenceCommitteeOptions } from './settled-sequence.js'
+import type { SequenceCommitteeHost, SequenceCommitteeOptions } from './sequence-committee.js'
+import { bftPolicy, crashQuorumPolicy } from './settled-sequence.js'
 
 /**
  * A change of the authority that comes while a batch without it is on its way (docs/SOVEREIGN_DOMAINS.md §3). Who knows of it doesn't vote for such a

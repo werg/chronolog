@@ -8519,7 +8519,7 @@ export class LogSession {
   }
 
   /** The height each domain holds back at, and since when. */
-  readonly #holding = new Map<string, { readonly height: number; readonly sinceMs: number }>()
+  readonly #heldSince = new Map<string, { readonly height: number; readonly sinceMs: number }>()
   /** Since when each author's changes have held a domain's batches back. */
   readonly #heldBackBy = new Map<string, number>()
 
@@ -8531,7 +8531,7 @@ export class LogSession {
   #heldUntil(domain: string, height: number, due: readonly LogEntry[], windowMs: number, atMs: number, authorityMs: number): number | null {
     const view = this.#authorityView!, now = this.#now(), holdMs = this.#holdMs(windowMs)
     if (view.registersAt(authorityMs) === view.registersAt(atMs)) return null
-    const held = this.#holding.get(domain), since = held?.height === height ? held.sinceMs : now
+    const held = this.#heldSince.get(domain), since = held?.height === height ? held.sinceMs : now
     if (now >= since + holdMs) return null
     const authors = new Map<number, Set<string>>()
     for (const entry of view.entries().values()) { const t = entry.head.at!; if (t > authorityMs && t <= atMs) authors.set(t, (authors.get(t) ?? new Set()).add(entry.by)) }
@@ -8545,7 +8545,7 @@ export class LogSession {
       }
       before = t
     }
-    if (until !== null) this.#holding.set(domain, { height, sinceMs: since })
+    if (until !== null) this.#heldSince.set(domain, { height, sinceMs: since })
     return until
   }
 
@@ -9237,7 +9237,7 @@ export class LogSession {
     const earliest = Math.max(this.#now(), chain.atMs + Math.max(1, policy.intervalMs)), gathers = this.#gathersUntil(domain)
     if (gathers > this.#now()) return Math.max(earliest, gathers)
     if (this.#nextBatch(domain) !== null) return earliest
-    const held = this.#holding.get(domain)
+    const held = this.#heldSince.get(domain)
     if (held?.height === chain.height + 1 && held.sinceMs + this.#holdMs(policy.windowMs) > this.#now()) return Math.max(earliest, held.sinceMs + this.#holdMs(policy.windowMs))
     // The batch that closes the window behind the last settled entry
     const known = this.#entries.known.get(domain)

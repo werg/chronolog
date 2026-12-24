@@ -357,15 +357,15 @@ describe('rotations at a cut', () => {
     }
   })
 
-  it('ends with the batch whose cut passes the lane’s last author time: what it left out is refused, later facts are not its own', async () => {
+  it('ends with the batch whose cut passes the lane’s last author time: what it left out is refused, later facts are its own only where it names them', async () => {
     const r = await runtime()
     const segment = { from: 500, until: 1005, bindings: [solo] }
     const [one, two] = chainOf([{ atMs: 1010, authorityMs: 1008, ids: [id(1), id(3)] }, { atMs: 1020, authorityMs: 1020, ids: [id(2)] }])
     for (const b of [one!, two!]) await r.take(sign(alice, b), [solo])
     const record = r.evaluate(DOMAIN, { segment, held: [fact(1, 1000), fact(2, 1001), fact(3, 1007)], ceiling: 2000 })
-    expect(record).toMatchObject({ order: [id(1)], chain: { height: 1 }, waiting: { kind: 'closed' } })
+    expect(record).toMatchObject({ order: [id(1), id(3)], chain: { height: 1 }, waiting: { kind: 'closed' } })
     expect([...record.refused]).toEqual([id(2)])
-    expect([...record.ends]).toEqual([[1005, 1]])
+    expect([...record.ends]).toEqual([[1005, 2]])
     // Back on the lane later: heights go on over the same chain, under the new segment's own binding
     const again = binding(sequencerPolicy(bob.hex, { windowMs: WINDOW }), 1500)
     const later = { from: 1500, until: Number.POSITIVE_INFINITY, bindings: [again] }
@@ -373,7 +373,7 @@ describe('rotations at a cut', () => {
     await r.take(sign(bob, three!), [solo, again])
     const held = [fact(1, 1000), fact(2, 1001), fact(3, 1007), fact(4, 1550)]
     r.evaluate(DOMAIN, { segment, held, ceiling: 2000 })
-    expect(r.evaluate(DOMAIN, { segment: later, held, ceiling: 2000 })).toMatchObject({ order: [id(1), id(4)], chain: { height: 2 }, waiting: { kind: 'certificate' } })
+    expect(r.evaluate(DOMAIN, { segment: later, held, ceiling: 2000 })).toMatchObject({ order: [id(1), id(3), id(4)], chain: { height: 2 }, waiting: { kind: 'certificate' } })
   })
 })
 
@@ -473,7 +473,7 @@ describe('the guard', () => {
     expect(rule({ chain, order: [id(1)], refused: [id(1)] })).toBe('decided-changed')
     expect(rule({ chain, order: [id(8)], refused: [] })).toBe('not-held')
     expect(rule({ chain, order: [], refused: [id(8)] })).toBe('not-held')
-    expect(rule({ chain, order: [id(1)], refused: [] }, genesis, { ...asked, proposal: new Map([[id(1), 1001]]) })).toBe('past-ceiling')
+    expect(rule({ chain, order: [id(1)], refused: [] }, genesis, { ...asked, proposal: new Map([[id(1), 1001]]) })).toBe('order')
   })
 })
 
