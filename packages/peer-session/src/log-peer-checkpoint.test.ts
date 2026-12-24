@@ -1,4 +1,5 @@
 import { bytesToHex, concatBytes, perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { decodeAnyEntry } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
@@ -91,14 +92,14 @@ describe('checkpoints from peers', () => {
     // carries the two sets apart), the signed roots are checked, each vote that came, and no entry behind the cuts
     expect(reduces()).toBeGreaterThanOrEqual(10)
     expect(reduces()).toBeLessThanOrEqual(2 * 10 + 3)
-    const came = votes.mock.calls.flatMap(([, those], i) => votes.mock.contexts[i] === joiner.session ? those.map(bytesToHex) : [])
+    const came = votes.mock.calls.flatMap(([, those], i) => votes.mock.contexts[i] === joiner.session ? those : [])
     votes.mockRestore()
     expect(came.length).toBeGreaterThan(0)
     // Each came once
-    expect(new Set(came).size).toBe(came.length)
+    expect(new Set(came.map(bytesToHex)).size).toBe(came.length)
     // The votes that show a checkpoint's root come with it, and then needn't come again by themselves
-    const shown = (await Promise.all(['authority', 'feed', 'secret'].map(domain => joiner.session.peerCheckpoint(domain, 1 << 30)))).flatMap(offered => offered?.checkpoint.votes.map(bytesToHex) ?? [])
-    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + new Set([...came, ...shown]).size)
+    const shown = (await Promise.all(['authority', 'feed', 'secret'].map(domain => joiner.session.peerCheckpoint(domain, 1 << 30)))).flatMap(offered => offered?.checkpoint.votes ?? [])
+    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + new Set([...came.map(decodeAnyEntry), ...shown].map(({ seal }) => bytesToHex(seal.signatures[0]!))).size)
     // What it started from, it offers its own peers
     expect((await joiner.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(joiner.session.checkpointBaseOf('feed')!.throughMs)
 

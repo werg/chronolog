@@ -2539,9 +2539,7 @@ export class LogSession {
     return { entries: this.#serviceCursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
   }
 
-  #pullAfterAuthorityWrite(from: ServiceCursor, { entry, keys }: GivenEntry, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
-    // It comes back without the keys the service was given with it: a keyring's may be new here
-    for (const [, key] of keys) this.keys.add(key)
+  #pullAfterAuthorityWrite(from: ServiceCursor, { entry }: GivenEntry, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
     this.#handIn(AUTHORITY_DOMAIN, result.entry.copy, entry)
     const page = result.authorityPage === undefined ? undefined : this.#withOwn(AUTHORITY_DOMAIN, result.authorityPage, [])
     // A complete page must cover the write it came back with. Without one (the host could not read it), pull.
@@ -6638,7 +6636,9 @@ export class LogSession {
     return { ...given, keys: given.keys.filter(key => !this.#keysThere.has(idOfKey(key)!)) }
   }
 
+  /** The service took an entry with these keys. It answers without them, so one that came from here, such as a keyring's, is kept now. */
   #noteThere({ keys }: GivenEntry): void {
+    this.passKeys(keys)
     for (const key of keys) this.#keysThere.add(idOfKey(key)!)
   }
 
