@@ -43,7 +43,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
-| `clock` | what the author's clock said when the programs ran for them, where that was before the entry's date. Programs read it as `tx.clockMs`, and no rule goes by it. Earlier than the date, and by no more than the binding of each topic it writes allows (`config.clockBehindMs`, else `CLOCK_BEHIND`) | with commands |
+| `clock` | what the author's clock said when the programs ran for them, where that was before the entry's date. Programs read it as `tx.clockMs`, and no rule goes by it. Earlier than the date, and by no more than the bindings of the topics it writes allow (`config.clockBehindMs`, else `CLOCK_BEHIND`). A topic whose binding says nothing of it is given the date | with commands |
 | `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `came`, `place/0` …, `agree/0` … | section 11 | votes |
 
 **Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without

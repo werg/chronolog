@@ -1795,9 +1795,10 @@ export class DomainFoldEngine {
     return null
   }
 
-  /** How much older than its date the clock of an entry may be that writes `topic`. */
-  clockBehindMs(topic: string): number {
-    return this.#programs.get(this.programAt(topic) ?? '')?.clockBehindMs ?? 0
+  /** How much older than its date the clock of an entry may be that writes these topics: 0 where none of them allows one. Those that don't are given the date, and leave the others alone. */
+  clockBehindMs(topics: readonly string[]): number {
+    const most = topics.map(topic => this.#programs.get(this.programAt(topic) ?? '')?.clockBehindMs ?? 0).filter(ms => ms > 0)
+    return most.length === 0 ? 0 : Math.min(...most)
   }
 
   /** Why the clock that `written` saw is too old for what it writes, or null. */
@@ -1808,7 +1809,8 @@ export class DomainFoldEngine {
       note(programKey(name))
       // It is refused for that, or this device lacks the program and can't decide
       if (hash === undefined || !(this.#programs.has(hash) || this.#batches.has(hash))) continue
-      if (written.head.at! - written.clock > this.clockBehindMs(topic)) return `CLOCK_BEHIND:${topic}`
+      const most = this.clockBehindMs([topic])
+      if (most > 0 && written.head.at! - written.clock > most) return `CLOCK_BEHIND:${topic}`
     }
     return null
   }
@@ -1898,6 +1900,9 @@ export class DomainFoldEngine {
         const stagedOutcomes: CommandOutcomeRecord[] = []
         let factFailed = false
 
+        /** The clock that a program is given (`tx.clockMs`): one that goes by the date alone gets nothing else. */
+        const clockFor = (hash: string | undefined): number =>
+          writing.clock !== null && (entry.takes?.entry ?? entry).head.at! - writing.clock <= (this.#programs.get(hash ?? '')?.clockBehindMs ?? 0) ? writing.clock : effectiveTimeMs
         const getStagedState = (topic: string): unknown =>
           stagedState.has(topic) ? stagedState.get(topic) : this.#at.states.get(topic)
         const getStagedBinding = (topic: string): string | undefined =>
@@ -2085,7 +2090,7 @@ export class DomainFoldEngine {
             content: writing.content,
             shown: given,
             effectiveTimeMs,
-            clockMs: writing.clock ?? effectiveTimeMs,
+            clockMs: clockFor(getStagedBinding(topic)),
             domain: this.domain,
             label: this.label,
             topic,
@@ -2197,8 +2202,7 @@ export class DomainFoldEngine {
                 content: ctx.content,
                 shown: ctx.shown,
                 effectiveTimeMs: ctx.effectiveTimeMs,
-                // A topic that goes by the date alone is given nothing else
-                clockMs: writing.clock !== null && (entry.takes?.entry ?? entry).head.at! - writing.clock <= (targetProg.clockBehindMs ?? 0) ? writing.clock : effectiveTimeMs,
+                clockMs: clockFor(targetHash),
                 domain: ctx.domain,
                 label: ctx.label,
                 topic: target,

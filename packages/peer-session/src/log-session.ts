@@ -8574,7 +8574,7 @@ export class LogSession {
     return {
       of: async (from, draft) => {
         const saw = from.clock ?? from.head.at!, topics = commandTopics(from)
-        const kept = ran(from) && topics.every(t => draft.at - saw <= (this.#engines.get(domain)?.clockBehindMs(t) ?? 0))
+        const kept = ran(from) && draft.at - saw <= (this.#engines.get(domain)?.clockBehindMs(topics) ?? 0)
         const unclaimed = draft.notes!.filter(n => n.relation !== 'claim')
         // In a private domain what it claims is sealed for who could read at its date. Another epoch by now: it is claimed once more
         const stays = this.#epochAt(domain, from.head.at!) === this.#epochAt(domain, draft.at)

@@ -491,8 +491,8 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   }
 
   // Its date, and what the clock said when its programs ran. It is dated when it goes out: one that ran for longer than the voters wait would come too
-  // late for good. The two are apart only where all its topics allow it, and else what goes by the date runs anew
-  const behindMs = topics.length === 0 ? 0 : Math.min(...topics.map(t => session.engines.get(domain)?.clockBehindMs(t) ?? 0))
+  // late for good. The two are apart only as far as its topics allow
+  const behindMs = session.engines.get(domain)?.clockBehindMs(topics) ?? 0
   let at = draft.at, clock = ran != null && at - ran <= behindMs ? ran : at
   // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
   const said = draftOf(entry)
@@ -541,12 +541,12 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       if (entry.family !== null) separateClaims = claims
       else for (let tries = 0; claims.length > 0;) {
         // Dated anew it asks for the same only where its programs go by the clock
-        const dated = !byDate && date(), other = dated && !(clock < at && at - clock <= behindMs)
+        const dated = !byDate && date()
         // Sealed for who may read at its date
         if (dated && label !== 'public') claims = await claimsFor(session, domain, executions, at)
         make(claims)
-        const before = session.foldMoves(domain)
-        const final = await known(entry) ?? (other || before !== movedAt ? null : await attest(entry))
+        const moved = session.foldMoves(domain) !== movedAt
+        const final = await known(entry) ?? (dated || moved ? null : await attest(entry))
         const confirmed: AttestedFold['answers'] = final?.answers ?? new Map()
         if (final !== null && executions.size === confirmed.size && [...executions].every(([key, a]) => {
           const b = confirmed.get(key)
@@ -557,10 +557,18 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
         }
         const now = session.foldMoves(domain)
         if (now === movedAt) {
-          if (!other) throw new Error('ATTESTATION_REQUEST_CHANGED')
-          // They go by the date: it keeps the one they ran with. Where that comes too late it is written again (`LogSession.#writeAgain`)
-          byDate = true
-          writing.take(at = clock = ranOn)
+          if (!dated) throw new Error('ATTESTATION_REQUEST_CHANGED')
+          if (final === null) {
+            // One goes by the date and would have to run again: it keeps the one they ran with. Where that comes too late it is written again (`LogSession.#writeAgain`)
+            byDate = true
+            writing.take(at = clock = ranOn)
+          } else {
+            // At its new date it asks for less, for one because a limit has passed and it refuses: it claims what is left
+            executions = final.answers
+            ranOn = at
+          }
+          claims = await claimsFor(session, domain, executions, at)
+          if (claims.length === 0) make()
           continue
         }
         // Other writes folded meanwhile, and it asks something else on what they left: it claims that

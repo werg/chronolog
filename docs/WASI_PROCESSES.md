@@ -60,8 +60,9 @@ The descriptor links its program, so whoever keeps the descriptor keeps the code
 #### A run that takes long
 
 An entry is dated when it goes out, after its programs ran on the author's device. The clock that the run saw (`tx.clockMs`) stands beside the date, and may be as much older as the topic's
-binding allows: `config: { clockBehindMs: 86_400_000 }` for a day. **Give each topic that runs programs this, and the drives they write to.** Without it the clock is the date. Then a run that takes
-longer than its signers wait is refused as too late, and runs again.
+binding allows: `config: { clockBehindMs: 86_400_000 }` for a day. **Give each topic that runs programs this, and the drives they write to.** One without it is given the date as its clock, and
+doesn't hold up the others in the same write. Only if it runs something itself that goes by the time, the whole write keeps the date it began with: then a run that takes longer than its signers wait
+is refused as too late, and runs again.
 
 - With it a run is made once, however long it takes, and whatever others write meanwhile. It runs again only if somebody changed what it read.
 - The same goes for a write that waited offline, and for a simulation that the person looked at for a while: `submit({ ...asked, from: trial })`.
