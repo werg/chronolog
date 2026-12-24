@@ -106,7 +106,6 @@ import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 import { compileInstrumentedWasiModule } from '@chronolog/materializer';
 import { DEFAULT_NANODA_MAX_MEMORY_BYTES, runNanodaKernelWasi } from './packages/verify/src/lean.ts';
 import { buildInvocationWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
-import { pinnedFixture } from './packages/materializer/src/pinned-continuation-fixture.ts';
 import { runWasmContinuationQuantum } from './packages/materializer/src/wasm-continuation-prototype.ts';
 import { createContinuationWorkMeter, createInterruptWorkMeter } from './tools/prototypes/continuation-work.mjs';
 
@@ -151,18 +150,6 @@ async function finitePrefixProbe(wasmModule) {
     return { definition: definitionRef, seed: seedRef, head: view.ref, state: verified.stateRef,
       sequence: verified.sequence, status: verified.status };
   } finally { sandbox.dispose(); coldSandbox.dispose(); }
-}
-
-async function pinnedAdapterProbe() {
-  const example = await pinnedFixture();
-  const producer = await example.open();
-  const view = await producer.advance({ target: 3, maxTransitions: 3 });
-  const cold = await example.open(example.table({ cas: new ContentAddressedStore({ store: example.store }) }));
-  const replay = await cold.verifyCandidate(view.ref, 3);
-  if (replay.ref !== view.ref || replay.stateRef !== await example.put(3) || example.executed.length !== 6) {
-    throw new Error('continuation_adapter_replay_failed');
-  }
-  return { fn: example.fn, definition: example.definitionRef, seed: example.seedRef, head: view.ref, state: replay.stateRef };
 }
 
 async function continuationProbe() {
@@ -449,7 +436,7 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
       processDrv: processResult.drvRef, processOut: processResult.outputRef, application, continuation,
       lean: await leanProbe(leanExportBytes, nanodaBytes),
       native: nativeProbe(), sharedWork: sharedWorkProbe(), interruptWork: interruptWorkProbe(),
-      finitePrefix: await finitePrefixProbe(wasmModule), pinnedAdapter: await pinnedAdapterProbe() };
+      finitePrefix: await finitePrefixProbe(wasmModule) };
 
   } finally {
     sandbox.dispose();

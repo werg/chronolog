@@ -703,7 +703,7 @@ export type LogMomentTarget = { readonly factId: string } | { readonly atMs: num
 export interface LogMomentPending {
   readonly domain: string
   readonly factId: string
-  /** Why it waits (`DERIVATION_AWAITING_ATTESTATION:<drv>`, `CONTINUATION_EXECUTION_REQUIRED:<drv>`, missing content, ...). */
+  /** Why it waits (`DERIVATION_AWAITING_ATTESTATION:<drv>`, missing content, ...). */
   readonly reason: string
 }
 
@@ -903,10 +903,6 @@ export interface LogSessionOptions {
      */
     readonly derive?: {
       readonly policy: DerivePolicy
-      /** Locally installed implementations keyed by exact public continuation descriptor. */
-      readonly continuationRunners?: NonNullable<DerivationTableOptions['continuationRunners']>
-      /** Locally reexecute at most this many missing continuation predecessors per request (0–255, default 0). */
-      readonly maxContinuationReplaySteps?: number
       /**
        * Attest what this device runs for others:
        * - `'own'`: application submissions attach inline claims by default. Replaying a peer's
@@ -918,13 +914,7 @@ export interface LogSessionOptions {
        *   `publishAttestations()` once settled and folded in global order.
        */
       readonly attest?: boolean | 'deferred' | 'own'
-      /**
-       * Chronolog's pinned receipt verifier (`assets/receipt-verifier.wasm`, refused
-       * unless it hashes to the pinned digest) and the jet images this replica trusts. With it, a
-       * `wasi-proc-v3` derivation can verify a process proof in-process (`chronolog_proc.zk_verify`,
-       * a fixed charge: `zk verify` in a shell); without it such a run faults and this replica
-       * waits for others' answers instead of answering differently.
-       */
+      /** Which jet images this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
       readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
       /**
        * Which answers taken from claims this replica runs itself (`VerificationPolicy`), before a
@@ -942,7 +932,7 @@ export interface LogSessionOptions {
        * pending, never refused, and the reducer never sees it. The fold goes on from that fact when
        * a claim for it arrives, when the time passes (checked on sync), when this device writes to
        * the domain, on `resolvePending`, or before a release. Omitted: it runs at once.
-       * `Infinity`: only on need. Never applies to continuations, to this device's own facts, or to
+       * `Infinity`: only on need. Never applies to this device's own facts, or to
        * a `claims-only` replica (which waits instead).
        */
       readonly deferUnclaimedMs?: number

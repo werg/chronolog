@@ -10,7 +10,6 @@ export type ExecutionProfileId =
   | 'wasm-pure'
   | 'wasi-cas-v1'
   | 'wasi-proc-v3'
-  | 'wasm-continuation-v1'
   | 'datalog-v1'
   | 'riscv-linux-v1'
   /** A finality verifier program (docs/SOVEREIGN_DOMAINS.md §3): pinned wasm, float-free, zero-import, fuel- and memory-bounded. */

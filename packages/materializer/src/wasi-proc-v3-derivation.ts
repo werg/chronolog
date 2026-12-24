@@ -6,7 +6,6 @@ import {
 } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { executeWasiProcV3, fitsWasiProcV3Output, readWasiProcV3Descriptor, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 
 /** One complete `wasi-proc-v3` run: what a reducer passes to `derive`, and nothing else that it depends on. */
 export interface WasiProcV3Run {
@@ -40,7 +39,6 @@ export async function putWasiProcV3Derivation(cas: ContentAddressedStore, run: W
  */
 export async function runWasiProcV3Derivation(
   drv: ChronologDerivationNode, inputs: Readonly<Record<string, string>>, cas: ContentAddressedStore, partition: CasPartition,
-  zkVerifier?: WasiProcessVerifierSource | (() => Promise<WasiProcessVerifierSource>),
 ): Promise<{ readonly outputRef: string; readonly rejected?: string }> {
   const from = readPartition(partition)
   const descriptor = await readWasiProcV3Descriptor(cas, drv.fn, from)
@@ -56,7 +54,6 @@ export async function runWasiProcV3Derivation(
   }
   const { output } = await executeWasiProcV3({
     cas, descriptor, partition, inputs: await read(inputs.inputs), context: inputs.context === undefined ? null : await read(inputs.context),
-    ...(zkVerifier === undefined ? {} : { zkVerifier }),
   })
   const answer: JsonValue = fitsWasiProcV3Output(output) ? output : { rejected: 'wasi:output_too_large' }
   const outputRef = casRef(await cas.put(utf8(canonicalJson(answer)), contentResourceHashes([answer]), partition))

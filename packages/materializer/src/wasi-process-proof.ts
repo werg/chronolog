@@ -9,7 +9,7 @@ import {
   type CasPartition, type ChronologProgramLimits, type ContentAddressedStore,
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
-import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
+import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY } from './wasi-process-verifier.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
@@ -676,7 +676,7 @@ export interface WasiProcessExpectation {
   readonly output?: JsonValue
 }
 
-export interface VerifyWasiProcessReceiptOptions extends WasiProcessVerifierSource {
+export interface VerifyWasiProcessReceiptOptions {
   readonly fuel?: FuelMeter
 }
 export interface VerifyWasiProcessProofOptions extends VerifyWasiProcessReceiptOptions {
@@ -685,8 +685,8 @@ export interface VerifyWasiProcessProofOptions extends VerifyWasiProcessReceiptO
   /** The salt of the expected invocation, to check disclosed reads (zero when public). */
   readonly salt?: Uint8Array
 }
-const VERIFY_WASI_PROCESS_RECEIPT_OPTIONS = optionKeys<VerifyWasiProcessReceiptOptions>()(['verifierWasm', 'precompiledModules', 'fuel'])
-const VERIFY_WASI_PROCESS_PROOF_OPTIONS = optionKeys<VerifyWasiProcessProofOptions>()(['verifierWasm', 'precompiledModules', 'fuel', 'trustedJetImages', 'expect', 'salt'])
+const VERIFY_WASI_PROCESS_RECEIPT_OPTIONS = optionKeys<VerifyWasiProcessReceiptOptions>()(['fuel'])
+const VERIFY_WASI_PROCESS_PROOF_OPTIONS = optionKeys<VerifyWasiProcessProofOptions>()(['fuel', 'trustedJetImages', 'expect', 'salt'])
 const WASI_PROCESS_EXPECTATION = optionKeys<WasiProcessExpectation>()(['module', 'invocation', 'output'])
 
 export interface WasiProcessVerdict {
@@ -758,7 +758,7 @@ export async function verifyWasiProcessProof(
 }
 
 /**
- * Check a receipt with the pinned verifier (`receipt-verifier.wasm`), metered by `fuel`:
+ * Check a receipt with the pinned verifier, metered by `fuel`:
  * against the compiled-in reference image, or against an explicit (already trusted) jet image.
  */
 export async function verifyWasiProcessReceipt(
@@ -766,19 +766,11 @@ export async function verifyWasiProcessReceipt(
   options: VerifyWasiProcessReceiptOptions = {},
 ): Promise<void> {
   assertKnownOptions(options, VERIFY_WASI_PROCESS_RECEIPT_OPTIONS, 'verifyWasiProcessReceipt')
-  const verifier = await wasiProcessReceiptVerifier(options)
+  const verifier = await wasiProcessReceiptVerifier()
   verifier.verify(input, { ...(options.fuel === undefined ? {} : { fuel: options.fuel }), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
 }
 
 export interface WasiProcessProofOptions {
-  /** The pinned verifier (`assets/receipt-verifier.wasm`); checked against its pinned digest. */
-  readonly verifierWasm?: Uint8Array
-  /**
-   * Load `verifierWasm` when first needed (a proof to adopt, a run's first `zk_verify`), not before:
-   * a replica that never meets a proof never reads it. Its bytes are checked like `verifierWasm`.
-   */
-  readonly loadVerifier?: () => Promise<Uint8Array>
-  readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
   /** Jet images this replica reproduced or otherwise trusts (data, never a callback). */
   readonly trustedJetImages?: ReadonlySet<string>
   readonly fuel?: FuelMeter
@@ -862,12 +854,8 @@ export async function adoptWasiProcessProof(
   const invocation = normalizeWasiProcessInvocation(mounted, inputs, await wasiProcV3Stdin(cas, isRecord(inputs) ? inputs : {}, partition), {
     toolEnv: root.env, executables, ...(root.limits === undefined ? {} : { programLimits: root.limits }),
   })
-  // Bound first, then verified: the verifier is read only for a proof that names this run
-  const { loadVerifier, ...verify } = options
-  const verifierWasm = verify.verifierWasm ?? (loadVerifier === undefined ? undefined : await loadVerifier())
-  const verdict = await verifyWasiProcessProof(cas, proof, {
-    ...verify, ...(verifierWasm === undefined ? {} : { verifierWasm }), expect: { module: root.module, invocation },
-  })
+  // Bound first, then verified: the verifier is loaded only for a proof that names this run
+  const verdict = await verifyWasiProcessProof(cas, proof, { ...options, expect: { module: root.module, invocation } })
   // Only now the programs: reading and lowering up to 256 of them is work nobody without a valid proof may ask for
   await checkProvedPrograms(cas, partition, executables)
   // A proven output must be the one this runtime records for the run: posix/v1 writes inline.

@@ -1,10 +1,9 @@
-import { createReceiptVerifier, type ReceiptProof } from '../../packages/materializer/src/receipt-runtime.js'
-import { RECEIPT_VERIFIER_METERED_SHA256 } from '../../packages/materializer/src/receipt-verifier-artifact.js'
+import type { ReceiptProof } from '../../packages/materializer/src/receipt-runtime.js'
+import { installReceiptVerifierModule, wasiProcessReceiptVerifier } from '../../packages/materializer/src/wasi-process-verifier.js'
 import { FuelMeter } from '../../packages/materializer/src/wasm-sandbox.js'
 
 /** The committed process receipts (proofs/wasi/fixtures/proofs) under the pinned checker: the same answers and fuel in Node, Chromium and workerd. */
 export interface ProbeInput {
-  wasm: number[]
   /** `image`: a jet's, 32 bytes. Without it the receipt is one of the reference image. */
   proofs: { name: string; receipt: number[]; journal: number[]; image?: number[] }[]
 }
@@ -15,10 +14,10 @@ function assert(value: unknown, message: string): asserts value { if (!value) th
 const changed = (bytes: Uint8Array, at: number) => bytes.map((b, i) => i === at ? b ^ 1 : b)
 
 export async function probe(input: ProbeInput, staticModule?: WebAssembly.Module): Promise<ProbeResult> {
-  const started = performance.now(), wasm = Uint8Array.from(input.wasm)
-  // A runtime that compiles nothing is given the metered module, which counts only under its pinned hash
-  const verifier = staticModule === undefined ? await createReceiptVerifier(wasm)
-    : await createReceiptVerifier(undefined, { precompiledModules: { [RECEIPT_VERIFIER_METERED_SHA256]: staticModule } })
+  const started = performance.now()
+  // A runtime that compiles nothing is given the metered module
+  if (staticModule !== undefined) installReceiptVerifierModule(staticModule)
+  const verifier = await wasiProcessReceiptVerifier()
   const fuel: Record<string, number> = {}
   let refused = 0
   const refuses = (what: string, run: () => void) => {
@@ -45,12 +44,6 @@ export async function probe(input: ProbeInput, staticModule?: WebAssembly.Module
     refuses(`${name} for another image`, () => verifier.verify({ receipt, journal, image: image === undefined ? new Uint8Array(32).fill(1) : changed(image, 0) }))
     if (image !== undefined) refuses(`${name} as the reference image's`, () => verifier.verify({ receipt, journal }))
     refuses(`${name} on too little fuel`, () => verifier.verify(proof, { fuel: new FuelMeter(first.used - 1) }))
-  }
-  if (staticModule === undefined) {
-    let took = true
-    try { await createReceiptVerifier(changed(wasm, wasm.length - 1)) } catch { took = false }
-    assert(!took, 'taken: another checker')
-    refused++
   }
   return { fuel, refused, ms: Math.round(performance.now() - started) }
 }

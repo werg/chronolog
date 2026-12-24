@@ -33,7 +33,7 @@ const proofs = await Promise.all((await readdir(fixtures)).sort().map(async name
   }
 }))
 assert(proofs.some(p => p.image === undefined) && proofs.some(p => p.image !== undefined), 'a proof on the reference image and one on a jet')
-const input = { wasm: [...await readFile(`${assets}/receipt-verifier.wasm`)], proofs }
+const input = { proofs }
 
 const entry = `${root}test/receipt-verifier/probe.ts`
 for (const platform of /** @type {const} */ (['node', 'browser'])) {
