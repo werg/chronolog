@@ -1,5 +1,6 @@
 import { SessionError } from './operation-error.js'
-import { BranchHistory, branchEntry, branchWrite } from './branch-history.js'
+import { BranchHistory, branchEntry } from './branch-history.js'
+import { branchWrite } from './branch-write.js'
 import type { BranchJournal } from './branch-journal.js'
 import type { LogApplicationSession, LogSimulation, LogSubmission } from './log-application.js'
 import {

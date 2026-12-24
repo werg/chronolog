@@ -6,10 +6,12 @@ import { bytesToHex, hexToBytes, type PrincipalId, sameStep } from '@chronolog/c
 import { MAX_OUT, readVoteRoot, voteParts, type RootVote, type VoteOut } from '@chronolog/kernel'
 import { personOf } from './authority-members.js'
 import type { AuthorityRoots } from './authority-roots.js'
-import { AUTHORITY_DOMAIN, type AuthorityRegisters, deviceSubjectOf } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, type AuthorityAssertion, type AuthorityRegisters, deviceSubjectOf } from './datalog-authority.js'
 import { type EntryLogs, votesDomain } from './entry-log.js'
+import type { Approver } from './log-approver.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
+import type { AuthorityFactResult } from './log-session-types.js'
 import { signVote } from './own-votes.js'
 import { earlyGrounds } from './seat-news.js'
 import type { EarlyAuthority, SignedAuthority } from './seats-between-logs.js'
@@ -117,6 +119,33 @@ export async function signEarly(access: () => EarlyAccess, tookMs: number, proof
   }
   await sendVotes()
   return true
+}
+
+/** What `askForRemoval` needs besides. `votes`: this device has read its votes. `change`: puts an entry of the authority out, dated now. */
+export interface RemovalDesk {
+  readonly approver: Approver
+  readonly creator: PrincipalId
+  readonly votes: boolean
+  change(made: (atMs: number) => Promise<AuthoredEntry>): Promise<AuthorityFactResult>
+}
+
+/** `LogSession.askForRemoval`. */
+export async function askForRemoval(access: () => EarlyAccess, { approver, creator, votes, change }: RemovalDesk, gone: readonly PrincipalId[], says: readonly AuthorityAssertion[], by: PrincipalId | null): Promise<{ readonly vote: () => Promise<void>; readonly fact: () => Promise<AuthorityFactResult | null> }> {
+  const approvals = await import(/*! @chronolog-lazy */ './session-approvals.js')
+  const { logId, identity, view } = access(), registers = view?.latest().registers
+  const vote = by !== null && registers !== undefined && registers.askedMs !== 0 && votes ? await earlyVote(access, by, putsOut(registers, gone, identity.id)) : null
+  const word = vote === null || vote === 'said' ? null : { says: vote, by: by! }
+  const made = word === null && says.length === 0 ? {} : await approvals.askForRemoval({ logId, creator, approver: approvals.withDevice(approver, registers, identity) }, word, says)
+  return {
+    vote: async () => {
+      if (made.vote === undefined) return
+      const { entries, passKey, sendVotes } = access(), { entry, keys } = await made.vote(earlyVoteAt(access(), by!))
+      for (const [, key] of keys) passKey(key)
+      await entries.give(votesDomain(AUTHORITY_DOMAIN), entry)
+      await sendVotes()
+    },
+    fact: async () => (made.fact === undefined ? null : change(made.fact)),
+  }
 }
 
 /** How far a removal goes. `here`: only on this log, until one of `waitsFor` is open again, enough of whom sign for it, or one of the owner's proofs says it: none are named where only a proof can. */

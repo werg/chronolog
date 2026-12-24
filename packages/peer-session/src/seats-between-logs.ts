@@ -10,10 +10,11 @@ import { personOf } from './authority-members.js'
 import { heardOf, logOf } from './authority-sources.js'
 import { heardLongAgo, removedPath } from './source-rules.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters } from './datalog-authority.js'
+import { type EarlyAccess, earlyAuthority } from './early-word.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import { audiencesOf, earlyGrounds, earlyNews, ownSeat, seatNews } from './seat-news.js'
 import { showRows, type ShowRowsAccess } from './show-rows.js'
-import type { ShownEntry } from './signed-root.js'
+import type { LogSigners, ShownEntry } from './signed-root.js'
 
 /** A state of the authority with the word of enough of the log's signers. */
 export interface SignedAuthority { readonly throughMs: number; readonly votes: readonly ShownEntry[]; readonly registers: AuthorityRegisters }
@@ -109,4 +110,22 @@ export async function newsBetween(here: AuthorityRegisters, there: ShowRowsAcces
     for (const { says, rows } of news) out.push({ says, shown: await show(there, signed, name, seen, rows) })
   }
   return out
+}
+
+/** `LogSession.seatFor`. `signers`: who signs for the log by its last step known. */
+export async function seatFor(own: EarlyAccess, there: ShowRowsAccess, { signers: { step, proofs } }: LogSigners, signed: SignedAuthority | null, source: string, audiences: readonly string[], whole: boolean): Promise<SaidWithRows | null> {
+  const device = own.identity.id, from = whole ? NO_STEP : step
+  // What they signed may be of a time before that step
+  if (signed !== null && [...own.view!.latest().registers.takeovers.values()].some(t => t.device === device)) return showSignIn(there, signed, source, audiences, device)
+  const seat = signed === null ? null : await showSeat(there, signed, source, audiences, device, from)
+  if (seat !== null) return seat
+  const word = (await earlyAuthority(own, signed?.throughMs ?? 0)).find(({ by }) => by in proofs)
+  return word === undefined ? null : showPlace(there, word, source, audiences, device, from)
+}
+
+/** `LogSession.newsFor`: what enough signers signed, else what one key said since. */
+export async function newsFor(here: AuthorityRegisters, own: EarlyAccess, there: ShowRowsAccess, signed: SignedAuthority | null, device?: PrincipalId): Promise<readonly SaidWithRows[]> {
+  if (namesOf(here, own.logId).length === 0) return []
+  const news = signed === null ? [] : await newsBetween(here, there, signed, device)
+  return news.length > 0 ? news : earlyBetween(here, there, signed, await earlyAuthority(own, signed?.throughMs ?? 0), device)
 }
