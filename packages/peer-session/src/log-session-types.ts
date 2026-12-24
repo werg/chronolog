@@ -339,7 +339,10 @@ export interface BootResponse {
 }
 
 /** What the service says of an entry it holds: enough to know it by. Whoever handed it in has the rest. */
-export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'>
+export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'> & {
+  /** Of a vote that counts: the entries it lists that the service took from nobody so far, at most `MAX_WANTED`. Its voter gives them. */
+  readonly wants?: readonly string[]
+}
 
 /** The entry declares content of which these nodes are nowhere on the service: whoever has them sends them (`putContent`), and the entry again. */
 export interface ContentUnavailable {
@@ -475,6 +478,8 @@ export interface PendingEntry {
   readonly said: LogEntry | null
   /** The whole keys of those who signed it. */
   readonly keys: readonly WholeKey[]
+  /** What it names, as a vote, that isn't here. */
+  readonly wants: readonly string[]
 }
 
 /** A relayed signal as a reader receives it. */
@@ -1151,6 +1156,8 @@ export interface PullAfterResponse {
   readonly votes: readonly StoredLogEntry[]
   /** Pass back as `votesAfter`. */
   readonly nextVotes: string
+  /** Entries that votes on the domain name and the service doesn't hold, at most `MAX_WANTED`: whoever has one gives it. */
+  readonly wants?: readonly string[]
   /** Where the service has the log back from a device, and signs nothing in it (`StoredLogMeta.restored`): the name of its store. */
   readonly restored?: string
 }
@@ -1191,6 +1198,8 @@ export interface CertificatePage {
   readonly more: boolean
   /** The end of the longest chain the service holds, under the log's last step if it has a batch of it; null: none. */
   readonly tip: { readonly height: number; readonly head: string } | null
+  /** Entries that the certificates here name and that the service doesn't hold, at most `MAX_WANTED`: whoever has one gives it. */
+  readonly wants: readonly string[]
 }
 
 /** Whether anything can make the domain final: signers who vote, or a verifier that certifies its batches. */

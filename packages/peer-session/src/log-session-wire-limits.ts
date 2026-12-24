@@ -32,6 +32,9 @@ export const BOOT_DELTA_ENTRIES = 256
 /** Most certificates of the `settled-sequence` lane one `putCertificates` call takes. */
 export const PUT_CERTIFICATES_BATCH = 16
 
+/** Entries one answer about certificates names at most as missing (`CertificatePage.wants`). */
+export const MAX_WANTED = 256
+
 /** Bytes of proofs and ids one `putCertificates` call carries at most, beyond its first certificate. */
 export const PUT_CERTIFICATES_BYTES = 512 * 1024
 
@@ -43,6 +46,10 @@ export const SUBMIT_BATCH_ENTRIES = 256
  * limit), and a page of entries carries beyond its first entry.
  */
 export const LOG_BATCH_BYTES = 2 * 1024 * 1024
+/** An entry has to fit one request. Said where it is made: once it is kept, every sync would fail to deliver it. */
+export function checkEntrySize(entry: Uint8Array): void {
+  if (entry.length > LOG_BATCH_BYTES) throw new Error(`ENTRY_TOO_LARGE:${entry.length}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
+}
 
 /** Target for a multi-node upload or download. A single larger CAS node travels alone. */
 export const LOG_SERVICE_CONTENT_BATCH_BYTES = 2 * 1024 * 1024

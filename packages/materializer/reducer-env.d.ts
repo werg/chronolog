@@ -211,8 +211,8 @@ declare module 'chronolog/reducer' {
      * What another topic made for this write comes with `applies`, never by comparing ids in a state.
      */
     readonly opId: string
-    /** In `applyFrom` alone: the topic that sent these commands, and the hash of its program. Only the fold sets it. */
-    readonly from?: { readonly topic: string; readonly program: string }
+    /** In `applyFrom` alone: the topic that sent these commands, the hash of its program, and the id of the command it sent them with. Only the fold sets it. */
+    readonly from?: { readonly topic: string; readonly program: string; readonly opId: string }
     /**
      * Page log: the fact id of the write being folded, shared by every part of a multi-part write.
      * It is the id the fold's last writes name once the write is accepted (`ctx.topicLastOpId`,

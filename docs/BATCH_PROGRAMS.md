@@ -93,8 +93,8 @@ device that runs the program, never the service.** The service holds and passes 
   member's account: it may cost as much as one sender's, and no other member's proposals suffer from it.
 - **The service hands such an entry on** to the voters and orderers that are connected, stores nothing, and answers `VOTERS_JUDGE` with their number. With `voters: 0`
   nobody there can check it now. It hands on up to `HANDED_ON` for each caller (`caller` of `createLogServiceHandler`) and in all, and a voter can ask it to hand on
-  nothing more from one caller for a while. Once a batch or a vote names the entry the service takes it, from whoever brings it: whoever gives it that batch
-  gives it the entry too. Where the log has the service itself vote on the domain, the service stores it at once, because that is what it votes for.
+  nothing more from one caller for a while. Once a batch or a vote names the entry the service takes it, from whoever brings it: it says which ones it
+  still lacks (`wants`, in the answer to a vote, about certificates and to a pull), and a device that has one gives it. Where the log has the service itself vote on the domain, the service stores it at once, because that is what it votes for.
 - **The payer's device keeps the entry** until it is in. It goes to the service again when a voter comes, when a batch names it, when something it reads changed here, or
   after batches that came without it, twice as many each time. Never by the clock.
 - **A service that lies stops nothing.** It may say that nobody is there, or say that it handed the entry on and drop it. Over any link to a voter the entry still

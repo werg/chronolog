@@ -155,3 +155,68 @@ it('what a write sent to other topics is applied with it and never again: not by
   expect(await write(b, [send('sender', [])], 'once')).toMatchObject({ status: 'accepted' })
   expect(await state(b)).toBe(after)
 }, 60_000)
+
+/** Sends what it is told to. Also says who sent it something. */
+const RELAY = `export default {
+  reduce(state, tx) {
+    if (tx.intent === 'applyFrom') return { ok: true, state: [...(state ?? []), { opId: tx.opId, from: tx.from }] };
+    if (tx.payload.from) return { ok: true, state: [...(state ?? []), { opId: tx.opId, from: tx.from ?? null }] };
+    return { ok: true, state: state ?? [], result: tx.opId, applies: tx.payload.send ?? [] };
+  },
+  query(state) { return state ?? []; },
+};`
+
+it('what a write made leads back to the command that sent it, and only a trial says what was sent', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), ada = createLogIdentity()
+  const genesis = await createLog(host, { creator: ada, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['run', 'heard', 'drive'] }] })
+  const a = await LogApplicationSession.open({ genesis, identity: ada, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  context.onTestFinished(() => a.close())
+  await a.sync()
+  const imports = await seedStandardModules(a.cas), relay = `cas:sha256-${await a.cas.put(utf8(RELAY), [], 'public')}`, config = { takesFrom: ['run'] }
+  expect((await a.session.bindTopic({ domain: 'app', topic: 'run', module: relay, imports: {} })).ok).toBe(true)
+  expect((await a.session.bindTopic({ domain: 'app', topic: 'heard', module: relay, imports: {}, config })).ok).toBe(true)
+  expect((await a.session.bindTopic({ domain: 'app', topic: 'drive', module: imports['chronolog/vfs']!, imports, config })).ok).toBe(true)
+  await a.sync()
+  const write = (path: string, text: string) => ({ command: 'writeFile', arguments: { path, text } })
+  const heard = { topic: 'heard', commands: [{ command: 'note', arguments: {} }] }, files = { topic: 'drive', commands: [write('/a', '1'), write('/b', '2')] }
+  const updates = [{ topic: 'run', input: { send: [] } }, { topic: 'run', input: { send: [heard, files] } }]
+  const statOf = (path: string) => a.query<{ opId: string }>('drive', { query: 'stat', arguments: { path } })
+
+  // The trial shows what the second command would send, once each for both, and changes nothing
+  const trial = await a.simulate({ operationId: 'one', updates })
+  expect(trial.outcomes.map(o => o.applies)).toEqual([undefined, [heard, files]])
+  expect(await statOf('/a')).toBeNull()
+
+  const op = await a.submit({ operationId: 'one', updates }), done = await op.materialized(), id = op.commandIds[1]!
+  expect(done).toMatchObject({ outcome: 'accepted' })
+  expect(JSON.stringify(done)).not.toContain('applies')
+  const engine = a.session.getEngine('app')
+  for (const outcome of engine.listOutcomes()) expect(outcome).not.toHaveProperty('applies')
+  expect(engine.getOutcome(op.id, 1)).toMatchObject({ status: 'accepted', result: id })
+
+  // Both topics hear of the same command, and both files name it; the commands they ran as have ids of their own
+  const [from] = await a.query<{ opId: string; from: { topic: string; program: string; opId: string } }[]>('heard', null)
+  expect(from!.from).toEqual({ topic: 'run', program: engine.topicPrograms().get('run'), opId: id })
+  expect(op.commandIds).not.toContain(from!.opId)
+  expect([(await statOf('/a')).opId, (await statOf('/b')).opId]).toEqual([id, id])
+  // A file that its author writes themselves names that command
+  const own = await a.submit({ updates: [{ topic: 'drive', input: { command: 'writeFile', arguments: { path: '/c', text: '3', from: { topic: 'run', program: from!.from.program, opId: id } } } }] })
+  expect(await own.materialized()).toMatchObject({ outcome: 'accepted' })
+  expect((await statOf('/c')).opId).toBe(own.commandIds[0])
+  // Nor does saying so in one's own command make anybody its sender
+  const claims = await a.submit({ updates: [{ topic: 'heard', input: { from: from!.from } }] })
+  expect(await claims.materialized()).toMatchObject({ outcome: 'accepted' })
+  expect((await a.query<unknown[]>('heard', null)).at(-1)).toEqual({ opId: claims.commandIds[0], from: null })
+
+  // A branch says it for each write, and keeps none of it in what is still to be published
+  const branch = await a.branch()
+  context.onTestFinished(() => branch.close())
+  const there = await branch.submit({ updates: [{ topic: 'run', input: { send: [heard] } }] })
+  expect(there.outcomes.map(o => o.applies)).toEqual([[heard]])
+  expect(branch.pending[0]!.outcomes[0]).toMatchObject({ outcome: 'accepted' })
+  expect(branch.pending[0]!.outcomes[0]).not.toHaveProperty('applies')
+  // What is refused was not sent
+  const refused = await a.simulate({ updates: [{ topic: 'run', input: { send: [heard, { topic: 'drive', commands: [write('/a/b', 'below a file')] }] } }] })
+  expect(refused.outcomes).toMatchObject([{ outcome: 'rejected' }])
+  expect(refused.outcomes[0]).not.toHaveProperty('applies')
+})

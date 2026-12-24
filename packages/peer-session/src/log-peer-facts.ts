@@ -46,7 +46,7 @@
  * domain's signers (docs/FINALITY.md), wherever they travel.
  *
  * Wire: each message is CBOR binary (`encodeKernelCbor`), `{ t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
- * It names no version: a link opens only between two devices of one `CHRONOLOG_PROTOCOL` (`log-link.ts`).
+ * An entry or a certificate too large for that goes in parts (`part`). It names no version: a link opens only between two devices of one `CHRONOLOG_PROTOCOL` (`log-link.ts`).
  *
  * Keys: an entry names its signers by their ids. Their whole keys go beside the first of their entries a link carries
  * (`keys`), votes like all others, and are asked for where they are missing (`key-want`).
@@ -62,12 +62,16 @@ import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry, NegentropyReconcile
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
 import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
+import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
+import { reportFault } from './report-fault.js'
 import { packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { LogCheckpoint, TransferredCasNode } from './log-session-types.js'
 
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
 export const PEER_FACT_MAX_MESSAGE_BYTES = 1_048_576
+/** The most that travels in parts: one entry as large as there can be (`LOG_BATCH_BYTES`) with its signers' keys, or one certificate. */
+const MAX_WHOLE_BYTES = 2 * LOG_BATCH_BYTES
 /** Batch bounds for one `entries` / `votes` message. */
 const BATCH_ITEMS = 256
 const BATCH_BYTES = 512 * 1024
@@ -130,6 +134,8 @@ const MAX_HINT_BYTES = 16 * 1024
 const MAX_SEATS = 256
 const MAX_SEAT_CHARS = 128
 export type PeerFactMessage =
+  /** The next `bytes` of a message too large to go in one, of `total` in all. Its parts follow each other with nothing between. */
+  | { readonly t: 'part'; readonly total: number; readonly bytes: Uint8Array }
   | { readonly t: 'hint'; readonly d: string; readonly request: string; readonly commands: OperationHint['commands']; readonly expects: OperationHint['expects'] }
   /** Advertised topic affinity filter (`'*'` for all topics, or the peer's active topic set). */
   | { readonly t: 'interests'; readonly topics: readonly string[] | '*' }
@@ -191,10 +197,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Decode and shape-check one message (content is checked again on ingest). */
-export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
-  if (bytes.byteLength > PEER_FACT_MAX_MESSAGE_BYTES) fail('PEER_FACT_MESSAGE_TOO_LARGE')
+export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MAX_MESSAGE_BYTES): PeerFactMessage {
+  if (bytes.byteLength > maxBytes) fail('PEER_FACT_MESSAGE_TOO_LARGE')
   let value: unknown
-  try { value = decodeKernelCbor(bytes, { maxBytes: PEER_FACT_MAX_MESSAGE_BYTES, maxBlobBytes: PEER_FACT_MAX_MESSAGE_BYTES }) } catch { fail('PEER_FACT_MESSAGE_MALFORMED') }
+  try { value = decodeKernelCbor(bytes, { maxBytes, maxBlobBytes: maxBytes }) } catch { fail('PEER_FACT_MESSAGE_MALFORMED') }
   if (!isRecord(value) || typeof value.t !== 'string') fail('PEER_FACT_MESSAGE_MALFORMED')
   const domain = (): string => {
     if (typeof value.d !== 'string' || value.d.length === 0 || value.d.length > MAX_DOMAIN_CHARS) fail('PEER_FACT_DOMAIN_INVALID')
@@ -312,6 +318,11 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
           n.bytes instanceof Uint8Array && n.bytes.byteLength > 0 && n.bytes.byteLength <= PEER_NODE_MAX_BYTES)) fail('PEER_FACT_NODE_INVALID')
       return { t: 'nodes', nodes: nodes as unknown as { hash: string; bytes: Uint8Array }[] }
     }
+    case 'part': {
+      const { total, bytes: part } = value
+      if (!(part instanceof Uint8Array) || part.byteLength === 0 || !Number.isSafeInteger(total) || (total as number) > MAX_WHOLE_BYTES) fail('PEER_FACT_PART_INVALID')
+      return { t: 'part', total: total as number, bytes: part }
+    }
     case 'body-want':
     case 'body-none':
       if (typeof value.ref !== 'string' || !BODY_REF.test(value.ref)) fail('PEER_FACT_BODY_INVALID')
@@ -360,10 +371,23 @@ function isLogCheckpoint(cp: unknown): cp is LogCheckpoint {
     roots.every(r => typeof r === 'string' && FACT_ID.test(r))
 }
 
+const tooLarge = (bytes: number, most: number): never => fail(`PEER_FACT_MESSAGE_TOO_LARGE:${bytes}>${most}`)
+
 export function encodePeerFactMessage(message: PeerFactMessage): Uint8Array {
-  const bytes = encodeKernelCbor(message)
-  if (bytes.byteLength > (message.t === 'hint' ? MAX_HINT_BYTES : PEER_FACT_MAX_MESSAGE_BYTES)) fail('PEER_FACT_MESSAGE_TOO_LARGE')
+  const bytes = encodeKernelCbor(message), most = message.t === 'hint' ? MAX_HINT_BYTES : PEER_FACT_MAX_MESSAGE_BYTES
+  if (bytes.byteLength > most) tooLarge(bytes.byteLength, most)
   return bytes
+}
+
+/** `message` as it goes over a lane: whole, or in parts where an entry or a certificate makes it too large for one. */
+function framesOf(message: PeerFactMessage): Uint8Array[] {
+  if (message.t !== 'entries' && message.t !== 'certificates') return [encodePeerFactMessage(message)]
+  const whole = encodeKernelCbor(message), total = whole.byteLength
+  if (total <= PEER_FACT_MAX_MESSAGE_BYTES) return [whole]
+  // Results are a help, and never worth a part
+  if (message.t === 'entries' && message.results !== undefined) { const { results: _left, ...rest } = message; return framesOf(rest) }
+  if (total > MAX_WHOLE_BYTES) tooLarge(total, MAX_WHOLE_BYTES)
+  return Array.from({ length: Math.ceil(total / BATCH_BYTES) }, (_, i) => encodePeerFactMessage({ t: 'part', total, bytes: whole.subarray(i * BATCH_BYTES, (i + 1) * BATCH_BYTES) }))
 }
 
 /** Counters of one link's fact traffic. */
@@ -1001,26 +1025,32 @@ export class PeerFactLink {
     return work.finally(() => { this.#pending -= 1; this.#wakeIdle() })
   }
 
-  #send(message: PeerFactMessage): void {
-    if (this.#closed) return
-    let bytes: Uint8Array
-    try {
-      bytes = encodePeerFactMessage(message)
-      if (message.t === 'entries') for (const node of message.results ?? []) {
-        this.#budgetUsed += node.bytes.length
-        this.#bodyBytesSent += node.bytes.length
-      }
-    } catch {
-      // A large entry may fit the lane only without the optional result.
-      if (message.t !== 'entries' || !message.results) return
-      const { results: _left, ...rest } = message
-      try { bytes = encodePeerFactMessage(rest) } catch { return }
+  /** What this link couldn't carry, each said once. */
+  readonly #notCarried = new Set<string>()
+
+  /** Whether it goes. What the link can't carry is said here with its size (`reportFault`): the other device can't know of it. */
+  #send(message: PeerFactMessage): boolean {
+    if (this.#closed) return false
+    let frames: Uint8Array[]
+    try { frames = framesOf(message) } catch (error) {
+      // A hint only tells sooner what an entry says anyway
+      if (message.t === 'hint') return false
+      const why = `${(error as Error).message}: '${message.t}'${'d' in message ? ` of the domain ${message.d}` : ''} can't go to ${this.#o.peer ?? 'the other device'} over their link`
+      if (!this.#notCarried.has(why)) { this.#notCarried.add(why); reportFault(new Error(why)) }
+      return false
+    }
+    if (message.t === 'entries') for (const node of message.results ?? []) {
+      this.#budgetUsed += node.bytes.length
+      this.#bodyBytesSent += node.bytes.length
     }
     this.#sendTail = this.#track(this.#sendTail.then(async () => {
-      if (this.#closed) return
-      await this.#o.lane.send(bytes, { signal: this.#o.signal })
-      this.#sentMessages += 1
+      for (const bytes of frames) {
+        if (this.#closed) return
+        await this.#o.lane.send(bytes, { signal: this.#o.signal })
+        this.#sentMessages += 1
+      }
     })).catch(() => undefined)
+    return true
   }
 
   /** The whole keys of who signed `entries` that this link hasn't carried yet. */
@@ -1051,12 +1081,13 @@ export class PeerFactLink {
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own.
       const entries = skipOwnAuthor && this.#o.peer !== undefined ? all.filter(({ entry }) => bytesToHex(decodeAnyEntry(entry).head.by) !== this.#o.peer) : all
       for (const id of ids) if (!keptBack.has(id)) this.#peerHas.add(`f:${id}`)
-      session.noteSent(entries.map(({ copy }) => copy))
-      this.#factsSent += entries.length
       for (const batch of batches(entries)) {
-        const bytes = batch.map(({ entry }) => entry), results = session.peerResults(domain, batch.map(({ copy }) => copy), this.#remainingBudget(), this.#peerHasNodes)
+        const copies = batch.map(({ copy }) => copy), bytes = batch.map(({ entry }) => entry), results = session.peerResults(domain, copies, this.#remainingBudget(), this.#peerHasNodes)
         for (const node of results) this.#notePeerNode(node.hash)
-        this.#send({ t: 'entries', d: domain, entries: bytes, ...this.#keysBeside(bytes), ...(results.length ? { results } : {}) })
+        if (this.#send({ t: 'entries', d: domain, entries: bytes, ...this.#keysBeside(bytes), ...(results.length ? { results } : {}) })) {
+          session.noteSent(copies)
+          this.#factsSent += copies.length
+        } else for (const copy of copies) this.#peerHas.delete(`f:${copy}`)
       }
     })())
   }
@@ -1068,17 +1099,29 @@ export class PeerFactLink {
     const signal = AbortSignal.any([this.#o.signal, stop.signal])
     let ordered = Promise.resolve()
     let queued = 0, queuedBytes = 0
+    /** What came of a message in parts. */
+    let parts: Uint8Array[] = [], came = 0
     const failed = (error: unknown) => {
       if (signal.aborted) return
       stop.abort()
       this.#o.onViolation?.(error instanceof Error ? error : new Error(String(error)))
     }
     try {
-      for await (const bytes of this.#o.lane.frames(signal)) {
+      for await (const frame of this.#o.lane.frames(signal)) {
         if (signal.aborted) break
         if (this.#over) continue
         this.#receivedMessages += 1
-        const message = decodePeerFactMessage(bytes)
+        let bytes = frame, message = decodePeerFactMessage(frame)
+        if (message.t === 'part') {
+          const { total } = message
+          parts.push(message.bytes)
+          came += message.bytes.byteLength
+          if (came < total) continue
+          bytes = concat(parts, came)
+          parts = []
+          came = 0
+          message = decodePeerFactMessage(bytes, MAX_WHOLE_BYTES)
+        } else if (came > 0) fail('PEER_FACT_PART_INVALID')
         if (message.t === 'nodes' || message.t === 'node-none' || message.t === 'node-want' ||
             message.t === 'body' || message.t === 'body-none' || message.t === 'body-want') {
           await this.#track(this.#handle(message))

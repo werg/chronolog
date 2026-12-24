@@ -6,7 +6,7 @@ import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-
 import { TopicAffinityController } from './log-topic-affinity.js'
 import { claimedContent, packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { exactNames, needsBindingSync, takesOver, syncBinding } from './binding-sync.js'
-import { type EntryOffer, LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
+import { type EntryOffer, LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
@@ -305,6 +305,7 @@ import {
   lockboxChunks,
   MAX_LOCKBOX_PRESENCE,
   LOG_BATCH_BYTES,
+  checkEntrySize,
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
@@ -785,8 +786,6 @@ const NOTHING_FOLDED: Omit<FoldedCut, 'engine'> = { settled: [], settledCount: 0
 /** How long an answer over a link is waited for before a key is asked for again. */
 const KEYS_WAIT_MS = 5_000
 
-/** How long after its date an entry that a batch names, and the service still lacks, is given to it by the first of those who judge; each other as much later again. */
-const GIVEN_LATER_MS = 10_000
 /** Callers of the service that a device which judges tells apart at once. */
 const MAX_CALLERS = 1_024
 
@@ -5070,7 +5069,8 @@ export class LogSession {
    * get it when that has answered, so that one it refuses leaves no trace. Where none answers, the links have it at once and
    * the service gets it later (`#sendChanges`). `ownChanges` says how it stands until it is in force for everybody.
    */
-  #change(made: AuthoredEntry, { lockboxes = [], authorTimeMs, insteadOf }: SubmitAuthorityOptions = {}): Promise<AuthorityFactResult> {
+  async #change(made: AuthoredEntry, { lockboxes = [], authorTimeMs, insteadOf }: SubmitAuthorityOptions = {}): Promise<AuthorityFactResult> {
+    checkEntrySize(made.entry)
     if (this.#outside !== null) return this.#changeFromOutside(made, lockboxes)
     return this.#trackAuthorityWrite((async () => {
       const { said } = made, { id } = said, asks = this.host !== null && this.#online, { row } = entryRow(this.logId, this.#specOf(AUTHORITY_DOMAIN)!, made.entry)
@@ -6241,7 +6241,7 @@ export class LogSession {
         },
         signedIn: (entry: LogEntry, timeMs: number) => this.#authorityView!.signedIn(entry, timeMs),
         account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position, placeMs),
-        approved: (entry: LogEntry, topic: string, position: number) => this.#authorityView!.approved(entry, topic, position, placeMs),
+        approved: (entry: LogEntry, topic: string, position: number, domain: string) => this.#authorityView!.approved(entry, topic, position, domain, placeMs),
       } : {}),
       // The per-entry budget the topic's domain declares (`DomainRecord.factFuel`)
       fuelBudget: (_principalHex, topic) => ({ mode: 'metered', max: factFuelOf(this.#domainOfTopic(topic)) }),
@@ -6482,7 +6482,7 @@ export class LogSession {
    * grow that old while it is sent: the rest then waits for the same.
    */
   async #publishInOrder(): Promise<SessionSyncResult> {
-    let sum: SessionSyncResult | null = null
+    let sum: SessionSyncResult | null = null, gaveBatches = false
     const refused = await this.#sendChanges()
     for (;;) {
       let round: Awaited<ReturnType<typeof publishOutbox>>
@@ -6492,10 +6492,19 @@ export class LogSession {
         this.#serviceAnswers = false
         throw err
       }
-      const { agedMeanwhile, ...sent } = sum === null ? { ...round, rejected: [...refused, ...round.rejected] } : round
+      const { agedMeanwhile, ordered, ...sent } = sum === null ? { ...round, rejected: [...refused, ...round.rejected] } : round
       if (sent.rejected.some(r => r.factId.startsWith('domain:'))) this.#serviceAnswers = false
       else if (sent.pushedCount > 0) this.#serviceAnswers = true
       sum = sum === null ? sent : { ...sent, pushedCount: sum.pushedCount + sent.pushedCount, rewrappedCount: sum.rewrappedCount + sent.rewrappedCount, rejected: [...sum.rejected, ...sent.rejected] }
+      if (ordered && !gaveBatches) {
+        // The service goes by the rights at the entry's date. Once it has the batch that names the entry, it takes it
+        gaveBatches = true
+        await this.pullCertificates()
+        await this.pushCertificates()
+        // What stays in the outbox is heard of again
+        sum = { ...sum, rejected: sum.rejected.filter(r => !this.#pendingOutbox.some(item => item.factId === r.factId)) }
+        continue
+      }
       if (!agedMeanwhile) return sum
     }
   }
@@ -7149,16 +7158,19 @@ export class LogSession {
   /** Hand entries to the service. */
   async #submitEntries(domain: string, items: readonly SubmittedEntry[], { content, ...more }: Omit<SubmitEntriesParams, 'domain' | 'items'> = {}): Promise<readonly SubmitEntryResult[]> {
     let sentMs = this.#now()
+    const wants: string[] = []
     const results = await this.#giveSigned(items, (some, again) => {
       sentMs = this.#now()
       return this.#withHostClock(() => this.host!.submitEntries(this.logId, { domain, items: some, ...more, ...(content !== undefined && !again ? { content } : {}) }))
     })
     for (const [i, res] of results.entries()) if (res.ok) {
       this.#handIn(domain, res.entry.copy, items[i]!.entry)
+      if (res.entry.wants !== undefined) wants.push(...res.entry.wants)
       if (this.#asksWaiting.delete(res.entry.copy)) void this.#askHost(domain, res.entry.copy).catch(() => undefined)
       this.noteSent([res.entry.copy], sentMs)
       if (res.clock !== undefined) this.noteVoterClock(res.clock.by ?? null, res.entry.copy, res.clock.at)
     }
+    if (wants.length > 0) await this.#giveWanted(votedOn(domain)!, wants)
     return results
   }
 
@@ -7211,6 +7223,7 @@ export class LogSession {
       cursor = response.next
       this.#serviceCursors.set(domain, cursor)
       this.#store?.putServiceCursor(domain, { entries: cursor, votes: votesAfter })
+      if (response.wants !== undefined) await this.#giveWanted(domain, response.wants)
       if (!response.more) break
     }
     await this.#askListed(domain)
@@ -7957,9 +7970,12 @@ export class LogSession {
   /** Writes of the outbox that no sync moves (`waitsFor`). */
   get waitingCount(): number { return this.#pendingOutbox.filter(item => this.waitsFor(item.factId) !== null).length }
 
+  /** Whether a certificate held here names `factId`: it has its place in the order then, and nobody writes it anew, refuses it or lets it go. */
+  #isOrdered(domain: string, factId: string): boolean { return this.#laneRuntime?.runtime.names(domain, factId) === true }
+
   /** Whether this device's write `factId` can be written again at all. */
   #movable(domain: string, factId: string): boolean {
-    if (this.#origins.get(factId) == null || this.#superseded.has(factId) || this.#refusedWrites.has(factId)) return false
+    if (this.#origins.get(factId) == null || this.#superseded.has(factId) || this.#refusedWrites.has(factId) || this.#isOrdered(domain, factId)) return false
     // What the log withdrew does not come back under another id
     if (this.withdrawal(domain, factId) === 'final') return false
     const facts = this.#entries.known.get(domain)
@@ -9105,7 +9121,7 @@ export class LogSession {
    * way (`#heldUntil`), or while the chain waits for something else than a certificate.
    *
    * It goes by the authority as far as that is final here, and at its own time: what is removed counts from its place in the order on. Its time is
-   * past the last batch's, no more than the window past that authority, and never passes the window of a timely entry this device
+   * past the last batch's, where it names entries no more than the window past that authority, and never passes the window of a timely entry this device
    * holds: a batch closes the window of whatever it leaves out. It carries no entry when only the chain
    * has to move: past a rotation or the lane's end, past a change of the authority that takes a right or binds a program, once to close the window behind the last settled
    * entry (or one no later batch can settle), and, where batches name a state, once the domain is quiet to
@@ -9151,13 +9167,15 @@ export class LogSession {
     const early = (f: { readonly t: number; readonly entry: LogEntry }) => view.registersAt(reached) !== latest && this.#standingAt(f.entry, f.t, reached) === null && this.#standingAt(f.entry, f.t, Number.MAX_SAFE_INTEGER) !== null
     const ready = reached < view.startsAtMs ? open : open.filter(f => !early(f))
     ready.sort(compareAuthored)
-    const oldest = ready[0]?.t ?? Number.POSITIVE_INFINITY
-    const atMs = Math.max(last + 1, Math.min(this.#now(), oldest + policy.windowMs, reached + policy.windowMs))
-    const authorityMs = Math.max(chain.authorityMs, bound, Math.min(ceiling, atMs))
+    // The latest it can be dated with nobody who is in time left behind, and the latest where it names entries: those go by an authority from within the window
+    const latestMs = Math.max(last + 1, open.reduce((ms, f) => Math.min(ms, f.t + policy.windowMs), this.#now()))
+    const namingMs = Math.max(last + 1, Math.min(this.#now(), (ready[0]?.t ?? Number.POSITIVE_INFINITY) + policy.windowMs, reached + policy.windowMs))
+    const authorityMs = Math.max(chain.authorityMs, bound, Math.min(ceiling, namingMs))
     // Not final as far as the authority's checkpoint yet
     if (authorityMs < Math.max(0, view.startsAtMs)) return null
     // Those dated after a lane's end are for the next one, once this one ends
-    const due = atMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= atMs && (authorityMs < segment.until || f.t <= segment.until))
+    const due = namingMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
+    const atMs = due.length > 0 ? namingMs : latestMs
     if (due.length > 0 && authorityMs < atMs && this.#heldUntil(domain, chain.height + 1, due.map(f => f.entry), policy.windowMs, atMs, authorityMs) !== null) return null
     const returns = due.length === 0 ? due : this.#givenBack(domain, due)
     // What fell away comes first and by itself, in its old order: a removal or a freeze is back before anybody can use the gap
@@ -9814,6 +9832,7 @@ export class LogSession {
       // First, so that what it brings doesn't count as something the service lacks (`owedCertificate`)
       this.#serviceTips.set(domain, page.tip)
       await this.ingestCertificates(certificates)
+      if (!page.more) await this.#giveWanted(domain, page.wants)
       // A page may end between two certificates of one height
       const last = page.certificates.at(-1)?.height ?? from
       asked = page.more && last > from ? Math.max(from + 1, last - 1) : this.#lanes.runtime.lacks(domain, page.tip, from)
@@ -9855,6 +9874,7 @@ export class LogSession {
         if (answer.accepted < page.length) return { whole: false, lacks }
         for (const c of page) this.#served.add(c.digest)
         if (answer.lacks !== null) lacks = Math.min(lacks ?? answer.lacks, answer.lacks)
+        await this.#giveWanted(domain, answer.wants)
       }
       return { whole: true, lacks }
     }
@@ -9864,8 +9884,6 @@ export class LogSession {
       for (let from = runtime.owes(domain, tip); from !== null;) {
         const chain = runtime.chain(domain, from), end = chain.at(-1), owed = chain.filter(c => !this.#served.has(c.digest))
         if (end === undefined || owed.length === 0) break
-        // Whoever gives the service a batch gives it what that names too: of keys without a right it took nothing before
-        this.#entries.owe(domain, this.#copiesOf(domain, owed.flatMap(c => c.certificate.batch.ids)))
         const { whole, lacks } = await put(domain, owed)
         if (!whole) break
         const { height } = end.certificate.batch
@@ -9873,6 +9891,31 @@ export class LogSession {
         from = lacks === null || lacks > from ? null : Math.max(0, lacks - 1 - 2 * (height - lacks))
       }
     }
+  }
+
+  /** Give the service what a batch or a vote that counts names and it doesn't hold, whoever wrote it. What no other device names isn't given, however it asks. */
+  async #giveWanted(domain: string, wants: readonly string[]): Promise<void> {
+    for (let asked = wants; asked.length > 0;) {
+      if (await this.#giveNamedEntries(domain, asked) === 0 || asked.length < MAX_WANTED || this.#laneSegments(domain) === null) return
+      // An answer names so many at most: there may be more
+      const { height } = this.#serviceTips.get(domain) ?? { height: 0 }
+      asked = (await this.#withHostClock(() => this.host!.certificatesAfter(this.logId, domain, height, this.#reader(domain)))).wants
+    }
+  }
+
+  /** Those of `ids` that are here and named, given to the service; how many it took. */
+  async #giveNamedEntries(domain: string, ids: readonly string[]): Promise<number> {
+    let taken = 0
+    const rows = ids.filter(id => this.#namedBy(domain, id) === 'log').flatMap(id => this.#entries.rows(domain, id).slice(0, 1)).filter(row => row.entry !== undefined)
+    let some: GivenEntry[] = [], bytes = 0
+    const give = async () => { if (some.length > 0) taken += (await this.#submitEntries(domain, some)).filter(r => r.ok).length; some = []; bytes = 0 }
+    for (const row of rows) {
+      if (some.length >= SUBMIT_BATCH_ENTRIES || (some.length > 0 && bytes + row.entry!.length > LOG_BATCH_BYTES)) await give()
+      some.push({ entry: row.entry!, keys: signerKeys([row.entry!], this.keyOf) })
+      bytes += row.entry!.length
+    }
+    await give()
+    return taken
   }
 
   /** The certificates the service was given since this session opened. */
@@ -12631,6 +12674,8 @@ export class LogSession {
       this.#refusedWrites.delete(entry.id)
       return 'take'
     }
+    // The service refused this device's own by the rights at its date, but it had its place in the order before, or got it since
+    if (this.#isOrdered(domain, entry.id)) { this.#refusedWrites.delete(entry.id); return 'take' }
     if (this.#refusedWrites.has(entry.id)) return 'leave'
     const view = this.#authorityView, at = entry.head.at!
     if (epoch === null || view === null) return 'take'
@@ -12685,26 +12730,6 @@ export class LogSession {
     const registers = this.#authorityView?.latest().registers
     return registers === undefined ? [] : [...this.#domainSpecs.values()].flatMap(({ domain }) => (domain !== AUTHORITY_DOMAIN &&
       domainLabel(this.#domainSpecs.get(domain)) === 'public' && registers.programsDecide(domain, null) && (this.#certifies(domain) || this.#votingPolicy(domain) !== null) ? [domain] : []))
-  }
-
-  /**
-   * Of entries of keys without a right the service keeps only what a batch or a vote names, so those who judge give it what they had from
-   * links. With a batch goes who gives it that batch (`pushCertificates`). What a vote names, its voter gives; what is still not there
-   * after a while, everybody who judges.
-   */
-  #oweJudged(): void {
-    const now = this.#now()
-    for (const domain of this.#judged) {
-      const links = this.#entries.fromLinks(domain), votes = this.#votes.held(domain), seat = this.#laneRecord(domain)?.policy
-      if (links.size === 0) continue
-      const mine = [...links].filter(copy => {
-        const entry = this.#entries.entry(domain, copy)
-        if (entry === undefined) return false
-        if (votes?.listedBy(this.#votes.self, copy) === true) return true
-        return seat != null && this.#namedBy(domain, entry.id) === 'log' && now - entry.head.at! > GIVEN_LATER_MS * (1 + Math.max(0, this.#seatIn(seat)))
-      })
-      this.#entries.owe(domain, mine)
-    }
   }
 
   /** Who asked the service for what (`#judged`), and the callers it was asked to hold back. */
@@ -12831,13 +12856,13 @@ export class LogSession {
    * Whether this copy is sealed under an epoch before the group's newest at its time (a rotation that removed a reader came first), or
    * one a reader's `until` passed before it. The service refuses it, and no link's word is enough for it either: its writer seals it
    * again (`sealForNow`), which makes another copy. Judged at the entry's time, the same on every device: one written before the
-   * rotation still passes on, as the history it is. One that a vote lists counts all the same: its signer had it before the rotation came.
+   * rotation still passes on, as the history it is. One that a vote lists or a batch names counts all the same: whoever signed that had it before the rotation came.
    */
   #sealedTooOld(domain: string, copy: string, epoch: string, atMs: number): boolean {
     const view = this.#authorityView
     if (view === null || atMs < view.startsAtMs) return false
     const label = domainLabel(this.#specOf(domain))!
-    return (!this.#sealsAt(label, epoch, atMs) || epochReaderExpired(() => view.atTime(atMs).state, view.registersAt(atMs), label, epoch, atMs)) && this.#votes.held(domain)?.lists(copy) !== true
+    return (!this.#sealsAt(label, epoch, atMs) || epochReaderExpired(() => view.atTime(atMs).state, view.registersAt(atMs), label, epoch, atMs)) && this.#votes.held(domain)?.lists(copy) !== true && !this.#isOrdered(domain, this.#entries.entry(domain, copy)?.id ?? copy)
   }
 
   /** Whether `domain` is final through `atMs` here. */
@@ -12904,15 +12929,15 @@ export class LogSession {
   async #sendVotes(): Promise<void> {
     const { host } = this
     if (host === null || !this.#online) return
-    this.#oweJudged()
     await this.#entries.send({
       one: (domain, items) => this.#submitEntries(domain, items),
       all: async entries => {
         const taken = await this.#withHostClock(() => host.submitTogether(this.logId, { entries: entries.map(e => this.#withoutKnown(e)) }))
         // Refused, each goes by itself and hears what is wrong with it, a key the service lacks too
-        if (taken.ok) for (const [i, { copy }] of taken.entries.entries()) {
+        if (taken.ok) for (const [i, { copy, wants }] of taken.entries.entries()) {
           this.#handIn(entries[i]!.domain, copy, entries[i]!.entry)
           this.#noteThere(entries[i]!)
+          if (wants !== undefined) await this.#giveWanted(votedOn(entries[i]!.domain)!, wants)
         }
         return taken.ok
       },
@@ -13294,6 +13319,7 @@ export class LogSession {
       withVoters: (domain, id) => this.#withVoters(domain, id),
       handOut: (domain, factIds) => this.#handOut(domain, factIds),
       agedAt: (item, at) => this.#agedAt(item, at),
+      isOrdered: (domain, factId) => this.#isOrdered(domain, factId),
       now: () => this.#now(),
       keepRefusal: (...args) => this.#keepRefusal(...args),
       entries: this.#entries,

@@ -131,6 +131,8 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
 - **How long a removed device can still get something in.** Until those who order have the removal as final, which takes them about a second
   while they are connected, as in a domain that voters close. They then make a batch that goes by it, also when no entry is
   waiting, and from there on every device refuses what the removed one brings, however few have heard of the removal. What got in before stays.
+  A service judges what it is given by its author's rights at the entry's date, so it may refuse one that whoever orders had taken by then. The
+  batch decides: a device keeps what a batch names and gives it again, and a service takes it once it has the batch, whoever brings it.
   Where so many of a committee are cut off from the authority that the others can't make a batch without them, or a sole orderer is, it ends
   with the batches dated `windowMs` after the removal (by default ten minutes), since none with entries goes by an older authority. A
   domain that voters close has no such limit: what a removed device dates before its removal counts there until its voters hear of that.
@@ -175,7 +177,8 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   height and digest (`CertificatePage.tip`), under the log's last step once there is a batch of it. Whoever does
   not know that batch asks from further down, twice as deep each time, until the two chains meet. A service keeps two
   batches of each step at one height, so nobody can fill a height up before the next orderer's batch comes.
-  When it is given batches, it says which one below them it lacks (`putCertificates`, `lacks`).
+  When it is given batches, it says which one below them it lacks (`putCertificates`, `lacks`). It also says which entries they name
+  that it doesn't hold (`wants`, with `certificatesAfter` too), and whoever has one gives it.
 - **An orderer that a step names in place of another gathers first.** For ten minutes (`gatherMs`) it takes what
   others hold, then reads the service's batches once more, and goes on from the newest one it was shown. What it
   holds of batches that fell away it enters first and by itself, in its old order. So a removal or a freeze is back

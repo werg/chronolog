@@ -353,7 +353,7 @@ export class SequenceRuntime {
     if (c.batch.height > e.base.chain.height) this.#hold(c.domain, e, { certificate: c, digest: sequenceBatchDigest(c.logId, c.domain, c.batch), by })
   }
 
-  /** Whether a certificate held here names `id`. */
+  /** Whether a certificate held here names `id`: the entry has its place then, whatever became of its author's rights since. */
   names(domain: string, id: string): boolean {
     const e = this.#domains.get(domain)
     if (e === undefined) return false

@@ -355,8 +355,8 @@ export const MAX_WAITING = { link: { entries: 1024, bytes: 8 << 20 }, all: { ent
 /** `unsettled`: its date, where it waits for the log to settle it. `from`: the link, of one from a link. */
 interface Waiting { readonly row: KeptEntry; readonly source: EntrySource; readonly from: object | null; readonly unsettled?: number }
 
-const NO_COPIES: ReadonlySet<string> = new Set()
-interface Held { row: KeptEntry; entry: LogEntry | null }
+/** `byPeer`: links alone brought it so far. */
+interface Held { row: KeptEntry; entry: LogEntry | null; byPeer?: boolean }
 
 /** Where entries go: those of one domain, each with its answer; or those of several in one request, and false if one of them was refused, which leaves none there. */
 export interface EntryTaker {
@@ -378,8 +378,6 @@ export class EntryLogs {
   /** Copies that waited until there was no more room, and those from links that nothing came of, by name with their domain. */
   readonly #letGo = new Map<string, string>()
   readonly #unsent = new Map<string, KeptEntry>()
-  /** By domain, the copies that links alone brought so far. */
-  readonly #fromLinks = new Map<string, Set<string>>()
   /** Changes made here that this device still has something to do with, by domain and copy. */
   readonly #mine = new Map<string, Map<string, KeptEntry>>()
   /** Held for others, by copy: this device lacks the group's key to read it. */
@@ -470,7 +468,6 @@ export class EntryLogs {
     const held = this.#held.get(domain)?.get(copy)
     if (held === undefined) return
     this.#held.get(domain)!.delete(copy)
-    this.#fromLinks.get(domain)?.delete(copy)
     const { entry } = held
     if (entry === null) return
     const copies = this.#copies.get(domain)!, left = copies.get(entry.id)!.filter(c => c !== copy)
@@ -524,7 +521,7 @@ export class EntryLogs {
       if (held.has(copy)) return
       this.#learn(outer, opened, keyOf, source === 'service' || (stored && kept.unsent !== true))
       this.hold(domain, kept, entry)
-      if (source === 'peer') this.#fromLinks.set(domain, (this.#fromLinks.get(domain) ?? new Set<string>()).add(copy))
+      if (source === 'peer') held.get(copy)!.byPeer = true
       if (entry === null) this.#unread.set(copy, { domain })
       if (kept.unsent === true) this.#unsent.set(copy, kept)
       if (kept.mine !== undefined) within(this.#mine, domain).set(copy, kept)
@@ -541,7 +538,7 @@ export class EntryLogs {
       try { placed = entryRow(logId, record, one.entry!) } catch (err) { throwHostFault(err); rejected++; continue }
       const { row, outer } = placed
       const here = held.get(row.copy)
-      if (here !== undefined) { if (source === 'service') this.#thereToo(domain, row.copy); accepted.push(row.copy); if (here.entry !== null && (source === 'service' || source === 'peer')) this.#host.again(domain, here.entry, source); continue }
+      if (here !== undefined) { if (source === 'service') here.byPeer = false; accepted.push(row.copy); if (here.entry !== null && (source === 'service' || source === 'peer')) this.#host.again(domain, here.entry, source); continue }
       if (source !== 'store' && row.at > 0 && this.#host.behind(domain, row.at)) { accepted.push(row.copy); continue }
       coming.push({ one, row, outer, checks: source === 'store' && one.unchecked !== true ? 'stored' : one.signed === true ? [] : outerChecks(outer, keyOf) })
     }
@@ -615,9 +612,8 @@ export class EntryLogs {
 
   /** What links alone brought of `domain` and `over` says of the key it is sealed under waits from now on, like one that comes now. */
   setAside(domain: string, over: (copy: string, epoch: string, atMs: number) => boolean): void {
-    for (const copy of [...this.#fromLinks.get(domain) ?? []]) {
-      const { row, entry = null } = this.#held.get(domain)?.get(copy) ?? {}
-      if (row?.entry === undefined || entry === null) continue
+    for (const [copy, { row, entry, byPeer }] of [...this.#held.get(domain) ?? []]) {
+      if (byPeer !== true || entry === null || row.entry === undefined) continue
       const sent = decodeAnyEntry(row.entry)
       if (!('sealing' in sent) || !over(copy, bytesToHex(sent.sealing.epoch), entry.head.at!)) continue
       this.#remove(domain, copy)
@@ -761,29 +757,7 @@ export class EntryLogs {
     }
   }
 
-  /** The copies of `domain` that links alone brought since this session opened. */
-  fromLinks(domain: string): ReadonlySet<string> { return this.#fromLinks.get(domain) ?? NO_COPIES }
-
-  /** Copies that links brought and the service is owed: this device gives them with the next `send`, also after a restart. */
-  owe(domain: string, copies: Iterable<string>): void {
-    for (const copy of copies) {
-      const held = this.#held.get(domain)?.get(copy)
-      if (held?.row.entry === undefined || this.#unsent.has(copy) || this.#fromLinks.get(domain)?.has(copy) !== true) continue
-      this.note(domain, copy, row => ({ ...row, unsent: true }))
-    }
-  }
-
-  /** The service has it. */
-  #thereToo(domain: string, copy: string): void {
-    this.#fromLinks.get(domain)?.delete(copy)
-    const unsent = this.#unsent.get(copy)
-    if (unsent !== undefined) this.#sent(unsent)
-  }
-
-  #sent({ domain, copy }: KeptEntry): void {
-    this.#fromLinks.get(domain)?.delete(copy)
-    this.note(domain, copy, ({ unsent: _, ...sent }) => sent)
-  }
+  #sent({ domain, copy }: KeptEntry): void { this.note(domain, copy, ({ unsent: _, ...sent }) => sent) }
 
   /** The same entry for the readers of now: its id stays, its copy is another. */
   async #sealAgain(row: KeptEntry): Promise<void> {
