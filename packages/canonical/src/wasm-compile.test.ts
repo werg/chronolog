@@ -61,4 +61,16 @@ describe('wasm-compile: every compile counted, large synchronous compiles apart'
     expect(cache.size).toBe(2)
     expect(cache.get('k')).toBeUndefined()
   })
+
+  it('a module cache keeps as many modules as fit its bytes, the least recently used going first', async () => {
+    const cache = new WasmModuleCache('test', { maxBytes: 2 * ANSWER.length })
+    const a = await cache.compile('a', () => ANSWER)
+    cache.compileSync('b', () => ANSWER)
+    expect(cache.get('a')).toBe(a)
+    cache.compileSync('c', () => ANSWER)
+    expect([cache.get('a'), cache.get('b'), cache.size, cache.totalBytes]).toEqual([a, undefined, 2, 2 * ANSWER.length])
+    // One larger than all of it is kept alone
+    cache.compileSync('large', () => padded(4 * ANSWER.length))
+    expect([cache.size, cache.get('a'), cache.get('large')]).toEqual([1, undefined, expect.any(WebAssembly.Module)])
+  })
 })

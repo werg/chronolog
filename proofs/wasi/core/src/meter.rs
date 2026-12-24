@@ -12,9 +12,39 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::format;
 
+pub const WASM_RULES_VERSION: &str = "chronolog-wasm-rules/v1";
 pub const WASM_MAX_CALL_DEPTH: i64 = 1024;
 pub const WASM_LOCALS_PER_DEPTH_UNIT: u64 = 16;
 const WASM_BULK_BYTES_SHIFT: u8 = 6;
+const VAL_V128: u8 = 0x7b;
+const CANONICAL_F32X4_NAN: [u8; 16] = [
+    0x00, 0x00, 0xc0, 0x7f, 0x00, 0x00, 0xc0, 0x7f, 0x00, 0x00, 0xc0, 0x7f, 0x00, 0x00, 0xc0, 0x7f,
+];
+const CANONICAL_F64X2_NAN: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x7f,
+];
+
+/// Packed `chronolog-wasm-rules/v1` metadata for fixed-width 128-bit SIMD sub-opcodes `0x00..=0xff`:
+/// bit 0 = valid, bits 1..=3 = imm (0=none, 1=memarg, 2=memarg_lane, 3=v128, 4=shuffle, 5=lane),
+/// bits 4..=5 = fuel - 1, bits 6..=7 = nan (0=none, 1=f32x4, 2=f64x2).
+const SIMD_TABLE: [u8; 256] = [
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x07, 0x09, 0x11, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+    0x0b, 0x0b, 0x0b, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x03, 0x03, 0x41, 0x81,
+    0x01, 0x01, 0x21, 0x01, 0x01, 0x01, 0x01, 0x41, 0x41, 0x41, 0x41, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x81, 0x81, 0x01, 0x01, 0x01, 0x01, 0x81, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x81, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x01, 0x11, 0x11, 0x11, 0x11,
+    0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x11, 0x00, 0x11, 0x11, 0x11, 0x11,
+    0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x21, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x11, 0x11,
+    0x01, 0x01, 0x00, 0x51, 0x41, 0x41, 0x41, 0x51, 0x51, 0x51, 0x01, 0x01, 0x01, 0x01, 0x00, 0x91,
+    0x81, 0x81, 0x81, 0x91, 0x91, 0x91, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+];
 pub const WASM_FUEL_GLOBAL_EXPORT: &str = "__chronolog_fuel";
 pub const WASM_DEPTH_GLOBAL_EXPORT: &str = "__chronolog_depth";
 pub const WASM_GROW_REFUSED_GLOBAL_EXPORT: &str = "__chronolog_grow_refused";
@@ -164,8 +194,8 @@ pub fn encode_s64(out: &mut Vec<u8>, n: i64) {
 
 fn read_val_type(r: &mut Reader) -> R<u8> {
     let t = r.byte()?;
-    if !is_num(t) && !is_ref(t) {
-        return if t == 0x7b { rej("simd") } else { Err(Rejected(format!("valtype_0x{t:x}"))) };
+    if !is_num(t) && !is_ref(t) && t != VAL_V128 {
+        return Err(Rejected(format!("valtype_0x{t:x}")));
     }
     Ok(t)
 }
@@ -204,18 +234,23 @@ fn skip_const_expr(r: &mut Reader) -> R<()> {
             0xd0 => {
                 r.byte()?;
             }
+            0xfd => {
+                if r.u32()? != 12 {
+                    return rej("const_expr_0xfd");
+                }
+                r.skip(16)?;
+            }
             _ => return Err(Rejected(format!("const_expr_0x{op:x}"))),
         }
     }
 }
 
-/// Skip the immediates of `op`; returns the 0xFC sub-opcode, else -1.
+/// Skip the immediates of `op`; returns the 0xFC or 0xFD sub-opcode, else -1.
 pub(crate) fn skip_immediates(r: &mut Reader, op: u8) -> R<i64> {
     match op {
         0x02 | 0x03 | 0x04 => {
             match r.peek() {
-                Some(b) if b == 0x40 || is_num(b) || is_ref(b) => r.pos += 1,
-                Some(0x7b) => return rej("simd"),
+                Some(b) if b == 0x40 || is_num(b) || is_ref(b) || b == VAL_V128 => r.pos += 1,
                 _ => {
                     r.s33()?;
                 }
@@ -306,6 +341,39 @@ pub(crate) fn skip_immediates(r: &mut Reader, op: u8) -> R<i64> {
             }
             Ok(i64::from(sub))
         }
+        0xfd => {
+            let sub = r.u32()?;
+            if sub >= 0x100 {
+                return rej("relaxed_simd");
+            }
+            let entry = SIMD_TABLE[sub as usize];
+            if entry & 1 == 0 {
+                return Err(Rejected(format!("simd_0xfd_{sub}")));
+            }
+            match (entry >> 1) & 7 {
+                1 => {
+                    let align = r.u32()?;
+                    if align & 0x40 != 0 {
+                        return rej("multi_memory");
+                    }
+                    r.u32()?;
+                }
+                2 => {
+                    let align = r.u32()?;
+                    if align & 0x40 != 0 {
+                        return rej("multi_memory");
+                    }
+                    r.u32()?;
+                    r.byte()?;
+                }
+                3 | 4 => r.skip(16)?,
+                5 => {
+                    r.byte()?;
+                }
+                _ => {}
+            }
+            Ok(i64::from(sub))
+        }
         0x00 | 0x01 | 0x05 | 0x0b | 0x0f | 0x1a | 0x1b => Ok(-1),
         _ => {
             let feature = match op {
@@ -368,6 +436,30 @@ fn canonicalize_f64(out: &mut Vec<u8>, s: u32) {
     out.push(0x20);
     encode_u32(out, s);
     out.extend_from_slice(&[0x61, 0x1b]);
+}
+
+fn canonicalize_f32x4(out: &mut Vec<u8>, s: u32) {
+    out.push(0x22);
+    encode_u32(out, s);
+    out.extend_from_slice(&[0xfd, 0x0c]);
+    out.extend_from_slice(&CANONICAL_F32X4_NAN);
+    out.push(0x20);
+    encode_u32(out, s);
+    out.push(0x20);
+    encode_u32(out, s);
+    out.extend_from_slice(&[0xfd, 0x41, 0xfd, 0x52]);
+}
+
+fn canonicalize_f64x2(out: &mut Vec<u8>, s: u32) {
+    out.push(0x22);
+    encode_u32(out, s);
+    out.extend_from_slice(&[0xfd, 0x0c]);
+    out.extend_from_slice(&CANONICAL_F64X2_NAN);
+    out.push(0x20);
+    encode_u32(out, s);
+    out.push(0x20);
+    encode_u32(out, s);
+    out.extend_from_slice(&[0xfd, 0x47, 0xfd, 0x52]);
 }
 
 fn depth_enter_sequence(out: &mut Vec<u8>, g: u32, weight: i64) {
@@ -440,24 +532,23 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
     let scratch_f32 = scratch_i32 + 1;
     let scratch_f64 = scratch_i32 + 2;
     let scratch_grow = scratch_i32 + 3;
-    let mut out = Vec::with_capacity(body.len() * 2 + 64);
-    encode_u32(&mut out, local_groups + 4);
-    out.extend_from_slice(&locals);
-    out.extend_from_slice(&[0x01, 0x7f, 0x01, 0x7d, 0x01, 0x7c, 0x01, 0x7f]);
+    let scratch_v128 = scratch_i32 + 4;
+    let mut body_out = Vec::with_capacity(body.len() * 2 + 64);
     let weight = 1 + ((local_weight + 3) / WASM_LOCALS_PER_DEPTH_UNIT) as i64;
     let exit = depth_exit_sequence(m.depth_global, weight);
-    depth_enter_sequence(&mut out, m.depth_global, weight);
-    out.push(0x02);
-    out.extend_from_slice(m.result_block_type);
+    depth_enter_sequence(&mut body_out, m.depth_global, weight);
+    body_out.push(0x02);
+    body_out.extend_from_slice(m.result_block_type);
 
+    let mut uses_v128_scratch = false;
     let mut segment: Vec<u8> = Vec::new();
     let mut cost: i64 = 0;
     let mut depth: i64 = 1;
     let mut finished = false;
     macro_rules! close_segment {
         () => {{
-            charge_sequence(&mut out, m.fuel_global, cost);
-            out.extend_from_slice(&segment);
+            charge_sequence(&mut body_out, m.fuel_global, cost);
+            body_out.extend_from_slice(&segment);
             segment.clear();
             cost = 0;
         }};
@@ -469,7 +560,8 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
         let start = r.pos;
         let op = r.byte()?;
         let sub = skip_immediates(&mut r, op)?;
-        cost += 1;
+        let simd_entry = if op == 0xfd { SIMD_TABLE[sub as usize] } else { 0 };
+        cost += if simd_entry != 0 { 1 + i64::from((simd_entry >> 4) & 3) } else { 1 };
         if op == 0xfc && (sub == 8 || sub == 10 || sub == 11) {
             bulk_charge_sequence(&mut segment, m.fuel_global, scratch_i32);
         }
@@ -488,6 +580,15 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
             canonicalize_f32(&mut segment, scratch_f32);
         } else if FLOAT64_NAN_OPS.contains(&op) {
             canonicalize_f64(&mut segment, scratch_f64);
+        } else if simd_entry != 0 {
+            let nan = simd_entry >> 6;
+            if nan == 1 {
+                uses_v128_scratch = true;
+                canonicalize_f32x4(&mut segment, scratch_v128);
+            } else if nan == 2 {
+                uses_v128_scratch = true;
+                canonicalize_f64x2(&mut segment, scratch_v128);
+            }
         }
         match op {
             0x02 | 0x04 => depth += 1,
@@ -511,8 +612,16 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
         return rej("function_body_unterminated");
     }
     close_segment!();
-    out.extend_from_slice(&exit);
-    out.push(0x0b);
+    body_out.extend_from_slice(&exit);
+    body_out.push(0x0b);
+    let mut out = Vec::with_capacity(locals.len() + body_out.len() + 16);
+    encode_u32(&mut out, local_groups + if uses_v128_scratch { 5 } else { 4 });
+    out.extend_from_slice(&locals);
+    out.extend_from_slice(&[0x01, 0x7f, 0x01, 0x7d, 0x01, 0x7c, 0x01, 0x7f]);
+    if uses_v128_scratch {
+        out.extend_from_slice(&[0x01, VAL_V128]);
+    }
+    out.extend_from_slice(&body_out);
     Ok(out)
 }
 
@@ -551,6 +660,7 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
     let mut type_param_bytes: Vec<&[u8]> = Vec::new();
     let mut type_param_weights: Vec<u64> = Vec::new();
     let mut type_results: Vec<Vec<u8>> = Vec::new();
+    let mut type_has_v128: Vec<bool> = Vec::new();
     let mut imported_funcs: u32 = 0;
     let mut func_types: Vec<u32> = Vec::new();
     let mut defined_globals: u32 = 0;
@@ -595,18 +705,28 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
                     let params = s.u32()?;
                     let start = s.pos;
                     let mut weight = 0u64;
+                    let mut has_v128 = false;
                     for _ in 0..params {
-                        weight += if read_val_type(&mut s)? == 0x7b { 4 } else { 1 };
+                        let t = read_val_type(&mut s)?;
+                        if t == VAL_V128 {
+                            has_v128 = true;
+                        }
+                        weight += if t == VAL_V128 { 4 } else { 1 };
                     }
                     type_param_bytes.push(&body[start..s.pos]);
                     let results = s.u32()?;
                     let mut rt = Vec::new();
                     for _ in 0..results {
-                        rt.push(read_val_type(&mut s)?);
+                        let t = read_val_type(&mut s)?;
+                        if t == VAL_V128 {
+                            has_v128 = true;
+                        }
+                        rt.push(t);
                     }
                     type_param_counts.push(params);
                     type_param_weights.push(weight);
                     type_results.push(rt);
+                    type_has_v128.push(has_v128);
                 }
             }
             2 => {
@@ -626,6 +746,9 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
                         return Err(Rejected(format!("import_forbidden:{module}.{field}")));
                     }
                     let ty = s.u32()? as usize;
+                    if type_has_v128.get(ty).copied() == Some(true) {
+                        return rej("v128_boundary");
+                    }
                     if allowed_ext {
                         let expected = crate::host::call_params(module, field);
                         let ok = match (type_param_bytes.get(ty), type_results.get(ty), expected) {
@@ -690,7 +813,14 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
                     if kind == 4 {
                         return rej("tag_export_forbidden");
                     }
-                    s.u32()?;
+                    let index = s.u32()? as usize;
+                    if kind == 0 {
+                        if let Some(&ty) = func_types.get(index) {
+                            if type_has_v128.get(ty as usize).copied() == Some(true) {
+                                return rej("v128_boundary");
+                            }
+                        }
+                    }
                 }
             }
             8 => return rej("start_function"),
@@ -904,6 +1034,9 @@ pub fn validate(bytes: &[u8]) -> bool {
         | WasmFeatures::BULK_MEMORY
         | WasmFeatures::REFERENCE_TYPES
         | WasmFeatures::FLOATS
+        | WasmFeatures::SIMD
+        | WasmFeatures::RELAXED_SIMD
+        | WasmFeatures::THREADS
         | WasmFeatures::GC_TYPES;
     Validator::new_with_features(features).validate_all(bytes).is_ok()
 }

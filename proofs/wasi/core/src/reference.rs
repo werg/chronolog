@@ -122,6 +122,8 @@ pub fn config() -> Config {
         .wasm_multi_value(true)
         .wasm_bulk_memory(true)
         .wasm_reference_types(true)
+        .wasm_simd(true)
+        .wasm_relaxed_simd(false)
         .wasm_multi_memory(false)
         .wasm_tail_call(false)
         .wasm_extended_const(false)
@@ -151,15 +153,11 @@ pub fn run(inv: Invocation, module: &[u8]) -> Result<crate::Finished, String> {
     let metered = match crate::admission::admit(module, max_memory).and_then(started) {
         Ok(m) => m,
         Err(stop) => {
-            let id = ModuleIdentity { module: module_hash, metered: None };
+            let id = ModuleIdentity { module: module_hash };
             return conclude(&header, &id, &mut sh, None, None, Err(stop));
         }
     };
-    let metered_hash: [u8; 32] = {
-        use sha2::Digest;
-        sha2::Sha256::digest(&metered.bytes).into()
-    };
-    let id = ModuleIdentity { module: module_hash, metered: Some(metered_hash) };
+    let id = ModuleIdentity { module: module_hash };
     let ctx = Rc::new(Ctx { engine: Engine::new(&config()), modules: RefCell::new(BTreeMap::new()) });
     let compiled = Module::new(&ctx.engine, &metered.bytes[..]).map_err(|e| alloc::format!("ENGINE_COMPILE: {e}"))?;
     let root = crate::root_process(&mut sh, launch, stdin);

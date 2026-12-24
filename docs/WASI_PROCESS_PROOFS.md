@@ -16,8 +16,8 @@ witness and certificate code is in
 Both proving engines commit the same journal, a fixed-order JSON object:
 
 ```json
-{"format":"chronolog-wasi-process-run/v2","profile":"wasi-proc-v3","io":"posix/v1",
- "module":"cas:sha256-…","metered":"<sha256 of the metered module>"|null,"maxMemoryBytes":N,
+{"format":"chronolog-wasi-process-run/v3","profile":"wasi-proc-v3","io":"posix/v1",
+ "module":"cas:sha256-…","rules":"chronolog-wasm-rules/v1","maxMemoryBytes":N,
  "preState":"…","input":"…","reads":"…","postState":"…","outputs":"…",
  "outcome":"exit|fuel_exhausted|stack_exhausted|trapped|module_rejected","exitCode":N|null,
  "fuel":{"limit":N,"used":N}}
@@ -26,7 +26,7 @@ Both proving engines commit the same journal, a fixed-order JSON object:
 | Field | Meaning |
 | --- | --- |
 | `module` | Blob DAG root of the root module's bytes (`cas:sha256-…`), also when the descriptor names a package |
-| `metered` | SHA-256 of the bytes the metering rewriter produced (`instrumentWasmModule`); `null` when no engine ran them: the module was refused, or a segment lies outside its memory or table |
+| `rules` | The rules the module ran by: what is refused, its fuel, its call depth, its NaNs, its outcomes ([WASM_RULES.md](WASM_RULES.md)). No receipt names the bytes that an engine makes of a module |
 | `preState` | `H("chronolog-wasi-pre-state/v2", salt ‖ stableJson{args, cwd, env, executables, intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, programLimits?, queriesLog, timeMs, writes})` |
 | `input` | `H("chronolog-wasi-input/v1", salt ‖ stdin)` |
 | `reads` | `H("chronolog-wasi-reads/v1", salt ‖ stableJson{entries, dirs, log, pure, users?})`: the read set the run observed, for every outcome |
@@ -123,7 +123,7 @@ compiled for RV32IM with clang, then linked into a guest that shares the host, o
 and journal code with the reference. A jet runs one module: a run that spawns a child is
 refused in a jet and proved by the reference image, as is a run whose root package limits its
 memory below the descriptor's cap (the jet is built for the cap). The image id is bound to the translation:
-- the module's blob DAG root, the metered digest and `maxMemoryBytes` are constants in the binary;
+- the module's blob DAG root and `maxMemoryBytes` are constants in the binary;
 - the translator pin (`chronolog-wasi-jet-translator/v2`) is a digest over the wasm2c binary and
   version, the clang and llvm-ar binaries, the wasm2c flags, and every file of `proofs/wasi`
   the jet guest compiles: its source, lockfile, jet runtime and vendored headers, and the core
@@ -244,7 +244,7 @@ Process receipts verify with Chronolog's one receipt verifier, the import-free l
 TypeScript runtime meters (`assets/receipt-verifier.wasm`, built from `proofs/wasi/verifier` by
 `tools/build-receipt-verifier.mjs`, its metered form and digests pinned in
 `receipt-verifier-artifact.ts`). Every log's registry names it as `risc0`. It takes only
-`chronolog-wasi-process-run/v2` journals. The reference image is compiled in
+`chronolog-wasi-process-run/v3` journals. The reference image is compiled in
 (`proofs/wasi/verifier/src/image-id.rs`, `chronolog_zk_verify`), and `chronolog_zk_verify_image`
 takes an explicitly named jet image. `tools/build-wasi-process-proof.mjs` pins a new reference image
 and rebuilds the checker with it. `tools/test-receipt-verifier.mjs` checks the committed receipts

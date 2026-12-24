@@ -263,9 +263,8 @@ pub fn build(module: &[u8], max_memory_bytes: u64, dir: &Path) -> Result<JetBuil
     std::fs::write(
         src.join("jet_meta.rs"),
         format!(
-            "pub const MODULE: [u8; 32] = [{}];\npub const METERED: [u8; 32] = [{}];\npub const MAX_MEMORY_BYTES: u64 = {max_memory_bytes};\npub const TRANSLATOR: &str = \"{pin}\";\n",
-            arr(&module_hash),
-            arr(&metered_hash)
+            "pub const MODULE: [u8; 32] = [{}];\npub const MAX_MEMORY_BYTES: u64 = {max_memory_bytes};\npub const TRANSLATOR: &str = \"{pin}\";\n",
+            arr(&module_hash)
         ),
     )
     .map_err(|e| e.to_string())?;

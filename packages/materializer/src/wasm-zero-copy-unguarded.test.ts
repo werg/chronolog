@@ -1,0 +1,223 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { assemble } from './wasm-deep-calls-test-programs.js'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import {
+  clearWarmContinuationInstances,
+  runContinuationParts,
+  setSnapshotMemoryCapBytes,
+  WASM_CONTINUATION_RESIDENT_PAGE,
+} from './wasm-continuation-prototype.js'
+import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+
+const PAGE = 65_536
+
+const LOOP_PROGRAM = assemble(`(module
+  (memory (export "memory") 2 4)
+  (data (i32.const 0) "\\2a\\00\\00\\00")
+  (func (export "_start")
+    (local $i i32) (local $acc i32)
+    (local.set $acc (i32.load (i32.const 0)))
+    (loop $l
+      (local.set $acc (i32.add (local.get $acc) (i32.load (i32.mul (i32.and (local.get $i) (i32.const 31)) (i32.const 4096)))))
+      (i32.store (i32.const 4) (local.get $acc))
+      (i32.store (i32.const 65536) (local.get $i))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const 400))))))`)
+
+describe('a resident program goes over to the form without page checks', () => {
+  afterEach(() => {
+    setSnapshotMemoryCapBytes(undefined)
+    clearWarmContinuationInstances()
+    clearPureWasiProcV3Memo()
+    resetPerfCounters()
+  })
+
+  it('promotes zero-copy to unguarded in a public domain, matching cold checked execution bit-for-bit', async () => {
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const program = await compileWasmContinuation(LOOP_PROGRAM, { maxMemoryBytes: 4 * PAGE, allowWasi: true, polls: 'io+fuel', residency: true })
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      maxMemoryBytes: 4 * PAGE,
+      maxFuel: 1_000_000,
+      program: await putWasmContinuationProgram(cas, program, 'public'),
+    }
+
+    // Run 1: warm device on a PUBLIC partition.
+    resetPerfCounters()
+    const warmSteps: Record<string, unknown>[] = []
+    const warmWorkingSets: unknown[] = []
+    let ckpt: string | undefined
+    for (let step = 0; step < 6; step++) {
+      // Let background compileUnguarded + local hydration settle between steps
+      if (step > 0) await new Promise(r => setTimeout(r, 30))
+      const res = await executeWasiProcV3({
+        cas, descriptor, partition: 'public', context: {},
+        inputs: { quantum: ckpt === undefined ? { entry: '_start', quantumFuel: 2500, save: true } : { entry: '_start', checkpointRoot: ckpt, quantumFuel: 2500, save: true } },
+      })
+      const out = res.output as Record<string, unknown>
+      warmSteps.push(out)
+      warmWorkingSets.push(res.workingSet)
+      if (out.status !== 'suspended') break
+      ckpt = out.checkpointRoot as string
+    }
+    const counts = perfCounters()
+    // Cold start emitted workingSet advice for other devices
+    expect(warmWorkingSets[0]).toBeDefined()
+    // Public domain promoted zero-copy to unguarded!
+    expect((counts['wasm-continuation.zero-copy-promote'] ?? 0) + (counts['wasm-continuation.mid-step-promote'] ?? 0)).toBeGreaterThan(0)
+    // Later unguarded step stopped emitting hotPages advice
+    expect(warmWorkingSets.at(-1)).toBeUndefined()
+
+    // Run 2: completely cold device (never warm, checked throughout) on the exact same store.
+    clearWarmContinuationInstances()
+    clearPureWasiProcV3Memo()
+    const coldCas = new ContentAddressedStore({ store })
+    const coldSteps: Record<string, unknown>[] = []
+    let coldCkpt: string | undefined
+    for (let step = 0; step < warmSteps.length; step++) {
+      clearWarmContinuationInstances()
+      clearPureWasiProcV3Memo()
+      const res = await executeWasiProcV3({
+        cas: coldCas, descriptor, partition: 'public', context: {},
+        inputs: { quantum: coldCkpt === undefined ? { entry: '_start', quantumFuel: 2500, save: true } : { entry: '_start', checkpointRoot: coldCkpt, quantumFuel: 2500, save: true } },
+      })
+      const out = res.output as Record<string, unknown>
+      coldSteps.push(out)
+      if (out.status !== 'suspended') break
+      coldCkpt = out.checkpointRoot as string
+    }
+    expect(warmSteps).toEqual(coldSteps)
+  })
+
+  it('shares the exact same WebAssembly.Memory object on zero-copy promotion (zero bytes copied)', async () => {
+    const program = await compileWasmContinuation(LOOP_PROGRAM, { maxMemoryBytes: 3 * PAGE, allowWasi: false, polls: 'io+fuel', residency: true })
+    const seenMemories: WebAssembly.Memory[] = []
+    // A program no other test here has, so its first step runs in the checked form: the other one is made meanwhile
+    const s1 = await runContinuationParts(program, {
+      entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel: 2500,
+      borrowMemory: true, preferUnguardedWarm: true,
+      onMemory: mem => { seenMemories.push(mem) },
+    })
+    expect(s1.status).toBe('suspended')
+    if (s1.status !== 'suspended') return
+    const savedImage = s1.memory.slice()
+    const lazyRow = s1.row.slice()
+    lazyRow[9] = new Uint8Array(0)
+    s1.parkWarmInstance?.('ckpt-1', savedImage)
+    // Wait for background compileUnguarded to finish
+    await new Promise(r => setTimeout(r, 40))
+
+    resetPerfCounters()
+    const s2 = await runContinuationParts(program, {
+      entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel: 2500,
+      borrowMemory: true, preferUnguardedWarm: true, warmCheckpointKey: 'ckpt-1',
+      lazyMemory: {
+        byteLength: savedImage.byteLength,
+        read: (page, out) => { out.set(savedImage.subarray(page * WASM_CONTINUATION_RESIDENT_PAGE, (page + 1) * WASM_CONTINUATION_RESIDENT_PAGE)); return true },
+      },
+      onMemory: mem => { seenMemories.push(mem) },
+    }, lazyRow)
+    expect(s2.status).toBe('suspended')
+    expect(perfCounters()['wasm-continuation.zero-copy-promote']).toBe(1)
+    // The same memory: nothing is copied
+    expect(seenMemories[1]).toBe(seenMemories[0])
+  })
+
+  it('promotes mid-step on the exact same WebAssembly.Memory when all pages become resident during a long step', async () => {
+    const program = await compileWasmContinuation(LOOP_PROGRAM, { maxMemoryBytes: 4 * PAGE, allowWasi: false, polls: 'io+fuel', residency: true })
+    // Prime unguarded compilation first
+    const warmStart = await runContinuationParts(program, {
+      entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel: 1500,
+      borrowMemory: true, preferUnguardedWarm: true,
+    })
+    expect(warmStart.status).toBe('suspended')
+    if (warmStart.status !== 'suspended') return
+    const savedImage = warmStart.memory.slice()
+    const lazyRow = warmStart.row.slice()
+    lazyRow[9] = new Uint8Array(0)
+    await new Promise(r => setTimeout(r, 40))
+
+    // Cold lazy resume (no warm hit!) touches all 32 pages of the 2-page (128 KiB) image during the step.
+    // Once the last page is filled, it promotes mid-step without restarting and produces the exact same result!
+    clearWarmContinuationInstances()
+    resetPerfCounters()
+    const midStepMemories: WebAssembly.Memory[] = []
+    const midRes = await runContinuationParts(program, {
+      entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel: 500_000,
+      borrowMemory: true, preferUnguardedWarm: true,
+      onMemory: mem => { midStepMemories.push(mem) },
+      lazyMemory: {
+        byteLength: savedImage.byteLength,
+        read: (page, out) => { out.set(savedImage.subarray(page * WASM_CONTINUATION_RESIDENT_PAGE, (page + 1) * WASM_CONTINUATION_RESIDENT_PAGE)); return true },
+      },
+    }, lazyRow)
+    expect(midRes.status).toBe('returned')
+    expect(perfCounters()['wasm-continuation.mid-step-promote']).toBe(1)
+    expect(midStepMemories.length).toBe(2)
+    expect(midStepMemories[1]).toBe(midStepMemories[0])
+
+    // Compare against checked-only execution (preferUnguardedWarm: false)
+    const checkedRes = await runContinuationParts(program, {
+      entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel: 500_000,
+      preferUnguardedWarm: false,
+      lazyMemory: {
+        byteLength: savedImage.byteLength,
+        read: (page, out) => { out.set(savedImage.subarray(page * WASM_CONTINUATION_RESIDENT_PAGE, (page + 1) * WASM_CONTINUATION_RESIDENT_PAGE)); return true },
+      },
+    }, lazyRow)
+    expect(checkedRes.status).toBe('returned')
+    expect(midRes.fuelUsed).toBe(checkedRes.fuelUsed)
+    expect(midRes.memory).toEqual(checkedRes.memory)
+  })
+
+  it('finds changed pages by their marks where no second copy of the memory is kept', async () => {
+    setSnapshotMemoryCapBytes(PAGE) // 64 KiB cap; LOOP_PROGRAM has 128 KiB (2 pages) memory
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const program = await compileWasmContinuation(LOOP_PROGRAM, { maxMemoryBytes: 4 * PAGE, allowWasi: true, polls: 'io+fuel', residency: true })
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      maxMemoryBytes: 4 * PAGE,
+      maxFuel: 1_000_000,
+      program: await putWasmContinuationProgram(cas, program, 'public'),
+    }
+
+    const hashSteps: Record<string, unknown>[] = []
+    let ckpt: string | undefined
+    for (let step = 0; step < 5; step++) {
+      if (step > 0) await new Promise(r => setTimeout(r, 30))
+      const res = await executeWasiProcV3({
+        cas, descriptor, partition: 'public', context: {},
+        inputs: { quantum: ckpt === undefined ? { entry: '_start', quantumFuel: 2500, save: true } : { entry: '_start', checkpointRoot: ckpt, quantumFuel: 2500, save: true } },
+      })
+      const out = res.output as Record<string, unknown>
+      hashSteps.push(out)
+      if (out.status !== 'suspended') break
+      ckpt = out.checkpointRoot as string
+    }
+
+    // Compare against full-snapshot execution
+    setSnapshotMemoryCapBytes(undefined)
+    clearWarmContinuationInstances()
+    clearPureWasiProcV3Memo()
+    const fullSteps: Record<string, unknown>[] = []
+    let fullCkpt: string | undefined
+    for (let step = 0; step < hashSteps.length; step++) {
+      const res = await executeWasiProcV3({
+        cas: new ContentAddressedStore({ store }), descriptor, partition: 'public', context: {},
+        inputs: { quantum: fullCkpt === undefined ? { entry: '_start', quantumFuel: 2500, save: true } : { entry: '_start', checkpointRoot: fullCkpt, quantumFuel: 2500, save: true } },
+      })
+      const out = res.output as Record<string, unknown>
+      fullSteps.push(out)
+      if (out.status !== 'suspended') break
+      fullCkpt = out.checkpointRoot as string
+    }
+    expect(hashSteps).toEqual(fullSteps)
+  })
+})

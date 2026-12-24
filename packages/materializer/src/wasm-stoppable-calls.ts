@@ -3,7 +3,7 @@
  * frames of a stop until it returns or stops again (docs/OWN_PAUSING.md).
  */
 import { compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
-import { F32, F64 } from './wasm-body-walk.js'
+import { F32, F64, V128 } from './wasm-body-walk.js'
 import { WASM_DEPTH_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
   framesIn, PAUSE_BASE, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MODULE, PAUSE_RESUMED, PAUSE_ROOM, PAUSE_SHARED,
@@ -65,15 +65,24 @@ interface StoppableModule {
   readonly imports: WebAssembly.Imports
 }
 
-/** The program's globals and counters, floats as their bits, in the order of `PausingCode.globals`. */
-export function readGlobals({ globals }: PausingCode, exports: Exports): (number | bigint)[] {
-  return globals.map(({ index, type }) => type === F32 || type === F64 ? (exports[pauseGlobalBits(index).get] as Entry)() as number | bigint
-    : (exports[pauseGlobal(index)] as WebAssembly.Global).value as number | bigint)
+/** The program's globals and counters, floats/vectors as their bits, in the order of `PausingCode.globals`. */
+export function readGlobals({ globals }: PausingCode, exports: Exports): (number | bigint | Uint8Array)[] {
+  return globals.map(({ index, type }) => {
+    if (type === V128) {
+      ;(exports[pauseGlobalBits(index).get] as Entry)(0)
+      return new Uint8Array((exports[PAUSE_FRAMES] as WebAssembly.Memory).buffer, 0, 16).slice()
+    }
+    return type === F32 || type === F64 ? (exports[pauseGlobalBits(index).get] as Entry)() as number | bigint
+      : (exports[pauseGlobal(index)] as WebAssembly.Global).value as number | bigint
+  })
 }
-export function writeGlobals({ globals }: PausingCode, exports: Exports, values: readonly (number | bigint)[]): void {
+export function writeGlobals({ globals }: PausingCode, exports: Exports, values: readonly (number | bigint | Uint8Array)[]): void {
   globals.forEach(({ index, type }, i) => {
-    if (type === F32 || type === F64) (exports[pauseGlobalBits(index).set] as Entry)(values[i]!)
-    else (exports[pauseGlobal(index)] as WebAssembly.Global).value = values[i]!
+    if (type === V128) {
+      new Uint8Array((exports[PAUSE_FRAMES] as WebAssembly.Memory).buffer, 0, 16).set(values[i] as Uint8Array)
+      ;(exports[pauseGlobalBits(index).set] as Entry)(0)
+    } else if (type === F32 || type === F64) (exports[pauseGlobalBits(index).set] as Entry)(values[i] as number | bigint)
+    else (exports[pauseGlobal(index)] as WebAssembly.Global).value = values[i] as number | bigint
   })
 }
 

@@ -1,7 +1,7 @@
 import { pushAll } from './push-all.js'
 import { assertWasmCompilable, isModuleRejection, moduleRejection } from './wasm-compile-budget.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, getOwn, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
-import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
+import { keptProgramBytes, type ExecutionProfileId, type JetRegistry, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -210,8 +210,10 @@ const MAX_COMPRESS_BYTES = 16 * 1024 * 1024
 const MAX_STOPS = 256
 /** How often a run may miss the same content after it was loaded. */
 const MAX_LOSSES = 8
-const MAX_COMPILED_CACHE = 64
-const MAX_PURE_MEMO = 256
+/** Byte budget for `pureMemoCache` (Part L: replaces hardcoded 256-entry count cap). */
+const MAX_PURE_MEMO_BYTES = 16 * 1024 * 1024
+/** Soft cap for per-run resolved-program maps. */
+const MAX_COMPILED_CACHE = 256
 
 const ERRNO_SUCCESS = 0
 const ERRNO_ACCES = 2
@@ -439,6 +441,8 @@ interface PureMemo {
   readonly roots: readonly string[]
   /** The nodes written during the run. */
   readonly written: ReadonlySet<string>
+  /** Estimated byte footprint of this memo entry (`output` + `reads` + hash refs). */
+  readonly bytes: number
   /** Stores found to have it all (`ContentAddressedStore.readCacheIdentity`: a new one once a store drops content). */
   readonly holders: WeakSet<object>
   readonly from: WeakRef<ContentAddressedStore>
@@ -448,9 +452,24 @@ const pureMemoCache = new Map<string, PureMemo>()
 /** The most `written` hashes the memo holds in all; the oldest answers go first. */
 const MAX_MEMO_WRITTEN = 100_000
 let memoWritten = 0
+let memoBytes = 0
 function forgetPureMemo(drvHash: string): void {
-  memoWritten -= pureMemoCache.get(drvHash)?.written.size ?? 0
-  pureMemoCache.delete(drvHash)
+  const prev = pureMemoCache.get(drvHash)
+  if (prev !== undefined) {
+    memoWritten -= prev.written.size
+    memoBytes -= prev.bytes
+    pureMemoCache.delete(drvHash)
+  }
+}
+
+function estimateMemoBytes(result: WasiProcV3RunResult, roots: readonly string[], written: ReadonlySet<string>): number {
+  let bytes = 256 + roots.length * 64 + written.size * 64
+  try {
+    bytes += JSON.stringify(result.output).length * 2 + JSON.stringify(result.reads).length * 2
+  } catch {
+    bytes += 4096
+  }
+  return bytes
 }
 
 export function lookupPureWasiProcV3Memo(drvHash: string): WasiProcV3RunResult | undefined {
@@ -476,13 +495,16 @@ async function storePureWasiProcV3Memo(drvHash: string, result: WasiProcV3RunRes
   const written = new Set(writes?.hashes), holders = new WeakSet<object>()
   // Its own store has what the run wrote, unless it dropped something since the run began
   if (writes?.store === cas.readCacheIdentity) holders.add(writes.store)
-  const entry: PureMemo = { result, roots: named.filter((_, i) => held[i] !== null), written, holders, from: new WeakRef(cas) }
+  const roots = named.filter((_, i) => held[i] !== null)
+  const bytes = estimateMemoBytes(result, roots, written)
+  const entry: PureMemo = { result, roots, written, bytes, holders, from: new WeakRef(cas) }
   forgetPureMemo(drvHash)
-  if (written.size > MAX_MEMO_WRITTEN) return
+  if (written.size > MAX_MEMO_WRITTEN || bytes > MAX_PURE_MEMO_BYTES) return
   pureMemoCache.set(drvHash, entry)
   memoWritten += written.size
+  memoBytes += bytes
   for (const oldest of pureMemoCache.keys()) {
-    if (pureMemoCache.size <= MAX_PURE_MEMO && memoWritten <= MAX_MEMO_WRITTEN) break
+    if (memoBytes <= MAX_PURE_MEMO_BYTES && memoWritten <= MAX_MEMO_WRITTEN) break
     forgetPureMemo(oldest)
   }
 }
@@ -490,6 +512,7 @@ async function storePureWasiProcV3Memo(drvHash: string, result: WasiProcV3RunRes
 /** Tests: forget every compiled module (the next run compiles its modules again). */
 export function clearCompiledWasiProcV3Modules(): void {
   compiledV3Cache.clear()
+  compiledV3Bytes = 0
   ownV3Cache.clear()
   compiledSideCache.clear()
   takenV3Cache.clear()
@@ -548,6 +571,7 @@ async function holdMemoContent(cas: ContentAddressedStore, memo: PureMemo): Prom
 
 export function clearPureWasiProcV3Memo(): void {
   memoWritten = 0
+  memoBytes = 0
   pureMemoCache.clear()
 }
 
@@ -619,11 +643,28 @@ const COMPILE_IN_PLACE_BYTES = 16 * 1024 * 1024
 // pinned one) is cached apart, by its stored root, so a run is given it only when its own builds
 // name it again.
 const compiledV3Cache = new Map<string, CompiledV3Module>()
+let compiledV3Bytes = 0
 /** The programs runs built themselves: apart, so that a hundred small ones do not push out the tools. */
 const ownV3Cache = new ProgramCache<CompiledV3Module>(256 * 1024 * 1024)
 const compiledSideCache = new Map<string, WebAssembly.Module>()
 const takenV3Cache = new Map<string, CompiledV3Module>()
 const takenSideCache = new Map<string, WebAssembly.Module>()
+
+function cacheSetV3(key: string, mod: CompiledV3Module): void {
+  const prev = compiledV3Cache.get(key)
+  if (prev !== undefined) {
+    compiledV3Bytes -= prev.bytes.byteLength
+    compiledV3Cache.delete(key)
+  }
+  compiledV3Cache.set(key, mod)
+  compiledV3Bytes += mod.bytes.byteLength
+  const budget = Math.max(32 * 1024 * 1024, Math.floor(keptProgramBytes() / 2))
+  while (compiledV3Cache.size > 1 && compiledV3Bytes > budget) {
+    const oldestKey = compiledV3Cache.keys().next().value!
+    compiledV3Bytes -= compiledV3Cache.get(oldestKey)!.bytes.byteLength
+    compiledV3Cache.delete(oldestKey)
+  }
+}
 
 function cacheSet<V>(cache: Map<string, V>, key: string, value: V, limit = MAX_COMPILED_CACHE): void {
   if (cache.size >= limit && !cache.has(key)) cache.delete(cache.keys().next().value!)
@@ -982,7 +1023,7 @@ function compileMain(
   const mod: CompiledV3Module = { key, bytes: built, dynamic, forks: !dynamic && importsFork(built), segmentsFit: segmentsFit(built), starts }
   if (made === undefined) cacheSet(takenV3Cache, stored!.root, mod)
   else if (own) ownV3Cache.set(key, mod)
-  else cacheSet(compiledV3Cache, key, mod)
+  else cacheSetV3(key, mod)
   return mod
 }
 
@@ -2301,7 +2342,7 @@ interface ForkImage {
   /** The parent's memory, or for a copy that may run after the parent went on those pages alone, in a row. */
   readonly memory: Uint8Array
   readonly packed: boolean
-  readonly globals: readonly (number | bigint)[]
+  readonly globals: readonly (number | bigint | Uint8Array)[]
   readonly frames: Uint8Array
   readonly pidOut: number
   readonly nextFd: number

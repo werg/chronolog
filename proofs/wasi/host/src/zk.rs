@@ -209,6 +209,56 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             println!("{stats}");
             Ok(())
         }
+        "other-guest" if args.len() == 2 => {
+            let journal = std::fs::read(&args[0]).map_err(|e| format!("{}: {e}", args[0]))?;
+            let out = Path::new(&args[1]);
+            std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+            let out_abs = std::fs::canonicalize(out).map_err(|e| e.to_string())?;
+            let tmp = out_abs.join(".other-guest-build");
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(tmp.join("src")).map_err(|e| e.to_string())?;
+            std::fs::write(
+                tmp.join("Cargo.toml"),
+                "[package]\nname = \"other-guest\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[[bin]]\nname = \"other-guest\"\npath = \"src/main.rs\"\n[dependencies]\nrisc0-zkvm = { version = \"=3.1.0\", default-features = false, features = [\"std\"] }\n[profile.release]\nlto = true\nopt-level = 3\ncodegen-units = 1\n",
+            )
+            .map_err(|e| e.to_string())?;
+            std::fs::write(
+                tmp.join("src/main.rs"),
+                "use std::io::Read;\nfn main() {\n  let mut buf = Vec::new();\n  std::io::stdin().read_to_end(&mut buf).unwrap();\n  let n = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;\n  risc0_zkvm::guest::env::commit_slice(&buf[4..4 + n]);\n}\n",
+            )
+            .map_err(|e| e.to_string())?;
+            let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/jet-guest");
+            let mut cmd = risc0_build::cargo_command("build", &[]);
+            cmd.current_dir(&tmp)
+                .args(["--release", "--manifest-path"])
+                .arg(tmp.join("Cargo.toml"))
+                .arg("--target-dir")
+                .arg(&target)
+                .args(["-j", "4"]);
+            let status = cmd.status().map_err(|e| format!("cargo: {e}"))?;
+            if !status.success() {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err("OTHER_GUEST_BUILD_FAILED".into());
+            }
+            let user_elf = std::fs::read(target.join("riscv32im-risc0-zkvm-elf/release/other-guest")).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(&tmp);
+            let elf = risc0_binfmt::ProgramBinary::new(&user_elf, risc0_zkos_v1compat::V1COMPAT_ELF).encode();
+            let image = risc0_binfmt::compute_image_id(&elf).map_err(|e| e.to_string())?;
+            let info = default_prover()
+                .prove_with_opts(env_for(&journal, Some(18))?, &elf, &ProverOpts::succinct())
+                .map_err(|e| format!("PROVE: {e}"))?;
+            verify_receipt(&info.receipt, image, &journal)?;
+            let receipt = bincode::serialize(&info.receipt).map_err(|e| e.to_string())?;
+            std::fs::write(out.join("receipt.bin"), &receipt).map_err(|e| e.to_string())?;
+            let proof = serde_json::json!({
+                "engine": "reference",
+                "image": image.to_string(),
+                "profile": "risc0-wasi/v1",
+            });
+            std::fs::write(out.join("proof.json"), serde_json::to_string(&proof).unwrap() + "\n").map_err(|e| e.to_string())?;
+            println!("other-guest ok image={image} bytes={}", receipt.len());
+            Ok(())
+        }
         "verify" if args.len() >= 2 => {
             let target = target(&args[2..])?;
             let receipt: Receipt = bincode::deserialize(&std::fs::read(&args[0]).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;

@@ -1,5 +1,5 @@
 /** What `browsers.ts` runs in a page. */
-import { WASM_FUEL_GLOBAL_EXPORT } from '../../packages/materializer/src/wasm-instrumentation.js'
+import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from '../../packages/materializer/src/wasm-instrumentation.js'
 import { compilePausing } from '../../packages/materializer/src/wasm-pausing.js'
 import { PausingRunner } from '../../packages/materializer/src/wasm-pausing-run.fixture.js'
 
@@ -16,10 +16,10 @@ async function measure(program: string, plain: Uint8Array<ArrayBuffer>, rounds: 
     const row = { program, form, ms, result: new Uint32Array((e['memory'] as WebAssembly.Memory).buffer)[0]!, fuel: fuel === undefined ? '' : String(FUEL - (fuel.value as bigint)) }
     if (ms < (rows.get(form)?.ms ?? Infinity)) rows.set(form, row)
   }
-  const options = { memoryMaxBytes: 4 << 16 }, checked = compilePausing(plain, { ...options, pages: 'checked' }), unchecked = compilePausing(plain, options)
-  const modules = [['plain', plain] as const, ['metered', checked.canonical as Uint8Array<ArrayBuffer>] as const].map(([form, bytes]) => ({ form, module: new WebAssembly.Module(bytes) }))
-  const all = new PausingRunner(checked, {}, () => true), without = new PausingRunner(unchecked, {}, () => true)
-  for (const runner of [all, without]) runner.lazy = false
+  const options = { memoryMaxBytes: 4 << 16 }, checked = compilePausing(plain, { ...options, pages: 'checked' }), unchecked = compilePausing(plain, options), exact = compilePausing(plain, { ...options, exactTrap: true })
+  const modules = [['plain', plain] as const, ['metered', instrumentWasmModule(plain, options).bytes] as const].map(([form, bytes]) => ({ form, module: new WebAssembly.Module(bytes) }))
+  const all = new PausingRunner(checked, {}, () => true), without = new PausingRunner(unchecked, {}, () => true), exactRunner = new PausingRunner(exact, {}, () => true)
+  for (const runner of [all, without, exactRunner]) runner.lazy = false
   let used = 0n
   for (let round = 0; round < rounds; round++) {
     for (const { form, module } of modules) {
@@ -32,7 +32,7 @@ async function measure(program: string, plain: Uint8Array<ArrayBuffer>, rounds: 
       put(form, performance.now() - start, e)
       await pause()
     }
-    for (const [form, runner] of [['pass, page checks', all], ['pass', without]] as const) {
+    for (const [form, runner] of [['pass, page checks', all], ['pass (unguarded)', without], ['pass (exact traps)', exactRunner]] as const) {
       const start = performance.now(), outcome = runner.start('run', [], FUEL)
       put(form, performance.now() - start, outcome.exports)
       used = FUEL - ((outcome.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global).value as bigint)

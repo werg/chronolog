@@ -55,6 +55,7 @@ const I32 = 0x7f
 const I64 = 0x7e
 const F32 = 0x7d
 const F64 = 0x7c
+const V128 = 0x7b
 const reject = (reason: string): never => { throw new WasmModuleRejectedError(reason) }
 
 interface FuncType { readonly params: number[]; readonly results: number[] }
@@ -95,7 +96,7 @@ const valtype = (t: number): number => t === EXNREF ? I64 : t
 
 function readValtype(r: WasmReader): number {
   const t = r.byte()
-  if (t === I32 || t === I64 || t === F32 || t === F64 || t === 0x70 || t === 0x6f || t === EXNREF) return t
+  if (t === I32 || t === I64 || t === F32 || t === F64 || t === V128 || t === 0x70 || t === 0x6f || t === EXNREF) return t
   return reject(`valtype_0x${t.toString(16)}`)
 }
 
@@ -453,7 +454,7 @@ function readLocals(r: WasmReader): { groups: [number, number][] } {
 
 function skipBlockType(r: WasmReader): void {
   const b = r.peek()
-  if (b === 0x40 || b === I32 || b === I64 || b === F32 || b === F64 || b === 0x70 || b === 0x6f || b === EXNREF) r.pos++
+  if (b === 0x40 || b === I32 || b === I64 || b === F32 || b === F64 || b === V128 || b === 0x70 || b === 0x6f || b === EXNREF) r.pos++
   else r.s33()
 }
 
@@ -544,6 +545,7 @@ function lowerBody(body: Uint8Array, ctx: {
       else if (t === I64) out.push(0x42, 0x00)
       else if (t === F32) out.push(0x43, 0, 0, 0, 0)
       else if (t === F64) out.push(0x44, 0, 0, 0, 0, 0, 0, 0, 0)
+      else if (t === V128) out.push(0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
       else out.push(0xd0, t)
     }
   }
@@ -582,7 +584,7 @@ function lowerBody(body: Uint8Array, ctx: {
   const blockType = (): { readonly bytes: number[]; readonly index?: number } => {
     const b = r.peek()
     if (b === EXNREF) { r.pos++; return { bytes: [I64] } }
-    if (b === 0x40 || b === I32 || b === I64 || b === F32 || b === F64 || b === 0x70 || b === 0x6f) { r.pos++; return { bytes: [b] } }
+    if (b === 0x40 || b === I32 || b === I64 || b === F32 || b === F64 || b === V128 || b === 0x70 || b === 0x6f) { r.pos++; return { bytes: [b] } }
     const start = r.pos
     const index = r.s33()
     return { bytes: Array.from(r.bytes.subarray(start, r.pos)), index }

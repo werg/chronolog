@@ -23,7 +23,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", runtime.display());
     let Ok(dir) = std::env::var("CHRONOLOG_WASI_JET_DIR") else {
         // Host checks (cargo check) of the crate without a translation.
-        std::fs::write(out.join("jet_meta.rs"), "pub const MODULE: [u8; 32] = [0; 32];\npub const METERED: [u8; 32] = [0; 32];\npub const MAX_MEMORY_BYTES: u64 = 0;\npub const TRANSLATOR: &str = \"\";\n").unwrap();
+        std::fs::write(out.join("jet_meta.rs"), "pub const MODULE: [u8; 32] = [0; 32];\npub const MAX_MEMORY_BYTES: u64 = 0;\npub const TRANSLATOR: &str = \"\";\n").unwrap();
         assert!(!target.starts_with("riscv32im-risc0"), "CHRONOLOG_WASI_JET_DIR is required to build the jet guest");
         return;
     };

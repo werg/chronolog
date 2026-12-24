@@ -4,6 +4,7 @@
  * state is correct. `compileWasmContinuation` makes the programs.
  */
 import { keptProgramBytes } from '@chronolog/kernel'
+import { PAGE_MARK_BYTES } from './page-marks.js'
 import { canPause, pausable, type PausedReads, pausingImports } from './wasm-paused-reads.js'
 import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { assertCallsOffered, type DeclaredCalls, declaredCalls, offersModule } from './wasm-call-types.js'
@@ -14,9 +15,9 @@ import {
   equalBytes, perfCount, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError, programErrorText } from './sandbox-errors.js'
-import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import {
-  openPausing, PAUSE_ABSENT, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_MOST_FRAME_BYTES, PAUSE_SLICE, pauseDeep,
+  openPausing, PAUSE_ABSENT, PAUSE_FRAMES, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_MOST_FRAME_BYTES, PAUSE_SLICE, pauseDeep,
 } from './wasm-pausing.js'
 import { StoppableCalls, StoppableInstances, StoppableProgram } from './wasm-stoppable-calls.js'
 import {
@@ -39,7 +40,7 @@ export const WASM_CONTINUATION_RESIDENT_PAGE = 4096
 /** The compiler a program's profile names; a process builds side modules only with this one. */
 export const WASM_CONTINUATION_COMPILER = 'chronolog-pausing-compiler/v1'
 
-export type ContinuationNumericType = 'i32' | 'i64' | 'f32' | 'f64'
+export type ContinuationNumericType = 'i32' | 'i64' | 'f32' | 'f64' | 'v128'
 /** How a program was compiled (`compileWasmContinuation`), so its side modules build the same way. */
 export interface ContinuationProfile {
   readonly compiler: string
@@ -136,6 +137,23 @@ export interface WasmContinuationQuantumOptions {
    * which this device makes in the background.
    */
   readonly preferUnguardedWarm?: boolean
+  /**
+   * Internal: run the exact-trap form (writes fuel back before loads/stores/divs/truncs) to recover
+   * exact fuel and outcome after a guest trap.
+   */
+  readonly exactTrap?: boolean
+  /** Internal: paired with `exactTrap: true` during trap replay — completing without trapping is a HostFaultError. */
+  readonly expectTrap?: boolean
+}
+/**
+ * Thrown when a guest trapped under the fast (non-`exactTrap`) build while host imports were active:
+ * the caller must recreate its host state from the pre-step checkpoint and replay with `{ exactTrap: true, expectTrap: true }`.
+ */
+export class WasmContinuationTrapReplayError extends Error {
+  constructor() {
+    super('WASM_CONTINUATION_TRAP_REPLAY')
+    this.name = 'WasmContinuationTrapReplayError'
+  }
 }
 /** The memory image a resident program resumes from, page by page. */
 export interface LazyContinuationMemory {
@@ -297,7 +315,7 @@ type QuantumResult<CheckpointFields> = QuantumObservations & (
      * Optional one-shot callback to park the live warm `WebAssembly.Instance` under its committed
      * content-addressed checkpoint root after all CAS writes succeed.
      */
-    readonly parkWarmInstance?: (nextCheckpointKey: string, snapshotMemory?: Uint8Array, state?: unknown) => void
+    readonly parkWarmInstance?: (nextCheckpointKey: string, snapshotMemory?: Uint8Array, state?: unknown, snapshotHashes?: Uint8Array) => void
   })
   | {
     readonly status: 'returned'; readonly value: number | bigint | readonly (number | bigint)[] | undefined
@@ -312,7 +330,7 @@ export type WasmContinuationQuantumResult = QuantumResult<{
 }>
 
 const PAGE = 65_536
-const scalarBytes = (type: ContinuationNumericType): number => type === 'i32' || type === 'f32' ? 4 : 8
+const scalarBytes = (type: ContinuationNumericType): number => type === 'v128' ? 16 : type === 'i32' || type === 'f32' ? 4 : 8
 type WasmFunction = (...args: (number | bigint)[]) => number | bigint | (number | bigint)[] | undefined
 const FAILURE_BRAND = Symbol.for('chronolog.wasm-continuation-failure')
 /**
@@ -322,17 +340,19 @@ const FAILURE_BRAND = Symbol.for('chronolog.wasm-continuation-failure')
  */
 export class WasmContinuationFailure extends Error {
   readonly code: string
+  readonly fuelUsed: number | undefined
   readonly [FAILURE_BRAND] = true
-  constructor(code: string) {
+  constructor(code: string, fuelUsed?: number) {
     super(code)
     this.name = 'WasmContinuationFailure'
     this.code = code
+    this.fuelUsed = fuelUsed
   }
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (FAILURE_BRAND in value || Object.prototype.isPrototypeOf.call(WasmContinuationFailure.prototype, value))
   }
 }
-const fail = (code: string): never => { throw new WasmContinuationFailure(`WASM_CONTINUATION_${code}`) }
+const fail = (code: string, fuelUsed?: number): never => { throw new WasmContinuationFailure(`WASM_CONTINUATION_${code}`, fuelUsed) }
 const digest = (bytes: Uint8Array): string => bytesToHex(sha256Sync(bytes))
 
 /** Hardware-accelerated SHA-256 via WebCrypto when available (~6 ms for 12 MiB vs ~1.1 s sync JS). */
@@ -402,6 +422,13 @@ function readGlobals(instance: WebAssembly.Instance, globals: readonly Continuat
   const view = new DataView(image.buffer)
   let at = 0
   for (const global of globals) {
+    if (global.type === 'v128') {
+      if (global.getBits === undefined) fail('GLOBAL_INVALID')
+      functionExport(instance, global.getBits!)(0)
+      image.set(new Uint8Array(memoryExport(instance, PAUSE_FRAMES).buffer, 0, 16), at)
+      at += 16
+      continue
+    }
     const value: unknown = global.getBits === undefined
       ? globalExport(instance, global.exportName).value
       : functionExport(instance, global.getBits)()
@@ -421,6 +448,13 @@ function restoreGlobals(instance: WebAssembly.Instance, globals: readonly Contin
   const view = new DataView(image.buffer, image.byteOffset, image.byteLength)
   let at = 0
   for (const global of globals) {
+    if (global.type === 'v128') {
+      if (global.setBits === undefined) fail('GLOBAL_INVALID')
+      new Uint8Array(memoryExport(instance, PAUSE_FRAMES).buffer, 0, 16).set(image.subarray(at, at + 16))
+      functionExport(instance, global.setBits!)(0)
+      at += 16
+      continue
+    }
     const value = scalarBytes(global.type) === 4 ? view.getInt32(at, true) : view.getBigInt64(at, true)
     if (global.setBits === undefined) globalExport(instance, global.exportName).value = value
     else functionExport(instance, global.setBits)(value)
@@ -473,6 +507,8 @@ interface ModuleImportInfo {
   readonly handlesSignals: boolean
   /** Whether it takes its signals through its `raise`, where it goes on after a stop and where it waits. */
   readonly raises: boolean
+  /** Whether the module imports its guest linear memory (`PAUSE_MODULE.PAUSE_MEMORY`) for zero-copy changeover. */
+  readonly importsMemory: boolean
   readonly allFunctionImports: boolean
 }
 
@@ -487,7 +523,8 @@ function inspectModuleImports(module: WebAssembly.Module): ModuleImportInfo {
       hasDynamicLinking: imports.some(i => i.module === 'env' && i.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, i.name)),
       handlesSignals: imports.some(i => (i.module === 'wasi_ext' && i.name === 'sig_next') || (i.module === 'chronolog_proc' && i.name === 'poll_event') || (i.module === PAUSE_MODULE && i.name === 'signal')),
       raises: imports.some(i => i.module === PAUSE_MODULE && i.name === 'signal'),
-      allFunctionImports: imports.every(i => i.kind === 'function'),
+      importsMemory: imports.some(i => i.module === PAUSE_MODULE && i.kind === 'memory' && i.name === PAUSE_MEMORY),
+      allFunctionImports: imports.every(i => i.kind === 'function' || (i.module === PAUSE_MODULE && i.kind === 'memory' && i.name === PAUSE_MEMORY)),
     }
     moduleImportCache.set(module, info)
   }
@@ -522,8 +559,10 @@ interface WarmContinuationInstance {
   readonly memory: WebAssembly.Memory
   /** 1 = linear memory already holds the exact bytes of this checkpoint for that 4 KiB page. */
   readonly residentPages: Uint8Array
-  /** Optional retained snapshot of this checkpoint's linear memory for O(dirty) diffing & updates. */
+  /** Optional retained snapshot of this checkpoint's linear memory for O(dirty) diffing & updates (<= 128 MiB). */
   readonly snapshotMemory?: Uint8Array
+  /** Above 128 MiB in place of `snapshotMemory`: a mark for each page (page-marks.ts). */
+  readonly snapshotHashes?: Uint8Array
   /** What its host keeps of it beside the instance. */
   readonly state?: unknown
   /** True when `instance` runs the form without page checks. */
@@ -625,11 +664,74 @@ export function peekWarmContinuationSnapshot(
   return entry.snapshotMemory
 }
 
+/** Above this image size no second copy is kept to compare pages with, but a mark for each (page-marks.ts). */
+export const SNAPSHOT_MEMORY_CAP_BYTES = 128 * 1024 * 1024
+let snapshotMemoryCapBytesOverride: number | undefined
+export function snapshotMemoryCapBytes(): number { return snapshotMemoryCapBytesOverride ?? SNAPSHOT_MEMORY_CAP_BYTES }
+/** Test hook: override the 128 MiB snapshot-copy threshold to exercise hash-based dirty comparison on smaller memories. */
+export function setSnapshotMemoryCapBytes(bytes: number | undefined): void { snapshotMemoryCapBytesOverride = bytes }
+
+/** The page marks kept with a parked instance larger than `SNAPSHOT_MEMORY_CAP_BYTES`. */
+export function peekWarmContinuationSnapshotHashes(
+  commitment: string,
+  warmCheckpointKey: string,
+  imageBytes: number,
+): Uint8Array | undefined {
+  const entry = warmInstances.get(`${commitment}:${warmCheckpointKey}`)
+  if (entry === undefined || entry.imageBytes !== imageBytes) return undefined
+  const expectedLen = Math.ceil(imageBytes / WASM_CONTINUATION_RESIDENT_PAGE) * PAGE_MARK_BYTES
+  if (entry.snapshotHashes === undefined || entry.snapshotHashes.byteLength !== expectedLen) return undefined
+  return entry.snapshotHashes
+}
+
+/** Pages asked of the store at once, and the largest image filled in the background. */
+const HYDRATE_PAGES = 64, HYDRATE_MAX_BYTES = 256 * 1024 * 1024
+
+/**
+ * Load what a kept instance lacks of its memory, from this device's store, a little at a time. It
+ * ends where a page is not there, or once the instance is taken for its next step. With all of them
+ * the next step may go over to the form without page checks, which is then made. Whether it is whole.
+ */
+export async function hydrateWarmContinuation(
+  program: WasmContinuationProgram,
+  warmCheckpointKey: string,
+  memory: LazyContinuationMemory & { readonly fetch: (pages: readonly number[]) => Promise<void> },
+): Promise<boolean> {
+  const key = `${programCommitment(program)}:${warmCheckpointKey}`, entry = warmInstances.get(key)
+  if (entry === undefined || entry.unguarded || entry.imageBytes > HYDRATE_MAX_BYTES) return false
+  const absent: number[] = []
+  entry.residentPages.forEach((there, page) => { if (there !== 1) absent.push(page) })
+  for (let from = 0, until = 0; from < absent.length; from += HYDRATE_PAGES) {
+    if (performance.now() >= until) {
+      await new Promise(resolve => { setTimeout(resolve, 0) })
+      until = performance.now() + EMIT_SLICE_MS
+    }
+    const pages = absent.slice(from, from + HYDRATE_PAGES)
+    try { await memory.fetch(pages) } catch (error) { if (error instanceof MissingDependencyError) return false; throw error }
+    // Taken meanwhile: the memory is the running step's
+    if (warmInstances.get(key) !== entry) return false
+    const image = new Uint8Array(entry.memory.buffer)
+    for (const page of pages) {
+      const at = page * WASM_CONTINUATION_RESIDENT_PAGE
+      if (!memory.read(page, image.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) return false
+      entry.residentPages[page] = 1
+    }
+  }
+  if (!isFullyResident(entry.residentPages)) return false
+  perfCount('wasm-continuation.background-hydrated')
+  await compileUnguarded(program)
+  return true
+}
+
 /** What the host gave with a kept instance (`parkWarmInstance`), and the memory image it gave: the last one it saved. */
-export function peekWarmContinuationState(commitment: string, warmCheckpointKey: string): { readonly state: unknown; readonly snapshot?: Uint8Array } | undefined {
+export function peekWarmContinuationState(commitment: string, warmCheckpointKey: string): { readonly state: unknown; readonly snapshot?: Uint8Array; readonly snapshotHashes?: Uint8Array } | undefined {
   const entry = warmInstances.get(`${commitment}:${warmCheckpointKey}`)
   if (entry?.state === undefined) return undefined
-  return { state: entry.state, ...(entry.snapshotMemory === undefined ? {} : { snapshot: entry.snapshotMemory }) }
+  return {
+    state: entry.state,
+    ...(entry.snapshotMemory === undefined ? {} : { snapshot: entry.snapshotMemory }),
+    ...(entry.snapshotHashes === undefined ? {} : { snapshotHashes: entry.snapshotHashes }),
+  }
 }
 
 function isFullyResident(residentPages: Uint8Array): boolean {
@@ -726,6 +828,7 @@ function buildSlotImports(
   importInfo: ModuleImportInfo,
   slot: WarmHostSlot,
   dl: ReturnType<typeof deferredDynamicLinkImports>,
+  sharedMemory?: WebAssembly.Memory,
 ): WebAssembly.Imports {
   const out: Record<string, Record<string, WebAssembly.ImportValue>> = {}
   for (const desc of importInfo.imports) {
@@ -735,7 +838,11 @@ function buildSlotImports(
       out[desc.module] = modObj
     }
     if (desc.module === PAUSE_MODULE) {
-      modObj[desc.name] = (...args: number[]) => slot.current!.asked[desc.name]!(...args)
+      if (desc.kind === 'memory' && desc.name === PAUSE_MEMORY) {
+        modObj[desc.name] = sharedMemory!
+      } else {
+        modObj[desc.name] = (...args: number[]) => slot.current!.asked[desc.name]!(...args)
+      }
       continue
     }
     if (importInfo.hasDynamicLinking && desc.module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, desc.name)) {
@@ -750,6 +857,13 @@ function buildSlotImports(
       if (typeof target === 'function') return (target as (...a: unknown[]) => unknown)(...args)
       if (isWasi && importInfo.hasDynamicLinking) return ERRNO_NOSYS_WARM
       throw new Error(`WASM_CONTINUATION_UNBOUND_IMPORT:${modName}.${fnName}`)
+    }
+  }
+  // An unguarded dynamic main still loads checked side modules whose `PAUSE_MODULE` imports need `miss` and `stale`.
+  if (importInfo.hasDynamicLinking) {
+    const pauseObj = out[PAUSE_MODULE] ?? (out[PAUSE_MODULE] = {})
+    for (const extra of ['miss', 'stale'] as const) {
+      if (!(extra in pauseObj)) pauseObj[extra] = (...args: number[]) => slot.current!.asked[extra]!(...args)
     }
   }
   return canPause() ? pausingImports(out, {
@@ -874,18 +988,31 @@ function readCheckpoint(
 
 const compiled = new Map<string, Promise<WebAssembly.Module>>()
 const compiledReady = new Map<string, WebAssembly.Module>()
+const compiledBytes = new Map<string, number>()
+let totalCompiledBytes = 0
 const precompiledPrograms = new WeakSet<WasmContinuationProgram>()
 let onCompiledModule: ((moduleHash: string, module: WebAssembly.Module) => void) | null = null
 
-function cacheCompilation(hash: string, pending: Promise<WebAssembly.Module>): void {
+function evictCompiledKey(key: string): void {
+  compiled.delete(key)
+  compiledReady.delete(key)
+  totalCompiledBytes -= compiledBytes.get(key) ?? 0
+  compiledBytes.delete(key)
+}
+
+function cacheCompilation(hash: string, pending: Promise<WebAssembly.Module>, estimatedBytes = 256 * 1024): void {
+  if (compiled.has(hash)) evictCompiledKey(hash)
   compiled.set(hash, pending)
+  const cost = Math.max(1, estimatedBytes)
+  compiledBytes.set(hash, cost)
+  totalCompiledBytes += cost
   void pending.then(mod => {
     if (compiled.get(hash) === pending) compiledReady.set(hash, mod)
   }, () => undefined)
-  if (compiled.size > 16) {
+  const budget = Math.max(16 * 1024 * 1024, warmBytes())
+  while (compiled.size > 1 && totalCompiledBytes + warmInstanceBytes > budget) {
     const oldest = compiled.keys().next().value!
-    compiled.delete(oldest)
-    compiledReady.delete(oldest)
+    evictCompiledKey(oldest)
   }
 }
 
@@ -915,32 +1042,57 @@ export function installCompiledWasmContinuation(moduleHash: string, module: WebA
 function unguardedKeyOf(moduleHash: string): string {
   return `${moduleHash}:unguarded`
 }
+function exactTrapKeyOf(moduleHash: string, pages: boolean): string {
+  return `${moduleHash}:exactTrap${pages ? ':pages' : ''}`
+}
 
-/** By the hash of what they are opened from, and with or without page checks. */
+/** By the hash of what they are opened from, with/without page checks, exactTrap, and imported guest memory. */
 const stoppable = new Map<string, StoppableProgram>()
 const MAX_STOPPABLE_PROGRAMS = 16
-function stoppableProgram(program: WasmContinuationProgram, pages: boolean): StoppableProgram {
-  const key = `${program.preparedHash}:${pages ? 'pages' : ''}`
+function stoppableProgram(program: WasmContinuationProgram, pages: boolean, exactTrap = false, importMemory = false): StoppableProgram {
+  const key = `${program.preparedHash}:${pages ? 'pages' : ''}:${exactTrap ? 'exact' : ''}:${importMemory ? 'import' : ''}`
   let found = stoppable.get(key)
   if (found !== undefined) stoppable.delete(key)
-  else found = new StoppableProgram(openPausing(program.prepared, pages ? 'checked' : undefined))
+  else found = new StoppableProgram(openPausing(program.prepared, pages ? 'checked' : undefined, exactTrap, importMemory))
   stoppable.set(key, found)
   if (stoppable.size > MAX_STOPPABLE_PROGRAMS) stoppable.delete(stoppable.keys().next().value!)
   return found
+}
+
+/** Lazily emit and compile the exact-trap form of a program on its first trap. */
+function compileExactTrap(program: WasmContinuationProgram, pages: boolean): Promise<WebAssembly.Module> {
+  const key = exactTrapKeyOf(program.moduleHash, pages), cached = compiled.get(key)
+  if (cached !== undefined) return cached
+  const make = async (): Promise<WebAssembly.Module> => {
+    const steps = stoppableProgram(program, pages, true).code.emit()
+    for (;;) {
+      const step = steps.next()
+      if (step.done === true) return WebAssembly.compile(step.value)
+    }
+  }
+  const pending = make().catch((error: unknown) => {
+    if (compiled.get(key) === pending) {
+      compiled.delete(key)
+      compiledReady.delete(key)
+    }
+    throw error
+  })
+  cacheCompilation(key, pending)
+  return pending
 }
 
 /** How long making a module may keep the thread, in ms, and how long it then lets others have it. */
 const EMIT_SLICE_MS = 8
 
 /**
- * Make (and cache) the form of a resident program without page checks, in the background. It is
- * right only while the whole memory image is there.
+ * Make (and cache) the form of a resident program without page checks, in the background. It imports
+ * its guest linear memory (`PAUSE_MEMORY`) so changeover from a guarded instance copies zero bytes.
  */
 function compileUnguarded(program: WasmContinuationProgram): Promise<WebAssembly.Module> {
   const key = unguardedKeyOf(program.moduleHash), cached = compiled.get(key)
   if (cached !== undefined) return cached
   const make = async (): Promise<WebAssembly.Module> => {
-    const steps = stoppableProgram(program, false).code.emit()
+    const steps = stoppableProgram(program, false, false, true).code.emit()
     for (let until = 0; ;) {
       if (performance.now() >= until) {
         await new Promise(resolve => { setTimeout(resolve, 0) })
@@ -1078,15 +1230,23 @@ function keepSide(moduleHash: string, module: WebAssembly.Module): WebAssembly.M
   return module
 }
 const knownTransform = (format: string): boolean => format === WASM_CONTINUATION_TRANSFORM || format === WASM_CONTINUATION_RESIDENT_TRANSFORM
-function compileSide(program: WasmContinuationProgram): WebAssembly.Module {
-  const known = compiledSides.get(program.moduleHash)
+function compileSide(program: WasmContinuationProgram, exactTrap = false): WebAssembly.Module {
+  const key = exactTrap ? `${program.moduleHash}:exactTrap` : program.moduleHash
+  const known = compiledSides.get(key)
   if (known !== undefined) return known
   if (!knownTransform(program.format) || digest(program.bytes) !== program.moduleHash) fail('PROGRAM_IDENTITY')
-  assertWasmCompilable(program.bytes)
-  try { return keepSide(program.moduleHash, new WebAssembly.Module(program.bytes as Uint8Array<ArrayBuffer>)) } catch (error) {
+  let bytes: Uint8Array<ArrayBuffer>
+  if (exactTrap) {
+    const steps = stoppableProgram(program, program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM, true).code.emit()
+    for (;;) { const s = steps.next(); if (s.done === true) { bytes = s.value; break } }
+  } else {
+    bytes = program.bytes as Uint8Array<ArrayBuffer>
+  }
+  assertWasmCompilable(bytes)
+  try { return keepSide(key, new WebAssembly.Module(bytes)) } catch (error) {
     // A page's main thread compiles only small modules in a call
     if (!(error instanceof RangeError)) throw error
-    throw new PendingWasmCompileError(() => precompileSideModule(program), () => { throw error })
+    throw new PendingWasmCompileError(() => precompileSideModule(program, exactTrap), () => { throw error })
   }
 }
 
@@ -1094,11 +1254,19 @@ function compileSide(program: WasmContinuationProgram): WebAssembly.Module {
  * Compile a side module off the calling thread before a run loads it. One that is not the program its
  * hash names, or that the engine or its budget refuses, is left for the `dlopen` to refuse.
  */
-export async function precompileSideModule(program: WasmContinuationProgram): Promise<void> {
-  if (compiledSides.has(program.moduleHash) || !knownTransform(program.format) || await digestAsync(program.bytes) !== program.moduleHash) return
+export async function precompileSideModule(program: WasmContinuationProgram, exactTrap = false): Promise<void> {
+  const key = exactTrap ? `${program.moduleHash}:exactTrap` : program.moduleHash
+  if (compiledSides.has(key) || !knownTransform(program.format) || await digestAsync(program.bytes) !== program.moduleHash) return
   try {
-    assertWasmCompilable(program.bytes)
-    keepSide(program.moduleHash, await WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>))
+    let bytes: Uint8Array<ArrayBuffer>
+    if (exactTrap) {
+      const steps = stoppableProgram(program, program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM, true).code.emit()
+      for (;;) { const s = steps.next(); if (s.done === true) { bytes = s.value; break } }
+    } else {
+      bytes = program.bytes as Uint8Array<ArrayBuffer>
+    }
+    assertWasmCompilable(bytes)
+    keepSide(key, await WebAssembly.compile(bytes))
   } catch { /* the `dlopen` reports it */ }
 }
 
@@ -1161,14 +1329,19 @@ export async function runContinuationParts(
   if (entry === undefined) return fail('ENTRY_INVALID')
   const argsImage = encodeArgs(entry.params, args)
   const commitment = programCommitment(program)
-  const module = await compileVerified(program)
+  const exactTrap = options.exactTrap === true
+  const module = exactTrap
+    ? await compileExactTrap(program, residentProgram && lazy !== undefined)
+    : await compileVerified(program)
   // The form without page checks serves while the whole image is there: in memory that was filled at once, or once all of it was touched
-  const ready = residentProgram ? compiledReady.get(unguardedKeyOf(program.moduleHash)) ?? null : null
-  const eagerUnguarded = lazy === undefined ? ready : null, unguardedReady = options.preferUnguardedWarm === true ? ready : null
+  const ready = !exactTrap && residentProgram ? compiledReady.get(unguardedKeyOf(program.moduleHash)) ?? null : null
+  // A start keeps the checks where the next step has them too, or that one could not go on in its instance
+  const eagerUnguarded = lazy === undefined && (checkpoint !== undefined || options.preferUnguardedWarm === true) ? ready : null
+  const unguardedReady = options.preferUnguardedWarm === true ? ready : null
   // A program that starts here comes back, or another run of it does
-  if (residentProgram && options.preferUnguardedWarm === true && checkpoint === undefined && ready === null) void compileUnguarded(program).catch(() => undefined)
+  if (!exactTrap && residentProgram && options.preferUnguardedWarm === true && checkpoint === undefined && ready === null) void compileUnguarded(program).catch(() => undefined)
   let activeModule: WebAssembly.Module = eagerUnguarded ?? module
-  let isUnguarded = eagerUnguarded !== null
+  let isUnguarded = eagerUnguarded !== null || (exactTrap && (!residentProgram || lazy === undefined))
   const importInfo = inspectModuleImports(activeModule)
   const linking = importInfo.hasDynamicLinking ? options.linking : undefined
   const previous = checkpoint === undefined ? undefined
@@ -1185,8 +1358,13 @@ export async function runContinuationParts(
     const signo = options.boundarySignal?.() ?? 0
     if (signo > 0) throw new WasmContinuationExitSignal(128 + signo, signo)
   }
+  let midStepPromotePending = false
   const poll = (): number => {
     if (nested > 0) return 0
+    if (midStepPromotePending) {
+      calls.stopping = true
+      return 1
+    }
     const remaining = fuelGlobal.value as bigint
     if (remaining > threshold && options.shouldYield?.() !== true) return 0
     boundary()
@@ -1199,7 +1377,7 @@ export async function runContinuationParts(
   // invisible to the program: no fuel, no quantum boundary, no checkpoint.
   const imageBytes = lazy?.byteLength ?? previous?.memory.length ?? 0
   const imagePages = Math.ceil(imageBytes / WASM_CONTINUATION_RESIDENT_PAGE)
-  const canUseWarmCache = importInfo.allFunctionImports && options.borrowMemory === true
+  const canUseWarmCache = !exactTrap && importInfo.allFunctionImports && options.borrowMemory === true
     && hasRequiredSlotImports(importInfo, options.extraImports)
   const allowedWarmModules = unguardedReady !== null && unguardedReady !== module
     ? [activeModule, module, unguardedReady]
@@ -1233,7 +1411,7 @@ export async function runContinuationParts(
     activeModule = warmHit.module
     isUnguarded = true
   }
-  const activeLazy = isUnguarded ? undefined : lazy
+  let activeLazy = isUnguarded ? undefined : lazy
   if (previous !== undefined && options.warmCheckpointKey !== undefined) {
     perfCount(warmHit !== undefined ? 'wasm-continuation.warm-instance-hit' : 'wasm-continuation.warm-instance-miss')
   }
@@ -1241,6 +1419,26 @@ export async function runContinuationParts(
   const absentPages = new Uint8Array(activeLazy === undefined ? 0 : imagePages)
   /** For a warm checkout: 1 = `memory.buffer` already holds exact bytes for this page (zero CAS read). */
   const warmResident = warmHit?.residentPages
+  let remainingAbsentCount = 0
+  if (activeLazy !== undefined) {
+    if (warmResident !== undefined) {
+      for (let i = 0; i < imagePages; i++) if (warmResident[i] !== 1) remainingAbsentCount++
+    } else {
+      remainingAbsentCount = imagePages
+    }
+  }
+  const canMidStepPromote = !exactTrap && residentProgram && !isUnguarded && options.preferUnguardedWarm === true && linking === undefined
+  const maybeRequestMidStepPromote = (): void => {
+    if (!canMidStepPromote || isUnguarded || midStepPromotePending || remainingAbsentCount > 0 || speculated.size > 0) return
+    const readyNow = compiledReady.get(unguardedKeyOf(program.moduleHash))
+    if (readyNow !== undefined) {
+      midStepPromotePending = true
+      if (sliceGlobal !== undefined) sliceGlobal.value = 2n ** 63n - 1n
+    } else {
+      void compileUnguarded(program).catch(() => undefined)
+    }
+  }
+  let sliceGlobal: WebAssembly.Global | undefined
   /** Pages this attempt went on past as zeros: it ends with all of them missing. */
   const speculated = new Set<number>()
   const missingSpeculated = (more: readonly number[] = []): WasmContinuationPagesMissingError =>
@@ -1275,10 +1473,12 @@ export async function runContinuationParts(
       const at = page * WASM_CONTINUATION_RESIDENT_PAGE
       if (!activeLazy!.read(page, bytes.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) { absent.push(page); continue }
       if (warmResident !== undefined) warmResident[page] = 1
+      if (remainingAbsentCount > 0) remainingAbsentCount--
       absentPages[page] = 0
       setMap(map, page - 1)
       setMap(map, page)
     }
+    if (absent.length === 0 && remainingAbsentCount === 0) maybeRequestMidStepPromote()
     return absent
   }
   const miss = (address: number): void => {
@@ -1330,6 +1530,41 @@ export async function runContinuationParts(
   }
 
   // The compiler rejects Wasm start functions, so the import cannot run during construction.
+  const activeStoppable = stoppableProgram(program, residentProgram && !isUnguarded, exactTrap, inspectModuleImports(activeModule).importsMemory)
+  const instantiateModule = (
+    targetModule: WebAssembly.Module,
+    targetStoppable: StoppableProgram,
+    sharedMemory?: WebAssembly.Memory,
+  ): { readonly slot: WarmHostSlot | undefined; readonly dl: ReturnType<typeof deferredDynamicLinkImports>; readonly instance: WebAssembly.Instance; readonly modules: StoppableInstances } => {
+    const targetInfo = inspectModuleImports(targetModule)
+    const nextDl = deferredDynamicLinkImports()
+    let memForImport = sharedMemory
+    if (targetInfo.importsMemory && memForImport === undefined) {
+      const { min, max } = targetStoppable.code.memoryLimits
+      const initialPages = previous !== undefined ? Math.max(min, Math.ceil(imageBytes / PAGE)) : min
+      memForImport = new WebAssembly.Memory({ initial: initialPages, maximum: max })
+      if (previous === undefined) targetStoppable.code.applyData(new Uint8Array(memForImport.buffer))
+    }
+    let nextSlot: WarmHostSlot | undefined
+    let imports: WebAssembly.Imports
+    if (canUseWarmCache) {
+      nextSlot = { current: host }
+      imports = buildSlotImports(targetInfo, nextSlot, nextDl, memForImport)
+    } else {
+      const called: WebAssembly.Imports = { ...options.extraImports, ...(linking === undefined ? {} : { env: nextDl.env }) }
+      const pauseObj: Record<string, WebAssembly.ImportValue> = { ...host.asked }
+      if (targetInfo.importsMemory) pauseObj[PAUSE_MEMORY] = memForImport!
+      const given: WebAssembly.Imports = {
+        ...(pausing ? pausingImports(called, reads) : called),
+        [PAUSE_MODULE]: pauseObj,
+      }
+      imports = linking === undefined ? given : completeWasiImports(targetModule, given)
+      assertImportsGiven(targetModule, imports)
+    }
+    const nextInstance = instantiateAdmitted(targetModule, imports)
+    const nextModules = new StoppableInstances(targetStoppable, nextInstance.exports, imports, linking !== undefined)
+    return { slot: nextSlot, dl: nextDl, instance: nextInstance, modules: nextModules }
+  }
   let slot: WarmHostSlot | undefined
   let dl: ReturnType<typeof deferredDynamicLinkImports>
   let instance: WebAssembly.Instance
@@ -1338,28 +1573,14 @@ export async function runContinuationParts(
     ({ slot, dl, instance, modules } = warmHit)
     slot.current = host
   } else {
-    dl = deferredDynamicLinkImports()
-    let imports: WebAssembly.Imports
-    if (canUseWarmCache) {
-      slot = { current: host }
-      imports = buildSlotImports(inspectModuleImports(activeModule), slot, dl)
-    } else {
-      const called: WebAssembly.Imports = { ...options.extraImports, ...(linking === undefined ? {} : { env: dl.env }) }
-      const given: WebAssembly.Imports = {
-        ...(pausing ? pausingImports(called, reads) : called),
-        [PAUSE_MODULE]: host.asked,
-      }
-      imports = linking === undefined ? given : completeWasiImports(activeModule, given)
-      assertImportsGiven(activeModule, imports)
-    }
-    instance = instantiateAdmitted(activeModule, imports)
-    modules = new StoppableInstances(stoppableProgram(program, residentProgram && !isUnguarded), instance.exports, imports, linking !== undefined)
+    ({ slot, dl, instance, modules } = instantiateModule(activeModule, activeStoppable, promotedFromWarm?.memory))
+    if (promotedFromWarm !== undefined) perfCount('wasm-continuation.zero-copy-promote')
   }
-  const memory = memoryExport(instance, PAUSE_MEMORY)
+  let memory = memoryExport(instance, PAUSE_MEMORY)
   // The kept ones and this one together stay within the bound, or this one is alone
   if (canUseWarmCache && (warmHit === undefined || promotedFromWarm !== undefined)) shrinkWarmInstances(MAX_WARM_INSTANCES, Math.max(0, warmBytes() - Math.max(imageBytes, memory.buffer.byteLength)))
-  const fuelGlobal = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT)
-  const calls = new StoppableCalls(modules)
+  let fuelGlobal = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT)
+  let calls = new StoppableCalls(modules)
 
   let value: number | bigint | (number | bigint)[] | undefined
   /** The frames of the program where it stopped. */
@@ -1373,17 +1594,12 @@ export async function runContinuationParts(
   const sidePrograms = new Map<string, WasmContinuationProgram>(kept?.programs)
   const sideOf = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   try {
-    const slice = globalExport(instance, PAUSE_SLICE)
-    options.onMemory?.(memory, fuelGlobal, residency, () => { slice.value = 2n ** 63n - 1n })
+    sliceGlobal = globalExport(instance, PAUSE_SLICE)
+    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = 2n ** 63n - 1n })
     if (promotedFromWarm !== undefined) {
-      // One-time promotion from a fully-resident guarded warm instance to the unguarded variant:
-      // copy linear memory and globals once; subsequent quanta reuse this instance.
-      if (imageBytes < memory.buffer.byteLength) return fail('CHECKPOINT_MEMORY')
-      if (imageBytes > memory.buffer.byteLength) {
-        try { memory.grow((imageBytes - memory.buffer.byteLength) / PAGE) }
-        catch { return fail('CHECKPOINT_MEMORY') }
-      }
-      new Uint8Array(memory.buffer).set(new Uint8Array(promotedFromWarm.memory.buffer))
+      // Zero-copy promotion from a fully-resident guarded warm instance to the unguarded variant:
+      // the unguarded module imported `promotedFromWarm.memory` directly, so zero bytes are copied.
+      if (imageBytes !== memory.buffer.byteLength) return fail('CHECKPOINT_MEMORY')
       restoreGlobals(instance, program.globals, readGlobals(promotedFromWarm.instance, program.globals))
     } else if (warmHit !== undefined) {
       // Warm instance already holds the exact post-unwind linear memory and globals
@@ -1446,12 +1662,12 @@ export async function runContinuationParts(
             if (error instanceof HostFaultError || error instanceof MissingDependencyError || error instanceof PendingWasmCompileError) throw error
             throw new HostFaultError(`side module build: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
           }
-          return compileSide(sideProgram(side.hash, built))
+          return compileSide(sideProgram(side.hash, built), exactTrap)
         },
-        compiled: hash => compileSide(sideOf(hash)),
+        compiled: hash => compileSide(sideOf(hash), exactTrap),
         stoppable: {
           deep: pauseDeep, imports: () => ({ [PAUSE_MODULE]: modules.nextImports() }),
-          loaded: (hash, { exports }, imports) => { modules.add(stoppableProgram(sideOf(hash), residentProgram), exports, imports) },
+          loaded: (hash, { exports }, imports) => { modules.add(stoppableProgram(sideOf(hash), residentProgram, exactTrap), exports, imports) },
         },
         ...(residency !== undefined ? { touch: residency.touch } : {}),
         callGuest: call => {
@@ -1481,7 +1697,8 @@ export async function runContinuationParts(
     if (globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value !== 0) return fail('CHECKPOINT_DEPTH')
     threshold = startingFuel - BigInt(quantumFuel)
     // Below -1 the program would not see where its fuel ends. Under `io` it asks only where it waits
-    slice.value = program.profile?.polls === 'io' || threshold < -1n ? -1n : threshold
+    const stepSliceMark = program.profile?.polls === 'io' || threshold < -1n ? -1n : threshold
+    sliceGlobal.value = stepSliceMark
     let from: Parameters<StoppableCalls['run']>[0] = { entry: functionExport(instance, entryName), args: decodeArgs(entry.params, argsImage) }
     if (previous !== undefined) {
       const { frames } = modules
@@ -1491,13 +1708,44 @@ export async function runContinuationParts(
     }
     try {
       if (previous !== undefined) boundary()
-      const result = await calls.run(from, entry => pausing ? pausable(entry) : entry)
-      if ('frames' in result) {
-        stopped = result.frames
-        // The program's depth is measured by its own functions. A library may have larger frames
-        if (stopped.length > maxFrameBytes(program)) return fail('DEPTH_EXHAUSTED')
+      for (;;) {
+        const result = await calls.run(from, entry => pausing ? pausable(entry) : entry)
+        if ('frames' in result) {
+          if (midStepPromotePending && !isUnguarded && speculated.size === 0) {
+            // Mid-step zero-copy changeover: all pages are now resident and the unguarded
+            // module is compiled. Swap to it on the exact same `WebAssembly.Memory` and continue.
+            const readyNow = compiledReady.get(unguardedKeyOf(program.moduleHash))
+            midStepPromotePending = false
+            if (readyNow !== undefined) {
+              if (activeLazy !== undefined) fillHeld(0, imagePages - 1)
+              const liveGlobals = readGlobals(instance, program.globals)
+              if (slot !== undefined) slot.current = null
+              dl.unbind()
+              const promotedStoppable = stoppableProgram(program, false, false, true)
+              ;({ slot, dl, instance, modules } = instantiateModule(readyNow, promotedStoppable, memory))
+              activeModule = readyNow
+              isUnguarded = true
+              activeLazy = undefined
+              memory = memoryExport(instance, PAUSE_MEMORY)
+              fuelGlobal = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT)
+              sliceGlobal = globalExport(instance, PAUSE_SLICE)
+              calls = new StoppableCalls(modules)
+              restoreGlobals(instance, program.globals, liveGlobals)
+              globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
+              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = 2n ** 63n - 1n })
+              sliceGlobal.value = stepSliceMark
+              from = modules.frames.unpackFrames(result.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
+              perfCount('wasm-continuation.mid-step-promote')
+              continue
+            }
+          }
+          stopped = result.frames
+          // The program's depth is measured by its own functions. A library may have larger frames
+          if (stopped.length > maxFrameBytes(program)) return fail('DEPTH_EXHAUSTED')
+        }
+        else value = result.value
+        break
       }
-      else value = result.value
     } catch (error) {
       // Whatever a speculative attempt met (a trap, an exit, no fuel) came from pages it did not have
       if (speculated.size > 0) throw missingSpeculated()
@@ -1505,12 +1753,25 @@ export async function runContinuationParts(
         value = error.code
         signal = error.signal
       } else {
-        if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED')
-        if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > modules.main.code.maxDepth) return fail('DEPTH_EXHAUSTED')
+        if ((globalExport(instance, WASM_GROW_REFUSED_GLOBAL_EXPORT).value as number) !== 0) {
+          throw new HostFaultError('wasm continuation: host refused memory.grow below declared maximum')
+        }
+        if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED', maxFuel)
+        if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > modules.main.code.maxDepth) {
+          return fail('DEPTH_EXHAUSTED', Number(startingFuel - (fuelGlobal.value as bigint)))
+        }
         // The engine's stack or memory, not the program: never an outcome (the host rethrows it as a device fault)
         if (!(error instanceof WebAssembly.RuntimeError)) throw error
-        return fail('GUEST_TRAP')
+        if (!exactTrap) {
+          if (options.extraImports !== undefined) throw new WasmContinuationTrapReplayError()
+          const { warmCheckpointKey: _dropWarm, ...replayOpts } = options
+          return runContinuationParts(suppliedProgram, { ...replayOpts, exactTrap: true, expectTrap: true }, checkpoint)
+        }
+        return fail('GUEST_TRAP', Number(startingFuel - (fuelGlobal.value as bigint)))
       }
+    }
+    if (options.expectTrap === true) {
+      throw new HostFaultError('wasm continuation: guest trap did not reproduce under exact-trap replay')
     }
     // Left over from the last host call: the frames say how deep the program is
     globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
@@ -1565,12 +1826,15 @@ export async function runContinuationParts(
   ]
   const canPark = slot !== undefined && signal === undefined
   let parked = false
-  const parkWarmInstance = canPark ? (nextCheckpointKey: string, snapshotMemory?: Uint8Array, state?: unknown): void => {
+  const parkWarmInstance = canPark ? (nextCheckpointKey: string, snapshotMemory?: Uint8Array, state?: unknown, snapshotHashes?: Uint8Array): void => {
     if (parked) return
     parked = true
     const nextImageBytes = memory.buffer.byteLength
     const validSnapshot = snapshotMemory !== undefined && (state !== undefined || snapshotMemory.byteLength === nextImageBytes)
       ? snapshotMemory : undefined
+    const expectedHashLen = Math.ceil(nextImageBytes / WASM_CONTINUATION_RESIDENT_PAGE) * PAGE_MARK_BYTES
+    const validHashes = snapshotHashes !== undefined && (state !== undefined || snapshotHashes.byteLength === expectedHashLen)
+      ? snapshotHashes : undefined
     parkWarmInstanceEntry({
       key: `${commitment}:${nextCheckpointKey}`,
       module: activeModule,
@@ -1584,10 +1848,11 @@ export async function runContinuationParts(
       memory,
       residentPages: loadedPages(),
       ...(validSnapshot !== undefined ? { snapshotMemory: validSnapshot } : {}),
+      ...(validHashes !== undefined ? { snapshotHashes: validHashes } : {}),
       ...(state !== undefined ? { state } : {}),
       unguarded: isUnguarded,
       imageBytes: nextImageBytes,
-      accountingBytes: nextImageBytes + (validSnapshot?.byteLength ?? 0),
+      accountingBytes: nextImageBytes + (validSnapshot?.byteLength ?? 0) + (validHashes?.byteLength ?? 0),
       slot: slot!,
       dl,
       hasDynamicLinking: linking !== undefined,

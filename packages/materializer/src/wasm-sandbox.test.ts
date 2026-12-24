@@ -133,7 +133,8 @@ describe('WasmSandbox deterministic metering', () => {
     const noop: Fn = { params: [], results: [], export: 'f', body: [] }
     expect(reject(wasm([noop], { memory: [0x00, 0x01] }))).toBe('memory_max_required')
     expect(reject(wasm([noop], { memory: [0x03, 0x01, 0x01] }))).toBe('shared_memory')
-    expect(reject(wasm([{ ...noop, body: [0xfd, 0x0c, ...new Array(16).fill(0), 0x1a] }]))).toBe('simd')
+    expect(reject(wasm([{ ...noop, body: [0xfd, 0x0c, ...new Array(16).fill(0), 0x1a] }]))).toBe('accepted')
+    expect(reject(wasm([{ ...noop, body: [0xfd, 0x0c, ...new Array(16).fill(0), 0xfd, 0x0c, ...new Array(16).fill(0), 0xfd, 0x80, 0x02, 0x1a] }]))).toBe('relaxed_simd')
     expect(reject(wasm([{ ...noop, body: [0xfe, 0x03, 0x00] }]))).toBe('threads')
     expect(reject(wasm([noop], { extra: sec(8, [0x00]) }))).toBe('start_function')
     const fuelImport = sec(2, vec([[...str('chronolog'), ...str('fuel_consume'), 0x00, 0x00]]))

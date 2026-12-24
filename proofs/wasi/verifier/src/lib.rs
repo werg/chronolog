@@ -1,4 +1,4 @@
-//! Chronolog's one receipt checker: `chronolog-wasi-process-run/v2` receipts. Built for wasm32 it is
+//! Chronolog's one receipt checker: `chronolog-wasi-process-run/v3` receipts. Built for wasm32 it is
 //! `receipt-verifier.wasm` (tools/build-receipt-verifier.mjs), and the `zk` command links it.
 //!
 //! The reference image is compiled in: it proves any module, binding the module identity it
@@ -12,7 +12,7 @@ include!("image-id.rs");
 mod profile;
 use profile::{MAX_JOURNAL_BYTES, MAX_RECEIPT_BYTES};
 
-const JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-run/v2\",";
+const JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-run/v3\",";
 
 /// Verify against the reference image.
 pub fn verify(receipt: &[u8], journal: &[u8]) -> bool {
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn another_format_has_no_image() {
-        for format in ["chronolog-page-auth/v2", "chronolog-page-projection/v2", "chronolog-wasi-process-run/v1"] {
+        for format in ["chronolog-page-auth/v2", "chronolog-page-projection/v2", "chronolog-wasi-process-run/v1", "chronolog-wasi-process-run/v2"] {
             assert!(!verify_image(RECEIPT, format!("{{\"format\":\"{format}\",}}").as_bytes(), jet()));
         }
         assert!(!verify(&[0; 32], b"{}"));

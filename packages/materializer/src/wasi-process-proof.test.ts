@@ -2,7 +2,7 @@ import { FuelMeter } from './fuel.js'
 import { readFileSync } from 'node:fs'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build } from './wasi-proc-v3.js'
+import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { CAS_BLOB_CHUNK_BYTES, casRef, computeBlobDagHash, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -13,6 +13,7 @@ import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStor
 import { WASI_PROCESS_ZK_COMMAND_SHA256 } from './receipt-verifier-artifact.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
+import { WASM_RULES_VERSION } from './wasm-rules.js'
 import {
   adoptWasiProcessProof, checkProvedPrograms, parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
   type WasiProcessJetBuild, type WasiProcessProof, type WasiProcessRun,
@@ -80,7 +81,7 @@ describe('wasi-proc-v3 process proof statements', () => {
     const run = (d: typeof st.descriptor, args: string[]) =>
       runWasiProcessForProof({ cas: st.cas, descriptor: d, inputs: { ...st.inputs, args, stdin: 'abc' }, context: st.context, partition: 'public' })
     const command = await run(descriptor, ['cxx'])
-    expect(command.statement).toMatchObject({ outcome: 'exit', module, metered: bytesToHex(sha256Sync(wasiProcV3Build(source, { maxMemoryBytes: descriptor.maxMemoryBytes, lowering: 'static' }))) })
+    expect(command.statement).toMatchObject({ outcome: 'exit', module, rules: WASM_RULES_VERSION })
     expect(command.input.module).toBe(`base64:${bytesToBase64(lowered)}`)
     expect(command.invocation.executables).toEqual([{ package: cxx, bin: 'cxx', module, lowering: WASM_EXCEPTION_LOWERING, env: {} }])
     const child = await run({ ...st.descriptor, packages: { tool: cxx } }, ['tool', 'pipe', 'x'])
@@ -102,7 +103,7 @@ describe('wasi-proc-v3 process proof statements', () => {
       for (const length of [9, 40, whole.length >> 1]) {
         const cut = whole.subarray(0, length)
         const root = await run(cut, ['x'])
-        expect(root.statement).toMatchObject({ outcome: 'module_rejected', module: root.ref, metered: null, fuel: { used: 0 } })
+        expect(root.statement).toMatchObject({ outcome: 'module_rejected', module: root.ref, rules: WASM_RULES_VERSION, fuel: { used: 0 } })
         expect(root.input.module).toBe(`base64:${bytesToBase64(cut)}`)
         // As a child, it is a program that does not start
         const child = await run(cut, ['tool', 'pipe', 'x'], true)
@@ -188,7 +189,7 @@ describe('wasi-proc-v3 process proof statements', () => {
     expect(run.invocation.executables.length).toBeGreaterThan(0)
     const swapped = run.invocation.executables.map((e, i) => i === 0 ? { ...e, module: `cas:sha256-${'3'.repeat(64)}` } : e)
     const swappedJournal = wasiProcessJournal({
-      module: run.statement.module, metered: run.statement.metered, invocation: { ...run.invocation, executables: swapped },
+      module: run.statement.module, rules: run.statement.rules, invocation: { ...run.invocation, executables: swapped },
       reads: run.observed, output: run.output, fuelUsed: run.statement.fuel.used,
     })
     const swappedProof = await putWasiProcessProof(cas, {
@@ -440,7 +441,7 @@ describe('a proved drive, pipe and child-process run', () => {
     expect(answers[0]!.basis).toBe('executed')
     expect(answers[0]!.output).toMatchObject({ exitCode: 0 })
     const stdout = (answers[0]!.output as { stdout: string }).stdout
-    expect(stdout).toContain('verified {"format":"chronolog-wasi-process-run/v2"')
+    expect(stdout).toContain('verified {"format":"chronolog-wasi-process-run/v3"')
     expect(stdout).toContain('ALPHA\nBETA GAMMA\nchild status 0\n')
     expect(answers[1]).toMatchObject({ outputRoot: answers[0]!.outputRoot, readsRoot: answers[0]!.readsRoot })
   }, 300_000)
@@ -460,7 +461,7 @@ describe('a proved drive, pipe and child-process run', () => {
     const native = await verification
     const out = native.output as { exitCode: number; stdout: string }
     expect(out.exitCode).toBe(0)
-    expect(out.stdout).toContain('verified {"format":"chronolog-wasi-process-run/v2"')
+    expect(out.stdout).toContain('verified {"format":"chronolog-wasi-process-run/v3"')
     expect(out.stdout).toContain('ALPHA\nBETA GAMMA\n')
     // About 70 M in all (the fixed 20 M charge, the rest decoding and hashing the bundle).
     const lean = await executeWasiProcV3({

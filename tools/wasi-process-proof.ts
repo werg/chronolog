@@ -109,7 +109,7 @@ if (process.argv[2] === 'fixtures') {
     }
     const dir = jets.get(key)
     if (dir === null || dir === undefined) {
-      if (!c.journal!.includes('"metered":null')) failures.push(`${c.name}: no jet for an accepted module`)
+      if (!c.journal!.includes('"outcome":"module_rejected"') && !c.journal!.includes('"outcome":"trapped"')) failures.push(`${c.name}: no jet for an accepted module`)
       unbuilt.push(c.name)
       continue
     }

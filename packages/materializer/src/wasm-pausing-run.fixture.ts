@@ -1,6 +1,7 @@
 /** Runs a program of `compilePausing` from its start or from a stop, each time in a fresh instance. */
-import { F32, F64 } from './wasm-body-walk.js'
-import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
+import { HostFaultError } from './sandbox-errors.js'
+import { F32, F64, V128 } from './wasm-body-walk.js'
+import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
   PAUSE_ABSENT, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_SLICE,
   PAUSE_STACK_DEPTH, PAUSE_TAG, pauseGlobal, pauseGlobalBits, pauseResume, pauseReturn, openPausing, type PausingCode, type PausingFrame, type PausingFrames, type PausingProgram,
@@ -9,8 +10,8 @@ import {
 /** Where a stopped program is: all that a fresh instance needs to go on. */
 export interface PausedState {
   readonly memory: Uint8Array
-  /** Floating-point ones as their bits. */
-  readonly globals: readonly (number | bigint)[]
+  /** Floating-point/vector ones as their bits. */
+  readonly globals: readonly (number | bigint | Uint8Array)[]
   /** The calls under way, innermost first. */
   readonly frames: Uint8Array
   readonly entry: string
@@ -93,36 +94,107 @@ export class PausingRunner {
   #stopping = false
   /** How often frames were set aside, in all runs. */
   moves = 0
+  readonly #source: Uint8Array<ArrayBuffer>
+  readonly #pagesOption: PausingProgram['pages']
+  readonly #exactTrap: boolean
   /** `stack`: the units of depth on the engine's stack before they are. `signals`: those queued for the program, which takes them where it waits and where it goes on after a stop. */
   /** What a device has that did not compile the program. */
   readonly program: PausingCode & PausingFrames
-  constructor(program: PausingProgram, readonly imports: WebAssembly.Imports = {}, readonly stopNow: () => boolean = () => false, readonly signals: number[] = [], readonly stack = PAUSE_STACK_DEPTH) {
-    this.#module = new WebAssembly.Module(program.bytes)
-    this.program = openPausing(program.source, program.pages)
+  constructor(program: PausingProgram, readonly imports: WebAssembly.Imports = {}, readonly stopNow: () => boolean = () => false, readonly signals: number[] = [], readonly stack = PAUSE_STACK_DEPTH, exactTrap = false, compiledModule?: WebAssembly.Module) {
+    this.#source = Uint8Array.from(program.source)
+    this.#pagesOption = program.pages
+    this.#exactTrap = exactTrap
+    this.#module = compiledModule ?? new WebAssembly.Module(program.bytes)
+    this.program = openPausing(program.source, program.pages, exactTrap)
   }
 
-  #instance(): Record<string, WebAssembly.ExportValue> {
-    return new WebAssembly.Instance(this.#module, { ...this.imports, [PAUSE_MODULE]: { poll: () => {
+  #exactModule: WebAssembly.Module | null = null
+  #exact(imports: WebAssembly.Imports, signals: number[]): PausingRunner {
+    const code = openPausing(this.#source, this.#pagesOption, true)
+    if (this.#exactModule === null) {
+      const steps = code.emit()
+      let bytes!: Uint8Array<ArrayBuffer>
+      for (;;) { const s = steps.next(); if (s.done === true) { bytes = s.value; break } }
+      this.#exactModule = new WebAssembly.Module(bytes)
+    }
+    // The first run reached a trap without stopping at any poll; replay must not stop early on a stateful caller stopNow.
+    return new PausingRunner({ ...code, bytes: new Uint8Array(0), source: this.#source, pages: this.#pagesOption }, imports, () => false, signals, this.stack, true, this.#exactModule)
+  }
+
+  #activeImports: WebAssembly.Imports = {}
+  #instance(overrideImports?: WebAssembly.Imports): Record<string, WebAssembly.ExportValue> {
+    this.#activeImports = overrideImports ?? this.imports
+    return new WebAssembly.Instance(this.#module, { ...this.#activeImports, [PAUSE_MODULE]: { poll: () => {
       this.#stopping = this.stopNow()
       return this.#stopping ? 1 : 0
     }, signal: () => this.signals.shift() ?? 0, miss: (address: number) => { this.#pages!.miss(address) }, stale: (address: number, size: number) => { this.#pages!.prove(address >>> 0, size >>> 0) } } }).exports
   }
 
+  /** Record host import return values during a non-exactTrap run so a trap can replay with identical host answers. */
+  #wrapRecording(): { readonly imports: WebAssembly.Imports; readonly answers: Map<string, unknown[]> } {
+    const answers = new Map<string, unknown[]>(), wrapped: Record<string, Record<string, WebAssembly.ImportValue>> = {}
+    for (const [mod, fields] of Object.entries(this.imports)) {
+      wrapped[mod] = {}
+      for (const [name, value] of Object.entries(fields)) {
+        if (typeof value !== 'function') { wrapped[mod][name] = value; continue }
+        const key = `${mod}.${name}`, fn = value as (...a: unknown[]) => unknown
+        wrapped[mod][name] = (...a: unknown[]) => {
+          const r = fn(...a)
+          let list = answers.get(key)
+          if (list === undefined) answers.set(key, list = [])
+          list.push(r)
+          return r
+        }
+      }
+    }
+    return { imports: wrapped, answers }
+  }
+
+  #wrapReplaying(answers: ReadonlyMap<string, unknown[]>): WebAssembly.Imports {
+    const cursors = new Map<string, number>(), wrapped: Record<string, Record<string, WebAssembly.ImportValue>> = {}
+    for (const [mod, fields] of Object.entries(this.imports)) {
+      wrapped[mod] = {}
+      for (const [name, value] of Object.entries(fields)) {
+        if (typeof value !== 'function') { wrapped[mod][name] = value; continue }
+        const key = `${mod}.${name}`
+        wrapped[mod][name] = () => {
+          const list = answers.get(key), i = cursors.get(key) ?? 0
+          if (list === undefined || i >= list.length) throw new HostFaultError(`exact-trap replay made unexpected host call ${key}`)
+          cursors.set(key, i + 1)
+          return list[i]
+        }
+      }
+    }
+    return wrapped
+  }
+
   /** `slice`: the program asks `stopNow` at its stops once no more fuel than this is left. */
   start(entry: string, args: readonly (number | bigint)[], fuel: bigint, slice = -1n, prepare?: (exports: Record<string, WebAssembly.ExportValue>) => void): PausingOutcome & { readonly exports: Record<string, WebAssembly.ExportValue> } {
-    const e = this.#instance()
+    const savedSignals = this.#exactTrap ? null : [...this.signals]
+    const rec = this.#exactTrap ? null : this.#wrapRecording()
+    const e = this.#instance(rec?.imports)
     ;(e[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global).value = fuel
     ;(e[PAUSE_SLICE] as WebAssembly.Global).value = slice
     if (this.lazy && PAUSE_ABSENT in e) this.#pages = new LazyPages(e, new Uint8Array((e[PAUSE_MEMORY] as WebAssembly.Memory).buffer).slice())
     prepare?.(e)
-    return { ...this.#run(e, entry, [], () => (e[entry] as (...values: readonly (number | bigint)[]) => PausingValue)(...args)), exports: e }
+    const outcome = this.#run(e, entry, [], () => (e[entry] as (...values: readonly (number | bigint)[]) => PausingValue)(...args))
+    if (!this.#exactTrap && outcome.status === 'trapped') {
+      const exact = this.#exact(this.#wrapReplaying(rec!.answers), savedSignals!)
+      exact.lazy = this.lazy
+      const replayed = exact.start(entry, args, fuel, slice, prepare)
+      if (replayed.status === 'returned' || replayed.status === 'stopped') throw new HostFaultError('exact-trap replay did not trap')
+      return replayed
+    }
+    return { ...outcome, exports: e }
   }
 
   /** `prepare`: as for `start`, once the state is in its place. */
   resume(state: PausedState, slice = -1n, prepare?: (exports: Record<string, WebAssembly.ExportValue>) => void): PausingOutcome & { readonly exports: Record<string, WebAssembly.ExportValue> } {
+    const savedSignals = this.#exactTrap ? null : [...this.signals]
+    const rec = this.#exactTrap ? null : this.#wrapRecording()
     const unpacked = this.program.unpackFrames(this.signals.length > 0 ? this.program.withSignals(state.frames) : state.frames, state.entry)
     if (unpacked === null) throw new Error('PAUSING_FRAMES_INVALID')
-    const e = this.#instance()
+    const e = this.#instance(rec?.imports)
     const memory = e[PAUSE_MEMORY] as WebAssembly.Memory | undefined
     if (memory !== undefined) {
       const missing = state.memory.length - memory.buffer.byteLength
@@ -131,12 +203,23 @@ export class PausingRunner {
       else new Uint8Array(memory.buffer).set(state.memory)
     }
     this.program.globals.forEach(({ index, type }, i) => {
-      if (type === F32 || type === F64) (e[pauseGlobalBits(index).set] as (bits: number | bigint) => void)(state.globals[i]!)
-      else (e[pauseGlobal(index)] as WebAssembly.Global).value = state.globals[i]!
+      if (type === V128) {
+        new Uint8Array((e[PAUSE_FRAMES] as WebAssembly.Memory).buffer, 0, 16).set(state.globals[i] as Uint8Array)
+        ;(e[pauseGlobalBits(index).set] as (ptr: number) => void)(0)
+      } else if (type === F32 || type === F64) (e[pauseGlobalBits(index).set] as (bits: number | bigint) => void)(state.globals[i] as number | bigint)
+      else (e[pauseGlobal(index)] as WebAssembly.Global).value = state.globals[i] as number | bigint
     })
     ;(e[PAUSE_SLICE] as WebAssembly.Global).value = slice
     prepare?.(e)
-    return { ...this.#run(e, state.entry, this.program.frames(unpacked.bytes)), exports: e }
+    const outcome = this.#run(e, state.entry, this.program.frames(unpacked.bytes))
+    if (!this.#exactTrap && outcome.status === 'trapped') {
+      const exact = this.#exact(this.#wrapReplaying(rec!.answers), savedSignals!)
+      exact.lazy = this.lazy
+      const replayed = exact.resume(state, slice, prepare)
+      if (replayed.status === 'returned' || replayed.status === 'stopped') throw new HostFaultError('exact-trap replay did not trap')
+      return replayed
+    }
+    return { ...outcome, exports: e }
   }
 
   /** Puts the form of these functions that begins at a frame into the instance. */
@@ -149,7 +232,7 @@ export class PausingRunner {
       }
       const called: Record<string, WebAssembly.ExportValue> = {}
       for (const callee of resume.callees) called[callee] = (e[PAUSE_CALLEES] as WebAssembly.Table).get(callee) as WebAssembly.ExportValue
-      new WebAssembly.Instance(resume.module, { ...this.imports, [PAUSE_MODULE]: e, [PAUSE_FUNCTIONS]: called })
+      new WebAssembly.Instance(resume.module, { ...this.#activeImports, [PAUSE_MODULE]: e, [PAUSE_FUNCTIONS]: called })
     }
   }
 
@@ -221,8 +304,14 @@ export class PausingRunner {
         const memory = e[PAUSE_MEMORY] as WebAssembly.Memory | undefined, frames = concat([...aside].reverse().map(f => f.bytes))
         return { status: 'stopped', state: {
           entry, memory: memory === undefined ? new Uint8Array(0) : new Uint8Array(memory.buffer).slice(),
-          globals: this.program.globals.map(({ index, type }) => type === F32 || type === F64
-            ? (e[pauseGlobalBits(index).get] as () => number | bigint)() : global(pauseGlobal(index)).value as number | bigint),
+          globals: this.program.globals.map(({ index, type }) => {
+            if (type === V128) {
+              ;(e[pauseGlobalBits(index).get] as (ptr: number) => void)(0)
+              return new Uint8Array((e[PAUSE_FRAMES] as WebAssembly.Memory).buffer, 0, 16).slice()
+            }
+            return type === F32 || type === F64
+              ? (e[pauseGlobalBits(index).get] as () => number | bigint)() : global(pauseGlobal(index)).value as number | bigint
+          }),
           frames: this.program.packFrames(frames),
         } }
       }
@@ -230,6 +319,7 @@ export class PausingRunner {
       if (this.#stopping) throw new Error('PAUSING_FRAMES_FULL', { cause: error })
       // Each function takes its frame away before the program goes on
       if (global(PAUSE_FRAMES_END).value !== PAUSE_FRAMES_BASE) throw new Error('PAUSING_FRAMES_INVALID', { cause: error })
+      if ((global(WASM_GROW_REFUSED_GLOBAL_EXPORT).value as number) !== 0) throw new HostFaultError('host refused memory.grow below declared maximum')
       if ((global(WASM_FUEL_GLOBAL_EXPORT).value as bigint) <= 0n) return { status: 'fuel_exhausted' }
       return { status: (global(WASM_DEPTH_GLOBAL_EXPORT).value as number) > this.program.maxDepth ? 'stack_exhausted' : 'trapped' }
     }

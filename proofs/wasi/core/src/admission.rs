@@ -295,6 +295,12 @@ fn constant(r: &mut Reader, globals: &[Option<i32>]) -> Result<Option<i32>, Reje
             0xd0 => {
                 r.byte()?;
             }
+            0xfd => {
+                if r.u32()? != 12 {
+                    return Err(Rejected("const_expr_0xfd".into()));
+                }
+                r.skip(16)?;
+            }
             op => return Err(Rejected(format!("const_expr_0x{op:x}"))),
         }
     }

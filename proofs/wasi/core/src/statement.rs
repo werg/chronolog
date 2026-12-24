@@ -1,11 +1,11 @@
 //! The process statement: what a receipt proves about one `wasi-proc-v3` run.
 //!
-//! Journal (`chronolog-wasi-process-run/v2`), JSON with this exact field order:
+//! Journal (`chronolog-wasi-process-run/v3`), JSON with this exact field order:
 //!
 //! ```text
-//! {"format":"chronolog-wasi-process-run/v2","profile":"wasi-proc-v3","io":"posix/v1",
+//! {"format":"chronolog-wasi-process-run/v3","profile":"wasi-proc-v3","io":"posix/v1",
 //!  "module":"cas:sha256-<blob DAG root of the executed .wasm>",
-//!  "metered":"<sha256 of the metered module>"|null,"maxMemoryBytes":N,
+//!  "rules":"chronolog-wasm-rules/v1","maxMemoryBytes":N,
 //!  "preState":"<hex>","input":"<hex>","reads":"<hex>","postState":"<hex>","outputs":"<hex>",
 //!  "outcome":"exit"|"fuel_exhausted"|"stack_exhausted"|"trapped"|"module_rejected",
 //!  "exitCode":N|null,"fuel":{"limit":N,"used":N}}
@@ -36,8 +36,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::Digest;
 
-pub const JOURNAL_FORMAT: &str = "chronolog-wasi-process-run/v2";
+pub const JOURNAL_FORMAT: &str = "chronolog-wasi-process-run/v3";
 pub const IO_PROFILE: &str = "posix/v1";
+pub const RULES_VERSION: &str = crate::meter::WASM_RULES_VERSION;
 
 /// One process invocation, after the runtime's input normalization, with its witness.
 #[derive(Default)]
@@ -455,8 +456,6 @@ impl Outcome {
 pub struct ModuleIdentity {
     /// Blob DAG root of the executed module bytes.
     pub module: [u8; 32],
-    /// SHA-256 of the metered bytes; `None` when no engine ran it: it was refused, or its segments do not fit.
-    pub metered: Option<[u8; 32]>,
 }
 
 /// Everything the run produced, in runtime terms.
@@ -574,15 +573,9 @@ pub fn journal(inv: &Header, id: &ModuleIdentity, r: &RunResult, output: &str) -
     j.push_str(IO_PROFILE);
     j.push_str("\",\"module\":\"");
     j.push_str(&cas_ref(&id.module));
-    j.push_str("\",\"metered\":");
-    match &id.metered {
-        Some(m) => {
-            j.push('"');
-            j.push_str(&hex(m));
-            j.push('"');
-        }
-        None => j.push_str("null"),
-    }
+    j.push_str("\",\"rules\":\"");
+    j.push_str(RULES_VERSION);
+    j.push('"');
     j.push_str(&alloc::format!(",\"maxMemoryBytes\":{}", inv.max_memory_bytes));
     for (key, value) in [
         ("preState", inv.pre_state),

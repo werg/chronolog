@@ -385,6 +385,7 @@ function constExpr(r: WasmReader, globalImports: number): void {
     else if (op === 0x23) { if (r.u32() >= globalImports) throw new DynamicLinkError('initializer reads a defined global') }
     else if (op === 0xd2) r.u32()
     else if (op === 0xd0) r.byte()
+    else if (op === 0xfd && r.u32() === 12) r.skip(16)
     else if (op !== 0x6a && op !== 0x6b && op !== 0x6c && op !== 0x7c && op !== 0x7d && op !== 0x7e) {
       throw new DynamicLinkError('unsupported initializer')
     }

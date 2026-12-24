@@ -111,31 +111,53 @@ export async function instantiateWasmAsync(module: WebAssembly.Module, imports: 
   return WebAssembly.instantiate(module, imports)
 }
 
+/** Default byte budget for `WasmModuleCache` when no explicit byte limit is provided (64 MiB). */
+export const DEFAULT_WASM_MODULE_CACHE_BYTES = 64 * 1024 * 1024
+
+export interface WasmModuleCacheOptions {
+  /** Byte budget (static or dynamic getter sharing `keptProgramBytes()`). Default: 64 MiB. */
+  readonly maxBytes?: number | (() => number)
+  /** Optional upper bound on entry count (default: unbounded, purely byte-budgeted). */
+  readonly maxEntries?: number
+}
+
 /**
- * A cache of modules by key, compiled asynchronously once per key (concurrent callers share the
- * compile) and readable synchronously once ready: a sync caller takes `get(key)`, and only when no
- * async compile finished does it fall back to `compileSync`, which is counted.
+ * A byte-budgeted LRU cache of compiled WebAssembly modules, compiled asynchronously once per key
+ * (concurrent callers share the compile) and readable synchronously once ready: a sync caller
+ * takes `get(key)`, and only when no async compile finished does it fall back to `compileSync`,
+ * which is counted.
  */
 export class WasmModuleCache<K = string> {
-  readonly #ready = new Map<K, WebAssembly.Module>()
+  readonly #ready = new Map<K, { readonly module: WebAssembly.Module; readonly bytes: number }>()
   readonly #pending = new Map<K, Promise<WebAssembly.Module>>()
-  readonly #max: number
+  readonly #maxBytes: () => number
+  readonly #maxEntries: number | undefined
   readonly #site: string
+  #totalBytes = 0
 
-  constructor(site: string, max = 64) {
+  constructor(site: string, limit?: number | WasmModuleCacheOptions) {
     this.#site = site
-    this.#max = max
+    if (typeof limit === 'number') {
+      this.#maxEntries = limit
+      this.#maxBytes = () => DEFAULT_WASM_MODULE_CACHE_BYTES
+    } else {
+      const mb = limit?.maxBytes ?? DEFAULT_WASM_MODULE_CACHE_BYTES
+      this.#maxBytes = typeof mb === 'function' ? mb : () => mb
+      this.#maxEntries = limit?.maxEntries
+    }
   }
 
   get size(): number { return this.#ready.size }
+  get totalBytes(): number { return this.#totalBytes }
 
   get(key: K): WebAssembly.Module | undefined {
-    const module = this.#ready.get(key)
-    if (module !== undefined) {
+    const entry = this.#ready.get(key)
+    if (entry !== undefined) {
       this.#ready.delete(key)
-      this.#ready.set(key, module)
+      this.#ready.set(key, entry)
+      return entry.module
     }
-    return module
+    return undefined
   }
 
   /** The module for `key`, compiling `bytes()` asynchronously on a miss. */
@@ -145,8 +167,9 @@ export class WasmModuleCache<K = string> {
     let pending = this.#pending.get(key)
     if (pending === undefined) {
       pending = (async () => {
-        const module = await compileWasm(bytes(), this.#site)
-        return this.#ready.get(key) ?? this.#keep(key, module)
+        const raw = bytes()
+        const module = await compileWasm(raw, this.#site)
+        return this.#ready.get(key)?.module ?? this.#keep(key, module, raw.byteLength)
       })()
       this.#pending.set(key, pending)
       const done = () => { this.#pending.delete(key) }
@@ -157,16 +180,44 @@ export class WasmModuleCache<K = string> {
 
   /** The module for `key`, compiling `bytes()` on this thread on a miss (counted). */
   compileSync(key: K, bytes: () => Uint8Array): WebAssembly.Module {
-    return this.get(key) ?? this.#keep(key, compileWasmSync(bytes(), this.#site))
+    const ready = this.get(key)
+    if (ready !== undefined) return ready
+    const raw = bytes()
+    return this.#keep(key, compileWasmSync(raw, this.#site), raw.byteLength)
   }
 
-  delete(key: K): void { this.#ready.delete(key) }
+  delete(key: K): void {
+    const entry = this.#ready.get(key)
+    if (entry !== undefined) {
+      this.#totalBytes -= entry.bytes
+      this.#ready.delete(key)
+    }
+  }
 
-  clear(): void { this.#ready.clear() }
+  clear(): void {
+    this.#ready.clear()
+    this.#totalBytes = 0
+  }
 
-  #keep(key: K, module: WebAssembly.Module): WebAssembly.Module {
-    if (this.#ready.size >= this.#max) this.#ready.delete(this.#ready.keys().next().value as K)
-    this.#ready.set(key, module)
+  #keep(key: K, module: WebAssembly.Module, byteLength: number): WebAssembly.Module {
+    const prev = this.#ready.get(key)
+    if (prev !== undefined) {
+      this.#totalBytes -= prev.bytes
+      this.#ready.delete(key)
+    }
+    const budget = Math.max(1, this.#maxBytes())
+    const cost = Math.max(1, byteLength)
+    this.#ready.set(key, { module, bytes: cost })
+    this.#totalBytes += cost
+    while (
+      this.#ready.size > 1 &&
+      (this.#totalBytes > budget || (this.#maxEntries !== undefined && this.#ready.size > this.#maxEntries))
+    ) {
+      const oldestKey = this.#ready.keys().next().value as K
+      const oldest = this.#ready.get(oldestKey)!
+      this.#ready.delete(oldestKey)
+      this.#totalBytes -= oldest.bytes
+    }
     return module
   }
 }

@@ -60,7 +60,7 @@ export function randomModule(seed: number): RandomModule {
       const usable = locals.flatMap((l, i) => l === t ? [i] : [])
       const kind = next(5)
       if (kind < 3 && usable.length > 0) emit(0x20, ...encodeU32(pick(usable)))
-      else if (kind === 3) emit(0x23, 1 + TYPES.indexOf(t))
+      else if (kind === 3) emit(0x23, 1 + TYPES.indexOf(t as 0x7f | 0x7e | 0x7d | 0x7c))
       else emit(...constant(t))
     }
     /** Makes the top of `stack` (above `floor`) these types. */

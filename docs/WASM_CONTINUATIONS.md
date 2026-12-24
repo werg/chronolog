@@ -96,7 +96,7 @@ The supported subset is deliberately explicit:
 | Mutable tables, reference values and external-reference tables | Rejected before execution |
 | Passive data/element segments, `memory.init` and `data.drop` | Rejected before execution |
 | Exceptions, standard and legacy | Lowered to ordinary Wasm before instrumentation; the in-flight exception is a mutable global ([exceptions](WASI_PROCESSES.md#exceptions)) |
-| Wasm start functions, SIMD, threads, tail calls and memory64 | Rejected by the admitted subset or existing instrumenter |
+| Wasm start functions, relaxed SIMD, threads, tail calls and memory64 | Rejected by the admitted subset or existing instrumenter |
 
 The frames lie in their own memory, so the engine needs Wasm MultiMemory support. A guest
 trap, depth exhaustion or hard-fuel failure returns no continuation. The caller's supplied

@@ -5,7 +5,7 @@
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
-import { F32, F64, I32, I64, type NumericType } from './wasm-body-walk.js'
+import { F32, F64, I32, I64, V128, type NumericType } from './wasm-body-walk.js'
 import { isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
 import { compilePausing, pauseGlobal, pauseGlobalBits } from './wasm-pausing.js'
 import {
@@ -73,7 +73,7 @@ export function sideCompileOptions(main: WasmContinuationProgram): WasmContinuat
   }
 }
 
-const NAMES: Readonly<Record<NumericType, ContinuationNumericType>> = { [I32]: 'i32', [I64]: 'i64', [F32]: 'f32', [F64]: 'f64' }
+const NAMES: Readonly<Record<NumericType, ContinuationNumericType>> = { [I32]: 'i32', [I64]: 'i64', [F32]: 'f32', [F64]: 'f64', [V128]: 'v128' }
 
 /**
  * Compile a program for proc-tree processes. Exceptions are lowered to plain control flow first,
@@ -108,7 +108,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     maxMemoryBytes, stackMemoryBytes, maxCounterBytes,
     globals: program.globals.map(({ index, type }) => {
       const bits = pauseGlobalBits(index)
-      return { exportName: pauseGlobal(index), type: NAMES[type], ...(type === F32 || type === F64 ? { getBits: bits.get, setBits: bits.set } : {}) }
+      return { exportName: pauseGlobal(index), type: NAMES[type], ...(type === F32 || type === F64 || type === V128 ? { getBits: bits.get, setBits: bits.set } : {}) }
     }),
     entries: [...program.entries].map(([name, { params, results }]) => ({ name, params: params.map(t => NAMES[t]), results: results.map(t => NAMES[t]) })),
     profile: { compiler: WASM_CONTINUATION_COMPILER, polls },

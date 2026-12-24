@@ -6,6 +6,7 @@ import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validT
 import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
 } from './wasm-sandbox.js'
+import { PAGE_MARK_BYTES, pageMark } from './page-marks.js'
 import { outOfFrames } from './wasm-instrumentation.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, CanonicalError, compileWasm, compileWasmStreaming, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, joinBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
@@ -50,15 +51,18 @@ import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
   hasCompiledWasmContinuation,
+  hydrateWarmContinuation,
   installCompiledWasmContinuation, isContinuationAdmitted,
   markPrecompiledContinuationProgram,
   peekWarmContinuationSnapshot,
+  peekWarmContinuationSnapshotHashes,
   peekWarmContinuationState,
   precompileSideModule,
   precompileWasmContinuation,
   residentBytes,
   residentDataView,
   runContinuationParts,
+  snapshotMemoryCapBytes,
   MAX_LINK_BYTES,
   maxFrameBytes,
   WASM_CONTINUATION_CHECKPOINT,
@@ -66,6 +70,7 @@ import {
   WasmContinuationExitSignal,
   WasmContinuationFailure,
   WasmContinuationPagesMissingError,
+  WasmContinuationTrapReplayError,
   type ContinuationEntry,
   type ContinuationGlobal,
   type ContinuationProfile,
@@ -3869,6 +3874,7 @@ const STEPS_REMEMBERED = 16
 /** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
 interface QuantumAttempts {
   lazyRestarts: number
+  exactTrap: boolean
   readonly sides: StepSideBuilds
   readonly loadMissing: (error: unknown) => Promise<void> | null
   /** Where the state `ref` stands for is saved, after making its steps again; null where they do not end there. */
@@ -3897,6 +3903,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   let paused = '', compilePauses = 0
   const attempts: QuantumAttempts = {
     lazyRestarts: 0,
+    exactTrap: false,
     sides: new StepSideBuilds(options.builds, options.pinnedBuilds ?? NO_PINS, cas, partition),
     loadMissing: error => {
       if (error instanceof PendingWasmCompileError) {
@@ -3954,6 +3961,12 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       } catch (error) {
         if (error instanceof PendingContentError) { await error.fetch(); continue }
         if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); stops++; continue }
+        if (error instanceof WasmContinuationTrapReplayError) {
+          if (attempts.exactTrap) throw new HostFaultError('wasm continuation: trap replay repeated')
+          attempts.exactTrap = true
+          perfCount('wasi-proc-v3.exact-trap-replay')
+          continue
+        }
         // runQuantum fetched the pages already: run the quantum again from its checkpoint
         if (error instanceof WasmContinuationPagesMissingError) { attempts.lazyRestarts++; stops++; continue }
         if (error instanceof PendingProcQueryError) {
@@ -4115,6 +4128,7 @@ async function runQuantum(
   let prevTmp: ProcTmp | undefined
 
   let warmSnapshot: Uint8Array | undefined
+  let warmSnapshotHashes: Uint8Array | undefined
   let prevLink: Uint8Array | undefined
   /** After steps that saved no memory: the image the last one that did left. */
   let againstSaved: PreviousMemory | undefined
@@ -4130,7 +4144,7 @@ async function runQuantum(
     if (ckptNode === null) throw new MissingDependencyError(ckptHash, 'cas')
     const replay = readReplayCheckpoint(ckptNode)
     if (replay === undefined) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
-    let unsaved: UnsavedState | undefined, savedImage: Uint8Array | undefined, repeated: RepeatedState | undefined, standsAt = prevCheckpointKey
+    let unsaved: UnsavedState | undefined, savedImage: Uint8Array | undefined, savedHashes: Uint8Array | undefined, repeated: RepeatedState | undefined, standsAt = prevCheckpointKey
     if (replay !== null) {
       const baseHash = parseCasRef(replay.base), base = await cas.get(baseHash, readPart)
       if (base === null) throw new MissingDependencyError(baseHash, 'cas')
@@ -4145,6 +4159,7 @@ async function runQuantum(
       if (unsaved !== undefined) {
         ckptNode = { bytes: utf8(unsaved.header), links: unsaved.links }
         savedImage = kept?.snapshot
+        savedHashes = kept?.snapshotHashes
         touchedBefore = unsaved.touched
       } else {
         const state = await attempts.repeated(prevCheckpointKey, replay)
@@ -4183,6 +4198,9 @@ async function runQuantum(
       warmSnapshot = unsaved === undefined && typeof ckpt.commitment === 'string'
         ? peekWarmContinuationSnapshot(ckpt.commitment, candidateWarmKey, memoryBytes)
         : undefined
+      warmSnapshotHashes = unsaved === undefined && warmSnapshot === undefined && typeof ckpt.commitment === 'string'
+        ? peekWarmContinuationSnapshotHashes(ckpt.commitment, candidateWarmKey, memoryBytes)
+        : savedHashes
     }
     if (resident && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS) {
       const memRootHeld = (await cas.get(parseCasRef(ckpt.memoryRoot), readPart)) !== null
@@ -4387,7 +4405,9 @@ async function runQuantum(
   }
 
   let res: Awaited<ReturnType<typeof runContinuationParts>>
-  const preferUnguardedWarm = resident && partition !== 'public' && options.memory !== 'eager'
+  // In a public domain the first steps stay in the checked form: the pages they touch are the advice
+  // for the next device's cold start
+  const preferUnguardedWarm = resident && options.memory !== 'eager' && (partition !== 'public' || prevStepIndex >= 2)
   try {
     res = await runContinuationParts(
       program,
@@ -4398,8 +4418,9 @@ async function runQuantum(
         maxFuel,
         quantumFuel,
         borrowMemory: true,
-        ...(scopedPrevCheckpointKey !== undefined ? { warmCheckpointKey: scopedPrevCheckpointKey } : {}),
+        ...(scopedPrevCheckpointKey !== undefined && !attempts.exactTrap ? { warmCheckpointKey: scopedPrevCheckpointKey } : {}),
         ...(preferUnguardedWarm ? { preferUnguardedWarm: true } : {}),
+        ...(attempts.exactTrap ? { exactTrap: true, expectTrap: true } : {}),
         ...(lazyMemory !== undefined ? { lazyMemory } : {}),
         ...(wasiHost !== null ? {
           extraImports: wasiHost.imports,
@@ -4436,7 +4457,7 @@ async function runQuantum(
       for (const page of err.pages) lazyMemory.page(page)
       throw err
     }
-    if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError || err instanceof PendingWasmCompileError) throw err
+    if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError || err instanceof PendingWasmCompileError || err instanceof WasmContinuationTrapReplayError) throw err
     if (err instanceof QuantumPipeRewind) {
       const used = err.used < 0n ? 0n : err.used
       // Its memory and step are the ones it began from (none before its first step).
@@ -4473,15 +4494,26 @@ async function runQuantum(
     if (warmSnapshot !== undefined) {
       const snap = warmSnapshot
       prevMemory = { byteLength: snap.byteLength, image: snap, unchanged: (offset, page) => equalBytes(snap.subarray(offset, offset + page.length), page) }
+    } else if (warmSnapshotHashes !== undefined) {
+      const hashes = warmSnapshotHashes
+      prevMemory = {
+        byteLength: hashes.byteLength / PAGE_MARK_BYTES * CHECKPOINT_PAGE_SIZE,
+        unchanged: (offset, page) => {
+          const p = offset / CHECKPOINT_PAGE_SIZE
+          return equalBytes(hashes.subarray(p * PAGE_MARK_BYTES, (p + 1) * PAGE_MARK_BYTES), pageMark(page))
+        },
+      }
     } else if (lazyMemory !== undefined) {
       const lazy = lazyMemory
       prevMemory = { byteLength: lazy.byteLength, unchanged: (offset, page) => lazy.matches(offset / CHECKPOINT_PAGE_SIZE, page) }
     }
   }
   const image = snapshotOf === 'none' ? undefined : warmSnapshot
-  const keepsSnapshot = res.status === 'suspended' && res.parkWarmInstance !== undefined && (!resident || options.memory === 'eager' || preferUnguardedWarm)
+  const priorHashes = snapshotOf === 'none' ? undefined : warmSnapshotHashes
+  const fullyLoaded = res.loaded === undefined || res.loaded.every(v => v === 1)
+  const keepsSnapshot = res.status === 'suspended' && res.parkWarmInstance !== undefined && (!resident || options.memory === 'eager' || (preferUnguardedWarm && fullyLoaded))
   /** Store what changed of the memory since it was last saved. */
-  const save = async (): Promise<{ readonly memoryRoot: string; readonly dirtyPages: number; readonly snapshot?: Uint8Array }> => {
+  const save = async (): Promise<{ readonly memoryRoot: string; readonly dirtyPages: number; readonly snapshot?: Uint8Array; readonly snapshotHashes?: Uint8Array }> => {
     // A page that a noted step changed may be neither in the saved image nor, before the program touches it, in the instance
     if (againstSaved !== undefined && lazyMemory !== undefined && res.loaded !== undefined) {
       const owed: number[] = []
@@ -4491,8 +4523,18 @@ async function runQuantum(
     }
     const { rootRef: memoryRoot, dirty } = await writeDirtyMerkleMemory(cas, saved?.memoryRoot ?? null, againstSaved ?? prevMemory, res.memory, partition)
     let snapshot: Uint8Array | undefined
+    let snapshotHashes: Uint8Array | undefined
     if (keepsSnapshot) {
-      if (image !== undefined && image.byteLength <= res.memory.byteLength) {
+      if (res.memory.byteLength > snapshotMemoryCapBytes()) {
+        // Of so much memory no second copy is kept: a mark for each page says whether it changed
+        const { memory } = res, pages = memory.byteLength / CHECKPOINT_PAGE_SIZE, hashes = new Uint8Array(pages * PAGE_MARK_BYTES)
+        const kept = priorHashes !== undefined && priorHashes.byteLength <= hashes.byteLength ? priorHashes : undefined
+        if (kept !== undefined) hashes.set(kept)
+        const mark = (page: number): void => { hashes.set(pageMark(memory.subarray(page * CHECKPOINT_PAGE_SIZE, (page + 1) * CHECKPOINT_PAGE_SIZE)), page * PAGE_MARK_BYTES) }
+        if (kept !== undefined) for (const page of dirty) mark(page)
+        for (let page = kept === undefined ? 0 : kept.byteLength / PAGE_MARK_BYTES; page < pages; page++) mark(page)
+        snapshotHashes = hashes
+      } else if (image !== undefined && image.byteLength <= res.memory.byteLength) {
         snapshot = image
         if (image.byteLength < res.memory.byteLength) {
           snapshot = new Uint8Array(res.memory.byteLength)
@@ -4509,14 +4551,20 @@ async function runQuantum(
     } else if (!resident && res.memory.byteLength > 0) {
       keepCachedMemoryImage(cas, `${partition}:${parseCasRef(memoryRoot)}:${res.memory.byteLength}`, res.memory.slice())
     }
-    // What a resident program touched, for prefetching a later resume: pages filled, then pages written
-    if (resident) {
+    // What a resident program touched, for prefetching a later resume: pages filled, then pages written.
+    // Without page checks nothing is known of the first, and readers keep the last advice there was; a
+    // repeated step (`expect`) says which pages it changed all the same.
+    if (resident && (!ranUnguardedLazy || options.expect !== undefined)) {
       const pages = new Set<number>()
       lazyAbsent?.forEach((flag, page) => { if (flag === 0) pages.add(page) })
       for (const page of dirty) pages.add(page)
       workingSet = { from: saved === undefined ? null : parseCasRef(saved.memoryRoot), to: [parseCasRef(memoryRoot)], pages: [...pages] }
     }
-    return { memoryRoot, dirtyPages: dirty.length, ...(snapshot === undefined ? {} : { snapshot }) }
+    return {
+      memoryRoot, dirtyPages: dirty.length,
+      ...(snapshot === undefined ? {} : { snapshot }),
+      ...(snapshotHashes === undefined ? {} : { snapshotHashes }),
+    }
   }
   let workingSet: QuantumWorkingSet | undefined
   await attempts.sides.keep()
@@ -4586,12 +4634,13 @@ async function runQuantum(
       const { checkpointRoot: _, ...given } = quantum
       note = encodeReplayCheckpoint({ base: saved.ref, steps: [...since, { ...options.given, quantum: given as Record<string, JsonValue>, used: res.quantumFuelUsed }] })
     }
-    let checkpointRoot: string, memoryRoot: string | undefined, dirtyPages = 0, snapshot: Uint8Array | undefined, state: UnsavedState | undefined
+    let checkpointRoot: string, memoryRoot: string | undefined, dirtyPages = 0, snapshot: Uint8Array | undefined, snapshotHashes: Uint8Array | undefined, state: UnsavedState | undefined
     const noteHash = note === undefined ? undefined : await cas.put(note, [parseCasRef(saved!.ref)], partition)
     if (options.expect !== undefined && (noteHash === undefined || casRef(noteHash) !== options.expect)) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     if (noteHash !== undefined && options.expect === undefined) {
       checkpointRoot = casRef(noteHash)
       snapshot = image
+      snapshotHashes = priorHashes
       let touched: Uint8Array | undefined
       if (lazyAbsent !== undefined && touchedBefore !== undefined) {
         touched = new Uint8Array(Math.ceil(res.memory.byteLength / CHECKPOINT_PAGE_SIZE)).fill(1, lazyAbsent.length)
@@ -4606,7 +4655,7 @@ async function runQuantum(
       if (pages.length > 0) workingSet = { from: parseCasRef(saved!.memoryRoot), to: [parseCasRef(saved!.memoryRoot)], pages }
       perfCount('wasi-proc-v3.step-noted')
     } else {
-      ({ memoryRoot, dirtyPages, snapshot } = await save())
+      ({ memoryRoot, dirtyPages, snapshot, snapshotHashes } = await save())
       const { hash: stackHash } = await putBlobDag(cas, decoded[10] as Uint8Array, partition)
       const header = stored(memoryRoot, casRef(stackHash))
       const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : [])]
@@ -4648,7 +4697,16 @@ async function runQuantum(
     }
     options.onQuantumObservations?.(observed)
     // Without pages to fill and compare one by one, nothing is kept that stands for memory nobody saved
-    if (state === undefined || (options.memory !== 'eager' && lazyMemory !== undefined)) res.parkWarmInstance?.(`${partition}:${checkpointRoot}`, snapshot, state)
+    const parkedKey = `${partition}:${checkpointRoot}`
+    if (state === undefined || (options.memory !== 'eager' && lazyMemory !== undefined)) {
+      res.parkWarmInstance?.(parkedKey, snapshot, state, snapshotHashes)
+      // The rest of what it saved is loaded while it waits, if this device has it (never after a noted
+      // step: its memory is ahead of the saved one), so that it soon runs without page checks
+      if (preferUnguardedWarm && state === undefined && memoryRoot !== undefined && res.absent !== undefined) {
+        const rest = lazyMerkleMemory(cas, memoryRoot, res.memory.byteLength, partition, undefined, true)
+        void hydrateWarmContinuation(program, parkedKey, rest).catch(() => undefined)
+      }
+    }
     return {
       output: await fitStepOutput(cas, partition, output, staged, wasiHost?.streams),
       reads,

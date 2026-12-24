@@ -32,6 +32,7 @@ import { WASI_PACKAGE_NAME_RE } from './wasi-ext.js'
 import { hasWasmExceptions, lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { FuelMeter, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import { WASM_RULES_VERSION } from './wasm-rules.js'
 import { getProllyEntrySync } from '@chronolog/prolly'
 
 /**
@@ -44,7 +45,7 @@ import { getProllyEntrySync } from '@chronolog/prolly'
  * run inside the same proof. Both proving engines commit this exact journal; this module
  * recomputes it from an ordinary `executeWasiProcV3` run and records the witness the guest opens.
  */
-export const WASI_PROCESS_JOURNAL_FORMAT = 'chronolog-wasi-process-run/v2' as const
+export const WASI_PROCESS_JOURNAL_FORMAT = 'chronolog-wasi-process-run/v3' as const
 /** The provable host profile: drive, `/tmp`, devices, pipes, children, staged writes and recorded reads. */
 export const WASI_PROCESS_IO_PROFILE = 'posix/v1' as const
 export const WASI_PROCESS_INPUT_FORMAT = 'chronolog-wasi-proof-input/v2' as const
@@ -57,8 +58,8 @@ export interface WasiProcessStatement {
   readonly io: typeof WASI_PROCESS_IO_PROFILE
   /** `cas:sha256-…` blob DAG root of the executed module bytes (`wasiProcessProofModule`). */
   readonly module: string
-  /** SHA-256 hex of the metered module every engine ran; null when none ran it (it was refused, or its segments do not fit). */
-  readonly metered: string | null
+  /** Normative Wasm execution rules identifier (`docs/WASM_RULES.md`). */
+  readonly rules: typeof WASM_RULES_VERSION
   readonly maxMemoryBytes: number
   readonly preState: string
   readonly input: string
@@ -294,7 +295,7 @@ function outcomeOf(output: JsonValue): { readonly outcome: WasiProcessOutcome; r
 
 function journalText(s: Omit<WasiProcessStatement, 'format' | 'profile' | 'io'>): string {
   return `{"format":"${WASI_PROCESS_JOURNAL_FORMAT}","profile":"${WASI_PROC_V3_PROFILE}","io":"${WASI_PROCESS_IO_PROFILE}",` +
-    `"module":"${s.module}","metered":${s.metered === null ? 'null' : `"${s.metered}"`},"maxMemoryBytes":${s.maxMemoryBytes},` +
+    `"module":"${s.module}","rules":"${s.rules}","maxMemoryBytes":${s.maxMemoryBytes},` +
     `"preState":"${s.preState}","input":"${s.input}","reads":"${s.reads}","postState":"${s.postState}","outputs":"${s.outputs}",` +
     `"outcome":"${s.outcome}","exitCode":${s.exitCode === null ? 'null' : s.exitCode},` +
     `"fuel":{"limit":${s.fuel.limit},"used":${s.fuel.used}}}`
@@ -303,7 +304,7 @@ function journalText(s: Omit<WasiProcessStatement, 'format' | 'profile' | 'io'>)
 /** The exact journal bytes (as text) both guests commit for this run. */
 export function wasiProcessJournal(input: {
   readonly module: string
-  readonly metered: string | null
+  readonly rules?: typeof WASM_RULES_VERSION
   readonly invocation: WasiProcessInvocation
   readonly reads: WasiProcV3Reads
   readonly output: JsonValue
@@ -311,7 +312,7 @@ export function wasiProcessJournal(input: {
 }): string {
   const { outcome, exitCode } = outcomeOf(input.output)
   return journalText({
-    module: input.module, metered: input.metered, maxMemoryBytes: input.invocation.maxMemoryBytes,
+    module: input.module, rules: input.rules ?? WASM_RULES_VERSION, maxMemoryBytes: input.invocation.maxMemoryBytes,
     preState: wasiProcessPreStateDigest(input.invocation), input: wasiProcessInputDigest(input.invocation),
     reads: wasiProcessReadsDigest(input.invocation.salt, input.reads),
     postState: wasiProcessPostStateDigest(input.output), outputs: wasiProcessOutputsDigest(input.output),
@@ -328,7 +329,7 @@ export function parseWasiProcessJournal(bytes: Uint8Array | string): WasiProcess
   const fuel = raw.fuel as Record<string, unknown> | undefined
   const ok = raw.format === WASI_PROCESS_JOURNAL_FORMAT && raw.profile === WASI_PROC_V3_PROFILE && raw.io === WASI_PROCESS_IO_PROFILE &&
     typeof raw.module === 'string' && CAS_REF_RE.test(raw.module) &&
-    (raw.metered === null || (typeof raw.metered === 'string' && HEX64.test(raw.metered))) &&
+    raw.rules === WASM_RULES_VERSION &&
     Number.isSafeInteger(raw.maxMemoryBytes) &&
     ['preState', 'input', 'reads', 'postState', 'outputs'].every(k => typeof raw[k] === 'string' && HEX64.test(raw[k])) &&
     ['exit', 'fuel_exhausted', 'stack_exhausted', 'trapped', 'module_rejected'].includes(raw.outcome as string) &&
@@ -538,14 +539,13 @@ export async function runWasiProcessForProof(
   // The statement names the executed wasm blob, also when the descriptor names a package.
   const rootModule = modules.get(rootKey)
   const moduleRef = rootModule?.ref ?? descriptor.program
-  const metered = captured.bytes === undefined ? null : bytesToHex(sha256Sync(captured.bytes))
   // The root's counter holds what is left of its budget, above the fuel its package's budget keeps back.
   const rootMaxFuel = invocation.programLimits?.maxFuel
   const rootFloor = rootMaxFuel !== undefined && rootMaxFuel < invocation.maxFuel ? invocation.maxFuel - rootMaxFuel : 0
   const fuelUsed = out.rejected === 'wasi:fuel_exhausted' ? invocation.maxFuel
     : isModuleRejection(out.rejected) || captured.fuel === undefined ? 0
       : invocation.maxFuel - (Number(captured.fuel.value as bigint) + rootFloor)
-  const journal = wasiProcessJournal({ module: moduleRef, metered, invocation, reads: observed, output: result.output, fuelUsed })
+  const journal = wasiProcessJournal({ module: moduleRef, rules: WASM_RULES_VERSION, invocation, reads: observed, output: result.output, fuelUsed })
 
   // The witness: committed entries, listings and page files the run opened, answers and accounts.
   const treeRoot = wasiDriveRoot(context)

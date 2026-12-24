@@ -83,7 +83,7 @@ describe('verifying a process proof inside a reducer', () => {
       chunk.reachable = true
       await vi.waitFor(async () => { expect(await writer.query('os', 'shell', null)).toMatchObject({ exitCode: 0 }) }, { timeout: 60_000, interval: 200 })
       const verdict = await writer.query('os', 'shell', null) as { stdout: string }
-      expect(verdict.stdout).toMatch(/^verified \{"format":"chronolog-wasi-process-run\/v2"/u)
+      expect(verdict.stdout).toMatch(/^verified \{"format":"chronolog-wasi-process-run\/v3"/u)
 
       const refused = await writer.authorCommand({ domain: 'os', topic: 'forged', command: 'verify', input: { treeRoot: bad } })
       expect(refused.provisionalOutcome?.status).toBe('accepted')

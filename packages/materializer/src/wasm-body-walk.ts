@@ -5,9 +5,14 @@
  * the list of instructions; no tree of expressions.
  */
 import { skipImmediates, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
+import { isSimdMemoryOp, isSimdStoreOp, simdOpInfo, simdTakesAnyNan } from './wasm-rules.js'
 
-export const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c
-export type NumericType = typeof I32 | typeof I64 | typeof F32 | typeof F64
+export const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b
+export type NumericType = typeof I32 | typeof I64 | typeof F32 | typeof F64 | typeof V128
+
+/** NaN canonicalization lane format: 0=none, 1=f32, 2=f64, 3=f32x4, 4=f64x2. */
+export const NAN_NONE = 0, NAN_F32 = 1, NAN_F64 = 2, NAN_F32X4 = 3, NAN_F64X2 = 4
+export type NanKind = typeof NAN_NONE | typeof NAN_F32 | typeof NAN_F64 | typeof NAN_F32X4 | typeof NAN_F64X2
 
 export interface FunctionType { readonly params: readonly NumericType[]; readonly results: readonly NumericType[] }
 
@@ -64,17 +69,45 @@ const SIGNATURES = Array.from({ length: 0xc5 }, (_, op) => op < 0x45 ? null : nu
 
 const loadType = (op: number): NumericType => op === 0x28 ? I32 : op === 0x29 ? I64 : op === 0x2a ? F32 : op === 0x2b ? F64 : op <= 0x2f ? I32 : I64
 
-/** Instructions whose NaN results may differ between engines (as `instrumentWasmModule`). */
+/** Instructions whose NaN results may differ between engines (`chronolog-wasm-rules/v1`). */
 export const nanResult = (op: number): NumericType | 0 =>
   (op >= 0x8d && op <= 0x97) || op === 0xb6 ? F32 : (op >= 0x9b && op <= 0xa5) || op === 0xbb ? F64 : 0
-/** Whether `op` does the same whatever the bits of a NaN it takes are, or gives another NaN such as it takes. */
-const takesAnyNan = (op: number): boolean =>
-  nanResult(op) !== 0 || (op >= 0x5b && op <= 0x66) || (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) || op === 0xfc || op === 0x1a
+
+export function nanKindOf(op: number, sub: number): NanKind {
+  if (op === 0xfd) {
+    const info = simdOpInfo(sub)
+    return info?.nan === 'f32x4' ? NAN_F32X4 : info?.nan === 'f64x2' ? NAN_F64X2 : NAN_NONE
+  }
+  const s = nanResult(op)
+  return s === F32 ? NAN_F32 : s === F64 ? NAN_F64 : NAN_NONE
+}
+
+/** Whether `consumerOp` (`consumerSub`) does not observe the payload bits of a NaN of `kind`. */
+function takesAnyNanKind(consumerOp: number, consumerSub: number, kind: NanKind): boolean {
+  if (kind === NAN_NONE) return true
+  if (consumerOp === 0x1a) return true // drop
+  if (kind === NAN_F32) {
+    return nanResult(consumerOp) === F32 || consumerOp === 0xbb ||
+      (consumerOp >= 0x5b && consumerOp <= 0x60) ||
+      (consumerOp >= 0xa8 && consumerOp <= 0xa9) ||
+      (consumerOp >= 0xae && consumerOp <= 0xaf) ||
+      (consumerOp === 0xfc && (consumerSub === 0 || consumerSub === 1 || consumerSub === 4 || consumerSub === 5))
+  }
+  if (kind === NAN_F64) {
+    return nanResult(consumerOp) === F64 || consumerOp === 0xb6 ||
+      (consumerOp >= 0x61 && consumerOp <= 0x66) ||
+      (consumerOp >= 0xaa && consumerOp <= 0xab) ||
+      (consumerOp >= 0xb0 && consumerOp <= 0xb1) ||
+      (consumerOp === 0xfc && (consumerSub === 2 || consumerSub === 3 || consumerSub === 6 || consumerSub === 7))
+  }
+  if (consumerOp !== 0xfd) return false
+  return simdTakesAnyNan(consumerSub, kind === NAN_F32X4 ? 'f32x4' : 'f64x2')
+}
 
 /** Instructions that can trap by themselves. */
 export const canTrap = (op: number, sub: number): boolean =>
   (op >= 0x28 && op <= 0x3e) || (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82) || (op >= 0xa8 && op <= 0xab) ||
-  (op >= 0xae && op <= 0xb1) || op === 0x00 || op === 0x11 || op === 0x40 || (op === 0xfc && sub >= 8)
+  (op >= 0xae && op <= 0xb1) || op === 0x00 || op === 0x11 || op === 0x40 || (op === 0xfc && sub >= 8) || (op === 0xfd && isSimdMemoryOp(sub))
 
 /** A place where a function may be when the program stops. */
 export interface StopSite {
@@ -116,8 +149,12 @@ export interface BodyWalk {
   /** What is charged after an instruction, when it begins a stretch; `entryCharge` at the entry. */
   readonly charge: Uint32Array
   readonly entryCharge: number
-  /** 1 where a NaN result has to be made the one NaN. Elsewhere only arithmetic sees it. */
+  /** Non-zero (`NanKind`) where an instruction's NaN result has to be canonicalized immediately. */
   readonly canonical: Uint8Array
+  /** Non-zero (`NanKind`) where a `local.get`/`local.tee` of an arithmetic-only local is read as bits and must be canonicalized. */
+  readonly cleanLocalGet: Uint8Array
+  /** Per local: `NanKind` (1..4) if every write to this local is arithmetic-only of that kind (must be cleaned on frame save), else 0. */
+  readonly localNanKind: Uint8Array
   /** Height of the stack below the results of an instruction, and which of these have to be in their slots. */
   readonly base: Uint32Array
   readonly kept: ReadonlyMap<number, readonly boolean[]>
@@ -150,7 +187,7 @@ export interface PageChecks {
 
 /** What a function has that decides where it may stop, read without its operand types. */
 export interface BodySummary {
-  /** Locals it declares, without its parameters. */
+  /** Locals it declares, without its parameters (weighted: v128 counts as 4 scalar slots). */
   readonly locals: number
   readonly loops: boolean
   readonly indirect: boolean
@@ -170,7 +207,10 @@ function signed32(r: WasmReader): number {
 export function summarizeBody(body: Uint8Array): BodySummary {
   const r = new WasmReader(body)
   let locals = 0
-  for (let groups = r.u32(); groups > 0; groups--) { locals += r.u32(); r.byte() }
+  for (let groups = r.u32(); groups > 0; groups--) {
+    const n = r.u32(), t = r.byte()
+    locals += n * (t === V128 ? 4 : 1)
+  }
   let loops = false, indirect = false, instructions = 0
   const calls: number[] = []
   while (!r.done) {
@@ -193,7 +233,7 @@ interface Frame {
   region: WalkRegion
 }
 
-const numeric = (type: number): NumericType => type === I32 || type === I64 || type === F32 || type === F64 ? type : reject('reference_or_vector_value')
+const numeric = (type: number): NumericType => type === I32 || type === I64 || type === F32 || type === F64 || type === V128 ? type : reject('reference_or_vector_value')
 
 /**
  * Walks one body. `stops(callee)` says whether a call of that function may stop (null: through the
@@ -212,11 +252,18 @@ export function walkBody(
     for (let i = 0; i < n; i++) locals.push(t)
   }
   const most = body.length - r.pos + 1
-  const ops = new Uint8Array(most), subs = new Uint8Array(most), dead = new Uint8Array(most), canonical = new Uint8Array(most)
+  const ops = new Uint8Array(most), subs = new Uint8Array(most), dead = new Uint8Array(most), canonical = new Uint8Array(most), cleanLocalGet = new Uint8Array(most)
   const start = new Uint32Array(most + 1), charge = new Uint32Array(most), base = new Uint32Array(most), immediate = new Int32Array(most)
   const kept = new Map<number, boolean[]>(), resultsOf = new Map<number, readonly NumericType[]>()
   const regions = new Map<number, WalkRegion>(), elseOf = new Map<number, number>()
   const sites: StopSite[] = []
+
+  // Inter-local NaN provenance (Part C): 0=unwritten/zero, 1..4=arithmetic-only of NanKind, -1=MAY_HOLD_BITS.
+  const localKind = new Int8Array(locals.length)
+  for (let p = 0; p < type.params.length; p++) localKind[p] = -1
+  // Every write to a local (producer instruction index) and every consumption of a local.get/local.tee.
+  const localWrites: { readonly local: number; readonly producer: number }[] = []
+  const localReads: { readonly at: number; readonly local: number; readonly consumerOp: number; readonly consumerSub: number; readonly forceBits: boolean }[] = []
 
   const known = checks === null ? null : new KnownPages(body, locals, type.params.length, checks.form, checks.prove, most)
 
@@ -225,14 +272,32 @@ export function walkBody(
   /** Values below this height are marked as kept. */
   let marked = 0
   const push = (t: NumericType, at: number): void => { types.push(t); from.push(at); known?.push() }
-  const pop = (consumer: number): NumericType => {
+  const consumeProducer = (producer: number, consumerOp: number, consumerSub: number, forceBits = false): void => {
+    if (producer < 0) return
+    const pOp = ops[producer]!
+    if (pOp === 0x20 || pOp === 0x22) {
+      localReads.push({ at: producer, local: immediate[producer]!, consumerOp, consumerSub, forceBits })
+      return
+    }
+    const kind = nanKindOf(pOp, subs[producer]!)
+    if (kind !== NAN_NONE && (forceBits || !takesAnyNanKind(consumerOp, consumerSub, kind))) {
+      canonical[producer] = kind
+    }
+  }
+  const pop = (consumer: number, consumerSub = 0): NumericType => {
     const producer = from.pop()!
-    if (producer >= 0 && !takesAnyNan(consumer)) canonical[producer] = 1
+    consumeProducer(producer, consumer, consumerSub)
     if (marked > from.length) marked = from.length
     known?.pop()
     return types.pop()!
   }
-  const popMany = (n: number, consumer: number): void => { for (let i = 0; i < n; i++) pop(consumer) }
+  const popRaw = (): { readonly type: NumericType; readonly producer: number } => {
+    const producer = from.pop()!
+    if (marked > from.length) marked = from.length
+    known?.pop()
+    return { type: types.pop()!, producer }
+  }
+  const popMany = (n: number, consumer: number, consumerSub = 0): void => { for (let i = 0; i < n; i++) pop(consumer, consumerSub) }
   const produce = (results: readonly NumericType[], at: number): void => {
     base[at] = types.length
     for (const t of results) push(t, at)
@@ -243,7 +308,7 @@ export function walkBody(
     for (; marked < height; marked++) {
       const at = from[marked]!
       if (at < 0) return void reject('operand_without_origin')
-      canonical[at] = 1
+      consumeProducer(at, 0, 0, true)
       let flags = kept.get(at)
       if (flags === undefined) {
         kept.set(at, flags = Array.from({ length: resultsOf.get(at)?.length ?? 1 }, () => false))
@@ -288,7 +353,7 @@ export function walkBody(
   const blockType = (): FunctionType => {
     const b = r.peek()!
     if (b === 0x40) { r.pos++; return { params: NO_TYPES, results: NO_TYPES } }
-    if (b === I32 || b === I64 || b === F32 || b === F64) { r.pos++; return { params: NO_TYPES, results: [b] } }
+    if (b === I32 || b === I64 || b === F32 || b === F64 || b === V128) { r.pos++; return { params: NO_TYPES, results: [b] } }
     if (b === 0x70 || b === 0x6f) reject('reference_or_vector_value')
     return module.types[r.s33()]!
   }
@@ -296,7 +361,7 @@ export function walkBody(
   const branchValues = (label: number): void => {
     const frame = frames[frames.length - 1 - label]!
     const n = frame.op === 0x03 ? frame.params.length : frame.results.length
-    for (let i = 0; i < n; i++) { const at = from[from.length - 1 - i]!; if (at >= 0) canonical[at] = 1 }
+    for (let i = 0; i < n; i++) { const at = from[from.length - 1 - i]!; if (at >= 0) consumeProducer(at, 0, 0, true) }
   }
 
   let i = 0, cost = 0, segment = -1, entryCharge = 0
@@ -408,9 +473,17 @@ export function walkBody(
       immediate[i] = index
       if (isDead) continue
       if (op === 0x20) { produce([locals[index]!], i); known?.read(index) }
-      else if (op === 0x21) { known?.write(index); pop(op) }
-      else if (op === 0x22) { known?.write(index); pop(op); produce([locals[index]!], i); known?.read(index) }
-      else if (op === 0x23) produce([module.globals[index]!], i)
+      else if (op === 0x21) {
+        known?.write(index)
+        const { producer } = popRaw()
+        localWrites.push({ local: index, producer })
+      } else if (op === 0x22) {
+        known?.write(index)
+        const { producer } = popRaw()
+        localWrites.push({ local: index, producer })
+        produce([locals[index]!], i)
+        known?.read(index)
+      } else if (op === 0x23) produce([module.globals[index]!], i)
       else pop(op)
       continue
     }
@@ -428,6 +501,29 @@ export function walkBody(
     const constant = known !== null && op === 0x41 ? signed32(r) : null, access = known !== null && op >= 0x28 && op <= 0x3e
     let offset = 0
     if (access) { r.u32(); offset = r.u32() }
+    if (op === 0xfd) {
+      const subStart = r.pos
+      const sub = skipImmediates(r, op, POLICY)
+      subs[i] = sub
+      const info = simdOpInfo(sub)!
+      // SIMD fuel weight above 1 adds (fuel - 1) on top of the base +1 already counted above.
+      if (info.fuel > 1) cost += info.fuel - 1
+      if (info.memBytes > 0 && known !== null) {
+        const mr = new WasmReader(body)
+        mr.pos = subStart
+        mr.u32() // sub
+        mr.u32() // align
+        offset = mr.u32()
+      }
+      if (isDead) continue
+      if (info.memBytes > 0 && known !== null) {
+        const isStoreOrLaneLoad = isSimdStoreOp(sub) || (sub >= 0x54 && sub <= 0x57)
+        if (known.access(i, isStoreOrLaneLoad ? 1 : 0, offset, info.memBytes)) keepOne(types.length - 2)
+      }
+      popMany(info.params.length, op, sub)
+      produce(info.results, i)
+      continue
+    }
     const sub = constant !== null || access ? -1 : skipImmediates(r, op, POLICY)
     if (sub >= 0) subs[i] = sub
     if (sub === 8 || sub === 9) reject('passive_segment_state')
@@ -455,7 +551,7 @@ export function walkBody(
     else if (op === 0x43) produce([F32], i)
     else if (op === 0x44) produce([F64], i)
     else if (op === 0xfc) {
-      if (sub <= 7) { pop(op); produce([sub <= 3 ? I32 : I64], i) } else { known?.range(i, sub === 10); popMany(3, op) }
+      if (sub <= 7) { pop(op, sub); produce([sub <= 3 ? I32 : I64], i) } else { known?.range(i, sub === 10); popMany(3, op, sub) }
     } else if (op === 0x1a) pop(op)
     else if (op === 0x1b) { pop(op); const t = pop(op); pop(op); produce([t], i) }
     else if (op === 0x0f) { popMany(type.results.length, op); isDead = true }
@@ -466,8 +562,83 @@ export function walkBody(
   closeSegment(i)
   start[i] = r.pos
   sites.sort((a, b) => a.number - b.number)
+
+  // Helper: producers that never yield a NaN (so writing them into an arithmetic-only local cannot
+  // introduce a bit-sensitive NaN payload that deferred canonicalization would alter).
+  const bodyView = new DataView(body.buffer, body.byteOffset, body.byteLength)
+  const isNonNanProducer = (producer: number): boolean => {
+    const pOp = ops[producer]!
+    if (pOp === 0x43) return !Number.isNaN(bodyView.getFloat32(start[producer]! + 1, true))
+    if (pOp === 0x44) return !Number.isNaN(bodyView.getFloat64(start[producer]! + 1, true))
+    if ((pOp >= 0xb2 && pOp <= 0xb5) || (pOp >= 0xb7 && pOp <= 0xba)) return true
+    if (pOp === 0xfd) {
+      const sub = subs[producer]!
+      if (sub === 0xfa || sub === 0xfb || sub === 0xfe || sub === 0xff) return true
+      if (sub === 0x0c) {
+        const cr = new WasmReader(body)
+        cr.pos = start[producer]! + 1
+        cr.u32() // sub
+        const at = cr.pos
+        for (let k = 0; k < 4; k++) if (Number.isNaN(bodyView.getFloat32(at + k * 4, true))) return false
+        for (let k = 0; k < 2; k++) if (Number.isNaN(bodyView.getFloat64(at + k * 8, true))) return false
+        return true
+      }
+    }
+    return false
+  }
+
+  // Resolve inter-local NaN provenance to fixed point (Part C).
+  for (let changed = true; changed;) {
+    changed = false
+    for (const { local: dst, producer } of localWrites) {
+      if (localKind[dst] === -1) continue
+      let pKind: number = -1
+      if (producer >= 0) {
+        const pOp = ops[producer]!
+        if (pOp === 0x20 || pOp === 0x22) {
+          const srcKind = localKind[immediate[producer]!]!
+          pKind = srcKind === 0 ? 0 : srcKind > 0 ? srcKind : -1
+        } else if (isNonNanProducer(producer)) {
+          pKind = 0
+        } else {
+          const k = nanKindOf(pOp, subs[producer]!)
+          pKind = k > 0 ? k : -1
+        }
+      }
+      if (pKind === -1) {
+        localKind[dst] = -1
+        changed = true
+      } else if (pKind > 0) {
+        if (localKind[dst] === 0) { localKind[dst] = pKind; changed = true }
+        else if (localKind[dst] !== pKind) { localKind[dst] = -1; changed = true }
+      }
+    }
+  }
+  // Apply final NaN cleaning decisions:
+  // - Writes into a MAY_HOLD_BITS local clean their arithmetic producer immediately (preserving loaded NaN bits).
+  // - Reads from an ARITH_ONLY local clean only at bit-observing consumers.
+  for (const { local: dst, producer } of localWrites) {
+    if (localKind[dst] !== -1 || producer < 0) continue
+    const pOp = ops[producer]!
+    if (pOp === 0x20 || pOp === 0x22) {
+      const srcKind = localKind[immediate[producer]!]!
+      if (srcKind > 0) cleanLocalGet[producer] = srcKind
+    } else {
+      const k = nanKindOf(pOp, subs[producer]!)
+      if (k > 0) canonical[producer] = k
+    }
+  }
+  for (const { at, local: src, consumerOp, consumerSub, forceBits } of localReads) {
+    const k = localKind[src]!
+    if (k > 0 && (forceBits || !takesAnyNanKind(consumerOp, consumerSub, k as NanKind))) {
+      cleanLocalGet[at] = k
+    }
+  }
+  const localNanKind = new Uint8Array(locals.length)
+  for (let l = 0; l < locals.length; l++) if (localKind[l]! > 0) localNanKind[l] = localKind[l]!
+
   const walk: BodyWalk = {
-    params: type.params.length, locals, count: i, ops, subs, start, immediate, dead, charge, entryCharge, canonical, base, kept,
+    params: type.params.length, locals, count: i, ops, subs, start, immediate, dead, charge, entryCharge, canonical, cleanLocalGet, localNanKind, base, kept,
     results: resultsOf, regions, sites, elseOf, pages: known,
   }
   if (sites.length > 0) findLive(walk, body)

@@ -74,9 +74,9 @@ form of the pass, which takes 23 to 46 s for LLVM on that machine.
 
 ## What stays as it is
 
-- **The canonical program.** `instrumentWasmModule` goes on defining what a program is charged, where it
-  runs out, its call depth and its NaN bits. The proof guest runs that module and a receipt names its hash
-  (`metered`). What this pass emits is another way to run the same program.
+- **The rules.** [WASM_RULES.md](WASM_RULES.md) defines what a program is charged, where it runs out, its call depth and
+  its NaN bits. `instrumentWasmModule` is the plainest way to run by them, the one the proof guest has too. What this
+  pass emits is another.
 - **Every observable**: results, memory, globals, `fuel.used`, the outcome, the order of host calls. Also
   when the program traps: a proof's journal has the fuel of a run that trapped.
 - **No engine decides anything.** Depths are counted, frames are written by the program.
@@ -86,11 +86,12 @@ form of the pass, which takes 23 to 46 s for LLVM on that machine.
 ### 1. Fuel in a local
 
 A function reads the fuel global once, on entry and after each call, and counts in a local. It writes
-the global back before anything that can observe it: a call, a return, a stop, and an instruction that can
-trap (a load or store, a division, a truncation, `unreachable`). That is needed once for each stretch of code that is
-charged as one.
+the global back before anything that can observe it: a call, a return, a stop, `memory.grow`, a bulk operation,
+`unreachable`. Not before a load or store, a division or a truncation. If one of these traps, the count is lost, and the step is run again
+in a form that writes it there too (`exactTrap`), once for each stretch of code that is charged as one
+([FASTER_PROGRAMS.md](FASTER_PROGRAMS.md), B).
 
-What writing it before loads, stores, divisions and truncations costs, against a build that leaves that out (Node 24 on a DGX
+What that form costs, against the one without (Node 24 on a DGX
 Spark, 2026-12-24; the least of two runs of nine rounds each, on a machine with other work, so single figures are rough; fuel
 and output were the same in both builds):
 

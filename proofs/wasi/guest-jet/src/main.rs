@@ -138,7 +138,7 @@ fn main() {
     let (header, mut shared, launch, stdin) = setup(inv);
     let process = root_process(&mut shared, launch, stdin);
     unsafe {
-        STATE = Some(State { header, id: ModuleIdentity { module: MODULE, metered: Some(METERED) }, shared, process, instantiating: true });
+        STATE = Some(State { header, id: ModuleIdentity { module: MODULE }, shared, process, instantiating: true });
         chronolog_jet_instantiate();
     }
     let st = state();

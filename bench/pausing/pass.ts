@@ -56,8 +56,8 @@ async function measure(name: string, text: string): Promise<void> {
     const fuel = e[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global | undefined
     rows.set(form, { ms: Math.min(ms, rows.get(form)?.ms ?? Infinity), result: new Uint32Array((e['memory'] as WebAssembly.Memory).buffer)[0]!, used: fuel === undefined ? 0n : FUEL - (fuel.value as bigint), size })
   }
-  const program = compilePausing(bytes, { ...OPTIONS, pages: 'checked' }), unchecked = compilePausing(bytes, OPTIONS), whole = program.bytes.length, both = whole + program.resumeModule().bytes.length
-  const modules = Object.entries({ plain: bytes, metered: program.canonical })
+  const program = compilePausing(bytes, { ...OPTIONS, pages: 'checked' }), unchecked = compilePausing(bytes, OPTIONS), exact = compilePausing(bytes, { ...OPTIONS, exactTrap: true }), whole = program.bytes.length, both = whole + program.resumeModule().bytes.length
+  const modules = Object.entries({ plain: bytes, metered: instrumentWasmModule(bytes, OPTIONS).bytes })
     .map(([form, b]) => ({ form, size: b.length, module: new WebAssembly.Module(b as BufferSource) }))
   const imports = (module: WebAssembly.Module): WebAssembly.Imports => {
     const out: Record<string, Record<string, WebAssembly.ImportValue>> = {}
@@ -65,7 +65,7 @@ async function measure(name: string, text: string): Promise<void> {
     return out
   }
   // Made once, like the modules above
-  const runner = new PausingRunner(program, {}, () => true), without = new PausingRunner(unchecked, {}, () => true)
+  const runner = new PausingRunner(program, {}, () => true), without = new PausingRunner(unchecked, {}, () => true), exactRunner = new PausingRunner(exact, {}, () => true)
   let used = 0n
   for (let round = 0; round < 8; round++) {
     for (const { form, size, module } of modules) {
@@ -79,13 +79,14 @@ async function measure(name: string, text: string): Promise<void> {
     put('the pass', ms, outcome.exports, whole)
     used = rows.get('the pass')!.used
     put('the pass without page checks', time(() => { outcome = without.start('run', [], FUEL) }), outcome.exports, unchecked.bytes.length)
+    put('the pass without page checks (exact traps)', time(() => { outcome = exactRunner.start('run', [], FUEL) }), outcome.exports, exact.bytes.length)
     const resuming = time(() => {
       outcome = runner.start('run', [], FUEL, FUEL - used / 3n)
       if (outcome.status === 'stopped') outcome = runner.resume(outcome.state)
     })
     put('the pass, stopped after a third and resumed', resuming, outcome.exports, both)
   }
-  for (const [form, { ms, result, used: spent, size }] of rows) console.log(name.padEnd(9), form.padEnd(46), ms.toFixed(1).padStart(7), 'ms', String(size).padStart(6), 'bytes  result', result, spent === 0n ? '' : `fuel ${spent}`)
+  for (const [form, { ms, result, used: spent, size }] of rows) console.log(name.padEnd(11), form.padEnd(46), ms.toFixed(1).padStart(7), 'ms', String(size).padStart(6), 'bytes  result', result, spent === 0n ? '' : `fuel ${spent}`)
 }
 
 const wanted = process.argv.slice(2)
