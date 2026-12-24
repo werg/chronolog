@@ -405,7 +405,7 @@ describe('batches and the authority', () => {
     const { batch } = q.sequenceCertificates('notes').at(-1)!
     expect([batch.height, batch.ids, batch.authorityMs >= removedMs]).toEqual([height + 1, [], true])
     // And no more than one for it
-    for (let i = 0; i < 3; i++) await order(clock, SLACK, a, m, q)
+    for (let i = 0; i < 3; i++) await order(clock, 20, a, m, q)
     expect(q.finality('notes').sequence!.height).toBe(height + 1)
     await give(q, 'notes', [held(w, 'notes', early)!])
     await order(clock, 1, a, m, q)

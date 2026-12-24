@@ -181,7 +181,7 @@ describe('a write that counts once', () => {
       const at = clock.ms + 10
       clock.ms += 20
       const first = await phone.submit({ updates: [{ topic: 'paid', command: 'take', input: {} }], ...named, onLateRefusal: 'rebase', rebaseOn: ['taken'] })
-      expect(await first.materialized()).toMatchObject({ outcome: 'accepted' })
+      expect(await first.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
       // Somebody was there before, and gave it back since
       const taken = await desk.submit({ updates: [{ topic: 'paid', command: 'take', input: {} }], authorTimeMs: at })
       clock.ms += 20
