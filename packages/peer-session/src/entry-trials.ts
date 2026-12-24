@@ -86,7 +86,7 @@ export class EntryTrials {
       if (trial === null) break
       for (const { id } of left) if (trial.refused.has(id)) out.set(id, false)
       left = left.filter(e => !out.has(e.id))
-      if (left.length === 0) break
+      if (left.length === 0 || !this.#canAffordAny(payer, alone)) break
       const most = this.#host.mostFuel(domain), costs = trial.engine.announced(left)
       const paid = new Map<string, number>()
       for (const [i, { id }] of left.entries()) {
@@ -123,6 +123,13 @@ export class EntryTrials {
 
   /** For how long nothing more of `payer` is tried, where the costliest entry is too much for it now; 0: it is not. */
   spentFor(payer: object): number { return this.#each.get(payer)?.missing(1 / TRIED.each, this.#host.now()) ?? 0 }
+
+  #canAffordAny(payer: object, alone: boolean): boolean {
+    const now = this.#host.now()
+    const own = this.#each.get(payer)
+    if (own !== undefined && own.missing(0.01 / TRIED.each, now) > 0) return false
+    return alone || this.#all.missing(0.01 / TRIED.all, now) <= 0
+  }
 
   #pay(payer: object, alone: boolean, cost: number): boolean {
     const now = this.#host.now()
