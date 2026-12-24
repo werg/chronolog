@@ -244,7 +244,7 @@ it('four who order together: two payments with the same money come in at two of 
       [b.session, new PeerFactLink({ session: b.session, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.id })],
     ] as const) {
       link.start()
-      onTestFinished(me.onPeerFacts(({ domain, copies, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, copies) }))
+      onTestFinished(me.onPeerFacts(({ domain, copies, from }) => { const on = votedOn(domain); if (from !== link) { if (on === null) link.push(domain, copies); else link.pushVotes(on, copies) } }))
     }
   }
   for (const a of apps) { const member = await joinCommittee(a.session, { domain: DOMAIN, engine }); onTestFinished(() => member.close()) }
