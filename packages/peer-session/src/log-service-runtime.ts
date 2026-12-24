@@ -218,7 +218,7 @@ const EntryKeys = {
   /** The logs that owe a vote with no further write, and when (service clock): a service that starts wakes just these. */
   owed: 'vote-owed/',
   nextVote: (logId: string) => `vote-owed/${logId}`,
-  /** The logs that go by this one's authority (docs/SHOWN.md §4), by their ids; the latest root of it that each signer signed; and those whose followers are owed news. */
+  /** The logs that go by this one's authority (docs/SHOWN.md §1), by their ids; the latest root of it that each signer signed; and those whose followers are owed news. */
   followers: (logId: string) => `followers/${logId}/`,
   signedRights: (logId: string) => `${LogStoreKeys.log(logId)}rights/`,
   newsOwed: 'news-owed/',
@@ -906,7 +906,7 @@ export class LogService {
 
   /**
    * Tell the logs here that go by this one what its signed authority says of people who are in them: who lost a right, or has it for longer
-   * (docs/SHOWN.md §4). Devices that have both logs do the same where they lie with different services. Returns how many entries that made.
+   * (docs/SHOWN.md §1). Devices that have both logs do the same where they lie with different services. Returns how many entries that made.
    */
   async tell(logId: string): Promise<number> {
     const prefix = EntryKeys.followers(logId), followers = (await this.#run(async () => {

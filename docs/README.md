@@ -13,7 +13,7 @@
 - [Lifecycle of a write](authored-operation-set.md): what happens to a write on a page log, from authoring to a final outcome, with reactive views and checkpoints.
 - [Log templates](TEMPLATES.md): creating many page logs from one set of programs, and upgrading or freezing their bindings later.
 - [Forking](FORKS.md): local and settled forks of a page log, persistent child logs, and what a fork inherits.
-- [Going by another log](SHOWN.md): how a write shows rows of another log's state with whose word they are, what a domain keeps of a log it goes by, and rows that count once.
+- [Going by another log](SHOWN.md): people from a team's log, a payment that counts elsewhere, and a page that follows a release line, with an example of each; then the exact form.
 - [Peer-to-peer page logs](PAGE_PEERS.md): linking a page log's members directly over WebRTC to carry facts, signed signals and presence, with the service as an untrusted store and fallback relay.
 - [Order and finality without a trusted clock](FINALITY.md): authored order, votes of the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.
 - [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.
@@ -29,7 +29,7 @@
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
 - [Lazy replicas](LAZY_REPLICAS.md): a replica pays only for what its user observes or acts on: demand leases, verification policy, cost counters and the audit of eager work.
 - [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md): the signature and encryption schemes, the threat assessment and the remaining deployment work.
-- [The signed entry](ENTRY_FORMAT.md): the one signed form planned for 0.4.0, its hashes, id, seal and vectors. No log uses it yet.
+- [The signed entry](ENTRY_FORMAT.md): the one signed form of everything in a log, its hashes, id, seal and vectors.
 - [Post-quantum signing at scale](PQC_AT_SCALE.md): measured ML-DSA-65 costs, what a page signs, and what keeps signing cheap for pages of tens of members.
 - [Performance](PERFORMANCE.md): the sync protocol, the cost of replay, and the benchmark harness. Its measurements predate the post-quantum cutover.
 - [Verification architecture](VERIFICATION.md): how Chronolog and its applications are checked, from model checking and property tests to machine-checked proofs.
@@ -38,10 +38,10 @@
 
 These describe intended changes. Parts may not be implemented yet; each document states its own status.
 
-- [What one log can believe about another](PROVEN_LOGS.md) (design): one state root per domain, evidence that it is agreed and valid, and one way for pages, reducers, ledgers and Namlu to use another log's answer. It would replace most cross-log mechanisms.
+- [What one log can believe about another](PROVEN_LOGS.md) (partly built): the reasons behind the state tree and [going by another log](SHOWN.md), and what is still open, such as evidence that a state follows by the log's rules.
 - [Attacks on it, and what reviews found](PROVEN_LOGS_REVIEW.md): each attack with what remains, each mistake with what changed, and the test that keeps it out.
 - [Between a log and Namlu's Postgres](LOGS_AND_POSTGRES.md) (design): values, entries and permissions of a private log shown to a database one at a time, hiding who, freshness, using something once without a name, and what a log can take from Postgres.
-- [One state tree for every domain](STATE_TREE.md) (design): maps and lists in one binary tree as the state root of ledgers and pages, what it does to checkpoints and large values, and what a page author notices.
+- [One state tree for every domain](STATE_TREE.md): maps and lists in one binary tree as the state root of ledgers and pages, what it does to checkpoints and large values, and what a page author notices.
 - [Releases on a log](SOVEREIGN_UPDATES.md): a project's source, builds, checks and releases on a log of its own, which others are shown a release of.
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
 - [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.

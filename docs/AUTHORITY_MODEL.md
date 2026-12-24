@@ -307,7 +307,7 @@ rebind's `from` must name the current program hash and revision. A stale or repl
 then refused, even after an A → B → A round trip has made its program hash current again. The
 program hash includes the ref the binding's interpreter name resolves to, so a rebind that changes
 only the interpreter also moves the revision. Where the binding follows a release line of another log, whoever may
-`write` there puts in what that line has out, shown with a proof ([SHOWN](SHOWN.md) §9); every other change takes `bind`. A binding that names several topics has one revision, and
+`write` there puts in what that line has out, shown with a proof ([SHOWN](SHOWN.md) §3); every other change takes `bind`. A binding that names several topics has one revision, and
 a seal on any of its names holds for all of it ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). `SealRatchet.tla` models these rules over bind, rebind,
 registry entries and seals. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
 any fact sequence.
@@ -552,14 +552,14 @@ one cohort asked about. A person has room for 1,024 devices and cohorts together
 
 **Ends** stand in seats and rows as whole minutes, rounded down, and whoever reads them compares. Nothing is written when one passes. `refresh` writes the seats of up to 256 people anew, where
 some of their cohorts have ended. Any member may. Nobody needs that but to show a seat elsewhere, so with the first one the log knows that others go by it (`askedMs`), and its
-signers sign each change of rights from then on ([Going by another log](SHOWN.md) §8).
+signers sign each change of rights from then on ([Going by another log](SHOWN.md) §1).
 
 **`lost`** in a row is the time in ms of the last act by which anybody lost that right. Whoever let somebody in under an earlier root lets them stay without looking again as long as
 `lost` lies before the authority's **closed** cut that the earlier root names (`passStands`). At the same millisecond, or with a root that names no closed cut, they look again. It is
 never the time of an open root: a removal dated before it may still arrive.
 
 **`left`** beside it says whose seats those were: up to 32 numbers with their times, and since when the list is whole. So another log that let people in by this row
-([Going by another log](SHOWN.md) §8) looks at these again and at nobody else. When a whole cohort loses the right, or more than 32 do, the list starts anew, and everybody is looked at.
+([Going by another log](SHOWN.md) §1) looks at these again and at nobody else. When a whole cohort loses the right, or more than 32 do, the list starts anew, and everybody is looked at.
 
 **Removing.** `removeDevice` takes one device and leaves the person the rest, also where the page knows them only by their seat in another log. `removePerson` takes all their devices and keyrings, what they were granted, and their groups. Neither a sign-in,
 nor a list, nor an invitation from before brings that person back; a new grant to the account does, or a new invitation. The seat keeps its number, and whoever returns gets it again.

@@ -672,9 +672,9 @@ enters it in the authority first.
 | `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
 | `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` } |
-| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §9) |
-| `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §8) |
-| `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, always ([Going by another log](SHOWN.md) §3) |
+| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §3) |
+| `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §1) |
+| `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, or `name` alone: it goes ([Going by another log](SHOWN.md) §4) |
 | `seated` | `source`, `audience`, `people` [{ `device`, `seat`, `cohort`, `until`, `slots` }]. The rows stand in the entry's `shown` parts |
 | `seal` | `action`, `resource` |
 | `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |

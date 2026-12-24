@@ -1,4 +1,4 @@
-/** What a domain makes of another log's steps, on every device alike: those who saw them in another order, at once, or began at a checkpoint (docs/SHOWN.md §3). */
+/** What a domain makes of another log's steps, on every device alike: those who saw them in another order, at once, or began at a checkpoint (docs/SHOWN.md §4). */
 import type { SignerChange } from '@chronolog/authority/signers'
 import { bytesToHex, NO_STEP, type StepName } from '@chronolog/canonical'
 import { decodeKernelCbor, DomainFoldEngine, encodeKernelCbor, type AuthorityOracle, type DomainFoldState, type DomainProgram, type LogEntry, type ShownCheck, type ShownRows } from '@chronolog/kernel'

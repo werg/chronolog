@@ -2,7 +2,7 @@
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import { bytesToHex, hexToBytes, NO_STEP, type Path, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
 import { MAX_SHOWN_ROWS, shownSigners, type ShownRow, type ShownRows } from '@chronolog/kernel'
-import { pathsOf, wordValues, type WordStart } from '@chronolog/state-tree/shown'
+import { pathsOf, readRows, ShownError, wordValues, type WordStart } from '@chronolog/state-tree/shown'
 import { type OpenedEntry, readOpened } from './entry-log.js'
 import type { AuthorityTree } from './authority-tree.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
@@ -77,7 +77,13 @@ export async function showRows(session: ShowRowsAccess, { domain, votes }: Pick<
   // The word stands once. After it the reader's record holds the root
   for (let i = 0; i === 0 || i < rows.length; i += MAX_SHOWN_ROWS) {
     const some = rows.slice(i, i + MAX_SHOWN_ROWS)
-    shown.push({ of: as ?? [hexToBytes(session.logId), domain], root, word: i === 0 ? word : null, rows: some, proof: some.length === 0 ? new Uint8Array() : await proofOf(session, domain, named.stateRoot, hints, some, neighbours) })
+    const part: ShownRows = { of: as ?? [hexToBytes(session.logId), domain], root, word: i === 0 ? word : null, rows: some, proof: some.length === 0 ? new Uint8Array() : await proofOf(session, domain, named.stateRoot, hints, some, neighbours) }
+    // Whoever gets it would refuse it
+    if (some.some(r => r.taker !== null)) try { readRows(part, null) } catch (error) {
+      if (error instanceof ShownError && error.code === 'shown:path') throw Object.assign(new Error('SHOW_ROW_MISSING: what is to be taken does not stand in this state'), { code: 'SHOW_ROW_MISSING' })
+      throw error
+    }
+    shown.push(part)
   }
   return { rows: shown, keys: wholeKeys(shownSigners(shown).map(bytesToHex), session.keyOf) }
 }

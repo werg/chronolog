@@ -407,7 +407,6 @@ The authority itself closes by windows, and so does a domain that takes entries 
   still add to or change, it lasts once that time is closed, unless its program says that this can't make it fail (`fixed`, `spend`). An entry for any other program lasts once the authority is final past it. So with more
   than the liars reckoned with, and only then, can what lasts still change.
 - **When topics close stays as it was chosen at the start** (`closingEveryMs`, `slackMs`, `maxFutureSkewMs`), since every place is named after it. Who votes can change.
-- **There is no finality certificate** for such a domain: a certificate names entries without their topics. What anybody can check is its signed root.
 
 ### The draw
 
@@ -1047,7 +1046,7 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | Tendriller key delivery | `server/src/log-service.ts` | Local | Authority finality: a new final cut triggers it |
 | Checkpoints | `log-service-runtime.ts` | Fold-relevant | The final cut `F`. When to publish stays local |
 | Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Local | Behind a checkpoint at a final cut. The age floor stays local |
-| Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Fold | The exporter's signed cut at `F` |
+| How old the word of another log may be (`age`, `old` of a source) | `state-tree/src/shown.ts`, `authority-sources.ts` | Fold | The entry's author time, against the times under that log's signed root |
 | Request freshness, signal nonces | `log-service-runtime.ts` | Local | The service's clock (it guards its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Local | The service's clock (it guards its storage) |
 | Guest limits of a domain | `allowance.ts`, `domain-fold.ts` | Fold | Fixed windows of the time that counts in the domain, in its order ([guest limits](#guest-limits)) |

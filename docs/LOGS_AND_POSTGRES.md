@@ -92,7 +92,7 @@ Showing the raw rows would take a dozen paths and reveal much of the group. So t
   entry of that role. If grants ever get a start, each way gets a `from` beside its end, and a reader that does not know it
   must refuse the entry. So the answer is "at the time of this root", never "last week": ask for an older root.
 - **Rights that come from another log** end when that log's last word grows too old, where the page set such a limit (`age`,
-  [SHOWN](SHOWN.md) §8). Written into every entry, that end would have to be rewritten up to 100,000 times whenever the source
+  [SHOWN](SHOWN.md) §1). Written into every entry, that end would have to be rewritten up to 100,000 times whenever the source
   speaks. So it stands once, at the source.
 - **The authority domain is not secret from the log's own service**, which needs it to check writes. So its blinds protect
   against Namlu and other readers, and the service gets the state key. In a private log the app's domains

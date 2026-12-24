@@ -212,7 +212,7 @@ export class ReleaseChannelClient {
   #last: LogOperation | null = null
 
   /**
-   * Sign what this log says now, so that logs which follow a line here can be shown it (docs/SHOWN.md §9). A device that signs states and stays open does it by
+   * Sign what this log says now, so that logs which follow a line here can be shown it (docs/SHOWN.md §3). A device that signs states and stays open does it by
    * itself after a while; a tool that ends calls this until it is true. False: the last write here isn't final yet, or others have to sign, too.
    */
   async sign(): Promise<boolean> {

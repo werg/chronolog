@@ -1,4 +1,4 @@
-/** Bindings that follow a release line: whoever may write puts in what is out, and nothing but that (docs/SHOWN.md §9). */
+/** Bindings that follow a release line: whoever may write puts in what is out, and nothing but that (docs/SHOWN.md §3). */
 import { PAGE } from '@chronolog/authority'
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -61,7 +61,7 @@ async function world() {
     await until(() => channel.sign(), true)
   }
   const converts = async (from: readonly string[], to: number, body?: string) => ({ stateSchemaVersion: String(to), migrationProgram: { pkgRef: await store(line, converter(to, body)), profile: 'quickjs-inline', fromSchemaVersions: from, toSchemaVersion: String(to) } } as const)
-  await page.setReleaseLine('desk', { logId: lineGenesis.logId, domain: RELEASE_DOMAIN, topic: 'releases' })
+  await page.setSource('desk', { logId: lineGenesis.logId, domain: RELEASE_DOMAIN, topics: ['releases'] })
   await page.bindTopic({ domain: 'app', topic: 'notes', module: await store(page, notes(1)), config: { kept: true }, initialState: null, follows: { source: 'desk', path, seq: 0, stateSchemaVersion: '1' } })
   const write = async (app: LogApplicationSession, text: string, form?: number) => {
     const op = await app.submit({ updates: [{ topic: 'notes', command: 'add', input: { text, ...(form === undefined ? {} : { form }) } }] })

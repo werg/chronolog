@@ -664,7 +664,7 @@ export interface BindTopicParams {
   /** The 'interpreter' registry name it runs under; default `DEFAULT_INTERPRETER`. */
   readonly interpreter?: string
   /**
-   * The release line it follows (docs/SHOWN.md §9), and which release this is. Left out of a rebind, it stays the same with the same module, and
+   * The release line it follows (docs/SHOWN.md §3), and which release this is. Left out of a rebind, it stays the same with the same module, and
    * with another one the binding follows none any more.
    */
   readonly follows?: Omit<FollowedLine, 'withdrawn'> | null
@@ -693,7 +693,7 @@ export interface SubmitAuthorityOptions {
   /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
   readonly authorTimeMs?: number
   readonly epochKeys?: readonly StartingEpochKey[]
-  /** What it shows of a log this one goes by (docs/SHOWN.md §4). */
+  /** What it shows of a log this one goes by (docs/SHOWN.md §1). */
   readonly shown?: ShownWithKeys
   /** The change made here that this one says again, since it came too late (`LogSession.lateChanges`). */
   readonly insteadOf?: string
@@ -3112,7 +3112,7 @@ export class LogSession {
   #rightsSince: number | null = null
   /**
    * Where other logs go by this one (`AuthorityRegisters.askedMs`): sign the state of the authority as it is final now, if somebody's rights have changed
-   * since enough of the log's signers signed one, or a day has passed (docs/SHOWN.md §8). Changes in short order get one vote. Of several who would
+   * since enough of the log's signers signed one, or a day has passed (docs/SHOWN.md §1). Changes in short order get one vote. Of several who would
    * do, the others wait `waitMs` longer for the first. Returns for how long it still waits, or null.
    */
   async signRights(waitMs = 0): Promise<number | null> {

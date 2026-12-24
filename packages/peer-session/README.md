@@ -157,6 +157,12 @@ each returned operation for materialization and finality. A selection limits
 the commands submitted. Publication can copy other public overlay nodes
 into the parent device's CAS too.
 
+### People and rows from another log
+
+A page can take in whoever may write in a team's log, its programs can go by rows of another log, and its bindings can follow a release line. All three
+begin with `app.setSource(name, …)`. [Going by another log](../../docs/SHOWN.md) has an example of each;
+`examples/people-from-home.mjs` and `examples/row-from-another-log.mjs` are in this package.
+
 ### Refused writes
 
 A write accepted in this device's fold can be refused later. For example, another

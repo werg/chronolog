@@ -24,11 +24,11 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `LogService({ casStore, sweepContent })`, `createObjectLogStore`, `sweepUnretainedRoots`, `retainRoot` | One `store`. Content goes with the last entry that names it |
 | `signAnchorStatement`, `signCheckpointClaim`, `publishCheckpointClaim` | `LogSession.giveVote`, `signCheckpoint`, `publishCheckpoint`: a checkpoint is a vote for a root |
 | `reconcileWithHost` | Nothing to call: a sync does it. `status.hostRestored` and `status.onlyHere` tell |
-| Page observations: `app.observations`, `app.outbox`, exports, consents, `share`, `follow`, `verifyPageObservation` and the page proofs | `app.show(domain, rows)`, and what it gives as `shown` in the other log's write. The program there finds it in `tx.shown` |
+| Page observations: `app.observations`, `app.outbox`, exports, consents, `share`, `follow`, `verifyPageObservation` and the page proofs | `app.show(domain, rows)`, and what it gives as `shown` in the other log's write. The program there finds it in `tx.shown`. That log names the first one once, with `setSource(name, { logId, domain, topics }, { for: domain })` (docs/SHOWN.md §2) |
 | Exported views: `publishExportedView`, `readExportedView`, `importExportedView`, `proveExportedViewLookup`, `proveExportedViewRange`, `ExportedViewCut` | The same. What was made for a view is a topic, and its rows are shown |
-| Roles from another log's list: `publishDelegationView`, `importView`, `setDelegation`, `followDelegation`, `delegations`, `updateViewSigners`, `views` of a removal | `setSource(name, { logId })`, grants to `from:<name>/<audience>`, `sources()`, and a join with `seatOf` (docs/SHOWN.md §8). Nobody publishes a list |
+| Roles from another log's list: `publishDelegationView`, `importView`, `setDelegation`, `followDelegation`, `delegations`, `updateViewSigners`, `views` of a removal | `setSource(name, { logId })`, grants to `from:<name>/<audience>`, `sources()`, and a join with `seatOf` (docs/SHOWN.md §1). Nobody publishes a list |
 | Whoever was on another log's list had only what the list gave them on a page | They also have what everybody signed in has there (`@signed-in`). A page that gives everybody more than a list gave: name the account itself, or give everybody less |
-| `ChannelFollowerPool`, `connectTrack`, the relations `track` and `track_activate`, `createLog({ track })`, `peers.gossipCuts`, `chronolog/private-track` | `setReleaseLine`, and `follows` where a topic is bound: whoever may write puts in what is out, with `hearFrom(releases)`, and `followedReleases()` says how it stands. The steps are below the table |
+| `ChannelFollowerPool`, `connectTrack`, the relations `track` and `track_activate`, `createLog({ track })`, `peers.gossipCuts`, `chronolog/private-track` | `setSource(name, { logId, domain, topics })`, and `follows` where a topic is bound: whoever may write puts in what is out, with `hearFrom(releases)`, and `followedReleases()` says how it stands. The steps are below the table |
 | `DERIVATION_EXEC_FAILED:…` and `DERIVATION_OUTPUT_…` of a derivation in JavaScript | `DerivationRefusedError`, as for WASI: `rejected` says why |
 | `ReleaseChannelClient.publishStreamCutQuorum`; the command `rotate` of `chronolog/release-channel` | `show` on the release log; the same `configure` by as many maintainers as a release takes |
 | `certifyDomain`, `createFinalityCertificate`, `verifyFinalityCertificate`, `encodeWholeEntry`, `LogSession.openedVotes` | `app.show(domain, rows)`: the root that a row stands under says up to when everything in it is final. Or a device of its own, which starts with the genesis and takes entries, votes and certificates from anybody |
@@ -90,7 +90,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 
 #### Programs from a release line, step by step
 
-Nothing puts in a release by itself unless a binding says so. Then whoever may write does it, with no administrator there. [docs/SHOWN.md](docs/SHOWN.md) §9 has the rules.
+Nothing puts in a release by itself unless a binding says so. Then whoever may write does it, with no administrator there. [docs/SHOWN.md](docs/SHOWN.md) §3 has the rules.
 
 **Whoever publishes** (a build server, a tool of a maintainer):
 
@@ -102,10 +102,10 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 **A page that follows a line** (an administrator, once):
 
-1. Name the line: `await page.setReleaseLine('desk', { logId, domain: 'release', topic: 'releases' })`.
+1. Name the line: `await page.setSource('desk', { logId, domain: 'release', topics: ['releases'] })`.
 2. Bind the topic to the module of the release that is out, with `follows: { source: 'desk', path: ['topic', 'releases', 'streams', stream, key], seq, stateSchemaVersion }`,
    where `seq` and `stateSchemaVersion` are those of that release.
-3. To leave it alone from now on: bind without `follows`, or `setReleaseLine('desk', null)`. A page that never said `follows` never changes.
+3. To leave it alone from now on: bind without `follows`, or `setSource('desk', null)`. A page that never said `follows` never changes.
 
 **An app that opens such a page:**
 
@@ -194,7 +194,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   - *A log keeps the keys behind its ids* once it has seen something signed by them. `session.wantKeys(ids)` asks the service (`keys`) and all links for those it lacks. A relay that lacks a sender's key answers `SIGNAL_AUTHOR_UNKNOWN`, and the sender repeats that signal with its key.
   - *Gone:* `signalKeyId`, `signalRecipientDigest`, `signerId`, `principalIdOfKeyHex`, `keyFingerprint`, `accountBanSubject`, and `authorId` from `@chronolog/kernel` (`@chronolog/canonical` has it).
 
-- **A page can go by who somebody is in another log** (docs/SHOWN.md §8). The owner names the log once (`source`), grants something to `from:home/writer`, and whoever is in that audience shows their seat and is in, with nobody else there (`LogEntrance.join({ seatOf, source, audiences })`). What the other log takes away ends here as soon as anybody shows its newer root: the service does it by itself where it holds both logs (`LogService.tell`), and a device that has both open (`app.hearFrom(home)`). The page never sees the other log's list of people.
+- **A page can go by who somebody is in another log** (docs/SHOWN.md §1). The owner names the log once (`source`), grants something to `from:home/writer`, and whoever is in that audience shows their seat and is in, with nobody else there (`LogEntrance.join({ seatOf, source, audiences })`). What the other log takes away ends here as soon as anybody shows its newer root: the service does it by itself where it holds both logs (`LogService.tell`), and a device that has both open (`app.hearFrom(home)`). The page never sees the other log's list of people.
   - The service judges whether somebody may write by the date of the entry, also where their right has ended since. It took the present time, so that what somebody wrote offline before the end of a grant with `until` was refused.
   - `remove_person` also takes a seat (`seat: [source, number]`), for somebody the page knows by nothing else.
   - A seat says of each device whether it was confirmed or is there on a sign-in's word alone. `checkNamedRight` gives that as `confirmed`, and a page that goes by the log takes it over.
@@ -225,7 +225,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   - A write that links more than 256 nodes its device doesn't have, such as a package from the image, needs no question to the service and is no longer refused.
 - **A device votes on a private domain without having its key.** A quorum that needed such a voter stood still until the key came. Now the service and linked devices give it the sealed copies, and it lists them by what anybody sees: the signature, the date, and whether the author may write there. A copy that turns out to be no entry holds nobody up. When the key comes, the device checks what it listed and goes on with its own votes.
 - **An entry whose content is missing holds up nobody.** A device votes for no entry, and puts none into a batch, while content that it declares is missing: a `bind` with its program too. It asks for it and goes on with the others. Where the policy reckons with nobody lying, it is enough that the content lies in one of the log's places, such as its service, so no device loads a program's image to vote (docs/FINALITY.md, "Votes").
-- **One log goes by another in one way.** Breaking. There were five: page observations, exported views, roles from a list, release tracks with their followers, and certificates of what is final, each with a form, signers and checks of its own. Now a log shows rows of its own state under the root its signers signed, and that is all (docs/SHOWN.md). `app.show(domain, rows)` gives them.
+- **One log goes by another in one way.** Breaking. There were five: page observations, exported views, roles from a list, release tracks with their followers, and certificates of what is final, each with a form, signers and checks of its own. Now a log shows rows of its own state under the root its signers signed, and that is all (docs/SHOWN.md). `app.show(domain, rows)` gives them. The reading log names the other one with `app.setSource(name, …)`, for people, for rows and for a release line alike. The page has a whole example of each.
   - *What it takes to believe it:* the word of the other log's signers, whom its id names. An observation was checked by running the other log's program over its entries, which showed all of them and took time for each. Now only the row is shown, also from a private domain, and it takes the check of one path and a few signatures.
   - *What a log let others see* was said by a consent in its state. Now whoever may read a row may show it, as they could already tell it.
 - **A page draws from a picture before its log is open.** Breaking. `createLiveView` takes `pictures: openPictures({ profileId, logId, account })` in place of `persistKey`, `profileId` and `storage`. A picture holds answers to the page's first queries, all from one state, and the page's own `derive` runs on it; before, the device stored what `derive` had made. If one answer is missing nothing is drawn early. `LogReadView.topicSource(topic)` says which domain, state, program and last write a topic's answers rest on, and replaces `topicStateRoot`. See [Pictures](docs/ARCHITECTURE.md#pictures).

@@ -742,7 +742,7 @@ export type AuthorityAssertion =
   | { readonly relation: 'audience'; readonly name: string; readonly question: AudienceQuestion | null }
   /**
    * Go by another log under this name, or no longer (needs `govern`): whoever is in one of its audiences is in the group `from:<name>/<audience>` here
-   * (docs/SHOWN.md §4). A name that is pointed at another log starts with nobody in it.
+   * (docs/SHOWN.md §1). A name that is pointed at another log starts with nobody in it.
    */
   | SourceAssertion
   /** Somebody shows that they are in an audience of a source. An unknown device comes in by its own; for one that is here, any reader or the host may show it. */
@@ -4612,7 +4612,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           }
           const made = check?.source({ name: a.name, ...a.rule })
           if (made === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
-          if (made === null) return reject('AUTHORITY_MALFORMED', 'this is no rule for a source')
+          if (made === null || made.record === null) return reject('AUTHORITY_MALFORMED', 'this is no rule for a source')
           const old = next.sources.get(a.name), same = old !== undefined && logOf(old.record) === logOf(made.record)
           if (!same) {
             // Whoever the other log has in its audiences gets what is granted to them here already
@@ -4849,7 +4849,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   }
   /** Whoever came in or went by what this entry shows: another log decided it. */
   const bySource = new Set<string>()
-  /** Who is in through other logs, after what this entry shows of them (docs/SHOWN.md §4). */
+  /** Who is in through other logs, after what this entry shows of them (docs/SHOWN.md §1). */
   const settleSources = ({ sources, rows, ended }: TakenSources): AuthorityRejected | null => {
     // Whoever reads the page tells it what is new there, and so does its host; everybody shows their own seat
     if (!(isJoined(regs, author) && canOn(before, me, 'read', PAGE, at)) && !regs.signers.by.includes(author) && issuerKey(genesis, author) === undefined && !shows.some(s => s.deviceHex === author)) {

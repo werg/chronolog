@@ -113,7 +113,7 @@ import { encodeLogWire, decodeLogWire } from './log-wire.js'
 /** What `LogApplicationSession.openSealed` found. */
 export type OpenedCell = { readonly ok: true; readonly value: JsonValue } | { readonly ok: false; readonly reason: 'no-key' | 'damaged' }
 
-/** A binding that follows a release line of another log, as this device knows it (docs/SHOWN.md §9). */
+/** A binding that follows a release line of another log, as this device knows it (docs/SHOWN.md §3). */
 export interface FollowedRelease {
   readonly topics: readonly string[]
   readonly domain: string
@@ -125,13 +125,21 @@ export interface FollowedRelease {
   /** A release that is out and needs what only an administrator gives, as far as this device has both logs open. */
   readonly waits: { readonly seq: number; readonly needs: readonly string[] } | null
 }
+/** What this log says of another one it goes by (`setSource`). */
+export interface LogSourceRule extends Partial<Pick<SourceRule, 'age' | 'old' | 'need' | 'who' | 'stronger' | 'from'>> {
+  readonly logId: string
+  /** The domain there whose state counts. Left out: its people. */
+  readonly domain?: string
+  /** The topics of that domain that count. Left out: all of them. */
+  readonly topics?: readonly string[]
+}
 /** A log this one goes by for people's rights. */
 export interface LogSource {
   readonly name: string
   readonly logId: string
   /** As of when this log knows who has what there: a list of people says it, so that everybody sees if news has stopped coming. Null: nothing was shown yet. */
   readonly heardMs: number | null
-  /** How long that lasts, in ms (docs/SHOWN.md §8). Null: until there is news. */
+  /** How long that lasts, in ms (docs/SHOWN.md §1). Null: until there is news. */
   readonly age: number | null
   /** Why it counts for nothing any more. */
   readonly ended: SourceRecord['ended']
@@ -155,7 +163,7 @@ export interface LogMember {
   readonly attested?: true
   /** The keyring it came in through, and when its person came back with it (`ReturnRegister`). */
   readonly returned?: ReturnRegister
-  /** The seats in other logs by which it is here (docs/SHOWN.md §8). */
+  /** The seats in other logs by which it is here (docs/SHOWN.md §1). */
   readonly seats?: readonly SeatOfPerson[]
   readonly capabilities: readonly string[]
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
@@ -3787,7 +3795,7 @@ export class LogApplicationSession {
     await this.#authority([{ relation: 'approval_scope', scope }, ...await Promise.all(ageless.map(async ({ name }) => this.#sourceWith(name, { age: STRICT_AGE_MS })))])
   }
 
-  /** The logs this one goes by for people's rights (docs/SHOWN.md §8), by name. */
+  /** The logs this one goes by for people's rights (docs/SHOWN.md §1), by name. */
   sources(): readonly LogSource[] {
     return [...this.session.authority?.latest().registers.sources ?? []].flatMap(([name, { record }]) => {
       const { rule, ended } = record as SourceRecord
@@ -3796,27 +3804,28 @@ export class LogApplicationSession {
   }
 
   /**
-   * Go by another log under this name: whoever is in its audience `writer` is in the group `from:<name>/writer` here. Null: no longer, and whoever came
-   * in by it is out. Where every device is approved its word ages in 14 days, unless `age` says otherwise.
+   * Go by another log, and call it `name` here (docs/SHOWN.md). Without `domain` by its people: whoever is in its audience `writer` is in the group
+   * `from:<name>/writer`. With one, by what stands in those of its `topics`, or in all: bindings can follow the releases there (`BindTopicParams.follows`).
+   * `for` names a domain of this log whose programs get rows of it, which then keeps the source itself. Null: no longer, and whoever came in by it is out.
+   * Where every device is approved, its word on people ages in 14 days, unless `age` says otherwise.
    */
-  async setSource(name: string, source: { readonly logId: string } & Partial<Pick<SourceRule, 'age' | 'need' | 'who' | 'stronger' | 'from'>> | null): Promise<void> {
-    if (source === null) { await this.#authority([{ relation: 'source', name, rule: null }]); return }
-    const { logId, ...rule } = source, { sourceValue } = await import('@chronolog/state-tree/shown')
-    const { name: _, ...said } = sourceValue(name, {
-      of: [logId, AUTHORITY_DOMAIN], at: [['seats'], ['audience']], need: null, who: null, sample: null, old: null, age: this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
-    })
-    await this.#authority([{ relation: 'source', name, rule: said }])
-  }
-
-  /**
-   * Know the state of a topic of another log under this name, so that bindings here can follow the releases that stand in it (`BindTopicParams.follows`):
-   * the word of that log's signers counts. Null: no longer, and what follows it stays as it is.
-   */
-  async setReleaseLine(name: string, line: { readonly logId: string; readonly domain: string; readonly topic: string } & Partial<Pick<SourceRule, 'need' | 'who' | 'stronger' | 'from'>> | null): Promise<void> {
-    if (line === null) { await this.#authority([{ relation: 'source', name, rule: null }]); return }
-    const { logId, domain, topic, ...rule } = line, { sourceValue } = await import('@chronolog/state-tree/shown')
-    const { name: _, ...said } = sourceValue(name, { of: [logId, domain], at: [['topic', topic]], need: null, who: null, sample: null, old: null, age: null, stronger: 'follow', from: null, ...rule })
-    await this.#authority([{ relation: 'source', name, rule: said }])
+  async setSource(name: string, source: LogSourceRule | null, { for: reader = AUTHORITY_DOMAIN }: { readonly for?: string } = {}): Promise<void> {
+    let said: Readonly<Record<string, unknown>> | null = null
+    if (source !== null) {
+      const { logId, domain = AUTHORITY_DOMAIN, topics, ...rule } = source, people = domain === AUTHORITY_DOMAIN
+      said = (await import('@chronolog/state-tree/shown')).sourceValue(name, {
+        of: [logId, domain], at: people ? [['seats'], ['audience']] : topics?.map(topic => ['topic', topic]) ?? [['topic']],
+        need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
+      })
+    }
+    if (reader !== AUTHORITY_DOMAIN) {
+      const { provisionalOutcome: is } = await this.session.authorSource(reader, { rule: said ?? { name } })
+      if (is?.status === 'rejected') throw Object.assign(new Error(is.reason), { code: is.reason })
+      this.#emitStatus()
+      return
+    }
+    const { name: _, ...rule } = said ?? { name }
+    await this.#authority([{ relation: 'source', name, rule: said === null ? null : rule }])
   }
 
   /** The bindings that follow a release line, and how it stands with each. */
@@ -3859,9 +3868,16 @@ export class LogApplicationSession {
 
   /**
    * Rows of this log for another one (docs/SHOWN.md), under the newest state that enough of its signers signed: this device's own where it signs states, or
-   * the last one published. They go into a write there as `shown`. Null while nothing signed can be shown.
+   * the last one published. They go into a write there as `shown`. Null while nothing signed can be shown, or a row that is to be taken doesn't stand there yet:
+   * a write counts for others once it is final.
    */
   async show(domain: string, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
+    try { return await this.#showNewest(domain, rows, options) } catch (error) {
+      if ((error as { code?: unknown }).code === 'SHOW_ROW_MISSING') return null
+      throw error
+    }
+  }
+  async #showNewest(domain: string, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
     const { session } = this, { host } = session
     const shown = async (checkpoint: BootCheckpoint, hints: SignedState) => {
       try { await session.signedRoot(checkpoint, checkpoint.steps) } catch (error) { throwHostFault(error); return null }
@@ -6331,7 +6347,7 @@ export class LogApplicationSession {
 
   /**
    * Go by `there` from now on while both are open here: this log goes by its authority (`source`), and hears from this device who
-   * lost a right there, and that this device's person has one (docs/SHOWN.md §4). A service that holds both logs does the same
+   * lost a right there, and that this device's person has one (docs/SHOWN.md §1). A service that holds both logs does the same
    * without anybody; so this waits a little, and says only what nobody has said. Where bindings here follow a release line in it, this
    * device puts in what is out there, if it may write (§9). Returns how to stop.
    */

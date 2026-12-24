@@ -66,7 +66,7 @@ describe.each([[false, false], [true, false], [false, true]])('a page goes by an
     // As a source, by its name
     const home = await shows(shop, [PRICE], 'shop')
     expect(await outcome('early', home)).toBe('shown:source')
-    await here.app.session.authorSource('app', { rule: sourceValue('shop', rule(shop.log)) })
+    await here.app.setSource('shop', { logId: shop.log, domain: 'app', topics: ['prices'], old: 60_000 }, { for: 'app' })
     expect(await outcome('b', home)).toBe('accepted')
     // The domain holds the root now
     expect(await outcome('c', { rows: home.rows.map(r => ({ ...r, word: null })), keys: [] })).toBe('accepted')
@@ -142,6 +142,30 @@ it('a page shows its poll to another one by one call, whoever is there: who sign
   expect(board['roles']![0]).toMatchObject({ of: [poll.log, 'authority'], rows: [{ path: ['audience'], found: 'map' }] })
 }, 60_000)
 
+it('a source that a domain keeps for its programs counts until it is taken back, and again once it is said anew', async () => {
+  const shop = await page('prices', false), here = await page('payments', false)
+  await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
+  await shop.final(1)
+  const shown = await shows(shop, [PRICE], 'shop'), is = { logId: shop.log, domain: 'app' }
+  const pays = async (key: string) => { const { outcome, rejectionCode } = await (await here.app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key } }], shown })).materialized(); return rejectionCode ?? outcome }
+  await here.app.setSource('shop', is, { for: 'app' })
+  expect(await pays('a')).toBe('accepted')
+  await here.app.setSource('shop', { ...is, topics: ['stock'] }, { for: 'app' })
+  expect(await pays('b')).toBe('shown:path')
+  await here.app.setSource('shop', null, { for: 'app' })
+  expect(await pays('c')).toBe('shown:source')
+  await here.app.setSource('shop', is, { for: 'app' })
+  expect(await pays('d')).toBe('accepted')
+  // Every device comes to it, and the state with a source taken back is signed and shown like any other
+  await here.app.setSource('shop', null, { for: 'app' })
+  await here.final(9)
+  const root = await here.app.show('app', [{ path: ['topic', 'source/shop'], taker: null }])
+  expect(root).not.toBeNull()
+  const other = await here.device(createLogIdentity())
+  await expect.poll(async () => { await other.sync(); return Object.keys((await other.query<Record<string, unknown>>('payments', null)) ?? {}).sort().join() }, { timeout: 20_000 }).toBe('a,d')
+  await expect(other.setSource('shop', is, { for: 'app' })).rejects.toThrow(/UNAUTHORIZED/u)
+}, 60_000)
+
 it('the rule of a source is said by whoever may bind, and its record stands in the state', async () => {
   const shop = await page('prices', false), here = await page('payments', false)
   await shop.app.write('prices', 'set', { key: 'tea', value: 1 })
@@ -161,6 +185,10 @@ it.each([false, true])('a row that is taken shows until when it can be, and noth
   await shop.final(2)
   const take = (key: string): ShownRow => ({ path: ['topic', 'prices', key], taker: ['topic', 'payments'] })
   const { rows, keys } = await shows(shop, [take('one'), take('two')])
+  // One that isn't there yet can't be taken, so there is nothing to show. That it isn't there can be shown to look at
+  const absent = shop.app.show('app', [take('three')], { neighbours: true })
+  expect(await absent).toBeNull()
+  expect(await shop.app.show('app', [{ ...take('three'), taker: null }], { neighbours: true })).not.toBeNull()
   const { given, takes } = checkShown(encodeKernelCbor([shownPart(0, rows[0]!), keys]), null)
   expect([given.rows.map(r => r.found === false), takes.map(t => t.ends)]).toEqual([[false, false], [5, null]])
   if (sealed) await expect(shows(shop, [take('one'), take('three')])).rejects.toThrow('STATE_TREE_NEIGHBOUR')
