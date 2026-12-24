@@ -464,14 +464,16 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     await aliceSession.syncWithHost()
     const late = await bobSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after-rotation' }, authorTimeMs: 11_500 })
 
-    // Alice, who folded the rotation, refuses the epoch-1 envelope written after it and takes the one written before
+    // Alice, who folded the rotation, takes the epoch-1 envelope written before it. The one written after counts for
+    // nothing unless the votes say otherwise: it waits, and the link stays
     const idOf = (entry: Uint8Array) => { const e = decodeAnyEntry(entry); return bytesToHex(entryId(e.head, 'root' in e ? e.root : entryRoot(e.seed, e.parts))) }
     const epochOf = (entry: Uint8Array) => { const e = decodeAnyEntry(entry); return 'sealing' in e ? e.sealing.epoch : null }
     const copiesOf = async (ids: readonly string[]) => (await given(bobSession, 'team', bobSession.peerItems('team').map(i => i.id))).filter(e => ids.includes(idOf(e.entry)))
     const stale = await copiesOf([early.factId, late.factId])
     expect(stale.map(e => epochOf(e.entry))).toEqual([1, 1])
     const refused = await give(aliceSession, 'team', stale)
-    expect(refused.rejected).toBe(1)
+    expect(refused.rejected).toBe(0)
+    expect(aliceSession.getEngine('team').getTopicState('notes')).toHaveLength(1)
     expect(refused.accepted).toEqual(stale.filter(e => idOf(e.entry) === early.factId).map(e => e.copy))
 
     // Once Bob holds the new key, his unsettled write goes out to peers sealed again under epoch 2

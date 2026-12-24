@@ -36,7 +36,8 @@
  * A paused session (`setPaused`, `app.network.pause()`) sends nothing to links or the relay: its
  * frames reach its sibling sessions alone. Resuming announces its presence again.
  */
-import { bytesToHex, hexToBytes, principalOf, sha256Sync, type KeyHex, type PrincipalId } from '@chronolog/canonical'
+import type { KeyOf } from './log-keys.js'
+import { bytesToHex, hexToBytes, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
@@ -44,7 +45,7 @@ import {
   LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalAuthorUnknownError, atReceiverClock, signalClockOffset, LogSignalFrameError, checkLogSignalFrame, decodeLinkSignalFrame, decodeLogSignalFrame, encodeLinkSignalFrame,
   isLinkSignalFrame, signLogSignalFrame,
   MAX_PRESENCE_CHAIN_STEPS, checkPresenceChain, createPresenceChain, decodePresenceTick, encodePresenceTick, isPresenceTick,
-  type DecodedLogSignalFrame, type SignalKeyResolver, type PresenceChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
+  type DecodedLogSignalFrame, type PresenceChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
 } from './log-signal-frame.js'
 
 /** The record of the domain the genesis names for signals: who may listen, and which group they are sealed for. */
@@ -174,26 +175,20 @@ export interface LogSignalsHost {
   readonly logId: string
   /** This device, by its key's id, and the key itself. */
   readonly id: PrincipalId
-  readonly publicKeyHex: KeyHex
   readonly signingSeed: Uint8Array
   readonly lifetime: AbortSignal
   now(): number
   /** Whether `author` may send signals on this log (a reader, or a guest where guests write). */
   mayUseSignals(author: PrincipalId): boolean
-  /** The key of an id, where this device has it (`LogKeys.get`). */
-  resolveKey: SignalKeyResolver
+  readonly keyOf: KeyOf
   /** A frame waits for the key of `id`: get it from whoever has it, then call `authorityChanged`. */
   missesKey(id: PrincipalId): void
-  /** A frame that holds brought the whole key of its author. */
-  heardKey(id: PrincipalId, key: Uint8Array): void
-  /** Whether the log's authority lists this device: then the others can find its key by its id. */
-  isListed(): boolean
   /** Whether `device` reads the log (the mesh links readers). */
   isReader(device: PrincipalId): boolean
   seal(topic: string, text: string): Promise<LogSignalBody>
   open(topic: string, body: LogSignalBody): Promise<string | null>
-  /** Hand a frame to the service relay (`to`: one recipient's key id; null for every reader). */
-  relay(topic: string, frame: Uint8Array, to: PrincipalId | null): Promise<void>
+  /** Hand a frame to the service relay (`to`: one recipient's key id; null for every reader; `withKey`: this device's key beside it). */
+  relay(topic: string, frame: Uint8Array, to: PrincipalId | null, withKey: boolean): Promise<void>
   /** The relay loop must run (someone listens). */
   wakeRelay(): void
   /** Optional actively focused data topics (`session.interests.joined()`), merged into presence for peer group discovery. */
@@ -269,8 +264,6 @@ export class LogSignals {
   readonly #host: LogSignalsHost
   readonly #session = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
   readonly #self: PrincipalId
-  /** The relay lacks this device's key: a frame signed now carries it. */
-  #relayLacksKey = false
   #seq = 0
   /** The replay cache, by session (`#remember`). */
   readonly #seen = new Map<string, SeenSession>()
@@ -503,8 +496,7 @@ export class LogSignals {
 
   #sign(fields: LogSignalFrameFields): LogSignalFrame {
     this.#diag.signed += 1
-    // Whoever the authority lists is named by the key's id: the others have the key, or ask for it
-    return signLogSignalFrame(this.#host.signingSeed, fields, this.#relayLacksKey || !this.#host.isListed() ? this.#host.publicKeyHex : undefined)
+    return signLogSignalFrame(this.#host.signingSeed, fields)
   }
 
   /**
@@ -655,11 +647,10 @@ export class LogSignals {
 
   async #relay(frame: LogSignalFrame, to: PrincipalId | null): Promise<void> {
     this.#diag.relayed += 1
-    try { await this.#host.relay(frame.topic, frame.bytes, to) } catch (error) {
-      // Once with the key, which the relay remembers then: it has nothing by this device yet
-      if (this.#relayLacksKey || frame.author !== this.#self || !String((error as Error)?.message).includes('SIGNAL_AUTHOR_UNKNOWN')) throw error
-      this.#relayLacksKey = true
-      try { await this.#host.relay(frame.topic, this.#sign(frame).bytes, to) } finally { this.#relayLacksKey = false }
+    try { await this.#host.relay(frame.topic, frame.bytes, to, false) } catch (error) {
+      // It has nothing by this device yet. With the key beside the frame it can check it, and has the key from then on
+      if (frame.author !== this.#self || !String((error as Error)?.message).includes('SIGNAL_AUTHOR_UNKNOWN')) throw error
+      await this.#host.relay(frame.topic, frame.bytes, to, true)
     }
   }
 
@@ -805,12 +796,13 @@ export class LogSignals {
     if (isPresenceTick(bytes)) return this.#receiveTick(bytes, source)
     let decoded: DecodedLogSignalFrame
     try {
-      decoded = decodeLogSignalFrame(bytes, this.#host.logId, this.#resolve)
+      decoded = decodeLogSignalFrame(bytes, this.#host.logId, this.#host.keyOf)
     } catch (error) {
       if (error instanceof LogSignalAuthorUnknownError && error.expiresAtMs > this.#host.now() - LOG_SIGNAL_MAX_CLOCK_OFFSET_MS) {
         // An author whose key isn't here yet: held until it came, never trusted
         this.#diag.dropped.unknownAuthor += 1
-        this.#host.missesKey(error.keyId)
+        // Of nobody else: a link could make this device ask for any number of them
+        if (this.#host.mayUseSignals(error.keyId)) this.#host.missesKey(error.keyId)
         if (this.#unresolved.length >= MAX_PARKED_FRAMES) this.#unresolved.shift()
         this.#unresolved.push({ bytes, source, expiresAtMs: error.expiresAtMs })
       } else this.#diag.dropped.invalid += 1
@@ -827,7 +819,6 @@ export class LogSignals {
     let frame: LogSignalFrame
     try {
       frame = checkLogSignalFrame(decoded)
-      if (!decoded.byKeyId) this.#host.heardKey(frame.author, decoded.authorKey)
     } catch {
       this.#diag.dropped.forged += 1
       return false
@@ -878,7 +869,6 @@ export class LogSignals {
   readonly #parked: { readonly frame: LogSignalFrame; readonly source: FrameSource }[] = []
   /** Frames whose author's key wasn't here, as they came (their signature unchecked). */
   readonly #unresolved: { readonly bytes: Uint8Array; readonly source: FrameSource; readonly expiresAtMs: number }[] = []
-  readonly #resolve: SignalKeyResolver = keyId => this.#host.resolveKey(keyId)
 
   /** The log's authority changed, or keys came: frames held for an unknown sender are looked at again. */
   authorityChanged(): void {

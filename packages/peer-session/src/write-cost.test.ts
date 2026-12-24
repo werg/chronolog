@@ -1,10 +1,12 @@
 /** What a write costs on the wire: up once, and nothing of it comes back but that the service has it. */
+import { bytesToHex } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
 import { admitAs } from './datalog-authority.js'
 import { said } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { createLog, createLogIdentity, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import type { WholeKey } from './log-keys.js'
 import { decodeLogValue, encodeLogValue } from './log-wire.js'
 
 const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5)
@@ -47,7 +49,7 @@ it.each(['open', 'team'])('a write goes up once and the writer gets a receipt, a
   await writer.session.syncWithHost()
   const size = writer.session.heldEntries(domain)![0]!.entry.length, sent = writer.calls.filter(c => c.method === 'submitEntries' && (c.asked as [string, { domain: string }])[1].domain === domain), pulled = writer.calls.filter(c => c.method === 'pullAfter')
   expect(size).toBeGreaterThan(5_000)
-  // Up: the entry's bytes, its author's key, and little else
+  // Up: the entry's bytes, its author's key since it is their first, and little else (`keys-beside.test.ts`)
   expect(sent).toHaveLength(1)
   expect(sent[0]!.up).toBeLessThan(size + 1_952 + 300)
   expect(sent[0]!.down).toBeLessThan(250)
@@ -66,7 +68,16 @@ it.each(['open', 'team'])('a write goes up once and the writer gets a receipt, a
   const got = second.calls.filter(c => c.method === 'pullAfter')
   expect(got.reduce((n, c) => n + c.down, 0)).toBeGreaterThan(size)
   expect(got.reduce((n, c) => n + withoutSigners(c), 0)).toBeLessThan(size + 1_800)
+  // Their first entry brings their key along, and no later one does
+  const theirKey = () => second.calls.filter(c => c.method === 'pullAfter').flatMap(c => (c.answer as { result: { keys: WholeKey[] } }).result.keys).filter(([, key]) => bytesToHex(key) === p.owner.publicKeyHex)
+  expect(theirKey()).toHaveLength(1)
   expect(second.session.knownFact(domain, factId)).toEqual(writer.session.knownFact(domain, factId))
+  p.clock.t += 10
+  await writer.session.authorCommand({ domain, topic: domain === 'open' ? 'a' : 'b', command: 'add', input: 1 })
+  await writer.session.syncWithHost()
+  second.calls.length = 0
+  await second.session.syncWithHost()
+  expect([second.session.heldEntries(domain)!.length, theirKey()]).toEqual([2, []])
 })
 
 it('a change of the authority comes back with the answer, without its bytes, and counts for its writer at once', async () => {

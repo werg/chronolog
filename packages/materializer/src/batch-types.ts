@@ -32,7 +32,7 @@ export interface BatchPlace {
   /** The log's id (32 bytes). */
   readonly log: Uint8Array
   readonly domain: string
-  /** The public key that made the log. */
+  /** The id of the key that made the log (32 bytes): `BatchFact.author` of what it writes. */
   readonly creator: Uint8Array
 }
 

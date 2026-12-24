@@ -90,7 +90,7 @@ verification policy independently determines which results the device accepts.
 
 A read view is the device's current fold. Ordinary views render it at once.
 `view.evidenceForDomain(domain)` says what a domain's state rests on as of the read: how many
-of its facts are final through the anchor cut, how many show provisionally on top and how many
+of its facts are final through the final cut, how many show provisionally on top and how many
 were refused (`ordering`), whether this device folded them all or started from a trusted
 checkpoint (`computation`), and how much of the history it holds (`availability`). It reports
 the decisions `op.finalized()`, `LogSession.whenFinal`, `queryFinal` and `factStatus` make; use
@@ -99,7 +99,7 @@ those for decisions that require finality.
 A page that needs only live views imports them from `@chronolog/peer-session/live-view`, a tenth of
 `./browser`. `createLiveView(session, derive, { pictures: openPictures({ profileId, logId, account }) })` draws
 from the device's last state while the first read is pending, with `stale: true`. A write made from
-it takes `snapshot.picture.assumes` along. A change of evidence
+it takes `snapshot.picture.expects` along. A change of evidence
 (`revision.evidence`: a fact turned final or refused, a cut moved) triggers a fresh render even
 at an unchanged state root. Snapshots preserve bigints
 and byte arrays. Use `createViewStore` for local drafts. Browser storage persistence

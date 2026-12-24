@@ -17,7 +17,7 @@ const withSeed = (genesis: Omit<DomainLogGenesis, 'logId'>, seed: number): Domai
   return { ...body, logId: genesisLogId(body) }
 }
 const made = (seed: number, options: Partial<CreateDomainLogOptions>) =>
-  withSeed(buildLogGenesis({ creator: ada, creatorAccountId: 'ada', createdAtMs: 1_766_500_000_000, ...options }, { issuerPublicKeyHex: host.publicKeyHex, voterKeyHex: host.publicKeyHex }).genesis, seed)
+  withSeed(buildLogGenesis({ creator: ada, creatorAccountId: 'ada', createdAtMs: 1_766_500_000_000, ...options }, { issuerPublicKeyHex: host.publicKeyHex, voterId: host.id }).genesis, seed)
 
 const ordinary = made(0x61, {
   domains: [{ domain: 'notes', topics: ['notes', 'tags'], isDefaultDomain: true }, { domain: 'diary', topics: ['days'], privacy: { content: { group: hex(fill(0x20)) } } }],
@@ -62,7 +62,7 @@ const refused = [
 ]
 // These have an id, and no log can have them: every value has one form
 const noLog = [
-  { name: 'a key as text', bytes: bytes(changed('creator', ordinary.creatorPublicKeyHex)) },
+  { name: 'a key as text', bytes: bytes(changed('creator', ordinary.creator)) },
   { name: 'rules that are no hash', bytes: bytes(changed('rules', 'standard')) },
 ]
 const shownFrom = ({ seed, parts }: GenesisParts, name: string, id: string, as: string, holds: boolean, why: string) => {

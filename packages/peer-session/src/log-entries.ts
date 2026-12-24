@@ -1,6 +1,7 @@
 import { throwHostFault } from '@chronolog/canonical'
 import { readEntry, type LogEntry } from '@chronolog/kernel'
-import { entryHolds, entryRow, type KeyOf, type OuterEntry } from './entry-log.js'
+import { entryHolds, entryRow, type OuterEntry } from './entry-log.js'
+import type { KeyOf } from './log-keys.js'
 import { AuthorityFoldSession, AuthorityRegisters, applyAuthorityEntry } from './datalog-authority.js'
 import type { ReferenceResult } from '@chronolog/datalog'
 import { authorityGenesisOf, familyAdmission } from './log-session-genesis.js'

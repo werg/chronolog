@@ -1,14 +1,14 @@
+import { KEY_SCHEME } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import type { KeyHex } from '@chronolog/canonical'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
-import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
+import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, verifyLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
 import { LogSignals, type LogSignalsHost } from './log-signals.js'
 
 /**
- * Key ids (docs/PQC_AT_SCALE.md): a frame names a device the log's authority lists by the
- * key's 32-byte id instead of its 1952-byte key. A receiver resolves the id against the authority
- * it folded and checks the key hashes to it; an id it cannot resolve is held, never trusted.
+ * Key ids (docs/PQC_AT_SCALE.md): a frame names its sender by the key's 32-byte id, never by its
+ * 1952-byte key. A receiver looks the key up among those it has and checks that it hashes to the id;
+ * a frame whose key is missing is held, never trusted. A relay that lacks it is given it beside the frame.
  */
 
 const LOG_ID = '1'.repeat(64)
@@ -19,12 +19,12 @@ function fields(author: Identity, seq: number, text: string, logId = LOG_ID, iss
 }
 
 /** A receiving engine whose authority lists `listed` (mutable), and what it delivers. */
-function receiver(listed: Map<string, KeyHex>, now: () => number = () => Date.now()) {
+function receiver(listed: Map<unknown, Uint8Array>, now: () => number = () => Date.now()) {
   const me = createLogIdentity()
   const lifetime = new AbortController()
   const host: LogSignalsHost = {
-    logId: LOG_ID, id: me.id, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now,
-    mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: keyId => listed.get(keyId) ?? null,
+    logId: LOG_ID, id: me.id, signingSeed: me.signingSeed, lifetime: lifetime.signal, now,
+    mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: keyId => listed.get(keyId) ?? null,
     seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
     relay: async () => undefined, wakeRelay: () => undefined,
   }
@@ -37,21 +37,25 @@ function receiver(listed: Map<string, KeyHex>, now: () => number = () => Date.no
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
 
 describe('signal frames by key id', () => {
-  it('a device sends by key id exactly when its own authority lists it; a guest of an open log sends its key', async () => {
-    for (const listedSelf of [true, false]) {
+  it('a device sends by key id, and its key goes beside the frame only to a relay that says it lacks it', async () => {
+    for (const known of [true, false]) {
       const me = createLogIdentity()
-      const relayed: Uint8Array[] = []
+      const relayed: { frame: Uint8Array; withKey: boolean }[] = []
       const lifetime = new AbortController()
       const signals = new LogSignals({
-        logId: LOG_ID, id: me.id, publicKeyHex: me.publicKeyHex, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-        mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => listedSelf, resolveKey: () => null,
+        logId: LOG_ID, id: me.id, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+        mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: () => null,
         seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
-        relay: async (_topic, frame) => { relayed.push(frame) }, wakeRelay: () => undefined,
+        relay: async (_topic, frame, _to, withKey) => {
+          relayed.push({ frame, withKey })
+          if (!known && !withKey) throw new Error('SIGNAL_AUTHOR_UNKNOWN')
+        }, wakeRelay: () => undefined,
       })
       await signals.send('chat', 'hi')
-      expect(relayed).toHaveLength(1)
-      const decoded = decodeLogSignalFrame(relayed[0]!, LOG_ID, keyId => (keyId === me.id ? me.publicKeyHex : null))
-      expect(decoded.byKeyId).toBe(listedSelf)
+      expect(relayed.map(r => r.withKey)).toEqual(known ? [false] : [false, true])
+      expect(relayed[0]!.frame.length).toBeLessThan(3_700)
+      expect(relayed.at(-1)!.frame).toEqual(relayed[0]!.frame)
+      const decoded = decodeLogSignalFrame(relayed[0]!.frame, LOG_ID, keyId => (keyId === me.id ? me.publicKey : null))
       expect(decoded.frame.author).toBe(me.id)
       lifetime.abort()
     }
@@ -59,7 +63,7 @@ describe('signal frames by key id', () => {
 
   it('an id the authority does not list is held, taken once the authority lists it, and dropped if it expires first', async () => {
     const author = createLogIdentity()
-    const listed = new Map<string, KeyHex>()
+    const listed = new Map<unknown, Uint8Array>()
     let clock = Date.now()
     const r = receiver(listed, () => clock)
     const early = signLogSignalFrame(author.signingSeed, fields(author, 1, 'early', LOG_ID, clock))
@@ -70,7 +74,7 @@ describe('signal frames by key id', () => {
     await settle()
     expect(r.heard).toEqual([])
     expect(r.signals.diagnostics().dropped.unknownAuthor).toBe(1)
-    listed.set(author.id, author.publicKeyHex)
+    listed.set(author.id, author.publicKey)
     r.signals.authorityChanged()
     await settle()
     expect(r.heard).toEqual(['early'])
@@ -81,22 +85,22 @@ describe('signal frames by key id', () => {
     expect(await r.signals.receiveRelayed({ f: late.bytes })).toBe(false)
     // Unresolved frames retain the sender clock until the key is known.
     clock += 30_000 + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS
-    listed.set(other.id, other.publicKeyHex)
+    listed.set(other.id, other.publicKey)
     r.signals.authorityChanged()
     await settle()
     expect(r.heard).toEqual(['early'])
     r.stop()
   })
 
-  it('never trusts a resolver: a key that does not hash to the id is unknown, and a listed id signed by another key is forged', async () => {
+  it('a frame holds only with the key of the id it names', async () => {
     const author = createLogIdentity(), mallory = createLogIdentity()
     const id = author.id
     const frame = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'))
-    expect(() => decodeLogSignalFrame(frame.bytes, LOG_ID, () => mallory.publicKeyHex)).toThrow(LogSignalAuthorUnknownError)
-    expect(() => decodeLogSignalFrame(frame.bytes, LOG_ID, null)).toThrow(LogSignalAuthorUnknownError)
+    expect(() => verifyLogSignalFrame(frame.bytes, LOG_ID, () => mallory.publicKey)).toThrow('SIGNATURE')
+    expect(() => decodeLogSignalFrame(frame.bytes, LOG_ID, () => null)).toThrow(LogSignalAuthorUnknownError)
     // Mallory signs a frame naming the author's id
     const forged = signLogSignalFrame(mallory.signingSeed, fields(author, 2, 'forged'))
-    const r = receiver(new Map([[id, author.publicKeyHex]]))
+    const r = receiver(new Map([[id, author.publicKey]]))
     expect(await r.signals.receiveRelayed({ f: forged.bytes })).toBe(false)
     expect(r.signals.diagnostics().dropped.forged).toBe(1)
     await settle()
@@ -108,9 +112,12 @@ describe('signal frames by key id', () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), stranger = createLogIdentity()
     const { logId } = await createLog(service, { creator: owner })
-    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 1, 'hi', logId)).bytes)).resolves.toMatchObject({ seq: 1 })
+    // Nothing signed by the owner came yet, so the service has the id alone: the first frame brings the key, and it stays
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 1, 'hi', logId)).bytes)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 1, 'hi', logId)).bytes, null, [[KEY_SCHEME, owner.publicKey]])).resolves.toMatchObject({ seq: 1 })
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(owner.signingSeed, fields(owner, 2, 'hi', logId)).bytes)).resolves.toMatchObject({ seq: 2 })
     await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 1, 'hi', logId)).bytes)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
-    // By its whole key the stranger is known, and refused for what it is: not a reader
-    await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 2, 'hi', logId), stranger.publicKeyHex).bytes)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    // With its key beside the frame the stranger is known, and refused for what it is: not a reader
+    await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 2, 'hi', logId)).bytes, null, [[KEY_SCHEME, stranger.publicKey]])).rejects.toThrow('SIGNAL_UNAUTHORIZED')
   })
 })

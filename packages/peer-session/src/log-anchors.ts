@@ -7,14 +7,15 @@
  * `W - q + 1 + e`, with `W` the weight of all and `e` what the policy says may lie. The two share
  * weight `e + 1`, so at least one honest voter, and no fact is both on two devices.
  */
-import { assertKnownOptions, optionKeys, perfCount, principalOf, type PrincipalId } from '@chronolog/canonical'
+import { assertKnownOptions, isPrincipalId, optionKeys, perfCount, principalOf, type PrincipalId } from '@chronolog/canonical'
 
 export type SettlementSignerRole = 'owner' | 'admin'
 export type SettlementQuorum = number | 'majority' | 'all' | 'any'
 
 /**
- * A signer key a policy names: its public key (hex), weighing 1, or `{ key, weight }` for any other
- * positive integer weight (a weight of 1 is written as the bare key: one encoding per policy).
+ * A signer a policy names: the id of its key, weighing 1, or `{ key, weight }` for any other
+ * positive integer weight (a weight of 1 is written as the bare id: one encoding per policy). The whole key comes with
+ * the signer's first vote.
  */
 export type SettlementKey = string | WeightedSigner
 
@@ -100,22 +101,22 @@ export const DEFAULT_SETTLEMENT = Object.freeze({
 export type SettlementTimingOptions = Omit<SettlementPolicyBag, 'signers' | 'quorum'>
 const SETTLEMENT_TIMING_OPTIONS = optionKeys<SettlementTimingOptions>()(['slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])
 
-/** A policy where one key (typically a service's `voterKeyHex`) anchors alone. */
-export function notaryPolicy(keyHex: string, options: SettlementTimingOptions = {}): SettlementPolicy {
+/** A policy where one key (typically a service's `voterId`) anchors alone. */
+export function notaryPolicy(keyOrId: string, options: SettlementTimingOptions = {}): SettlementPolicy {
   assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'notaryPolicy')
-  return { ...options, signers: { keys: [keyHex] }, quorum: 1 }
+  return { ...options, signers: { keys: [principalOf(keyOrId)] }, quorum: 1 }
 }
 
 /**
- * The log's owners and administrators sign, and `serviceKeyHex` (a service's `voterKeyHex`) breaks
+ * The log's owners and administrators sign, and `service` (a service's `voterId`) breaks
  * their ties: each of them weighs 2, the service 1, and more than half of the total decides. The
  * service never decides against most of them, nor alone, and is needed only where they are split
  * evenly: with two administrators the log goes on when one of them is gone. In exchange, a service
  * that signs two histories can have replicas decide a fact differently (docs/FINALITY.md#policies).
  */
-export function sharedPolicy(serviceKeyHex: string, options: SettlementTimingOptions = {}): SettlementPolicy {
+export function sharedPolicy(service: string, options: SettlementTimingOptions = {}): SettlementPolicy {
   assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'sharedPolicy')
-  return { ...options, signers: { roles: [...DEFAULT_SETTLEMENT.signers.roles], roleWeight: 2, keys: [serviceKeyHex] }, quorum: 'majority' }
+  return { ...options, signers: { roles: [...DEFAULT_SETTLEMENT.signers.roles], roleWeight: 2, keys: [principalOf(service)] }, quorum: 'majority' }
 }
 
 /**
@@ -126,19 +127,17 @@ export function sharedPolicy(serviceKeyHex: string, options: SettlementTimingOpt
  */
 export function committeePolicy(signers: readonly SettlementKey[], quorum: SettlementQuorum, options: SettlementTimingOptions = {}): SettlementPolicy {
   assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'committeePolicy')
-  const keys = signers.map(s => typeof s === 'string' || s?.weight !== 1 ? s : s.key)
+  const keys = signers.map(s => typeof s === 'string' ? principalOf(s) : s.weight === 1 ? principalOf(s.key) : { ...s, key: principalOf(s.key) })
   const total = keys.reduce((w, s) => w + (typeof s === 'string' ? 1 : s.weight), 0)
   return { equivocators: Math.floor((total - 1) / 3), ...options, signers: { keys }, quorum }
 }
 
-const HEX_KEY = /^[0-9a-f]{3904}$/u
-
-/** A policy key's public key and weight, or null when it is neither a key nor a canonical `{ key, weight }`. */
-function settlementKeyOf(k: unknown): { readonly key: string; readonly weight: number } | null {
-  if (typeof k === 'string') return HEX_KEY.test(k) ? { key: k, weight: 1 } : null
+/** A policy key's id and weight, or null when it is neither a key nor a canonical `{ key, weight }`. */
+function settlementKeyOf(k: unknown): { readonly key: PrincipalId; readonly weight: number } | null {
+  if (typeof k === 'string') return isPrincipalId(k) ? { key: k, weight: 1 } : null
   if (k === null || typeof k !== 'object' || Array.isArray(k)) return null
   const { key, weight } = k as Record<string, unknown>
-  if (Object.keys(k).some(f => f !== 'key' && f !== 'weight') || typeof key !== 'string' || !HEX_KEY.test(key)) return null
+  if (Object.keys(k).some(f => f !== 'key' && f !== 'weight') || typeof key !== 'string' || !isPrincipalId(key)) return null
   if (typeof weight !== 'number' || !Number.isSafeInteger(weight) || weight < 2) return null
   return { key, weight }
 }
@@ -157,7 +156,7 @@ export function settlementPolicyProblem(policy: SettlementPolicy): string | null
   }
   if (!Array.isArray(keys)) return 'keys must be a list'
   const named = keys.map(settlementKeyOf)
-  if (!named.every(k => k !== null)) return 'keys must be ML-DSA-65 public keys (hex), or { key, weight } with an integer weight of at least 2'
+  if (!named.every(k => k !== null)) return 'keys must be the ids of keys, or { key, weight } with an integer weight of at least 2'
   if (new Set(named.map(k => k.key)).size !== keys.length) return 'keys must be distinct'
   if (named.reduce((w, k) => w + k.weight, 0) > MAX_SETTLEMENT_WEIGHT) return `keys may weigh at most ${MAX_SETTLEMENT_WEIGHT} together`
   if (roles.length === 0 && keys.length === 0) return 'at least one signer role or key'
@@ -179,8 +178,8 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
   const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!)
   return {
     roles: [...(p.signers.roles ?? [])],
-    keys: named.map(k => principalOf(k.key)),
-    weights: new Map(named.map(k => [principalOf(k.key), k.weight])),
+    keys: named.map(k => k.key),
+    weights: new Map(named.map(k => [k.key, k.weight])),
     roleWeight: p.signers.roleWeight ?? 1,
     quorum: p.quorum ?? 'majority',
     slackMs: p.slackMs ?? DEFAULT_SETTLEMENT.slackMs,
@@ -208,10 +207,6 @@ export function settlementOf(binding: { readonly policy: SettlementPolicy | { re
   }
   return settlement
 }
-
-/** The whole keys a policy names, as it was given them: those of its roles stand in the authority. */
-export const keysNamedBy = ({ policy }: Parameters<typeof settlementOf>[0]): readonly string[] =>
-  policy === 'none' || 'kind' in policy ? [] : (policy.signers.keys ?? []).map(k => (typeof k === 'string' ? k : k.key))
 
 /** The accepting weight `q` among signers weighing `w` in all (`refuseQuorumOf` vetoes refuse). */
 export function quorumOf(quorum: SettlementQuorum, w: number): number {

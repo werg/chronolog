@@ -10,7 +10,7 @@ import { stateRootOf } from './domain-tree.js'
 import * as checkpointInstaller from './log-session-checkpoints.js'
 import { LogApplicationSession } from './log-application.js'
 import type { StoredLogEntry } from './log-session-types.js'
-import { rootNamed } from './signed-root.js'
+import { checkpointWhole, rootNamed } from './signed-root.js'
 import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
 import {
@@ -313,11 +313,11 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     await app.publishCheckpoint('app')
     const boot = await host.boot({ logId: genesis.logId })
     const cp = boot.bestCheckpoints.app!
-    const reader = await open()
+    const whole = checkpointWhole(cp, boot.votes.app!), reader = await open()
     expect(reader.session.checkpointBaseOf('app')?.throughMs).toBe(cp.throughMs)
     // A fact under the checkpoint is not held here: no badge (the checkpoint's attestation is the topic's)
     expect(reader.attestation({ factId: written.id })).toBeNull()
-    vi.spyOn(host,'boot').mockResolvedValueOnce({...boot,bestCheckpoints:{app:{...cp,votes:cp.votes.map(v=>({...v,head:{...v.head,at:v.head.at!+1}}))}}})
+    vi.spyOn(host,'boot').mockResolvedValueOnce({...boot,bestCheckpoints:{app:{...whole,votes:whole.votes.map(v=>({...v,head:{...v.head,at:v.head.at!+1}}))}}})
     const refused = await open()
     expect(refused.checkpointNotes.get('app')).toMatch(/^PATH_ENTRY/u)
     expect(refused.session.checkpointBaseOf('app')).toBeUndefined()

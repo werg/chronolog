@@ -4,6 +4,7 @@
  * handler that exposes `LOG_SERVICE_METHODS`; and a client that speaks to it. There is no second
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
+import type { WholeKey } from './log-keys.js'
 import { assertKnownOptions, bytesToBase64, bytesToHex, hexToBytes, optionKeys } from '@chronolog/canonical'
 import {
   CAS_BLOB_ENCODING_HEADER,
@@ -231,7 +232,7 @@ export function openLogServiceHost(options: {
   const api = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)])) as unknown as LogServiceApi
   // In process, the service's own stream (a host serving sockets pushes from `service.signalListener`)
   const watchSignals: LogServiceHost['watchSignals'] = (request, onSignals, signal) => service.watchSignals(request, onSignals, signal)
-  const relaySignalFrame: LogServiceHost['relaySignalFrame'] = (logId, frame, to = null) => service.relaySignalFrame(logId, frame, to)
+  const relaySignalFrame: LogServiceHost['relaySignalFrame'] = (logId, frame, to, keys) => service.relaySignalFrame(logId, frame, to, keys)
   return Object.assign(api, { address: service.address, service, call, relaySignalFrame, watchSignals })
 }
 
@@ -1291,8 +1292,8 @@ export function connectLogService(
       answeredWaiters.add(check)
     })
   }
-  const relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null): Promise<RelayReceipt> => {
-    const args = [logId, frame, to] as const
+  const relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null, keys: readonly WholeKey[] = []): Promise<RelayReceipt> => {
+    const args = [logId, frame, to, ...(keys.length === 0 ? [] : [keys])] as const
     const stream = await streamFor(logId)
     if (stream === null) throw new Error('SIGNAL_STREAM_UNAVAILABLE: no signal stream is open to send the frame on')
     return new Promise<RelayReceipt>((resolve, reject) => {

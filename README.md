@@ -124,12 +124,12 @@ Most applications need only `@chronolog/peer-session`. The other packages are it
 | [`@chronolog/pack`](packages/pack/README.md) | The `chronolog` CLI, deterministic reducer bundling, a determinism linter, npm/JSR ingestion |
 | [`@chronolog/materializer`](packages/materializer/README.md) | The kernel's sandboxes (QuickJS-NG, WebAssembly), fuel and stack limits, standard modules |
 | [`chronolog-db`](packages/sqlite-cas/README.md) | Merkle-paged SQLite with full-text and vector search |
-| [`@chronolog/kernel`](packages/kernel/src/index.ts) | Signed facts, settlement clocks, fuel metering, Negentropy set reconciliation |
+| [`@chronolog/kernel`](packages/kernel/src/index.ts) | Signed entries, settlement clocks, fuel metering, Negentropy set reconciliation |
 | [`@chronolog/datalog`](packages/datalog/src/index.ts) | The Datalog authority language ([specification](docs/DATALOG_SPEC.md)) |
 | [`@chronolog/prolly`](packages/prolly/src/index.ts) | Prolly trees with diffs and inclusion/absence proofs |
 | [`@chronolog/derivations`](packages/derivations/src/index.ts) | Derivation claims, challenges and clean-fork reconstruction |
 | [`@chronolog/crypto`](packages/crypto/README.md) | ML-DSA-65 signatures, ML-KEM-768, envelope encryption |
-| [`@chronolog/protocol`](packages/protocol/README.md) | Genesis, operations, encrypted envelopes, canonical order |
+| [`@chronolog/protocol`](packages/protocol/README.md) | ML-DSA-65 signing, canonical JSON, claims, effect identities |
 | [`@chronolog/records`](packages/records/README.md) | Byte stores, the content-addressed store, framed channels |
 | [`@chronolog/canonical`](packages/canonical/README.md) | Canonical CBOR and domain-separated hashing (not on npm) |
 | [`@chronolog/transport-webrtc`](packages/transport-webrtc/README.md) | WebRTC data-channel and media transport (not on npm) |

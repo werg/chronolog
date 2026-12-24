@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
-import { principalIdSync, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { KEY_SCHEME, principalIdSync, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { copyBySealing, entryId, entryRoot, showPart, sealEntries, voteParts, type EntryPart } from '@chronolog/kernel'
+import { copyBySealing, entryId, entryRoot, keysBeside, showPart, sealEntries, voteParts, type EntryPart } from '@chronolog/kernel'
 import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList, type SignersState, type SignersWord } from '@chronolog/authority/signers'
 import { NO_END } from '@chronolog/authority/seats'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -17,11 +17,14 @@ const person = (n: number) => {
 type Person = ReturnType<typeof person>
 const [phone, laptop, tablet, thief, passkey, code, service] = [1, 2, 3, 4, 5, 6, 7].map(person) as [Person, Person, Person, Person, Person, Person, Person]
 
+/** The keys that come beside what is shown, each once, those of people who signed nothing among them. */
+const KEYS = [phone, laptop, tablet, thief, passkey, code, service].map(p => [KEY_SCHEME, p.key] as const), keyOf = keysBeside(KEYS)
+
 /** An entry as somebody is shown it: only the parts with these numbers. */
 function shown(by: Person, parts: readonly EntryPart[], { log = LOG, domain = 'authority', at = AT, only = parts.map((_, i) => i), sealing = undefined as Uint8Array | undefined } = {}): ShownEntry {
   const head = { log, domain, by: by.by, at }, seed = fill(0x5e), id = entryId(head, entryRoot(seed, parts))
   const [seal] = sealEntries([sealing === undefined ? id : copyBySealing(id, sealing), fill(0x77)], by.seed)
-  return { head, key: by.key, parts: only.map(i => showPart(seed, parts, i)), seal: seal!, ...(sealing === undefined ? {} : { sealing }) }
+  return { head, parts: only.map(i => showPart(seed, parts, i)), seal: seal!, ...(sealing === undefined ? {} : { sealing }) }
 }
 const idOf = (entry: ShownEntry, parts: readonly EntryPart[]): Uint8Array => entryId(entry.head, entryRoot(fill(0x5e), parts))
 const hash = (step: StepName): Uint8Array => Uint8Array.from(step.hash.match(/../gu)!, h => parseInt(h, 16))
@@ -53,7 +56,7 @@ function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = r
 
 const from = logSigners([['roots', usual([phone, 1], [laptop, 1], [service, 1])]])
 const ask = (more: Partial<PathQuestion> = {}): PathQuestion => ({ from, domain: 'app', path: ['notes', 'ann'], ...more })
-const shows = (votes: readonly ShownEntry[], more: Partial<PathEvidence> = {}): PathEvidence => ({ steps: [], votes, proof: tree.prove(['notes', 'ann']), ...more })
+const shows = (votes: readonly ShownEntry[], more: Partial<PathEvidence> = {}): PathEvidence => ({ steps: [], votes, keys: KEYS, proof: tree.prove(['notes', 'ann']), ...more })
 
 describe('what a log says at a path', () => {
   it('comes with whom one believes, and as of when', () => {
@@ -83,7 +86,7 @@ describe('what a log says at a path', () => {
   })
 
   it('says what enough of them made of the state, and the root stands without that too', () => {
-    const picture = (...votes: ShownEntry[]) => { const got = checkRoot(from, 'app', votes); expect(got.root).toEqual(root); return got.picture }
+    const picture = (...votes: ShownEntry[]) => { const got = checkRoot(from, 'app', votes, keyOf); expect(got.root).toEqual(root); return got.picture }
     const p = (n: number) => ({ picture: fill(n) })
     expect(picture(vote(phone, p(1)), vote(laptop, p(1)))).toEqual(fill(1))
     expect(picture(vote(phone, p(1)), vote(laptop, p(1)), vote(service, p(2)))).toEqual(fill(1))
@@ -117,10 +120,12 @@ describe('nothing follows from', () => {
   it('a changed signature, key or date', () => {
     const [good, own] = [vote(phone), vote(laptop)], bent = own.seal.signatures[0]!.slice()
     bent[100]! ^= 1
-    for (const [bad, why] of [[{ ...own, seal: { ...own.seal, signatures: [bent] } }, 'did not sign'], [{ ...own, seal: { signatures: own.seal.signatures } }, 'did not sign'], [{ ...own, key: thief.key }, 'not its author'],
+    for (const [bad, why] of [[{ ...own, seal: { ...own.seal, signatures: [bent] } }, 'did not sign'], [{ ...own, seal: { signatures: own.seal.signatures } }, 'did not sign'],
       [{ ...own, head: { ...own.head, at: AT + 1 } }, 'did not sign'], [{ ...own, parts: [] }, 'belong together'], [{ ...own, seal: { ...own.seal, signatures: [] } }, 'did not sign']] as const) {
       expect(() => checkPath(ask(), shows([good, bad]))).toThrow(why)
     }
+    // The key of somebody else, or none, is no key of theirs
+    for (const keys of [KEYS.filter(([, key]) => key !== laptop.key), [KEYS[0]!, [KEY_SCHEME, thief.key] as const], [KEYS[0]!, ['other', laptop.key] as const], []]) expect(() => checkPath(ask(), shows([good, own], { keys }))).toThrow("key is not there")
   })
   it('a signer whose right had ended', () => {
     const ends = signerList('rules', { ...USUAL_LIST, quorum: 1 }, { [phone.id]: { weight: 1, until: NO_END, since: 0 }, [laptop.id]: { weight: 1, until: Math.floor(AT / 60_000), since: 0 } }) as SignerList
@@ -143,9 +148,9 @@ it('votes made elsewhere are read alike (the vectors of the entry format)', () =
     const { log, domain, by, at } = r.values, under = parts.find(p => p.part[0] === 'under')?.part
     const start = logSigners([['roots', signerList('rules', USUAL_LIST, { [ada.id]: { weight: 1, until: NO_END, since: 0 } }) as SignerList]], hexToBytes(log))
     const step = under === undefined || under[1] === null ? NO_STEP : { number: under[1] as number, hash: bytesToHex(under[2] as Uint8Array) }
-    const shownVote: ShownEntry = { head: { log: hexToBytes(log), domain, by: hexToBytes(by), at }, key: mldsa65PublicKeyFromSeedSync(hexToBytes(ada.signingSeed)), parts, seal: { signatures: [hexToBytes(r.signature)] } }
+    const shownVote: ShownEntry = { head: { log: hexToBytes(log), domain, by: hexToBytes(by), at }, parts, seal: { signatures: [hexToBytes(r.signature)] } }
     // Their root is of no tree: whoever comes to the proof has taken the vote
-    expect(() => checkPath(ask({ from: { ...start, signers: { ...start.signers, step: { ...start.signers.step, ...step } } }, domain: domain.slice('votes/'.length) }), shows([shownVote])), r.name).toThrow(r.holds ? /^STATE_TREE_WITNESS/u : /^PATH_/u)
+    expect(() => checkPath(ask({ from: { ...start, signers: { ...start.signers, step: { ...start.signers.step, ...step } } }, domain: domain.slice('votes/'.length) }), shows([shownVote], { keys: [[KEY_SCHEME, mldsa65PublicKeyFromSeedSync(hexToBytes(ada.signingSeed))]] })), r.name).toThrow(r.holds ? /^STATE_TREE_WITNESS/u : /^PATH_/u)
   }
 })
 
@@ -174,22 +179,22 @@ describe('steps', () => {
   })
 
   it('give the lists without a path, from wherever one already is', () => {
-    expect(walkSteps(from, [])).toBe(from)
-    expect(walkSteps(from, [first, second])).toEqual(two)
-    expect(walkSteps(one, [second])).toEqual(two)
-    for (const known of [NO_STEP, one.signers.step, two.signers.step]) expect(walkSteps(from, [first, second], known)).toEqual(two)
-    expect(() => walkSteps(from, [first], two.signers.step)).toThrow('PATH_OLDER')
-    expect(() => walkSteps(from, [second])).toThrow('PATH_STEP')
-    expect(() => walkSteps(one, [first])).toThrow('PATH_STEP')
+    expect(walkSteps(from, [], keyOf)).toBe(from)
+    expect(walkSteps(from, [first, second], keyOf)).toEqual(two)
+    expect(walkSteps(one, [second], keyOf)).toEqual(two)
+    for (const known of [NO_STEP, one.signers.step, two.signers.step]) expect(walkSteps(from, [first, second], keyOf, known)).toEqual(two)
+    expect(() => walkSteps(from, [first], keyOf, two.signers.step)).toThrow('PATH_OLDER')
+    expect(() => walkSteps(from, [second], keyOf)).toThrow('PATH_STEP')
+    expect(() => walkSteps(one, [first], keyOf)).toThrow('PATH_STEP')
   })
 
   it('goes over to the stronger of two after the same list, and takes nobody back', () => {
     // Somebody with both devices and the passkey, then the owner with passkey and code; each names the genesis' list
     const thiefs = madeStep([{ admit: tablet.id, lists: { roots: 1 } }], NO_STEP, { asks: phone, says: [laptop, passkey], kinds }), owners = madeStep([{ remove: [laptop.id] }], NO_STEP)
-    const straight = walkSteps(from, [owners]), over = walkSteps(from, [thiefs, owners])
+    const straight = walkSteps(from, [owners], keyOf), over = walkSteps(from, [thiefs, owners], keyOf)
     expect([over.signers, over.lists]).toEqual([straight.signers, straight.lists])
-    expect(walkSteps(walkSteps(from, [thiefs]), [owners])).toEqual(over)
-    expect(() => walkSteps(from, [owners, thiefs])).toThrow('PATH_STEP')
+    expect(walkSteps(walkSteps(from, [thiefs], keyOf), [owners], keyOf)).toEqual(over)
+    expect(() => walkSteps(from, [owners, thiefs], keyOf)).toThrow('PATH_STEP')
   })
 
   it('whoever signed under an earlier one does not count', () => {

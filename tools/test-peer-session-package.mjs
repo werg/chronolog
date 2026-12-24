@@ -68,7 +68,17 @@ const { outputFiles: [alone] } = await build({
 });
 assert.ok(alone.contents.length < 6_000, `createLiveView takes ${alone.contents.length} bytes of a page`);
 
-// So does one that only asks for a passkey
+// One that takes both entries holds the live view once: `./browser` has no copy of its own
+const both = await build({
+  stdin: { contents: `export { createLiveView } from '@chronolog/peer-session/live-view'; export { createLiveView as same, openPictures } from '@chronolog/peer-session/browser'`, resolveDir: consumer },
+  platform: 'browser', bundle: true, format: 'esm', target: 'es2022', write: false, metafile: true, tsconfigRaw: '{}',
+});
+const definesLiveView = Object.keys(both.metafile.inputs).filter(path => path.endsWith('.mjs'));
+assert.ok(definesLiveView.some(path => path.endsWith('/live-view.mjs')), '`./browser` and `./live-view` were not both bundled');
+assert.equal(both.outputFiles[0].text.match(/\bfunction createLiveView\d*\(/gu)?.length, 1, `A page holds the live view twice: ${definesLiveView.join(', ')}`);
+assert.match(await readFile(join(packageRoot, 'browser.mjs'), 'utf8'), /from ["']\.\/live-view\.mjs["']/u);
+
+// One that only asks for a passkey loads one small file too
 const passkey = await readFile(join(packageRoot, 'passkey.mjs'), 'utf8');
 assert.ok(passkey.length < 12_000 && !/^\s*import\b/mu.test(passkey), `./passkey takes ${passkey.length} bytes, or more files`);
 

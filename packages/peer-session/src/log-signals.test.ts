@@ -1,3 +1,4 @@
+import type { WholeKey } from './log-keys.js'
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -248,7 +249,7 @@ describe('signals on the mesh and the relay', () => {
   }, 120_000)
 
   it('linked members that do not vote take the service\'s votes: a write on a page it votes on becomes final on both', async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterId, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(1)
     const [writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
     expect([writer.session.nextVoteDueAt(), reader.session.nextVoteDueAt()]).toEqual([null, null])
@@ -367,12 +368,13 @@ describe('signals on the mesh and the relay', () => {
 
   it('announces its presence again through the relay when the stream comes back after a drop, and not while it stays up', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    let relayed = 0
+    let relayed = 0, refused = 0
     let streams = 0
     let drop: (() => void) | null = null
     const host = {
       address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
-      relaySignalFrame: (...args: unknown[]) => { relayed += 1; return (service.relaySignalFrame as (...a: unknown[]) => unknown)(...args) },
+      // The service has nothing by this device: it takes the first frame once the key comes beside it
+      relaySignalFrame: (...args: unknown[]) => { if ((args[3] as readonly unknown[]).length === 0 && relayed === 0) refused += 1; else relayed += 1; return (service.relaySignalFrame as (...a: unknown[]) => unknown)(...args) },
       watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
         streams += 1
         onSignals(await service.authorizeSignalWatch(request))
@@ -384,7 +386,7 @@ describe('signals on the mesh and the relay', () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, presence: { ttlMs: 1_500 } })
     try {
       app.presence.start()
-      await vi.waitFor(() => expect(relayed).toBe(1))
+      await vi.waitFor(() => expect([refused, relayed]).toEqual([1, 1]))
       await vi.waitFor(() => expect(streams).toBe(1))
       // Alone with the stream up: refreshes (every 500 ms) stay off the relay
       await new Promise(resolve => setTimeout(resolve, 1_200))
@@ -401,10 +403,10 @@ describe('signals on the mesh and the relay', () => {
     const refused = new Map<string, number>()
     const host = {
       address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
-      relaySignalFrame: async (logId: string, frame: Uint8Array, to: string | null = null) => {
-        const author = verifyLogSignalFrame(frame, logId, id => [owner, visitor].find(who => who.id === id)?.publicKeyHex ?? null).author
+      relaySignalFrame: async (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
+        const author = verifyLogSignalFrame(frame, logId, id => [owner, visitor].find(who => who.id === id)?.publicKey ?? null).author
         sent.set(author, (sent.get(author) ?? 0) + 1)
-        try { return await service.relaySignalFrame(logId, frame, to) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
+        try { return await service.relaySignalFrame(logId, frame, ...rest) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
       },
       watchSignals: service.watchSignals.bind(service),
     } as unknown as LogServiceApi

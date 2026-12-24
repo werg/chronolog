@@ -65,6 +65,9 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 | `prove` | A witness for what a final state has at a path, or that it has nothing there. The path begins with the topic. It leads to the root over all topics |
 | `requestOf` | The hash that the ids of a write's effects are made from |
 
+- **The program says who may write.** Neither the log's `write` nor its guest limits judge an entry whose commands are all for batch programs, so nobody
+  can freeze through the page what somebody has in a ledger ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.9). Anybody's entry reaches it, from a key that
+  the log has never seen too, and a program that doesn't look at the author lets everybody do everything. In a private domain it takes the group's key.
 - **What runs it is loaded when a log has such a binding**, and never before. A log without one loads nothing of it.
 - **A module that is no program, a config or a beginning that it doesn't take** don't stop the log: every device refuses its facts alike.
 - **`factFuel` of the domain has to be at least what a fact can count** (`fuel` of `boundOf`). Otherwise it is refused with `FACT_FUEL_EXCEEDED`.

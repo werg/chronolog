@@ -4,9 +4,9 @@ This guide follows one write on a page log (`LogApplicationSession`) from author
 
 ## 1. Authoring
 
-`app.write(topic, command, input)` and `app.submit({ updates, operationId?, assumes? })` sign one fact with the device's ML-DSA-65 key and store it before any network I/O. All updates of one submission belong to one domain and apply atomically.
+`app.write(topic, command, input)` and `app.submit({ updates, operationId?, expects? })` sign one entry with the device's ML-DSA-65 key and store it before any network I/O. All updates of one submission belong to one domain and apply atomically.
 
-- With an `operationId` the write happens once on this device however often it is submitted: a double click, a reload or a lost reply returns the write already made. The id is signed in as the command id, so programs see it as `tx.operationId`, and a retry signed on another device of the same author is the same request to them.
+- With an `operationId` the write happens once on this device however often it is submitted: a double click, a reload or a lost reply returns the write already made. The id is signed in as the request's id, so programs see it as `tx.operationId`, and a retry signed on another device of the same author is the same request to them.
 - A write on a private domain is encrypted under the domain's current group epoch key.
 - `app.simulate(submission)` folds a submission into a fork of the device's local state and returns each part's outcome and the touched topics' state, without storing or sending anything.
 
@@ -30,7 +30,7 @@ Late earlier writes can revise topic states, SQL rows and events, so:
 
 - derive UI state from coherent reads with `createLiveView(app, derive)` and keep drafts separate (`createViewStore`), rather than accumulating arrival events;
 - for durable external side effects (webhooks, notifications), use `forwardSessionEvents()`, which reconciles by stable event id and emits explicit `retract` callbacks when a late write changes a provisional outcome;
-- for writes that depend on reads, pass `assumes` to `submit`: each `{ topic, lastOpId }` names the topic's last accepted write the author saw (`null` for an untouched topic), and the write applies only if that still holds when it folds. A write may assume only topics of its own domain.
+- for writes that depend on reads, pass `expects` to `submit`: each `{ topic, entry }` names the topic's last accepted write the author saw (`null` for an untouched topic), and the write applies only if that still holds when it folds. A write may expect something only of topics of its own domain.
 
 ## 5. Checkpoints
 

@@ -11,7 +11,8 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
-import { checksOf, EntryLogs, entryRow, keptEntry, keysById, sealFor, shownOpenly, signerKeys, signersIn, wholeKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
+import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
+import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { LogReadViewQueryResult } from './log-application.js'
@@ -31,7 +32,7 @@ import { systemClock } from './agreement.js'
 import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
-import { DEFAULT_SETTLEMENT, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, settlementOf, keysNamedBy } from './log-anchors.js'
+import { DEFAULT_SETTLEMENT, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, settlementOf } from './log-anchors.js'
 import { type OwnStanding, type OwnWrite, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, SequenceCut, GivenEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
@@ -79,7 +80,6 @@ import { isBatch, type BatchQuery } from './batch-config.js'
 import type { BatchChanges } from '@chronolog/materializer/batch-program'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
 import { isSeatGroup } from './authority-seats.js'
-import { LogKeys, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { SeatSecrets } from './seat-secrets.js'
 import { signRight, type NamedRight } from './shown-rights.js'
 import { personOf } from './authority-members.js'
@@ -171,7 +171,7 @@ import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type Previe
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
-import { contentToPublish, type ContentToSend, PUBLICATION_READS } from './log-content-probe.js'
+import { contentToPublish, type ContentToSend, NamedContent, namedMissing, PUBLICATION_READS, walkContent } from './log-content-probe.js'
 import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
 import {
@@ -1494,7 +1494,7 @@ export class LogSession {
     if (options.residentTopics) this.#residentTopics = new Set(options.residentTopics)
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
     this.keys = new LogKeys((id, key) => this.#store?.putKey(id, key))
-    this.keys.add(options.identity.publicKeyHex)
+    this.keys.add(hexToBytes(options.identity.publicKeyHex))
     this.#entries = new EntryLogs(this.#entryHost())
     this.#votes = new SessionVotes(this.#votesHost(options.store ?? null), this.identity.id)
     this.#entries.on((domain, votes) => { const on = votedOn(domain)!; if (this.#votes.take(on, votes)) { this.#votesMoved.add(on); this.#compareSoon() } })
@@ -1528,7 +1528,7 @@ export class LogSession {
       // This device's writes fold as `own` work on a pooled host
       localAuthor: this.identity.id,
       batch: new BatchSource(modules.cas, {
-        creator: async () => hexToBytes((await this.#logGenesis()).creatorPublicKeyHex),
+        creator: async () => hexToBytes((await this.#logGenesis()).creator),
         label: domain => domainLabel(this.#domainSpecs.get(domain)) ?? 'public',
         topics: domain => this.#states.topics(domain),
         parts: (domain, hashes) => this.#states.nodes(domain, hashes),
@@ -1847,7 +1847,7 @@ export class LogSession {
     const out: FamilyEntry[] = []
     const listing = ({ factId, entry }: SettledCommandRecord): FamilyEntry | null => {
       const row = this.#entries.rows(domain, factId)[0]
-      return row?.entry === undefined ? null : familyListing(entry, row.entry, this.#keyOf)
+      return row?.entry === undefined ? null : familyListing(entry, row.entry, this.keyOf)
     }
     if (this.#laneRecord(domain) !== undefined) {
       // In the settled order: an entry settled later may be dated earlier, and a page by time would miss it
@@ -2238,8 +2238,6 @@ export class LogSession {
 
   #ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView {
     if (this.#authorityView === null) {
-      // The creator may be named before anything of theirs is here
-      this.keys.add(genesis.creatorPublicKeyHex)
       this.#authorityView = new LogAuthorityView(genesis)
       // Folds made without the log's authority are redone under it
       this.#dropFolds()
@@ -2423,12 +2421,12 @@ export class LogSession {
       if (this.#closing !== null) throw new Error('SESSION_CLOSED')
       const page = await this.#pull(AUTHORITY_DOMAIN, { entries: cursor, votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' })
       const given = page.entries.flatMap(({ entry, at }) => entry !== undefined && at <= base.throughMs ? [entry] : [])
-      const keyOf = keysById(page.keys)
+      const keyOf = keysBeside(page.keys)
       await this.#prewarm(checksOf(this.logId, spec, given, page.keys), 'ingest')
       for (const bytes of given) {
         const checked = checkedEntry(genesis, spec, bytes, keyOf)
         if (checked?.entry == null) continue
-        for (const [, key] of signerKeys([bytes], keyOf)) this.keys.learn(key)
+        for (const [, key] of signerKeys([bytes], keyOf)) this.keys.add(key)
         out.push({ row: checked.row, entry: checked.entry })
       }
       if (!page.more) return out
@@ -2541,8 +2539,8 @@ export class LogSession {
     return { entries: this.#serviceCursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
   }
 
-  #pullAfterAuthorityWrite(from: ServiceCursor, given: GivenEntry, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
-    this.#handIn(AUTHORITY_DOMAIN, result.entry.copy, given)
+  #pullAfterAuthorityWrite(from: ServiceCursor, { entry }: GivenEntry, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
+    this.#handIn(AUTHORITY_DOMAIN, result.entry.copy, entry)
     const page = result.authorityPage === undefined ? undefined : this.#withOwn(AUTHORITY_DOMAIN, result.authorityPage, [])
     // A complete page must cover the write it came back with. Without one (the host could not read it), pull.
     return this.#pullAuthority(page !== undefined && (page.more || page.entries.some(({ id }) => id === result.factId))
@@ -2640,7 +2638,7 @@ export class LogSession {
   heldEntries(domain: string): readonly WholeEntry[] | null {
     this.#assertOpen()
     const whole = (entries: Iterable<LogEntry>): WholeEntry[] => [...entries].map(entry => {
-      return { ...shownOpenly(this.#rowOf(domain, entry.id)), keys: wholeKeys(signersIn(entry), this.#keyOf), said: entry }
+      return { ...shownOpenly(this.#rowOf(domain, entry.id)), keys: wholeKeys(signersIn(entry), this.keyOf), said: entry }
     })
     if (domain === AUTHORITY_DOMAIN) return whole(this.#authorityView?.entries().values() ?? [])
     const known = this.#entries.known.get(domain)
@@ -3595,7 +3593,6 @@ export class LogSession {
           for (let i = 0; i < batch.length; i++) {
             const node = batch[i]!
             this.#hostHolds.add(node.hash)
-            for (const link of node.links) this.#hostHolds.add(link)
             if (existing[i] !== null) continue
             fresh.push({ hash: node.hash, bytes: node.encoded, partition: 'public' })
             freshBytes += node.encoded.byteLength
@@ -3880,10 +3877,7 @@ export class LogSession {
           const cachedNode = cachedNodes.get(at)
           if (cachedNode !== undefined) {
             this.#hostHolds.add(n.hash)
-            for (const link of cachedNode.links) {
-              this.#hostHolds.add(link)
-              if (closure) allowed.add(link)
-            }
+            if (closure) for (const link of cachedNode.links) allowed.add(link)
             answered.add(n.hash)
             seen.add(n.hash)
             if (progress?.links !== false) for (const link of cachedNode.links) if (!seen.has(link)) want.push(link)
@@ -3899,10 +3893,7 @@ export class LogSession {
           // Named by its hash just above, and the store decodes it in full: here only its links are read
           const nodeLinks = trustedCasNodeLinks(bytes)
           this.#hostHolds.add(n.hash)
-          for (const link of nodeLinks) {
-            this.#hostHolds.add(link)
-            if (closure) allowed.add(link)
-          }
+          if (closure) for (const link of nodeLinks) allowed.add(link)
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
           seen.add(n.hash)
@@ -4315,17 +4306,8 @@ export class LogSession {
         })
       },
     }
-    const asked = new Set<string>()
-    const send = (): Promise<number> => this.#requested(() => this.#publishContentChecked(source, host, [top]))
-    for (;;) {
-      try { return await send() } catch (error) {
-        // Content that this device never read: whoever has it gives it
-        const lacking = /^CONTENT_NOT_PUBLIC:([0-9a-f]{64})/u.exec(error instanceof Error ? error.message : '')?.[1]
-        if (lacking === undefined || asked.has(lacking)) throw error
-        asked.add(lacking)
-        await this.fetchContent([lacking])
-      }
-    }
+    // Content that this device never read and the service lacks: whoever has it gives it (`NamedContent`)
+    return this.#requested(() => this.#publishContentChecked(source, host, [top]))
   }
 
   /** Where the readers of a private domain find `hashes`. What the service gives anyone who asks stays as it is; the rest is sealed for them (log-sealed-content.ts). */
@@ -4358,36 +4340,69 @@ export class LogSession {
     return rest
   }
 
-  /**
-   * `#publishContentNow`, sent again once when the host refuses a root for a node it lacks
-   * (`CONTENT_UNAVAILABLE:<hash>`): the walk skipped that node on a `#hostHolds` hint the host does
-   * not bear out (the links of a node it served, which it may hold only in part). The hints go, and
-   * the second walk asks the host what it holds whole instead.
-   */
+  /** Only what the host does not hold yet goes out, and what it then names as missing (`NamedContent`). */
   async #publishContentChecked(cas: ContentToSend, host: LogServiceApi, roots: readonly string[]): Promise<number> {
-    try {
-      return await this.#publishContentNow(cas, host, roots)
-    } catch (err) {
-      if (!(err instanceof Error && err.message.includes('CONTENT_UNAVAILABLE:'))) throw err
-      this.#hostHolds.clear()
-      return this.#publishContentNow(cas, host, roots)
+    // A machine's next state shares all but a few pages with the one the host already took, so the walk stops at every
+    // subtree it took before. A large new graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
+    const { here, elsewhere } = await contentToPublish(cas, roots, this.#hostHolds, this.#contentProbe(host))
+    let sent = 0
+    for (let named: NamedContent | null = null, next = here; ;) {
+      try {
+        // What came with roots that were refused stays there, so it isn't sent again
+        sent += next.length
+        await this.#putNodes(cas, host, next, roots)
+        // Closed under links: the host found all that lies under the roots
+        for (const hash of [...here, ...elsewhere]) this.#hostHolds.add(hash)
+        return sent
+      } catch (err) {
+        const missing = namedMissing(err)
+        if (missing === null) throw err
+        named ??= this.#named(cas, roots)
+        const more = await named.take(missing, this.#contentProbe(host))
+        if ('why' in more) throw new Error(`${errorMessage(err)}; ${more.why}`, { cause: err })
+        this.#hostHolds.clear()
+        next = more
+      }
     }
   }
 
-  async #publishContentNow(cas: ContentToSend, host: LogServiceApi, roots: readonly string[]): Promise<number> {
-    // Only what the host does not hold yet: a machine's next state shares all but a few pages
-    // with the one it already took, so the walk stops at every subtree it took before. A large new
-    // graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
-    const hashes = await contentToPublish(cas, roots, this.#hostHolds, async asked => (await host.holdsContent(this.logId, asked)).held)
+  readonly #contentProbe = (host: LogServiceApi) => async (asked: readonly string[]): Promise<readonly string[]> => (await host.holdsContent(this.logId, asked)).held
+
+  /** What a host names of what lies under `roots`. A node that isn't here is fetched by itself from whoever within reach has it. */
+  #named(cas: ContentToSend, roots: readonly string[]): NamedContent {
+    return new NamedContent(cas, roots, async hashes => {
+      const own = this.#modulePrograms?.options.cas
+      if (own !== undefined) await this.#fetchNodesInto(own, this.host, hashes, null, { links: false, bestEffort: true })
+    })
+  }
+
+  /** Give the host `hashes`, which it named as missing from what an entry declares. Why not, when this device can do nothing more about them. */
+  async #giveNamed(named: NamedContent, hashes: readonly string[]): Promise<string | null> {
+    const host = this.host
+    if (host === null) return 'there is no service'
+    const more = await named.take(hashes, this.#contentProbe(host))
+    if ('why' in more) return more.why
+    this.#hostHolds.clear()
+    try {
+      await this.#requested(() => this.#putNodes(named.cas, host, more, []))
+      return null
+    } catch (err) {
+      // It takes no content from this device: then the entry stays refused
+      if (errorMessage(err).startsWith('CONTENT_')) return `it does not take them from this device: ${errorMessage(err)}`
+      throw err
+    }
+  }
+
+  /** Put these nodes on the host. `roots`: what they make whole, or none. */
+  async #putNodes(cas: ContentToSend, host: LogServiceApi, hashes: readonly string[], roots: readonly string[]): Promise<void> {
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0
-    let sent = 0
     const guestCred = !this.#authorityAllowsMe('write') && this.#guestCredential !== null
       ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
       : undefined
     // Independent immutable uploads overlap. Only the last request names roots,
     // after all prior batches have succeeded. Drain started work even on a CAS fault.
-    const pending: Promise<void>[] = []
+    const pending: Promise<unknown>[] = []
     const drain = async () => {
       const results = await Promise.allSettled(pending.splice(0))
       for (const r of results) if (r.status === 'rejected') throw r.reason
@@ -4400,7 +4415,7 @@ export class LogSession {
       const sentBatch = this.#withHostClock(() => host.putContent(this.#request('put_content', this.logId, {
         nodes, roots: last ? [...roots] : [],
         ...(guestCred !== undefined ? { credential: guestCred } : {}),
-      }))).then(() => { sent += nodes.length })
+      })))
       if (last) await sentBatch
       else {
         void sentBatch.catch(() => {}) // observed by drain, even if a read is slow
@@ -4426,16 +4441,13 @@ export class LogSession {
       }
       await flush(true)
     } finally { await Promise.allSettled(pending) }
-    // Closed under links: each node sent links only to nodes sent with it or held before
-    for (const hash of hashes) this.#hostHolds.add(hash)
-    return sent
   }
 
   /**
    * Prepare a small fresh public CAS diff (`<= 64` nodes, `<= 256 KiB` compressed) to ride inline
    * on `submitEntries` in 1 RTT (skipping both `holdsContent` and a separate `putContent` call).
    * Returns `{ kind: 'none' }` when all roots are already held, `{ kind: 'inline', ... }` when
-   * small enough to piggyback, or `{ kind: 'separate' }` when large/incomplete (fall back to `putContent`).
+   * small enough to piggyback, or `{ kind: 'separate' }` when large (fall back to `putContent`).
    */
   async #prepareInlineDeclaredContent(
     domain: string,
@@ -4448,25 +4460,10 @@ export class LogSession {
     if (roots.length === 0) return { kind: 'none' }
     const MAX_INLINE_NODES = 512
     const MAX_INLINE_BYTES = 512 * 1024
-    const order: string[] = []
-    const seen = new Set<string>()
-    for (const r of roots) if (!this.#hostHolds.has(r) && !seen.has(r)) { seen.add(r); order.push(r) }
-    for (let at = 0; at < order.length; ) {
-      if (order.length > MAX_INLINE_NODES) return { kind: 'separate' }
-      const frontier = order.slice(at, at + PUBLICATION_READS)
-      const results = await Promise.allSettled(frontier.map(hash => cas.get(hash, 'public', { cache: false })))
-      for (const res of results) {
-        if (res.status === 'rejected' || res.value === null) return { kind: 'separate' }
-        at++
-        for (const link of res.value.links) {
-          if (!this.#hostHolds.has(link) && !seen.has(link)) {
-            seen.add(link)
-            order.push(link)
-            if (order.length > MAX_INLINE_NODES) return { kind: 'separate' }
-          }
-        }
-      }
-    }
+    let walked: Awaited<ReturnType<typeof walkContent>>
+    try { walked = await walkContent(cas, roots, this.#hostHolds, MAX_INLINE_NODES, 'public') } catch { return { kind: 'separate' } }
+    if (walked.capped) return { kind: 'separate' }
+    const order = walked.here
     const nodes: TransferredCasNode[] = []
     let bytes = 0
     let plainBytes = 0
@@ -4491,7 +4488,7 @@ export class LogSession {
       roots,
       ...(guestCred !== undefined ? { credential: guestCred } : {}),
     })
-    return { kind: 'inline', request, hashes: order }
+    return { kind: 'inline', request, hashes: [...order, ...walked.elsewhere] }
   }
 
   /**
@@ -4648,11 +4645,11 @@ export class LogSession {
   }
 
   /** Relay a signed signal frame on the signal stream (the frame authenticates it: no request signature). */
-  async relaySignalFrame(frame: Uint8Array, to: string | null = null): Promise<{ readonly ring: string; readonly seq: number }> {
+  async relaySignalFrame(frame: Uint8Array, to: string | null = null, withKey = false): Promise<{ readonly ring: string; readonly seq: number }> {
     this.#assertOpen()
     if (!this.host) throw new Error('SESSION_NO_HOST')
     if (this.host.relaySignalFrame === undefined) throw new Error('SIGNALS_UNAVAILABLE: this connection carries no signals')
-    return this.#withHostClock(() => this.host!.relaySignalFrame!(this.logId, frame, to))
+    return this.#withHostClock(() => this.host!.relaySignalFrame!(this.logId, frame, to, withKey ? wholeKeys([this.identity.id], this.keyOf) : []))
   }
 
   /** Whether the service connection carries signals (a stream to hear and send them on; see `LogServiceApi.watchSignals`). */
@@ -4728,10 +4725,9 @@ export class LogSession {
     this.#assertOpen()
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const made = createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
-    const host = this.host
     return this.#trackAuthorityWrite((async () => {
       const catchUp = this.#authorityCursor()
-      const res = await host.submitAuthorityEntry(this.logId, { entry: made.entry, keys: made.keys }, { catchUp })
+      const res = await this.#submitAuthorityEntry(made, { catchUp })
       if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, made, res)
       return res
     })())
@@ -4876,10 +4872,9 @@ export class LogSession {
     } else {
       // A request stays within LOG_BATCH_BYTES: the entry takes the lockboxes that fit, the rest follow it
       const [first = [], ...rest] = lockboxChunks(options?.lockboxes ?? [], LOG_BATCH_BYTES - made.entry.length)
-      const host = this.host
       res = await this.#trackAuthorityWrite((async () => {
         const catchUp = this.#authorityCursor()
-        const submitted = await host.submitAuthorityEntry(this.logId, { entry: made.entry, keys: made.keys }, { catchUp, ...(first.length > 0 ? { lockboxes: first } : {}) })
+        const submitted = await this.#submitAuthorityEntry(made, { catchUp, ...(first.length > 0 ? { lockboxes: first } : {}) })
         if (submitted.ok) {
           for (const chunk of rest) await this.#storeLockboxChunk(chunk)
           if (rest.length === 0) await this.#pullAfterAuthorityWrite(catchUp, made, submitted)
@@ -5236,10 +5231,7 @@ export class LogSession {
           }, 'tree', {
             closure: true,
             onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => {
-              if (fetched) {
-                this.#hostHolds.add(h)
-                for (const link of links) this.#hostHolds.add(link)
-              }
+              if (fetched) this.#hostHolds.add(h)
               shown?.node(h, bytes, links, fetched)
             },
             ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
@@ -5608,7 +5600,12 @@ export class LogSession {
   /** Who else may have a key: each open link. An answer comes back through `takeKeys`. */
   readonly #keyHolders = new Set<(ids: readonly PrincipalId[]) => void>()
   readonly #keysWanted = new Set<PrincipalId>()
+  readonly #keysAskedThere = new Set<PrincipalId>()
+  /** Whose keys the service has, as far as this device knows: what they signed goes to it without. */
+  readonly #keysThere = new Set<string>()
   readonly #keysCame = new Set<() => void>()
+  /** Whether any reader of the log can ask for this key: the service has it, or it is a member's. */
+  readonly keyInLog = (id: string): boolean => this.#keysThere.has(id) || this.#authorityView?.latest().registers.devices.has(id as PrincipalId) === true
 
   /** `ask` is asked for keys that are missing here, until the returned function is called. */
   askForKeys(ask: (ids: readonly PrincipalId[]) => void): () => void {
@@ -5622,27 +5619,48 @@ export class LogSession {
     return () => { this.#keysCame.delete(listener) }
   }
 
-  /**
-   * Get the keys of `ids`, from the service and over the links at once: whoever has one is enough. Only of those whom the
-   * authority names, so that nobody can fill this device's store with keys that nobody has to do with.
-   */
-  async wantKeys(ids: readonly PrincipalId[]): Promise<void> {
-    const registers = this.#authorityView?.latest().registers
-    const wanted = this.keys.lacks(ids).filter(id => !this.#keysWanted.has(id) && (registers?.devices.has(id) === true || registers?.revoked.has(id) === true)).slice(0, MAX_KEYS_ASKED)
-    if (wanted.length === 0) return
-    for (const id of wanted) this.#keysWanted.add(id)
-    for (const ask of this.#keyHolders) ask(wanted)
+  /** Get the keys of `ids`, from the service and over the links at once: whoever has one is enough. */
+  async wantKeys(ids: readonly string[]): Promise<void> {
+    const wanted = this.keys.lacks(ids).filter(id => !this.#keysWanted.has(id))
+    // Who asks for one member's key has just read something by them. The other readers may know that, but not the service of a log
+    // that hides its authors: there it is asked for all members' keys, whatever this device came across (`#askForMissingKeys`)
+    const members = this.#hidesAuthors() ? this.#authorityView!.latest().registers.devices : null
+    this.#expectKeys(this.#keysWanted, wanted)
+    for (let from = 0; from < wanted.length; from += MAX_KEYS_ASKED) for (const ask of this.#keyHolders) ask(wanted.slice(from, from + MAX_KEYS_ASKED))
+    await this.#askServiceForKeys(wanted.filter(id => members?.has(id) !== true))
+  }
+
+  /** Whether an epoch of this log has hidden authors. */
+  #hidesAuthors(): boolean {
+    return [...this.#authorityView?.latest().registers.groups.values() ?? []].some(({ pseudonyms }) => pseudonyms.size > 0)
+  }
+
+  /** For a while an answer with these is taken, and nobody is asked for them twice. */
+  #expectKeys(where: Set<PrincipalId>, ids: readonly PrincipalId[]): void {
+    for (const id of ids) where.add(id)
+    if (ids.length > 0) (setTimeout(() => { for (const id of ids) where.delete(id) }, KEYS_WAIT_MS) as { unref?: () => void }).unref?.()
+  }
+
+  async #askServiceForKeys(ids: readonly PrincipalId[]): Promise<void> {
+    if (!this.host || !this.#online) return
+    this.#expectKeys(this.#keysWanted, ids)
     try {
-      if (this.host && this.#online) await this.#takeKeys(await this.#withHostClock(() => this.host!.keys(this.logId, wanted, this.#reader(AUTHORITY_DOMAIN))))
+      for (let from = 0; from < ids.length; from += MAX_KEYS_ASKED) {
+        const answer = await this.#withHostClock(() => this.host!.keys(this.logId, ids.slice(from, from + MAX_KEYS_ASKED), this.#reader(AUTHORITY_DOMAIN)))
+        for (const key of answer) { const id = idOfKey(key); if (id !== null) this.#keysThere.add(id) }
+        await this.#takeKeys(answer)
+      }
+      for (const id of ids) this.#keysAskedThere.add(id)
     } catch { /* A link may still bring them, and the next that needs one asks again */ }
-    finally { setTimeout(() => { for (const id of wanted) this.#keysWanted.delete(id) }, KEYS_WAIT_MS) }
   }
 
   /** Keys somebody sent: those that were asked for are kept. */
   takeKeys(answer: readonly WholeKey[]): void { void this.#takeKeys(answer).catch(() => undefined) }
 
   async #takeKeys(answer: readonly WholeKey[]): Promise<void> {
-    if (this.keys.takeAnswer([...this.#keysWanted], answer) === 0) return
+    // What nobody here is named by nor signed anything that is kept, such as a guest who only sends live signals, isn't stored
+    const registers = this.#authorityView?.latest().registers
+    if (this.keys.takeAnswer(this.#keysWanted, answer, id => registers?.devices.has(id) === true || registers?.revoked.has(id) === true).length === 0) return
     for (const listener of [...this.#keysCame]) listener()
     await this.#lookAgain()
   }
@@ -6012,7 +6030,7 @@ export class LogSession {
     let by = this.#pseudonymIds.get(seed)
     if (by === undefined) {
       const key = mldsa65PublicKeyFromSeedSync(seed)
-      this.keys.learn(key)
+      this.keys.add(key)
       this.#pseudonymIds.set(seed, by = principalIdSync(key))
     }
     return { seed, by }
@@ -6028,12 +6046,13 @@ export class LogSession {
   }
 
   /**
-   * Content taken as held whole by the host: what this session put there (`publishContent`) or the
-   * host said it holds whole (`holdsContent`), and, as a hint, the nodes the host served and their
-   * links (a demand-faulted machine tree fetches a few branches and publishes its next state without
-   * its untouched siblings). Later publications send only what lies outside it. A hint the host does
-   * not bear out costs one refusal (`CONTENT_UNAVAILABLE`, `putContent` or `submitEntries`): the set
-   * is cleared and the content sent again (`#publishContentChecked`, the sync's retry).
+   * Content the host has: what this session put there (`publishContent`), what the
+   * host said it holds whole (`holdsContent`), and the nodes it served. Later publications send only what
+   * lies outside it. That it served a node says nothing of what the node links: the host may still be filling
+   * that graph. What this device lacks itself it doesn't send and doesn't ask about (a demand-faulted machine
+   * tree fetches a few branches and publishes its next state without its untouched siblings). Where any of
+   * this is wrong, the host names the missing nodes when it refuses (`CONTENT_UNAVAILABLE`, `putContent` or
+   * `submitEntries`): the set is cleared and they are sent (`NamedContent`).
    */
   readonly #hostHolds = new Set<string>()
 
@@ -6325,7 +6344,7 @@ export class LogSession {
    * checks everything (`installCheckpoints`); the link sends it only to a peer that may read the
    * domain.
    */
-  async peerCheckpoint(domain: string, maxBytes: number): Promise<{ readonly checkpoint: LogCheckpoint; readonly nodes: readonly TransferredCasNode[] } | null> {
+  async peerCheckpoint(domain: string, maxBytes: number): Promise<{ readonly checkpoint: LogCheckpoint; readonly keys: readonly WholeKey[]; readonly nodes: readonly TransferredCasNode[] } | null> {
     this.#assertOpen()
     const checkpoint = this.#peerCheckpoints.get(domain)
     const cas = this.#modulePrograms?.options.cas
@@ -6340,8 +6359,11 @@ export class LogSession {
       if (bytes > maxBytes) return null
       nodes.push({ hash, encoded: got.body, partition: 'public' })
     }
-    return { checkpoint, nodes }
+    return { checkpoint, keys: wholeKeys(checkpoint.votes.map(vote => vote.head.by), this.keyOf), nodes }
   }
+
+  /** Keys that came along with something not checked yet, such as a root: at hand for a while (`LogKeys.pass`). */
+  passKeys(keys: readonly WholeKey[]): void { for (const [, key] of keys) this.keys.pass(key) }
 
   /** Content that came along with checkpoints, from the service or a peer: each node is stored only if it hashes to its name. */
   async takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void> {
@@ -6509,6 +6531,12 @@ export class LogSession {
     return { ...taken, stopped }
   }
 
+  async #takeVotes(domain: string, votes: readonly (StoredLogEntry | IncomingEntry)[], source: EntrySource, options: TakeOptions): Promise<TakenEntries> {
+    const taken = await this.#entries.take(votesDomain(domain), votes, source, options)
+    this.#askForMissingKeys()
+    return taken
+  }
+
   /** Whether this device needs none of what an entry says that the service has no body of: it was withdrawn or hidden, or a checkpoint stands for it. */
   #goesWithout(domain: string, { id, copy, at }: StoredLogEntry): boolean {
     if (this.holdsTag(noticeTag(this.logId, domain, copy)) || this.#authorityView?.withdrawn(domain, id) === true) return true
@@ -6547,8 +6575,13 @@ export class LogSession {
 
   /** Ask whoever may have them for the keys that held entries wait for. */
   #askForMissingKeys(): void {
-    const missing = this.#entries.keysMissing()
-    if (missing.length > 0) this.#keysComing = Promise.all([this.#keysComing, this.wantKeys(missing as PrincipalId[])]).then(() => undefined, () => undefined)
+    const missing = this.#entries.keysMissing(), asks = missing.length === 0 ? [] : [this.wantKeys(missing)]
+    if (this.#hidesAuthors()) {
+      // Of a member that never signed anything the service has none: it is asked again once something here waits for a key
+      const members = this.keys.lacks(this.#authorityView!.latest().registers.devices.keys()).filter(id => !this.#keysWanted.has(id) && (missing.length > 0 || !this.#keysAskedThere.has(id)))
+      if (members.length > 0) asks.push(this.#askServiceForKeys(members))
+    }
+    if (asks.length > 0) this.#keysComing = Promise.all([this.#keysComing, ...asks]).then(() => undefined, () => undefined)
   }
   /** Ends when the service has answered every question for keys so far, and what waited for them is taken up. */
   #keysComing: Promise<void> = Promise.resolve()
@@ -6572,19 +6605,66 @@ export class LogSession {
     try { await prewarmSignatures(this.#computePool, checks, priority) } catch { /* every signature is still checked here */ }
   }
 
-  /** What this device handed to the service and didn't get back yet, by the domain it goes with, then by copy: a pull leaves out its bytes, and its signers' keys. */
-  readonly #handedIn = new Map<string, Map<string, GivenEntry>>()
+  /** What this device handed to the service and didn't get back yet, by the domain it goes with, then by copy: a pull leaves out its bytes. */
+  readonly #handedIn = new Map<string, Map<string, Uint8Array>>()
 
-  #handIn(domain: string, copy: string, given: GivenEntry): void {
-    const on = votedOn(domain) ?? domain, own = this.#handedIn.get(on) ?? new Map<string, GivenEntry>()
-    this.#handedIn.set(on, own.set(copy, given))
+  #handIn(domain: string, copy: string, entry: Uint8Array): void {
+    const on = votedOn(domain) ?? domain, own = this.#handedIn.get(on) ?? new Map<string, Uint8Array>()
+    this.#handedIn.set(on, own.set(copy, entry))
+  }
+
+  /**
+   * Give the service what was signed, each key only where it isn't there yet as far as this device knows. Of an entry whose signers' keys
+   * it lacks after all, after a restore from an older copy for example, it says so, and that one goes again with them.
+   * The same for content that an entry declares: what the service names as missing is sent, and the entry again.
+   */
+  async #giveSigned<R extends { readonly ok: boolean; readonly code?: unknown; readonly missing?: readonly string[]; readonly reason?: string }>(items: readonly GivenEntry[], send: (items: readonly GivenEntry[], again: boolean) => Promise<readonly R[]>): Promise<readonly R[]> {
+    const given = items.map(item => this.#withoutKnown(item)), results = [...await send(given, false)]
+    const again = [...results.keys()].filter(i => { const res = results[i]!; return !res.ok && res.code === 'KEY_NEEDED' && given[i]!.keys.length < items[i]!.keys.length })
+    if (again.length > 0) {
+      for (const i of again) for (const key of items[i]!.keys) this.#keysThere.delete(idOfKey(key)!)
+      for (const [j, res] of (await send(again.map(i => items[i]!), true)).entries()) results[again[j]!] = res
+    }
+    const giveContent = async (of: readonly number[]): Promise<void> => {
+      const cas = this.#modulePrograms?.options.cas
+      for (let named: NamedContent | null = null; ;) {
+        const refused = of.filter(i => { const res = results[i]!; return !res.ok && res.code === 'CONTENT_UNAVAILABLE' })
+        if (refused.length === 0) return
+        named ??= cas === undefined ? null : this.#named(cas, refused.flatMap(i => contentOf({ label: 'public', entry: given[i]!.entry })))
+        const why = named === null ? 'this device keeps no content' : await this.#giveNamed(named, [...new Set(refused.flatMap(i => results[i]!.missing ?? []))])
+        // One that can't be helped takes no other with it
+        if (why !== null && refused.length > 1) { for (const i of refused) await giveContent([i]); return }
+        if (why !== null) { const i = refused[0]!, res = results[i]!; results[i] = { ...res, reason: `${res.reason ?? ''}; ${why}` }; return }
+        for (const [j, res] of (await send(refused.map(i => given[i]!), true)).entries()) results[refused[j]!] = res
+      }
+    }
+    await giveContent([...results.keys()])
+    for (const [i, res] of results.entries()) if (res.ok) this.#noteThere(items[i]!)
+    return results
+  }
+
+  /** `given` without the keys the service has, as far as this device knows. */
+  #withoutKnown<G extends GivenEntry>(given: G): G {
+    return { ...given, keys: given.keys.filter(key => !this.#keysThere.has(idOfKey(key)!)) }
+  }
+
+  /** The service took an entry with these keys. It answers without them, so one that came from here, such as a keyring's, is kept now. */
+  #noteThere({ keys }: GivenEntry): void {
+    this.passKeys(keys)
+    for (const key of keys) this.#keysThere.add(idOfKey(key)!)
   }
 
   /** Hand entries to the service. */
   async #submitEntries(domain: string, items: readonly GivenEntry[], content?: PutContentRequest): Promise<readonly SubmitEntryResult[]> {
-    const results = await this.#withHostClock(() => this.host!.submitEntries(this.logId, { domain, items, ...(content !== undefined ? { content } : {}) }))
-    for (const [i, res] of results.entries()) if (res.ok) this.#handIn(domain, res.entry.copy, items[i]!)
+    const results = await this.#giveSigned(items, (some, again) =>
+      this.#withHostClock(() => this.host!.submitEntries(this.logId, { domain, items: some, ...(content !== undefined && !again ? { content } : {}) })))
+    for (const [i, res] of results.entries()) if (res.ok) this.#handIn(domain, res.entry.copy, items[i]!.entry)
     return results
+  }
+
+  /** The same for an entry of the authority. */
+  async #submitAuthorityEntry(given: GivenEntry, options: Parameters<LogServiceApi['submitAuthorityEntry']>[2]): Promise<AuthorityFactResult> {
+    return (await this.#giveSigned([given], async ([one]) => [await this.host!.submitAuthorityEntry(this.logId, one!, options)]))[0]!
   }
 
   /** One page of `domain` from the service, after these cursors. What this device handed in itself comes back as a row alone, and gets its bytes here. */
@@ -6598,15 +6678,13 @@ export class LogSession {
   #withOwn(domain: string, page: PullAfterResponse, asked: readonly string[]): PullAfterResponse {
     const own = this.#handedIn.get(domain)
     if (own === undefined) return page
-    const keys = [...page.keys]
     const whole = (rows: readonly StoredLogEntry[]) => rows.map(row => {
-      const given = own.get(row.copy)
+      const entry = own.get(row.copy)
       own.delete(row.copy)
-      if (row.entry !== undefined || row.pruned !== undefined || given === undefined) return row
-      keys.push(...given.keys)
-      return { ...row, entry: given.entry }
+      if (row.entry !== undefined || row.pruned !== undefined || entry === undefined) return row
+      return { ...row, entry }
     })
-    const filled = { ...page, entries: whole(page.entries), votes: whole(page.votes), keys }
+    const filled = { ...page, entries: whole(page.entries), votes: whole(page.votes) }
     if (!page.more) for (const copy of asked) own.delete(copy)
     if (own.size === 0) this.#handedIn.delete(domain)
     return filled
@@ -6631,7 +6709,7 @@ export class LogSession {
       perfCount('session.pull.entries', response.entries.length)
       added += page.added.length
       // After the entries: the authority's name who signs
-      if (response.votes.length > 0) await this.#entries.take(votesDomain(domain), response.votes, 'service', { keys: response.keys })
+      await this.#takeVotes(domain, response.votes, 'service', { keys: response.keys })
       votesAfter = response.nextVotes
       this.#voteCursors.set(domain, votesAfter)
       if (page.stopped) break
@@ -6687,7 +6765,7 @@ export class LogSession {
     const page = await this.#takeEntries(domain, response.deltaEntries[domain] ?? [], 'service', { keys: response.keys })
     // None where the answer went on from this device's cursor: the pull brings them
     if (from !== 'cursor' && votes !== undefined && typeof nextVotes === 'string') {
-      await this.#entries.take(votesDomain(domain), votes, 'service', { keys: response.keys })
+      await this.#takeVotes(domain, votes, 'service', { keys: response.keys })
       this.#voteCursors.set(domain, nextVotes)
     }
     if (page.stopped || typeof cursor !== 'string') return
@@ -7298,7 +7376,7 @@ export class LogSession {
     for (;;) {
       const votesAfter = this.#voteCursors.get(domain) ?? ''
       const page = await this.#pull(domain, { entries, votes: votesAfter })
-      if (page.votes.length > 0) await this.#entries.take(votesDomain(domain), page.votes, 'service', { keys: page.keys })
+      await this.#takeVotes(domain, page.votes, 'service', { keys: page.keys })
       if (page.nextVotes === votesAfter) return
       this.#voteCursors.set(domain, page.nextVotes)
     }
@@ -7569,12 +7647,12 @@ export class LogSession {
     }
     if (after.some(w => w.standing === 'out')) return { kind: lateHoldMs(this.#settlement(domain)) === null ? 'stays' : 'waits', following: after }
     // Under its old date a later one may still count where a new one would not
-    if (free.length > 0 && (!this.#mayWriteNow(domain) || !this.#expectationsHold(domain, factId, free))) return { kind: 'stays' }
+    if (free.length > 0 && (!this.#mayWriteNow(domain, free.flatMap(w => w.topics)) || !this.#expectationsHold(domain, factId, free))) return { kind: 'stays' }
     return { kind: 'again', following: free, after }
   }
 
-  #mayWriteNow(domain: string): boolean {
-    if (this.#authorityAllowsMe('write')) return true
+  #mayWriteNow(domain: string, topics: readonly string[]): boolean {
+    if (this.#authorityAllowsMe('write') || this.#authorityView?.latest().registers.programsDecide(domain, topics) === true) return true
     return domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.#authorityView != null && opensWrites(this.#authorityView.latest().registers)
   }
 
@@ -11342,22 +11420,22 @@ export class LogSession {
 
   readonly #entries: EntryLogs
   /** The whole key behind an id, as the signatures want it. */
-  readonly #keyOf = (by: Uint8Array): Uint8Array | null => {
-    const id = bytesToHex(by)
-    let key = this.keys.get(id)
-    if (key === null) { this.#learnPolicyKeys(); key = this.keys.get(id) }
-    return key === null ? null : hexToBytes(key)
+  readonly keyOf: KeyOf = id => {
+    const key = this.keys.get(id)
+    if (key !== null) return key
+    this.#learnPolicyKeys()
+    return this.keys.get(id)
   }
 
   #policyKeysOf = -1
 
-  /** Whoever a policy names by the key itself need not be a device of the log, so nobody could be asked for that key: it stands here with the policy. */
+  /** Whoever orders a domain is named by the key itself, and need not be a device of the log, so nobody could be asked for that key: it stands here with the policy. */
   #learnPolicyKeys(): void {
     const version = this.#authorityView?.version ?? -1
     if (this.#genesis === null || this.#policyKeysOf === version) return
     this.#policyKeysOf = version
     for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) for (const { verifier } of this.#finalityBindings(domain)) {
-      for (const key of isSequencePolicy(verifier.policy) ? sequenceMembers(verifier.policy).map(m => m.key) : keysNamedBy(verifier)) this.keys.add(key)
+      if (isSequencePolicy(verifier.policy)) for (const { key } of sequenceMembers(verifier.policy)) this.keys.add(hexToBytes(key))
     }
   }
 
@@ -11370,8 +11448,15 @@ export class LogSession {
     return {
       logId: this.logId,
       record: specOf,
-      keyOf: this.#keyOf,
-      learn: key => { this.keys.learn(key) },
+      keyOf: this.keyOf,
+      learn: (ids, keyOf, there) => {
+        for (const id of ids) {
+          if (there) this.#keysThere.add(bytesToHex(id))
+          if (this.keys.stays(id)) continue
+          const key = keyOf(id)
+          if (key !== null) this.keys.add(key)
+        }
+      },
       seedOf: by => [this.identity, ...this.orderingKey === null ? [] : [this.orderingKey]].find(k => equalBytes(principalIdSync(hexToBytes(k.publicKeyHex)), by))?.signingSeed ?? null,
       groupKey: async (label, epoch, ask) => this.getGroupKey(label, epoch)?.key ?? (ask && this.#online
         ? await this.#obtainGroupKey(label, epoch).catch((err: unknown) => { throwHostFault(err); return null }) : null),
@@ -11526,8 +11611,12 @@ export class LogSession {
     await this.#entries.send({
       one: (domain, items) => this.#submitEntries(domain, items),
       all: async entries => {
-        const taken = await this.#withHostClock(() => host.submitTogether(this.logId, { entries }))
-        if (taken.ok) for (const [i, { copy }] of taken.entries.entries()) this.#handIn(entries[i]!.domain, copy, entries[i]!)
+        const taken = await this.#withHostClock(() => host.submitTogether(this.logId, { entries: entries.map(e => this.#withoutKnown(e)) }))
+        // Refused, each goes by itself and hears what is wrong with it, a key the service lacks too
+        if (taken.ok) for (const [i, { copy }] of taken.entries.entries()) {
+          this.#handIn(entries[i]!.domain, copy, entries[i]!.entry)
+          this.#noteThere(entries[i]!)
+        }
         return taken.ok
       },
     })
@@ -11536,7 +11625,7 @@ export class LogSession {
   /** What this device can give of the votes on `domain` dated after `fromMs`. */
   peerVoteItems(domain: string, fromMs = -1): NegentropyItem[] { return this.#entries.items(votesDomain(domain)).filter(item => item.timestamp > fromMs) }
   /** The whole keys of who signed `entries`, votes among them, each once, as far as this device has them. */
-  signersKeys(entries: readonly Uint8Array[]): WholeKey[] { return signerKeys(entries, this.#keyOf) }
+  signersKeys(entries: readonly Uint8Array[]): WholeKey[] { return signerKeys(entries, this.keyOf) }
 
   peerVotes(domain: string, copies: readonly string[]): Uint8Array[] { return this.#entries.bytes(votesDomain(domain), copies) }
 
@@ -11544,7 +11633,7 @@ export class LogSession {
   ingestPeerVotes(domain: string, votes: readonly Uint8Array[], options: TakeOptions = {}): Promise<PeerIngestResult> {
     return this.#whileOpen(() => this.#whileRunning(async () => {
       if (this.#specOf(domain) === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-      const result = await this.#entries.take(votesDomain(domain), votes.map(entry => ({ entry })), 'peer', options)
+      const result = await this.#takeVotes(domain, votes.map(entry => ({ entry })), 'peer', options)
       if (this.#votesMoved.delete(domain)) {
         this.#emitEvidence([domain], options.from)
         await this.#refold([domain])
@@ -11615,7 +11704,7 @@ export class LogSession {
     }
     const free = asked.filter(({ copy, id }) => !keptBack.has(copy) && !this.contentGone(domain, id)), moved = await this.#handOut(domain, free.map(({ id }) => id))
     const entries = free.flatMap(({ copy, id }) => { const entry = moved.has(id) ? undefined : this.#entries.row(domain, copy)?.entry; return entry === undefined ? [] : [{ copy, entry }] })
-    return { entries, keys: signerKeys(entries.map(({ entry }) => entry), this.#keyOf), keptBack }
+    return { entries, keys: signerKeys(entries.map(({ entry }) => entry), this.keyOf), keptBack }
   }
 
   /**
@@ -11934,7 +12023,7 @@ export class LogSession {
       entries: this.#entries,
       store: this.#store,
       getGroupKey: (...args) => this.getGroupKey(...args),
-      keyOf: this.#keyOf,
+      keyOf: this.keyOf,
       sealForNow: items => sealForNow(this.#authoringAccess, items),
       publishDeclaredContent: (...args) => this.#publishDeclaredContent(...args),
       prepareInlineDeclaredContent: (domain, entries) => this.#prepareInlineDeclaredContent(domain, entries),
@@ -11958,6 +12047,7 @@ export class LogSession {
     const session = this
     return this.#authorityAccessView = {
       ingestEntries: (domain, entries, keys = []) => this.#takeEntries(domain, entries, 'service', { keys }),
+      passKeys: keys => this.passKeys(keys),
       pullDomain: (domain, initialPage) => this.#pullDomain(domain, initialPage),
       takeBootDelta: (domain, response, from) => this.#takeBootDelta(domain, response, from),
       repairServiceVotes: (domain, given) => this.#entries.again(votesDomain(domain), given),
@@ -12015,7 +12105,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       entries: this.#entries,
       logId: this.logId,
-      keyOf: this.#keyOf,
+      keyOf: this.keyOf,
       handOut: (...args) => this.#handOut(...args),
       unrestorable: (...args) => this.#unrestorable(...args),
       mayRestore: () => this.#mayRestore(),
@@ -12060,7 +12150,7 @@ export class LogSession {
       logGenesis: (...args) => this.#logGenesis(...args),
       entries: this.#entries,
       syncWithHost: (...args) => this.syncWithHost(...args),
-      keyOf: this.#keyOf,
+      keyOf: this.keyOf,
       importedHere: (domain, factId) => this.#engines.get(domain)?.hasImported(factId) === true || this.#settledEngines.get(domain)?.engine.hasImported(factId) === true,
       outcomeOf: (domain, factId, part) => this.#engines.get(domain)?.ahead.getOutcome(factId, part),
       refusalOf: factId => this.refusalOf(factId),
@@ -12073,7 +12163,7 @@ export class LogSession {
     if (this.#checkpointsAccessView !== undefined) return this.#checkpointsAccessView
     const session = this
     return this.#checkpointsAccessView = {
-      prunedBehind: this.#prunedBehind, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, entries: this.#entries,
+      prunedBehind: this.#prunedBehind, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, entries: this.#entries, keyOf: this.keyOf, keys: this.keys,
       finality: domain => this.finality(domain),
       decide: domain => this.#decide(domain),
       logRows: (domain, count) => this.#logRows(domain, count),
@@ -12131,6 +12221,8 @@ export class LogSession {
     return this.#authoringAccessView = {
       domainSpecs: this.#domainSpecs,
       now: this.#now,
+      keyOf: this.keyOf,
+      keyInLog: this.keyInLog,
       getGroupKey: (...args) => this.getGroupKey(...args),
       lowestEpochAt: (...args) => this.#lowestEpochAt(...args),
       get authorityView() { return session.#authorityView },

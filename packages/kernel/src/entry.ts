@@ -6,6 +6,7 @@
 import { blake3Key, blake3Keyed, blake3Sync, type Blake3Key, bytesToHex, compareBytes, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
+import { idOfKey, type KeyOf, wholeKeys, type WholeKey } from './keys.js'
 
 export const ENTRY_FORMAT = 2
 /** Entries signed together at most, and so the parts' and their way's bound too. */
@@ -59,7 +60,7 @@ export class EntryError extends Error {
 
 /** The key of one use of BLAKE3 in this format. */
 export const entryUse = (name: string) => blake3Key(blake3Sync(utf8(`chronolog/entry/v2/${name}`)))
-const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'), PROGRAM_ID = entryUse('id/program'),
+const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'),
   REQUEST = entryUse('request'), ONCE = entryUse('once'), EFFECT = entryUse('effect'), SENT = entryUse('sent'), TOGETHER = entryUse('together'), COMMAND = entryUse('command')
 const ENTRIES = utf8('chronolog/entries/v2'), ALONG = utf8('chronolog/entry-with/v2')
 
@@ -164,11 +165,6 @@ export function entryId(head: EntryHead, root: Uint8Array): Uint8Array {
   return hashPair(ID, blake3Sync(headBytes(head)), root)
 }
 
-/** The id of an entry that a program vouches for: one part, which everybody has who has the entry. */
-export function programEntryId(head: EntryHead, payload: Uint8Array): Uint8Array {
-  return hashPair(PROGRAM_ID, blake3Sync(headBytes(head)), blake3Sync(encodeKernelCbor(['do/0', payload])))
-}
-
 /** What an entry asks for. */
 export interface EntryRequest {
   /** Random, or made of the name its author gave it (`requestId`). */
@@ -234,14 +230,19 @@ export const sealingDigest = ({ group, epoch, nonce, ciphertext }: EntrySealing)
 /** The same for somebody who gets only the sealing's digest. */
 export const copyBySealing = (id: Uint8Array, sealing: Uint8Array): Uint8Array => hashPair(SENT, id, sealing)
 
-/** Part `index` as somebody is shown it who doesn't get the others. */
-export function showPart(seed: Uint8Array, parts: readonly EntryPart[], index: number): ShownPart {
+/** The parts at `indexes`, each as somebody is shown it who doesn't get the others. */
+export function showParts(seed: Uint8Array, parts: readonly EntryPart[], indexes: readonly number[]): ShownPart[] {
   assertNames(parts)
   const { levels, places } = partsTree(seed, parts)
-  const place = places[index]
-  if (place === undefined) throw new EntryError('ENTRY_PARTS', `no part ${index}`)
-  return { part: parts[index]!, salt: entrySalt(seed, index), place, way: levels.slice(0, -1).map((level, up) => level[place >> up ^ 1]!) }
+  return indexes.map(index => {
+    const place = places[index]
+    if (place === undefined) throw new EntryError('ENTRY_PARTS', `no part ${index}`)
+    return { part: parts[index]!, salt: entrySalt(seed, index), place, way: levels.slice(0, -1).map((level, up) => level[place >> up ^ 1]!) }
+  })
 }
+
+/** One of them. */
+export const showPart = (seed: Uint8Array, parts: readonly EntryPart[], index: number): ShownPart => showParts(seed, parts, [index])[0]!
 
 /** The root a shown part leads to, or null if it isn't one, or not the one called `name`. */
 export function shownPartRoot(shown: ShownPart, name: string): Uint8Array | null {
@@ -405,21 +406,35 @@ export interface SentEntry {
   readonly seal: EntrySeal
 }
 
-/** What gets sealed: the seed and all parts but `content`. */
-export function entryContents(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {
+/** Who signed something inside an entry besides whoever seals it: whom it names `with` it, and those of an entry it takes over or that a hidden author signed. */
+const signersInside = (parts: readonly EntryPart[]): Uint8Array[] => parts.flatMap(part => {
+  if (part[0] === 'with') return Array.isArray(part[1]) ? (part[1] as unknown[]).filter(isDigest) : []
+  if (part[0] !== 'entry') return []
+  const by = Array.isArray(part[1]) ? (part[1] as unknown[])[3] : null, inner = part[3]
+  return [...isDigest(by) ? [by] : [], ...Array.isArray(inner) && inner.every(Array.isArray) ? signersInside(inner as unknown as EntryPart[]) : []]
+})
+
+/**
+ * What gets sealed: the seed, all parts but `content`, and whole keys of those who signed inside, as far as they are here and the log may lack them (`inLog`).
+ * Those can't go beside it as elsewhere: the service would learn who they are, and nobody but the group could tell that one is missing.
+ */
+export function entryContents(seed: Uint8Array, parts: readonly EntryPart[], keyOf: KeyOf = () => null, inLog: (id: string) => boolean = () => false): Uint8Array {
   assertNames(parts)
-  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts])
+  const keys = wholeKeys(signersInside(parts).filter(id => !inLog(bytesToHex(id))), keyOf).sort((a, b) => compareBytes(a[1], b[1]))
+  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts, keys])
 }
 
 /** What was sealed in `sent`, or null if it doesn't give the root in clear: then this copy is none, for every member alike. */
-export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents: Uint8Array): { readonly seed: Uint8Array; readonly parts: readonly EntryPart[] } | null {
+export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents: Uint8Array): { readonly seed: Uint8Array; readonly parts: readonly EntryPart[]; readonly keys: readonly WholeKey[] } | null {
   try {
     const value = decodeKernelCbor(contents)
-    if (!Array.isArray(value) || value.length !== 2) return null
-    const [seed, sealed] = value as [Uint8Array, EntryPart[]]
-    if (!Array.isArray(sealed) || !sealed.every(Array.isArray) || sealed.some(([name]) => name === 'content')) return null
-    const parts = sent.content === null ? sealed : [sent.content.part, ...sealed]
-    return compareBytes(entryRoot(seed, parts), sent.root) === 0 ? { seed, parts } : null
+    if (!Array.isArray(value) || value.length !== 3) return null
+    const [seed, sealed, keys] = value as [Uint8Array, EntryPart[], WholeKey[]]
+    if (!Array.isArray(keys) || !Array.isArray(sealed) || !sealed.every(Array.isArray) || sealed.some(([name]) => name === 'content')) return null
+    const parts = sent.content === null ? sealed : [sent.content.part, ...sealed], inside = new Set(signersInside(parts).map(bytesToHex))
+    // Keys of those who signed in it, each once, and nothing else
+    if (keys.some((key, i) => { const id = idOfKey(key); return id === null || !inside.has(id) || (i > 0 && compareBytes(keys[i - 1]![1], key[1]) >= 0) })) return null
+    return compareBytes(entryRoot(seed, parts), sent.root) === 0 ? { seed, parts, keys } : null
   } catch { return null }
 }
 

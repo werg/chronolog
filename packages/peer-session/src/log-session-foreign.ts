@@ -5,8 +5,8 @@ import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import type { GivenEntry, SubmitEntryResult, DomainRecord, DomainLogGenesis, PublishedExportView } from './log-session-types.js'
 import { bytesToHex, hexToBytes, KEY_SCHEME, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { decodeEntry, encodeEntry, readEntry, signDrafts, type CommandOutcomeRecord, type LogEntry } from '@chronolog/kernel'
-import { entryHolds, keysById, type EntryLogs, type KeyOf } from './entry-log.js'
-import type { WholeKey } from './log-keys.js'
+import { entryHolds, type EntryLogs } from './entry-log.js'
+import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
 import { admitAs, delegationViewEntries, importSigners, viewSigners, type DelegationGrant, type DelegationViewChanges, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
 import { authorityGenesisOf, defaultDomainOf, familyListing, familyRootOf } from './log-session-genesis.js'
@@ -229,7 +229,7 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
   for (let pages = 0; pages < 10_000; pages++) {
     const page = await session.host.pullAfter(session.logId, domain, cursor, { votesAfter })
     checkPullProgress(page, cursor, votesAfter)
-    const keyOf = keysById(page.keys)
+    const keyOf = keysBeside(page.keys)
     for (const e of page.entries) {
       // The log took it back, or a checkpoint stands for it
       if (e.entry === undefined || e.at > base.throughMs) continue
@@ -300,7 +300,7 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
     const refuse = (code: string, reason: string) => results.push({ factId, ok: false, code, reason })
     if (entry.family !== root) refuse('FAMILY_IMPORT_TARGET', 'the entry does not name this log\'s fork family')
     else if (entry.wrong !== null || entry.commands.length === 0 || entry.says.length > 0) refuse('FAMILY_IMPORT_PARTS', 'only entries with commands are taken over')
-    else if (!entryHolds({ entry: signed, id, copy: id }, keysById(one.keys))) refuse('INVALID_SIGNATURE', 'the entry\'s signature does not hold')
+    else if (!entryHolds({ entry: signed, id, copy: id }, keysBeside(one.keys))) refuse('INVALID_SIGNATURE', 'the entry\'s signature does not hold')
     else if (known?.has(factId) || session.importedHere(domain, factId)) results.push({ factId, ok: true, known: true })
     else if (t < genesis.createdAtMs) refuse('BEFORE_GENESIS', `BEFORE_GENESIS: written at ${t}, before the log was created at ${genesis.createdAtMs}`)
     else {
