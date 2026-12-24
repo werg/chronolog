@@ -415,9 +415,9 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   - *`status().waiting`* says what a member waits for and whom: answers after a start (`asking`), or a new key (`journal-lost`).
 
 - **An effect's id comes from its entry.** Breaking. `ctx.effectId(slot)` is a hash of the entry's id, the command's place in it and the slot, and no longer of the operation id. So nobody who doesn't know the entry can test guesses at what it asks for. The argument `generation` is gone. A write signed anew has other ids, and what may happen only once needs `once`. A query can't ask for an effect's id any more.
+  - *Gone:* `applicationEffectId` and `commandRequestKey` of `chronolog:crypto`, now `crypto@6`, and of `@chronolog/peer-session/effects`. `effectId(entry, command, slot)` of `@chronolog/kernel` gives the same id outside a program.
 - **What a batch names is never lost.** A service refused an entry whose author had been removed by its date, although whoever orders had taken it before the removal was final there. Its device then forgot it, and later devices could not get it. A device now keeps what a batch names, a service takes it from anybody once it has the batch, and `putCertificates` and `certificatesAfter` say which entries the service lacks (`wants`).
 - **A write signed again after a late refusal counts once.** With `onLateRefusal: 'rebase'` the domain counts the request once, for 32 days from the write's date or as `once` says. Before, both tries counted if what the first was refused for fell away again. `operationId` is no longer required with it.
-  - *Gone:* `applicationEffectId` and `commandRequestKey` of `chronolog:crypto`, now `crypto@6`, and of `@chronolog/peer-session/effects`. `effectId(entry, command, slot)` of `@chronolog/kernel` gives the same id outside a program.
 
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.
   - *Standard programs:* `chronolog/groups`, `chronolog/keybox`, `chronolog/observations`, `chronolog/exports` and `chronolog/retention`, and `sealRecipientsPolicy` and `groupBoxPolicy` of `chronolog/rls`. A log's key groups are part of its authority, as before.
