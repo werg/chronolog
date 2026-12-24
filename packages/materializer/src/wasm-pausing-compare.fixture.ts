@@ -11,6 +11,8 @@ import { PausingRunner, type PausedState, type PausingOutcome } from './wasm-pau
 export const OPTIONS = { memoryMaxBytes: 8 << 16, allowWasiImports: true, allowProcImports: true } as const
 /** Fuel that most random programs do not use up. */
 export const MOST = 20_000n
+/** Room for hardly a call on the engine's stack, in units of depth: a program must not be able to tell. */
+export const TINY = 3
 
 export interface Seen { status: string; value: unknown; fuel: bigint | null; memory: string; calls: readonly number[] }
 export const digest = (bytes: Uint8Array): string => { let h = 0x811c_9dc5; for (const b of bytes) h = Math.imul(h ^ b, 0x0100_0193); return `${bytes.length}:${h >>> 0}` }
@@ -60,11 +62,11 @@ function* some(n: number, most: number): Generator<number> { for (let i = 0; i <
 
 /**
  * Runs a program that is stopped wherever `stopAt` says, each time to go on in a fresh instance. `slice`: what a resumed
- * program's slice mark is; at -1 it is not asked again. Returns how often it was asked, and the pages it asked for.
+ * program's slice mark is; at -1 it is not asked again. `stack`: how much of the engine's it has. Returns how often it was asked, and the pages it asked for.
  */
-function stopping(program: PausingProgram, entry: string, args: readonly (number | bigint)[], fuel: bigint, expected: Seen, stopAt: (poll: number) => boolean, label: string, slice = fuel): { readonly polls: number; readonly misses: number } {
+function stopping(program: PausingProgram, entry: string, args: readonly (number | bigint)[], fuel: bigint, expected: Seen, stopAt: (poll: number) => boolean, label: string, slice = fuel, stack?: number): { readonly polls: number; readonly misses: number } {
   let polls = 0
-  const host = new Host(), runner = new PausingRunner(program, host.imports, () => stopAt(polls++))
+  const host = new Host(), runner = new PausingRunner(program, host.imports, () => stopAt(polls++), [], stack)
   let outcome = runner.start(entry, args, fuel, fuel)
   while (outcome.status === 'stopped') outcome = runner.resume(outcome.state, slice)
   deepStrictEqual(ofRun(outcome, fuel, host), expected, label)
@@ -81,6 +83,7 @@ export function compareCall(bytes: Uint8Array, entry: string, args: readonly (nu
   }
   const { polls } = stopping(program, entry, args, fuel, expected, () => false, label)
   for (const i of some(polls, most)) stopping(program, entry, args, fuel, expected, poll => poll === i, `${label}, stopped at ${i} of ${polls}`)
+  stopping(program, entry, args, fuel, expected, () => false, `${label}, hardly any stack`, fuel, TINY)
   return expected.status
 }
 
@@ -90,9 +93,9 @@ export function compareFuels(seed: number): string[] {
   if (!WebAssembly.validate(bytes)) throw new Error(`the generator's own mistake: ${seed}`)
   const program = compilePausing(bytes, OPTIONS), used = reference(bytes, entry, args, MOST).fuel ?? MOST
   const fuels = new Set([MOST, 0n, 1n, used, used - 1n, used + 1n, used / 2n, used / 3n, ...Array.from({ length: 12 }, (_, i) => used * BigInt(i + 1) / 13n)])
-  return [...fuels].filter(fuel => fuel >= 0n).map(fuel => {
-    const host = new Host(), expected = reference(bytes, entry, args, fuel)
-    deepStrictEqual(ofRun(new PausingRunner(program, host.imports).start(entry, args, fuel), fuel, host), expected, `program ${seed}, fuel ${fuel}`)
+  return [...fuels].filter(fuel => fuel >= 0n).map((fuel, i) => {
+    const host = new Host(), expected = reference(bytes, entry, args, fuel), stack = i % 3 === 2 ? TINY : undefined
+    deepStrictEqual(ofRun(new PausingRunner(program, host.imports, undefined, [], stack).start(entry, args, fuel), fuel, host), expected, `program ${seed}, fuel ${fuel}, stack ${stack}`)
     return expected.status
   })
 }
@@ -100,14 +103,16 @@ export function compareFuels(seed: number): string[] {
 /** One random program stopped at up to 12 places it passes, and at all of them. Returns how many runs were stopped. */
 export function compareStops(seed: number): number {
   const { bytes, entry, args } = randomModule(seed), program = compilePausing(bytes, OPTIONS), expected = reference(bytes, entry, args, MOST)
-  const run = (stopAt: (poll: number) => boolean, label: string, slice = MOST): number => stopping(program, entry, args, MOST, expected, stopAt, `program ${seed}, ${label}`, slice).polls
+  const run = (stopAt: (poll: number) => boolean, label: string, slice = MOST, stack?: number): number => stopping(program, entry, args, MOST, expected, stopAt, `program ${seed}, ${label}`, slice, stack).polls
   const polls = run(() => false, 'not stopped')
   let runs = 0
+  if (run(() => false, 'hardly any stack', MOST, TINY) !== polls) throw new Error(`program ${seed} is asked more or less often with hardly any stack`)
   if (polls > 0 && polls <= 400) { run(() => true, 'stopped everywhere'); runs++ }
   for (const i of some(polls, 12)) {
     run(poll => poll === i, `stopped at ${i} of ${polls}`)
+    run(poll => poll === i, `stopped at ${i} of ${polls}, hardly any stack`, MOST, TINY)
     run(poll => poll === i, `stopped at ${i} of ${polls} and not asked again`, -1n)
-    runs += 2
+    runs += 3
   }
   return runs
 }
@@ -131,18 +136,18 @@ export function comparePages(seed: number): { readonly misses: number; readonly 
   return { misses, leftOut: proved - checked }
 }
 
-/** The state of one random program at every fifth of its first stops, stopped at all before it and at none. Returns how many were compared. */
+/** The state of one random program at every fifth of its first stops: stopped at all before it, and at none and with hardly any stack. Returns how many were compared. */
 export function compareFrames(seed: number): number {
   const { bytes, entry, args } = randomModule(seed), program = compilePausing(bytes, OPTIONS)
-  const states = (stopAt: (poll: number) => boolean): PausedState[] => {
+  const states = (stopAt: (poll: number) => boolean, stack?: number): PausedState[] => {
     let polls = 0
-    const host = new Host(), runner = new PausingRunner(program, host.imports, () => stopAt(polls++)), out: PausedState[] = []
+    const host = new Host(), runner = new PausingRunner(program, host.imports, () => stopAt(polls++), [], stack), out: PausedState[] = []
     for (let outcome = runner.start(entry, args, MOST, MOST); outcome.status === 'stopped'; outcome = runner.resume(outcome.state, MOST)) out.push(outcome.state)
     return out
   }
   const all = states(poll => poll < 40), few = all.map((state, i) => ({ state, i })).filter(({ i }) => i % 5 === 4)
   for (const { state, i } of few) {
-    const [alone] = states(poll => poll === i)
+    const [alone] = states(poll => poll === i, TINY)
     deepStrictEqual([digest(alone!.frames), alone!.globals, digest(alone!.memory)], [digest(state.frames), state.globals, digest(state.memory)], `program ${seed}, stop ${i}`)
   }
   return few.length

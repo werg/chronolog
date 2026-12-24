@@ -150,6 +150,8 @@ export interface PageChecks {
 
 /** What a function has that decides where it may stop, read without its operand types. */
 export interface BodySummary {
+  /** Locals it declares, without its parameters. */
+  readonly locals: number
   readonly loops: boolean
   readonly indirect: boolean
   /** Functions it calls directly, one entry for each call. */
@@ -167,7 +169,8 @@ function signed32(r: WasmReader): number {
 
 export function summarizeBody(body: Uint8Array): BodySummary {
   const r = new WasmReader(body)
-  for (let groups = r.u32(); groups > 0; groups--) { r.u32(); r.byte() }
+  let locals = 0
+  for (let groups = r.u32(); groups > 0; groups--) { locals += r.u32(); r.byte() }
   let loops = false, indirect = false, instructions = 0
   const calls: number[] = []
   while (!r.done) {
@@ -178,7 +181,7 @@ export function summarizeBody(body: Uint8Array): BodySummary {
     else if (op === 0x11) indirect = true
     skipImmediates(r, op, POLICY)
   }
-  return { loops, indirect, calls, instructions }
+  return { locals, loops, indirect, calls, instructions }
 }
 
 interface Frame {

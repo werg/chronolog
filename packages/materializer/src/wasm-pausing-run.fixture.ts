@@ -1,9 +1,9 @@
 /** Runs a program of `compilePausing` from its start or from a stop, each time in a fresh instance. */
 import { F32, F64 } from './wasm-body-walk.js'
-import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
+import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
-  PAUSE_ABSENT, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_SLICE, PAUSE_TAG,
-  pauseGlobal, pauseGlobalBits, pauseResume, type PausingProgram,
+  PAUSE_ABSENT, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_SLICE,
+  PAUSE_STACK_DEPTH, PAUSE_TAG, pauseGlobal, pauseGlobalBits, pauseResume, pauseReturn, type PausingFrame, type PausingProgram,
 } from './wasm-pausing.js'
 
 /** Where a stopped program is: all that a fresh instance needs to go on. */
@@ -83,8 +83,10 @@ export class PausingRunner {
   readonly #resume = new Map<number, { readonly module: WebAssembly.Module; readonly callees: readonly number[] }>()
   /** Whether the program was told to stop in this run. */
   #stopping = false
-  /** `signals`: those queued for the program, which takes them where it waits and where it goes on after a stop. */
-  constructor(readonly program: PausingProgram, readonly imports: WebAssembly.Imports = {}, readonly stopNow: () => boolean = () => false, readonly signals: number[] = []) {
+  /** How often frames were set aside, in all runs. */
+  moves = 0
+  /** `stack`: the units of depth on the engine's stack before they are. `signals`: those queued for the program, which takes them where it waits and where it goes on after a stop. */
+  constructor(readonly program: PausingProgram, readonly imports: WebAssembly.Imports = {}, readonly stopNow: () => boolean = () => false, readonly signals: number[] = [], readonly stack = PAUSE_STACK_DEPTH) {
     this.#module = new WebAssembly.Module(program.bytes)
   }
 
@@ -102,7 +104,7 @@ export class PausingRunner {
     ;(e[PAUSE_SLICE] as WebAssembly.Global).value = slice
     if (this.lazy && PAUSE_ABSENT in e) this.#pages = new LazyPages(e, new Uint8Array((e[PAUSE_MEMORY] as WebAssembly.Memory).buffer).slice())
     prepare?.(e)
-    return { ...this.#run(e, entry, () => (e[entry] as (...values: readonly (number | bigint)[]) => PausingValue)(...args)), exports: e }
+    return { ...this.#run(e, entry, [], () => (e[entry] as (...values: readonly (number | bigint)[]) => PausingValue)(...args)), exports: e }
   }
 
   /** `prepare`: as for `start`, once the state is in its place. */
@@ -110,7 +112,6 @@ export class PausingRunner {
     const unpacked = this.program.unpackFrames(this.signals.length > 0 ? this.program.withSignals(state.frames) : state.frames, state.entry)
     if (unpacked === null) throw new Error('PAUSING_FRAMES_INVALID')
     const e = this.#instance()
-    const { bytes: frames, functions } = unpacked
     const memory = e[PAUSE_MEMORY] as WebAssembly.Memory | undefined
     if (memory !== undefined) {
       const missing = state.memory.length - memory.buffer.byteLength
@@ -123,10 +124,13 @@ export class PausingRunner {
       else (e[pauseGlobal(index)] as WebAssembly.Global).value = state.globals[i]!
     })
     ;(e[PAUSE_SLICE] as WebAssembly.Global).value = slice
-    new Uint8Array((e[PAUSE_FRAMES] as WebAssembly.Memory).buffer).set(frames, PAUSE_FRAMES_BASE)
-    ;(e[PAUSE_FRAMES_END] as WebAssembly.Global).value = PAUSE_FRAMES_BASE + frames.length
     prepare?.(e)
-    for (const number of functions) {
+    return { ...this.#run(e, state.entry, this.program.frames(unpacked.bytes)), exports: e }
+  }
+
+  /** Puts the form of these functions that begins at a frame into the instance. */
+  #load(e: Record<string, WebAssembly.ExportValue>, functions: Iterable<number>): void {
+    for (const number of new Set(functions)) {
       let resume = this.#resume.get(number)
       if (resume === undefined) {
         const { bytes, callees } = this.program.resumeModule([number])
@@ -136,14 +140,56 @@ export class PausingRunner {
       for (const callee of resume.callees) called[callee] = (e[PAUSE_CALLEES] as WebAssembly.Table).get(callee) as WebAssembly.ExportValue
       new WebAssembly.Instance(resume.module, { ...this.imports, [PAUSE_MODULE]: e, [PAUSE_FUNCTIONS]: called })
     }
-    const { results } = this.program.entries.get(state.entry)!
-    return { ...this.#run(e, state.entry, e[pauseResume(results)] as () => PausingValue), exports: e }
   }
 
   /** Around a function of the host that reads or writes the program's memory. */
   host<T>(call: () => T): T { return this.#pages === null ? call() : this.#pages.host(call) }
 
-  #run(e: Record<string, WebAssembly.ExportValue>, entry: string, call: () => PausingValue): PausingOutcome {
+  /**
+   * Runs the program from its entry (`start`) or its frames, outermost first. When the stack is full its frames are set
+   * aside, and the innermost come back: half a stack of them, so that a program that goes up and down moves few. The same
+   * when those have returned.
+   */
+  #run(e: Record<string, WebAssembly.ExportValue>, entry: string, aside: PausingFrame[], start?: () => PausingValue): PausingOutcome {
+    const global = (name: string): WebAssembly.Global => e[name] as WebAssembly.Global
+    const memory = new Uint8Array((e[PAUSE_FRAMES] as WebAssembly.Memory).buffer), depthOf = (frames: readonly PausingFrame[]): number => frames.reduce((n, f) => n + f.weight, 0)
+    const written = (): PausingFrame[] => this.program.frames(memory.slice(PAUSE_FRAMES_BASE, global(PAUSE_FRAMES_END).value as number))
+    const loaded = new Set<number>()
+    const goOn = (): PausingValue => {
+      const on: PausingFrame[] = []
+      do on.unshift(aside.pop()!); while (aside.length > 0 && depthOf(on) + aside.at(-1)!.weight <= this.stack / 2)
+      // The results of the call that has returned lie there already
+      let end = global(PAUSE_FRAMES_END).value as number
+      for (const { bytes } of [...on].reverse()) { memory.set(bytes, end); end += bytes.length }
+      global(PAUSE_FRAMES_END).value = end
+      const missing = written().map(f => f.number).filter(n => !loaded.has(n))
+      this.#load(e, missing)
+      for (const n of missing) loaded.add(n)
+      const below = depthOf(aside)
+      global(WASM_DEPTH_GLOBAL_EXPORT).value = below
+      global(PAUSE_LIMIT).value = Math.min(below + this.stack, this.program.maxDepth)
+      return (e[aside.length === 0 ? pauseResume(on[0]!.results) : pauseReturn(on[0]!.results)] as () => PausingValue)()
+    }
+    global(PAUSE_LIMIT).value = this.stack
+    return this.#finish(e, entry, () => {
+      let step = start ?? goOn
+      for (;;) {
+        try {
+          const value = step()
+          if (aside.length === 0) return value
+        } catch (error) {
+          if (!(error instanceof Exception && error.is(e[PAUSE_TAG]))) throw error
+          aside.push(...written())
+          global(PAUSE_FRAMES_END).value = PAUSE_FRAMES_BASE
+          if (this.#stopping) throw error
+          this.moves++
+        }
+        step = goOn
+      }
+    }, aside)
+  }
+
+  #finish(e: Record<string, WebAssembly.ExportValue>, entry: string, call: () => PausingValue, aside: readonly PausingFrame[]): PausingOutcome {
     const pages = this.#pages
     return this.#outcome(e, entry, pages === null ? call : () => {
       try { return call() } finally {
@@ -151,22 +197,22 @@ export class PausingRunner {
         this.misses += pages.misses
         this.#pages = null
       }
-    })
+    }, aside)
   }
 
-  #outcome(e: Record<string, WebAssembly.ExportValue>, entry: string, call: () => PausingValue): PausingOutcome {
+  #outcome(e: Record<string, WebAssembly.ExportValue>, entry: string, call: () => PausingValue, aside: readonly PausingFrame[]): PausingOutcome {
     const global = (name: string): WebAssembly.Global => e[name] as WebAssembly.Global
     this.#stopping = false
     try { return { status: 'returned', value: call() } } catch (error) {
       if (error instanceof Exception && error.is(e[PAUSE_TAG])) {
         // Left over from the last host call. The frames say how deep the program is, from where its entry was called: here from nowhere
         global(WASM_DEPTH_GLOBAL_EXPORT).value = 0
-        const memory = e[PAUSE_MEMORY] as WebAssembly.Memory | undefined
+        const memory = e[PAUSE_MEMORY] as WebAssembly.Memory | undefined, frames = Buffer.concat([...aside].reverse().map(f => f.bytes))
         return { status: 'stopped', state: {
           entry, memory: memory === undefined ? new Uint8Array(0) : new Uint8Array(memory.buffer).slice(),
           globals: this.program.globals.map(({ index, type }) => type === F32 || type === F64
             ? (e[pauseGlobalBits(index).get] as () => number | bigint)() : global(pauseGlobal(index)).value as number | bigint),
-          frames: this.program.packFrames(new Uint8Array((e[PAUSE_FRAMES] as WebAssembly.Memory).buffer).subarray(PAUSE_FRAMES_BASE, global(PAUSE_FRAMES_END).value as number)),
+          frames: this.program.packFrames(frames),
         } }
       }
       if (!(error instanceof WebAssembly.RuntimeError)) throw error
@@ -174,7 +220,7 @@ export class PausingRunner {
       // Each function takes its frame away before the program goes on
       if (global(PAUSE_FRAMES_END).value !== PAUSE_FRAMES_BASE) throw new Error('PAUSING_FRAMES_INVALID', { cause: error })
       if ((global(WASM_FUEL_GLOBAL_EXPORT).value as bigint) <= 0n) return { status: 'fuel_exhausted' }
-      return { status: (global(WASM_DEPTH_GLOBAL_EXPORT).value as number) > WASM_MAX_CALL_DEPTH ? 'stack_exhausted' : 'trapped' }
+      return { status: (global(WASM_DEPTH_GLOBAL_EXPORT).value as number) > this.program.maxDepth ? 'stack_exhausted' : 'trapped' }
     }
   }
 }

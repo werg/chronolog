@@ -159,6 +159,22 @@ The program then stops at waits also when a slice's fuel is not what the host is
 `io+fuel`: under `io` the slice's mark stays at -1. Different from today: a program that asks the host at a stop and is told to go on
 does not look for signals there.
 
+### 7. Calls nested deeper than the engine's stack
+
+A function that can recurse compares its depth on entry with a limit that the host sets (`PAUSE_LIMIT`). Above it the call
+stops there, like at the end of a slice. The host sets the frames aside and goes on with that call and the frames around it
+that fill half a stack. When the outermost of these returns, its results are left as one more frame, of a function
+that gives them to the frame below, and the next half stack comes back. No value passes through the host.
+
+A program cannot tell. It is asked to stop at the same places, its frames at a stop are the same bytes, and nothing is
+charged for moving them: between two moves lie as many calls or returns as a fixed share of the frames moved. So how much of its
+stack an engine gives is its own affair and can differ from device to device. What is the same everywhere is `maxDepth`, the
+depth at which a program ends, counted in it as before. At 1,024, the default, it is the canonical program's.
+
+That differs from today, where moving is charged and the chunks on the stack are part of a checkpoint. A function of more than
+504 units (about 8,000 locals) is called only as deep as the canonical program goes, so that nothing large is moved
+for a small call. The memory for frames is as large as those of a full stack can be, which is known from the module.
+
 ## A frame
 
 `live values…, site, function` for each call under way, innermost first. Live means: read later on some way
@@ -193,25 +209,23 @@ It is plain TypeScript without Binaryen, whose 10 MB no longer have to load wher
    instance, and have to end as the canonical one. Frames have to be the same whatever was stopped before.
 4. Built. Page checks with what is known. In the tests every page is absent and garbage until the program asks for it, and
    a build that proves its checks tells the host of each access that it does not check.
-5. Built. Waits and signals, below. Not yet: deep calls, side modules and `fork`, which use the same frames: see "The switch".
+5. Built. Waits, signals and deep calls. Not yet: side modules and `fork`, which use the same frames: see "The switch".
 6. CPython, the C compiler and the libraries of the OS image under both, then Asyncify goes. CPython ran once by hand so
    far: all pages absent, stopped 44 times, with the memory, output and fuel of the canonical module.
 
 ## Tests
 
 `wasm-pausing.test.ts` compares the first few random programs. `npx tsx bench/pausing/search.ts first count` compares as
-many as wanted (in every second one the host's function may have to wait): at 20 fuel limits, stopped at the places they pass, with all pages absent, and frame by frame.
+many as wanted (in every second one the host's function may have to wait): at 20 fuel limits, stopped at the places they pass, with all pages absent, with room for hardly a call on the engine's stack, and frame by
+frame.
 
 ## The switch
 
 What has to be there before Asyncify can go:
 
-- **Deep calls.** Today a function whose chunk is full asks the host to run it on an empty stack
-  ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md)). Here the same can be a stop on entry: the frames below move to
-  the host's memory, the function begins with its arguments on an empty stack, and its caller goes on through its second
-  form. The depths at which this happens and what it costs have to stay those of today.
 - **Side modules.** Their functions need numbers of their own in a frame, and calls between modules take the depth
-  parameter along.
+  parameter along. A constructor that the host calls in `dlopen` runs above the program's frames, which cannot move then: the
+  host has to leave it room by a lower limit.
 - **Fork and programs built for deep calls.** A fork is a stop whose frames are resumed twice. But what
   `compileWasmFork` and `compileDeepCalls` write today is the program itself, which is then metered, hashed and proven. To
   replace them changes the hashes of these programs, and the metered form and the proof guest need a way to save and
@@ -222,7 +236,7 @@ What has to be there before Asyncify can go:
   snapshot. The format of a checkpoint and the transform's name change.
 - **The programs of the OS image** are built again, which then takes seconds, or not built ahead at all.
 
-What goes with the first four: Binaryen in `wasm-continuation-compiler.ts`, the stripped copies
+What goes then: Binaryen in `wasm-continuation-compiler.ts`, the stripped copies
 (`wasm-strip-residency.ts`) and the patches in `tools/binaryen`. Binaryen is out of what the runtime loads once
 `wasm-fork-compiler.ts` is replaced too. The tests use its text parser and can go on doing so. The pass does not use its
 optimizer.

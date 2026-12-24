@@ -3,7 +3,7 @@ import { setImmediate as breathe } from 'node:timers/promises'
 import { describe, expect, it } from 'vitest'
 import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { assemble, PROGRAM, randomProgram } from './wasm-deep-calls-test-programs.js'
-import { compareCall, compareFrames, compareFuels, comparePages, compareStops, Host, MOST, ofRun, OPTIONS, reference } from './wasm-pausing-compare.fixture.js'
+import { compareCall, compareFrames, compareFuels, comparePages, compareStops, Host, MOST, ofRun, OPTIONS, reference, TINY } from './wasm-pausing-compare.fixture.js'
 import { compilePausing } from './wasm-pausing.js'
 import { nestedModule, randomModule } from './wasm-pausing-programs.fixture.js'
 import { PausingRunner, type PausingOutcome } from './wasm-pausing-run.fixture.js'
@@ -120,6 +120,19 @@ describe('the pausing pass', () => {
       }
     })
 
+    it('goes on with the wait alone on the stack in a program none of whose functions returns such a value', () => {
+      const bytes = assemble(`(module (import "chronolog_proc" "await_input" (func $await (param i32) (result i32))) (memory (export "memory") 1 1)
+        (func (export "run") (local ${'i32 '.repeat(30)}) (i32.store (i32.const 0) (call $await (i32.const 5)))))`)
+      // The caller weighs more than half of the stack, so its frame does not come back with that of the wait
+      let ready = false
+      const runner = new PausingRunner(compilePausing(bytes, WAITING), { chronolog_proc: { await_input: () => ready ? 3 : 0 } }, () => true, [], TINY), stopped = runner.start('run', [], 10_000n)
+      if (stopped.status !== 'stopped') throw new Error(stopped.status)
+      ready = true
+      const ended = runner.resume(stopped.state)
+      expect(ended).toMatchObject({ status: 'returned', value: undefined })
+      expect(new DataView((ended.exports['memory'] as WebAssembly.Memory).buffer).getUint32(0, true)).toBe(3)
+    })
+
     it('hands on the refusal when it goes on and there is still nothing', () => {
       const bytes = assemble(READS('(call $read (i32.const 0) (i32.const 8) (i32.const 1) (i32.const 16))'))
       let memory!: WebAssembly.Memory
@@ -224,7 +237,7 @@ describe('the pausing pass', () => {
   it('refuses a program one of whose functions no engine would take in the form that begins at a frame', () => {
     const deep = (operands: number): Uint8Array => assemble(`(module (func $work (loop $l (br_if $l (i32.const 0)))) (func (export "run") (result i32)
       ${'(i32.const 1) '.repeat(operands)} ${'(call $work) '.repeat(4000)} ${'(i32.add) '.repeat(operands - 1)}))`)
-    expect(compilePausing(deep(20), OPTIONS).functions).toBe(2)
+    expect(() => compilePausing(deep(20), OPTIONS)).not.toThrow()
     expect(() => compilePausing(deep(900), OPTIONS)).toThrow('WASM_MODULE_REJECTED:wasm_limit_function_size')
   }, 60_000)
 
@@ -235,6 +248,32 @@ describe('the pausing pass', () => {
       ['even', [901n], 'returned'], ['even', [5000n], 'stack_exhausted'], ['table', [2], 'returned'], ['table', [3], 'trapped'], ['ping', [300, 1.5, 0.25], 'returned'],
       ['edge', [40, 9], 'returned'], ['mark', [500], 'returned'], ['crash', [700], 'trapped'], ['size', [], 'returned'], ['grow', [], 'returned'],
     ] as const) expect(compareCall(bytes, entry, args, 200_000n, 8), `${entry}(${args.join()})`).toBe(end)
+  }, 60_000)
+
+  it('nests calls deeper than the engine\'s stack holds, and ends them at the same one however much of it there is', () => {
+    const bytes = assemble(PROGRAM), plain = new WebAssembly.Instance(new WebAssembly.Module(bytes as BufferSource)).exports as Record<string, (...args: (number | bigint)[]) => number | bigint>
+    const deep = compilePausing(bytes, { ...OPTIONS, maxDepth: 6000 }), shallow = compilePausing(bytes, OPTIONS), fuel = 10_000_000n
+    const run = (program: typeof deep, entry: string, args: readonly (number | bigint)[], stack?: number, stopAt = -1) => {
+      let polls = 0, longest = 0
+      const runner = new PausingRunner(program, {}, () => polls++ === stopAt, [], stack)
+      let outcome = runner.start(entry, args, fuel, fuel)
+      while (outcome.status === 'stopped') { longest = Math.max(longest, outcome.state.frames.length); outcome = runner.resume(outcome.state, fuel) }
+      return { status: outcome.status, value: outcome.status === 'returned' ? outcome.value : null, fuel: fuel - ((outcome.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global).value as bigint), moves: runner.moves, polls, longest }
+    }
+    for (const [entry, args] of [['sum', [5000]], ['even', [5000n]], ['ping', [2500, 1.5, 0.5]], ['mark', [5000]], ['edge', [5000, 9]]] as const) {
+      const whole = run(deep, entry, args)
+      expect(whole, entry).toMatchObject({ status: 'returned', value: plain[entry]!(...args) })
+      expect(whole.moves, entry).toBeGreaterThan(3)
+      expect(whole.moves, entry).toBeLessThan(20)
+      expect(run(shallow, entry, args), entry).toMatchObject({ status: 'stack_exhausted' })
+      const { status, value, fuel, polls } = whole, half = Math.floor(polls / 2)
+      for (const [stack, stopAt] of [[100, -1], [undefined, half], [100, half]] as const) expect(run(deep, entry, args, stack, stopAt), `${entry}, ${stack}, ${stopAt}`).toMatchObject({ status, value, fuel })
+    }
+    expect(run(deep, 'sum', [5000], undefined, 5000).longest).toBeGreaterThan(5000 * 12)
+    // `sum(n)` is n + 1 calls, each a unit of depth
+    for (const stack of [undefined, 100]) expect([5999, 6000].map(n => run(deep, 'sum', [n], stack).status)).toEqual(['returned', 'stack_exhausted'])
+    // A trap far down is a trap
+    expect(run(deep, 'crash', [5000]).status).toBe('trapped')
   }, 60_000)
 
   it('runs programs that nest calls at random as the canonical module does', () => {
