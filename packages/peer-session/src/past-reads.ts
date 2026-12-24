@@ -462,7 +462,12 @@ export class PastReads {
   async outcomes(domain: string): Promise<SettledOutcomes | null> {
     await this.#at.session.holdEarlier(domain)
     // A device that opened again may know the authority from later on only
-    await this.#at.coverAuthority([domain], Math.min(this.#at.settledHistory.get(domain)?.[0]?.entry.head.at ?? Number.POSITIVE_INFINITY, this.#at.bases.get(domain)?.positionMs ?? Number.POSITIVE_INFINITY))
+    try {
+      await this.#at.coverAuthority([domain], Math.min(this.#at.settledHistory.get(domain)?.[0]?.entry.head.at ?? Number.POSITIVE_INFINITY, this.#at.bases.get(domain)?.positionMs ?? Number.POSITIVE_INFINITY))
+    } catch (error) {
+      if ((error as { readonly code?: string } | null)?.code === 'AUTHORITY_HISTORY_UNAVAILABLE') return null
+      throw error
+    }
     const last = this.#at.settledHistory.get(domain)?.at(-1), base = this.#at.bases.get(domain)
     if (last === undefined) return null
     const from = this.#outcomes.get(domain) ?? null, version = this.#at.view()?.version ?? -1, items: FoldItem[] = [], entries: FoldedEntry[] = []
