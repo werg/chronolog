@@ -7,7 +7,7 @@
  * operations by id, members, invitations, content).
  */
 import type { WriteResult } from '@chronolog/kernel'
-import { branchWrite } from './branch-history.js'
+import { branchWrite } from './branch-write.js'
 import { errorDetails, operationError, SessionError } from './operation-error.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
 import { assertKnownOptions, optionKeys, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
@@ -131,7 +131,9 @@ type OwnerMessage =
       readonly grants: Readonly<Record<string, readonly string[]>>
     }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'extension'; readonly message: unknown }
-  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'signal'; readonly subscription: number; readonly signal: LogSignal }
+  /** The next of what a client reads as it comes (`signals.subscribe`, `deviceNumbers`), or why no more does. */
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'next'; readonly subscription: number; readonly value: unknown }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'broke'; readonly subscription: number; readonly code: string; readonly message: string }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'presence'; readonly entries: readonly LogPresenceEntry[]; readonly members: readonly LogPresenceMember[]; readonly state?: unknown }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'peers'; readonly enabled: boolean; readonly peers: readonly LogPeerInfo[] }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'contentProgress'; readonly progress: ContentProgress }
@@ -157,7 +159,7 @@ const approverPort = () => import(/*! @chronolog-lazy */ './approver-port.js')
 const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signersWaiting', 'takenOver',
   'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'circles', 'openSealed', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
-  'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
+  'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'deviceNumbers', 'unsubscribe',
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.state', 'presence.list', 'presence.members', 'peers.list',
   'releases', 'routes', 'history', 'exportHistory', 'simulate', 'call.abort',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
@@ -221,6 +223,19 @@ export function serveLogApplication(
   }
   const wire = (op: WireOperation | null): WireOperation | null => (op === null ? null : { id: op.id, operationId: op.operationId, commandIds: op.commandIds })
   const subscriptions = new Map<number, AbortController>()
+  /** Sends the client what `source` gives, one after the other, until it says `unsubscribe`. */
+  const sendEach = (subscription: number, source: (signal: AbortSignal) => AsyncIterable<unknown>): void => {
+    if (!Number.isSafeInteger(subscription) || subscriptions.has(subscription)) throw Object.assign(new Error('LOG_SUBSCRIPTION_INVALID'), { code: 'LOG_SUBSCRIPTION_INVALID' })
+    const stop = new AbortController()
+    subscriptions.set(subscription, stop)
+    void (async () => {
+      try {
+        for await (const value of source(stop.signal)) post({ protocol: LOG_OWNER_PROTOCOL, event: 'next', subscription, value })
+      } catch (error) {
+        post({ protocol: LOG_OWNER_PROTOCOL, event: 'broke', subscription, code: codeOf(error), message: error instanceof Error ? error.message : String(error) })
+      } finally { subscriptions.delete(subscription) }
+    })()
+  }
   /** Topics this attachment joined (released when it detaches). */
   const joins = new Map<string, number>()
   /** Topic affinity leases this attachment joined (released when it detaches). */
@@ -533,21 +548,9 @@ export function serveLogApplication(
       const { signal: _ignored, ...rest } = sendOptions ?? {}
       return session.signals.send(topic, payload, rest)
     },
-    'signals.subscribe': (subscription: number, topics?: readonly string[]) => {
-      if (!Number.isSafeInteger(subscription) || subscriptions.has(subscription)) throw Object.assign(new Error('LOG_SIGNAL_SUBSCRIPTION_INVALID'), { code: 'LOG_SIGNAL_SUBSCRIPTION_INVALID' })
-      const stop = new AbortController()
-      subscriptions.set(subscription, stop)
-      void (async () => {
-        try {
-          for await (const signal of session.signals.subscribe({ ...(topics !== undefined ? { topics } : {}), signal: stop.signal })) {
-            post({ protocol: LOG_OWNER_PROTOCOL, event: 'signal', subscription, signal })
-          }
-        } finally {
-          subscriptions.delete(subscription)
-        }
-      })()
-      return true
-    },
+    'signals.subscribe': (subscription: number, topics?: readonly string[]) =>
+      sendEach(subscription, signal => session.signals.subscribe({ ...(topics !== undefined ? { topics } : {}), signal })),
+    deviceNumbers: (subscription: number) => sendEach(subscription, signal => session.deviceNumbers({ signal })),
     releases: () => session.releases(),
     history: (params?: Parameters<LogApplicationSession['history']>[0]) => session.history(params ?? {}),
     exportHistory: (request: LogHistoryRequest) => session.exportHistory(request),
@@ -578,7 +581,7 @@ export function serveLogApplication(
     answerSigners: (ask: string, how: SignersBy & { readonly no?: boolean } = {}) => session.answerSigners(ask, { with: signersOf(session, how), ...(how.no === undefined ? {} : { no: how.no }) }),
     branchPolicies: () => session.branchPolicies(),
     setBranchPolicy: (branch: string, policy: Parameters<LogApplicationSession['setBranchPolicy']>[1]) => session.setBranchPolicy(branch, policy),
-    'signals.unsubscribe': (subscription: number) => {
+    unsubscribe: (subscription: number) => {
       subscriptions.get(subscription)?.abort()
       return true
     },
@@ -979,7 +982,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   const statusListeners = new Set<(status: LogApplicationStatus) => void>()
   const progressListeners = new Set<(progress: ContentProgress) => void>()
   const extensionListeners = new Set<(message: unknown) => void>()
-  const signalListeners = new Map<number, (signal: LogSignal) => void>()
+  const subscriptions = new Map<number, (next: { readonly value: unknown } | { readonly error: Error }) => void>()
   const branchChangeListeners = new Map<number, (pending: readonly LogBranchEntry[]) => void>()
   let nextSubscription = 1
   let presenceEntries: readonly LogPresenceEntry[] = []
@@ -1022,8 +1025,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         each(changeListeners, m.change)
       } else if (m.event === 'extension') {
         each(extensionListeners, m.message)
-      } else if (m.event === 'signal') {
-        signalListeners.get(m.subscription)?.(m.signal)
+      } else if (m.event === 'next') {
+        subscriptions.get(m.subscription)?.(m)
+      } else if (m.event === 'broke') {
+        subscriptions.get(m.subscription)?.({ error: Object.assign(new Error(m.message), { code: m.code }) })
       } else if (m.event === 'presence') {
         presenceEntries = m.entries
         presenceMembers = m.members
@@ -1066,6 +1071,33 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         else send({ args, ports: [] })
       } catch (error) { failed(error) }
     })
+  }
+
+  /** What the owner gives one after the other for `method`, until `signal`. */
+  async function* eachNext<T>(signal: AbortSignal | undefined, method: string, ...args: unknown[]): AsyncGenerator<T> {
+    const id = nextSubscription++, queue: ({ readonly value: unknown } | { readonly error: Error })[] = []
+    let wake: (() => void) | null = null
+    const end = () => wake?.()
+    subscriptions.set(id, next => { queue.push(next); end() })
+    signal?.addEventListener('abort', end, { once: true })
+    lifetime.signal.addEventListener('abort', end, { once: true })
+    try {
+      await call(method, id, ...args)
+      for (;;) {
+        for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+          if ('error' in next) throw next.error
+          yield next.value as T
+        }
+        if (signal?.aborted === true || lifetime.signal.aborted) return
+        await new Promise<void>(resolve => { wake = resolve })
+        wake = null
+      }
+    } finally {
+      subscriptions.delete(id)
+      signal?.removeEventListener('abort', end)
+      lifetime.signal.removeEventListener('abort', end)
+      void call('unsubscribe', id).catch(() => {})
+    }
   }
 
   /**
@@ -1438,9 +1470,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     takenOver: () => call('takenOver'),
     compareDevice: principalHex => call('compareDevice', principalHex),
     deviceDiffers: principalHex => call('deviceDiffers', principalHex),
-    async *deviceNumbers(options) {
-      yield* (await import(/*! @chronolog-lazy */ './device-number.js')).deviceNumbers({ logId: first.logId, id: first.publicKeyHex, signals: client.signals }, options)
-    },
+    deviceNumbers: ({ signal } = {}) => eachNext<{ readonly by: PrincipalId; readonly number: string }>(signal, 'deviceNumbers'),
     takeBack: () => call('takeBack'),
     confirmDevice: (principalHex, how) => call('confirmDevice', principalHex, how),
     changeSigners: (changes, how) => call('changeSigners', changes, ...(how === undefined ? [] : [how])),
@@ -1544,36 +1574,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         const { signal: _ignored, ...rest } = sendOptions ?? {}
         return call('signals.send', topic, payload, rest)
       },
-      subscribe: (subscribeOptions = {}) => ({
-        async *[Symbol.asyncIterator]() {
-          const id = nextSubscription++
-          const queue: LogSignal[] = []
-          let wake: (() => void) | null = null
-          const end = () => wake?.()
-          signalListeners.set(id, s => {
-            queue.push(s)
-            wake?.()
-          })
-          subscribeOptions.signal?.addEventListener('abort', end, { once: true })
-          lifetime.signal.addEventListener('abort', end, { once: true })
-          try {
-            await call('signals.subscribe', id, subscribeOptions.topics)
-            for (;;) {
-              while (queue.length > 0) yield queue.shift()!
-              if (subscribeOptions.signal?.aborted === true || lifetime.signal.aborted) return
-              await new Promise<void>(resolve => {
-                wake = resolve
-              })
-              wake = null
-            }
-          } finally {
-            signalListeners.delete(id)
-            subscribeOptions.signal?.removeEventListener('abort', end)
-            lifetime.signal.removeEventListener('abort', end)
-            void call('signals.unsubscribe', id).catch(() => {})
-          }
-        },
-      }),
+      subscribe: ({ topics: heard, signal } = {}) => ({ [Symbol.asyncIterator]: () => eachNext<LogSignal>(signal, 'signals.subscribe', heard) }),
     },
     extensions: {
       call: (name, args = []) => call(`ext:${name}`, ...args),

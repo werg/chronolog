@@ -171,6 +171,14 @@ export interface FoldItem {
   /** Where batches order the domain, the time it is judged at: its batch's, of one not settled its own or the last batch's. */
   readonly ms?: number | undefined
 }
+/** With its entry. */
+export interface LogRow extends FoldItem { readonly entry: LogEntry }
+
+/** A row without its entry. */
+export const itemOf = ({ id, t, rank, at, ms }: FoldItem): FoldItem => ({ id, t, ...(rank !== undefined ? { rank } : {}), ...(at !== undefined ? { at } : {}), ...(ms !== undefined ? { ms } : {}) })
+
+/** The live fold keeps a copy of its engine every this many entries, and the last LIVE_KEPT_COPIES copies (`log-session.ts`). */
+export const LIVE_KEEP_EVERY = 8
 
 /** The position a fact's topic bindings are read at, and in a domain that batches order its author's rights: along a fold it never goes back. */
 export function positionOf(r: Pick<FoldItem, 't' | 'at'>): number {
