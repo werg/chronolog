@@ -3280,7 +3280,9 @@ export class LogSession {
       .filter(r => sameStep(r.under, step) && r.through === r.authority && r.through <= final && r.through >= now.timeMs)
     const at = theirs.reduce((most, r) => Math.max(most, r.through), Number.NEGATIVE_INFINITY), through = Number.isFinite(at) ? at : final
     await this.voteRoot(AUTHORITY_DOMAIN, { through, authority: through, root: hexToBytes(this.#authorityRoots.rootOf(view.atTime(through).registers)) })
-    return null
+    // What comes next is gathered anew
+    this.#rightsSince = null
+    return comes()
   }
 
   /**
