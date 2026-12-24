@@ -167,7 +167,6 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     const after = a.captureSnapshot(), ask = { name: READ, ask: utf8('p1') }
     expect(amountOf(await a.queryAtSnapshot(before, DOMAIN, 't0', ask) as Uint8Array)).toBe(1_000)
     expect(amountOf(await a.queryAtSnapshot(after, DOMAIN, 't0', ask) as Uint8Array)).toBe(965)
-    expect(a.requestOf(DOMAIN, factId)).toMatch(/^[0-9a-f]{64}$/u)
     expect(await a.batchTopics(DOMAIN, 't0')).toEqual(['t0'])
     // A program that breaks the interface: whoever writes hears of it at once
     await expect(a.boundOf(DOMAIN, 't0', bad('bound', 'garbage'))).rejects.toThrow('BATCH_PROGRAM_FAULT: message')

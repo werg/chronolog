@@ -18,19 +18,17 @@ Every application and control invocation receives the same immutable signed tran
 
 ### Requests, outcomes and effect intentions
 
-`ctx.effectId(slot, generation = 0)` gives command code the same stable identity used for an emitted
-intention. A retained feed stores that ID and declares the identical `slot` and `generation` on its
-event. An event without an explicit slot receives `update/${tx.updateIndex}/event/${localOrdinal}`,
-where the ordinal indexes that component update's returned event array. Explicit slots are unique
-across the whole atomic request. Empty, oversized or non-string slots, invalid generations and
-duplicate identities reject the operation atomically. Top-level queries have no current command
-identity.
+`ctx.effectId(slot)` gives command code a stable id for what it sets off: a hash of the entry's id, the command's place in the entry and
+the slot. A slot is a text of 1 to 128 characters; any other one rejects the write. A query has no entry, so it can't ask for one.
 
-A logical request is scoped by its signed log, application owner, immutable privacy scope (`public` or `encrypted/<group>`), author and caller-supplied command ID. Receipts, authoring retries and effects use the same canonical key. A receipt retains that original key through fork partition projections. Fact identity still commits the original signed operation bytes. Equivalent attempts differing only in nonce share one execution intent and return the earlier receipt without duplicate effects. A different timestamp, payload or other semantic input under the same request key conflicts deterministically. Replay never silently reauthors an operation.
+A retry is an entry of its own with the same request. What may happen only once needs `once` with an end, which the domain counts
+once ([the signed format](ENTRY_FORMAT.md#3-one-id-one-signature)). Replay never signs a write anew.
 
 A rejected operation produces no application writes or new effects.
 
-Every emitted intention has a stable ID from the logical request, an output slot and an explicit generation (default zero). Programs can name slots; unnamed events use the per-update slot defined above. Invalid or duplicate slot/generation pairs reject the complete operation. The durable event forwarder persists delivery intent before callbacks and reuses the same ID after retries, lost acknowledgments and reinterpretation. An external destination still needs its own idempotency or reconciliation contract for irreversible effects.
+An effect's id stays the same after retries of its delivery and lost acknowledgments, since it comes from the entry. An external destination
+still needs its own idempotency or reconciliation contract for irreversible effects. An app that calls out by itself
+uses the request's id with its `ends` against doubles (`once`): a write signed anew has another entry and other effect ids.
 
 ### Signatures
 

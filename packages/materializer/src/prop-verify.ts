@@ -31,7 +31,7 @@ export function expectedPropHarnessEntry(hasSuite: boolean): string {
  * `chronolog-verify-result/v1` JSON CAS node (`verdict: 'passed-bounded' | 'refuted' | 'inconclusive'`).
  */
 export const CHRONOLOG_PROP_QJS_SOURCE = `
-import { applicationEffectId, canonicalJson, sha256 } from 'chronolog:crypto';
+import { canonicalJson, sha256 } from 'chronolog:crypto';
 import { put as casPut } from 'chronolog:cas';
 ${REDUCER_REJECTION_PRELUDE}
 
@@ -64,7 +64,7 @@ function deepCloneJson(v) {
   return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
 }
 
-function makeFakeCtx(author, logId, config, commandId) {
+function makeFakeCtx(logId, config, tx) {
   return Object.freeze({
     logId: logId || '0'.repeat(64),
     config: config === undefined ? null : config,
@@ -72,9 +72,9 @@ function makeFakeCtx(author, logId, config, commandId) {
       return cap === 'writer' || cap === 'reader' || cap === 'member' || cap === 'administrator';
     },
     reject: __reject,
-    effectId(slot, generation = 0) {
-      if (typeof slot !== 'string' || slot.length === 0 || slot.length > 128 || !Number.isSafeInteger(generation) || generation < 0) __reject('effect:identity_invalid');
-      return applicationEffectId({ logId: logId || '0'.repeat(64), topic: 'application', partition: 'public', author, commandId }, slot, generation);
+    effectId(slot) {
+      if (typeof slot !== 'string' || slot.length === 0 || slot.length > 128) __reject('effect:slot_invalid');
+      return sha256(canonicalJson(['effect', tx.opId, tx.updateIndex, slot]));
     },
     topic() { return null; },
     query() { return null; },
@@ -248,7 +248,7 @@ export function runPropSuite(targetMod, suiteMod, payload) {
         // invocation can mutate the same object and conceal divergence.
         const runOnce = () => {
           const tx = makeTx();
-          const ctx = makeFakeCtx(author, null, deepCloneJson(config), tx.operationId);
+          const ctx = makeFakeCtx(null, deepCloneJson(config), tx);
           return invokeReducer(reducer, deepCloneJson(state), tx, ctx);
         };
         let res1, res2, first, second, vErr;

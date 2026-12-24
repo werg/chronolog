@@ -10,13 +10,13 @@
  * 2. Idempotent retries. For random pushes to `chronolog/source` under a small pool of command
  *    ids, each signed anew (new time and nonce, so a new write): once a command id's push was
  *    accepted, every later write with that id is accepted and leaves the repository unchanged, its
- *    request record keeps the first outcome, and `ctx.effectId` and `tx.operationId` are the same
- *    for every write of one command id and differ between command ids. `tx.opId` is the same only for
- *    the same push under the same id.
+ *    request record keeps the first outcome. `tx.operationId` is the same for every write of one command id, `tx.opId` only for
+ *    the same push under the same id, and `ctx.effectId` is the one its entry gives, computed here from the entry's id.
  */
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { effectId } from '@chronolog/kernel'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
@@ -44,7 +44,7 @@ const unknown = e => /capability:unknown/.test(String(e && e.message || e)) ? 'u
 export default {
   reduce(state, tx, ctx) {
     const s = Array.isArray(state) ? state : [];
-    return { ok: true, state: [...s, { operationId: tx.operationId, opId: tx.opId, effect: ctx.effectId('slot') }] };
+    return { ok: true, state: [...s, { operationId: tx.operationId, opId: tx.opId, factId: tx.factId, effect: ctx.effectId('slot') }] };
   },
   query(state, input, ctx) {
     if (input.kind === 'log') return state;
@@ -113,7 +113,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
     ), { numRuns: 60 })
   }, 300_000)
 
-  it('a retried request changes nothing once accepted, and keeps its operation id and effect ids', async () => {
+  it('a retried request changes nothing once accepted, and keeps its operation id; every entry names its own effect', async () => {
     const step = fc.record({
       cmd: fc.constantFrom('r0', 'r1', 'r2'),
       target: fc.integer({ min: 0, max: CHAIN.length - 1 }),
@@ -147,13 +147,10 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
           expect(recorded.get(s.cmd)).toMatchObject({ sha: CHAIN[s.target]!.sha })
         }
       }
-      const notes = await session.query('app', 'probe', { kind: 'log' }) as { operationId: string; opId: string; effect: string }[]
-      const effectOf = new Map<string, string>()
-      for (const n of notes) {
-        expect(effectOf.get(n.operationId) ?? n.effect).toBe(n.effect)
-        effectOf.set(n.operationId, n.effect)
-      }
-      expect(new Set(effectOf.values()).size).toBe(effectOf.size)
+      const notes = await session.query('app', 'probe', { kind: 'log' }) as { operationId: string; opId: string; factId: string; effect: string }[]
+      // The note is the second command of its entry
+      for (const n of notes) expect(n.effect).toBe(bytesToHex(effectId(hexToBytes(n.factId), 1, 'slot')))
+      expect(new Set(notes.map(n => n.effect)).size).toBe(notes.length)
       // What a program makes ids of goes by what was asked for too
       expect(notes).toHaveLength(written.length)
       for (const [i, n] of notes.entries()) for (const [j, m] of notes.entries()) expect(n.opId === m.opId).toBe(written[i] === written[j])
