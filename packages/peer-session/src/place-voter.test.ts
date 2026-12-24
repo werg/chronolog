@@ -268,7 +268,8 @@ describe('whatever liars, lines and clocks do', () => {
     const grouped = how.startsWith('in two groups'), tags = how.endsWith('by tag')
     let bare = 0, shown = 0
     let contested = 0, settled = 0, out = 0, starts = 0, whole = 0, heard = 0, asked = 0, behind = 0
-    for (let seed = Number(process.env['PLACE_SEED'] ?? 1), end = seed + runs; seed < end; seed++) {
+    // By tag, groups seldom dispute anything: the tenth of the runs that does is among these
+    for (let seed = Number(process.env['PLACE_SEED'] ?? (grouped && tags ? 11 : 1)), end = seed + runs; seed < end; seed++) {
       // The clock is made up, so without this the test's worker never answers its runner
       await new Promise(resolve => setImmediate(resolve))
       const random = numbers(seed), [n, l] = grouped ? [8, 2] as const : ([[4, 1], [6, 1], [7, 2], [5, 1]] as const)[random(4)]!, net = network(n, grouped ? 1 : l)
