@@ -2,7 +2,7 @@
 import { writeFileSync } from 'node:fs'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, KEY_SCHEME } from '@chronolog/canonical'
 import { encryptEpochPayload, epochKeyCommitment, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep, decodeKernelCbor, keysBeside, requestMark, commandId, commandsBase, historyClosed, NEXT_CLOSING, settlementDigest, type Settles } from '@chronolog/kernel'
+import { alongMessage, closingDigest, copyPath, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep, decodeKernelCbor, keysBeside, requestMark, commandId, commandsBase, historyClosed, NEXT_CLOSING, settlementDigest, type Settles, withoutSeal } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -113,6 +113,7 @@ const chained: { readonly name: string; readonly parts: EntryPart[]; readonly sa
   { name: 'one under the first step, after a stronger one came', says: true, parts: voteParts({ places: [{ ...place, under: { number: 1, hash: hex(fill(0x9e)) }, entry: e1 }] }) },
   { name: 'one with an early root of the authority', says: true, parts: voteParts({ root: { through: null, authority: null, root: fill(0x98) } }) },
   { name: 'one with a root and what its signer made of that state', says: true, parts: voteParts({ root: { through: at - 5, authority: at - 7, root: fill(0x99), picture: fill(0x9b) } }) },
+  { name: 'one that says what came in among the topics of its group', says: true, parts: voteParts({ came: { from: at - 1_000, group: 3, span: { afterMs: at - 1_001, throughMs: at - 5 }, digest: closingDigest({ afterMs: at - 1_001, throughMs: at - 5 }, [e1, e2]) } }) },
 ]
 const chain: ({ readonly says: boolean } & Awaited<ReturnType<typeof entry>>)[] = []
 let before: Uint8Array | null = null
@@ -128,7 +129,7 @@ const unsigned = async (name: string, domain: string, author: typeof ada, first:
   const five = await entry('5', h5, fill(0xc5), parts5, [null]), six = await entry('6', h6, fill(0xc6), parts6, [null], [], author)
   const broken = encodeEntry({ head: h5, seed: fill(0xc5), parts: parts5, seal: { signatures: [fill(0x99, 3309)] } })
   return { name, author: author.name, five: { id: five.id, bytes: hex(broken) }, six: { id: six.id, bytes: six.copies[0]!.bytes }, fiveCounts: author === ada,
-    ...(author === ada ? { run: hex(encodeRun([{ ...decodeEntry(broken), seal: null }, decodeEntry(hexToBytes(six.copies[0]!.bytes))])) } : {}) }
+    ...(author === ada ? { run: hex(encodeKernelCbor([withoutSeal(broken), hexToBytes(six.copies[0]!.bytes)].map(bytes => decodeKernelCbor(bytes)))) } : {}) }
 }
 const standsFor = [
   await unsigned('votes of one voter', 'votes/ledger', ada, [['after', before]]), await unsigned('votes of two voters', 'votes/ledger', ben, [['after', before]]),
@@ -162,6 +163,11 @@ const refused = ([
   ['seen, not ascending', [['seen', [e2, e1]]]],
   ['seen, 17 of them', [['seen', Array.from({ length: 17 }, (_, i) => fill(i + 1))]]],
   ['seen as one digest', [['seen', e1]]],
+  ['what came in, without a group', [['came', at - 9, null, at - 10, at - 5, e1]]],
+  ['what came in, without a digest', [['came', at - 9, 0, at - 10, at - 5]]],
+  ['what came in, in no time at all', [['came', at - 9, 0, at - 5, at - 5, e1]]],
+  ['what came in before the segment began', [['came', at - 9, 0, at - 20, at - 10, e1]]],
+  ['what came in later than the vote', [['came', at - 9, 0, at - 10, at + 1_000_000, e1]]],
   ['a listing without `under`', [['list/0', e1, 5]], 'votes/ledger', null],
   ['a root without `under`', [['root', 5, 4, e1, null]], 'votes/ledger', null],
   ['`under` with nothing', [['under']]],

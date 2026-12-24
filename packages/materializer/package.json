@@ -12,6 +12,7 @@
     "./sandbox-errors": "./src/sandbox-errors.ts",
     "./receipt-verifier-artifact": "./src/receipt-verifier-artifact.ts",
     "./machine-bridge": "./src/machine-bridge.ts",
+    "./machine-name": "./src/machine-name.ts",
     "./derivation": "./src/derivation.ts",
     "./wasi-proc-v3": "./src/wasi-proc-v3.ts",
     "./wasi-proc-v3-derivation": "./src/wasi-proc-v3-derivation.ts",

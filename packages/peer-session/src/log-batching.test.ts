@@ -27,8 +27,8 @@ describe('batch-signed writes', () => {
     const burst = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map(append))
     expect(signs() - s0).toBe(1)
     const proofs = sent(burst).map(e => decodeAnyEntry(e.entry).seal)
-    expect(proofs.map(p => [p.together?.count, p.together?.index])).toEqual(burst.map((_, i) => [8, i]))
-    expect(new Set(proofs.map(p => p.signatures[0]!.join())).size).toBe(1)
+    expect(proofs.map(p => [p?.together?.count, p?.together?.index])).toEqual(burst.map((_, i) => [8, i]))
+    expect(new Set(proofs.map(p => p!.signatures[0]!.join())).size).toBe(1)
     // Alone, from its own bytes
     for (const w of sent(burst)) expect(checkedEntry(genesis, genesis.domains.find(d => d.domain === 'notes')!, w.entry, keysBeside(w.keys))).not.toBeNull()
     // A lone write; then two writes with an await between them: never held back for a batch
@@ -42,7 +42,7 @@ describe('batch-signed writes', () => {
     const first = append(10)
     await first
     const second = await append(11)
-    for (const w of sent([lone, await first, second])) expect(decodeAnyEntry(w.entry).seal.together).toBeUndefined()
+    for (const w of sent([lone, await first, second])) expect(decodeAnyEntry(w.entry).seal?.together).toBeUndefined()
     expect(signs() - s0).toBe(4)
     await author.syncWithHost()
     const written = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]

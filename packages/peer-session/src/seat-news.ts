@@ -1,5 +1,5 @@
 /**
- * What a log that goes by another one's audiences is to be shown of it (docs/SHOWN.md §4), from the other's authority under a root its signers signed:
+ * What a log that goes by another one's audiences is to be shown of it (docs/SHOWN.md §1), from the other's authority under a root its signers signed:
  * the seat of somebody who comes in, and whoever may have lost their right since. Whoever has both logs can say it: a device, or their service.
  */
 import { accountSubject, endMs, fromOf, NEVER, subjectKind } from '@chronolog/authority'

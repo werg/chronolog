@@ -6,7 +6,7 @@
  * machine soon (docs/PERFORMANCE.md, "Lazy builtins").
  */
 import type { BuiltinContent, BuiltinLoadContext, BuiltinProvider, BuiltinUse, MachineBuiltinDriver } from '@chronolog/materializer'
-import { MACHINE_BUILTIN_ID } from '@chronolog/materializer/machine-bridge'
+import { MACHINE_BUILTIN_ID } from '@chronolog/materializer/machine-name'
 import { parseCasRef } from '@chronolog/records'
 
 export interface MachineProviderOptions {

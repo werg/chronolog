@@ -7,7 +7,7 @@
  */
 import { areSignerChanges, capabilityProblem, fromOf, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
-import { encodeKernelCbor, type GuestLimits, readSealing, readShownRequest, sealingValues } from '@chronolog/kernel'
+import { encodeKernelCbor, isOrigin, type GuestLimits, readSealing, readShownRequest, sealingValues } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
 import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
 import type { AudienceQuestion } from './authority-seats.js'
@@ -15,7 +15,7 @@ import type { SeatShown } from './authority-sources.js'
 import {
   canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
-import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
+import type { ApprovalRule, AuthorityAssertion, AuthorityHookBody, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
 import { readHosts, writeHosts } from './log-hosts.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
@@ -42,6 +42,9 @@ export const MAX_REFRESH = 256
 /** How many can come, and how many go, in one `present`. */
 const MAX_PRESENT = 4_096
 const MAX_AUDIENCE_CAPS = 8
+/** Topics and branches one `approval` names at most. */
+const MAX_GUARDED = 64
+const MAX_APPROVERS = 64
 /** People one entry shows the seats of: as many as rows go into it. */
 export const MAX_SEATED = 1024
 /** Two slots of a seat, opened: a salt, a place and at most 11 digests each. */
@@ -260,6 +263,18 @@ const release = record<SaidRelease>({
 const caps = (most: number, least = 0) => set(matching(v => capabilityProblem(v) === null), most, least)
 const domainOf = name
 
+/** Keys, in ascending order. */
+const keys: Kind<readonly string[]> = {
+  write: v => v.map(key.write),
+  read(v) {
+    const ids = Array.isArray(v) && v.length > 0 && v.length <= MAX_APPROVERS ? v.map(key.read) : [undefined]
+    return ids.every((id, i): id is string => id !== undefined && (i === 0 || ids[i - 1]! < id)) ? ids : undefined
+  },
+}
+/** Topics and branches that an approval guards, in ascending order. */
+const guarded: Kind<readonly string[]> = of((v): v is readonly string[] => Array.isArray(v) && v.length > 0 && v.length <= MAX_GUARDED &&
+  v.every((t, i) => ['topic', 'branch'].includes(targetKind(t) ?? '') && (i === 0 || v[i - 1] < t)))
+
 const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   admit: record({
     principalHex: must('key', key), accountId: may('account', account), keyringScope: may('keyring', matching(isKeyringScope)), hostHeld: may('hostHeld', of((v): v is false => v === false)), hostKeyHex: may('hostKey', wholeKey),
@@ -282,6 +297,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   join: record({ accountId: must('account', account), ...attestation }, a => a.limit === undefined || a.inviteId === undefined),
   open_join: record({}),
   hosts: record({ hosts: orNull('hosts', { write: writeHosts, read: v => readHosts(v, key.read) ?? undefined }) }),
+  approval: record({ approval: orNull('approval', record<ApprovalRule>({ origin: must('origin', matching(isOrigin)), on: must('on', guarded), by: may('by', keys), need: may('need', count(2, 2)) })) }),
   history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
   ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),
   remove_person: record({ accountId: may('account', account), seat: may('seat', of((v): v is readonly [string, number] => Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && SOURCE_NAME.test(v[0]) && Number.isSafeInteger(v[1]) && v[1] >= 0)) }, a => (a.accountId === undefined) !== (a.seat === undefined)),
@@ -318,7 +334,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   seal: record({ action: must('action', text() as Kind<SealableAction>), resource: must('resource', name) }, s => validSeal(s.action, s.resource)),
   wrap_key: record({ wrapKeyHex: must('wrapKey', wrapKey) }),
   member_wrap_key: record({ principalHex: must('key', key), wrapKeyHex: must('wrapKey', wrapKey) }),
-  release: record({ branch: must('branch', branch), treeRoot: must('tree', module), entry: must('entry', matching(isReleasePath)), files: must('files', files) }, r => Object.hasOwn(r.files, r.entry)),
+  release: record({ branch: must('branch', branch), treeRoot: must('tree', module), entry: must('entry', matching(isReleasePath)), files: must('files', files), replaces: may('replaces', hash) }, r => Object.hasOwn(r.files, r.entry)),
   unrelease: record({ branch: must('branch', branch) }),
   route: record({ key: must('who', matching(v => ROUTE_KEY.test(v))), branch: orNull('branch', branch) }),
   admission_mode: record({ mode: must('mode', one('attested', 'approval')) }),

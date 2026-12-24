@@ -115,6 +115,7 @@ export * from './log-authority-view.js'
 export * from './authority-index.js'
 export * from './log-session-store.js'
 export * from './log-application.js'
+export type { AlsoSigns, ApprovalAsk, ApprovedEntry, ApprovedSigner, Approver } from './log-approver.js'
 export { circlesLeftWithoutKeeper, isSealedCell, type Circle, type Circles, type CircleAssertion, type LogCircle, type SealedCell } from './circles.js'
 export { DEFAULT_REBASE_ON, MAX_REBASES, type LogRefusal } from './log-own-writes.js'
 export { overBudget, type SessionCostName, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
@@ -183,6 +184,7 @@ export type {
   EffectSinkContract,
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
+export { bindingProgramHash, programBytes, releaseBytes, releaseDigest } from './named-bytes.js'
 export * from './program-registry.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
@@ -211,10 +213,6 @@ export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type Sequ
 export { finalityBinding } from './domain-records.js'
 // The votes of this device's key on a domain, one chain
 export { OwnVotes, type OwnVote, type OwnVotesHost, type OwnVotesOptions, type SayVote } from './own-votes.js'
-// A member of a `bft-qc` or `crash-quorum` committee (docs/CONSENSUS_ENGINES.md): the driver loads when a device takes its seat
-export { ProtocolStepJournal, type LastSigned, type SigningPlace } from '@chronolog/materializer/protocol-step-journal'
-export { joinCommittee, createCommitteeEngine, type CommitteeKind, type CommitteeMember, type CommitteeMemberOptions } from './sequence-member.js'
-export type { AppStateMismatch, CommitteeClock, CommitteeTiming, CommitteeWaiting, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
 
 export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation, type MigrationProgramSpec } from './binding-sync.js'
 export type { FollowedLine, SaidRelease } from './release-lines.js'

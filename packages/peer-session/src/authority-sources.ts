@@ -1,5 +1,5 @@
 /**
- * How a log's rights follow another log's (docs/SHOWN.md §4): people are in here because they are in an audience there.
+ * How a log's rights follow another log's (docs/SHOWN.md §1): people are in here because they are in an audience there.
  *
  *     source  home  { of: [<Home>, "authority"], … }        the authority says that it goes by Home, under this name
  *     grant   from:home/admins  owner                       and what whoever is in Home's audience `admins` may do here

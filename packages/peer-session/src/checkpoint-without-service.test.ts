@@ -96,5 +96,7 @@ it('a checkpoint that waits for the service keeps its state, however much is wri
   const fresh = await open(createLogIdentity())
   await fresh.sync()
   await vi.waitFor(() => { expect(fresh.session.checkpointBaseOf('feed')?.entryCount).toBe(3) }, { timeout: 10_000 })
+  // What came after that state shows as it is folded
+  await fresh.caughtUp()
   expect(await fresh.query('feed', null)).toBe(123)
 }, 60_000)

@@ -173,6 +173,12 @@ function validPublicationPath(path, reservedRoots) {
   return !parts.some(p => p.length === 0 || p === '.' || p === '..');
 }
 
+/** Whether `input` changes what everybody gets: the default branch, which one that is, or who gets another. */
+function guarded(cur, input) {
+  if (['setDefaultBranch', 'setRoute', 'deleteRoute'].includes(input.action)) return true;
+  return (input.branch === undefined ? cur.defaultBranch : input.branch) === cur.defaultBranch;
+}
+
 export const signedReleases = {
   reduce(state, tx, ctx) {
     const builders = buildersPolicy(ctx);
@@ -182,6 +188,8 @@ export const signedReleases = {
     const cur = state ?? EMPTY;
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_publication' };
+    // Where the log guards this topic, that takes an approval (docs/APPROVALS.md)
+    if (tx.approved === false && guarded(cur, input)) return { ok: false, code: 'publication_approval_required' };
     // Bound on a group's encrypted `chronolog.publications.<group>` (config.contentGroup): every
     // file is that group's private content, named by its authored-content-v1 reference.
     const contentGroup = ctx.config && typeof ctx.config === 'object' && typeof ctx.config.contentGroup === 'string' ? ctx.config.contentGroup : null;

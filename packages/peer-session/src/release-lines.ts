@@ -1,5 +1,5 @@
 /**
- * Bindings that follow a release line (docs/SHOWN.md §9): at one place of another log's state stands which release is out. Whoever may write to a
+ * Bindings that follow a release line (docs/SHOWN.md §3): at one place of another log's state stands which release is out. Whoever may write to a
  * topic puts in the released program for the one that runs there, and shows the row. Everything else about the binding stays as it was.
  */
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'

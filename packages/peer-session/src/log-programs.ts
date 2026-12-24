@@ -11,7 +11,8 @@ import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chrono
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
-import { bindingProgramHash, type BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './datalog-authority.js'
+import { bindingProgramHash } from './named-bytes.js'
 import type { BatchBinding, BatchModules } from './batch-binding.js'
 import { isBatch, type BatchAccess } from './batch-config.js'
 import { BATCH_INTERPRETER_REF, QUICKJS_INTERPRETER_REF } from './program-registry.js'
@@ -344,6 +345,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           ...(ctx.guest !== undefined ? { guest: { account: ctx.guest.account, ...(ctx.guest.displayName !== undefined ? { displayName: ctx.guest.displayName } : {}) } } : {}),
           // The account the author signed in as, member or guest: one person's devices share it
           ...(ctx.account !== undefined ? { account: ctx.account } : {}),
+          // Present where the log lets something of this topic change only with an approval: whether this entry has one
+          ...(ctx.approved !== undefined ? { approved: ctx.approved } : {}),
         },
         // `ctx.effectId(slot)`: the request identity `(logId, application, scope, author, commandId)`,
         // so a retried request derives the same effect ids

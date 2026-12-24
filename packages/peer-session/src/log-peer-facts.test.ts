@@ -1,13 +1,15 @@
 import { give, badlySigned, given } from './entries.fixture.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
-import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER_BODY_MAX_BYTES, PeerFactLink } from './log-peer-facts.js'
+import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER_BODY_MAX_BYTES, PEER_FACT_MAX_MESSAGE_BYTES, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
 import { programRef } from './program-bodies.js'
 import { notaryPolicy } from './log-anchors.js'
 import { buildLogGenesis } from './log-session-authority-commands.js'
 import { admitAs } from './datalog-authority.js'
 import { LogSession } from './log-session.js'
+import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import { createLogIdentity } from './log-session-identity.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 import { signedVote, votesBy } from './votes.fixture.js'
@@ -63,6 +65,45 @@ describe('the fact protocol on a link', () => {
     expect(three.link.stats.factsReceived).toBe(1)
     three.stop.abort()
   }, 120_000)
+
+  it('brings the largest entry there can be, in parts, and takes no part of anything else', async () => {
+    const page = await meshPage(2, { mesh: false }), [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+    await a.sync()
+    // Text that no lane could make smaller, up to what one write may have
+    const large = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(65_536))).repeat(15) + 'x'.repeat(100_000)
+    await a.write('feed', 'add', large)
+    await a.write('feed', 'add', 'small')
+    await reconcilePeerSessions(a.session, b.session)
+    expect(b.session.peerItems('feed').map(i => i.id).sort()).toEqual(a.session.peerItems('feed').map(i => i.id).sort())
+    await expect.poll(() => b.query('feed', null)).toEqual(await a.query('feed', null))
+
+    const refused = async (...frames: Uint8Array[]) => {
+      const [mine, theirs] = memoryFrameLanePair(), stop = new AbortController(), violations: string[] = []
+      const link = new PeerFactLink({ session: b.session, lane: mine, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: e => violations.push(e.message) })
+      link.start()
+      for (const frame of frames) await theirs.send(frame)
+      await expect.poll(() => violations.length, { timeout: 5_000 }).toBe(1)
+      stop.abort()
+      return violations[0]
+    }
+    const part = (total: number, length: number) => encodeKernelCbor({ t: 'part', total, bytes: new Uint8Array(length) })
+    // More than can be, something between two parts, and what is nothing once it is whole
+    expect([await refused(part(5 * 2 ** 20, 1)), await refused(part(100, 1), encodePeerFactMessage({ t: 'key-want', ids: [] })), await refused(part(2, 1), part(2, 1))]).toEqual(['PEER_FACT_PART_INVALID', 'PEER_FACT_PART_INVALID', 'PEER_FACT_MESSAGE_MALFORMED'])
+  }, 120_000)
+
+  it('says what it can\'t carry, with its size, and once', async () => {
+    const page = await meshPage(1, { mesh: false }), { session } = page.apps[0] as LogApplicationSession, faults: string[] = [], stop = new AbortController()
+    vi.stubGlobal('reportError', (error: Error) => { faults.push(error.message) })
+    try {
+      const [mine] = memoryFrameLanePair(), link = new PeerFactLink({ session, lane: mine, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peer: createLogIdentity().id })
+      for (let i = 0; i < 2; i++) link.sendPresence([new Uint8Array(PEER_FACT_MAX_MESSAGE_BYTES)])
+      expect(faults).toEqual([expect.stringMatching(/^PEER_FACT_MESSAGE_TOO_LARGE:10486\d\d>1048576: 'presence' can't go to [0-9a-f]{64} over their link$/u)])
+    } finally { stop.abort(); vi.unstubAllGlobals() }
+    // A change of the authority is refused where it is made, like any other entry
+    const before = session.peerItems('authority').length
+    await expect(session.submitAuthority([{ relation: 'route', key: 'x'.repeat(LOG_BATCH_BYTES), branch: 'main' }])).rejects.toThrow(/^ENTRY_TOO_LARGE:2\d{6}>2097152/u)
+    expect(session.peerItems('authority')).toHaveLength(before)
+  }, 60_000)
 
   it('sends each vote once a link, however many came before', async () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity()

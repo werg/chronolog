@@ -1,7 +1,7 @@
 import { utf8 } from '@chronolog/canonical'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
+import { MACHINE_BUILTIN_ID } from './machine-name.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 /**

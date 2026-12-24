@@ -42,8 +42,6 @@ export interface TopicEntry {
 /** A signer's clock, and how far ahead of it a change by a single key may be dated; twice as far for a strong one. That has to be more than one message takes and twice what two clocks differ by. */
 export interface PlaceClock { readonly nowMs: number; readonly aheadMs: number }
 
-/** Stands for the closing that comes next in a place, where else an entry's id does. In the order it comes behind every entry of its date. */
-export const CLOSES = '~'
 /** Each signer's one word on a place, for those who have one. */
 export type PlaceVotes = ReadonlyMap<string, string>
 

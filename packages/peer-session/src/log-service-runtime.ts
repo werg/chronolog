@@ -1,7 +1,7 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } from './log-entries.js'
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
-import { settlingTimes } from './voting-periods.js'
+import { settlingTimes } from './periods.js'
 import { openEnds } from './authority-ends.js'
 import { AskBudget, CLOCK_NOISE_MS, closesThrough, type OpenDate, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
@@ -34,7 +34,7 @@ import { accountSubject, can as canOn, fromOf, PAGE, holdsWithin } from '@chrono
 import { contentOf } from './log-programs.js'
 import { commandTopics } from './log-session-derivations.js'
 import { GENESIS_POSITION } from './domain-records.js'
-import { entryHolds, entryRow, outerEntry, signerKeys, signersOf as entrySigners, votedOn, votesDomain, votesRecord, type OuterEntry, signersIn } from './entry-log.js'
+import { entryHolds, entryRow, outerEntry, signerKeys, signersOf as entrySigners, voteBefore, votedOn, voteName, votesDomain, votesRecord, votesStanding, votesTogether, type OuterEntry, signersIn } from './entry-log.js'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { hkdfSha256 } from '@chronolog/crypto'
 import { voteOf, type Vote } from './vote-book.js'
@@ -227,7 +227,7 @@ const EntryKeys = {
   /** The logs that owe a vote with no further write, and when (service clock): a service that starts wakes just these. */
   owed: 'vote-owed/',
   nextVote: (logId: string) => `vote-owed/${logId}`,
-  /** The logs that go by this one's authority (docs/SHOWN.md §4), by their ids; the latest root of it that each signer signed; and those whose followers are owed news. */
+  /** The logs that go by this one's authority (docs/SHOWN.md §1), by their ids; the latest root of it that each signer signed; and those whose followers are owed news. */
   followers: (logId: string) => `followers/${logId}/`,
   signedRights: (logId: string) => `${LogStoreKeys.log(logId)}rights/`,
   newsOwed: 'news-owed/',
@@ -244,6 +244,8 @@ const EntryKeys = {
 
 /** How many keys a service remembers, for all its logs. */
 const KEYS_REMEMBERED = 4096
+/** So many later votes are looked through for the one that stands for a vote without its signature. */
+const FOLLOWERS_READ = 1024
 /** Who signed, by the id of the key. */
 const idOf = (key: Uint8Array): PrincipalId => principalOf(bytesToHex(key))
 
@@ -891,7 +893,7 @@ export class LogService {
 
   /**
    * Tell the logs here that go by this one what its signed authority says of people who are in them: who lost a right, or has it for longer
-   * (docs/SHOWN.md §4). Devices that have both logs do the same where they lie with different services. Returns how many entries that made.
+   * (docs/SHOWN.md §1). Devices that have both logs do the same where they lie with different services. Returns how many entries that made.
    */
   async tell(logId: string): Promise<number> {
     const prefix = EntryKeys.followers(logId), followers = (await this.#run(async () => {
@@ -2213,11 +2215,12 @@ export class LogService {
       const roots = [...(request.pictures === true ? offered.flatMap(({ picture }) => picture === undefined ? [] : [contentRootOf(picture)]) : []), ...offered.flatMap(({ bundle }) => bundle?.roots ?? [])]
       // Without it the device asks for the same, one round later
       const content = roots.length === 0 ? [] : (await this.getContent(logId, roots, { encodings: ['deflate-raw'], closure: true }).catch(() => ({ nodes: [] }))).nodes
+      const signed: Record<string, readonly StoredLogEntry[]> = {}
       for (const { domain, best, known, page, voted } of domainResults) {
         bestCheckpoints[domain] = best === null || known !== undefined ? best : checkpointBeside(best, voted.entries)
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
-        if (known === undefined) { votes[domain] = voted.entries; voteCursors[domain] = voted.next }
+        if (known === undefined) { ({ rows: votes[domain], signed: signed[domain] } = votesTogether(voted.entries)); voteCursors[domain] = voted.next }
         // Completeness belongs to a domain. A partial sibling must not force another
         // authority read, or another pull of a complete application history.
         if (known === undefined && best === null) {
@@ -2225,7 +2228,7 @@ export class LogService {
         }
       }
       // Who goes on from a cursor has the keys that came first before it. Those of the roots go to who starts from one
-      const keys = await this.#keysBesides(log, domainResults.map(({ domain, known, page }) => ({ after: known, rows: [...page.entries, ...votes[domain] ?? []] })), offered.flatMap(cp => cp.votes))
+      const keys = await this.#keysBesides(log, domainResults.map(({ domain, known, page }) => ({ after: known, rows: [...page.entries, ...signed[domain] ?? []] })), offered.flatMap(cp => cp.votes))
       return {
         authenticated, principalHex, genesis: log.genesis, keys,
         firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(this.#sharedWithAll === null ? {} : { givesContent: true as const }), ...(log.restored ? { restored: log.store } : {}),
@@ -2399,14 +2402,25 @@ export class LogService {
   }
 
   /** The signers of what somebody gave. Null where it is no entry at all. */
-  async #signersOf(logId: string, { entry, keys }: GivenEntry): Promise<GivenSigners | null> {
+  async #signersOf(logId: string, { entry, keys }: GivenEntry, batch: ReadonlyMap<string, PendingEntry> = new Map()): Promise<GivenSigners | null> {
     let outer: OuterEntry, ids: PrincipalId[]
     try { outer = outerEntry(entry); ids = entrySigners([entry]).map(id => bytesToHex(id) as PrincipalId) } catch (err) { throwHostFault(err); return null }
     const beside = keysBeside(keys), left = ids.filter(id => beside(id) === null), known = left.length === 0 ? null : await this.#keysOf(logId, left)
     const keyOf: KeyOf = id => beside(id) ?? known?.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null
-    let held: boolean | undefined
+    let held: boolean | undefined = outer.entry.seal !== null ? undefined : [...batch.values()].some(({ said }) => said !== null && voteBefore(said) === voteName(outer.entry.head.by, outer.id)) || await this.#followed(logId, outer)
     const holds = () => held ??= entryHolds(outer, keyOf)
     return { outer, keyOf, holds, needsKey: () => left.length > 0 && !holds() }
+  }
+
+  /** Whether a vote here names this one, which came without its signature: whoever gave that one signed for both (docs/ENTRY_FORMAT.md §11). */
+  async #followed(logId: string, { entry: { head }, id }: OuterEntry): Promise<boolean> {
+    if (votedOn(head.domain) === null || head.at === null) return false
+    const name = voteName(head.by, id), prefix = EntryKeys.byTime(logId, head.domain)
+    for await (const { value } of this.store.iteratePrefix(prefix, { after: `${prefix}${logTimeKey(head.at)}-~`, limit: FOLLOWERS_READ })) {
+      const row = await this.#get<StoredLogEntry>(decodeRecord<string>(value)), vote = row?.entry === undefined ? null : outerEntry(row.entry).entry
+      if (vote !== null && 'parts' in vote && voteBefore(vote) === name) return true
+    }
+    return false
   }
 
   /** What somebody gave, read and found to belong in `spec`'s domain; nothing of it is checked yet but its form. */
@@ -2521,7 +2535,7 @@ export class LogService {
    */
   async #admitEntry(log: HostLogState, spec: DomainRecord | undefined, on: string | null, given: GivenEntry, batch: Map<string, PendingEntry>, evaluations: Map<number, AuthorityRegisters>): Promise<SubmitEntryResult | PendingEntry> {
     const refuse = (code: 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'BEFORE_GENESIS' | FamilyRefusal, reason: string): SubmitEntryResult => ({ ok: false, code, reason })
-    const signers = await this.#signersOf(log.genesis.logId, given)
+    const signers = await this.#signersOf(log.genesis.logId, given, batch)
     const read = spec === undefined ? { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${on === null ? '' : 'of the votes on '}${on ?? ''} not found` } as const : this.#readGiven(log.genesis.logId, spec, given, signers)
     if ('ok' in read) return signers?.needsKey() === true ? KEY_NEEDED : await this.#tells(log, on, signers) ? read : STRANGER
     const { row, outer, said, keys } = read, { genesis } = log, { logId, createdAtMs } = genesis, { domain, label } = row
@@ -2534,7 +2548,11 @@ export class LogService {
     const inBatch = batch.get(row.copy)
     if (inBatch !== undefined) return inBatch
     const held = await this.#storedCopy(logId, domain, row.copy)
-    if (held !== null) return { ok: true, entry: receiptOf(held) }
+    if (held !== null) {
+      // A vote that came without its signature has one from now on, for whoever asks for it by name
+      if (on !== null && held.entry !== undefined && held.entry.length < row.entry!.length && signers!.holds()) for (const { key } of await this.#stored(logId, domain, row.copy)) this.#put(key, { ...held, entry: row.entry! })
+      return { ok: true, entry: receiptOf(held) }
+    }
 
     if (signers!.needsKey()) return KEY_NEEDED
     if (!await this.#tells(log, on, signers)) return STRANGER
@@ -2736,8 +2754,8 @@ export class LogService {
       this.#votePage(log, domain, options?.votesAfter, limit, committedOnly),
     )
     const have = haveOf(options?.have), rest = (rows: readonly StoredLogEntry[]) => have.size === 0 ? rows : rows.map(row => have.has(row.copy) ? withoutBytes(row) : row)
-    const entries = rest(page.entries), votesLeft = rest(votes.entries)
-    const keys = await this.#keysBesides(log, [{ after: cursor, rows: entries }, { after: options?.votesAfter, rows: votesLeft }])
+    const entries = rest(page.entries), { rows: votesLeft, signed } = votesTogether(rest(votes.entries))
+    const keys = await this.#keysBesides(log, [{ after: cursor, rows: entries }, { after: options?.votesAfter, rows: signed }])
     const boxes = options?.boxesAfter === undefined ? null : await this.#boxPage(log, options.boxesAfter)
     if (boxes !== null) return { entries, votes: votesLeft, keys, lockboxes: boxes.lockboxes, nextBoxes: boxes.next, more: page.more || votes.more || boxes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}) }
     return { entries, votes: votesLeft, keys, more: page.more || votes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}) }
@@ -3483,11 +3501,15 @@ export class LogService {
     if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > COPY_PAGE_ENTRIES) throw new Error('COPY_PAGE_INVALID')
     const records = votesRecord(spec), keyOf = keysBeside(page.keys)
     const whole = ({ row, entry: said }: CheckedEntry): NewEntry => ({ row, said, keys: signerKeys([row.entry!], keyOf) })
+    const given = (votes as readonly Uint8Array[]).map(vote => { try { return entryRow(genesis.logId, records, vote) } catch (err) { throwHostFault(err); throw new Error('COPY_ENTRY_INVALID', { cause: err }) } })
+    // What stands for the last of a page came with the page before
+    const named = new Set<string>()
+    for (const { outer } of given) if (outer.entry.seal === null && await this.#followed(genesis.logId, outer)) named.add(voteName(outer.entry.head.by, outer.id))
+    const standing = votesStanding(given.map(({ outer }) => outer), keyOf, named)
     return {
-      votes: (votes as readonly Uint8Array[]).map(entry => {
-        const checked = checkedEntry(genesis, records, entry, keyOf)
-        if (checked === null) throw new Error('COPY_ENTRY_INVALID')
-        return whole(checked)
+      votes: given.map(({ row, outer }) => {
+        if (!standing.has(outer)) throw new Error('COPY_ENTRY_INVALID')
+        return whole({ row, outer, entry: 'sealing' in outer.entry ? null : readEntry(outer.entry, outer) })
       }),
       entries: (entries as readonly StoredLogEntry[]).map(entry => {
         // Of one whose content the log took back there is the place alone

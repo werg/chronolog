@@ -251,6 +251,8 @@ describe('the part of an entry', () => {
 it('a rule is said in one form', () => {
   const rule: SourceRule = { ...RULE, who: [phone.id, service.id], need: [1, 2], from: { number: 3, hash: 'ab'.repeat(32) }, age: 9 }, said = sourceValue('home', rule)
   expect(readSourceRule(said)).toEqual({ name: 'home', rule })
+  expect(readSourceRule({ name: 'home' })).toEqual({ name: 'home', rule: null })
+  expect(readSourceRule({ name: 'a/b' })).toBeNull()
   const wrong: Record<string, unknown>[] = [{ name: '' }, { name: 'a/b' }, { name: 'x'.repeat(65) }, { of: [src.log] }, { of: [src.from.log, 'app'] }, { at: [] }, { at: [[]] }, { need: [1, 1] }, { need: [2, 1] }, { need: [-1, 2] }, { who: [] },
     { who: [phone.by, phone.by] }, { who: [phone.id] }, { sample: 5 }, { old: -1 }, { age: 1.5 }, { stronger: 'maybe' }, { from: 3 }, { from: { number: 1 } }, { more: 1 }]
   for (const w of wrong) expect(readSourceRule({ ...said, ...w }), JSON.stringify(Object.keys(w))).toBeNull()

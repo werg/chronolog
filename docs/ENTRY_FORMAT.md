@@ -37,17 +37,17 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
 | `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
 | `content` | ids of the content its programs may read | everywhere |
-| `approved` | the leaf (section 2) of each `do/n`, in their order: the author was shown these commands and agreed to them | domains whose program asks for it |
+| `approved` | the leaf (section 2) of each `do/n` and `say/n`, in their order: the author was shown these and agreed to them. Then, as text, the origin of the page that asked, if one did | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
 | `signers` | ids of those beside the author whose signatures stand in a command for its program to check, ascending, each once, at most 512 | domains with a batch program, section 4 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
-| `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `place/0` …, `agree/0` … | section 11 | votes |
+| `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `came`, `place/0` …, `agree/0` … | section 11 | votes |
 
 **Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without
 `approved` is refused there with `ENTRY_NEEDS_APPROVAL:<topic>`, at its place, before the program runs and without a fee. The part comes from the app that holds the author's key, after
-it asked them. A page in that app can't get it signed. Where the page itself holds the key, as a web page does whose own Worker signs, `approved` is only the page's word: it says something only where the key is held by an app, or by a window of another origin, which asks before it signs. It names the commands by their leaves, so it is of no use to other commands or to another entry, and
+it asked them. A page in that app can't get it signed. Where the page itself holds the key, as a web page does whose own Worker signs, `approved` is only the page's word: it says something only where the key is held by an app, or by a window of another origin, which asks before it signs. The window takes the asking page's origin from the browser and writes it into the part, and a log can take approvals from one origin only ([approvals](APPROVALS.md)). It names the commands by their leaves, so it is of no use to other commands or to another entry, and
 whoever is shown it learns nothing of a command they aren't shown. An entry taken over from another log was approved there at most, never here.
 
 Numbered parts stand in their order, from 0 without a gap. `content` is the first part where there is one.
@@ -162,25 +162,26 @@ it fixes every byte of the ciphertext.
 | Hidden author | The same by the inner id, which all members see |
 
 **An entry's author stands for it by their own signature, or by that under a later entry of theirs which names it by `after`, directly or through others**
-(`stoodFor`). The id in `after` covers everything in the earlier one. So a new device checks one signature for each author and not one for each entry, and
-gets the entries before it without theirs:
+(`stoodFor`). The id in `after` covers everything in the earlier one, so the earlier one can go out with `null` for its seal beside the later one.
 
-```
-run = [ entry, … ]     by one author in one domain, the earlier first; the last has its seal, the others may have null
-```
+**Only votes travel that way.** They are many, nearly all of their bytes are the signature (3.3 KB, which doesn't compress), and nobody needs most of them
+alone: a new device checks one signature for each voter and not one for each vote. Any other entry keeps its own, since it is also shown alone (to another
+log, in a link, to whoever takes it over). An answer leaves out a vote's signature where a later vote in the same answer names it and both are in clear
+(`votesTogether`). A vote with a `root` keeps its own, since a checkpoint shows it alone. Whoever needs the signature of one vote, to prove a lie to
+somebody who has nothing else, asks the service for that vote by name (`entriesNamed`) and gets it whole.
 
 - **One without either isn't none, it is not there yet.** It counts as soon as such a later one arrives, or a right signature of its own. So the rule is
   the same for everybody, whatever came first.
 - **The later entry only has to be signed.** It may be refused, late or withdrawn itself, or what counts would depend on its outcome.
 - Both have the same log, domain and author. Somebody else's entry never stands for one.
 - Validators list only what they could check in one of the two ways.
-- Outside a run an entry with `null` for its seal is none. The service answers a request with one run for each author.
-- **Those who sign along** are checked for each entry, so one with the part `with` keeps its whole seal in a run.
+- **Those who sign along** are checked for each entry, so one with the part `with` always keeps its seal.
 - **A hidden author:** the inner `after` counts. The entry outside has none, or it would tie the pseudonyms together.
 - **Contents taken back** end the chain: nobody can go on behind an entry whose contents were taken back, so the one before it needs its own signature.
-- **A run may have gaps.** In a private domain `after` is sealed like any part, so the service can't tell whether a run hangs together: it only leaves out
-  signatures. The device finds the gaps (contents taken back, two tabs, an entry it lacks) and asks for the signatures of those entries. Until then they
-  are missing.
+- **A sealed vote doesn't show whom it names,** so the service can't tell what it stands for and leaves nothing out. Voters that lack the group's key
+  vote in clear (section 11), the service among them, and on most pages it is the one that votes.
+- **A device keeps a vote as it came.** One that came without its signature gets it as soon as somebody sends the vote whole. Whoever passes such votes on
+  sends the newest first, or in one lot with the one that stands for them.
 
 **Several signers.** `with` names those who sign along. Each of them signs `chronolog/entry-with/v2 ‖ id`, in a private domain too: only the author
 covers the sealing, so a new sealing needs nobody else again. `signatures` has the author's first and then theirs in the order of `with`. If one is
@@ -454,6 +455,7 @@ together with others, so that a shown one stays small.
 | `closed` = T | The voter has listed everything dated up to and including T that it ever will |
 | `root` = F, A, R, P | The domain's root R at the cut F, under the authority as of A. P is the hash of what the signer made of that state for who waits for it (a picture of the page, as it is stored), or `null`. With F = `null` an early one, see below; it has no P |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
+| `came` = `from`, group, after, through, digest | What came in among the topics of the voter's group, see below. `from` is the start of the segment of voters, and the groups of a segment count from 0 |
 | `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
 | `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, and what it is about |
 
@@ -463,7 +465,7 @@ Otherwise everything after it would wait for good. (`packages/kernel/src/vote.ts
 
 **One signature stands for a voter's whole chain,** as for all entries (section 3): a vote counts if it is signed, or if a later signed one of the same
 voter names it by `after`. Two votes after the same one prove a lie once each branch has a signed vote. Somebody else's vote never stands for one, also not
-by `also`. Whoever passes on votes without their signatures sends the signed one along.
+by `also`. Whoever passes on votes without their signatures sends the signed one along (section 3).
 
 **`under`, the step a vote is given under.** A step changes who decides in the log or orders it. Steps count from 1, and each names the one before it.
 This part goes for the whole vote:
@@ -618,6 +620,17 @@ earlier one of that voter by `after`. Only voters who voted since the author's v
 have it alone. It's for domains where voters can be removed while some are away: there a result is final only once enough voters had the votes for it. Domains
 with more than 16 voters leave it out, since that rule can't be set there.
 
+**`came`** says: of everything dated after `after` and up to `through`, these entries are in, and all others are out. The digest is the `closingDigest` of that span over their ids,
+ascending. An entry is among them if it is in the history of every topic of this group that it writes. One that writes in topics of several groups is in once each of them has it.
+
+- **It means "this is final here", not "this has arrived here".** A voter gives it only once all topics of its group are closed for it through that time. Honest voters then never give two
+  different ones. Whoever isn't in the group and hears the same one from more of its weight than may lie has the word of at least one honest voter, and that is enough only with this meaning.
+- **`after`** is the last closing before `through` in which something came in, or the time right before `from`. So nothing did in between. A device that started in the middle
+  of a segment doesn't know that closing at first, and says nothing until it does.
+- **It counts by itself,** as a root with a cut does, whatever is missing before its vote. Without the vote's own signature it counts as any vote does (section 3).
+- **Two different ones** of one voter for the same `from`, group and `through` prove that it lied, and neither counts.
+- `through` is no later than the vote's own date, not before `from`, and later than `after`. A vote has at most one of them.
+
 **Who may write votes** is up to the domain's record and not to the format. A `place/n`, a step or a listing counts only by who is a voter in that segment.
 
 **What stays.** `after` is only an id. So once a closing is agreed or a checkpoint is made, all votes from before it can go, those with steps of an agreement
@@ -673,13 +686,14 @@ enters it in the authority first.
 | `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
 | `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` } |
-| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §9) |
-| `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §8) |
-| `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, always ([Going by another log](SHOWN.md) §3) |
+| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §3) |
+| `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §1) |
+| `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, or `name` alone: it goes ([Going by another log](SHOWN.md) §4) |
 | `seated` | `source`, `audience`, `people` [{ `device`, `seat`, `cohort`, `until`, `slots` }]. The rows stand in the entry's `shown` parts |
 | `seal` | `action`, `resource` |
 | `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |
-| `release` | `branch`, `tree`, `entry`, `files` |
+| `release` | `branch`, `tree`, `entry`, `files`, `replaces?` |
+| `approval` | `approval?` { `origin`, `on`, `by?`, `need?` } (*none*: it goes) |
 | `unrelease` | `branch` |
 | `route` | `who`, `branch?` (*none*: it goes) |
 | `branch_policy` | `branch`, `policy?` (*none*: it goes) |

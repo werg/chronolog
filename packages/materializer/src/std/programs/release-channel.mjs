@@ -60,7 +60,7 @@ function stagedEntries(state, commitSha) {
 }
 
 /**
- * A release with all that a log takes from it when it puts it in (docs/SHOWN.md §9), and the hash of that as `code`: whoever goes by this line shows the
+ * A release with all that a log takes from it when it puts it in (docs/SHOWN.md §3), and the hash of that as `code`: whoever goes by this line shows the
  * hash, and the entry there brings the rest.
  */
 function installable(release) {

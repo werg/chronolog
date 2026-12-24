@@ -9,7 +9,7 @@
 import { principalIdSync, bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, MAX_ENTRY_PARTS, readVote, sealEntries, voteParts, type EntryHead, type EntryPart, type EntrySealing, type Vote } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { CommitteeClock } from './agreement.js'
+import type { CommitteeClock } from './clock.js'
 import { votesDomain } from './entry-log.js'
 
 export interface OwnVote {
@@ -71,6 +71,8 @@ const OVER = /^CONSENSUS_(FENCED|JOURNAL|SAFETY|SIGNED_ELSEWHERE)/u
 
 /** So long a vote waits for the clock to pass the date of the last one. A clock that was set back further says nothing for now, and holds nobody up. */
 const DATE_WAIT_MS = 1_000
+/** So long after a vote that couldn't be given somebody tries again. */
+export const VOTE_AGAIN_MS = 1_000
 /** A timer may ring a little early, or stand still as its clock does. */
 const DATE_WAITS = 3
 
@@ -253,11 +255,11 @@ const stepOf = (vote: Partial<Vote>): StepName | null => vote.under ?? vote.plac
 /** Two votes as one, or null: each value that isn't a list stands in a vote once, and all of it is given under one step. */
 function together(a: Partial<Vote>, b: Partial<Vote>): Partial<Vote> | null {
   const seen = [...a.seen ?? [], ...b.seen ?? []], closed = a.closed ?? null, root = a.root ?? null, step = stepOf(a), other = stepOf(b), under = step ?? other
-  if ((closed !== null && (b.closed ?? null) !== null) || (root !== null && (b.root ?? null) !== null) || ((a.seen?.length ?? 0) > 0 && (b.seen?.length ?? 0) > 0) || (step !== null && other !== null && !sameStep(step, other))) return null
+  if ((closed !== null && (b.closed ?? null) !== null) || (root !== null && (b.root ?? null) !== null) || ((a.came ?? null) !== null && (b.came ?? null) !== null) || ((a.seen?.length ?? 0) > 0 && (b.seen?.length ?? 0) > 0) || (step !== null && other !== null && !sameStep(step, other))) return null
   const once = <T>(values: readonly T[], id: (value: T) => Uint8Array): T[] => [...new Map(values.map(value => [bytesToHex(id(value)), value])).values()]
   return {
     list: once([...a.list ?? [], ...b.list ?? []], l => l.copy), also: once([...a.also ?? [], ...b.also ?? []], id => id),
     places: [...a.places ?? [], ...b.places ?? []], agreements: [...a.agreements ?? [], ...b.agreements ?? []],
-    closed: closed ?? b.closed ?? null, root: root ?? b.root ?? null, seen, ...under === null ? {} : { under },
+    closed: closed ?? b.closed ?? null, root: root ?? b.root ?? null, came: a.came ?? b.came ?? null, seen, ...under === null ? {} : { under },
   }
 }

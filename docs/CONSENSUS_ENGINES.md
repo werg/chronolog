@@ -172,7 +172,7 @@ Nobody begins a height before the last batch's time, so a batch dated ahead hold
 ### What the operator must keep
 
 - One journal holds everything that an ordering key signs in a log: its batches as a sequencer and its votes in every committee.
-  `ProtocolStepJournal.open({ store, logId, signer, owner })` (from `@chronolog/peer-session`) opens it and shuts out whoever had it open. The session takes it as `signing`.
+  `ProtocolStepJournal.open({ store, logId, signer, owner })` (from `@chronolog/peer-session/committee`) opens it and shuts out whoever had it open. The session takes it as `signing`.
 - A sequencer signs one batch at a height under each step of the log's signers (`SigningPlace`). When a step names the same key again,
   the heights begin where that step goes on from, which can be below the last one it signed. Under a step that it signed anything after, it signs no more.
 - With no journal in the store it refuses to open (`CONSENSUS_SAFETY_STATE_MISSING`), before any seat is taken. For a key that has **never signed**
@@ -235,7 +235,7 @@ Asyncify transform or saved stack, and needs no SharedArrayBuffer.
 `@chronolog/peer-session/engine.wasm` and pass the bytes to `createCommitteeEngine(kind, bytes)`.
 
 ```js
-import { joinCommittee } from '@chronolog/peer-session'
+import { joinCommittee } from '@chronolog/peer-session/committee'
 import { loadCommitteeEngine } from '@chronolog/peer-session/native'
 
 // `session` was opened with its `orderingKey` and `signing`, the journal of what that key signed

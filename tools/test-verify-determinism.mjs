@@ -99,7 +99,7 @@ import { evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor, Q
 import { canonicalJson } from '@chronolog/protocol';
 import { encodeEntry, readEntry, signDrafts } from '@chronolog/kernel';
 import { buildLogGenesis, genesisLogId, createLogIdentity, LogSession } from './packages/peer-session/src/log-session.ts';
-import { bindingProgramHash } from './packages/peer-session/src/datalog-authority.ts';
+import { bindingProgramHash } from './packages/peer-session/src/named-bytes.ts';
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './packages/peer-session/src/program-registry.ts';
 import { createModuleProgram } from './packages/peer-session/src/log-programs.ts';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';

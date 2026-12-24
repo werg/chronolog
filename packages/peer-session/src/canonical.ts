@@ -15,5 +15,6 @@ export {
   concatBytes,
   compareBytes,
   equalBytes,
+  principalOf,
 } from '@chronolog/canonical'
-export type { CborValue, CborMapKey, DecodeLimits } from '@chronolog/canonical'
+export type { CborValue, CborMapKey, DecodeLimits, KeyHex, PrincipalId } from '@chronolog/canonical'

@@ -1,6 +1,6 @@
 /** Giving a host what this copy of a log has, a page at a time. What gathers it from a session is in `log-session-recovery.ts`, which a page loads when it needs it. */
 import { AUTHORITY_DOMAIN, signHostRequest, type SignedHostRequest } from './datalog-authority.js'
-import { signerKeys } from './entry-log.js'
+import { outerEntry, signerKeys } from './entry-log.js'
 import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
@@ -25,8 +25,10 @@ export async function sendCopy(service: Pick<LogServiceApi, 'giveCopy'>, logId: 
     const page = entries.slice(i * COPY_PAGE_ENTRIES, (i + 1) * COPY_PAGE_ENTRIES)
     await service.giveCopy(logId, { ...(genesis === undefined ? {} : { genesis }), domain, entries: page, keys: signerKeys(page.flatMap(e => e.entry ?? []), keyOf) }, sign({ domain, end: i === pages - 1 ? 'domain' : 'page' }))
   }
-  for (let i = 0; i < votes.length; i += COPY_PAGE_ENTRIES) {
-    const page = votes.slice(i, i + COPY_PAGE_ENTRIES)
+  // The newest first: one without its signature needs the one after it there
+  const newest = votes.map(vote => ({ vote, at: outerEntry(vote).entry.head.at! })).sort((a, b) => b.at - a.at).map(({ vote }) => vote)
+  for (let i = 0; i < newest.length; i += COPY_PAGE_ENTRIES) {
+    const page = newest.slice(i, i + COPY_PAGE_ENTRIES)
     await service.giveCopy(logId, { domain, votes: page, keys: signerKeys(page, keyOf) }, sign({ domain, end: 'page' }))
   }
 }

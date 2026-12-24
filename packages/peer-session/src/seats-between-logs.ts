@@ -1,5 +1,5 @@
 /**
- * How a device or a service that has two logs tells the one what it goes by in the other (docs/SHOWN.md §4): the newest state of the other's
+ * How a device or a service that has two logs tells the one what it goes by in the other (docs/SHOWN.md §1): the newest state of the other's
  * authority that enough of its signers signed, and from it somebody's seat, or whoever lost a right since. It loads with first use.
  */
 import { fromOf, NEVER } from '@chronolog/authority'

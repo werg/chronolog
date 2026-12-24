@@ -14,6 +14,8 @@
     "./entrance": "./src/entrance.ts",
     "./passkey": "./src/passkey.ts",
     "./short-number": "./src/short-number.ts",
+    "./approval": "./src/approval.ts",
+    "./approval-window": "./src/approval-page.ts",
     "./webrtc-native": "./src/webrtc-native.ts",
     "./kernel": "./src/kernel.ts",
     "./mirror": "./src/mirror.ts",
@@ -26,6 +28,7 @@
     "./log-service": "./src/log-service.ts",
     "./signing": "./src/signing.ts",
     "./rules": "./src/rules.ts",
+    "./committee": "./src/committee.ts",
     "./reducer-types": "./src/reducer-types.ts",
     "./reducer-env": "./reducer-env.d.ts"
   },
