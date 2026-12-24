@@ -119,13 +119,19 @@ count the calls. Three host-side reductions:
 A page that pins a large public graph many pages share (an OS image: about 10,000 nodes, 137 MB)
 stores only its own nodes. Two pieces make that so:
 
-- **The service reads through to shared content.** `LogServiceOptions.sharedContent` is a
-  read-only CAS store of public nodes held for every log of a host (an operator admits whole image
-  roots into it; `holdsWhole(hash)` answers from the operator's index, never by a walk, and says yes
-  only for a graph that was checked down to its last node).
-  `getContent` serves its nodes to any log before the log's own, and a declared root under a shared root
-  counts as held (`#absentContent` does not walk it). The
-  service never writes or sweeps it.
+- **The service reads through to shared content.** `LogServiceOptions.content` lists where public content is
+  that belongs to no log here (`ContentHost`), each asked for what those before it lack: an operator's store of
+  images (`contentInStore`), the log that one is a copy of (`contentOfLog`), another host over the network
+  (`contentAt`). `whole(hashes)` answers from an index, never by a walk, and says yes only for a graph that was
+  checked down to its last node. `getContent` serves its nodes to any log before the log's own, and a declared
+  root under a shared root counts as held (`#absentContent` does not walk it). The service writes and sweeps
+  nothing there. While such a host is out, the log's own content is served and written as before; a read of what
+  only that host has fails with its error.
+- **Nobody says which page an image is for.** `getContent`, `holdsContent` and `fetchBlob` take null for the log:
+  then they answer from shared content alone. A device asks that way for the images that programs name and for all
+  they link (`UnnamedContent`), where the host says that it gives this (`givesContent` in the answer to `boot`) or
+  the log lists a host of content. So whoever serves images doesn't learn which programs a private page runs, and
+  one answer serves all pages from a cache. It costs no request more: what the answer lacks is asked for by the log.
 - **What is missing is named.** A graph is held when each node lies in the log or under one that shared
   content vouches for. A refused write or upload names the others (`CONTENT_UNAVAILABLE`, `missing`:
   up to 256 nodes), with the entry, the declared root, the node that links the first one and where the
@@ -164,14 +170,13 @@ none of the image, and a reader running one package fetches that package's nodes
 
 **When the host fails a read.** `fetchContent` checks each node the host sends against its name. A
 node that does not hash, one the host lacks, or every node of a request the host fails (it is
-down) is asked next of the page's linked peers, all at once, and then of
-`LogSessionOptions.contentSources` in order (another host's shared store of the image, a mirror;
-`ContentFallback.getNodes`). Each answer is checked node by node; a wrong node is dropped and the
+down) is asked next of the page's linked peers, all at once, and then of the other hosts that the
+log lists, in order. One that fails is left alone for a minute. Each answer is checked node by node; a wrong node is dropped and the
 next source asked. Only what no source gives fails the read, with the host's own error. A peer
 answers a `node-want` (at most 64 hashes) from its own store only, never fetching for it, within
 the link's byte budget for bodies (`PEER_BODY_BUDGET_BYTES` a minute), and names at once what it
 does not give (`node-none`); a node it sends that does not hash to its name, or that was not asked
-for, closes the link. Without a peer or source, a read fails as before
+for, closes the link. Without a peer or another host, a read fails
 (`CAS_NODE_HASH_MISMATCH`, `CONTENT_MISSING` or the host's error). A read that succeeds at the host
 costs nothing more: the hash check is the one the store makes anyway (its memo of verified bytes).
 

@@ -6,7 +6,7 @@ import { votesDomain } from './entry-log.js'
 import { isHostAddress, type LogHost } from './log-hosts.js'
 import { LogKeys } from './log-keys.js'
 import { compareCopies, sendCopy } from './log-restore.js'
-import type { LogServiceApi } from './log-service-runtime.js'
+import type { CopySize, LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { CopyMessages, DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
@@ -19,14 +19,21 @@ async function entryFor(host: LogServiceApi, address: string): Promise<Extract<L
   return { address, keeps: 'all', key: principalOf(voterId) }
 }
 
+/** `host` as a log lists it for its content alone. */
+async function contentAtAddress(host: LogServiceApi, address: string): Promise<LogHost> {
+  if (!isHostAddress(address)) throw new Error('HOST_ADDRESS_INVALID')
+  await host.holdsContent(null, [])
+  return { address, keeps: 'content' }
+}
+
 const listed = (session: LogSession): readonly LogHost[] | null => session.authority!.latest().registers.hosts
 
-/** The list with one more host that keeps all of the log, or null where it is there. The host the log was opened at comes first in a new list. */
-export async function hostAdded(session: LogSession, first: LogServiceApi, address: string): Promise<AuthorityAssertion | null> {
+/** The list with one more host that keeps all of the log, or only content, or null where it is there. The host the log was opened at comes first in a new list. */
+export async function hostAdded(session: LogSession, first: LogServiceApi, address: string, keeps: LogHost['keeps']): Promise<AuthorityAssertion | null> {
   if (first.at === undefined || first.url === undefined) throw new Error('HOST_ADDRESS_UNKNOWN: this connection has no address that others could use')
   const hosts = listed(session) ?? [await entryFor(first, first.url)]
-  if (hosts.some(h => h.address === address && h.keeps === 'all')) return null
-  return { relation: 'hosts', hosts: [...hosts.filter(h => h.address !== address), await entryFor(first.at(address), address)] }
+  if (hosts.some(h => h.address === address && (h.keeps === 'all' || keeps === 'content'))) return null
+  return { relation: 'hosts', hosts: [...hosts.filter(h => h.address !== address), keeps === 'all' ? await entryFor(first.at(address), address) : await contentAtAddress(first.at(address), address)] }
 }
 
 /** The list without that host; null where it isn't listed. Where the one that is left is the first, there is no list any more. */
@@ -98,6 +105,12 @@ export async function deleteEverywhere(session: LogSession, first: LogServiceApi
     try { await deleteCopy(session, host) } catch (err) { if (!errorMessage(err).startsWith('LOG_NOT_FOUND')) left.push({ address, error: errorMessage(err) }) }
   }
   return left
+}
+
+/** What another copy of the log would take, by the host in use. */
+export async function copySize(session: LogSession): Promise<CopySize> {
+  const here = session.host!, { nowMs } = await here.info()
+  return here.copySize(signHostRequest({ to: here.address, action: 'copy_size', logId: session.logId, body: {}, issuedAtMs: nowMs, signer: session.identity }))
 }
 
 /** Delete the copy at one host. */

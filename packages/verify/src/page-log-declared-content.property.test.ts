@@ -11,7 +11,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, type LogServiceApi, stateRootOf } from '@chronolog/peer-session'
 import { claimNote } from '@chronolog/derivations'
-import { signHostRequest } from '@chronolog/peer-session/log-service'
+import { contentInStore, signHostRequest } from '@chronolog/peer-session/log-service'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -215,7 +215,7 @@ describe('page-log content reads: declared, held before settlement, never waited
         for (const i of inShared) { const { bytes, links } = await node(i); await shared.put(bytes, links, 'public') }
         const wholeThere = (i: number): boolean => inShared.has(i) && under[i]!.every(wholeThere)
         const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(),
-          sharedContent: { store: sharedStore, holdsWhole: async hash => vouches && ids.includes(hash) && wholeThere(ids.indexOf(hash)) } })
+          content: [contentInStore({ store: sharedStore, whole: async hashes => hashes.map(hash => vouches && ids.includes(hash) && wholeThere(ids.indexOf(hash))) })] })
         const owner = createLogIdentity(), genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['doc'] }] })
         const logged = await Promise.all(at('log').map(async i => ({ hash: ids[i]!, encoded: (await all.getRaw(ids[i]!, 'public'))!, partition: 'public' as const })))
         if (logged.length > 0) await host.putContent(signHostRequest({ to: host.address, action: 'put_content', logId: genesis.logId, signer: owner, issuedAtMs: Date.now(), body: { nodes: logged, roots: [] } }))

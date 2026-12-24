@@ -4,6 +4,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { onTestFinished } from 'vitest'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
+import type { ContentHost } from './content-host.js'
 import type { LogHost } from './log-hosts.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { createLog, createLogIdentity, groupEpoch, LogSession, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
@@ -20,12 +21,16 @@ export interface TestHost {
   readonly listed: Extract<LogHost, { keeps: 'all' }>
   service: ReturnType<typeof openLogServiceHost>
   out: Out | null
+  /** Content it has that belongs to no log, from its next start on. */
+  content: readonly ContentHost[]
   /** What it says to another host instead of the truth. */
   lies: Partial<LogServiceApi>
   /** Stops it, and starts it again over its store, or over another. */
   restart(store?: MemoryBytesStore): void
   /** What was asked of it, by method. */
   calls: string[]
+  /** The same, by address. */
+  asked: URL[]
 }
 
 /** `patienceMs` of the devices that open the page here. */
@@ -38,11 +43,12 @@ export async function pageWithHosts(names: readonly string[] = ['one', 'two'], c
     const store = new MemoryBytesStore(), identity = createLogIdentity(), origin = `https://${name}.test`
     stores.set(name, store)
     let held = store
-    const start = () => openLogServiceHost({ origins: [origin], identity, store: held, now, ...(copies.includes(name) ? { copies: { reach: url => live(url, host) } } : {}) })
+    const start = () => openLogServiceHost({ origins: [origin], identity, store: held, now, content: host.content, ...(copies.includes(name) ? { copies: { reach: url => live(url, host) } } : {}) })
     const host: TestHost = {
-      name, listed: { address: `${origin}/log`, keeps: 'all', key: identity.id }, service: start(), out: null, calls: [], lies: {},
+      name, listed: { address: `${origin}/log`, keeps: 'all', key: identity.id }, service: undefined as unknown as TestHost['service'], out: null, calls: [], asked: [], lies: {}, content: [],
       restart(other = held) { host.service.copies?.close(); held = other; stores.set(name, held); host.service = start(); handlers.set(origin, { host, serve: createLogServiceHandler(host.service) }) },
     }
+    host.service = start()
     onTestFinished(() => host.service.copies?.close())
     return host
   }
@@ -60,9 +66,10 @@ export async function pageWithHosts(names: readonly string[] = ['one', 'two'], c
   }
   const hosts = names.map(at)
   for (const host of hosts) handlers.set(new URL(host.listed.address).origin, { host, serve: createLogServiceHandler(host.service) })
-  const reach = (url: string, from: TestHost | null = null): LogServiceApi => connectLogService(url, { signals: false, timeoutMs: 20_000, fetch: async (input, init) => {
+  const reach = (url: string, from: TestHost | null = null): LogServiceApi => connectLogService(url, { signals: false, timeoutMs: from === null ? 20_000 : 4_000, fetch: async (input, init) => {
     const { host, serve } = handlers.get(new URL(input).origin)!
     host.calls.push(new URL(input).pathname.split('/').at(-1)!)
+    host.asked.push(new URL(input))
     if (host.out === 'refuses' || from?.out != null) throw new TypeError('fetch failed')
     if (host.out === 'hangs') return new Promise<Response>((_, no) => init.signal?.addEventListener('abort', () => { no(new Error('aborted')) }))
     return (await serve(new Request(input, init)))!

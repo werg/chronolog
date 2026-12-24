@@ -5,6 +5,7 @@
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
 import { HostCopies } from './log-host-copies.js'
+import type { ContentHost } from './content-host.js'
 import type { WholeKey } from './log-keys.js'
 import { assertKnownOptions, bytesToBase64, bytesToHex, hexToBytes, optionKeys } from '@chronolog/canonical'
 import {
@@ -37,7 +38,6 @@ import {
   type LogServiceApi,
   type LogServiceMethod,
   type LogServiceOptions,
-  type SharedContentSource,
 } from './log-session.js'
 
 export {
@@ -78,8 +78,7 @@ export type { LogAuthorityCache, LogServiceOptions }
 export {
   LOG_SERVICE_METHODS,
   LogService,
-  composeSharedContentSources,
-  parentLogSharedContentSource,
+  contentOfLog,
   createLogAuthorityCache,
   activateForeignImport,
   addGroupPseudonyms,
@@ -122,6 +121,7 @@ export {
 } from './log-session.js'
 export { restoreLog, type LogHistorySource } from './log-restore.js'
 export type { CopyState, HostCopies } from './log-host-copies.js'
+export { contentAt, contentInStore, contentWhile, type ContentHost } from './content-host.js'
 export type { LogHost } from './log-hosts.js'
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, startPrograms, type ModuleProgram, type NamedProgram } from './log-programs.js'
 export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
@@ -185,7 +185,7 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'sharedContent', 'authorityCache', 'copies',
+  'identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'content', 'authorityCache', 'copies',
 ])
 
 /**
@@ -207,8 +207,8 @@ export function openLogServiceHost(options: {
   readonly prefetch?: (logId: string) => readonly string[] | undefined
   /** Vote in logs whose settlement policy names this service's key, as they change (default true). */
   readonly autoVote?: boolean
-  /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
-  readonly sharedContent?: SharedContentSource
+  /** Public content that belongs to no log here (`LogServiceOptions.content`). */
+  readonly content?: readonly ContentHost[]
   /** Optional isolate-scoped cache of immutable `(logId, authorityVersion)` authority snapshots. */
   readonly authorityCache?: LogAuthorityCache
   /**
@@ -227,7 +227,7 @@ export function openLogServiceHost(options: {
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoVote !== undefined ? { autoVote: options.autoVote } : {}),
-    ...(options.sharedContent !== undefined ? { sharedContent: options.sharedContent } : {}),
+    ...(options.content !== undefined ? { content: options.content } : {}),
     ...(options.authorityCache !== undefined ? { authorityCache: options.authorityCache } : {}),
   })
   const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {
@@ -472,16 +472,16 @@ function b64uToHex(b64u: string): string | null {
 }
 
 /**
- * Encode compact `GET /getContent` query string (`l=<logId>&h=<b64u1>,<b64u2>[&e=deflate-raw][&c=1]`).
+ * Encode compact `GET /getContent` query string (`[l=<logId>&]h=<b64u1>,<b64u2>[&e=deflate-raw][&c=1]`).
  * Base64url 43-char hashes fit ~64 hashes in < 3 KiB, staying 100% GET-cacheable at browser + CDN.
  */
 export function encodeCompactContentQuery(
-  logId: string,
+  logId: string | null,
   hashes: readonly string[],
   options?: { readonly encodings?: readonly string[]; readonly closure?: boolean },
 ): string {
   const params = new URLSearchParams()
-  params.set('l', logId)
+  if (logId !== null) params.set('l', logId)
   if (hashes.length > 0) {
     params.set('h', hashes.map(h => (HEX32_RE.test(h) ? hexToB64u(h) : h)).join(','))
   }
@@ -495,13 +495,14 @@ export function encodeCompactContentQuery(
 /** Decode compact `GET /getContent` query string into `getContent(logId, hashes, options?)` arguments. */
 export function decodeCompactContentQuery(
   url: URL,
-): [string, string[]] | [string, string[], { readonly encodings?: string[]; readonly closure?: boolean }] | null {
+): [string | null, string[]] | [string | null, string[], { readonly encodings?: string[]; readonly closure?: boolean }] | null {
   for (const key of url.searchParams.keys()) {
     if (key !== 'l' && key !== 'h' && key !== 'e' && key !== 'c' && key !== 'protocol') return null
   }
   const logId = url.searchParams.get('l')
-  if (logId === null || logId.length === 0 || logId.length > 256) return null
+  if (logId !== null && (logId.length === 0 || logId.length > 256)) return null
   const rawH = url.searchParams.get('h')
+  if (logId === null && rawH === null) return null
   const hashes: string[] = []
   if (rawH !== null && rawH.length > 0) {
     const parts = rawH.split(',')
@@ -526,17 +527,17 @@ export type CompactBlobMediaType = 'wasm' | 'octet-stream' | 'pack'
 export type CompactBlobEncoding = 'gzip'
 
 /**
- * Encode compact `GET /getBlob` query string (`l=<logId>&h=<b64uRootHash>[&t=wasm|pack][&e=gzip]`).
+ * Encode compact `GET /getBlob` query string (`[l=<logId>&]h=<b64uRootHash>[&t=wasm|pack][&e=gzip]`).
  * Streams a public CAS leaf, `chronolog-blob/v1` DAG, `MerklePageFile` image, or `CLPK` v1 CAS
  * subgraph pack as one immutable HTTP response.
  */
 export function encodeCompactBlobQuery(
-  logId: string,
+  logId: string | null,
   rootHash: string,
   options?: { readonly mediaType?: CompactBlobMediaType; readonly encoding?: CompactBlobEncoding },
 ): string {
   const params = new URLSearchParams()
-  params.set('l', logId)
+  if (logId !== null) params.set('l', logId)
   params.set('h', HEX32_RE.test(rootHash) ? hexToB64u(rootHash) : rootHash)
   if (options?.mediaType === 'wasm' || options?.mediaType === 'pack') params.set('t', options.mediaType)
   if (options?.encoding === 'gzip') params.set('e', 'gzip')
@@ -547,7 +548,7 @@ export function encodeCompactBlobQuery(
 export function decodeCompactBlobQuery(
   url: URL,
 ): {
-  readonly logId: string
+  readonly logId: string | null
   readonly hash: string
   readonly mediaType: CompactBlobMediaType
   readonly encoding?: CompactBlobEncoding
@@ -556,7 +557,7 @@ export function decodeCompactBlobQuery(
     if (key !== 'l' && key !== 'h' && key !== 't' && key !== 'e' && key !== 'protocol') return null
   }
   const logId = url.searchParams.get('l')
-  if (logId === null || logId.length === 0 || logId.length > 256) return null
+  if (logId !== null && (logId.length === 0 || logId.length > 256)) return null
   const rawH = url.searchParams.get('h')
   if (rawH === null || rawH.length === 0) return null
   const hash = b64uToHex(rawH) ?? (HEX32_RE.test(rawH) ? rawH : null)
@@ -673,7 +674,7 @@ function getArguments(url: URL): unknown {
 
 async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
   const args = decodeCompactContentQuery(new URL(request.url))
-  if (args === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getContent requires compact query parameters l and h' })
+  if (args === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getContent requires the compact query parameter h, and l where it names a log' })
   try {
     const result = await host.call('getContent', args) as Awaited<ReturnType<LogServiceApi['getContent']>>
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
@@ -732,7 +733,7 @@ async function blobByGet(
   handlerOptions?: Pick<LogServiceHandlerOptions, 'maxStreamPackBytes' | 'maxStreamPackNodes'>,
 ): Promise<Response> {
   const parsed = decodeCompactBlobQuery(new URL(request.url))
-  if (parsed === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getBlob requires compact query parameters l and h' })
+  if (parsed === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getBlob requires the compact query parameter h, and l where it names a log' })
   const { logId, hash, mediaType, encoding } = parsed
   const wantGzip = encoding === 'gzip'
   const contentType = mediaType === 'wasm'

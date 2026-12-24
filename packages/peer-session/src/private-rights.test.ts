@@ -124,6 +124,8 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     putContent: host => host.putContent(req('put_content', { nodes: [node], roots: [node.hash] })),
     getContent: host => host.getContent(logId, ['a'.repeat(64)]),
     holdsContent: host => host.holdsContent(logId, ['a'.repeat(64)]),
+    contentSize: host => host.contentSize(['a'.repeat(64)]),
+    copySize: host => host.copySize(req('copy_size', {})),
   }
 }
 

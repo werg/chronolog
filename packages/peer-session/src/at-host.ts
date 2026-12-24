@@ -94,6 +94,8 @@ export class AtHost {
   /** The signed read request in use: only here, never in the store or in a message. */
   reading: SignedHostRequest<null> | null = null
   lastBoot: BootResponse | null = null
+  /** It gives content that belongs to no log to whoever asks without naming one. */
+  get givesContent(): boolean { return this.lastBoot?.givesContent === true }
   /** Whether its votes were read by a pull. */
   pulledVotes = false
   /** Whether it answered this session's last requests: only then does a new write count as given to it at once. */

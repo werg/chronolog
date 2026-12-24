@@ -338,6 +338,8 @@ export interface BootResponse {
    * A hint, never a grant: what programs may use is what their bindings say.
    */
   readonly prefetch?: readonly string[]
+  /** The service has public content that belongs to no log, and gives it to whoever asks without naming one (`getContent`). */
+  readonly givesContent?: true
   /** As in `PullAfterResponse`. */
   readonly restored?: string
 }
@@ -995,19 +997,6 @@ export interface LogSessionOptions {
   readonly residentTopics?: readonly string[]
   /** Per-topic interest group & sparing background update configuration (`session.interests`). */
   readonly topicAffinity?: TopicAffinityOptions
-  /**
-   * Other places that may hold the log's public content (another host's shared store of an image,
-   * a mirror), asked after this log's host and linked peers, in order, for the nodes a content read
-   * misses: the host is down, lacks them, or sent bytes that do not hash to their names. Nothing a
-   * source sends is trusted: a node is taken only when it hashes to its name.
-   */
-  readonly contentSources?: readonly ContentFallback[]
-}
-
-/** A fallback source of public content nodes (`LogSessionOptions.contentSources`). */
-export interface ContentFallback {
-  /** The nodes of `hashes` it gives, each as its stored encoding (plain or compressed); it may give fewer, or throw. */
-  getNodes(hashes: readonly string[], options?: { readonly signal?: AbortSignal }): Promise<readonly { readonly hash: string; readonly encoded: Uint8Array }[]>
 }
 
 /** How a session prefetches while idle (`LogSessionOptions.idlePrefetch`). */

@@ -103,6 +103,7 @@ import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMom
 import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
 import type { LogHost } from './log-hosts.js'
 import type { HostState } from './log-host-list.js'
+import type { CopySize } from './log-service-runtime.js'
 import { backoffMs } from './backoff.js'
 import { unpackCertificate } from './settled-sequence.js'
 import type { AuthorityAt } from './log-authority-view.js'
@@ -250,8 +251,15 @@ export interface LogInvitation {
   readonly role: string
   readonly maxUses: number
   readonly expiresAtMs: number
+  /**
+   * Where the log is kept besides the host in use, at most `INVITE_HOSTS - 1` addresses. Whoever gets the invitation opens the log with them
+   * (`hosts: { also }`), and so gets in where the first host fails. None for a log with one host.
+   */
+  readonly also?: readonly string[]
 }
 
+/** How many hosts an invitation names. */
+export const INVITE_HOSTS = 2
 
 /** One write of a submission: a topic and its reducer input (the reducer's `tx.payload`). */
 export interface LogTopicUpdate {
@@ -4842,7 +4850,8 @@ export class LogApplicationSession {
       if (!taken) throw new ChangeRefused('INVITE_REFUSED', 'the invitation has no effect: this device may not invite any more')
     }
     this.#expectReader()
-    return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs }
+    const also = this.session.hosts.filter(address => address !== this.session.host?.url).slice(0, INVITE_HOSTS - 1)
+    return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs, ...(also.length > 0 ? { also } : {}) }
   }
 
   async revokeInvite(inviteId: string): Promise<void> {
@@ -5729,25 +5738,35 @@ export class LogApplicationSession {
   /**
    * Keep another copy of all of the log at the host with this address (needs `govern`; under a quorum it is proposed, and this is called again once
    * that applied). The host fetches it from the others by itself. Called again, it tells a host that wasn't there the last time.
+   * With `keeps: 'content'` it is a place that has public content by its hash, for all logs: devices ask it for images without saying which log
+   * they read, and for whatever the other hosts lack. It gets nothing of the log.
    */
-  async addHost(address: string): Promise<LogProposalResult | null> {
-    const first = this.#firstHost(), list = await import('./log-host-list.js'), change = await list.hostAdded(this.session, first, address)
+  async addHost(address: string, { keeps = 'all' }: { readonly keeps?: LogHost['keeps'] } = {}): Promise<LogProposalResult | null> {
+    const first = this.#firstHost(), list = await import('./log-host-list.js'), change = await list.hostAdded(this.session, first, address, keeps)
     const proposed = change === null ? null : await this.#sayOrPropose(change)
-    if (proposed === null) await list.begin(this.session, this.genesis, first.at!(address))
+    if (proposed === null && keeps === 'all') await list.begin(this.session, this.genesis, first.at!(address))
     return proposed
   }
 
   /** Keep no copy at that host any more: it leaves the list, and deletes what it has. Throws where it is listed no longer and didn't answer: called again, it is asked again. */
   async removeHost(address: string): Promise<LogProposalResult | null> {
-    const first = this.#firstHost(), list = await import('./log-host-list.js'), change = list.hostRemoved(this.session, first, address)
+    const first = this.#firstHost(), list = await import('./log-host-list.js'), had = this.hosts?.find(h => h.address === address), change = list.hostRemoved(this.session, first, address)
     const proposed = change === null ? null : await this.#sayOrPropose(change)
-    if (proposed === null) await list.deleteCopy(this.session, first.at!(address))
+    if (proposed === null && had?.keeps !== 'content') await list.deleteCopy(this.session, first.at!(address))
     return proposed
   }
 
   /** How each host's copy stands to the others': whether it is whole, or what it lacks. */
   async hostStates(): Promise<readonly HostState[]> {
     return (await import('./log-host-list.js')).hostStates(this.session, this.genesis, this.#firstHost())
+  }
+
+  /**
+   * What another copy of the log would take (needs `govern`), to say before somebody adds a host: the log's own bytes, and apart from them the images
+   * that its programs name, which a host keeps once for all its logs. `bytes` is null for an image whose size nobody knows.
+   */
+  async copySize(): Promise<CopySize> {
+    return (await import('./log-host-list.js')).copySize(this.session)
   }
 
   /** Delete the log at every host that has it (needs `govern`). Devices keep what they have. Gives the hosts that didn't do it, with why: called again, they are asked again. */

@@ -5813,6 +5813,7 @@ export type HostRequestAction =
   | 'publish_export'
   | 'publish_checkpoint'
   | 'delete_log'
+  | 'copy_size'
   | 'give_copy'
   | 'put_content'
   | 'signal_poll'

@@ -50,6 +50,7 @@ import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane
 import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
+import { contentFrom, contentInStore, type ContentHost } from './content-host.js'
 import { isLogHost, type LogHost } from './log-hosts.js'
 import { NegentropyIndex } from './negentropy-index.js'
 import type { AuthorityChange, AuthorityRefusal, GivenEntry, JointEntry, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, CopyCompared, CopiesCompared, CopyMessages, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable } from './log-session-types.js'
@@ -270,8 +271,8 @@ const MAX_ABSENT_NAMED = LOG_SERVICE_HOLDS_CONTENT_HASHES
 
 type NodeRead = CasNode
 /** Of `hashes`, the public nodes `cas` has, each checked against its hash. */
-async function readNodes(cas: ContentAddressedStore | null, hashes: readonly string[]): Promise<ReadonlyMap<string, NodeRead>> {
-  const out = new Map<string, NodeRead>(), read = cas === null || hashes.length === 0 ? [] : await cas.getTransferBodies(hashes, 'deflate-raw', { links: true })
+async function readNodes(from: ContentHost['read'] | undefined, hashes: readonly string[]): Promise<ReadonlyMap<string, NodeRead>> {
+  const out = new Map<string, NodeRead>(), read = from === undefined || hashes.length === 0 ? [] : await from(hashes, 'deflate-raw', { links: true })
   for (const [i, node] of read.entries()) {
     if (!node.ok) throw node.error
     if (node.value !== null) out.set(hashes[i]!, { links: node.value.links!, bytes: node.value.bytes! })
@@ -303,7 +304,7 @@ const readUpTo = ({ store }: Pick<HostLogState, 'store'>, cursor = ''): string =
 const newStoreName = (): string => bytesToHex(crypto.getRandomValues(new Uint8Array(4)))
 /** The requests that only read. */
 const READS: Readonly<Record<HostRequestAction, boolean>> = {
-  read: true, standing: true, fetch_lockbox: true, list_lockboxes: true, lockbox_presence: true,
+  read: true, copy_size: true, standing: true, fetch_lockbox: true, list_lockboxes: true, lockbox_presence: true,
   // It opens a stream, and its relay remembers it (`#checkSignalRequest`)
   signal_poll: false,
   store_lockboxes: false, publish_checkpoint: false, publish_export: false, delete_log: false, give_copy: false, put_content: false,
@@ -366,18 +367,24 @@ export interface LogServiceOptions {
    */
   readonly voteStore?: BytesStore
   /**
-   * Public content held beyond any one log: an operator's store of admitted images, shared by every
-   * log it hosts (docs/PERFORMANCE.md#shared-content-one-copy-per-host). `getContent` reads through to it,
-   * `holdsContent` and the declared-content check take its whole graphs as held, and `putContent`
-   * accepts its roots. The service never writes or deletes it.
+   * Where public content is that belongs to no log here, each asked for what those before it don't have: an operator's images
+   * (docs/PERFORMANCE.md#shared-content-one-copy-per-host), the log that one is a copy of (`contentOfLog`), another host
+   * (`contentAt`). `getContent` reads there first, `holdsContent` and the declared-content check take what is whole there as held,
+   * and `putContent` accepts its roots. The service writes and deletes nothing there. Whoever asks without naming a log gets this and nothing else.
    */
-  readonly sharedContent?: SharedContentSource
+  readonly content?: readonly ContentHost[]
   /**
    * Optional bounded cache of immutable `(logId, authorityVersion)` register + evaluation snapshots
    * (`createLogAuthorityCache`), shared across stateless per-request `LogService` instances in one
    * isolate so repeated requests skip scanning register rows and re-evaluating Datalog authority.
    */
   readonly authorityCache?: LogAuthorityCache
+}
+
+/** What a copy of a log takes (`LogService.copySize`). */
+export interface CopySize {
+  readonly bytes: number
+  readonly named: readonly { readonly hash: string; readonly bytes: number | null }[]
 }
 
 /** Opaque isolate-scoped cache of immutable `(logId, authorityVersion)` authority snapshots. */
@@ -395,135 +402,29 @@ export function createLogAuthorityCache(maxEntries = 64): LogAuthorityCache {
   return { maxEntries: Math.max(1, Math.floor(maxEntries)), entries: new Map() }
 }
 
-/**
- * Public CAS nodes shared by the logs of one host (and readable by others): read only to the
- * service. A reader checks every node against its hash, so nothing here is trusted.
- */
-export interface SharedContentSource {
-  /** The nodes, in the CAS store layout (`cas/pub/<hash>`). */
-  readonly store: BytesStore
-  /**
-   * Whether the whole graph under `hash` is held: only for one that was checked down to its last node
-   * (an admitted root, or a node under one), since nothing below is looked at or sent again after a yes.
-   * It should answer from an index, never by walking the graph. Of a graph that is still filling the
-   * answer is no; the service then takes from `store` what is there.
-   */
-  holdsWhole(hash: string): Promise<boolean>
-  /**
-   * Optional batched form of `holdsWhole`: returns a boolean per hash in the same order, avoiding
-   * repeated per-hash index/R2 checks on 256-hash `holdsContent` probes.
-   */
-  holdsManyWhole?(hashes: readonly string[]): Promise<readonly boolean[]>
-}
-
-const readOnlySharedWrite = (): Promise<never> => Promise.reject(new Error('SHARED_CONTENT_READ_ONLY'))
-
-/**
- * Expose a public parent log's store as a read-only `SharedContentSource` for its forked
- * child logs on the same host. Only reads `cas/pub/<hash>` nodes and what the parent holds whole,
- * so forked child logs inherit immutable public content (OS images, warm process
- * templates, VFS trees) with zero browser download/re-upload.
- */
-export function parentLogSharedContentSource(params: {
-  readonly logId: string
-  readonly store: BytesStore
-}): SharedContentSource {
-  const { logId, store: parent } = params
-  const isPubCasKey = (key: string): boolean => key.startsWith('cas/pub/')
-  const holdsManyWhole = async (hashes: readonly string[]): Promise<readonly boolean[]> => {
-    if (hashes.length === 0) return []
-    const [gone = null, ...marks] = await readBytesMany(parent, [LogStoreKeys.lostContent(logId), ...hashes.map(h => LogStoreKeys.content(logId, h))])
-    const lost = lostIn(gone)
-    return marks.map((raw, i) => raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], hashes[i]!, lost))
-  }
-  return {
-    store: {
-      get: key => (isPubCasKey(key) ? parent.get(key) : Promise.resolve(null)),
-      getMany: async keys => {
-        const pubIndices: number[] = []
-        const pubKeys: string[] = []
-        for (let i = 0; i < keys.length; i++) {
-          const k = keys[i]!
-          if (isPubCasKey(k)) { pubIndices.push(i); pubKeys.push(k) }
-        }
-        const out = new Array<Uint8Array | null>(keys.length).fill(null)
-        if (pubKeys.length === 0) return out
-        const got = await readBytesMany(parent, pubKeys)
-        for (let i = 0; i < pubIndices.length; i++) out[pubIndices[i]!] = got[i] ?? null
-        return out
-      },
-      put: readOnlySharedWrite,
-      delete: readOnlySharedWrite,
+/** The public content of a log, in the store of its service: what its copies build on, such as warm processes (`LogServiceOptions.content`). Only content is read there. */
+export function contentOfLog({ logId, store }: { readonly logId: string; readonly store: BytesStore }): ContentHost {
+  const marked = (hashes: readonly string[], ...more: readonly string[]) => readBytesMany(store, [...more, ...hashes.map(h => LogStoreKeys.content(logId, h))])
+  const all = contentInStore({
+    store,
+    async whole(hashes) {
+      if (hashes.length === 0) return []
+      const [gone = null, ...marks] = await marked(hashes, LogStoreKeys.lostContent(logId)), lost = lostIn(gone)
+      return marks.map((raw, at) => raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], hashes[at]!, lost))
     },
-    holdsWhole: async hash => (await holdsManyWhole([hash]))[0] ?? false,
-    holdsManyWhole,
-  }
-}
-
-/**
- * Chain multiple read-only `SharedContentSource`s in priority order (e.g. host-wide admitted image
- * packs first, then public ancestor log CAS stores for same-host forks).
- */
-export function composeSharedContentSources(sources: readonly SharedContentSource[]): SharedContentSource {
-  if (sources.length === 1) return sources[0]!
-  const holdsManyWhole = async (hashes: readonly string[]): Promise<readonly boolean[]> => {
-    const out = new Array<boolean>(hashes.length).fill(false)
-    if (hashes.length === 0 || sources.length === 0) return out
-    let pending = hashes.map((_, i) => i)
-    for (const src of sources) {
-      if (pending.length === 0) break
-      const asked = pending.map(i => hashes[i]!)
-      const flags = src.holdsManyWhole !== undefined
-        ? await src.holdsManyWhole(asked)
-        : await Promise.all(asked.map(h => src.holdsWhole(h)))
-      const next: number[] = []
-      for (let j = 0; j < pending.length; j++) {
-        if (flags[j]) out[pending[j]!] = true
-        else next.push(pending[j]!)
-      }
-      pending = next
-    }
-    return out
-  }
+  })
   return {
-    store: {
-      get: async key => {
-        for (const src of sources) {
-          const got = await src.store.get(key)
-          if (got !== null) return got
-        }
-        return null
-      },
-      getMany: async keys => {
-        const out = new Array<Uint8Array | null>(keys.length).fill(null)
-        if (keys.length === 0 || sources.length === 0) return out
-        let pending = keys.map((_, i) => i)
-        for (const src of sources) {
-          if (pending.length === 0) break
-          const asked = pending.map(i => keys[i]!)
-          const got = src.store.getMany
-            ? await src.store.getMany(asked)
-            : await Promise.all(asked.map(k => src.store.get(k)))
-          const next: number[] = []
-          for (let j = 0; j < pending.length; j++) {
-            const val = got[j] ?? null
-            if (val !== null) out[pending[j]!] = val
-            else next.push(pending[j]!)
-          }
-          pending = next
-        }
-        return out
-      },
-      put: readOnlySharedWrite,
-      delete: readOnlySharedWrite,
+    whole: all.whole,
+    // The store has other logs' content as well
+    async read(hashes, ...how) {
+      const [nodes, marks] = await Promise.all([all.read(hashes, ...how), marked(hashes)])
+      return nodes.map((node, at) => { const raw = marks[at] ?? null; return raw !== null && decodeRecord<ContentMark>(raw)[0] !== ContentState.NONE ? node : { ok: true, value: null } })
     },
-    holdsWhole: async hash => (await holdsManyWhole([hash]))[0] ?? false,
-    holdsManyWhole,
   }
 }
 
 const TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
-const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'voteStore', 'sharedContent', 'authorityCache'])
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'voteStore', 'content', 'authorityCache'])
 
 /**
  * The service stores and relays signed facts and serves content, checkpoints and views. It
@@ -613,12 +514,8 @@ export class LogService {
   }
   /** This call deleted content or failed: `#cas` starts anew, or it would take a node sent again as stored. */
   #contentChanged = false
-  /** Content shared beyond one log (`LogServiceOptions.sharedContent`): read through, never written. */
-  readonly #shared: {
-    readonly cas: ContentAddressedStore
-    readonly holdsWhole: (hash: string) => Promise<boolean>
-    readonly holdsManyWhole?: (hashes: readonly string[]) => Promise<readonly boolean[]>
-  } | null
+  /** `LogServiceOptions.content`. */
+  readonly #shared: ContentHost | null
   readonly #authorityCache: LogAuthorityCache | null
 
   /** Logs loaded from the store, by id. */
@@ -669,12 +566,8 @@ export class LogService {
     this.store = store as ServiceStore
     this.cas = new ContentAddressedStore({ store: this.store })
     this.#cas = new ContentAddressedStore({ store: this.#callStore })
-    const shared = options?.sharedContent
-    this.#shared = shared === undefined ? null : {
-      cas: new ContentAddressedStore({ store: shared.store }),
-      holdsWhole: hash => shared.holdsWhole(hash),
-      ...(shared.holdsManyWhole !== undefined ? { holdsManyWhole: (hashes: readonly string[]) => shared.holdsManyWhole!(hashes) } : {}),
-    }
+    const content = options?.content ?? []
+    this.#shared = content.length === 0 ? null : contentFrom(content)
     this.#authorityCache = options?.authorityCache ?? null
     if (this.#autoVote) void this.#resumeVotes().catch(() => undefined)
   }
@@ -2223,7 +2116,7 @@ export class LogService {
       const keys = await this.#keysBesides(log, domainResults.map(({ domain, known, page }) => ({ after: known, rows: [...page.entries, ...votes[domain] ?? []] })), offered.flatMap(cp => cp.votes))
       return {
         authenticated, principalHex, genesis: log.genesis, keys,
-        firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(log.restored ? { restored: log.store } : {}),
+        firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(this.#shared === null ? {} : { givesContent: true as const }), ...(log.restored ? { restored: log.store } : {}),
         lockboxes,
       }
     })()
@@ -3965,6 +3858,36 @@ export class LogService {
     })
   }
 
+  /**
+   * What another copy of the log would take (signed `copy_size` request by whoever governs): `bytes` of its own, and apart from it the images
+   * that its programs name and that it doesn't keep itself, each with its size where that is known. It reads all of the log's content once.
+   */
+  async copySize(request: SignedHostRequest<Record<string, never>>): Promise<CopySize> {
+    const { logId } = request, hashes = await this.#run(async () => {
+      const checked = await this.#checkRequest(await this.#getLog(logId), request, 'copy_size', 'govern')
+      if (!checked.ok) throw new Error(checked.reason)
+      return (await this.#keys('content/')).flatMap(key => { const [, hash, holder] = key.split('/') as [string, string, string]; return holder === logId ? [hash] : [] })
+    })
+    const kept = new Set<string>(), named = new Set<string>()
+    let bytes = 0
+    for await (const { value } of this.store.iteratePrefix(LogStoreKeys.log(logId))) bytes += value.length
+    for (let i = 0; i < hashes.length; i += CONTENT_DROP_PARALLEL) for (const [j, raw] of (await Promise.all(hashes.slice(i, i + CONTENT_DROP_PARALLEL).map(hash => this.#cas.getRaw(hash, 'public')))).entries()) {
+      if (raw === null) continue
+      kept.add(hashes[i + j]!)
+      bytes += raw.length
+      for (const hash of contentNamedIn(decodeCasNode(raw).bytes)) named.add(hash)
+    }
+    const apart = [...named].filter(hash => !kept.has(hash)).sort(), sizes: (number | null)[] = []
+    for (let i = 0; i < apart.length; i += LOG_SERVICE_HOLDS_CONTENT_HASHES) sizes.push(...await this.contentSize(apart.slice(i, i + LOG_SERVICE_HOLDS_CONTENT_HASHES)))
+    return { bytes, named: apart.map((hash, i) => ({ hash, bytes: sizes[i]! })) }
+  }
+
+  /** How many bytes shared content (`content`) takes under each of `hashes`, or null where that isn't known. */
+  async contentSize(hashes: readonly string[]): Promise<readonly (number | null)[]> {
+    if (!Array.isArray(hashes) || hashes.length > LOG_SERVICE_HOLDS_CONTENT_HASHES || !hashes.every(hash => typeof hash === 'string' && /^[0-9a-f]{64}$/u.test(hash))) throw new Error('CONTENT_INVALID')
+    return hashes.length === 0 ? [] : await this.#shared?.size?.(hashes) ?? hashes.map(() => null)
+  }
+
   async #deleteLog(log: HostLogState): Promise<{ readonly deleted: number; readonly shared: number }> {
     const { logId } = log.genesis
     for (const key of await this.#keys(LogStoreKeys.log(logId))) this.#del(key)
@@ -4070,7 +3993,7 @@ export class LogService {
    *
    * Leaf nodes (0 links) are marked on upload, and verified roots and their internal subtrees are marked `WHOLE` in
    * `LogStoreKeys.content`, so incremental CoW updates (e.g. a few dirty 4 KiB pages of a Merkle RAM tree) never re-read
-   * unchanged leaves or already-complete subtrees. Shared content (`sharedContent`) is asked in batch before the log's own
+   * unchanged leaves or already-complete subtrees. Shared content (`content`) is asked in batch before the log's own
    * marks, so OS images, kits, and public parent lineage nodes skip per-key miss I/O.
    */
   async #absentContent(logId: string, roots: readonly string[], sent?: ReadonlyMap<string, NodeRead>): Promise<readonly [AbsentNode, ...AbsentNode[]] | null> {
@@ -4087,10 +4010,10 @@ export class LogService {
       const rest = wrong ? asked : asked.filter(hash => !vouched.has(hash))
       const marks = await this.#getMany<ContentMark>(rest.map(hash => LogStoreKeys.content(logId, hash)))
       const open = rest.map((hash, i) => ({ hash, state: marks[i]?.[0] ?? ContentState.NONE })).filter(({ hash, state }) => !heldWhole(state, hash, lost))
-      for (const [hash, node] of await readNodes(this.#cas, open.filter(({ hash, state }) => state !== ContentState.NONE && !lost.has(hash)).map(({ hash }) => hash))) read.set(hash, node)
+      for (const [hash, node] of await readNodes(this.#readOwn, open.filter(({ hash, state }) => state !== ContentState.NONE && !lost.has(hash)).map(({ hash }) => hash))) read.set(hash, node)
       const elsewhere = open.filter(({ hash }) => !read.has(hash))
       // Vouched for one by one, but not as a graph any more (`wrong`): these are gone through where they are
-      for (const [hash, node] of await readNodes(this.#shared?.cas ?? null, elsewhere.filter(({ hash }) => vouched.has(hash)).map(({ hash }) => hash))) {
+      for (const [hash, node] of await readNodes(this.#shared?.read, elsewhere.filter(({ hash }) => vouched.has(hash)).map(({ hash }) => hash))) {
         read.set(hash, node)
         if (lost.has(hash)) back.push(hash)
       }
@@ -4116,7 +4039,7 @@ export class LogService {
   /** What is missing and where this host looked, in words for whoever has to find out why. */
   async #tellAbsent([{ hash, root, linkedBy, inLog, vouched }, ...more]: readonly [AbsentNode, ...AbsentNode[]]): Promise<string> {
     const shared = this.#shared === null ? 'there is none' : vouched ? 'vouched for and not there'
-      : (await readNodes(this.#shared.cas, [hash])).size > 0 ? 'there, but not vouched for with all it links' : 'not there'
+      : (await readNodes(this.#shared.read, [hash])).size > 0 ? 'there, but not vouched for with all it links' : 'not there'
     return `${hash}${linkedBy === null ? '' : `, linked by ${linkedBy === root ? '' : `${linkedBy} under `}${root}`}, is missing (in the log: ${inLog}; in shared content: ${shared})${more.length > 0 ? `, and ${more.length} more` : ''}`
   }
 
@@ -4132,12 +4055,11 @@ export class LogService {
     return lost.size > 0 && (await this.#sharedManyWhole([...lost])).includes(true)
   }
 
-  /** Batched shared-content whole-graph check (`sharedContent.holdsManyWhole` when available). */
+  readonly #readOwn: ContentHost['read'] = (...asked) => this.#cas.getTransferBodies(...asked)
+
+  /** Of which of them shared content has all (`ContentHost.whole`). */
   async #sharedManyWhole(hashes: readonly string[]): Promise<readonly boolean[]> {
-    if (this.#shared === null || hashes.length === 0) return new Array<boolean>(hashes.length).fill(false)
-    return this.#shared.holdsManyWhole !== undefined
-      ? this.#shared.holdsManyWhole(hashes)
-      : Promise.all(hashes.map(hash => this.#shared!.holdsWhole(hash)))
+    return this.#shared === null || hashes.length === 0 ? hashes.map(() => false) : this.#shared.whole(hashes)
   }
 
   /**
@@ -4145,10 +4067,10 @@ export class LogService {
    * whose graph the log was found to hold (`contentComplete`), or one shared content holds whole.
    * A writer asks before it publishes (`LogSession.publishContent`) and sends nothing under a held
    * node. Read-only: runs concurrently outside `#queue` with parallel lookups.
-   * Checks `sharedContent` first so OS images, kits, and public parent lineage nodes resolve in
+   * Checks shared content (`content`) first so OS images, kits, and public parent lineage nodes resolve in
    * batch before querying per-log CAS storage for remaining hashes.
    */
-  holdsContent(logId: string, hashes: readonly string[]): Promise<{ readonly held: readonly string[] }> {
+  holdsContent(logId: string | null, hashes: readonly string[]): Promise<{ readonly held: readonly string[] }> {
     if (!Array.isArray(hashes) || hashes.length > LOG_SERVICE_HOLDS_CONTENT_HASHES) {
       return Promise.reject(new Error('CONTENT_INVALID'))
     }
@@ -4159,6 +4081,7 @@ export class LogService {
       if (!seen.has(hash)) { seen.add(hash); unique.push(hash) }
     }
     return (async () => {
+      if (logId === null) { const flags = await this.#sharedManyWhole(unique); return { held: unique.filter((_, i) => flags[i]) } }
       await this.#awaitCommitted()
       // Also of a log that another host is still filling
       if (!['open', 'filling'].includes(this.#logs.get(logId)?.state ?? '')) await this.#run(() => this.#getLog(logId))
@@ -4185,7 +4108,7 @@ export class LogService {
    * does not hold is left out, never reported absent.
    */
   getContent(
-    logId: string,
+    logId: string | null,
     hashes: readonly string[],
     options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
@@ -4193,8 +4116,7 @@ export class LogService {
     return (async () => {
       await this.#awaitCommitted()
       options?.signal?.throwIfAborted()
-      const loaded = this.#logs.get(logId)
-      if (loaded?.state !== 'open') await this.#run(() => this.#getLog(logId))
+      if (logId !== null && this.#logs.get(logId)?.state !== 'open') await this.#run(() => this.#getLog(logId))
       if (!Array.isArray(hashes) || hashes.length > 4096) throw new Error('CONTENT_INVALID')
       const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none'
       const nodes: TransferredCasNode[] = []
@@ -4212,9 +4134,9 @@ export class LogService {
       const transferOptions = wantsLinks ? { links: true } : {}
       // The external image store has no revision signal. Share pending reads there,
       // but never use a log's private grant as evidence that the image contains a hash.
-      const readTransfer = async (cas: ContentAddressedStore, batch: readonly string[]): Promise<readonly TransferOutcome[]> => {
+      const readTransfer = async (from: ContentHost['read'], batch: readonly string[]): Promise<readonly TransferOutcome[]> => {
         if (batch.length === 0) return []
-        const local = cas === this.#cas
+        const local = from === this.#readOwn, cas = this.#cas
         if (local && (cas.readCacheIdentity !== this.#transferIdentity || cas.sweepEpoch !== this.#transferEpoch)) {
           this.#invalidateTransfers()
           this.#transferIdentity = cas.readCacheIdentity
@@ -4234,7 +4156,7 @@ export class LogService {
           else { missing.push(hash); indices.push(i) }
         }
         if (missing.length) {
-          const fresh = cas.getTransferBodies(missing, compression, transferOptions)
+          const fresh = from(missing, compression, transferOptions)
           for (const [j, hash] of missing.entries()) {
             const key = prefix + hash
             const read = fresh.then(results => {
@@ -4260,21 +4182,21 @@ export class LogService {
           options?.signal?.throwIfAborted()
           const sharedOut = new Map<string, TransferOutcome>()
           if (this.#shared !== null) {
-            const theirs = await readTransfer(this.#shared.cas, batch)
+            const theirs = await readTransfer(this.#shared.read, batch)
             batch.forEach((hash, i) => {
               const item = theirs[i]!
               if (!item.ok || item.value !== null) sharedOut.set(hash, item)
             })
           }
           options?.signal?.throwIfAborted()
-          const unshared = this.#shared === null ? batch : batch.filter(hash => !sharedOut.has(hash))
+          const unshared = this.#shared === null ? batch : batch.filter(hash => sharedOut.get(hash)?.ok !== true)
           const own = new Map<string, TransferOutcome>()
-          if (unshared.length > 0) {
+          if (unshared.length > 0 && logId !== null) {
             const marks = await readBytesMany(this.store, unshared.map(hash => LogStoreKeys.content(logId, hash)))
             options?.signal?.throwIfAborted()
             const owned = unshared.filter((_, i) => marks[i] !== null && decodeRecord<ContentMark>(marks[i]!)[0] !== ContentState.NONE)
             if (owned.length > 0) {
-              const mine = await readTransfer(this.#cas, owned)
+              const mine = await readTransfer(this.#readOwn, owned)
               owned.forEach((hash, i) => own.set(hash, mine[i]!))
               const gone = owned.filter((_, i) => { const item = mine[i]!; return item.ok && item.value === null })
               if (gone.length > 0) await this.#run(() => this.#loseContent(logId, gone)).catch(() => undefined)
@@ -4289,10 +4211,9 @@ export class LogService {
         const out = new Map<string, Promise<Got>>()
         for (const hash of batch) {
           const got = resolved.then(({ sharedOut, own }) => {
-            const sharedItem = sharedOut.get(hash)
-            if (sharedItem !== undefined) return outcome(sharedItem)
-            const item = own.get(hash)
-            return item === undefined ? null : outcome(item)
+            const theirs = sharedOut.get(hash), item = own.get(hash) ?? theirs
+            // Where shared content fails, the log may have the node itself
+            return item === undefined ? null : outcome(item.ok && item.value === null && theirs !== undefined ? theirs : item)
           })
           got.catch(() => {})
           out.set(hash, got)
@@ -4715,7 +4636,7 @@ export type LogServiceApi = {
    * Returns `null` when the host does not serve blob streams or the root is absent.
    */
   readonly fetchBlob?: (
-    logId: string,
+    logId: string | null,
     rootHash: string,
     options?: {
       readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'

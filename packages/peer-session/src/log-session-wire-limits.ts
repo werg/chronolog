@@ -226,9 +226,11 @@ export const LOG_SERVICE_METHODS = [
   'genesisOf',
   'giveCopy',
   'deleteLog',
+  'copySize',
   'putContent',
   'getContent',
   'holdsContent',
+  'contentSize',
 ] as const satisfies readonly (keyof LogService)[]
 
 export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]

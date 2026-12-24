@@ -2,7 +2,8 @@
 import { canonicalJson } from '@chronolog/protocol'
 import { utf8 } from '@chronolog/canonical'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT } from '@chronolog/materializer/named-content'
-import { MemoryBytesStore } from '@chronolog/records'
+import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
+import { casRef, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN, signHostRequest } from './datalog-authority.js'
 import { votesDomain } from './entry-log.js'
@@ -10,6 +11,7 @@ import { GROUP, pageWithHosts, type Out, type TestHost } from './hosts.fixture.j
 import type { LogApplicationSession } from './log-application.js'
 import { createLogIdentity } from './log-session.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
+import { catWasm, RUNNER } from './wasi-cat.fixture.js'
 
 const SOON = { timeout: 20_000, interval: 25 }
 
@@ -53,11 +55,12 @@ it('a host that is added fetches the page by itself, with its keys and all conte
   expect(p.two.service.copies!.of(p.logId)).toMatchObject([{ address: p.one.listed.address, lacksHere: [], lacksThere: [], error: null }])
   // A new device opens the page there alone, programs and private list included
   const device = createLogIdentity()
-  const { token } = await p.ada.createInvite({ role: 'writer' })
+  const { token, also } = await p.ada.createInvite({ role: 'writer' })
+  expect(also).toEqual([p.two.listed.address])
   p.clock.t += 1_000
   await p.equal()
   p.one.out = 'hangs'
-  const cy = await p.open(device, new MemoryBytesStore(), { hosts: { also: [p.two.listed.address], patienceMs: 100 } })
+  const cy = await p.open(device, new MemoryBytesStore(), { hosts: { also: also!, patienceMs: 100 } })
   await cy.join({ inviteToken: token })
   await settle(cy)
   // The owner's device goes there as well, and hands on the key of the list
@@ -198,4 +201,25 @@ it('what a program only names, its image, is kept by a second host too: until it
   const [gone, left] = await p.ada.hostStates()
   expect(gone).toMatchObject({ whole: false, error: expect.any(String) as unknown })
   expect(left).toMatchObject({ whole: true, error: null })
+}, 90_000)
+
+it('a page whose program runs jobs from an image goes on at the second host: a new device runs them there with the first gone', async () => {
+  const p = await page(), { cas, session } = p.ada
+  const image = await putWasiImage(cas, { data: (await putTreeDag(cas, { 'info.txt': utf8('from the image') }, 'public')).ref })
+  const descriptor = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(await cas.put(catWasm('/pkg/data/info.txt'), [], 'public')), image, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 })
+  await session.publishContent([image.slice('cas:sha256-'.length)])
+  expect((await session.bindTopic({ domain: 'open', topic: 'jobs', module: casRef(await cas.put(utf8(RUNNER), [], 'public')), config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  await p.ada.sync()
+  await p.ada.addHost(p.two.listed.address)
+  const { token } = await p.ada.createInvite({ role: 'writer' })
+  p.clock.t += 1_000
+  await p.equal()
+  await expect.poll(async () => { p.two.service.copies!.look(); return (await p.ada.hostStates()).map(h => h.whole) }, SOON).toEqual([true, true])
+  p.one.out = 'hangs'
+  clearPureWasiProcV3Memo()
+  const cy = await p.open(createLogIdentity(), new MemoryBytesStore(), { derive: { policy: { mode: 'execute' } }, hosts: { also: [p.two.listed.address], patienceMs: 100 } })
+  await cy.join({ inviteToken: token })
+  await settle(cy)
+  await cy.write('jobs', 'run', {})
+  await expect.poll(async () => { await cy.sync(); return cy.topic('jobs') }, SOON).toBe('from the image')
 }, 90_000)

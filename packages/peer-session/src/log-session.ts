@@ -78,7 +78,7 @@ import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHos
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { bringsSource, commandIdOf, prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
+import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
 import { AuthorityRegisters, assertionOf, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, epochsByNumber, sealsAt, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, isJoined, guestContentStanding, pageOpensTo, capable, enrolledIn, votersFrom } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
@@ -182,7 +182,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
 import { contentToPublish, type ContentToSend, NamedContent, namedMissing, PUBLICATION_READS, walkContent } from './log-content-probe.js'
-import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
+import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
 import {
   type LogSessionDerivationsAccess, type PreparedFold, type AttestedFold,
@@ -272,7 +272,6 @@ import type {
   DerivationEvidence,
   LogSessionOptions,
   ShownWithKeys,
-  ContentFallback,
   SessionSyncResult,
   SessionForkOptions,
   SessionForkResult,
@@ -300,6 +299,8 @@ import {
 } from './log-session-wire-limits.js'
 import { type EarlierVotes, type LogCheckpointBundle, baseOf, checkpointBaseRecord, readCheckpointBaseRecord, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogReader, LogServiceApi } from './log-service-runtime.js'
+import type { LogHost } from './log-hosts.js'
+import { UnnamedContent } from './content-unnamed.js'
 import type { LogEntrance, LogJoin } from './log-entrance.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
@@ -464,7 +465,6 @@ export {
   type FoldedCommand,
   type DerivationEvidence,
   type LogSessionOptions,
-  type ContentFallback,
   type IdlePrefetchOptions,
   type VerificationPolicy,
   type VerifySetting,
@@ -554,9 +554,8 @@ export {
   type LogServiceOptions,
   createLogAuthorityCache,
   type LogAuthorityCache,
-  composeSharedContentSources,
-  parentLogSharedContentSource,
-  type SharedContentSource,
+  type CopySize,
+  contentOfLog,
 } from './log-service-runtime.js'
 export {
   createLog,
@@ -599,7 +598,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
+  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
@@ -613,12 +612,6 @@ const CAS_REF_HEX = /^cas:sha256-([0-9a-f]{64})$/u
 const CAS_HEX = /^[0-9a-f]{64}$/u
 /** Hashes per ask of a fallback content source (a peer's `node-want` takes 64). */
 const CONTENT_SOURCE_HASHES = 64
-
-/** Whether `bytes` (a node's encoding, or a raw leaf) hash to `hash`. */
-function casNodeNamed(hash: string, bytes: Uint8Array): boolean {
-  if (casNodeHashMatches(hash, bytes)) return true
-  try { return computeCasHash(bytes, []) === hash } catch { return false }
-}
 
 /** Refuse `LogSession` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertLogSessionOptions(options: LogSessionOptions): void {
@@ -1556,7 +1549,6 @@ export class LogSession {
       if (this.#closing !== null) return
       if (this.#deferredFoldDomains.size > 0) void this.flushDeferredFolds().catch(() => undefined)
     })
-    this.#contentSources = options.contentSources ?? []
     this.#firstHost = options.host ?? null
     this.#at = new AtHost(this.#firstHost === null ? null : this.#metered(this.#firstHost), false, () => this.#hostWatch)
     this.#idle = this.#openIdlePrefetch(options)
@@ -1679,6 +1671,7 @@ export class LogSession {
               !this.demand.actsOn(binding.domain, this.#tableTopics(table, binding.domain)),
           } }),
           fetchClaimNodes: hashes => this.#fetchClaimNodes(hashes),
+          imageNamed: hash => this.imageNamed(hash),
           builds: this.#buildsFor(binding.domain, binding.topics),
           fetchProgram: async ref => {
             const node = await modules.cas.get(ref.slice('cas:sha256-'.length), 'public')
@@ -3465,6 +3458,7 @@ export class LogSession {
         if (desc.image !== undefined || desc.packages !== undefined) {
           tasks.push((async () => {
             const imgHash = desc.image === undefined ? undefined : CAS_REF_HEX.exec(desc.image)?.[1]
+            if (imgHash !== undefined) await this.imageNamed(imgHash)
             if (imgHash !== undefined && await cas.get(imgHash, 'public') === null) {
               await fetch([imgHash], { links: false })
             }
@@ -3681,7 +3675,7 @@ export class LogSession {
     if (host.fetchBlob === undefined) return null
     const canGunzip = typeof DecompressionStream === 'function'
     try {
-      const response = await host.fetchBlob(this.logId, rootHash, {
+      const response = await host.fetchBlob(this.#unnamed.has(rootHash) && this.#at.givesContent ? null : this.logId, rootHash, {
         mediaType: 'pack',
         ...(canGunzip ? { encoding: 'gzip' as const } : {}),
         ...(progress?.signal !== undefined ? { signal: progress.signal } : {}),
@@ -3711,6 +3705,7 @@ export class LogSession {
           for (let i = 0; i < batch.length; i++) {
             const node = batch[i]!
             this.#at.holds.add(node.hash)
+            this.#unnamed.learn(node.hash, node.links)
             if (existing[i] !== null) continue
             fresh.push({ hash: node.hash, bytes: node.encoded, partition: 'public' })
             freshBytes += node.encoded.byteLength
@@ -4011,6 +4006,7 @@ export class LogSession {
           // Named by its hash just above, and the store decodes it in full: here only its links are read
           const nodeLinks = trustedCasNodeLinks(bytes)
           this.#at.holds.add(n.hash)
+          this.#unnamed.learn(n.hash, nodeLinks)
           if (closure) for (const link of nodeLinks) allowed.add(link)
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
@@ -4185,10 +4181,57 @@ export class LogSession {
 
   /** Whether a content read that misses at the host has anywhere else to ask. */
   #hasContentFallback(): boolean {
-    return this.#contentSources.length > 0 || this.#hasPeerNodes()
+    return this.#hasPeerNodes() || this.#otherHosts().length > 0
   }
 
-  readonly #contentSources: readonly ContentFallback[]
+  /** Content that this device asks for without saying for which log. */
+  readonly #unnamed = new UnnamedContent()
+
+  /** This image (a content hash), and all it links, belongs to no log: from here on it is asked for without saying which log is read, where a host gives that. */
+  async imageNamed(hash: string): Promise<void> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas !== undefined) await this.#unnamed.root(cas, hash)
+  }
+
+  readonly #hostsByAddress = new Map<string, LogServiceApi>()
+  readonly #restingUntil = new WeakMap<LogServiceApi, number>()
+  /** What one of the other hosts has of `hashes`. One that fails is left alone for a minute, so that nobody waits for it at each node. */
+  async #atOtherHost(api: LogServiceApi, ...asked: Parameters<LogServiceApi['getContent']>): Promise<ContentAnswer | null> {
+    if ((this.#restingUntil.get(api) ?? 0) > this.#now()) return null
+    try { return await api.getContent(...asked) } catch (err) {
+      if (asked[2]?.signal?.aborted === true) throw err
+      this.#restingUntil.set(api, this.#now() + 60_000)
+      return null
+    }
+  }
+
+  /** The hosts that the log lists beside the one in use, in their order. */
+  #otherHosts(): readonly { readonly api: LogServiceApi; readonly keeps: LogHost['keeps'] }[] {
+    const first = this.#firstHost, listed = this.#authorityView?.latest().registers.hosts ?? []
+    return listed.flatMap(({ address, keeps }) => {
+      if (address === this.host?.url || (address !== first?.url && first?.at === undefined)) return []
+      let api = address === first.url ? first : this.#hostsByAddress.get(address)
+      if (api === undefined) this.#hostsByAddress.set(address, api = this.#metered(first.at!(address)))
+      return [{ api, keeps }]
+    })
+  }
+
+  /** `host`'s answer to a request for content. What belongs to no log is asked for without naming one, from whoever gives that, and by the log only where nobody has it. */
+  async #askContent(host: LogServiceApi, hashes: readonly string[], options: NonNullable<Parameters<LogServiceApi['getContent']>[2]>): Promise<ContentAnswer> {
+    const nodes: ContentAnswer['nodes'][number][] = []
+    let left = this.#unnamed.size === 0 ? [] : hashes.filter(hash => this.#unnamed.has(hash))
+    const own = left.length === 0 ? hashes : hashes.filter(hash => !this.#unnamed.has(hash))
+    if (left.length > 0) for (const api of [...this.#at.givesContent ? [host] : [], ...this.#otherHosts().flatMap(h => (h.keeps === 'content' ? [h.api] : []))]) {
+      const answer = await this.#atOtherHost(api, null, left, options)
+      if (answer === null) continue
+      nodes.push(...answer.nodes)
+      left = [...answer.absent]
+      if (left.length === 0) break
+    }
+    if (left.length === 0 && own.length === 0) return { nodes, absent: [] }
+    const answer = await host.getContent(this.logId, [...own, ...left], options)
+    return nodes.length === 0 ? answer : { nodes: [...nodes, ...answer.nodes], absent: answer.absent }
+  }
 
   /** Fetch public content nodes from linked peers using bounded parallel `node-want` slices. */
   async #contentFromPeers(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal): Promise<{ hash: string; bytes: Uint8Array }[]> {
@@ -4227,7 +4270,7 @@ export class LogSession {
 
   /**
    * Public content nodes of `hashes` from the linked peers, all asked at once, then from the other
-   * sources in order for what is still missing. A node is taken only when its bytes hash to its
+   * hosts that the log lists, in their order, for what is still missing. A node is taken only when its bytes hash to its
    * name; the rest of a source's answer is dropped and the next source asked.
    */
   async #contentFromSources(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal, skipPeers = false): Promise<{ hash: string; bytes: Uint8Array }[]> {
@@ -4261,9 +4304,9 @@ export class LogSession {
         out.push(n)
       }
     }
-    for (const source of this.#contentSources) {
+    for (const { api, keeps } of this.#otherHosts()) {
       if (left.size === 0) break
-      await ask(slice => source.getNodes(slice, opts))
+      await ask(async slice => (await this.#atOtherHost(api, keeps === 'all' ? this.logId : null, slice, { encodings: ['deflate-raw'], ...opts }))?.nodes ?? [])
     }
     return out
   }
@@ -4360,7 +4403,7 @@ export class LogSession {
       // request is ever in flight when preempted.
       const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(!idle && signal !== undefined ? { signal } : {}) }
       if (idle) this.#idleRequests.add(options)
-      const request = host.getContent(this.logId, fresh, options).then(answer => {
+      const request = this.#askContent(host, fresh, options).then(answer => {
         // What a host leaves out is asked for again: one that leaves out everything would be asked forever
         if (answer.nodes.length === 0 && answer.absent.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
         this.#contentHeard(answer)
@@ -5556,7 +5599,7 @@ export class LogSession {
         if (!loaded && cas && host && remainingTrees.length > 0) {
           loaded = await fetchBoundedContent(cas, remainingTrees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
             scratch?.signal.throwIfAborted()
-            const answer = await host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true })
+            const answer = await this.#askContent(host, hashes, { encodings: ['deflate-raw'], closure: true })
             this.#contentHeard(answer)
             scratch?.signal.throwIfAborted()
             return answer
@@ -5564,6 +5607,7 @@ export class LogSession {
             closure: true,
             onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => {
               if (fetched) this.#at.holds.add(h)
+              this.#unnamed.learn(h, links)
               shown?.node(h, bytes, links, fetched)
             },
             ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
@@ -10674,7 +10718,8 @@ export class LogSession {
     const liveDigest = standing ? foldDigest(this.logId, domain, base, held.items.slice(before), count, authority) : undefined
     const key = `${settledDigest} ${liveDigest ?? ''}`
     if (this.#foldSaved.get(domain) === key) return
-    const parts = this.#states.parts(domain), finalMs = settledItems.length > 0 ? positionOf(settledItems.at(-1)!) : base === undefined ? 0 : base.positionMs
+    // Nothing is settled yet: as of where the authority starts here
+    const authorityStart = this.#authorityView!.startsAtMs, parts = this.#states.parts(domain), finalMs = settledItems.length > 0 ? positionOf(settledItems.at(-1)!) : Math.max(base?.positionMs ?? 0, authorityStart)
     const gone = new Set(settledItems.slice(0, before).map(r => r.id))
     const part = (digest: string, engine: DomainFoldEngine, count: number, atMs: number, which: 0 | 1): FoldSnapshotPart => {
       const { nodes, made } = outcomeParts(engine.listOutcomes().filter(o => !gone.has(o.factId)), this.#keptOutcomes.get(domain)?.[which])
