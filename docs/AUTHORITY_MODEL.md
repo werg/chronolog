@@ -303,7 +303,8 @@ rotates. A binding has a revision: 0 when bound, and up by one on every accepted
 rebind's `from` must name the current program hash and revision. A stale or replayed rebind is
 then refused, even after an A → B → A round trip has made its program hash current again. The
 program hash includes the ref the binding's interpreter name resolves to, so a rebind that changes
-only the interpreter also moves the revision. A binding that names several topics has one revision, and
+only the interpreter also moves the revision. Where the binding follows a release line of another log, whoever may
+`write` there puts in what that line has out, shown with a proof ([SHOWN](SHOWN.md) §9); every other change takes `bind`. A binding that names several topics has one revision, and
 a seal on any of its names holds for all of it ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). `SealRatchet.tla` models these rules over bind, rebind,
 registry entries and seals. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
 any fact sequence.

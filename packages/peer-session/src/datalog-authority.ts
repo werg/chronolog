@@ -1,4 +1,3 @@
-import type { BoundMigration } from './binding-sync.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
 import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -77,6 +76,7 @@ import { applySigners, ordersAfter, seedSigners, withSegment, type GenesisSigner
 import { isCircle } from '@chronolog/protocol'
 import { changeCircle, settleCircles, type CircleAssertion, type Circles } from './circles.js'
 import { ageOf, endsAt, heardLongAgo, heardOf, logOf, mayHaveLost, sameSeat, seatShown, seenAgain, SourceRefused, takeSources, type SeatedAssertion, type SeenSeat, type SourceAssertion, type SourceRegister, type TakenSources } from './authority-sources.js'
+import { notReleased, releaseNeeds, type FollowedLine, type SaidRelease } from './release-lines.js'
 import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, type AudienceQuestion, type AudienceRegister, type CohortRegister, type SeatDigests, type SeatRegister } from './authority-seats.js'
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
@@ -106,8 +106,6 @@ function sealTarget(action: string, resource: string): string {
 
 /** The on-log program binding of one topic, or of several that run one program and are bound together. */
 export interface BindRegister {
-  readonly migrations?: readonly BoundMigration[]
-  readonly migrationDepths?: Readonly<Record<string, number>>
   /** What it binds, in order: topics, and names like `account/*` for every topic a command makes there (`templateOf`). */
   readonly topics: readonly string[]
   readonly domain: string
@@ -134,25 +132,39 @@ export interface BindRegister {
   readonly boundMs: readonly number[]
   /** When they got this program or initial state (the author time of their `bind`, or of the last change). */
   readonly sinceMs: number
+  /** The release line it follows, if any. */
+  readonly follows?: FollowedLine
+  /** What a release said of the states it can go on from. Without it an administrator bound this program, who answers for that. */
+  readonly takes?: Pick<SaidRelease, 'compatibleSchemaVersions' | 'migrationProgram'>
   /**
-   * Where this or an earlier program is a batch program: what was bound before, in order. A program takes over the state of the one before it, or is refused and
-   * that one goes on, so whoever comes later has to go through all of them.
+   * What was bound before, in order, where a program had to take over a state: from or to a batch program, or a release with another form of it. Each takes over
+   * the state of the one before it, or is refused and that one goes on, so whoever comes later has to go through all of them.
    */
   readonly earlier?: readonly BindRegister[]
 }
 
-/** `BindRegister.earlier` of what replaces `bound`. */
-export function earlierBindings(bound: BindRegister, interpreterRef: string): { readonly earlier?: readonly BindRegister[] } {
-  if (bound.earlier === undefined && bound.interpreterRef !== BATCH_INTERPRETER_REF && interpreterRef !== BATCH_INTERPRETER_REF) return {}
-  const { earlier = [], ...last } = bound
-  return { earlier: [...earlier, last] }
+/** `BindRegister.earlier` of `next`, which replaces `bound`. */
+export function earlierBindings(bound: BindRegister, next: Pick<BindRegister, 'interpreterRef' | 'follows' | 'takes'>): { readonly earlier?: readonly BindRegister[] } {
+  const { earlier = [], ...last } = bound, batch = [last, next].some(b => b.interpreterRef === BATCH_INTERPRETER_REF)
+  const form = (b: Pick<BindRegister, 'follows'> | undefined) => b?.follows?.stateSchemaVersion
+  if (bound.earlier === undefined && !batch && (next.takes === undefined || form(next) === form(last))) return {}
+  // Between two releases that take over the same states in the same way the first makes no difference
+  const same = !batch && next.takes !== undefined && last.takes !== undefined && form(next) === form(last) && form(last) === form(earlier.at(-1)) &&
+    (last.takes.migrationProgram === null || sameValue(last.takes, next.takes))
+  return { earlier: same ? earlier : [...earlier, last] }
 }
 
 const sameNames = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((name, i) => name === b[i])
 
-/** Whether two recorded initial states are the same value (canonical CBOR; absent reads as `null`). */
-function sameInitialState(a: unknown, b: unknown): boolean {
+/** Whether two values of a binding are the same (canonical CBOR; absent reads as `null`). */
+function sameValue(a: unknown, b: unknown): boolean {
   return bytesToHex(encodeKernelCbor(a ?? null)) === bytesToHex(encodeKernelCbor(b ?? null))
+}
+
+/** Whether a binding follows the line that `said` names, and stands where it says. */
+const sameLine = (bound: BindRegister, said: { readonly follows?: FollowedLine }): boolean => {
+  const { withdrawn: _, ...line } = bound.follows ?? {}
+  return sameValue(bound.follows === undefined ? null : line, said.follows)
 }
 
 /**
@@ -160,9 +172,9 @@ function sameInitialState(a: unknown, b: unknown): boolean {
  * build, with the same `ctx.config`. `interpreterRef` is the ref the binding's interpreter name
  * resolved to, so an interpreter change is a program change.
  */
-export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef' | 'migrations'>): string {
+export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef'>): string {
   const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v3', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, b.config ?? null, b.migrations ?? []])))
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v3', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, b.config ?? null])))
 }
 
 /** A grant a page starts with (`AuthorityGenesis.grants`). */
@@ -804,6 +816,8 @@ export type AuthorityAssertion =
        * of the program hash.
        */
       readonly interpreter?: string
+      /** The release line it follows from now on (`FollowedLine`). */
+      readonly follows?: Omit<FollowedLine, 'withdrawn'>
     }
   /**
    * Rebind bound `topics` to another pinned program (needs `bind` on each; refused once `bind` on one is
@@ -819,6 +833,11 @@ export type AuthorityAssertion =
    * `initialState`, when given, replaces the binding's recorded initial state; the topic's live state
    * is kept all the same (a rebind never re-seeds a topic). A rebind is a no-op only when the program
    * and the given initial state are both the current ones.
+   *
+   * What it says about the release line (`follows`) counts as all else it says: without it the binding
+   * follows none any more. With `release` it puts in what that line has out, or says that the line took
+   * back what runs here. Then it takes no `bind`, only `write` on the topics, but the entry shows the
+   * release's row, and nothing changes but the program (`AUTHORITY_RELEASE`; release-lines.ts).
    */
   | {
       readonly relation: 'rebind'
@@ -833,6 +852,8 @@ export type AuthorityAssertion =
       /** As `bind`'s: the interpreter name, default `DEFAULT_INTERPRETER`, always named once decoded. */
       readonly interpreter?: string
       readonly from: { readonly programHash: string; readonly revision: number }
+      readonly follows?: Omit<FollowedLine, 'withdrawn'>
+      readonly release?: SaidRelease
     }
   /**
    * Seal a capability on a resource for good (needs `seal` on its target, and dominance over the role
@@ -2790,6 +2811,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_SEAT_SECRET'
   /** What an entry shows of another log doesn't count here, or doesn't show what it says. */
   | 'AUTHORITY_SOURCE'
+  /** The release line of a binding does not show what was to be put in, or that needs an administrator. */
+  | 'AUTHORITY_RELEASE'
   | SignersRefusal['code']
   /** Only a step of who signs does this (`signers_ask`). */
   | 'SIGNERS_BY_STEP'
@@ -3452,6 +3475,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       }
       return null
     }
+    const unknownLine = ({ follows }: { readonly follows?: FollowedLine }): AuthorityRejected | null =>
+      follows === undefined || next.sources.has(follows.source) ? null : reject('AUTHORITY_SOURCE', `this log has no source ${follows.source}`)
     // One topic of a kind never runs something else than the others: whoever may bind it alone could change its rules alone
     const madeByTemplate = (topics: readonly string[]): AuthorityRejected | null => {
       const of = topics.map(templateOf).find(t => t !== undefined && next.bindingOf(t) !== undefined)
@@ -4017,11 +4042,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
           const programHash = bindingProgramHash({ ...a, interpreterRef })
           // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
-          if (held.length === 1 && sameNames(held[0]!.topics, a.topics) && held[0]!.programHash === programHash && sameInitialState(held[0]!.initialState, a.initialState)) break
+          if (held.length === 1 && sameNames(held[0]!.topics, a.topics) && held[0]!.programHash === programHash && sameValue(held[0]!.initialState, a.initialState) && sameLine(held[0]!, a)) break
           if (held.length > 0) return reject('AUTHORITY_BIND_EXISTS', `${held.flatMap(b => b.topics).join(', ')} is already bound; change its program with rebind`)
           const made = madeByTemplate(a.topics)
           if (made !== null) return made
-          const named = interpreterRefusal(next, interpreter, a.domain, nowMs + 1)
+          const named = interpreterRefusal(next, interpreter, a.domain, nowMs + 1) ?? unknownLine(a)
           if (named !== null) return named
           next.bindings.set(a.topics[0]!, {
             topics: a.topics,
@@ -4035,6 +4060,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             interpreter,
             interpreterRef,
             programHash,
+            ...(a.follows === undefined ? {} : { follows: a.follows }),
             revision: 0,
             boundMs: a.topics.map(() => nowMs),
             sinceMs: nowMs,
@@ -4042,6 +4068,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           break
         }
         case 'rebind': {
+          // Judged by what the entry shows (`installRelease`)
+          if (a.release !== undefined) break
           const refused = mayBind(a.topics)
           if (refused !== null) return refused
           const held = next.bindingsOf(a.topics), bound = held[0]
@@ -4049,9 +4077,9 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (held.length > 1) return reject('AUTHORITY_BIND_EXISTS', `${held.map(b => b.topics.join(', ')).join(' and ')} are bound apart from each other`)
           const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
           const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
-          const programHash = bindingProgramHash({ ...a, interpreterRef, ...(bound.migrations ? { migrations: bound.migrations } : {}) })
+          const programHash = bindingProgramHash({ ...a, interpreterRef })
           // Already running it: a repeat or a raced twin changes nothing
-          if (sameNames(bound.topics, a.topics) && bound.programHash === programHash && (a.initialState === undefined || sameInitialState(bound.initialState, a.initialState))) break
+          if (sameNames(bound.topics, a.topics) && bound.programHash === programHash && (a.initialState === undefined || sameValue(bound.initialState, a.initialState)) && sameLine(bound, a)) break
           if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {
             return reject('AUTHORITY_REBIND_STALE', `${bound.topics.join(', ')} is no longer ${a.from.programHash} at revision ${a.from.revision}`)
           }
@@ -4059,7 +4087,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (left.length > 0) return reject('AUTHORITY_MALFORMED', `what is bound together stays together: name ${left.join(', ')} too`)
           const made = madeByTemplate(added)
           if (made !== null) return made
-          const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1)
+          const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1) ?? unknownLine(a)
           if (named !== null) return named
           next.bindings.delete(bound.topics[0]!)
           next.bindings.set(a.topics[0]!, {
@@ -4074,11 +4102,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             interpreter,
             interpreterRef,
             programHash,
-            ...(bound.migrations ? { migrations: bound.migrations, migrationDepths: { ...bound.migrationDepths, [bound.programHash]: bound.migrations.length } } : {}),
+            ...(a.follows === undefined ? {} : { follows: a.follows }),
             revision: bound.revision + 1,
             boundMs: a.topics.map(t => bound.boundMs[bound.topics.indexOf(t)] ?? nowMs),
             sinceMs: nowMs,
-            ...earlierBindings(bound, interpreterRef),
+            ...earlierBindings(bound, { interpreterRef }),
           })
           break
         }
@@ -4792,6 +4820,37 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       throw error
     }
   }
+  /** Put in what the line of a binding has out, in place of what runs there. */
+  const installRelease = (a: Extract<AuthorityAssertion, { readonly relation: 'rebind' }>, release: SaidRelease): AuthorityRejected | null => {
+    const names = a.topics.join(', '), bound = next.bindingsOf(a.topics)[0], line = bound?.follows
+    if (bound === undefined || !sameNames(bound.topics, a.topics)) return reject('AUTHORITY_REBIND_UNBOUND', `${names} is not bound`)
+    if (line === undefined) return reject('AUTHORITY_RELEASE', `${names} follows no release line`)
+    for (const t of a.topics) {
+      if (!canOn(before, me, 'write', topicTarget(t), at)) return reject('AUTHORITY_UNAUTHORIZED', `a release for ${t} needs write there`)
+      if (next.isBindSealed(t)) return reject('AUTHORITY_SEALED', `bind on ${t} is sealed`)
+    }
+    const { module, exportName, imports } = a, { withdrawn: _, ...stands } = line, withdrawn = release.withdrawn
+    const programHash = bindingProgramHash({ ...bound, module, exportName, imports }), runs = programHash === bound.programHash
+    // Two devices brought it: the second changes nothing
+    if (release.seq === line.seq && runs && withdrawn === (line.withdrawn ?? null)) return null
+    if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) return reject('AUTHORITY_REBIND_STALE', `${names} is no longer ${a.from.programHash} at revision ${a.from.revision}`)
+    const unlike = notReleased(a, release, line, taken?.values)
+    if (unlike !== null) return reject('AUTHORITY_RELEASE', unlike)
+    if (bindingProgramHash({ ...a, interpreterRef: bound.interpreterRef }) !== programHash || a.interpreter !== bound.interpreter || a.initialState !== undefined || a.follows !== undefined) return reject('AUTHORITY_RELEASE', 'a release changes the program and nothing else')
+    const put = (more: Partial<BindRegister>): void => { next.bindings.set(bound.topics[0]!, { ...bound, ...more }) }
+    if (withdrawn !== null) {
+      if (!runs) return reject('AUTHORITY_RELEASE', `${names} does not run what the line took back`)
+      put({ follows: { ...stands, seq: release.seq, withdrawn } })
+      return null
+    }
+    const needs = releaseNeeds(bound, release)
+    if (needs.length > 0) return reject('AUTHORITY_RELEASE', `an administrator has to give ${names} what the release needs: ${needs.join(', ')}`)
+    const { compatibleSchemaVersions, migrationProgram, stateSchemaVersion } = release, follows = { ...stands, seq: release.seq, stateSchemaVersion }
+    if (runs && stateSchemaVersion === line.stateSchemaVersion) { put({ follows }); return null }
+    const { earlier: _before, ...rest } = bound, made = { ...rest, module, exportName, imports, programHash, follows, takes: { compatibleSchemaVersions, migrationProgram }, revision: bound.revision + 1, sinceMs: nowMs }
+    next.bindings.set(bound.topics[0]!, { ...made, ...earlierBindings(bound, made) })
+    return null
+  }
   /** Whether whoever is in this audience of a source reads the page. */
   const seatReads = ({ source, audience }: { readonly source: string; readonly audience: string }): boolean =>
     before.subjectCapsOn(fromSubject(source, audience), PAGE).some(([cap, until]) => cap === 'read' && until >= at)
@@ -4838,6 +4897,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   // A device that waits to be let in shows its seat again once it is: what it says now would be old by then
   if (taken !== undefined && !(pendingJoin !== undefined && next.joinRequests.has(author))) {
     const refused = settleSources(taken)
+    if (refused !== null) return refused
+  }
+  for (const a of ruled) if (a.relation === 'rebind' && a.release !== undefined) {
+    const refused = installRelease(a, a.release)
     if (refused !== null) return refused
   }
 

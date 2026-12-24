@@ -215,3 +215,4 @@ export { joinCommittee, createCommitteeEngine, type CommitteeKind, type Committe
 export type { AppStateMismatch, CommitteeClock, CommitteeTiming, CommitteeWaiting, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
 
 export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation, type MigrationProgramSpec } from './binding-sync.js'
+export type { FollowedLine, SaidRelease } from './release-lines.js'

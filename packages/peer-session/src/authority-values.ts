@@ -97,7 +97,7 @@ const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
 ])
 /** Whether `a` may be part of a proposal. */
 export function isProposable(a: AuthorityAssertion): boolean {
-  return !NOT_PROPOSABLE.has(a.relation)
+  return !NOT_PROPOSABLE.has(a.relation) && !(a.relation === 'rebind' && a.release !== undefined)
 }
 
 /** Whoever redeems an invitation, and every organization: words of `QuorumConfig.gated` alone, to which nothing is granted. */

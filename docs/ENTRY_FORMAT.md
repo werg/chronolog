@@ -649,8 +649,8 @@ enters it in the authority first.
 | `group_epoch` | `group`, `epoch` (a hash), `pseudonyms`, `left?` (a hash), `number?` (at least 2) |
 | `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
-| `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?` |
-| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` } |
+| `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` } |
+| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §9) |
 | `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §8) |
 | `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, always ([Going by another log](SHOWN.md) §3) |
 | `seated` | `source`, `audience`, `people` [{ `device`, `seat`, `cohort`, `until`, `slots` }]. The rows stand in the entry's `shown` parts |

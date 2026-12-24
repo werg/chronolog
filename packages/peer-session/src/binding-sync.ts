@@ -1,4 +1,4 @@
-import { CanonicalError, decodeUtf8, isTemplate, utf8 } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, decodeUtf8, isTemplate, JSON_MAX_VALUES, JSON_VALUE_LIMITS, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, putBlobDag, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -38,8 +38,8 @@ async function putCommandMigration(cas: ContentAddressedStore, program: Migratio
   const stdin = await putBlobDag(cas, utf8(canonicalJson({ ...versions, state }, STDIN_LIMITS)), partition)
   return putWasiProcV3Derivation(cas, { fn: program.pkgRef, inputs: { args: ['migrate'], stdinRef: casRef(stdin.hash) } }, partition)
 }
-/** A state and a topic's config, each within the limits of its own, and room for the versions. */
-const STDIN_LIMITS = { maxBytes: 4 * 65_536, maxNodes: 4 * 8192, maxDepth: 40 }
+/** A state is as large as a topic's may be, and beside it there is room for the config and the versions. */
+const STATE_LIMITS = { ...JSON_VALUE_LIMITS, maxNodes: JSON_MAX_VALUES }, STDIN_LIMITS = { ...STATE_LIMITS, maxBytes: STATE_LIMITS.maxBytes + 2 ** 20, maxNodes: STATE_LIMITS.maxNodes + 2 ** 16, maxDepth: STATE_LIMITS.maxDepth + 1 }
 
 async function readJson(cas: ContentAddressedStore, ref: string, partition: 'public' | 'private'): Promise<JsonValue> {
   const node = await cas.get(parseCasRef(ref), partition)
@@ -98,57 +98,62 @@ export async function instantiateLocalMigrationDerivation(
 }
 
 
-export interface BoundMigration {
-  readonly program: MigrationProgramSpec
-  readonly config: unknown
-  readonly from: string
-}
+/** A form of the state another one is to become, and by which program. */
+interface Conversion { readonly program: MigrationProgramSpec; readonly config: unknown; readonly from: string }
 
-/** A migration returns JSON { passed: true, state }. No binding or state changes until all tests pass. */
-async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step: BoundMigration, before: JsonValue): Promise<JsonValue> {
+/** What was converted last: the final fold and the provisional one come to the same state, and so does one that runs again for a late entry. */
+const converted = new WeakMap<ModulePrograms, Map<string, { readonly state: JsonValue } | string>>()
+const CONVERTED_KEPT = 4
+
+/** A converter answers `{ passed: true, state }`. A string says why the topic can't be converted, the same on every device; what this device lacks or fails at is thrown. */
+async function convert(programs: ModulePrograms, engine: DomainFoldEngine, { program, config, from }: Conversion, before: JsonValue): Promise<{ readonly state: JsonValue } | string> {
+  const known = converted.get(programs) ?? new Map<string, { readonly state: JsonValue } | string>()
+  const name = bytesToHex(sha256Sync(utf8([canonicalJson({ program, config: config ?? null, from } as unknown as JsonValue), canonicalJson(before, STATE_LIMITS)].join('\n')))), held = known.get(name)
+  if (held !== undefined) return held
   const { cas: source, sandbox } = programs.options
-  // Only pinned program dependencies and explicit inputs can affect migration output.
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const partition = engine.label === 'public' ? 'public' : 'private'
-  const { program, from } = step
-  const roots = [parseCasRef(program.pkgRef)]
-  if (program.testPkgRef) roots.push(parseCasRef(program.testPkgRef))
-  const closure = await source.collectSubgraph(roots, { allowedPartition: 'public', maxNodes: 32768, maxBytes: 64 * 1024 * 1024 })
-  await cas.putManyVerified(closure.map(n => ({ ...n, partition })))
-  const stateRef = casRef(await cas.put(utf8(canonicalJson(before)), [], partition))
   const [{ DerivationRefusedError, evaluateDerivation }, { wasiProcV3Stdout }] = await Promise.all([import('@chronolog/materializer/derivation'), import('@chronolog/materializer/wasi-proc-v3')])
-  const run = async (spec: MigrationProgramSpec, input: string) => {
-    const drv = await instantiateLocalMigrationDerivation(cas, { migrationProgram: spec, preMigrationStateRef: input, currentSchemaVersion: from, topicConfig: step.config as JsonValue, partition })
-    const descriptorNodes = await cas.collectSubgraph([drv.drvHash], { allowedPartition: partition, maxNodes: 32768, maxBytes: 64 * 1024 * 1024 })
-    await source.putManyVerified(descriptorNodes)
-    const { outputRef } = await evaluateDerivation({ cas, sandbox, partition, drvRefOrHash: drv.drvRef, skipMemo: true }).catch((error: unknown) => {
-      throw error instanceof DerivationRefusedError ? new Error('BIND_MIGRATION_FAILED', { cause: error }) : error
-    })
-    const output = await readJson(cas, outputRef, partition)
-    if (spec.profile !== 'wasi-proc-v3') return output as Record<string, JsonValue>
-    if ((output as { readonly exitCode: number }).exitCode !== 0) throw new Error('BIND_MIGRATION_FAILED')
-    try { return JSON.parse(decodeUtf8(await wasiProcV3Stdout(cas, output, partition))) as Record<string, JsonValue> } catch (cause) {
-      throw cause instanceof SyntaxError || cause instanceof CanonicalError ? new Error('BIND_MIGRATION_FAILED', { cause }) : cause
+  // Only what the converter pins, and what it is given here, can reach its answer
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), partition = engine.label === 'public' ? 'public' : 'private'
+  const closure = await source.collectSubgraph([program.pkgRef, ...program.testPkgRef === undefined ? [] : [program.testPkgRef]].map(parseCasRef), { allowedPartition: 'public', maxNodes: 32768, maxBytes: 64 * 1024 * 1024 })
+  await cas.putManyVerified(closure.map(n => ({ ...n, partition })))
+  const run = async (spec: MigrationProgramSpec, state: JsonValue): Promise<Record<string, JsonValue> | string> => {
+    const input = casRef(await cas.put(utf8(canonicalJson(state, STATE_LIMITS)), [], partition))
+    const drv = await instantiateLocalMigrationDerivation(cas, { migrationProgram: spec, preMigrationStateRef: input, currentSchemaVersion: from, topicConfig: config as JsonValue, partition })
+    let output: JsonValue
+    try { output = await readJson(cas, (await evaluateDerivation({ cas, sandbox, partition, drvRefOrHash: drv.drvRef, skipMemo: true })).outputRef, partition) } catch (error) {
+      if (error instanceof DerivationRefusedError) return `the converter failed: ${error.rejected.slice(0, 200)}`
+      if (error instanceof SyntaxError || error instanceof CanonicalError) return 'the converter gave no JSON'
+      throw error
     }
+    if (spec.profile === 'wasi-proc-v3') {
+      if ((output as { readonly exitCode: number }).exitCode !== 0) return `the converter ended with ${(output as { readonly exitCode: number }).exitCode}`
+      try { output = JSON.parse(decodeUtf8(await wasiProcV3Stdout(cas, output, partition))) as JsonValue } catch (cause) {
+        if (cause instanceof SyntaxError || cause instanceof CanonicalError) return 'the converter gave no JSON'
+        throw cause
+      }
+    }
+    return output !== null && typeof output === 'object' && !Array.isArray(output) && (output as Record<string, JsonValue>)['passed'] === true ? output as Record<string, JsonValue> : 'the converter gave no state'
   }
-  const output = await run(program, stateRef)
-  if (output?.['passed'] !== true || !Object.hasOwn(output, 'state')) throw new Error('BIND_MIGRATION_FAILED')
-  const after = output['state']!
-  const encoded = canonicalJson(after)
-  if (program.testPkgRef) {
-    const testInput = casRef(await cas.put(utf8(encoded), [], partition))
-    const test = await run({ ...program, pkgRef: program.testPkgRef }, testInput)
-    if (test?.['passed'] !== true) throw new Error('BIND_MIGRATION_FAILED')
+  const keep = <T extends { readonly state: JsonValue } | string>(made: T): T => {
+    if (known.size >= CONVERTED_KEPT) known.delete(known.keys().next().value!)
+    converted.set(programs, known.set(name, made))
+    return made
   }
-  return after
+  const out = await run(program, before)
+  if (typeof out === 'string') return keep(out)
+  if (!Object.hasOwn(out, 'state')) return keep('the converter gave no state')
+  const state = out['state']!
+  try { canonicalJson(state, STATE_LIMITS) } catch { return keep('the converter gave a state no topic can have') }
+  if (program.testPkgRef !== undefined && typeof await run({ ...program, pkgRef: program.testPkgRef }, state) === 'string') return keep('the new state did not pass the test')
+  return keep({ state })
 }
 
-/** Whether a batch program runs or ran under `binding`. */
-export const runsBatch = (binding: BindRegister): boolean => binding.interpreterRef === BATCH_INTERPRETER_REF || binding.earlier !== undefined
+/** Whether what `binding` runs had to take over a state on the way (`BindRegister.earlier`): then each change is tried once, at its place. */
+export const takesOver = (binding: BindRegister): boolean => binding.interpreterRef === BATCH_INTERPRETER_REF || binding.earlier !== undefined
 
 /** Whether `engine` doesn't run `binding`'s program where it was bound. */
 export function needsBindingSync(engine: DomainFoldEngine, binding: BindRegister): boolean {
-  if (runsBatch(binding)) return (engine.followed.get(binding.topics[0]!)?.revision ?? -1) < binding.revision
+  if (takesOver(binding)) return (engine.followed.get(binding.topics[0]!)?.revision ?? -1) < binding.revision
   return !engine.hasProgram(binding.programHash) || binding.topics.some(t => engine.getBinding(t) !== binding.programHash)
 }
 
@@ -165,26 +170,41 @@ export async function syncBinding(
   exact: Pick<ReadonlySet<string>, 'has'>,
   program: (binding: BindRegister) => Promise<LogProgram> = b => programs.prepare(b),
 ): Promise<void> {
-  if (!runsBatch(binding)) { await syncModule(engine, binding, programs, exact); return }
-  await (await import('./topic-tree-adopt.js')).followBindings(engine, binding, { program, module: b => syncModule(engine, b, programs, exact) })
+  if (!takesOver(binding)) { bindModule(engine, binding, exact); return }
+  await (await import('./topic-tree-adopt.js')).followBindings(engine, binding, {
+    program,
+    module: async (b, form) => {
+      const states = await formsFor(engine, b, form, programs, exact)
+      if (typeof states === 'string') return states
+      for (const [topic, state] of states) engine.bindMigrated(topic, b.programHash, state)
+      bindModule(engine, b, exact)
+      return null
+    },
+  })
 }
 
-async function syncModule(engine: DomainFoldEngine, binding: BindRegister, programs: ModulePrograms, exact: Pick<ReadonlySet<string>, 'has'>): Promise<void> {
-  const steps = binding.migrations ?? []
+/**
+ * The states that `binding`'s program goes on from, where the topics' state is in the form `form` now: none where it takes them as they are. All of them, or
+ * a string that says why it can't follow. Nothing has changed yet.
+ */
+async function formsFor(engine: DomainFoldEngine, { topics, takes, follows, config }: BindRegister, form: string | null | undefined, programs: ModulePrograms, exact: Pick<ReadonlySet<string>, 'has'>): Promise<ReadonlyMap<string, JsonValue> | string> {
+  const states = new Map<string, JsonValue>(), to = follows?.stateSchemaVersion, program = takes?.migrationProgram
+  if (takes === undefined || form === undefined || form === to || takes.compatibleSchemaVersions.includes(form!)) return states
+  if (program === null || program === undefined || !program.fromSchemaVersions.includes(form!)) return `no way from state ${form} to ${to}`
+  const held = topics.flatMap(name => (isTemplate(name) ? [...engine.topicsOf(name)].filter(topic => !exact.has(topic) && engine.getBinding(topic) === engine.getBinding(name)) : [name]))
+  await engine.hydrateTopics(held)
+  for (const topic of held) {
+    const made = await convert(programs, engine, { program, config, from: form! }, engine.getTopicState(topic) as JsonValue)
+    if (typeof made === 'string') return `${topic}: ${made}`
+    states.set(topic, made.state)
+  }
+  return states
+}
+
+function bindModule(engine: DomainFoldEngine, binding: BindRegister, exact: Pick<ReadonlySet<string>, 'has'>): void {
   for (const name of binding.topics) {
-    const held = engine.getBinding(name)
-    if (held === binding.programHash) continue
-    const due = steps.slice(held === undefined ? 0 : binding.migrationDepths?.[held] ?? 0)
-    const convert = async (topic: string, initialState: unknown): Promise<void> => {
-      if (due.length === 0) { engine.rebind(topic, binding.programHash, initialState); return }
-      await engine.hydrateTopics([topic])
-      let state = (held === undefined ? initialState : engine.getTopicState(topic)) as JsonValue
-      for (const step of due) state = await runStep(programs, engine, step, state)
-      engine.bindMigrated(topic, binding.programHash, state)
-    }
-    if (!isTemplate(name)) { await convert(name, binding.initialState); continue }
-    // One that was converted before something stopped this runs the new program already
-    if (held !== undefined && due.length > 0) for (const topic of [...engine.topicsOf(name)]) if (engine.getBinding(topic) === held && !exact.has(topic)) await convert(topic, {})
-    engine.bindTemplate(name, binding.programHash, exact)
+    if (engine.getBinding(name) === binding.programHash) continue
+    if (isTemplate(name)) engine.bindTemplate(name, binding.programHash, exact)
+    else engine.rebind(name, binding.programHash, binding.initialState)
   }
 }

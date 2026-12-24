@@ -208,3 +208,50 @@ await new LogEntrance({ host, logId, identity }).join({ seatOf: home.session, so
 // And while both are open
 const stop = page.hearFrom(home)
 ```
+
+## 9. Programs from a release line
+
+A topic's program can follow a release line: a row in the state of another log that says which release is out (`chronolog/release-channel`,
+[SOVEREIGN_UPDATES](SOVEREIGN_UPDATES.md)). An administrator says so when binding it, and says at which release it stands. From then on **anybody who may write to the topic
+puts in what is out,** with no administrator there:
+
+```ts
+const path = ['topic', 'releases', 'streams', 'channel/production', 'pkg/notes']
+await page.setReleaseLine('desk', { logId: desk.logId, domain: 'release', topic: 'releases' })
+await page.bindTopic({ topic: 'notes', module, config, follows: { source: 'desk', path, seq: 12, stateSchemaVersion: '3' } })
+// Later, on any device that may write and has both open
+page.hearFrom(desk)
+page.followedReleases() // [{ topics: ['notes'], line: { seq: 13, … }, withdrawn: null, refused: null, waits: null }]
+```
+
+The entry is a `rebind` with `release`, and it shows four fields of the row: `seq`, `code`, `revoked` and `reason`. `code` is the hash of all that a binding takes from a
+release, which the entry itself brings. Every device compares the two (`AUTHORITY_RELEASE` if they differ), so whoever brings a release can choose nothing about it.
+
+**Nothing but the program changes:** its module, export and imports. The topics, the config, the grants, the interpreter and the builtins stay. A release says which builtins and
+which interpreter it needs. If the binding lacks one, the release waits for an administrator, and `followedReleases()` says for what.
+
+- **Never back.** The binding remembers `seq`, and a release with the same or a lower number is refused.
+- **A release that was taken back** is not put in. Where it runs already it runs on, and `followedReleases()` gives the line's reason (`withdrawn`) until the next one is there.
+- **An administrator's own version ends it.** A rebind to another module follows no line unless it names one. A rebind with the same module keeps the line.
+- A sealed binding takes no release either, and the source's rule says whose word counts, as for any source.
+- What isn't bound with `follows` stays as it is until an administrator changes it.
+
+A release can be shown once its entry is final and a device that signs states for its log has signed what the log says then. A device that stays open does so by itself when the log
+has been quiet for a while. A tool that releases and ends calls `ReleaseChannelClient.sign()` until it is true. `createReleaseChannelLog` closes each time after ten seconds, unless told
+otherwise.
+
+### Converting the state
+
+A release says in which form its program has the state (`stateSchemaVersion`), which others it takes as they are (`compatibleSchemaVersions`), and which program converts
+others (`migrationProgram`). Every device runs that program at the place of the change in the order of the log, over the state before it, and gets the same. It reads the topic's
+state and config and nothing else, and what it gives is the new state of that topic.
+
+**All or nothing.** If it fails, runs out of fuel or gives something that can't be a state, for one topic of the binding, then the former program runs on for all of them with
+the state as it was, and `followedReleases()` says why (`refused`). It is tried once, at its place, and not again at each opening. The next release is tried on the state that
+is really there. `releaseNotices()` gives what people should hear of, each once for a device: a release that couldn't take over the state, one that was taken back, and one that
+waits for an administrator.
+
+- An entry dated before the change comes before it, also if it arrives later: the former program takes it, and the state is converted with it.
+- An entry dated after it goes to the new program, whatever its author had in mind. A program that can tell what was written for the former one refuses it, and the write's
+  author sees that like any other refusal.
+- Opening a page takes no longer for it: a checkpoint has the converted state.

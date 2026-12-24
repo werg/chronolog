@@ -8,6 +8,7 @@
  */
 import { bytesToHex, sha256Sync, principalOf } from '@chronolog/canonical'
 import type {
+  LogOperation,
   DomainLogGenesis,
   LogApplicationSession,
   LogPrincipalIdentity,
@@ -45,7 +46,7 @@ export async function createReleaseChannelLog(
   const { createLog } = await import('@chronolog/peer-session')
   return createLog(service, {
     creator: options.creator,
-    ...(options.finality !== undefined ? { finality: options.finality } : {}),
+    finality: options.finality ?? { signers: { roles: ['owner', 'admin'] }, quorum: 'majority', slackMs: 10_000, intervalMs: 1_000 },
     domains: [
       {
         domain,
@@ -73,6 +74,10 @@ export interface ReleaseChannelEntry {
   readonly manifestHash?: string
   readonly urls?: readonly string[]
   readonly files?: Readonly<Record<string, { readonly hash: string; readonly size: number; readonly type: string }>>
+  /** What of the package runs, and what it is given (as `bindTopic` takes them). */
+  readonly exportName?: string
+  readonly imports?: Readonly<Record<string, string>>
+  readonly builtins?: Readonly<Record<string, string>>
   readonly requiredInterpreter?: string
   readonly stateSchemaVersion?: string
   readonly compatibleSchemaVersions?: readonly string[]
@@ -81,6 +86,10 @@ export interface ReleaseChannelEntry {
   readonly security: 'normal' | 'critical'
   readonly publishedAtMs: number
   readonly revoked: boolean
+  /** Why it was taken back. */
+  readonly reason?: string
+  /** The hash of all that a log takes from it (`releaseCode`). */
+  readonly code?: string
   readonly mirrorHints?: readonly string[]
 }
 
@@ -98,6 +107,10 @@ export interface StageEntryInput {
   readonly sha256?: string
   readonly manifestHash?: string
   readonly urls?: readonly string[]
+  /** What of the package runs, and what it is given (as `bindTopic` takes them). */
+  readonly exportName?: string
+  readonly imports?: Readonly<Record<string, string>>
+  readonly builtins?: Readonly<Record<string, string>>
   readonly requiredInterpreter?: string
   readonly stateSchemaVersion?: string
   readonly compatibleSchemaVersions?: readonly string[]
@@ -193,7 +206,19 @@ export class ReleaseChannelClient {
     if (res.outcome !== 'accepted') {
       throw new Error(`RELEASE_CHANNEL_REJECTED:${res.rejectionCode ?? res.outcome}`)
     }
+    this.#last = op
     await this.session.sync()
+  }
+  #last: LogOperation | null = null
+
+  /**
+   * Sign what this log says now, so that logs which follow a line here can be shown it (docs/SHOWN.md §9). A device that signs states and stays open does it by
+   * itself after a while; a tool that ends calls this until it is true. False: the last write here isn't final yet, or others have to sign, too.
+   */
+  async sign(): Promise<boolean> {
+    await this.session.sync()
+    if (this.#last !== null && !(await this.#last.inspect()).finalized) return false
+    return (await this.session.publishCheckpoint(this.domain)).length > 0
   }
 
   /** The people named, by their keys or the ids of these. */
@@ -277,6 +302,8 @@ export class ReleaseChannelClient {
     readonly stream?: string
     readonly key: string
     readonly rollbackToVersion?: string
+    /** What the pages that run it are told. */
+    readonly reason?: string
     readonly reverseMigrationProgram?: MigrationProgramSpec
   }): Promise<void> {
     await this.#write('yank', input)

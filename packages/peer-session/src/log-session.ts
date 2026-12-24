@@ -6,7 +6,7 @@ import { openSealedContent, sealContent } from './log-sealed-content.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { TopicAffinityController } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
-import { exactNames, needsBindingSync, runsBatch, syncBinding } from './binding-sync.js'
+import { exactNames, needsBindingSync, takesOver, syncBinding } from './binding-sync.js'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
@@ -74,6 +74,7 @@ import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type Byte
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
 import { ASKED_ANEW_MS, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt } from './datalog-authority.js'
+import type { FollowedLine } from './release-lines.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
@@ -648,6 +649,11 @@ export interface BindTopicParams {
   readonly config?: unknown
   /** The 'interpreter' registry name it runs under; default `DEFAULT_INTERPRETER`. */
   readonly interpreter?: string
+  /**
+   * The release line it follows (docs/SHOWN.md §9), and which release this is. Left out of a rebind, it stays the same with the same module, and
+   * with another one the binding follows none any more.
+   */
+  readonly follows?: Omit<FollowedLine, 'withdrawn'> | null
 }
 
 function assertBindConfig(params: { readonly config?: unknown }): void {
@@ -697,6 +703,7 @@ function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { r
     initialState: params.initialState ?? null,
     ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
     interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
+    ...(params.follows ? { follows: params.follows } : {}),
   }
 }
 
@@ -2746,7 +2753,7 @@ export class LogSession {
       if (restoring) continue
       try { await syncBinding(engine, b, programs, exact, binding => this.#programFor(binding, programs)) }
       catch (cause) {
-        if (!b.migrations?.length || cause instanceof FoldInterruptedError) throw cause
+        if (b.takes === undefined || cause instanceof FoldInterruptedError) throw cause
         throw new FoldInterruptedError({ reason: 'host-fault', detail: 'BIND_MIGRATION_FAILED:' + b.topics[0]!, cause })
       }
     }
@@ -2780,7 +2787,7 @@ export class LogSession {
     if (missing.length > 0) {
       try { await this.fetchContent(missing) }
       catch (cause) {
-        if (!b.migrations?.length) throw cause
+        if (b.takes === undefined) throw cause
         throw new FoldInterruptedError({ reason: 'missing-content', missing, detail: 'BIND_CONTENT_MISSING:' + b.topics[0]!, cause })
       }
       const absent = await programs.missing(b)
@@ -4787,10 +4794,12 @@ export class LogSession {
     const view = this.#authorityView, topics = namesOf(params)
     const mayNoOp = view !== null && topics.join() === bound.topics.join() && topics.every(t =>
       view.can(this.identity.publicKeyHex, 'bind', `topic:${t}`, Number.MAX_SAFE_INTEGER) && !view.latest().registers.isBindSealed(t))
-    if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }
+    const { withdrawn: _, ...line } = bound.follows ?? {}, follows = params.follows === undefined && params.module === bound.module && bound.follows ? line as Omit<FollowedLine, 'withdrawn'> : params.follows ?? undefined
+    if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState) && sameJsonValue(follows ?? null, bound.follows ? line : null)) return { ok: true, submitted: false, programHash }
     const assertion = {
       relation: 'rebind', topics, ...program, ...initialState,
       from: { programHash: bound.programHash, revision: bound.revision },
+      ...(follows === undefined ? {} : { follows }),
     } satisfies AuthorityAssertion
     return { assertion, hashes: bindContent(assertion), programHash }
   }
@@ -4798,7 +4807,7 @@ export class LogSession {
   /** What stands against binding a batch program as `a` says, in place of `bound` or as the first (`BatchCalls.problem`), or null, as for any other. */
   async #batchProblem(a: BindAssertion, domain: string, bound?: BindRegister): Promise<BatchBindRefused | null> {
     const ref = this.#resolveRegistry(a.interpreter ?? DEFAULT_INTERPRETER, Number.MAX_SAFE_INTEGER)?.ref
-    return ref !== BATCH_INTERPRETER_REF && (bound === undefined || !runsBatch(bound)) || this.#modulePrograms === null ? null : (await this.#batchCalls()).problem(a, domain, bound)
+    return ref !== BATCH_INTERPRETER_REF && (bound === undefined || !takesOver(bound)) || this.#modulePrograms === null ? null : (await this.#batchCalls()).problem(a, domain, bound)
   }
 
   /** The bindings in force of `domain` whose program couldn't take over from the one before, which runs on (`runs`). Bind another that can. `reason` is `unknown` on a device that started from a state after that. */
@@ -5062,6 +5071,8 @@ export class LogSession {
     return this.#trackAuthorityWrite((async () => {
       const { said } = made, { id } = said, asks = this.host !== null && this.#online, { row } = entryRow(this.logId, this.#specOf(AUTHORITY_DOMAIN)!, made.entry)
       const old = insteadOf === undefined ? undefined : this.#entries.row(AUTHORITY_DOMAIN, insteadOf), before = old && { row: old, entry: this.#entries.entry(AUTHORITY_DOMAIN, old.copy)! }
+      // What it shows of another log is checked with the keys of those who signed there
+      for (const [, key] of made.keys) this.keys.pass(key)
       let refused = await this.#rulesRefuse(said)
       // It may rest on what somebody else has said meanwhile
       if (refused !== null && asks && await this.#refreshAuthority().catch(() => false)) refused = await this.#rulesRefuse(said)
@@ -7234,8 +7245,11 @@ export class LogSession {
   async #startFrom(engine: DomainFoldEngine, domain: string, ref: StateRef, atMs: number): Promise<void> {
     await perfTimeAsync('checkpoint.import', async () => { engine.start((await this.#states.open(domain, ref)).rows) })
     // Each change until then was tried: what the state still runs is what goes on
-    engine.followed = new Map([...this.#authorityView?.bindings(atMs).values() ?? []].filter(b => b.domain === domain && runsBatch(b)).flatMap(b =>
-      b.topics.map(t => [t, { revision: b.revision, refused: engine.programAt(b.topics[0]!) === b.programHash ? null : 'unknown' }] as const)))
+    engine.followed = new Map([...this.#authorityView?.bindings(atMs).values() ?? []].filter(b => b.domain === domain && takesOver(b)).flatMap(b =>
+      {
+      const runs = engine.programAt(b.topics[0]!), step = [b, ...[...b.earlier ?? []].reverse()].find(e => e.programHash === runs)
+      return b.topics.map(t => [t, { revision: b.revision, refused: step === b ? null : 'unknown', form: step?.follows?.stateSchemaVersion }] as const)
+    }))
     if (this.#residentTopics === undefined) await this.#states.loadHere(domain, ref, engine.rows())
     else await engine.hydrateTopics([...this.#residentTopics].filter(topic => engine.hasTopic(topic)))
   }

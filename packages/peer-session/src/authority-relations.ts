@@ -18,6 +18,8 @@ import {
 import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit } from './datalog-authority.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
+import type { MigrationProgramSpec } from './binding-sync.js'
+import type { FollowedLine, SaidRelease } from './release-lines.js'
 import { DEFAULT_INTERPRETER, REGISTRY_NAME } from './program-registry.js'
 
 const MAX_PROPOSAL_ASSERTIONS = 32
@@ -25,6 +27,8 @@ const MAX_GUARDIANS = 16
 /** The longest delay a guardian set may impose before shares are accepted. */
 const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_RELEASE_FILES = 10_000
+/** Steps to a release in another log's state, the name of a form of the state, and why a release was taken back. */
+const MAX_LINE_PATH = 16, MAX_FORM = 128, MAX_REASON = 512
 /** Grants a key brings along that comes in to work for somebody. */
 export const MAX_LIMIT_GRANTS = 16
 const MAX_PROFILE = 256
@@ -217,6 +221,18 @@ const program = {
   module: must('module', module), exportName: must('export', name), imports: must('imports', names), builtins: must('builtins', names),
   config: may('config', of((v): v is NonNullable<unknown> => v !== null && v !== undefined && isBindConfig(v))), interpreter: { ...must('interpreter', matching(v => REGISTRY_NAME.test(v))), usual: DEFAULT_INTERPRETER },
 }
+/** Where something stands in another log's state. */
+const path = of((v): v is readonly (string | number)[] => Array.isArray(v) && v.length > 0 && v.length <= MAX_LINE_PATH && v.every(p => (typeof p === 'string' ? p.length > 0 && p.length <= 256 : Number.isSafeInteger(p) && p >= 0)))
+const follows = may('follows', record<Omit<FollowedLine, 'withdrawn'>>({ source: must('source', sourceName), path: must('path', path), seq: must('seq', count()), stateSchemaVersion: orNull('form', text(MAX_FORM)) }))
+const forms = list(text(MAX_FORM), 0, 64)
+const release = record<SaidRelease>({
+  seq: must('seq', count(1)), withdrawn: orNull('withdrawn', text(MAX_REASON, 0)), builtins: must('builtins', names), requiredInterpreter: orNull('interpreter', text(MAX_FORM)), stateSchemaVersion: orNull('form', text(MAX_FORM)),
+  compatibleSchemaVersions: must('takes', forms),
+  migrationProgram: orNull('converter', record<MigrationProgramSpec>({
+    pkgRef: must('module', module), exportName: may('export', text(64)), profile: must('profile', one('quickjs-inline', 'wasi-proc-v3')), maxFuel: may('fuel', count(1)), maxMemoryBytes: may('memory', count(1)),
+    testPkgRef: may('test', module), fromSchemaVersions: must('from', forms), toSchemaVersion: must('to', text(MAX_FORM)),
+  })),
+}, r => r.migrationProgram === null || r.migrationProgram.toSchemaVersion === r.stateSchemaVersion)
 const caps = (most: number, least = 0) => set(matching(v => capabilityProblem(v) === null), most, least)
 const domainOf = name
 
@@ -265,11 +281,12 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   circle: record<Omit<CircleAssertion, 'relation'>>({
     circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
   }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
-  bind: record({ topics, domain: must('domain', domainOf), ...program, initialState: orNull('state', any) }),
+  bind: record({ topics, domain: must('domain', domainOf), ...program, initialState: orNull('state', any), follows }),
   rebind: record({
     topics, ...program, initialState: may('state', any),
     from: must('from', record<{ readonly programHash: string; readonly revision: number }>({ programHash: must('program', hash), revision: must('revision', count()) })),
-  }),
+    follows, release: may('release', release),
+  }, a => a.release === undefined || (a.follows === undefined && a.initialState === undefined)),
   seal: record({ action: must('action', text() as Kind<SealableAction>), resource: must('resource', name) }, s => validSeal(s.action, s.resource)),
   wrap_key: record({ wrapKeyHex: must('wrapKey', wrapKey) }),
   member_wrap_key: record({ principalHex: must('key', key), wrapKeyHex: must('wrapKey', wrapKey) }),

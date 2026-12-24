@@ -102,6 +102,7 @@ import type { IdleHandle } from './idle-prefetch.js'
 import type { ShowRowsOptions, SignedState } from './show-rows.js'
 import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
+import type { FollowedLine } from './release-lines.js'
 import { unpackCertificate } from './settled-sequence.js'
 import type { AuthorityAt } from './log-authority-view.js'
 import type { GivenUp } from './contact-clock.js'
@@ -111,6 +112,18 @@ import { encodeLogWire, decodeLogWire } from './log-wire.js'
 /** What `LogApplicationSession.openSealed` found. */
 export type OpenedCell = { readonly ok: true; readonly value: JsonValue } | { readonly ok: false; readonly reason: 'no-key' | 'damaged' }
 
+/** A binding that follows a release line of another log, as this device knows it (docs/SHOWN.md §9). */
+export interface FollowedRelease {
+  readonly topics: readonly string[]
+  readonly domain: string
+  readonly line: FollowedLine
+  /** Why the line took back what runs here. It goes on running until the line has another one, or an administrator binds one. */
+  readonly withdrawn: string | null
+  /** Why the release put in last couldn't take over the state here: the program before it runs on, with the state as it was. */
+  readonly refused: string | null
+  /** A release that is out and needs what only an administrator gives, as far as this device has both logs open. */
+  readonly waits: { readonly seq: number; readonly needs: readonly string[] } | null
+}
 /** A log this one goes by for people's rights. */
 export interface LogSource {
   readonly name: string
@@ -1132,6 +1145,8 @@ const STRICT_AGE_MS = 14 * 86_400_000
 const RIGHTS_TURN_MS = 1000, MAX_RIGHTS_TURNS = 5
 /** Within this time a device says what it has heard of another log, unless somebody else does. */
 const HEAR_SPREAD_MS = 2000
+/** When a release is looked at again that the line's signers haven't signed yet. */
+const RELEASE_AGAIN_MS = 30_000
 /** How long an empty domain waits for the service's checkpoint before it reads from its linked peers (`checkpoints.serviceWaitMs`). */
 export const DEFAULT_CHECKPOINT_SERVICE_WAIT_MS = 10_000
 /** How long a peer checkpoint attempt waits for the links to carry the authority in first. */
@@ -3739,9 +3754,9 @@ export class LogApplicationSession {
 
   /** The logs this one goes by for people's rights (docs/SHOWN.md §8), by name. */
   sources(): readonly LogSource[] {
-    return [...this.session.authority?.latest().registers.sources ?? []].map(([name, { record }]) => {
+    return [...this.session.authority?.latest().registers.sources ?? []].flatMap(([name, { record }]) => {
       const { rule, ended } = record as SourceRecord
-      return { name, logId: rule.of[0], heardMs: heardOf(record), age: rule.age, ended }
+      return rule.of[1] !== AUTHORITY_DOMAIN ? [] : { name, logId: rule.of[0], heardMs: heardOf(record), age: rule.age, ended }
     }).sort((a, b) => (a.name < b.name ? -1 : 1))
   }
 
@@ -3757,6 +3772,48 @@ export class LogApplicationSession {
     })
     await this.#authority([{ relation: 'source', name, rule: said }])
   }
+
+  /**
+   * Know the state of a topic of another log under this name, so that bindings here can follow the releases that stand in it (`BindTopicParams.follows`):
+   * the word of that log's signers counts. Null: no longer, and what follows it stays as it is.
+   */
+  async setReleaseLine(name: string, line: { readonly logId: string; readonly domain: string; readonly topic: string } & Partial<Pick<SourceRule, 'need' | 'who' | 'stronger' | 'from'>> | null): Promise<void> {
+    if (line === null) { await this.#authority([{ relation: 'source', name, rule: null }]); return }
+    const { logId, domain, topic, ...rule } = line, { sourceValue } = await import('@chronolog/state-tree/shown')
+    const { name: _, ...said } = sourceValue(name, { of: [logId, domain], at: [['topic', topic]], need: null, who: null, sample: null, old: null, age: null, stronger: 'follow', from: null, ...rule })
+    await this.#authority([{ relation: 'source', name, rule: said }])
+  }
+
+  /** The bindings that follow a release line, and how it stands with each. */
+  followedReleases(): readonly FollowedRelease[] {
+    return [...this.session.authority?.latest().registers.bindings.values() ?? []].flatMap(binding => {
+      const { topics, domain, follows } = binding, waits = this.#releasesWaiting.get(topics[0]!)
+      if (follows === undefined) return []
+      const { withdrawn = null, ...line } = follows
+      return [{
+        topics, domain, line, withdrawn, refused: this.session.refusedPrograms(domain).find(r => r.binding === binding)?.reason ?? null,
+        waits: waits !== undefined && waits.seq > line.seq ? waits : null,
+      }]
+    })
+  }
+  /**
+   * Of these, the ones that people should hear of and this device hasn't given out yet: the line took back what runs, a release couldn't take over the
+   * state, or one waits for an administrator. Each is given once, whatever is opened again.
+   */
+  releaseNotices(): Promise<readonly FollowedRelease[]> {
+    return this.#noticing = this.#noticing.catch(() => []).then(async () => {
+      const now = this.followedReleases().flatMap(r => (r.withdrawn === null && r.refused === null && r.waits === null ? [] :
+        [{ r, name: `${r.topics[0]!} ${r.waits?.seq ?? r.line.seq} ${r.withdrawn !== null ? 'withdrawn' : r.refused !== null ? 'refused' : 'waits'}` }]))
+      if (now.length === 0) return []
+      const key = `la/${this.logId}/release-notices`, raw = await this.#store.get(key), given = raw === null ? [] : JSON.parse(decodeUtf8(raw)) as string[]
+      const fresh = now.filter(({ name }) => !given.includes(name))
+      if (fresh.length > 0) await this.#store.put(key, utf8(JSON.stringify(now.map(({ name }) => name))))
+      return fresh.map(({ r }) => r)
+    })
+  }
+  #noticing: Promise<readonly FollowedRelease[]> = Promise.resolve([])
+  /** By a binding's first topic. */
+  readonly #releasesWaiting = new Map<string, { readonly seq: number; readonly needs: readonly string[] }>()
 
   /** What is said of a source with another rule: it goes on from the last step seen. */
   async #sourceWith(name: string, more: Partial<SourceRule>): Promise<AuthorityAssertion> {
@@ -6235,12 +6292,13 @@ export class LogApplicationSession {
   }
 
   readonly #beside = new Map<LogApplicationSession, { readonly stop: () => void; heard: readonly unknown[] }>()
-  #hearTimer: ReturnType<typeof setTimeout> | null = null
+  #hearTimer: { readonly id: ReturnType<typeof setTimeout>; readonly due: number } | null = null
 
   /**
    * Go by `there` from now on while both are open here: this log goes by its authority (`source`), and hears from this device who
    * lost a right there, and that this device's person has one (docs/SHOWN.md §4). A service that holds both logs does the same
-   * without anybody; so this waits a little, and says only what nobody has said. Returns how to stop.
+   * without anybody; so this waits a little, and says only what nobody has said. Where bindings here follow a release line in it, this
+   * device puts in what is out there, if it may write (§9). Returns how to stop.
    */
   hearFrom(there: LogApplicationSession): () => void {
     this.#beside.get(there)?.stop()
@@ -6250,13 +6308,16 @@ export class LogApplicationSession {
     return stop
   }
 
-  #hearSoon(): void {
-    if (this.#beside.size === 0 || this.#hearTimer !== null || this.#closed) return
-    this.#hearTimer = setTimeout(() => {
+  #hearSoon(afterMs = 0): void {
+    const due = performance.now() + afterMs + Math.random() * HEAR_SPREAD_MS
+    if (this.#beside.size === 0 || this.#closed || (this.#hearTimer !== null && this.#hearTimer.due <= due)) return
+    if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
+    const id = setTimeout(() => {
       this.#hearTimer = null
       void this.#hearNow().catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-heard') })
-    }, Math.random() * HEAR_SPREAD_MS)
-    ;(this.#hearTimer as { unref?: () => void }).unref?.()
+    }, due - performance.now())
+    ;(id as { unref?: () => void }).unref?.()
+    this.#hearTimer = { id, due }
   }
 
   /**
@@ -6286,6 +6347,30 @@ export class LogApplicationSession {
         if (!String((error as { readonly code?: unknown }).code).startsWith('AUTHORITY_')) throw error
       }
       at.heard = now
+    }
+    // Last: who lost a right is never kept waiting by a release that can't be fetched
+    for (const there of this.#beside.keys()) await this.#hearReleases(there)
+  }
+
+  /** Put in what the lines in `there` have out for bindings here. */
+  async #hearReleases(there: LogApplicationSession): Promise<void> {
+    const here = this.session.authority?.latest().registers
+    if (this.#closed || there.#closed || here === undefined || ![...here.bindings.values()].some(b => b.follows !== undefined)) return
+    const { releaseNews } = await import('./release-news.js')
+    for (const { binding, seq, needs, says, shown, content } of await releaseNews(here, there)) {
+      if (needs.length > 0) {
+        if (this.#releasesWaiting.get(binding.topics[0]!)?.seq !== seq) { this.#releasesWaiting.set(binding.topics[0]!, { seq, needs }); this.#emitStatus() }
+        continue
+      }
+      if (!binding.topics.every(topic => this.session.authority!.can(this.id, 'write', `topic:${topic}`, Number.MAX_SAFE_INTEGER))) continue
+      // Signed a little after it was written: nothing here changes when that happens
+      if (says === null || shown === null) { this.#hearSoon(RELEASE_AGAIN_MS); continue }
+      await there.session.fetchContent(content)
+      await this.cas.putManyVerified(await there.cas.collectSubgraph(content, { allowedPartition: 'public' }))
+      if (this.session.host) await this.session.publishContent(content)
+      const res = await this.session.submitAuthority([says], { shown })
+      // Another device was first, or the page has changed since: looked at again with the next change
+      if (!res.ok) perfCount(`session.release.refused.${res.code}`)
     }
   }
 
@@ -7075,7 +7160,7 @@ export class LogApplicationSession {
     if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
     if (this.#checkTimer !== null) clearTimeout(this.#checkTimer)
     if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
-    if (this.#hearTimer !== null) clearTimeout(this.#hearTimer)
+    if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
     for (const { stop } of [...this.#beside.values()]) stop()
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     await this.#checkpointRun

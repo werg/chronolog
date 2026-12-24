@@ -59,6 +59,27 @@ function stagedEntries(state, commitSha) {
     .map(k => [k, stream[k]]);
 }
 
+/**
+ * A release with all that a log takes from it when it puts it in (docs/SHOWN.md §9), and the hash of that as `code`: whoever goes by this line shows the
+ * hash, and the entry there brings the rest.
+ */
+function installable(release) {
+  if (typeof release.pkgRef !== 'string') return release;
+  const m = release.migrationProgram || null;
+  const code = {
+    pkgRef: release.pkgRef,
+    exportName: release.exportName || 'default',
+    imports: release.imports || {},
+    builtins: release.builtins || {},
+    requiredInterpreter: release.requiredInterpreter || null,
+    stateSchemaVersion: release.stateSchemaVersion || null,
+    compatibleSchemaVersions: release.compatibleSchemaVersions || [],
+    migrationProgram: m && Object.fromEntries(CONVERTER.filter(k => m[k] !== undefined && m[k] !== null).map(k => [k, m[k]])),
+  };
+  return { ...release, ...code, code: sha256(canonicalJson(code)) };
+}
+const CONVERTER = ['pkgRef', 'exportName', 'profile', 'maxFuel', 'maxMemoryBytes', 'testPkgRef', 'fromSchemaVersions', 'toSchemaVersion'];
+
 function artifactHash(key, value) {
   const id = key.startsWith('shell/') ? value.sha256 : key.startsWith('template/') ? value.treeRoot :
     key.startsWith('verifier/') ? value.ref : value.pkgRef;
@@ -280,8 +301,9 @@ export const releaseChannel = {
         }
         const seq = nextSeqFor(nextCounters, stream, item.key);
         nextCounters[stream + '|' + item.key] = seq;
+        const { reason: _, ...said } = item;
         const record = {
-          ...item,
+          ...installable(said),
           seq,
           security: item.security === 'critical' ? 'critical' : 'normal',
           publishedAtMs: tx.authorTimestampMs,
@@ -375,7 +397,7 @@ export const releaseChannel = {
       const targetVersion = typeof p.rollbackToVersion === 'string' ? p.rollbackToVersion : null;
       const targetEntry = targetVersion !== null ? hist.slice().reverse().find(h => h.version === targetVersion && !h.revoked) : null;
       const rolledForward = targetEntry
-        ? {
+        ? installable({
             ...targetEntry,
             seq,
             security: 'critical',
@@ -383,13 +405,14 @@ export const releaseChannel = {
             revoked: false,
             yankedVersion: cur.version,
             ...(p.reverseMigrationProgram ? { migration: 'auto-drv', migrationProgram: p.reverseMigrationProgram } : {}),
-          }
+          })
         : {
             ...cur,
             seq,
             security: 'critical',
             publishedAtMs: tx.authorTimestampMs,
             revoked: true,
+            ...(typeof p.reason === 'string' && p.reason ? { reason: p.reason.slice(0, 512) } : {}),
           };
       const updatedHist = hist.map(h => (h.seq === cur.seq ? { ...h, revoked: true } : h));
       updatedHist.push(rolledForward);

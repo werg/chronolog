@@ -88,6 +88,10 @@ const shown = await releases.show('release', ['pkgRef', 'revoked', 'seq', 'versi
 The reader believes the signers of the release log's states, and nobody who hands the
 row on ([SHOWN](SHOWN.md)). Its genesis says who they are and how many it takes.
 
+A page whose bindings follow the line puts new releases in by itself ([SHOWN](SHOWN.md) §9). For that a release says all that a binding takes from it: `pkgRef`,
+`exportName`, `imports`, the `builtins` and the interpreter it needs, and how it goes on from the state that is there. The program makes `code` of it, the
+hash that the page compares. `yank` takes a `reason`, which the pages that run the release show their people.
+
 `docs/RELEASE_ADMINISTRATION.md` in the Tendriller repository describes its host and kit
 deployment checks.
 
@@ -156,9 +160,8 @@ settled fact, so the three never disagree.
 - **Merging a template that was changed here:** a pinned `wasi-proc-v3` derivation gets the common base, the page's own version and the new one, and
   merges line by line. A clean merge that passes its tests becomes a preview release. Anything else names the places in conflict.
 - **Converting the state:** a release that needs another form of the state names a `migrationProgram`: a QuickJS module whose default object has
-  `derive`, or a `wasi-proc-v3` command. Each device runs it over the state before the change. It gets `{ state, fromSchemaVersion, toSchemaVersion,
-  topicConfig }` and answers `{ passed: true, state }`. A test program (`testPkgRef`) can check the new state first. If it fails, the state and the
-  program stay as they are.
+  `derive`, or a `wasi-proc-v3` command. It gets `{ state, fromSchemaVersion, toSchemaVersion, topicConfig }` and answers `{ passed: true, state }`.
+  A test program (`testPkgRef`) can check the new state first. What happens with it stands in [SHOWN](SHOWN.md) §9.
 
 ## Programs outside a log
 

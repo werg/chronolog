@@ -886,7 +886,7 @@ export class DomainFoldEngine {
   /** What the caller last brought the bindings to, as it noted it; a copy of this engine stands there too. */
   broughtTo: unknown = undefined
   /** By name, the last change of a batch program's binding that was tried here, and why that program couldn't take the topics over; null: it did. Whoever starts from a state says it anew. */
-  followed: ReadonlyMap<string, { readonly revision: number; readonly refused: string | null }> = new Map()
+  followed: ReadonlyMap<string, { readonly revision: number; readonly refused: string | null; readonly form?: string | null | undefined }> = new Map()
   #at = noRows()
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${index}` -> outcome
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)

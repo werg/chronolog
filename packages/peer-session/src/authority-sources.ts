@@ -13,6 +13,7 @@ import { endMs, NEVER, onSignIn, readLeft, type LeftSeats } from '@chronolog/aut
 import { bytesToHex, equalBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import { personOf } from './authority-members.js'
+import { AUTHORITY_DOMAIN } from './authority-values.js'
 import { FoldInterruptedError, type Given, type ShownCheck, type ShownRows } from '@chronolog/kernel'
 
 /** How a member of a followed audience was seen there last. */
@@ -69,9 +70,14 @@ export interface SourceRows {
   readonly cohorts: ReadonlyMap<string, number | null>
   readonly seats: ReadonlyMap<number, Uint8Array | null>
 }
+/** What was shown of a topic's state, by path (`JSON.stringify`): the value there, null for nothing. A map or a list is no value. */
+export type ShownValues = ReadonlyMap<string, unknown>
 export interface TakenSources {
   readonly sources: ReadonlyMap<string, SourceRegister>
+  /** Of authorities. */
   readonly rows: ReadonlyMap<string, SourceRows>
+  /** Of topics. */
+  readonly values: ReadonlyMap<string, ShownValues>
   /** Sources that stopped counting by this very entry. */
   readonly ended: readonly string[]
 }
@@ -96,13 +102,19 @@ export function takeSources(before: ReadonlyMap<string, SourceRegister>, shown: 
     if (taken.ended) { if (!ended.includes(part.of)) ended.push(part.of) }
     else given.set(part.of, [...given.get(part.of) ?? [], taken.given])
   }
-  return { sources, ended, rows: new Map([...given].filter(([name]) => !ended.includes(name)).map(([name, parts]) => [name, rowsOf(parts, ageOf((sources.get(name) ?? before.get(name))!.record))])) }
+  const rows = new Map<string, SourceRows>(), values = new Map<string, ShownValues>()
+  for (const [name, parts] of given) if (!ended.includes(name)) {
+    const { record } = (sources.get(name) ?? before.get(name))!, root = bytesToHex(parts[0]!.root)
+    if (parts.some(part => bytesToHex(part.root) !== root)) throw malformed('an entry shows a source under one root')
+    if (logOf(record).endsWith(`/${AUTHORITY_DOMAIN}`)) rows.set(name, rowsOf(parts, ageOf(record)))
+    else values.set(name, new Map(parts.flatMap(part => part.rows.flatMap(({ path, found, value }) => (found === false || found === 'value' ? [[JSON.stringify(path), found === false ? null : value] as const] : [])))))
+  }
+  return { sources, ended, rows, values }
 }
 
 function rowsOf(parts: readonly Given[], age: number | null): SourceRows {
-  const root = bytesToHex(parts[0]!.root), lost = new Map<string, number | null>(), left = new Map<string, LeftSeats>(), cohorts = new Map<string, number | null>(), seats = new Map<number, Uint8Array | null>()
+  const lost = new Map<string, number | null>(), left = new Map<string, LeftSeats>(), cohorts = new Map<string, number | null>(), seats = new Map<number, Uint8Array | null>()
   for (const part of parts) {
-    if (bytesToHex(part.root) !== root) throw malformed('an entry shows a source under one root')
     for (const { path, found, value } of part.rows) {
       const [kind, name, field, cohort] = path
       const minute = found === false ? null : found === 'value' && Number.isSafeInteger(value) ? value as number : undefined
