@@ -455,6 +455,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 - **A fold that can't be saved ends no process and is said.** `status.unsavedFolds` names the domain and why, the fault goes to `reportError` where there is one and to the console else, and the next change saves all of it anew. Nothing written is lost by it.
 
+- **A new device never reads a page's history because it synced at the wrong moment.** A sync that ran while the device took up the signed state could ask for a domain from its first entry. On a busy machine such an opening took 3 to 5 seconds instead of about 1.5.
 - **A device checks what the signers of roots say.** It compares every root that others sign with the state its own entries give, and in idle time it reads the entries under a state it started from. `status.wrongRoots` names each root that the log doesn't come to, and who signed it; a device that had started there folds the log from the start. `checkpoints.checkAfterMs` and `checkpoints.checkEntries` set when, and up to how many entries.
   - Gone: `authorityCheckpointWarnings`, `authorityCheckpointChecked` and `onAuthorityCheckpointChecked`, which did it for the authority alone.
 - **A genesis says who signs the roots, and a log can belong to a group.** Breaking.

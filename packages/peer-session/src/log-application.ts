@@ -6127,18 +6127,23 @@ export class LogApplicationSession {
     const held = this.session.peerDomains().map(spec => spec.domain).filter(domain => this.session.heldForCheckpoint(domain))
     let caughtUpCleanly = true
     const run = (async () => {
+      const release = new Set<string>()
       try {
-        await this.#startFromCheckpoints(response)
-        await Promise.all(held.map(async domain => {
-          if (this.#closed) return
-          if (!this.session.heldForCheckpoint(domain)) await this.session.catchUpFromBoot(response, domain)
-          else caughtUpCleanly = false
-        }))
+        await this.#startFromCheckpoints(response, undefined, release)
       } catch (err) {
         caughtUpCleanly = false
         if (this.#closed) return
         this.#failed(err)
       }
+      await Promise.all(held.map(async domain => {
+        if (this.#closed) return
+        if (!release.has(domain)) { caughtUpCleanly = false; return }
+        try { await this.session.catchUpFromBoot(response, domain) } catch (err) {
+          caughtUpCleanly = false
+          if (!this.#closed) this.#failed(err)
+        }
+        if (!this.#closed) this.#released(domain)
+      }))
     })()
     this.#checkpointRun = run.finally(() => {
       this.#checkpointRun = null
@@ -6179,7 +6184,8 @@ export class LogApplicationSession {
     if (found.length > 0 && !this.#closed) onPictures({ by: 'page', pictures: found })
   }
 
-  async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
+  /** `release`: takes the domains whose hold can end now, and leaves that to the caller (`LogSession.catchUpFromBoot`). */
+  async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>, release?: Set<string>): Promise<void> {
     if (this.#checkpointTrust === 'none') return
     this.#readingCheckpoints += 1
     try {
@@ -6193,11 +6199,17 @@ export class LogApplicationSession {
         if (!this.#takes(spec.domain) || !this.session.heldForCheckpoint(spec.domain)) continue
         // Released with no checkpoint under it: the domain replays from its genesis
         if (this.session.checkpointBaseOf(spec.domain) === undefined) perfCount('session.checkpoint.replayFromGenesis')
+        if (release !== undefined) { release.add(spec.domain); continue }
         this.session.holdForCheckpoint(spec.domain, false)
-        this.#peerOffers.delete(spec.domain)
-        this.#mesh?.reconcileDomain(spec.domain)
+        this.#released(spec.domain)
       }
     }
+  }
+
+  /** `domain` is held for no checkpoint any more: the linked peers bring what it lacks, too. */
+  #released(domain: string): void {
+    this.#peerOffers.delete(domain)
+    this.#mesh?.reconcileDomain(domain)
   }
 
   /**

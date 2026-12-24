@@ -5760,18 +5760,21 @@ export class LogSession {
    * Take what boot answer `response` carried for `domain` once the domain's checkpoint is in place,
    * for a domain held for its checkpoint during that boot (which skipped it, its `beforeCatchUp`
    * still `installing`): the domain's bindings, the entries past the checkpoint the answer offered
-   * (only from that checkpoint's installed state, as at boot), then the pull from where they end.
+   * (only from that checkpoint's installed state, as at boot), then the pull from where they end. The hold ends in between:
+   * a sync that pulls the domain before it is known where the answer ended would read all of it from its first entry.
    */
   catchUpFromBoot(response: BootResponse, domain: string): Promise<void> {
     return this.#whileOpen(async () => {
-      if (this.#heldForCheckpoint.has(domain) || !this.#domainSpecs.has(domain)) return
-      // Its programs, from the checkpoint the boot waited for (`bootFromHost`), or else from the service
-      if (this.#bindingsAfterCheckpoint.delete(domain)) { this.#onBindings?.(); await this.#applyNewBindings() }
-      const cursor = response.cursors?.[domain]
-      const page = this.#serviceCursors.has(domain) ? undefined : bootFirstPage(response, domain)
-      if (!page && cursor !== undefined && !this.#serviceCursors.has(domain)) {
-        await this.#takeBootDelta(domain, response, response.bestCheckpoints[domain] ?? null)
-      }
+      if (!this.#domainSpecs.has(domain)) return
+      let page: PullAfterResponse | undefined
+      try {
+        // Its programs, from the checkpoint the boot waited for (`bootFromHost`), or else from the service
+        if (this.#bindingsAfterCheckpoint.delete(domain)) { this.#onBindings?.(); await this.#applyNewBindings() }
+        page = this.#serviceCursors.has(domain) ? undefined : bootFirstPage(response, domain)
+        if (!page && response.cursors[domain] !== undefined && !this.#serviceCursors.has(domain)) {
+          await this.#takeBootDelta(domain, response, response.bestCheckpoints[domain] ?? null)
+        }
+      } finally { this.holdForCheckpoint(domain, false) }
       await this.#pullDomain(domain, page)
     })
   }
@@ -7240,7 +7243,6 @@ export class LogSession {
 
   /** The entries and votes a boot answer carried for `domain` and where they end: the pull goes on from there. */
   async #takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void> {
-    if (this.#heldForCheckpoint.has(domain)) return
     // The service has the log from a restore and doesn't know this device's cursor: the pull reads it from the start
     if (from === 'cursor' && response.votes[domain] !== undefined) return
     // Past a checkpoint only from that checkpoint's installed state: one refused, or another state at the same cut, never moves the cursor
@@ -13011,7 +13013,8 @@ export class LogSession {
       ingestEntries: (domain, entries, keys = []) => this.#takeEntries(domain, entries, 'service', { keys }),
       passKeys: keys => this.passKeys(keys),
       pullDomain: (domain, initialPage) => this.#pullDomain(domain, initialPage),
-      takeBootDelta: (domain, response, from) => this.#takeBootDelta(domain, response, from),
+      // One held for its checkpoint takes it after the install (`catchUpFromBoot`)
+      takeBootDelta: async (domain, response, from) => { if (!this.#heldForCheckpoint.has(domain)) await this.#takeBootDelta(domain, response, from) },
       repairServiceVotes: (domain, given) => this.#entries.again(votesDomain(domain), given),
       authorNow: domain => this.#authorNow(domain),
       serviceCursors: this.#serviceCursors,
