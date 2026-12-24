@@ -417,7 +417,7 @@ function body(r: Reader): BatchAnswer {
       return needs
     }
     case 'ready': return { kind }
-    case 'judged': return { kind, outcome: outcomeOf(r) }
+    case 'judged': return { kind, outcome: { ...outcomeOf(r), ...(r.has('lasts') ? { lasts: r.only('lasts', true) } : {}) } }
     case 'done': return {
       kind,
       topics: r.maps('topics', rootOf),

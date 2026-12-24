@@ -129,6 +129,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 ### Outer shell
 
+- **A batch program can say that a refusal is for good** (`lasts` of a `BatchOutcome`): no later state and no later time makes the entry good, so nobody has to wait for it.
 - **What is new goes over many links once.** A device that has an entry or a vote already by another link says so (`enough`), and is told its name from then on (`have`); what it lacks after a quarter of a second it asks for. Its author still gives it to every link at once, so nothing gets slower. With 16 voters linked to one another an entry costs each 3.3 kB instead of 47, the votes on it 54 kB instead of 811, and a closing 106 kB instead of 1.6 MB.
 - **Fixed: voters could wait for ever for an entry that was out**, in domains that settle each topic by itself: it had lost in a topic that belonged to others since the hour changed, and whoever had named it in another one closed nothing any more.
 - **Fixed: honest voters could say different things of what came in**, depending on when they were asked: the list of one period went on into the next. Whoever goes by their word waited for ever.

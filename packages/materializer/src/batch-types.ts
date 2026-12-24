@@ -182,6 +182,8 @@ export interface BatchOutcome {
   /** What the program's own rules counted, never what the meter did. For `program:work_limit` the most they could have counted. */
   readonly fuel: number
   readonly answer: Uint8Array
+  /** It is refused for good: by its word this program, with the same config, refuses the entry in every later state and at any later time. */
+  readonly lasts?: true
 }
 
 /**

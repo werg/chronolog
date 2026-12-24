@@ -227,6 +227,10 @@ Only what every device decides alike may be recorded. So a call either gives out
 instance that finds no room is one too. So what a page keeps has to be right at every moment, as after a power cut, and `memoryBytes` has to be small
 enough for the smallest device of a log. It is the same on all of them, since a fact may be refused by it.
 
+**A program can say that a refusal is for good** (`lasts: true` beside the code): with the same config it refuses that entry in every later state and at any
+later time, as with a wrong signature or something that was done already. Where it doesn't say so, the entry may still go through later. Members who vote on
+an entry needn't wait for one that is refused for good. The program answers for it: Chronolog takes its word.
+
 ## A program that fails
 
 **No entry and no mistake of a program stops a log.** Whatever a module does wrong with a batch (it runs out of work or memory, traps, gives an answer that is
