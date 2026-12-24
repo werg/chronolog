@@ -128,7 +128,7 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
   }
   if (!after.history.same(before.history)) {
     out.push(after.history.count === 0 ? { path: ['history'], gone: true }
-      : { path: ['history'], value: after.history.end<HistoryEnd>((from, entries) => historyAfter(from, entries.map(entry => outcomeRoot(entry, isPrivate)))) })
+      : { path: ['history'], value: after.history.end<HistoryEnd>((from, entries) => historyAfter(from, entries.map(outcomeRoot))) })
   }
   for (const topic of after.states.changedSince(before.states)) topicEdits(topic, before.states, after.states, isPrivate, out)
   for (const [at, was, now] of [['program', before.programs, after.programs], ['write', before.writes, after.writes]] as const) for (const key of now.changedSince(was)) {

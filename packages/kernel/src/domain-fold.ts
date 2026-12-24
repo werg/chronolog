@@ -1408,7 +1408,7 @@ export class DomainFoldEngine {
     // Only with an accepted write, so that every device drops the same ones with the same entry
     if (run.change?.author != null) this.#at.once.pass(row.decidedMs ?? timeOf(row))
     // A withdrawn entry comes to nothing
-    if (run.outcomes.length > 0) this.#at.history.add({ id: row.entry.id, seed: row.entry.seed, parts: run.outcomes.map(partOutcome) })
+    if (run.outcomes.length > 0) this.#at.history.add({ id: row.entry.id, seed: this.label === 'public' ? null : row.entry.seed, parts: run.outcomes.map(partOutcome) })
     for (const rec of run.outcomes) {
       // Its result is the topic's to keep, or to let go
       const { result, applies, ...outcome } = rec

@@ -1,13 +1,14 @@
-import type { FoldedEntry } from '@chronolog/kernel'
+import { EntryHistory, noRows, type FoldedEntry } from '@chronolog/kernel'
 import { check, checkWhole, Tree } from '@chronolog/state-tree'
 import { describe, expect, it } from 'vitest'
+import { DomainTree, stateKeyOf } from './domain-tree.js'
 import { type HistoryEnd, historyAfter, historyLength, outcomeRoot, outcomeTree } from './domain-history.js'
 
 const id = (n: number): string => n.toString(16).padStart(8, '0').repeat(8)
-const outcome = (n: number): FoldedEntry => ({ id: id(n), seed: new Uint8Array(32).fill(n % 251), parts: [
+const outcome = (n: number, isPrivate = false): FoldedEntry => ({ id: id(n), seed: isPrivate ? new Uint8Array(32).fill(n % 251) : null, parts: [
   { answer: n % 3 === 0 ? { n } : null }, ...(n % 5 === 0 ? [{ refused: 'not_now' }] : []),
 ] })
-const roots = (n: number, isPrivate = false): Uint8Array[] => Array.from({ length: n }, (_, i) => outcomeRoot(outcome(i), isPrivate))
+const roots = (n: number): Uint8Array[] => Array.from({ length: n }, (_, i) => outcomeRoot(outcome(i)))
 
 describe('the list of what came of the entries', () => {
   it('has the root of the whole list, however the items came, and one edge for all', () => {
@@ -45,16 +46,25 @@ describe('the list of what came of the entries', () => {
 
 describe.each([['public', false], ['private', true]] as const)('what came of an entry of a %s log', (_name, isPrivate) => {
   it('shows one field, and that nothing else came of it', () => {
-    const tree = outcomeTree(outcome(150), isPrivate), way = ['parts', 1, 'refused']
+    const tree = outcomeTree(outcome(150, isPrivate)), way = ['parts', 1, 'refused']
     expect(check(tree.root, way, tree.prove(way))).toMatchObject({ found: 'value', value: 'not_now' })
     expect(checkWhole(tree.root, ['parts', 0], tree.proveWhole(['parts', 0], { answer: { n: 150 } }), { answer: { n: 150 } })).toBe(true)
     tree.release()
   })
 
   it(isPrivate ? 'is hidden from whoever guesses it' : 'is the same for everybody', () => {
-    const one = outcome(3), other = { ...one, seed: new Uint8Array(32) }
-    expect(outcomeRoot(one, isPrivate)).toEqual(outcomeRoot({ ...one }, isPrivate))
-    if (isPrivate) expect(outcomeRoot(one, true)).not.toEqual(outcomeRoot(other, true))
-    else expect(outcomeRoot(one, false)).toEqual(outcomeRoot(other, false))
+    const one = outcome(3, isPrivate), other = { ...one, seed: isPrivate ? new Uint8Array(32) : null }
+    expect(outcomeRoot(one)).toEqual(outcomeRoot({ ...one }))
+    if (isPrivate) expect(outcomeRoot(one)).not.toEqual(outcomeRoot(other))
+    else expect(outcomeRoot(one)).toEqual(outcomeRoot(other))
+  })
+
+  it('has one sum, whichever tree asks for it first: a device that waits for a new key has a public one', () => {
+    const history = EntryHistory.none(), under = (): DomainTree => new DomainTree(isPrivate ? stateKeyOf(new Uint8Array(32).fill(9), 1, id(1), 'app') : undefined)
+    for (let n = 0; n < 5; n++) history.add(outcome(n, isPrivate))
+    const again = EntryHistory.none()
+    for (let n = 0; n < 5; n++) again.add(outcome(n, isPrivate))
+    new DomainTree().root({ ...noRows(), history })
+    expect(under().root({ ...noRows(), history: history.copy() })).toEqual(under().root({ ...noRows(), history: again }))
   })
 })
