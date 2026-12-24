@@ -289,6 +289,10 @@ content = [ part, salt, place, way ]                            as any shown par
 - **An epoch is named by its key,** by the SHA-256 of `chronolog/epoch-key-commitment/v2:` ‖ key (32 bytes): whoever opens a key can check it against the name.
   Which epoch is the newest says the order of the entries that start them, by date and then by id, as for everything else in the log. So two devices can
   start one at the same moment without a clash, and both keys count.
+- **An epoch says whose leaving it knew of** (`left` in `group_epoch`). Every group has such a hash. As long as nobody has left it, it is empty text and is
+  left out. Each entry by which somebody loses the right to read the group makes it `SHA-256(cbor([left, id, who]))`: the hash before it, the entry's id,
+  and the key ids of those who left with it, sorted. All of it is text, hashes and ids as hex. The key only counts as fresh if the epoch names the hash as
+  it stands just before its own entry. Otherwise somebody who had left may have the key, and the group waits for another epoch.
 - **Somebody outside** can be shown a part without the group's key, since the id covers the parts in clear. They get 32 bytes more, the digest of the
   sealing.
 - **A hidden author:** the entry outside is signed by the pseudonym, has `at: null`, and its only sealed part is `entry`, the real one. The log goes by

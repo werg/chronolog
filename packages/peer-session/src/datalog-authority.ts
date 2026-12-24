@@ -5107,7 +5107,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   // Whoever starts an epoch seals its key to those who read the group as far as it knows. Unless it knew exactly who had left, and by
   // which entries, that key may be theirs too, and the group waits for another. One key too many does no harm
   for (const [group, left] of rotated) if (left === (regs.groups.get(group)?.left ?? '')) next.staleGroups.delete(group); else next.staleGroups.add(group)
-  const nowLeft = (group: string, who: readonly string[]): void => {
+  const nowLeft = (group: string, who: readonly PrincipalId[]): void => {
     if (who.length === 0) return
     const g = next.groups.get(group)!
     g.left = bytesToHex(sha256Sync(encodeKernelCbor([g.left, entry.id, [...who].sort()])))
@@ -5119,18 +5119,14 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const beforeAt = Math.min(regs.timeMs, at)
   const mayNarrow = narrowed || ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(endsOf(regs), beforeAt, at)
   const checkNarrowingGroups = next.groups.size > 0 && mayNarrow
-  let priorGroupReaders: Map<string, string[]> | undefined
+  let priorGroupReaders: Map<string, PrincipalId[]> | undefined
   if (checkNarrowingGroups && fold !== undefined) {
     priorGroupReaders = new Map()
     const principals = authorityPrincipals(regs)
     for (const group of next.groups.keys()) {
       if (isCircle(group)) continue
       const target = `keys:${group}`
-      const readers: string[] = []
-      for (const hex of principals) {
-        const subject = deviceSubjectOf(hex)
-        if (canOn(before, subject, 'read', target, beforeAt)) readers.push(subject)
-      }
+      const readers = [...principals].filter(id => canOn(before, deviceSubjectOf(id), 'read', target, beforeAt))
       if (readers.length > 0) priorGroupReaders.set(group, readers)
     }
   }
@@ -5228,13 +5224,13 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     if (priorGroupReaders !== undefined) {
       for (const [group, readers] of priorGroupReaders) {
         const target = `keys:${group}`
-        nowLeft(group, readers.filter(subject => !canOn(after, subject, 'read', target, at)))
+        nowLeft(group, readers.filter(id => !canOn(after, deviceSubjectOf(id), 'read', target, at)))
       }
     } else {
       for (const group of next.groups.keys()) {
         if (isCircle(group)) continue
         const target = `keys:${group}`
-        nowLeft(group, [...authorityPrincipals(regs)].map(deviceSubjectOf).filter(subject => canOn(before, subject, 'read', target, beforeAt) && !canOn(after, subject, 'read', target, at)))
+        nowLeft(group, [...authorityPrincipals(regs)].filter(id => canOn(before, deviceSubjectOf(id), 'read', target, beforeAt) && !canOn(after, deviceSubjectOf(id), 'read', target, at)))
       }
     }
   }
