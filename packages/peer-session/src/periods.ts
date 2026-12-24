@@ -39,3 +39,6 @@ export const settlingTimes = ({ closingEveryMs }: Pick<ResolvedSettlement, 'clos
  * stands for all that it said before (docs/FINALITY.md, "Votes by tag").
  */
 export const endsPeriod = ({ periodMs }: PeriodTimes, fromMs: number, toMs: number): boolean => Math.floor((toMs + 1) / periodMs) > Math.floor((fromMs + 1) / periodMs)
+
+/** So long after the call the entry about who is there is dated at the earliest: by then whoever is there has said so, and that went around. */
+export const ANSWER_MS = 10_000

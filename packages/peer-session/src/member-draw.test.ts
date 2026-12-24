@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { mostLiars, piecesOf } from './group-size.js'
-import { HEARD_MS, presenceDue, rightly, turnMs, TURN_MS, ANSWER_MS } from './member-call.js'
+import { HEARD_MS, presenceDue, rightly, turnMs, TURN_MS } from './member-call.js'
 import { afterPresence, afterStanding, AGED, ASKED, askedAt, CHAIN, isNumber, KEPT, nextSeed, OPENERS, ownNumber, presenceOf, type Presence, type PresentVoters, type Validators } from './member-draw.js'
 import { groupOfTopic } from './member-groups.js'
-import { CALL_MS, nextCall, VOTING_PERIODS } from './periods.js'
+import { ANSWER_MS, CALL_MS, nextCall, VOTING_PERIODS } from './periods.js'
 
 const HOUR = VOTING_PERIODS.periodMs, FROM = 1_000 * HOUR, LOG = '11'.repeat(32), RULES = { oneLiarIn: 20, groups: 1, periodMs: HOUR }
 const key = (name: string) => bytesToHex(sha256Sync(utf8(name))) as PrincipalId

@@ -10,9 +10,8 @@ import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import { loadCommitteeEngine } from './native.js'
-import { ANSWER_MS } from './member-call.js'
 import { askedAt, liarsAmong, presenceOf } from './member-draw.js'
-import { CALL_MS, VOTING_PERIODS } from './periods.js'
+import { ANSWER_MS, CALL_MS, VOTING_PERIODS } from './periods.js'
 import { giveVotes } from './votes.fixture.js'
 
 /** Who votes is settled every hour by those who are there (docs/FINALITY.md#members-who-validate-while-present), in sessions without any service. */

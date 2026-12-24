@@ -11,8 +11,7 @@ import {
   AUTHORITY_DOMAIN, type AuthorityAssertion,
 } from './datalog-authority.js'
 import { anchorBinding, DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
-import { ANSWER_MS } from './member-call.js'
-import { nextCall, VOTING_PERIODS } from './periods.js'
+import { ANSWER_MS, nextCall, VOTING_PERIODS } from './periods.js'
 import { notaryPolicy } from './log-anchors.js'
 import { RECOVERY_COMMITMENTS } from './log-recovery.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './recovery-shares.js'

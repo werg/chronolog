@@ -1,10 +1,8 @@
 /** What a device does at the call for those who validate while they are there (member-draw.ts): who writes the entry about it, when there is one, and who lists it. */
 import type { PrincipalId } from '@chronolog/canonical'
 import { afterPresence, askedAt, OPENERS, presenceOf, thereOf, type Asked, type MemberRules, type Validators, type Presence, type PresentVoters } from './member-draw.js'
-import type { PeriodTimes } from './periods.js'
+import { ANSWER_MS, type PeriodTimes } from './periods.js'
 
-/** So long after the call the entry is dated at the earliest: by then whoever is there has said so, and that went around. */
-export const ANSWER_MS = 10_000
 /** Whom a voter heard no longer than this before the entry's date may be missing in it: they may not have reached its author. */
 export const HEARD_MS = 2_000
 /** The first voter in turn writes the entry `ANSWER_MS` after the call, and each next one so much later if there is no right one yet. */
