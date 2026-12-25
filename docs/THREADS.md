@@ -1,0 +1,84 @@
+# Threads
+
+Status: design, 2026-12-25. Nothing of it is built yet; the steps at the end say what is.
+
+A program that uses threads runs as its toolchain builds it for `wasm32-wasip1-threads`: C and C++ with pthreads, Rust with
+`std::thread`, CPython with `threading`. The threads of a process take turns in one memory, in an order that belongs to the
+result, as processes do ([FASTER_PROGRAMS.md](FASTER_PROGRAMS.md), E). A run with threads is repeated, checkpointed, forked and
+proven like any other.
+
+## What they are for, and what not
+
+Threads let a program wait in several places at once and let code run that is written with them. They do not make it compute
+faster: one runs at a time. Threads that share a memory on several cores see each other's writes in an order that no
+rule fixes, so two devices could end with two results and neither could be checked. Work goes to several cores as processes, whose memories are
+their own.
+
+## What the program is
+
+The module is the standard one: it imports a shared memory and `wasi.thread-spawn`, exports `wasi_thread_start`, and uses atomic instructions.
+It is lowered before admission, as exceptions are, to a module that the rules know (`chronolog-wasm-threads-lowering/v1`). The engines and
+the proof guests see only that, so none of them learns a new instruction.
+
+| In the source | Lowered |
+|---|---|
+| imported shared memory | its own memory, not shared, with the declared maximum, exported |
+| `i32.atomic.load`, `store`, `rmw`, `cmpxchg` and the others | the plain load, operation and store. An address that is not aligned works, where the instruction would trap |
+| `atomic.fence` | nothing |
+| `memory.atomic.wait32`, `wait64` | `wasi_ext.futex_wait`, after comparing the value |
+| `memory.atomic.notify` | `wasi_ext.futex_wake` |
+| `wasi.thread-spawn` | `wasi_ext.thread_start` |
+| the start function (`__wasm_init_memory`) | the first thing `_start` calls |
+| `data.drop` | nothing: the segment stays. What the linker writes never asks for it again |
+
+That is right because no other thread runs between two instructions, only at the places named below; the lowered sequences
+contain none. The data of such a program lies in passive segments, and a program with those cannot stop today: the pausing form has to
+learn `memory.init`.
+
+## A thread
+
+| Of the thread | Of the process |
+|---|---|
+| the calls it is in (frames) | memory, table, loaded libraries |
+| every mutable global (`__stack_pointer`, `__tls_base`, the exception in flight) | descriptors, PID, working directory, `/tmp` |
+| what it waits for | fuel, signals and their dispositions |
+
+A thread is what the host keeps of a stopped program anyway (`StoppableCalls`: an entry or packed frames, and the globals). Switching is
+a stop, an exchange of the globals and a resume in the same instance. Memory is not copied.
+
+- **Start.** `thread_start(arg) -> tid` makes a thread whose globals are a copy of the caller's and whose entry is
+  `wasi_thread_start(tid, arg)`; that sets its stack and thread-local storage. The new one goes to the end of the queue and the caller goes on.
+  A negative number is the error: 4,096 threads and processes live in a job at a time.
+- **End.** A thread ends when its entry returns. `proc_exit` in any thread, and the return of `_start`, end the process.
+- **`fork`** copies the calling thread only, `proc_exec` ends the others, as POSIX has it.
+- **Signals** go to the process: a thread that waits takes one, the one that waits longest if there are several.
+
+## The order
+
+The scheduler's entries become threads; a process with one is what it is now.
+
+1. A thread runs until it waits (`futex_wait`, a read, `waitpid`, a sleep), yields, ends or has used a turn of 100,000,000 fuel.
+2. `futex_wake` puts those it wakes at the end of the queue, in the order in which they began to wait. It does not stop the caller.
+3. A wait with a time ends by the job's clock, as `poll` does.
+4. If nobody can go on it is a deadlock, as with processes.
+
+A turn's end is needed for programs that spin without waiting. The proof guest does not know it and refuses such a run, as for processes.
+
+## Where it goes
+
+- **Lowering:** `wasm-threads-lowering.ts`, and its twin in the proof compiler.
+- **One-shot and long-running jobs:** a process has a list of threads. A checkpoint has the globals and frames of each. A process with
+  several threads stays off the workers at first.
+- **Proof core:** wasmi keeps a suspended call for each thread over the same store and exchanges the globals.
+- **C library:** wasi-sdk's `wasm32-wasip1-threads` libc with libchronolog-posix built for it. What waits there waits in the host.
+- **Libraries loaded with `dlopen`** are built without atomics as now: right under this order. Their thread-local variables are then one for all threads.
+  *Open:* give each its own, which needs the loader to set them up for threads that are there already.
+- **CPython** is built with threads. The adapters for asyncio, `multiprocessing.Queue` and `run_in_executor` go.
+
+## Steps
+
+1. The lowering, with a corpus of C programs compared with what the engine's own atomics give for one thread.
+2. Threads in one-shot runs; then in long-running jobs with checkpoints.
+3. The proof core, with cases for start, join, mutex, condition variable, a deadlock and a fork.
+4. The libc and `cc -pthread` in Chronolog OS; Rust's `std::thread`.
+5. CPython: its own tests `test_threading`, `test_queue`, `test_concurrent_futures`, `test_multiprocessing_fork`.
