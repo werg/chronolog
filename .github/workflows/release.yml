@@ -2,13 +2,17 @@ name: Release and publish
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'canary/*']
   workflow_dispatch:
     inputs:
       publish:
         description: 'Build --release archives and publish unpublished package versions to npm (set false for dry-run)'
         type: boolean
         default: true
+      canary:
+        description: 'Publish prerelease snapshot packages (<ver>-g<shortsha>) under npm --tag canary'
+        type: boolean
+        default: false
 
 # Serialize pushes before their platform tests start so overlapping releases
 # cannot race to update the same npm dist-tag.
@@ -71,7 +75,7 @@ jobs:
   # CHRONOLOG_VERSION drift, lint, typecheck, or compiled std-program drift immediately.
   preflight:
     needs: release-plan
-    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.canary)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -94,7 +98,7 @@ jobs:
   # determinism while cutting wall-clock time from ~37 min to ~9–10 min.
   portable-tests:
     needs: [release-plan, preflight]
-    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.canary)
     strategy:
       fail-fast: false
       matrix:
@@ -124,7 +128,7 @@ jobs:
   # verifies standard peer-session & external DX consumers, and attests provenance.
   package-evidence:
     needs: [release-plan, preflight]
-    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.canary)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -244,7 +248,7 @@ jobs:
                 ;;
               404)
                 local flags=()
-                if [[ "$version" == *-* ]]; then flags+=(--tag next); fi
+                if [[ "$version" == *-g* || "$version" == *-canary.* ]]; then flags+=(--tag canary); elif [[ "$version" == *-* ]]; then flags+=(--tag next); fi
                 echo "Publishing ${name}@${version}"
                 if ! npm publish "$archive" --access public "${flags[@]}" --registry=https://registry.npmjs.org; then
                   echo "::error::Failed to publish ${name}@${version} via OIDC. If this package is brand-new on npm, run 'node tools/bootstrap-npm.mjs' once from a logged-in npm account and attach Trusted Publisher (werg/chronolog -> release.yml) on npmjs.com."
@@ -387,3 +391,62 @@ jobs:
         env:
           RELEASE_CHANNELS: ${{ vars.RELEASE_CHANNELS }}
         run: node tools/record-release.mjs evidence "$GITHUB_SHA"
+
+  publish-canary:
+    if: (startsWith(github.ref, 'refs/heads/canary/') || (github.event_name == 'workflow_dispatch' && inputs.canary)) && github.repository == 'werg/chronolog'
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm check:commit
+      - name: Pack clean commit-stamped canary archives (dirty=false)
+        run: |
+          set -euo pipefail
+          node tools/package-peer-session.mjs --output artifacts/peer-session
+          node tools/package-pack.mjs --output artifacts/pack
+          node tools/package-standalone.mjs --all --output artifacts/standalone
+      - name: Publish canary archives via GitHub OIDC (--tag canary)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          npm install --global npm@11.15.0 --ignore-scripts --registry=https://registry.npmjs.org
+          for pattern in \
+            'artifacts/peer-session/chronolog-peer-session-*.tgz' \
+            'artifacts/standalone/protocol/*.tgz' \
+            'artifacts/standalone/crypto/*.tgz' \
+            'artifacts/standalone/records/*.tgz' \
+            'artifacts/standalone/prolly/*.tgz' \
+            'artifacts/standalone/datalog/*.tgz' \
+            'artifacts/standalone/kernel/*.tgz' \
+            'artifacts/standalone/sqlite-cas/*.tgz' \
+            'artifacts/standalone/materializer/*.tgz' \
+            'artifacts/standalone/derivations/*.tgz' \
+            'artifacts/pack/chronolog-pack-*.tgz'; do
+            matches=($pattern)
+            test "${#matches[@]}" -eq 1
+            archive="${matches[0]}"
+            tar -xOzf "$archive" package/provenance.json | jq -e --arg sha "$GITHUB_SHA" '.source == $sha and .dirty == false' >/dev/null
+            name=$(tar -xOzf "$archive" package/package.json | jq -er .name)
+            version=$(tar -xOzf "$archive" package/package.json | jq -er .version)
+            url="https://registry.npmjs.org/${name//\//%2f}/${version}"
+            status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' "$url")
+            if [[ "$status" == 200 ]]; then
+              echo "Already published: ${name}@${version}"
+            else
+              npm publish "$archive" --access public --tag canary --registry=https://registry.npmjs.org
+              echo "Published ${name}@${version} (tag: canary)"
+            fi
+          done
