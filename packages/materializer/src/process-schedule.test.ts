@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, ProcessSchedule, type ProcessScheduleState } from './process-schedule.js'
 
-const run = (pid: number) => ({ kind: 'run', pid })
+const run = (pid: number, tid = pid) => ({ kind: 'run', pid, tid })
 const child = (s: ProcessSchedule, parent: number): number => {
   const pid = s.start(parent, { fork: true })
   if (typeof pid !== 'number') throw new Error(pid)
@@ -193,7 +193,7 @@ describe('the schedule of a job', () => {
     s.next()
     s.waitFor(1, [], { http: 'a' })
     expect(s.next()).toEqual({ kind: 'idle' })
-    expect(s.outside()).toEqual([{ pid: 1, outside: { http: 'a' } }, { pid: reader, outside: { stdin: true, until: 500 } }])
+    expect(s.outside()).toEqual([{ pid: 1, tid: 1, outside: { http: 'a' } }, { pid: reader, tid: reader, outside: { stdin: true, until: 500 } }])
     expect(ProcessSchedule.restore(s.snapshot()).outside()).toEqual(s.outside())
     s.wake(1)
     expect(s.next()).toEqual(run(1))
@@ -238,11 +238,93 @@ describe('the schedule of a job', () => {
     s.next()
     const one = child(s, 1)
     const again = ProcessSchedule.restore(cutAt(s, one, 7))
-    expect(again.next()).toEqual({ kind: 'run', pid: one })
+    expect(again.next()).toEqual(run(one))
     expect([again.taken(one), again.taken(one)]).toEqual([7, 0])
     again.pass(one)
-    expect(again.next()).toEqual({ kind: 'run', pid: 1 })
+    expect(again.next()).toEqual(run(1))
     expect(again.taken(1)).toBe(0)
+  })
+
+  it('gives the threads of a process turns with the other processes, and wakes those at a word in the order they came', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    const [a, b, c] = [s.startThread(1), s.startThread(1), s.startThread(1)] as [number, number, number]
+    // The one that started them goes on, and waits as the last
+    expect([a, b, c, s.running, s.thread]).toEqual([2, 3, 4, 1, 1])
+    s.pass(1)
+    for (const tid of [a, b, c]) { expect(s.next()).toEqual(run(1, tid)); s.waitAt(1, tid === b ? 200 : 100) }
+    expect(s.next()).toEqual(run(1))
+    expect(s.waits(1)).toBe(false)
+    s.waitAt(1, 100)
+    expect([s.waits(1), s.next()]).toEqual([true, { kind: 'deadlock' }])
+
+    const one = ProcessSchedule.restore({ ...s.snapshot() })
+    expect(one.snapshot()).toEqual(s.snapshot())
+    expect(one.snapshot()).toMatchObject({ waiting: [a, b, c, 1], processes: [{ pid: 1, wait: { kind: 'futex', at: 100 }, threads: [{ tid: a }, { tid: b }, { tid: c }] }] })
+    one.wake(b)
+    expect(one.next()).toEqual(run(1, b))
+    // Nobody told it, so it looks and waits again; then it wakes two of the three at the other word
+    expect(one.interrupted(1)).toBe(false)
+    expect([one.wakeAt(1, 100, 2), one.wakeAt(1, 300, 9)]).toEqual([2, 0])
+    one.endThread(1)
+    expect(one.next()).toEqual(run(1, a))
+    expect([one.interrupted(1), one.interrupted(1)]).toEqual([true, false])
+    expect(one.wakeAt(1, 100, 9)).toBe(1)
+    one.endThread(1)
+    expect(one.next()).toEqual(run(1, c))
+    one.endThread(1)
+    expect([one.next(), one.threadsOf(1)]).toEqual([run(1), [1]])
+    expect(() => one.endThread(1)).toThrow('PROCESS_SCHEDULE_LAST_THREAD')
+  })
+
+  it('starts a child from any thread, and tells of its end, of a signal and of a pipe the thread that waits for it', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    const reader = s.startThread(1) as number, parent = s.startThread(1) as number, pipe = s.pipe(1)
+    s.pass(1)
+    expect([s.next(), s.read(1, pipe, 8, true)]).toEqual([run(1, reader), null])
+    expect(s.next()).toEqual(run(1, parent))
+    const pid = s.start(1, { fork: true }) as number
+    // The copy has the one thread, whose ID is its PID; the thread that started it comes next
+    expect([s.running, s.thread, s.threadsOf(pid)]).toEqual([pid, pid, [pid]])
+    s.pass(pid)
+    expect(s.next()).toEqual(run(1, parent))
+    expect(s.reap(1, pid, true)).toBeNull()
+    expect(s.next()).toEqual(run(1))
+    s.waitAt(1, 64)
+    // The one that has waited for longest hears of a signal
+    s.interrupt(1)
+    expect(s.next()).toEqual(run(pid))
+    s.put(pipe, new Uint8Array(3))
+    s.end(pid, exit(5))
+    expect(s.next()).toEqual(run(1, reader))
+    expect(s.interrupted(1)).toBe(true)
+    expect(s.next()).toEqual(run(1, reader))
+    s.pass(1)
+    expect([s.next(), s.interrupted(1), s.reap(1, pid, true)]).toEqual([run(1, parent), false, exit(5)])
+    // Another program in this one's place: the thread is the first and only one
+    s.alone(1)
+    expect([s.thread, s.threadsOf(1), s.snapshot.length]).toEqual([1, [1], 0])
+    s.pass(1)
+    expect(s.snapshot().ready).toEqual([1])
+  })
+
+  it('counts threads with the processes, and ends a wait at a word by the time', () => {
+    const s = new ProcessSchedule({ memory: 100, processes: 3 })
+    s.next()
+    const tid = s.startThread(1) as number
+    child(s, 1)
+    expect([s.startThread(3), s.start(3, { ends: [] })]).toEqual(['EAGAIN', 'EAGAIN'])
+    s.end(3, exit(0))
+    expect(s.next()).toEqual(run(1))
+    s.waitAt(1, 8, { due: 500 })
+    expect(s.next()).toEqual(run(1, tid))
+    s.waitAt(1, 8, { due: 400 })
+    expect(s.next()).toEqual(run(1, tid))
+    expect([s.timer(1), s.interrupted(1)]).toEqual([{ due: 400, elapsed: true }, false])
+    s.awake(1)
+    s.endThread(1)
+    expect([s.next(), s.timer(1)?.elapsed]).toEqual([run(1), true])
   })
 
   it('refuses a state that no schedule can be in', () => {
@@ -254,7 +336,8 @@ describe('the schedule of a job', () => {
     for (const bad of [
       { ...state, ready: [] }, { ...state, ready: [1, 1] }, { ...state, ready: [1, 2] }, { ...state, processes: [] },
       { ...state, processes: [{ ...first!, end: exit(0) }] }, { ...state, pipes: [] }, { ...state, nextPipe: 1 },
-      { ...state, processes: [{ ...first!, ends: [] }] },
+      { ...state, processes: [{ ...first!, ends: [] }] }, { ...state, waiting: [1] },
+      { ...state, processes: [{ ...first!, threads: [{ tid: 1, wait: null }] }] }, { ...state, nextPid: 3, processes: [{ ...first!, threads: [{ tid: 2, wait: null }] }] },
     ]) expect(() => ProcessSchedule.restore(bad)).toThrow('PROCESS_SCHEDULE_STATE_INVALID')
   })
 })

@@ -59,6 +59,7 @@ import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, Pendi
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, leaveDirectories, namesDirectory, normalizePosixPath, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
+import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
 import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
 import { COPY_PAGE, copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
@@ -654,9 +655,9 @@ interface CompiledV3Module {
   readonly starts: boolean
 }
 
-/** Whether a program has a call to start a process, wait for one or let one go first. */
+/** Whether a program has a call to start a process or a thread, wait for one or let one go first. */
 const callsProcesses = (bytes: Uint8Array): boolean => importsFunction(bytes, (module, name) => module === 'wasi_ext'
-  ? ['fork', 'posix_spawn', 'pipe', 'waitpid', 'setsid'].includes(name) : module === 'wasi_snapshot_preview1' && name === 'sched_yield')
+  ? ['fork', 'posix_spawn', 'pipe', 'waitpid', 'setsid', 'thread_start'].includes(name) : module === 'wasi_snapshot_preview1' ? name === 'sched_yield' : module === 'wasi' && name === 'thread-spawn')
 
 /**
  * What a program is run for: `child`, one that another started, always stops where it waits; `root` does if it has the calls to
@@ -972,14 +973,17 @@ function sideBuild(prepared: Uint8Array, maxMemoryBytes: number): Uint8Array {
   return compileForkBuild(lowerWasmExceptions(prepared, 'side'), maxMemoryBytes, 'side')
 }
 
+/** A program without the instructions for exceptions and threads, which the rules do not know. */
+const lowerMain = (bytes: Uint8Array): Uint8Array => lowerWasmThreads(lowerWasmExceptions(bytes, 'static'))
+
 function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowering, exactTraps = false): Uint8Array {
   if (lowering === 'main') return compileForkBuild(lowerWasmExceptions(bytes, 'main'), maxMemoryBytes, 'main', exactTraps)
-  if (lowering === 'stopping') try { return compileForkBuild(lowerWasmExceptions(bytes, 'static'), maxMemoryBytes, undefined, exactTraps) } catch (error) {
+  if (lowering === 'stopping') try { return compileForkBuild(lowerMain(bytes), maxMemoryBytes, undefined, exactTraps) } catch (error) {
     // Refused by its bytes, so alike on every device: it runs whole, and its `fork` answers ENOSYS
     if (error instanceof WasmModuleRejectedError) return mainBuild(bytes, maxMemoryBytes, 'static')
     throw error
   }
-  return tightenWasmModule(lowerWasmExceptions(bytes, 'static'), {
+  return tightenWasmModule(lowerMain(bytes), {
     allowWasiImports: true,
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,
@@ -3453,6 +3457,13 @@ function buildProcessHost(
 /** Why a run of a program that cannot stop has no proof, which `call` found out. */
 const notProvable = (call: string): Error => new Error(`WASI_PROCESS_NOT_PROVABLE:${call} of a program that cannot stop`)
 
+/** The export that a thread is in, and what it is called with. */
+interface ThreadEntry { readonly name: '_start' | 'wasi_thread_start'; readonly args: readonly number[] }
+const FIRST_THREAD: ThreadEntry = { name: '_start', args: [] }
+
+/** A thread of a process while another one's globals are in the instance. */
+interface JobThread { readonly entry: ThreadEntry; readonly frames: Uint8Array | null; readonly globals: ProcessImage['globals'] }
+
 /** One process of a job (`runJob`). */
 interface JobProcess {
   readonly pid: number
@@ -3466,6 +3477,12 @@ interface JobProcess {
   live: { readonly exports: WebAssembly.Exports; readonly instances: StoppableInstances | null; readonly linker: DynamicLinker | null } | null
   /** The libraries it has loaded, which its copies have too. */
   readonly libraries: Map<string, OpenLibrary>
+  /** The thread whose globals its instance or its image has, which is the one that runs or did last; 0 when that has ended. */
+  tid: number
+  /** The other threads. */
+  readonly threads: Map<number, JobThread>
+  /** How the thread `tid` begins. */
+  entry: ThreadEntry
   /** Where it stopped. */
   frames: Uint8Array | null
   /** What its next instance starts from, if not from the program. */
@@ -3499,7 +3516,7 @@ const stackFull = (shared: SharedProcState): boolean =>
 
 /** The calls at which a process may have to let others go on. */
 const WAITING_CALLS: Readonly<Record<string, readonly string[]>> = {
-  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid'],
+  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait'],
 }
 
 /**
@@ -3517,7 +3534,7 @@ function* runJob(
   /** Those that have an instance. */
   const live = new Set<JobProcess>()
   /** Those whose calls the host runs others from inside of, outermost first. */
-  const stack: JobProcess[] = []
+  const stack: { readonly proc: JobProcess; readonly tid: number }[] = []
   let done: ProcessEnd | null = null
 
   /** The proof guest stops every program where it waits: a job where one goes on instead has another order there. */
@@ -3580,6 +3597,17 @@ function* runJob(
         return true
       },
     }
+    if (own.mod.stoppable !== undefined) Object.assign(turn.scheduler, {
+      startThread(arg: number): number {
+        // A constructor of a library has nobody else run before it is through
+        if (turn.inside > 0 || typeof proc.live?.exports.wasi_thread_start !== 'function') return -ERRNO_AGAIN
+        unprovable('thread_start')
+        const tid = schedule.startThread(pid)
+        if (typeof tid === 'string') return -ERRNO_AGAIN
+        proc.threads.set(tid, { entry: { name: 'wasi_thread_start', args: [tid, arg] }, frames: null, globals: readGlobals(own.mod.stoppable!.code, proc.live.exports) })
+        return tid
+      },
+    })
     if (posixProcesses) Object.assign(turn.scheduler, {
       catches: (signals: bigint) => { state.caught = signals },
       kill: (target: number, signal: number): number => {
@@ -3605,7 +3633,7 @@ function* runJob(
     })
     const host = buildProcessHost(shared, own, given, level, budget, state, turn)
     if (own.mod.stoppable === undefined || own.mod.dynamic) letOthersRun(host.imports, turn, () => { others(proc) })
-    const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, libraries: from?.libraries ?? new Map<string, OpenLibrary>(), frames: null, image: null, away: null, asked: null, callsAway: 0, staysFor: 0, staysNext: 4 }
+    const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, libraries: from?.libraries ?? new Map<string, OpenLibrary>(), frames: null, image: null, away: null, asked: null, callsAway: 0, staysFor: 0, staysNext: 4, tid: pid, threads: new Map(), entry: from?.entry ?? FIRST_THREAD }
     return proc
   }
 
@@ -3617,6 +3645,7 @@ function* runJob(
     for (const end of table.pipeEnds()) schedule.open(pid, end)
     proc.state.table.closeHandles()
     schedule.holds(pid, 0)
+    schedule.alone(pid)
     live.delete(proc)
     proc.away?.end()
     proc.live = proc.frames = proc.image = proc.away = proc.asked = null
@@ -3648,7 +3677,7 @@ function* runJob(
   /** An engine holds only so many memories: one process that has stopped gives its instance up, one that waits before one that is ready. */
   const makeRoom = (): void => {
     if (live.size < MAX_LIVE_INSTANCES) return
-    const stopped = [...live].filter(p => p.frames !== null && !stack.includes(p) && memoryBytes(p) > 0)
+    const stopped = [...live].filter(p => (p.frames !== null || p.tid === 0) && !stack.some(({ proc }) => proc === p) && memoryBytes(p) > 0)
     const proc = stopped.find(p => schedule.waits(p.pid)) ?? procs.get(schedule.ready.findLast(pid => stopped.some(p => p.pid === pid)) ?? -1)
     if (proc === undefined) return
     letGo(proc)
@@ -3667,6 +3696,18 @@ function* runJob(
     live.delete(proc)
     runtime.memory = runtime.calls = undefined
     return proc.image = image
+  }
+
+  /** Has the thread `tid` of `proc` run next: its globals take the place of those of the one that did. */
+  const threadRuns = (proc: JobProcess, tid: number): void => {
+    if (proc.tid === tid) return
+    const { program: { mod }, threads, live, image } = proc, { code } = mod.stoppable!, next = threads.get(tid)
+    if (next === undefined) throw new Error(`WASI_PROC_V3_THREAD:${tid}`)
+    if (proc.tid !== 0) threads.set(proc.tid, { entry: proc.entry, frames: proc.frames, globals: live !== null ? readGlobals(code, live.exports) : image!.globals })
+    threads.delete(tid)
+    if (live !== null) writeGlobals(code, live.exports, next.globals)
+    else proc.image = { ...image!, globals: next.globals }
+    Object.assign(proc, { tid, entry: next.entry, frames: next.frames })
   }
 
   /** The loader of `proc`'s new instance, with the libraries it had. */
@@ -3775,6 +3816,7 @@ function* runJob(
     if (workers === undefined || level > 0 || stack.length > 0 || mod.stoppable === undefined || frames === null || proc.live === null || shared.exactTraps || shared.wrapImports !== undefined) return
     // One that cannot stop runs the others from inside a call, where it cannot wait for a worker
     if ([...procs.values()].some(p => p.program.mod.stoppable === undefined)) return
+    if (proc.threads.size > 0 || proc.tid === 0) return
     if (proc.staysFor > 0) { proc.staysFor--; return }
     if (!workers.free()) {
       const heard = workers.heard()
@@ -3876,7 +3918,7 @@ function* runJob(
     const { exports, instances } = proc.live ?? (yield* instantiate(proc))
     measure(proc)
     if (!schedule.live(proc.pid)) throw new EndedProcessError()
-    const start = exports._start as (() => undefined) | undefined
+    const start = exports[proc.entry.name] as (() => undefined) | undefined
     if (typeof start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
     host.syncFuelToWasm()
     runtime.depthGlobal!.value = 0
@@ -3888,11 +3930,18 @@ function* runJob(
     if (within) runtime.sliceGlobal!.value = turn.over
     else host.beginTurn()
     turn.stop = null
-    const from = frames === null ? { entry: start, args: [] } : instances.frames.unpackFrames(frames, '_start')?.bytes
+    const from = frames === null ? { entry: start, args: proc.entry.args } : instances.frames.unpackFrames(frames, proc.entry.name)?.bytes
     if (from === undefined) throw new Error('WASI_PROC_V3_FRAMES')
     const ended = runtime.calls!.runNow(from)
     host.syncFuelFromWasm()
-    if (!('frames' in ended)) return 0
+    if (!('frames' in ended)) {
+      // The return of `_start` ends the process, as that of the last thread does
+      if (proc.entry.name === '_start' || proc.threads.size === 0) return 0
+      schedule.endThread(proc.pid)
+      Object.assign(proc, { tid: 0, frames: null })
+      measure(proc)
+      return null
+    }
     // Its calls are off the host's stack
     runtime.depthGlobal!.value = 0
     proc.frames = ended.frames
@@ -3951,8 +4000,9 @@ function* runJob(
     return { exitCode: 0, signal: SIGILL }
   }
 
-  /** One turn of `proc`. */
-  const turn = function* (proc: JobProcess): Generator<JobWait, void> {
+  /** One turn of the thread `tid` of `proc`. */
+  const turn = function* (proc: JobProcess, tid: number): Generator<JobWait, void> {
+    threadRuns(proc, tid)
     runFor(shared, proc.budget)
     shared.syncFuel = proc.host.syncFuelToWasm
     shared.charge = proc.host.chargeHost
@@ -3974,14 +4024,15 @@ function* runJob(
   /** Runs who is next until it is `until`'s turn or nobody is left. */
   const go = function* (until?: JobProcess): Generator<JobWait, void> {
     while (done === null && (until === undefined || schedule.live(until.pid))) {
-      const below = new Set(stack.filter(p => p !== until).map(p => p.pid))
+      // Of a process that is in such a call, no thread can go on but the one that made it
+      const below = new Set(stack.flatMap(({ proc, tid }) => schedule.threadsOf(proc.pid).filter(t => proc !== until || t !== tid)))
       if (stack.length > 0 && stackFull(shared)) for (const p of procs.values()) if (p !== until && p.program.mod.stoppable === undefined) below.add(p.pid)
       const next = schedule.next(below, shared.fuel.used)
       if (next.kind === 'deadlock' || next.kind === 'idle') throw new WasiDeadlockError()
       if (next.kind === 'done') { done = next; return }
       const proc = procs.get(next.pid)!
       if (proc === until) return
-      yield* turn(proc)
+      yield* turn(proc, next.tid)
       // Neither waits for an answer, so what it computes next it may compute while others have their turns
       if ((proc.turn.stop === 'over' || proc.turn.stop === 'yields') && proc.away === null && schedule.live(proc.pid)) yield* sendAway(proc)
     }
@@ -3993,7 +4044,7 @@ function* runJob(
     const { host } = proc, { syncFuel, charge } = shared
     host.syncFuelFromWasm()
     measure(proc)
-    stack.push(proc)
+    stack.push({ proc, tid: proc.tid })
     shared.stacked.push(host.frameUnits)
     try { finishNow(go(proc)) } finally {
       stack.pop()

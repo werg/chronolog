@@ -9,7 +9,8 @@
  * - `memory.atomic.wait` compares and then asks the host to wait, `notify` tells it to wake: `wasi_ext.futex_wait(address,
  *   nanoseconds)` and `futex_wake(address, count)`. `wasi.thread-spawn` is `wasi_ext.thread_start`.
  * - The start function, which puts the data in its place, is what `_start` and `_initialize` call first.
- * - A data segment that was dropped is still there. What the linker writes never asks for it again.
+ * - A data segment that was dropped is still there. What the linker writes never asks for it again. `memory.init` is a call of
+ *   a function that does nothing else, so that a program that stops never stops in one with a segment (`wasm-pausing.ts`).
  *
  * Exceptions are lowered before it.
  */
@@ -73,10 +74,13 @@ const WIDTHS = [
 /** What `rmw` does with the old value and the operand: `add`, `sub`, `and`, `or`, `xor`, of either type; then `xchg` and `cmpxchg`. */
 const OPERATIONS = [[0x6a, 0x7c], [0x6b, 0x7d], [0x71, 0x83], [0x72, 0x84], [0x73, 0x85]] as const
 const NOTIFY = 0, WAIT32 = 1, WAIT64 = 2, FENCE = 3, LOAD = 0x10, STORE = 0x17, RMW = 0x1e, XCHG = 5, CMPXCHG = 6, LAST = 0x4e
+/** From here on a number stands for `memory.init` of a segment. */
+const INIT = 0x100
 
-interface Helper { readonly params: readonly number[]; readonly result: number; readonly locals: readonly number[]; readonly code: readonly number[] }
+interface Helper { readonly params: readonly number[]; readonly result: number | null; readonly locals: readonly number[]; readonly code: readonly number[] }
 /** The function for an instruction. Its last parameter is the instruction's offset, which begins as part of the address. */
 function helperOf(sub: number, hostWait: number, hostWake: number): Helper {
+  if (sub >= INIT) return { params: [I32, I32, I32], result: null, locals: [], code: [0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 8, ...encodeU32(sub - INIT), 0] }
   const at = (offset: number) => [0x20, 0, 0x20, offset, 0x6a, 0x22, 0]
   if (sub === NOTIFY) return { params: [I32, I32, I32], result: I32, locals: [], code: [...at(2), 0x20, 1, 0x10, ...encodeU32(hostWake)] }
   if (sub === WAIT32 || sub === WAIT64) {
@@ -183,6 +187,11 @@ export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
           const align = r.u32(), offset = r.u32()
           if (sub >= LOAD && sub < RMW) replace(start, [sub < STORE ? WIDTHS[sub - LOAD]!.load : WIDTHS[sub - STORE]!.store, ...encodeU32(align), ...encodeU32(offset)])
           else replace(start, [0x41, ...encodeS64(BigInt(offset | 0)), 0x10, ...encodeU32(helper(sub))])
+        } else if (op === 0xfc && r.peek() === 8) {
+          r.byte()
+          const segment = r.u32()
+          r.byte()
+          replace(start, [0x10, ...encodeU32(helper(INIT + segment))])
         } else if (skipImmediates(r, op, PLAIN) === 9 && op === 0xfc) replace(start, [])
       }
       if (r.pos !== end) reject('function_body')
@@ -215,7 +224,7 @@ export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
 
   const waitType = types, wakeType = types + 1, entryType = types + 2, ownType = types + 3
   const typeSection = new Parts().push(encodeU32(ownType + own.length), rest(body(1), 'type_index'),
-    [0x60, 2, I32, I64, 1, I32], [0x60, 2, I32, I32, 1, I32], [0x60, 0, 0], ...own.map(h => [0x60, h.params.length, ...h.params, 1, h.result]))
+    [0x60, 2, I32, I64, 1, I32], [0x60, 2, I32, I32, 1, I32], [0x60, 0, 0], ...own.map(h => [0x60, h.params.length, ...h.params, ...(h.result === null ? [0] : [1, h.result])]))
   imports.push(nameOf(EXT), nameOf('futex_wait'), [0, ...encodeU32(waitType)], nameOf(EXT), nameOf('futex_wake'), [0, ...encodeU32(wakeType)])
   for (const h of own) code.sized(new Parts().push([h.locals.length, ...h.locals.flatMap(t => [1, t])], h.code, [0x0b]))
   for (const { calls } of entries) code.sized(new Parts().push([0, 0x10, ...encodeU32(start!), 0x10, ...encodeU32(calls), 0x0b]))

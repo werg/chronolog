@@ -261,6 +261,8 @@ interface Source {
   readonly elements: readonly { readonly offset: Uint8Array; readonly functions: readonly (number | null)[] }[]
   readonly bodies: readonly Uint8Array[]
   readonly data: Uint8Array | null
+  /** Whether it has segments that `memory.init` puts into memory. They stay as they are: a program with `data.drop` is refused. */
+  readonly passive: boolean
 }
 
 /**
@@ -272,10 +274,10 @@ type Wait = 'waits' | 'stops' | 'zero' | 'always'
 const WAITS: ReadonlyMap<string, Wait> = new Map([
   ['wasi_snapshot_preview1.fd_read', 'waits'], ['wasi_snapshot_preview1.fd_write', 'waits'], ['wasi_snapshot_preview1.poll_oneoff', 'waits'],
   ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'waits'], ['chronolog_proc.await_input', 'zero'],
-  ['wasi_ext.fork', 'stops'], ['wasi_ext.posix_spawn', 'stops'], ['wasi_ext.proc_exec', 'stops'],
+  ['wasi_ext.fork', 'stops'], ['wasi_ext.posix_spawn', 'stops'], ['wasi_ext.proc_exec', 'stops'], ['wasi_ext.futex_wait', 'stops'],
 ])
-/** Of a one-shot program (`forks`): the child it starts is there when the call returns. It comes home from a worker to load a library. */
-const FORKS: ReadonlyMap<string, Wait> = new Map([...WAITS, ['wasi_ext.posix_spawn', 'always'], ...Object.keys(DYNAMIC_LINK_FUNCTIONS).map((name): [string, Wait] => [`env.${name}`, 'stops'])])
+/** Of a one-shot program (`forks`): the child it starts is there when the call returns. It comes home from a worker to load a library or to start a thread. */
+const FORKS: ReadonlyMap<string, Wait> = new Map([...WAITS, ['wasi_ext.posix_spawn', 'always'], ['wasi_ext.thread_start', 'stops'], ...Object.keys(DYNAMIC_LINK_FUNCTIONS).map((name): [string, Wait] => [`env.${name}`, 'stops'])])
 const EINTR = 27
 const RAISE = 'raise'
 
@@ -360,7 +362,7 @@ function readSource(bytes: Uint8Array, maxPages: number, linking: PausingOptions
   const types: FunctionType[] = [], imports: Import[] = [], functions: number[] = []
   const globals: { type: NumericType; mutable: boolean; init: Uint8Array }[] = [], importedGlobals: { module: string; name: string }[] = [], exports: { name: string; kind: number; index: number }[] = []
   const elements: { offset: Uint8Array; functions: (number | null)[] }[] = [], bodies: Uint8Array[] = []
-  let memory: Source['memory'] | null = null, table: Source['table'] = null, data: Uint8Array | null = null
+  let memory: Source['memory'] | null = null, table: Source['table'] = null, data: Uint8Array | null = null, passive = false
   const limits = (s: WasmReader): { min: number; max: number | null } => { const flags = s.byte(), min = s.u32(); return { min, max: (flags & 1) !== 0 ? s.u32() : null } }
   /** A constant expression with its `end`. */
   const constant = (s: WasmReader, body: Uint8Array): Uint8Array => {
@@ -380,9 +382,9 @@ function readSource(bytes: Uint8Array, maxPages: number, linking: PausingOptions
       const count = s.u32()
       for (let i = 0; i < count; i++) {
         const flags = s.u32()
-        if (flags === 1) reject('passive_segment_state')
+        if (flags === 1) passive = true
         if (flags === 2) s.u32()
-        constant(s, body)
+        if (flags !== 1) constant(s, body)
         s.skip(s.u32())
       }
       data = body
@@ -443,7 +445,7 @@ function readSource(bytes: Uint8Array, maxPages: number, linking: PausingOptions
     }
   }
   // One without a memory gets one that nothing of it can reach, so that every program has what a host saves and fills
-  return { linking, forks, types, imports, functions, importedGlobals, memory: memory ?? { min: 1, max: 1 }, table, globals, exports, elements, bodies, data }
+  return { linking, forks, types, imports, functions, importedGlobals, memory: memory ?? { min: 1, max: 1 }, table, globals, exports, elements, bodies, data, passive }
 }
 
 /** The types of one module: the source's keep their numbers. */
@@ -736,7 +738,7 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
     if (loops.includes(true)) readMark()
     w.end()
   }
-  /** The same for `memory.copy` and `memory.fill`, whose size is in a local and the other two on the stack. */
+  /** The same for `memory.copy`, `memory.fill` and `memory.init`, whose size is in a local and the other two on the stack. */
   const checkRange = (i: number, size: number): void => {
     const { how } = walk.pages!
     if (how[i] === PAGE_KNOWN) return
@@ -1074,7 +1076,9 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
       const delta = scratchI32(), result = scratchGrow()
       w.tee(delta).op(0x40, 0x00).tee(result).i32(-1).op(0x46, 0x04, 0x40)
       w.op(0x3f, 0x00, 0xad).get(delta).op(0xad, 0x7c).i64(names.maxPages).op(0x58, 0x04, 0x40).i32(1).setGlobal(names.grow).op(0x00, 0x0b, 0x0b).get(result)
-    } else if (op === 0xfc && (subs[i] === 10 || subs[i] === 11)) {
+    } else if (op === 0xfc && (subs[i] === 8 || subs[i] === 10 || subs[i] === 11)) {
+      // The segments are in the program's own module: no function that goes on in another may ask for them
+      if (subs[i] === 8 && pausable) reject('passive_segment_state')
       const size = scratchI32()
       w.set(size).get(fuel).get(size).op(0xad).i64(6).op(0x88, 0x7d).set(fuel)
       ahead = true
@@ -1260,12 +1264,28 @@ function evalI32ConstExpr(expr: Uint8Array, source: Source): number {
   return reject('data_offset')
 }
 
+/** The data section for a module whose memory the host fills (`applyData`): the segments that `memory.init` asks for, and nothing in the place of the others. */
+function passiveData({ data, passive }: Source): Uint8Array | null {
+  if (data === null || !passive) return null
+  const s = new WasmReader(data), count = s.u32(), out = new ByteWriter(data.length).u32(count)
+  for (let i = 0; i < count; i++) {
+    const flags = s.u32()
+    if (flags === 2) s.u32()
+    if (flags !== 1) for (let op = s.byte(); op !== 0x0b; op = s.byte()) skipImmediates(s, op, { native: false })
+    const length = s.u32(), from = s.pos
+    s.skip(length)
+    if (flags === 1) out.u32(1).u32(length).bytes(data.subarray(from, s.pos)); else out.u32(1).u32(0)
+  }
+  return out.view()
+}
+
 function applySourceData(source: Source, memory: Uint8Array): void {
   if (source.data === null) return
   const s = new WasmReader(source.data)
   const count = s.u32()
   for (let i = 0; i < count; i++) {
     const flags = s.u32()
+    if (flags === 1) { s.skip(s.u32()); continue }
     if (flags === 2) s.u32()
     const from = s.pos
     for (;;) {
@@ -1520,8 +1540,10 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
       }),
       ...(exportedFunctions.length === 0 ? [] : [(w: ByteWriter) => { w.u32(2).u32(exportedTable).i32(0).end().op(0).u32(exportedFunctions.length); for (const f of exportedFunctions) w.u32(f) }]),
     ]))
+    const data = shareMem ? passiveData(source) : source.data
+    if (data !== null && source.passive) section(out, 12, new ByteWriter().u32(new WasmReader(data).u32()))
     section(out, 10, vector(code.map(c => (w: ByteWriter) => { w.u32(c.length).bytes(c.view()) })))
-    if (!shareMem && source.data !== null) section(out, 11, new ByteWriter(source.data.length).bytes(source.data))
+    if (data !== null) section(out, 11, new ByteWriter(data.length).bytes(data))
     const program = withTypes(types, out)
     assertWasmCompilable(program)
     return program

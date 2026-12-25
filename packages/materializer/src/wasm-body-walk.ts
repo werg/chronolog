@@ -658,7 +658,7 @@ export function walkBody(
     }
     const sub = constant !== null || access ? -1 : skipImmediates(r, op, POLICY)
     if (sub >= 0) subs[i] = sub
-    if (sub === 8 || sub === 9) reject('passive_segment_state')
+    if (sub === 9) reject('passive_segment_state')
     if (isDead) continue
     if (op >= 0x45 && op <= 0xc4) {
       const [n, , result] = SIGNATURES[op]!
@@ -865,7 +865,7 @@ class KnownPages implements PageChecks {
     this.offset[i] = offset | 0
     return !held && under > 0
   }
-  /** `memory.copy` or `memory.fill`: known when all of it is. */
+  /** `memory.copy`, `memory.fill` or `memory.init`: known when all of it is. */
   range(i: number, copy: boolean): void {
     const n = this.#value.length, size = this.#value[n - 1] === 0 ? this.#plus[n - 1]! : -1
     this.how[i] = PAGE_RANGE

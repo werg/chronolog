@@ -1,0 +1,166 @@
+// Programs with threads (docs/THREADS.md): written as their toolchains build them, with a shared memory and atomic instructions,
+// and run with their threads taking turns in an order that is part of the result.
+import binaryen from 'binaryen'
+import { describe, expect, it } from 'vitest'
+import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+
+/**
+ * `body` has the functions `$thread (param $id i32) (param $arg i32)` and `$main`. `$say` writes a number of two digits,
+ * `$start` starts a thread, `$wait` waits while the word at `at` is `is`, and `$done` and `$join` count threads at 48.
+ */
+function program(body: string): Uint8Array {
+  const module = binaryen.parseText(`(module
+    (import "env" "memory" (memory 4 8 shared))
+    (import "wasi" "thread-spawn" (func $start (param i32) (result i32)))
+    (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+    (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+    (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+    (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+    (global $own (mut i32) (i32.const 1))
+    (data $text "of the data")
+    (func $init (memory.init $text (i32.const 200) (i32.const 0) (i32.const 11)) (data.drop $text))
+    (start $init)
+    ;; Each thread has 64 bytes of its own for its calls
+    (func $at (result i32) (i32.add (i32.const 1024) (i32.mul (global.get $own) (i32.const 64))))
+    (func $io (param $writes i32) (param $fd i32) (param $from i32) (param $n i32) (result i32)
+      (i32.store (call $at) (local.get $from)) (i32.store offset=4 (call $at) (local.get $n))
+      (drop (if (result i32) (local.get $writes)
+        (then (call $write (local.get $fd) (call $at) (i32.const 1) (i32.add (call $at) (i32.const 8))))
+        (else (call $read (local.get $fd) (call $at) (i32.const 1) (i32.add (call $at) (i32.const 8))))))
+      (i32.load offset=8 (call $at)))
+    (func $say (param $n i32)
+      (i32.store8 offset=16 (call $at) (i32.add (i32.const 48) (i32.div_u (local.get $n) (i32.const 10))))
+      (i32.store8 offset=17 (call $at) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+      (i32.store8 offset=18 (call $at) (i32.const 32))
+      (drop (call $io (i32.const 1) (i32.const 1) (i32.add (call $at) (i32.const 16)) (i32.const 3))))
+    (func $wait (param $at i32) (param $is i32)
+      (loop $on (if (i32.eq (i32.atomic.load (local.get $at)) (local.get $is)) (then
+        (drop (memory.atomic.wait32 (local.get $at) (local.get $is) (i64.const -1))) (br $on)))))
+    (func $done (drop (i32.atomic.rmw.add (i32.const 48) (i32.const 1))) (drop (memory.atomic.notify (i32.const 48) (i32.const -1))))
+    (func $join (param $threads i32) (local $n i32)
+      (loop $on (local.set $n (i32.atomic.load (i32.const 48)))
+        (if (i32.lt_u (local.get $n) (local.get $threads)) (then (call $wait (i32.const 48) (local.get $n)) (br $on)))))
+    (func $forks (result i32) (drop (call $fork (i32.const 0) (i32.const 52))) (i32.load (i32.const 52)))
+    ${body}
+    (func (export "wasi_thread_start") (param $id i32) (param $arg i32) (global.set $own (local.get $id)) (call $thread (local.get $id) (local.get $arg)))
+    (func (export "_start") (call $main)))`)
+  try {
+    module.setFeatures(binaryen.Features.All)
+    expect(module.validate()).toBe(1)
+    return module.emitBinary()
+  } finally { module.dispose() }
+}
+
+async function run(body: string, maxFuel = 2_000_000_000) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const { output } = await executeWasiProcV3({
+    cas, partition: 'public', context: {}, inputs: {},
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: 'posix-processes-v1', program: casRef(await cas.put(program(body), [], 'public')), maxMemoryBytes: 1 << 20, maxFuel },
+  })
+  return output as { readonly stdout?: string; readonly exitCode?: number; readonly rejected?: string }
+}
+
+describe('threads of a program', () => {
+  it('run after the one that starts them, each with its globals and frames, and wake in the order in which they wait', async () => {
+    expect(await run(`
+      (func $thread (param $id i32) (param $arg i32) (local $kept i32)
+        (local.set $kept (i32.mul (local.get $arg) (i32.const 10)))
+        (call $say (local.get $kept))
+        (call $wait (i32.const 40) (i32.const 0))
+        (call $say (i32.add (local.get $kept) (global.get $own)))
+        (call $done))
+      (func $main
+        (call $say (i32.load8_u (i32.const 200)))
+        (drop (call $start (i32.const 1))) (drop (call $start (i32.const 2))) (drop (call $start (i32.const 3)))
+        (call $say (i32.const 9))
+        (drop (call $yield))
+        (call $say (i32.const 8))
+        (i32.atomic.store (i32.const 40) (i32.const 1))
+        (call $say (memory.atomic.notify (i32.const 40) (i32.const 2)))
+        (drop (call $yield))
+        (call $say (i32.const 7))
+        (call $say (memory.atomic.notify (i32.const 40) (i32.const 9)))
+        (call $join (i32.const 3))
+        (call $say (global.get $own)))`)).toMatchObject({ stdout: ';1 09 10 20 30 08 02 12 23 07 01 34 01 ', exitCode: 0 })
+  })
+
+  it('let the others go on after a turn, when they only look at a word again and again', async () => {
+    expect(await run(`
+      (func $thread (param $id i32) (param $arg i32)
+        (loop $on (br_if $on (i32.eqz (i32.atomic.load (i32.const 40)))))
+        (call $say (i32.const 5)) (i32.atomic.store (i32.const 44) (i32.const 1)))
+      (func $main
+        (drop (call $start (i32.const 0))) (drop (call $yield))
+        (call $say (i32.const 4)) (i32.atomic.store (i32.const 40) (i32.const 1))
+        (loop $on (br_if $on (i32.eqz (i32.atomic.load (i32.const 44)))))
+        (call $say (i32.const 6)))`)).toMatchObject({ stdout: '04 05 06 ', exitCode: 0 })
+  })
+
+  it('wait until a time, and end with the process whoever of them ends it', async () => {
+    const waits = (then: string) => `
+      (func $thread (param $id i32) (param $arg i32)
+        ;; 2: the time was over. A millisecond, and a word that nobody changes
+        (call $say (memory.atomic.wait32 (i32.const 40) (i32.const 0) (i64.const 1000000)))
+        ${then})
+      (func $main (drop (call $start (i32.const 0))) (call $say (i32.const 1)) (call $wait (i32.const 44) (i32.const 0)) (call $say (i32.const 3)))`
+    expect(await run(waits('(call $exit (i32.const 7))'))).toMatchObject({ stdout: '01 02 ', exitCode: 7 })
+    expect(await run(waits('(i32.atomic.store (i32.const 44) (i32.const 1)) (drop (memory.atomic.notify (i32.const 44) (i32.const 1)))'))).toMatchObject({ stdout: '01 02 03 ', exitCode: 0 })
+    // Nobody is left who could wake it, and a trap in one is the program's
+    expect(await run(waits(''))).toEqual({ rejected: 'wasi:deadlock' })
+    expect(await run(waits('(unreachable)'))).toEqual({ rejected: 'wasi:trapped' })
+  })
+
+  it('fork the one that calls, whose return ends the copy, and any of them waits for a child', async () => {
+    expect(await run(`
+      (func $thread (param $id i32) (param $arg i32) (local $pid i32)
+        (local.set $pid (call $forks))
+        (if (i32.eqz (local.get $pid)) (then (global.set $own (i32.const 12)) (call $say (global.get $own)) (return)))
+        (call $say (call $waitpid (local.get $pid) (i32.const 56) (i32.const 0)))
+        (call $say (i32.load (i32.const 56)))
+        (call $say (global.get $own)) (call $done))
+      (func $main (drop (call $start (i32.const 0))) (call $join (i32.const 1)) (call $say (i32.const 1)))`)).toMatchObject({ stdout: '12 00 00 02 01 ', exitCode: 0 })
+  })
+
+  it('write to a pipe side by side, each until all of its own is in', async () => {
+    expect(await run(`
+      (func $thread (param $id i32) (param $arg i32)
+        ;; More than the pipe holds, so both stop within the call
+        (i32.store8 (i32.const 60) (i32.add (i32.eq (call $io (i32.const 1) (i32.load (i32.const 36)) (i32.const 65536) (local.get $arg)) (local.get $arg)) (i32.load8_u (i32.const 60))))
+        (call $done))
+      (func $main (local $n i32) (local $got i32)
+        (drop (call $pipe (i32.const 32)))
+        (drop (call $start (i32.const 70000))) (drop (call $start (i32.const 90000)))
+        (loop $on
+          (local.set $got (call $io (i32.const 0) (i32.load (i32.const 32)) (i32.const 4096) (i32.const 10000)))
+          (local.set $n (i32.add (local.get $n) (local.get $got)))
+          (br_if $on (i32.lt_u (local.get $n) (i32.const 160000))))
+        (call $join (i32.const 2))
+        (call $say (i32.load8_u (i32.const 60))) (call $say (i32.eq (local.get $n) (i32.const 160000))))`)).toMatchObject({ stdout: '02 01 ', exitCode: 0 })
+  })
+
+  it('go on in a new instance after the host had to give theirs up', async () => {
+    resetPerfCounters()
+    expect(await run(`
+      (func $thread (param $id i32) (param $arg i32) (call $say (global.get $own)) (call $wait (i32.const 40) (i32.const 0)) (call $say (i32.add (i32.const 10) (global.get $own))) (call $done))
+      (func $main (local $n i32) (local $i i32)
+        (drop (call $pipe (i32.const 32)))
+        (drop (call $start (i32.const 0))) (drop (call $start (i32.const 0))) (drop (call $yield))
+        (loop $on
+          (if (i32.eqz (call $forks)) (then (drop (call $io (i32.const 0) (i32.load (i32.const 32)) (i32.const 4096) (i32.const 1))) (call $exit (i32.const 0))))
+          (br_if $on (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 80))))
+        ;; The children wait while the threads run again
+        (i32.atomic.store (i32.const 40) (i32.const 1)) (drop (memory.atomic.notify (i32.const 40) (i32.const -1)))
+        (call $join (i32.const 2))
+        (loop $on
+          (drop (call $io (i32.const 1) (i32.load (i32.const 36)) (i32.const 4096) (i32.const 1)))
+          (drop (call $waitpid (i32.const -1) (i32.const 56) (i32.const 0)))
+          (br_if $on (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+        (call $say (global.get $own)))`)).toMatchObject({ stdout: '02 03 12 13 01 ', exitCode: 0 })
+    expect(perfCounters()['wasi-proc-v3.instance-given-up']).toBeGreaterThan(0)
+  })
+})

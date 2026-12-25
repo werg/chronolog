@@ -117,6 +117,8 @@ export interface StoredWasiExt {
   readonly nonblock?: number[]
   /** What the write to a pipe that waits has put in. */
   readonly sent?: number
+  /** The same of the threads but the first, by their IDs. */
+  readonly sentBy?: readonly (readonly [number, number])[]
 }
 
 // One local namespace for a synchronous process tree. Only numeric references cross a checkpoint.
@@ -171,8 +173,8 @@ export class ExtDescriptors<F extends FileDescription> {
   readonly handles = new Map<number, number>()
   /** Pipe and socket descriptors set non-blocking. */
   readonly nonblock = new Set<number>()
-  /** What the write to a pipe that waits has put in (`WasiExt.pipeTransfer`). */
-  sent = 0
+  /** What the write to a pipe that waits has put in (`WasiExt.pipeTransfer`), of each thread in one. */
+  readonly sent = new Map<number, number>()
   constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, readonly ppid = 0,
     /** The first number a new descriptor may have: 0 as POSIX has it, 4 in the other runs. */
     readonly first = 4) {}
@@ -298,6 +300,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly used?: () => number
   /** Whether a signal that the process takes itself is queued for it: no call of its then waits, but answers `AGAIN`. */
   readonly signalled?: () => boolean
+  /** Starts a thread that is entered with `arg`: its ID, or an errno below zero. Without it a program has the one it began with. */
+  readonly startThread?: (arg: number) => number
   /** Every description that a live process of the job has a descriptor of. */
   readonly open: () => Iterable<F>
 }
@@ -382,10 +386,11 @@ export class WasiExt<F extends FileDescription> {
   }
 
   snapshot(save: (file: F) => number): StoredWasiExt {
+    const { sent, pid } = this.table, sentBy = [...sent].filter(([tid]) => tid !== pid).sort(([a], [b]) => a - b)
     return { handles: [...this.table.handles],
       mappings: [...this.mappings.values()].map(({ shared, ...m }) => shared ? { ...m, shared: save(shared) } : m),
       ...(this.table.nonblock.size > 0 ? { nonblock: [...this.table.nonblock].sort((a, b) => a - b) } : {}),
-      ...(this.table.sent > 0 ? { sent: this.table.sent } : {}) }
+      ...(sent.has(pid) ? { sent: sent.get(pid)! } : {}), ...(sentBy.length > 0 ? { sentBy } : {}) }
   }
 
   /** The endpoints its handles are of are there already (`LocalNetwork.restore`). */
@@ -393,7 +398,8 @@ export class WasiExt<F extends FileDescription> {
     if (state.handles.length > MAX_FDS || state.mappings.length > MAX_MAPPINGS || state.handles.some(([, id]) => !this.endpoints.has(id))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     for (const [fd, id] of state.handles) this.table.handles.set(fd, id)
     for (const fd of state.nonblock ?? []) if (this.table.handles.has(fd)) this.table.nonblock.add(fd)
-    this.table.sent = state.sent ?? 0
+    if (state.sent !== undefined) this.table.sent.set(this.table.pid, state.sent)
+    for (const [tid, bytes] of state.sentBy ?? []) this.table.sent.set(tid, bytes)
     for (const { shared, ...m } of state.mappings) {
       // A narrowed fork cannot write through a mapping whose file grant was removed.
       const file = shared === undefined ? undefined : load(shared)
@@ -697,12 +703,17 @@ export class WasiExt<F extends FileDescription> {
       if (ends.length === 0) return null
       schedule.waitFor(pid, ends)
     } else {
-      const now = used!(), work = (limit * BigInt(PROCESS_WORK_PER_SECOND) + 999_999_999n) / 1_000_000_000n
-      const due = timer?.due ?? now + Number(work < BigInt(Number.MAX_SAFE_INTEGER) ? work : BigInt(Number.MAX_SAFE_INTEGER))
-      if (now >= due || !schedule.contended) return null
+      const due = timer?.due ?? this.dueIn(limit)
+      if (used!() >= due || !schedule.contended) return null
       schedule.sleep(pid, ends, due)
     }
     return stop('again')
+  }
+
+  /** The fuel a run has used once so many nanoseconds are over (`PROCESS_WORK_PER_SECOND`). */
+  private dueIn(limit: bigint): number {
+    const work = (limit * BigInt(PROCESS_WORK_PER_SECOND) + 999_999_999n) / 1_000_000_000n
+    return this.host.scheduler.used!() + Number(work < BigInt(Number.MAX_SAFE_INTEGER) ? work : BigInt(Number.MAX_SAFE_INTEGER))
   }
 
   private signalled(): boolean { return this.host.scheduler.signalled?.() === true }
@@ -715,13 +726,13 @@ export class WasiExt<F extends FileDescription> {
 
   /** `transfer` for a pipe of the schedule. One that has to wait stops here, and makes the call again. */
   private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean): number {
-    const { schedule, capacity, stop } = this.host.scheduler, { pid } = this.table
+    const { schedule, capacity, stop } = this.host.scheduler, { pid, sent } = this.table, thread = schedule.thread ?? pid
     let size = 0
     if (wait && schedule.interrupted(pid)) {
       // A write that had put something in answers with that; anything else only says that there is a signal
-      if (!write || this.table.sent === 0) return AGAIN
-      size = this.table.sent
-      this.table.sent = 0
+      size = write ? sent.get(thread) ?? 0 : 0
+      if (size === 0) return AGAIN
+      sent.delete(thread)
       this.host.charge(size + vectors.length * 8)
       this.put(out, size)
       return 0
@@ -730,20 +741,20 @@ export class WasiExt<F extends FileDescription> {
     const waits = wait && !this.signalled()
     if (write) {
       // A write that waits goes in as room comes, and answers with all of it, as on Linux
-      for (size = this.table.sent; ;) {
+      for (size = sent.get(thread) ?? 0; ;) {
         const room = schedule.mayWrite(pid, pipe, total - size, waits, capacity)
         if (room === 'EPIPE') { if (size === 0) return PIPE; else break }
         if (room < Math.min(total - size, 1)) {
           // One that a signal ends has written what has gone in
-          if (!waits) { if (size === 0) { this.table.sent = 0; return AGAIN } break }
-          this.table.sent = size
+          if (!waits) { if (size === 0) { sent.delete(thread); return AGAIN } break }
+          sent.set(thread, size)
           return stop('again')
         }
         schedule.put(pipe, gather(vectors, size, room))
         size += room
         if (!wait || size === total) break
       }
-      this.table.sent = 0
+      sent.delete(thread)
     } else {
       const bytes = schedule.read(pid, pipe, total, waits)
       if (bytes === null) return waits ? stop('again') : AGAIN
@@ -870,6 +881,32 @@ export class WasiExt<F extends FileDescription> {
       this.put(out, ended.signal !== null ? ended.signal & 0x7f : (ended.exitCode & 255) << 8)
       if (any) this.put((out >>> 0) + 4, child)
       return 0
+    },
+    thread_start: (arg: number) => {
+      this.host.charge()
+      return this.host.scheduler.startThread?.(arg) ?? -AGAIN
+    },
+    /**
+     * Waits at the word `at` of the memory until `futex_wake` (0) or for so many nanoseconds (2), without an end where that is
+     * negative. The program has compared the word, and no other thread has run since. Also 0 where a signal ended the wait.
+     */
+    futex_wait: (at: number, nanoseconds: bigint) => {
+      this.host.charge()
+      const { schedule, stop, used } = this.host.scheduler, { pid } = this.table, timer = schedule.timer(pid)
+      if (schedule.interrupted(pid) || this.signalled()) { schedule.awake(pid); return 0 }
+      if (nanoseconds < 0n) schedule.waitAt(pid, at)
+      else {
+        const due = timer?.due ?? this.dueIn(nanoseconds)
+        if (timer?.elapsed === true || used!() >= due || !schedule.contended) { schedule.awake(pid); return 2 }
+        schedule.waitAt(pid, at, { due })
+      }
+      return stop('again')
+    },
+    /** Wakes up to `count` threads that wait at `at`: how many there were. */
+    futex_wake: (at: number, count: number) => {
+      const woken = this.host.scheduler.schedule.wakeAt(this.table.pid, at, count >>> 0)
+      this.host.charge(0, woken)
+      return woken
     },
     mmap: (_addr: number, len: number, prot: number, flags: number, fd: number, offset: bigint, out: number) =>
       this.map(len, prot, flags, fd, offset, out),

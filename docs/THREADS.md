@@ -1,6 +1,7 @@
 # Threads
 
-Status: design, 2026-12-25. Nothing of it is built yet; the steps at the end say what is.
+Status, 2026-12-25: one-shot runs have it (`wasi-proc-v3-threads.test.ts`). Long-running jobs answer that no thread can be started, and
+a run with threads has no proof yet. The steps at the end say what comes next.
 
 A program that uses threads runs as its toolchain builds it for `wasm32-wasip1-threads`: C and C++ with pthreads, Rust with
 `std::thread`, CPython with `threading`. The threads of a process take turns in one memory, in an order that belongs to the
@@ -32,8 +33,8 @@ the proof guests see only that, so none of them learns a new instruction.
 | `data.drop` | nothing: the segment stays. What the linker writes never asks for it again |
 
 That is right because no other thread runs between two instructions, only at the places named below; the lowered sequences
-contain none. The data of such a program lies in passive segments, and a program with those cannot stop today: the pausing form has to
-learn `memory.init`.
+contain none. The data of such a program lies in passive segments, which are in the program's own module and not in those its functions go
+on in. So `memory.init` becomes a call of a function that does nothing else, and the pausing form refuses it anywhere it could stop.
 
 ## A thread
 
@@ -77,8 +78,8 @@ A turn's end is needed for programs that spin without waiting. The proof guest d
 
 ## Steps
 
-1. The lowering, with a corpus of C programs compared with what the engine's own atomics give for one thread.
-2. Threads in one-shot runs; then in long-running jobs with checkpoints.
+1. *Done.* The lowering, with a corpus of C programs compared with what the engine's own atomics give for one thread.
+2. Threads in one-shot runs (*done*); then in long-running jobs with checkpoints.
 3. The proof core, with cases for start, join, mutex, condition variable, a deadlock and a fork.
 4. The libc and `cc -pthread` in Chronolog OS; Rust's `std::thread`.
 5. CPython: its own tests `test_threading`, `test_queue`, `test_concurrent_futures`, `test_multiprocessing_fork`.

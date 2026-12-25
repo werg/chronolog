@@ -52,7 +52,7 @@ const WASM_BULK_BYTES_SHIFT = 6
 const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
 export const WASI_EXT_IMPORT_MODULE = 'wasi_ext'
-// Each call returns a single i32 errno. Only mmap's offset is i64.
+// Each call returns a single i32. Only the offset of `mmap` and the time of `futex_wait` are i64.
 const wasiExtParams = new Map<string, number>([
   ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['proc_exec', 6], ['waitpid', 3], ['mmap', 7],
   ['munmap', 2], ['mprotect', 3], ['msync', 3], ['sock_open', 3], ['sock_bind', 3],
@@ -60,6 +60,7 @@ const wasiExtParams = new Map<string, number>([
   ['fd_stat', 2], ['path_stat', 5],
   ['tty_get', 2], ['tty_set', 3], ['sig_next', 1], ['proc_ids', 1], ['fork', 2], ['setsid', 1],
   ['path_chmod', 4], ['fd_chmod', 2], ['proc_kill', 2], ['sig_catch', 2], ['fd_lock', 2],
+  ['thread_start', 1], ['futex_wait', 2], ['futex_wake', 2],
 ])
 export const PROC_IMPORT_MODULE = 'chronolog_proc'
 export const ALLOWED_PROC_IMPORTS = new Set([
@@ -890,7 +891,7 @@ function rewriteWasm(
         if (allowedExt) {
           const params = typeParams[type], results = typeResults[type]
           if (!params || !results || params.length !== wasiExtParams.get(field) ||
-              params.some((t, i) => t !== (field === 'mmap' && i === 5 ? 0x7e : 0x7f)) ||
+              params.some((t, i) => t !== (field === 'mmap' && i === 5 || field === 'futex_wait' && i === 1 ? 0x7e : 0x7f)) ||
               results.length !== 1 || results[0] !== 0x7f) {
             throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
           }
