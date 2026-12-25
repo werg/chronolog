@@ -53,9 +53,16 @@ export interface BarredDevice {
   readonly held: Readonly<Record<string, number | null>>
   readonly place: string | null
 }
+/** By these a source is set: by itself, or in a proposal, which any later voice may carry out. */
+const SETS: ReadonlySet<string> = new Set(['source', 'propose', 'voice', 'carry_out', 'outcome'])
+/** Whether judging an entry can take the code for sources (`AuthorityCheck`): it shows something of another log, or may set a source. */
+export const needsSources = ({ shown, says }: { readonly shown: readonly unknown[]; readonly says: readonly { readonly relation: string }[] }): boolean =>
+  shown.length > 0 || says.some(({ relation }) => SETS.has(relation))
 export interface SourceAssertion {
   readonly relation: 'source'
   readonly name: string
+  /** The domain whose programs get rows of it. Without one it is for people's rights and for releases. */
+  readonly domain?: string
   /** What `sourceValue` makes of a rule, without the name. Null: the log goes by this source no longer. */
   readonly rule: Readonly<Record<string, unknown>> | null
 }

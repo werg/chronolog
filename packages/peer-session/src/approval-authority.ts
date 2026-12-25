@@ -3,7 +3,6 @@ import type { SignerChange } from '@chronolog/authority'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeEntry, encodeKernelCbor, readEntry, type EntryStatement, type RootVote } from '@chronolog/kernel'
 import { casRef, computeBlobDagHash, computeCasHash, encodeTreeNode } from '@chronolog/records'
-import { readSourceRule } from '@chronolog/state-tree/shown'
 import { MAX_APPROVAL_SKEW_MS, type EntryAsked, type EntryReader, type ReadWrite as Write } from './approval-entry.js'
 import type { ShownChange } from './approval-view.js'
 import { NotShown, type ObjectReader } from './approval-window.js'
@@ -89,7 +88,7 @@ function approval({ approval: rule }: Said<'approval'>): Write {
 }
 
 /** What stands behind the name of another log. Bindings here can follow it, or the programs of one domain here (`reader`) get rows of it. */
-function source({ name, rule }: Pick<Said<'source'>, 'name' | 'rule'>, reader?: string): Write {
+function source({ name, rule, domain: reader }: Said<'source'>): Write {
   const here = [['Name here', name], ...(reader === undefined ? [] : [['For the programs of', reader] as const])] as const
   if (rule === null) return { title: `No longer go by ${name}?`, yes: 'Go by it no longer', facts: here }
   const { of, ...rest } = rule as { readonly of: readonly [Uint8Array, string] }
@@ -185,10 +184,7 @@ export const readAuthority: EntryReader = async asked => {
   const { log, domain, entry, object } = asked
   if (entry.vote !== null) return domain === `votes/${AUTHORITY_DOMAIN}` ? lockout(entry.vote, asked) : null
   if (entry.says.length !== 1 || entry.commands.length + entry.expects.length + entry.content.length > 0) return null
-  if (domain !== AUTHORITY_DOMAIN) {
-    const [{ relation, value }] = entry.says as [EntryStatement], said = relation === 'source' ? readSourceRule(value) : null, { name: _, ...rule } = (value ?? {}) as Readonly<Record<string, unknown>>
-    return said === null ? null : source({ name: said.name, rule: said.rule === null ? null : rule }, domain)
-  }
+  if (domain !== AUTHORITY_DOMAIN) return null
   const a = statementOf(entry.says[0]!)
   if (a?.relation === 'propose' || a?.relation === 'voice') {
     let of = a.relation === 'propose' ? a.assertions : null

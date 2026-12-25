@@ -83,7 +83,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { bringsSource, entryCopy, commandIdOf, prewarmSignatures, readShownRequest, sealingDigest, showRequest, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { entryCopy, commandIdOf, prewarmSignatures, readShownRequest, sealingDigest, showRequest, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -222,7 +222,7 @@ import { type GivenRoot, LISTED_AT_ONCE, MAX_ROOTS, VoteBook } from './vote-book
 import { laterSigners, type LogSigners, rootNamed, rootsList, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
 import { type RootAnswer, checkRoot } from '@chronolog/state-tree/signers'
 import { keysChanged } from './layered-map.js'
-import { logOf, seatOver, type AuthorityCheck } from './authority-sources.js'
+import { needsSources, logOf, seatOver, type AuthorityCheck } from './authority-sources.js'
 import type { ShowRow, ShowRowsAccess, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { EarlyAccess, RemovalStands } from './early-word.js'
 import type { BranchBase, PastReads } from './past-reads.js'
@@ -6534,6 +6534,7 @@ export class LogSession {
       isSealed: (capability, resource, position) =>
         this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position, placeMs),
       ...(this.#authorityView !== null ? {
+        source: (domain: string, name: string, position: number) => this.#authorityView!.source(domain, name, position, placeMs),
         grants: (position: number) => this.#authorityView!.grants(position, placeMs),
         declaredCapabilities: (position: number) => this.#authorityView!.declaredCapabilities(position, placeMs),
         guest: (entry: LogEntry, topic: string, position: number, timeMs: number) => {
@@ -6571,20 +6572,12 @@ export class LogSession {
     }))
   }
 
-  /** Write what goes with no command: a rule for a source (`sourceValue`), a root that somebody signed for one, or both. `approved`: who agrees to a rule. */
-  authorSource(domain: string, { rule, shown, authorTimeMs, approved }: { readonly rule?: unknown; readonly shown?: ShownWithKeys; readonly authorTimeMs?: number; readonly approved?: Approver }): Promise<AuthoredWrite> {
-    const says = rule === undefined ? [] : [{ relation: 'source', value: rule }]
+  /** Show a root that somebody signed for a source of `domain`, with no command beside it. */
+  authorSource(domain: string, { shown, authorTimeMs }: { readonly shown: ShownWithKeys; readonly authorTimeMs?: number }): Promise<AuthoredWrite> {
     return this.#whileOpen(() => this.#requested(async () => {
-      await this.#takeShown(shown, says)
+      await this.#takeShown(shown)
       const { commitAuthored } = await authoring()
-      if (approved !== undefined) {
-        const { draft, signer } = await (await import(/*! @chronolog-lazy */ './session-approvals.js')).askApprover(this.#authoringAccess, approved, domain, { says })
-        return commitAuthored(this.#authoringAccess, domain, { ...draft, at: this.nextAuthorTime(domain) }, { signer, attest: false })
-      }
-      return commitAuthored(this.#authoringAccess, domain, {
-        at: authorTimeMs ?? this.nextAuthorTime(domain), commands: [],
-        ...(says.length > 0 ? { says } : {}), ...(shown === undefined ? {} : { shown: shown.rows }),
-      }, { attest: false })
+      return commitAuthored(this.#authoringAccess, domain, { at: authorTimeMs ?? this.nextAuthorTime(domain), commands: [], shown: shown.rows }, { attest: false })
     }))
   }
 
@@ -7837,7 +7830,7 @@ export class LogSession {
 
   /** Judges what an entry brings of other logs (docs/SHOWN.md). Most pages have none, so its code comes with the first such entry (`#readyFor`). */
   #shownCheck: AuthorityCheck | null = null
-  readonly #sources: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: value => this.#checkSources().source(value), seated: (...given) => this.#checkSources().seated(...given) }
+  readonly #sources: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: (...said) => this.#checkSources().source(...said), seated: (...given) => this.#checkSources().seated(...given) }
   #checkSources(): ShownCheck {
     if (this.#shownCheck === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_NOT_LOADED' })
     return this.#shownCheck
@@ -7853,7 +7846,7 @@ export class LogSession {
   async #readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void> {
     await prepareAuthorityHooks({ entries, ...(registers === undefined ? {} : { registers }) })
     const decides = this.#shownCheck?.decides === undefined && (decidesMore(registers?.quorum ?? null) || entries.some(setsMore))
-    if (this.#shownCheck === null && (decides || entries.some(bringsSource))) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
+    if (this.#shownCheck === null && (decides || entries.some(needsSources))) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
     if (decides) this.#shownCheck = { ...this.#shownCheck!, decides: await import('./authority-decides.js') }
   }
 

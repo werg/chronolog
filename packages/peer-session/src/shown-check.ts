@@ -39,9 +39,18 @@ export function shownCheck(keyOf: KeyOf): AuthorityCheck {
     },
     seated: sits,
     rules: { readSources, settleSources },
-    source: value => { const said = readSourceRule(value); return said === null ? null : { name: said.name, record: said.rule === null ? null : firstRecord(said.rule) } },
+    source: (value, held) => {
+      const said = readSourceRule(value)
+      if (said === null) return null
+      const { name, rule } = said, kept = held as SourceRecord | null | undefined
+      return { name, record: rule === null ? null : kept != null && JSON.stringify(kept.rule, inOrder) === JSON.stringify(rule, inOrder) ? kept : firstRecord(rule) }
+    },
   }
 }
+
+/** The fields of an object in one order: a record that was stored comes back with them sorted. */
+const inOrder = (_: string, v: unknown): unknown =>
+  typeof v === 'object' && v !== null && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v
 
 function sits(record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array): boolean {
   try { return seated(record, device, cohort, until, slots) } catch (error) { if (error instanceof WitnessError) return false; throw error }

@@ -31,7 +31,7 @@ pub struct Root {
     pub step: Step,
     pub weight: u64,
 }
-/// Why a source counts for nothing until its rule is said anew.
+/// Why a source counts for nothing until a rule names the step to go on from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     Split(Id, Id),

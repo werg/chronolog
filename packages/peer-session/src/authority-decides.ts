@@ -39,7 +39,7 @@ export function closed(rules: DecidingRules, p: ProposalRegister, nowMs: number)
 /** The registers that say how the log is changed, and what its programs are. Where one of them is another than when a change passed, that is judged anew. */
 const RULES: ReadonlySet<string> = new Set([
   'bindings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'authorityRules', 'historyRetention', 'approval', 'seals', 'cuts', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
-  'sources', 'quorum', 'banned', 'invites', 'capabilities', 'defaultRole', 'admissionMode', 'approvalScope',
+  'sources', 'domainSources', 'quorum', 'banned', 'invites', 'capabilities', 'defaultRole', 'admissionMode', 'approvalScope',
 ])
 
 /** What stands in `before` where `after` is different, in one digest, with the rule by which it was decided. */

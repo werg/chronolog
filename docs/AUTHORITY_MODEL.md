@@ -103,7 +103,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `write` | domain, topic | authoring facts there | action `write` |
 | `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
 | `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
-| `bind` | page, domain, topic | `bind`, `release`, `unrelease` | action `bind` |
+| `bind` | page, domain, topic | `bind`, `release`, `unrelease`, and which other logs' rows a domain's programs get (`source` with a `domain`) | action `bind` |
 | `govern` | page | rule set, role definitions, the capability catalog, quorum, domain finality/privacy/registry declarations, admission widening, sources, guardians, retention, `route`, `target_policy`, `domain_guest_limits` | action `admin` (today held only by owner) |
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
 | `anchor` | domain | voting: finality, and the roots of checkpoints. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
@@ -474,7 +474,7 @@ goes through every row with an act of each kind.
 | `revoke_grant` | waits if | the role may change the rules, or the page names somebody no longer who may then change them as anybody signed in; otherwise it takes no say over the rules and gives none |
 | `group_member` | waits if | the group may change the rules; otherwise the group has no say over the rules |
 | `target_policy` | waits if | it cuts off a say over the rules, or lets it through; otherwise it cuts off no say over the rules |
-| `source` | waits if | whom the other log names in an audience may change the rules; otherwise the page gives no audience of that log a say |
+| `source` | waits if | the domain's programs get rows of it, or whom the other log names in an audience may change the rules; otherwise no program of the domain reads it, and the page gives no audience of that log a say |
 | `seated` | at once | carries out what the page gave the other log's audience, which waited if it had to |
 | `invite` | waits if | whoever takes it may change the rules, or could before as anybody signed in; otherwise it gives no say over the rules and takes none |
 | `approve_join` | waits if | the role it gives may change the rules, or the page names by it somebody who may change them as anybody signed in; otherwise it gives no say, and a device signs in a ledger by the ledger's own list |
@@ -908,6 +908,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `group`, `group_member` | `admit` (page) + D over the group |
 | `role`, `capability`, `target_policy`, `quorum`, `issuers`, `source`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
 | `approval` | `govern` (page), and in a log of one owner a device of theirs. Once it is set, an approval ([approvals](APPROVALS.md)) |
+| `source` with a `domain` | `bind` (that domain) |
 | admission tightening | `admit` (page) |
 | `seal` | `seal` (T) + D |
 | `bind`, `release`, `unrelease` | `bind` (topic/branch/page) |

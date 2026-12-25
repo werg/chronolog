@@ -26,7 +26,7 @@ import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogP
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest } from '@chronolog/kernel'
-import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
+import { SOURCE_TOPICS, decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -3931,22 +3931,18 @@ export class LogApplicationSession {
    * that goes by it takes an approval (docs/APPROVALS.md).
    */
   async setSource(name: string, source: LogSourceRule | null, { for: reader = AUTHORITY_DOMAIN, approved }: { readonly for?: string; readonly approved?: Approver } = {}): Promise<void> {
+    const ours = reader === AUTHORITY_DOMAIN
     let said: Readonly<Record<string, unknown>> | null = null
     if (source !== null) {
       const { logId, domain = AUTHORITY_DOMAIN, topics, outcomes = false, ...rule } = source, people = domain === AUTHORITY_DOMAIN
-      said = (await import('@chronolog/state-tree/shown')).sourceValue(name, {
+      const { goesOnFrom, sourceValue } = await import('@chronolog/state-tree/shown'), from = ours ? null : goesOnFrom(this.session.getEngine(reader).getTopicState(SOURCE_TOPICS + name), [logId, domain])
+      said = sourceValue(name, {
         of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : [...topics?.map(topic => ['topic', topic]) ?? [['topic']], ...outcomes ? [['history']] : []],
-        need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
+        need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from, ...rule,
       })
     }
-    if (reader !== AUTHORITY_DOMAIN) {
-      const { provisionalOutcome: is } = await this.session.authorSource(reader, { rule: said ?? { name }, ...(approved === undefined ? {} : { approved }) })
-      if (is?.status === 'rejected') throw Object.assign(new Error(is.reason), { code: is.reason })
-      this.#emitStatus()
-      return
-    }
     const { name: _, ...rule } = said ?? { name }
-    await this.#authority([{ relation: 'source', name, rule: said === null ? null : rule }], approved === undefined ? undefined : { approved })
+    await this.#authority([{ relation: 'source', name, ...(ours ? {} : { domain: reader }), rule: said === null ? null : rule }], approved === undefined ? undefined : { approved })
   }
 
   /** The bindings that follow a release line, and how it stands with each. */

@@ -362,6 +362,16 @@ describe('what waits in a domain with a waiting time', () => {
     }
   })
 
+  it('a log whose rows the programs of the domain get waits, and one for another domain does not', () => {
+    const log = new Log(), of = (domain: string): AuthorityAssertion => ({ relation: 'source', name: 'bank', domain, rule: { of: [hex, 'app'] } })
+    const changed = (a: AuthorityAssertion) => { const before = log.regs; log.act(owner, [a]); return changedRules(before, log.regs, LEDGER, owner.id) }
+    expect([changed(of(LEDGER)), changed(of('notes')), changed({ ...of(LEDGER), rule: null } as AuthorityAssertion)]).toEqual([['goesBy'], [], ['goesBy']])
+    expect(() => log.act(owner, [of('notes')])).toThrow('AUTHORITY_SOURCE')
+    expect(() => log.act(owner, [of('nowhere')])).toThrow('AUTHORITY_UNKNOWN_DOMAIN')
+    expect(() => log.act(owner, [of(AUTHORITY_DOMAIN)])).toThrow('AUTHORITY_UNKNOWN_DOMAIN')
+    expect(() => log.act(writer, [of(LEDGER)])).toThrow('AUTHORITY_UNAUTHORIZED')
+  })
+
   it('stands in the document, row for row', () => {
     const doc = readFileSync(new URL('../../../docs/AUTHORITY_MODEL.md', import.meta.url), 'utf8')
     const section = doc.slice(doc.indexOf('### 2.9 '), doc.indexOf('### 2.10 '))

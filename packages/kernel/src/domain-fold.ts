@@ -8,7 +8,7 @@ import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import type { FactLabel } from './codec.js'
 import { onceRefusal, requestMark, type EntryRequest } from './entry.js'
-import { bringsSource, type Given, type ShownRows } from './shown.js'
+import type { Given, ShownRows } from './shown.js'
 import { EntryHistory, partOutcome } from './entry-history.js'
 import { markName, OnceMarks, type OnceMark } from './once-marks.js'
 import { commandIdOf, writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
@@ -536,8 +536,8 @@ export interface ShownMay {
 export interface ShownCheck {
   /** One shown part against the record of its source, undefined where the domain has none. `ended`: by this very part the source stopped counting, and only that is kept. */
   readonly take: (shown: ShownRows, record: unknown, atMs: number, may?: ShownMay) => { readonly refused: string } | { readonly given: Given; readonly record: unknown; readonly takes: readonly OnceMark[]; readonly ended: boolean; readonly settled?: true }
-  /** What `["say/n", "source", value]` makes: a source with a new record. Null where it says none. */
-  readonly source: (value: unknown) => { readonly name: string; readonly record: unknown } | null
+  /** What the log's rule for a source makes: its record, which is `held` where that began by the same rule, and else a new one. Null where it says none. */
+  readonly source: (value: unknown, held?: unknown) => { readonly name: string; readonly record: unknown } | null
   /** Whether a seat's record, 64 bytes from another log's authority, has this device and this cohort until then, by the two slots shown. */
   readonly seated: (record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array) => boolean
 }
@@ -593,6 +593,8 @@ export interface AuthorityOracle {
   reservedTopic?(name: string, position: number): boolean
   can(principalHex: string, action: string, resource: string, position: number): boolean
   isSealed(capability: string, resource: string, position: number): boolean
+  /** The rule by which `domain` goes by another log under this name, as the log's authority says it. Null: it doesn't. Undefined where nothing of the authority is known yet. */
+  source?(domain: string, name: string, position: number): unknown
   fuelBudget(
     principalHex: string,
     topic: string,
@@ -1573,6 +1575,13 @@ export class DomainFoldEngine {
     return group
   }
 
+  /** The record by which `row` is shown this: `held`, what the domain has of that source, as long as the log's authority still has the rule it began by. Undefined: it goes by no such source. */
+  #sourceFor({ authority, authorityPosition }: FoldRow, { of }: ShownRows, held: unknown): unknown {
+    if (typeof of !== 'string') return undefined
+    const rule = authority.source?.(this.domain, of, authorityPosition)
+    return rule === undefined ? held : rule === null ? undefined : this.#shown!.source(rule, held)?.record
+  }
+
   /** Check `entry.shown` parts for a batch command before the batch program runs. */
   #checkBatchShown(row: FoldRow, note: (key: string) => void): BatchShownState | string {
     const given: Given[] = [], records = new Map<string, unknown>(), topics = new Set<string>(), bindings = new Map<string, string>()
@@ -1580,8 +1589,8 @@ export class DomainFoldEngine {
     for (const shown of row.entry.shown) {
       const topic = typeof shown.of === 'string' ? SOURCE_TOPICS + shown.of : null
       if (topic !== null) note(topic)
-      const before = topic === null ? undefined : records.has(topic) ? records.get(topic) : this.hasTopic(topic) ? this.#at.states.get(topic) : undefined
-      const taken = this.#shown!.take(shown, before, clockOf(row))
+      const held = topic === null ? undefined : records.has(topic) ? records.get(topic) : this.hasTopic(topic) ? this.#at.states.get(topic) : undefined
+      const taken = this.#shown!.take(shown, this.#sourceFor(row, shown, held), clockOf(row))
       if ('refused' in taken) return taken.refused
       if (taken.ended) return 'shown:ended'
       for (const taking of taken.takes) {
@@ -1591,7 +1600,7 @@ export class DomainFoldEngine {
         marks.add(name)
         addedMarks.push(name)
       }
-      if (topic !== null && taken.record !== before) {
+      if (topic !== null && taken.record !== held) {
         if (!this.hasTopic(topic)) { topics.add(topic); bindings.set(topic, SOURCE_PROGRAM.hash) }
         records.set(topic, taken.record)
       }
@@ -1602,7 +1611,7 @@ export class DomainFoldEngine {
 
   /** Why the domain refuses a batch program's command before it runs, or null. */
   #refusedBefore(row: FoldRow, batch: BatchPlan, note: (key: string) => void): string | null {
-    const { entry } = row, assumed = this.#refusedRequest(row, entry, note) ?? this.#refusedClock(entry, note) ?? this.#failedExpectation(entry.expects, note)
+    const { entry } = row, assumed = (entry.says.length > 0 ? 'ENTRY_SAYS' : null) ?? this.#refusedRequest(row, entry, note) ?? this.#refusedClock(entry, note) ?? this.#failedExpectation(entry.expects, note)
     if (assumed !== null) return assumed
     if (batch.refused !== undefined) return batch.refused
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
@@ -1892,11 +1901,6 @@ export class DomainFoldEngine {
     if (counted) for (const keys of [needs, claims]) keys.add(GUESTS)
     // Who goes by a root that a record holds waits for those that bring one, and for no other reader
     for (const { of, word } of entry.shown) if (typeof of === 'string') { if (word === null) needs.add(SOURCE_TOPICS + of); else own.push({ topic: SOURCE_TOPICS + of, command: BRINGS }) }
-    for (const { relation, value } of entry.says) {
-      const said = relation === 'source' ? this.#shown?.source(value) : undefined
-      if (said !== undefined && said !== null) own.push({ topic: SOURCE_TOPICS + said.name, command: BRINGS })
-    }
-    if (entry.says.length > 0) for (const k of [NAMES, PROGRAMS]) claims.add(k)
     for (const { topic, command } of own) if (command === BRINGS) claims.add(headKey(topic))
     return { alone, needs: [...needs], claims: [...claims], own }
   }
@@ -2068,36 +2072,28 @@ export class DomainFoldEngine {
           stagedState.set(topic, record)
         }
         const ownOutcome = (index: number, topic: string): void => { stagedOutcomes.push({ factId, index, topic, status: 'accepted', usage: ZERO_USAGE, totalFuel: 0 }) }
-        if (bringsSource(writing)) {
+        // Whom the domain goes by is for the authority to say, like its programs: there it takes whoever decides about those
+        if (writing.says.length > 0) { refuseShown(0, '', 'ENTRY_SAYS'); return }
+        if (writing.shown.length > 0) {
           if (this.#shown === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
-          for (const [i, { relation, value }] of writing.says.entries()) {
-            if (relation !== 'source') continue
-            const said = this.#shown.source(value), topic = SOURCE_TOPICS + (said?.name ?? '')
-            const refused = said === null ? 'SOURCE_RULE_INVALID' : !row.authority.can(authorHex, 'bind', topic, row.authorityPosition) ? `UNAUTHORIZED_SOURCE:${said.name}`
-              : row.authority.approved?.(writing, topic, row.authorityPosition, this.domain) === false ? `APPROVAL_REQUIRED:${topic}` : null
-            if (refused !== null) { refuseShown(i, topic, refused); return }
-            note(topic)
-            keepRecord(said!.name, said!.record)
-            if (writing.commands.length === 0) ownOutcome(i, topic)
-          }
           for (const [i, shown] of writing.shown.entries()) {
             const topic = typeof shown.of === 'string' ? SOURCE_TOPICS + shown.of : null
             if (topic !== null) note(topic)
-            const before = topic === null ? undefined : getStagedState(topic), taken = this.#shown.take(shown, before, clockOf(row))
+            const held = topic === null ? undefined : getStagedState(topic), taken = this.#shown.take(shown, this.#sourceFor(row, shown, held), clockOf(row))
             const refused = 'refused' in taken ? taken.refused : taken.ended && writing.commands.length > 0 ? 'shown:ended' : null
             // Without a command nothing else asks whether its author may write here
             const mayNot = writing.commands.length > 0 || topic === null || row.authority.can(authorHex, 'write', topic, row.authorityPosition) ? null : `UNAUTHORIZED_WRITE:${topic}`
-            if (refused !== null || mayNot !== null) { refuseShown(writing.says.length + i, topic ?? '', refused ?? mayNot!); return }
+            if (refused !== null || mayNot !== null) { refuseShown(i, topic ?? '', refused ?? mayNot!); return }
             if ('refused' in taken) return
             for (const taking of taken.takes) {
               const name = markName(taking)
               note(onceKey(name))
-              if (marks.has(name) || this.#at.once.get(name) !== null) { refuseShown(writing.says.length + i, topic ?? '', 'shown:taken'); return }
+              if (marks.has(name) || this.#at.once.get(name) !== null) { refuseShown(i, topic ?? '', 'shown:taken'); return }
               marks.add(name)
             }
-            if (topic !== null && taken.record !== before) keepRecord(shown.of as string, taken.record)
+            if (topic !== null && taken.record !== held) keepRecord(shown.of as string, taken.record)
             given.push(taken.given)
-            if (writing.commands.length === 0) ownOutcome(writing.says.length + i, topic ?? '')
+            if (writing.commands.length === 0) ownOutcome(i, topic ?? '')
           }
         }
 
