@@ -53,8 +53,9 @@ const run = async (program: Uint8Array, child?: Uint8Array, kind: Pick<WasiProcV
 
 describe('commands compiled for deep calls', () => {
   it('nest their calls as deep as their memory for frames holds, where the plain program ends at the counted depth', async () => {
-    expect(await run(nest(20_000))).toEqual({ rejected: 'wasi:stack_exhausted' })
-    expect(await run((await compileDeepCalls(nest(20_000), frames)).bytes)).toMatchObject({ exitCode: 20_000 % 101 })
+    expect(await run(nest(20_000))).toMatchObject({ exitCode: 20_000 % 101 })
+    expect(await run(nest(70_000))).toEqual({ rejected: 'wasi:stack_exhausted' })
+    expect(await run((await compileDeepCalls(nest(70_000), frames)).bytes)).toMatchObject({ exitCode: 70_000 % 101 })
     expect(await run((await compileDeepCalls(nest(2_000_000), frames)).bytes)).toEqual({ rejected: 'wasi:stack_exhausted' })
   })
 

@@ -2,7 +2,7 @@
  * The calls of a program made by `compilePausing` in one instance: run from an entry or from the
  * frames of a stop until it returns or stops again (docs/OWN_PAUSING.md).
  */
-import { compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm } from '@chronolog/canonical'
 import { F32, F64, V128 } from './wasm-body-walk.js'
 import { WASM_DEPTH_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
@@ -55,6 +55,8 @@ const { Exception } = WebAssembly as unknown as { readonly Exception: new (tag: 
 
 /** The depth that code gets which the host calls while the program is in a host call: of a stack that has as much left. */
 export const HOST_CALLED_DEPTH = PAUSE_STACK_DEPTH / 2
+/** What a device holds of one program's frames. The depth of its calls ends it long before, unless its functions keep hundreds of values for a call. */
+const MOST_FRAME_BYTES = 2 ** 30
 
 interface StoppableModule {
   readonly base: number
@@ -162,6 +164,7 @@ export class StoppableCalls {
   readonly #aside: PausingFrame[] = []
   /** Their depth. */
   #below = 0
+  #bytes = 0
   /** Set by the host when it tells the program to stop. */
   stopping = false
 
@@ -170,7 +173,10 @@ export class StoppableCalls {
     this.#stack = at.dynamic ? PAUSE_STACK_DEPTH - HOST_CALLED_DEPTH : PAUSE_STACK_DEPTH
   }
 
-  #setAside(frames: readonly PausingFrame[]): void { for (const frame of frames) { this.#aside.push(frame); this.#below += frame.weight } }
+  #setAside(frames: readonly PausingFrame[]): void {
+    for (const frame of frames) { this.#aside.push(frame); this.#below += frame.weight; this.#bytes += frame.bytes.length }
+    if (this.#bytes > MOST_FRAME_BYTES) throw new HostFaultError('wasi: no room for the frames of a program')
+  }
 
   #global(name: string): WebAssembly.Global { return this.#at.main.exports[name] as WebAssembly.Global }
 
@@ -186,7 +192,7 @@ export class StoppableCalls {
   *#goOn(): Generator<Step, CallResults, CallResults> {
     const { main: { exports, code }, frames } = this.#at, on: PausingFrame[] = [], end = this.#global(PAUSE_FRAMES_END)
     let height = 0
-    do { const frame = this.#aside.pop()!; on.push(frame); height += frame.weight } while (this.#aside.length > 0 && height + this.#aside.at(-1)!.weight <= this.#stack / 2)
+    do { const frame = this.#aside.pop()!; on.push(frame); height += frame.weight; this.#bytes -= frame.bytes.length } while (this.#aside.length > 0 && height + this.#aside.at(-1)!.weight <= this.#stack / 2)
     this.#below -= height
     const memory = new Uint8Array((exports[PAUSE_FRAMES] as WebAssembly.Memory).buffer)
     // The results of a call that has returned lie there already
@@ -240,7 +246,7 @@ export class StoppableCalls {
   *#steps(from: From): Generator<Step, Ended, CallResults> {
     const { main: { code }, frames } = this.#at
     // Those of an earlier stop are what the host was given
-    this.#aside.length = this.#below = 0
+    this.#aside.length = this.#below = this.#bytes = 0
     this.stopping = false
     this.#global(PAUSE_FRAMES_END).value = PAUSE_FRAMES_BASE
     this.#global(PAUSE_LIMIT).value = Math.min(this.#stack, code.maxDepth)

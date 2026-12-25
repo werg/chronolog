@@ -9,7 +9,7 @@
 import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { bytesToBase64, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
-import { encodeU32, instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT, WasmModuleRejectedError } from '../packages/materializer/src/wasm-instrumentation.js'
+import { encodeU32, instrumentWasmModule, PROCESS_MAX_CALL_DEPTH, WASM_FUEL_GLOBAL_EXPORT, WasmModuleRejectedError } from '../packages/materializer/src/wasm-instrumentation.js'
 import { F32, F64, I32, I64, V128 } from '../packages/materializer/src/wasm-body-walk.js'
 import { SIMD_OPS, WASM_RULES_VERSION } from '../packages/materializer/src/wasm-rules.js'
 
@@ -294,10 +294,10 @@ const rawCases: { readonly name: string; readonly wasm: Uint8Array; readonly max
   },
   {
     name: 'simd-v128-depth-weight-within-limit',
-    // 4 v128 locals => weight 2. _start (weight 1) + 511 calls of rec (weight 2) = 1 + 1022 = 1023 <= 1024.
+    // An i32 and 4,087 v128 weigh 1023, with _start 1024: the most that calls have on an engine's stack.
     wasm: wasiModule([
       {
-        params: [I32], results: [I32], locals: [[4, V128]],
+        params: [I32], results: [I32], locals: [[4087, V128]],
         body: [
           0x20, 0x00, 0x45, 0x04, I32, ...i32c(0), 0x05,
           0x20, 0x00, ...i32c(1), 0x6b, 0x10, 0x02, ...i32c(1), 0x6a, 0x0b,
@@ -305,16 +305,16 @@ const rawCases: { readonly name: string; readonly wasm: Uint8Array; readonly max
       },
       {
         export: '_start', params: [], results: [],
-        body: [...i32c(510), 0x10, 0x02, ...i32c(510), 0x6b, 0x10, 0x01], // proc_exit(0)
+        body: [...i32c(0), 0x10, 0x02, ...i32c(0), 0x6b, 0x10, 0x01], // proc_exit(0)
       },
     ]),
   },
   {
     name: 'simd-v128-depth-weight-stack-exhausted',
-    // _start (weight 1) + 512 calls of rec (weight 2) = 1025 > 1024 -> stack_exhausted!
+    // An i32 and 4,095 v128 weigh 1025: more than an engine's stack has room for, however few calls nest.
     wasm: wasiModule([
       {
-        params: [I32], results: [I32], locals: [[4, V128]],
+        params: [I32], results: [I32], locals: [[4095, V128]],
         body: [
           0x20, 0x00, 0x45, 0x04, I32, ...i32c(0), 0x05,
           0x20, 0x00, ...i32c(1), 0x6b, 0x10, 0x02, ...i32c(1), 0x6a, 0x0b,
@@ -322,7 +322,7 @@ const rawCases: { readonly name: string; readonly wasm: Uint8Array; readonly max
       },
       {
         export: '_start', params: [], results: [],
-        body: [...i32c(511), 0x10, 0x02, 0x1a],
+        body: [...i32c(0), 0x10, 0x02, 0x1a],
       },
     ]),
   },
@@ -405,7 +405,7 @@ const rawCases: { readonly name: string; readonly wasm: Uint8Array; readonly max
 function evaluateReference(wasm: Uint8Array, maxFuel: number): CorpusCase['expected'] {
   let metered: Uint8Array
   try {
-    metered = instrumentWasmModule(wasm, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MAX_MEM }).bytes
+    metered = instrumentWasmModule(wasm, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MAX_MEM, maxCallDepth: PROCESS_MAX_CALL_DEPTH }).bytes
   } catch (err) {
     if (err instanceof WasmModuleRejectedError) {
       return { outcome: 'module_rejected', exitCode: null, stdout: '', fuelUsed: 0, rejectReason: err.reason }
@@ -467,7 +467,7 @@ function evaluateReference(wasm: Uint8Array, maxFuel: number): CorpusCase['expec
     if (err instanceof WebAssembly.RuntimeError) {
       const left = Number(fuelGlobal.value as bigint)
       if (left <= 0) return { outcome: 'fuel_exhausted', exitCode: null, stdout: '', fuelUsed: maxFuel }
-      if ((depthGlobal.value as number) > 1024) return { outcome: 'stack_exhausted', exitCode: null, stdout: '', fuelUsed: maxFuel - left }
+      if ((depthGlobal.value as number) > PROCESS_MAX_CALL_DEPTH) return { outcome: 'stack_exhausted', exitCode: null, stdout: '', fuelUsed: maxFuel - left }
       return { outcome: 'trapped', exitCode: null, stdout: '', fuelUsed: maxFuel - left }
     }
     throw err

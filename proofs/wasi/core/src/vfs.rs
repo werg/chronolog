@@ -191,6 +191,11 @@ pub fn norm_path(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// `namesDirectory`: the path ends in `/` or `/.`, or is `.`.
+pub fn names_directory(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some("" | "."))
+}
+
 /// `parentOf`.
 pub fn parent_of(p: &str) -> String {
     if p == "/" {
@@ -596,13 +601,13 @@ impl Vfs {
     }
 
     /// A file the run put there, and its `base`.
-    pub fn read_overlay(&self, raw: &str) -> (Vec<u8>, bool) {
+    pub fn read_overlay(&self, raw: &str) -> (Rc<Vec<u8>>, bool) {
         let node = match split(raw) {
             Some((Ns::Tmp, sub)) => self.tmp_nodes.get(&sub),
             Some((Ns::Mnt, sub)) => self.mnt_overlay.get(&sub),
             _ => None,
         };
-        node.map(|n| ((*n.bytes).clone(), n.base)).unwrap_or_default()
+        node.map(|n| (n.bytes.clone(), n.base)).unwrap_or_default()
     }
 
     pub fn readdir(&mut self, raw: &str) -> Result<Option<Vec<DirItem>>, Stop> {
@@ -865,11 +870,11 @@ impl Vfs {
             // `readRange(0, st.size)`: zero-padded or cut to the stat size.
             Some(mut b) => {
                 b.resize(st.size.max(0) as usize, 0);
-                (b, true)
+                (Rc::new(b), true)
             }
             None => self.read_overlay(from_raw),
         };
-        let rc = self.write_file_shared(to_raw, Rc::new(bytes), base, st.mode)?;
+        let rc = self.write_file_shared(to_raw, bytes, base, st.mode)?;
         if rc != ERRNO_SUCCESS {
             return Ok(rc);
         }

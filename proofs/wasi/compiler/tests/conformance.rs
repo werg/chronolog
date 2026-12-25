@@ -253,8 +253,8 @@ fn compiler_matches_all_runtime_cases_json_journals() {
         }
     }
     eprintln!("cases.json parity: {matched}/{} exact matches (including all multi-process Turn & fork cases!)", cases.len());
-    assert_eq!(matched, cases.len(), "expected 100% cases.json matches, got {matched}/{}", cases.len());
     assert!(failures.is_empty(), "{} of {} cases differed:\n{}", failures.len(), cases.len(), failures.join("\n"));
+    assert_eq!(matched, cases.len());
 }
 
 #[test]

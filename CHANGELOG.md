@@ -10,6 +10,21 @@ Programs are compiled and charged differently, so this goes out as 0.5.0 and not
 
 ### Outer shell
 
+- **Paths that end in `/`, `..` out of what is not there and the empty path are refused as Linux refuses them**: `open('new/', 'w')` made a file, `stat('file/')` found it and `missing/..` existed. Wasm processes and their proofs; new guests are needed.
+- **A file without its owner's write bit is not written**: opening it for writing or truncating is `EACCES` (`chmod 444 f; echo y > f` succeeded), except where the run started with `UID=0`. Wasm processes and their proofs.
+- **File locks between the processes of a job**: `wasi_ext.fd_lock` takes, gives up and asks about whole-file locks, for a libc's `flock` and `fcntl` locks. Wasm processes and their proofs.
+- **`kill` works in long-running programs**: `wasi_ext.proc_kill` and `sig_catch`, `ENOSYS` there before, so `kill %1` in a terminal did nothing. Checkpoints keep the masks and queued signals.
+- **`waitpid` takes any child** (-1), and writes its status and PID: a libc's `wait()` sat on the oldest child while others had ended.
+- **A caught signal ends a wait**: the handler of a process that sat in a read, write, `waitpid` or `poll` of a one-shot run never ran, or the run deadlocked. The call answers `EAGAIN`, as in a long-running job.
+- **A real `exec`**: `wasi_ext.proc_exec` puts a program in the place of the one that calls, which keeps its PID, parent, children, descriptors, locks and queued signals. A libc that emulated it with a child left a husk that a signal killed while the program ran on. Wasm processes and their proofs.
+- **A time limit also runs out while another process computes** in a one-shot run, after the work of that much time (1,500,000,000 fuel a second): `sleep 1; kill $!` beside an endless program never got there. Runs that sleep beside busy processes use fuel differently.
+- **Whoever has one file open sees what the others write**: each `open` took a copy, so of two descriptors that append to one log, in one process or in two, the later one wiped out what the earlier had written, and a file written after its removal came back. Now a file that is removed or replaced stays with those who have it open, and a rename takes it along, as on Linux. A descriptor opened only to read doesn't write (`EBADF`) and says so. Wasm processes, their checkpoints and their proofs.
+- **A program may close descriptor 3 or put a file there.** A libc reaches every path by that number, so after `exec 3>log`, or `os.closerange(3, 256)` as daemons do, neither the program nor those it started found any file. Wasm processes and their proofs.
+- **`dl_param_counts` tells a program how many parameters its libraries' functions take**, so that an interpreter can call an extension's function that is declared with fewer than it is called with. Such a call is a trap in Wasm and works elsewhere (docs/WASI_DYNAMIC_LINKING.md).
+- **`link` answers `EPERM`** (it was `ENOTSUP` or `ENOSYS`): a drive cannot hold two names of one file, and programs that make hard links fall back on `EPERM`.
+- **`fsync` of a descriptor that is not open is `EBADF`**; it answered success.
+- **Processes of a `posix-processes-v1` run signal each other**: `wasi_ext.proc_kill` ends one that waits or computes (or the caller), and `sig_catch` names the signals a process takes itself. A libc has to call them; a first process that ends by a signal now says so (`signal`, exit code 128 + n) where the run was refused as out of fuel.
+- **Looking into `/proc` no longer ends a run** where the process table's topic holds nothing yet: a topic without state answers `null`.
 - **Fuel is counted by new rules, `chronolog-wasm-rules/v2`.** Code behind a `br_if` or an `if` is paid for when it is reached, unless it is short (docs/WASM_RULES.md §2). A loop that leaves early no longer pays
   for what it skips, and an engine checks less often. Counts of fuel differ from before, so limits and expected counts in tests may need new numbers. Proofs name the rules: receipts for `v1` are refused.
 - **Programs run faster.** The fuel stays in a register from function to function, and a loop whose rounds are known on entry pays for them at once: recursive calls take a quarter less time, a simple loop a third less.
@@ -18,6 +33,9 @@ Programs are compiled and charged differently, so this goes out as 0.5.0 and not
 - **`mmap` maps files of any size** that the program's memory has room for, up to 4,096 of them. It refused more than 16 MiB at a time and more than 128.
 - **In Node, large compressed bodies inflate on the thread pool**, several at a time, when a store sends or takes content.
 - **A run that starts many processes starts each one sooner.** A program is read and hashed once per run, not at each start, until something changes its file. Three starts take 8 ms instead of 11, and with a file of 8 MB 12 ms instead of 18.
+- **A process may nest its calls 64 times deeper**, up to 65,536 units of depth instead of 1,024 (docs/WASM_RULES.md §3). `json.loads('[' * 300 + ']' * 300)` in CPython ended with `wasi:stack_exhausted`. Proofs have the same limit.
+- **A program with a large function that uses SIMD can be stopped again.** The estimate of its compile cost knew no SIMD instructions, so the program had no form that pauses: `kill` and `timeout` never ended it while it computed.
+- **A program that crashes beside others leaves them the fuel it had.** What a crashed child had used was counted too low, or with loops paid at once far too high, and the run went on with that.
 - **Content that has come but isn't stored yet is not asked for again.** Two readers of one node share one request until the node lies in the store, not only until the answer is there.
 
 ### On-log modules

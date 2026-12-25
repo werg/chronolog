@@ -6,12 +6,13 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackage
 import {
   executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
+import { device } from './wasi-proc-v3-test-fixture.js'
 
 // Symbolic links and `/nix` in a one-shot run with `posix-processes-v1`.
 
 type Entry = { path: string; kind: 'file' | 'dir' | 'symlink'; target?: string; text?: string }
 /** One call of the program: what it prints is its errno, and for `cat` and `readlink` the text after it. */
-type Step = readonly ['mkdir' | 'rmdir' | 'unlink' | 'make' | 'create' | 'cat' | 'open' | 'readlink' | 'stat' | 'lstat' | 'spawn' | 'number' | 'close', string] | readonly ['symlink' | 'rename', string, string]
+type Step = readonly ['mkdir' | 'rmdir' | 'unlink' | 'make' | 'create' | 'cat' | 'open' | 'readlink' | 'stat' | 'lstat' | 'spawn' | 'number' | 'close' | 'sync' | 'datasync', string] | readonly ['link', string, string] | readonly ['symlink' | 'rename', string, string]
 
 /** A program that makes these calls in order. A file it makes holds "x". */
 function program(steps: readonly Step[]): Uint8Array {
@@ -35,6 +36,9 @@ function program(steps: readonly Step[]): Uint8Array {
       case 'create': return `(call $num ${open(path, 1, 5)})`
       case 'number': return `(drop ${open(path, 1, 1)}) (call $num (i32.load (i32.const 32)))`
       case 'close': return `(call $num (call $close (i32.const ${path})))`
+      case 'link': return `(call $num (call $link (i32.const 3) (i32.const 0) ${text(path)} (i32.const 3) ${text(to)}))`
+      case 'sync': return `(call $num (call $sync (i32.const ${path})))`
+      case 'datasync': return `(call $num (call $datasync (i32.const ${path})))`
       case 'spawn': return `(call $num (call $spawn ${text(path)} (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 36)))`
       case 'readlink': return `(call $num (call $readlink (i32.const 3) ${text(path)} (i32.const 1024) (i32.const 512) (i32.const 40)))
         (call $put (i32.const 1) (i32.const 1024) (i32.load (i32.const 40))) (call $put (i32.const 1) ${text(' ')})`
@@ -48,6 +52,9 @@ function program(steps: readonly Step[]): Uint8Array {
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_link" (func $link (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_sync" (func $sync (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_datasync" (func $datasync (param i32) (result i32)))
     (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
@@ -176,4 +183,48 @@ it('deletes first what is replaced by something of another kind, which the drive
   // Of the same kind it is written over, and what the run made itself leaves nothing to delete
   expect(await did(['unlink', 'mnt/f'], ['make', 'mnt/f'])).toEqual(['writeFile /f'])
   expect(await did(['mkdir', 'mnt/n'], ['rmdir', 'mnt/n'], ['make', 'mnt/n'])).toEqual(['writeFile /n'])
+})
+
+it('makes no file of a name written as a directory, and steps out only of a directory that is there', async () => {
+  for (const posix of [true, false]) {
+    expect((await run([
+      ['mkdir', 'tmp/d'], ['make', 'tmp/f'],
+      // EISDIR, and nothing is made; a parent that is missing or a file says so
+      ['make', 'tmp/new/'], ['open', 'tmp/new'], ['make', 'tmp/no/new/'], ['make', 'tmp/f/new/'], ['make', 'tmp/f/'],
+      // ENOTDIR, and the file stays
+      ['open', 'tmp/f/'], ['open', 'tmp/f/.'], ['unlink', 'tmp/f/'], ['rename', 'tmp/f', 'tmp/g/'], ['rename', 'tmp/f/', 'tmp/g'], ['open', 'tmp/f'],
+      ['open', 'tmp/f/..'], ['open', 'tmp/no/..'], ['open', 'tmp/no/../f'], ['open', 'tmp/d/../f'], ['open', ''],
+      ['unlink', 'tmp/d/'], ['mkdir', 'tmp/m/'], ['rename', 'tmp/m', 'tmp/e/'], ['open', 'tmp/e/'], ['rmdir', 'tmp/e/'],
+    ], { posix })).stdout).toBe('00 00 31 44 44 54 31 54 54 54 54 54 00 54 44 44 00 44 31 00 00 00 00 ')
+  }
+  // A link written as a directory is followed where the call looks, and not where it takes the name
+  expect((await run([
+    ['mkdir', 'tmp/d'], ['symlink', 'd', 'tmp/l'], ['open', 'tmp/l/'], ['unlink', 'tmp/l/'], ['symlink', 'x', 'tmp/s/'], ['symlink', 'x', 'tmp/d/'],
+  ])).stdout).toBe('00 00 00 54 44 20 ')
+})
+
+it('syncs what is open, and answers EBADF for what is not', async () => {
+  for (const posix of [true, false]) {
+    expect((await run([['make', 'tmp/f'], ['sync', '4'], ['datasync', '1'], ['close', '4'], ['sync', '4'], ['datasync', '4'], ['sync', '999']], { posix })).stdout)
+      .toBe('00 00 00 00 08 08 08 ')
+  }
+})
+
+it('answers for /proc where the process table is a topic nothing was written to', async () => {
+  const d = await device()
+  const look = async (path: string, procs: unknown) => {
+    const wasm = program([['open', path]])
+    const fn = await d.describeProgram(wasm, wasm, true)
+    return ((await d.table(fn)({}, { topics: { procs }, imports: {} } as never)).known.output as { stdout: string }).stdout
+  }
+  expect(await look('proc/self/exe', undefined)).toBe('44 ')
+  expect(await look('proc/7/cmdline', { procs: { '7': { command: 'x' } } })).toBe('00 ')
+})
+
+it('makes no second name of a file, and says so as a file system without hard links does', async () => {
+  for (const posix of [true, false]) {
+    // EPERM, and the name is not there: a program renames or copies instead
+    expect((await run([['make', 'tmp/f'], ['link', 'tmp/f', 'tmp/g'], ['open', 'tmp/g'], ['make', 'mnt/f'], ['link', 'mnt/f', 'mnt/g'], ['open', 'mnt/g']], { posix, entries: [{ path: '/', kind: 'dir' }] })).stdout)
+      .toBe('00 63 44 00 63 44 ')
+  }
 })

@@ -9,7 +9,7 @@
 //! - `s4` (`x20`): cached linear memory base pointer
 //! - `s5` (`x21`): cached linear memory byte length
 //! - `s6` (`x22`): PIC code buffer base address (for relative intra-module calls/jumps)
-//! - `s7` (`x23`): `WASM_MAX_CALL_DEPTH` constant (`1024`)
+//! - `s7` (`x23`): `WASM_MAX_CALL_DEPTH` constant
 //! - `s10` (`x26`): explicit call-frame stack pointer (`fp_stack`, 32 B/frame, separate from host `sp`)
 //! - `s11` (`x27`): explicit Wasm operand/local slot frame base (`sp_wasm`, 16 B/slot)
 //!
@@ -1311,10 +1311,10 @@ fn emit_function(
                     a.li64(T0, w);
                     a.add(S3, S3, T0);
                 }
-                // If `S3 > 1024`, trap StackExhausted.
+                // If `S3 > WASM_MAX_CALL_DEPTH`, trap StackExhausted.
                 a.li32(T0, chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH as i32);
                 let skip = a.words.len();
-                a.bge(T0, S3, 0); // if 1024 >= depth -> ok
+                a.bge(T0, S3, 0); // if limit >= depth -> ok
                 a.emit_trap(TrapKind::StackExhausted, trap_epilogue_off);
                 let after = a.pc_off();
                 a.words[skip] = enc_b(OP_BRANCH, 5, T0, S3, (after - (skip as u32 * 4)) as i32);

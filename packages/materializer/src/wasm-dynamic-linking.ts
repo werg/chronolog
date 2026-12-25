@@ -1,6 +1,6 @@
 /**
  * Dynamic linking for WASI processes (docs/WASI_DYNAMIC_LINKING.md). A dynamic main imports
- * `env.dlopen`, `env.dlsym`, `env.dlclose` and `env.dlerror`; the host loads side modules in LLVM's
+ * `env.dlopen`, `env.dlsym`, `env.dlclose`, `env.dlerror` and `env.dl_param_counts`; the host loads side modules in LLVM's
  * `dylink.0` ABI from the process's files and links them against the main's exports.
  *
  * Both hosts use the linker below. It keeps the loaded set as plain data (`DynamicLinkState`), so a
@@ -13,7 +13,7 @@ import { segmentsFit, type SegmentHost } from './wasm-segments.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
 export const DYNAMIC_LINK_FUNCTIONS: Readonly<Record<string, readonly [number, number]>> = {
-  dlopen: [2, 1], dlsym: [2, 1], dlclose: [1, 1], dlerror: [0, 1],
+  dlopen: [2, 1], dlsym: [2, 1], dlclose: [1, 1], dlerror: [0, 1], dl_param_counts: [3, 1],
 }
 /** wasi-libc's `dlfcn.h`. */
 export const RTLD_LAZY = 1
@@ -106,7 +106,7 @@ export function isModuleRefusal(error: unknown): boolean {
 
 /**
  * Whether a main program imports any of the host's dl calls (`dlopen`, `dlsym`, `dlclose`,
- * `dlerror`): such a program is linked dynamically. It may import any subset of them.
+ * `dlerror`, `dl_param_counts`): such a program is linked dynamically. It may import any subset of them.
  */
 export function isDynamicMain(bytes: Uint8Array): boolean {
   return importsFunction(bytes, (module, name) => module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name))
@@ -680,6 +680,7 @@ export class DynamicLinker {
       dlsym: (handle, name) => this.#dlsym(handle, name),
       dlclose: handle => this.#dlclose(handle),
       dlerror: () => this.#dlerror(),
+      dl_param_counts: (from, count, out) => this.#paramCounts(from >>> 0, count >>> 0, out >>> 0),
     }
   }
 
@@ -1088,7 +1089,32 @@ export class DynamicLinker {
     memory[this.state.errorBuffer + encoded.length] = 0
     return this.state.errorBuffer
   }
+
+  /**
+   * How many parameters the libraries' functions take: a byte for each of the `count` addresses after `from`, and 255 for
+   * one that is the main's own or nobody's. The answer is how many addresses there are after `from`; 0 where `out` has no room.
+   *
+   * C calls a function through a pointer of another type with an argument too many and gets away with it. Here the call traps, so
+   * who calls what others wrote (CPython an extension's methods) has to know.
+   */
+  #paramCounts(from: number, count: number, out: number): number {
+    const there = Math.max(0, this.#table.length - from), length = Math.min(count, there)
+    this.#host.charge(length)
+    if (out + length > this.#memory.buffer.byteLength) return 0
+    this.#host.touch?.(out, length)
+    // Those of a program that can be stopped take the depth and the fuel as well (`asCalled`)
+    const own = this.#host.stoppable === undefined ? 0 : 2
+    const counts = new Uint8Array(this.#memory.buffer, out, length)
+    for (let i = 0; i < length; i++) {
+      const at = from + i, fn = at < this.#mainTableEnd ? null : this.#table.get(at) as { readonly length: number } | null
+      counts[i] = fn === null ? NO_COUNT : Math.min(fn.length - own, NO_COUNT)
+    }
+    return there
+  }
 }
+
+/** What `dl_param_counts` says of an address without a library's function. */
+const NO_COUNT = 255
 
 function normalPath(path: string): string | null {
   const parts: string[] = []

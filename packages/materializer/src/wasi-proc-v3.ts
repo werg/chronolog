@@ -41,7 +41,7 @@ import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-u
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
 } from './wasi-held.js'
-import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
+import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, SIGNALS_NOT_ENDING, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
@@ -57,16 +57,16 @@ import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } fro
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, isProgramModule, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, leaveDirectories, namesDirectory, normalizePosixPath, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
 import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
 import { COPY_PAGE, copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
 import { AwayLostError, changedIn, comesHomeAt, madeAtHome, type AwayMessage, type AwayProcess, type ProcessWorkers } from './process-workers.js'
-import { compileForkBuild, openForkBuild } from './wasm-fork-build.js'
+import { compileForkBuild, exactForkBuild, openForkBuild } from './wasm-fork-build.js'
 import { exportsToLibraries, librariesOf, linkStoppable, restoreLibraries, type OpenLibrary } from './process-libraries.js'
-import { CALL_STOPS, openPausing, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
-import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals, StoppableProgram } from './wasm-stoppable-calls.js'
+import { CALL_STOPS, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
+import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals, type StoppableProgram } from './wasm-stoppable-calls.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -75,6 +75,7 @@ import {
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_GROW_REFUSED_GLOBAL_EXPORT,
+  PROCESS_MAX_CALL_DEPTH,
   WASM_MAX_CALL_DEPTH,
   WasmModuleRejectedError,
   WasmStackExhaustedError,
@@ -156,6 +157,8 @@ export interface WasiProcV3Reads {
 
 export interface WasiProcV3Output {
   readonly exitCode: number
+  /** The signal the first process ended itself or was ended by (`proc_kill`): `exitCode` is 128 more. */
+  readonly signal?: number
   readonly stdout: string
   readonly stderr: string
   /** A stream too large to fit the output inline: its bytes as a blob (`stdout`/`stderr` is then empty). */
@@ -224,6 +227,8 @@ const MAX_PURE_MEMO_BYTES = 16 * 1024 * 1024
 const MAX_COMPILED_CACHE = 256
 
 const ERRNO_SUCCESS = 0
+const ERRNO_SRCH = 71
+const ERRNO_PERM = 63
 const ERRNO_ACCES = 2
 const ERRNO_AGAIN = 6
 const ERRNO_BADF = 8
@@ -242,7 +247,6 @@ const ERRNO_NOSPC = 51
 const ERRNO_NOSYS = 52
 const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
-const ERRNO_NOTSUP = 58
 const ERRNO_ROFS = 69
 const ERRNO_XDEV = 75
 
@@ -633,7 +637,9 @@ interface CompiledV3Module {
   readonly stoppable?: StoppableProgram
   /** The program before the pass, of a form that stops. */
   readonly pausingSource?: Uint8Array
-  /** The same form with the fuel exact at every trap, for a run that is proved (`exactForm`). */
+  /** Of a form that stops: with the fuel exact at every trap. In the others the count is in a register, or paid ahead, and lost. */
+  readonly exactTraps?: true
+  /** This form with exact traps (`exactForm`). */
   exact?: CompiledV3Module
   /** The pages its data segments fill, once a fork of it asked (`copyImage`). */
   imagePages?: readonly number[]
@@ -966,9 +972,9 @@ function sideBuild(prepared: Uint8Array, maxMemoryBytes: number): Uint8Array {
   return compileForkBuild(lowerWasmExceptions(prepared, 'side'), maxMemoryBytes, 'side')
 }
 
-function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowering): Uint8Array {
-  if (lowering === 'main') return compileForkBuild(lowerWasmExceptions(bytes, 'main'), maxMemoryBytes, 'main')
-  if (lowering === 'stopping') try { return compileForkBuild(lowerWasmExceptions(bytes, 'static'), maxMemoryBytes) } catch (error) {
+function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowering, exactTraps = false): Uint8Array {
+  if (lowering === 'main') return compileForkBuild(lowerWasmExceptions(bytes, 'main'), maxMemoryBytes, 'main', exactTraps)
+  if (lowering === 'stopping') try { return compileForkBuild(lowerWasmExceptions(bytes, 'static'), maxMemoryBytes, undefined, exactTraps) } catch (error) {
     // Refused by its bytes, so alike on every device: it runs whole, and its `fork` answers ENOSYS
     if (error instanceof WasmModuleRejectedError) return mainBuild(bytes, maxMemoryBytes, 'static')
     throw error
@@ -993,6 +999,20 @@ async function loadSmallBlobs(cas: ContentAddressedStore, roots: readonly string
 /** The builds a program that another starts may have been kept as. */
 const CHILD_BUILDS = ['stopping', 'main'] as const, ANY_BUILDS = ['static', 'main', 'stopping'] as const
 
+/**
+ * The programs, by content and memory cap, whose calls nested deeper than the engine's stack holds, so that they run in the form
+ * that keeps its frames in memory; and the builds that crashed as another program's child, whose exact fuel the run goes on with.
+ * A run that finds one out begins again.
+ */
+const deepPrograms = new Set<string>(), crashedPrograms = new Set<string>()
+class OtherFormError extends Error {
+  constructor(readonly programs: Set<string>, readonly key: string) { super('WASI_PROC_V3_OTHER_FORM') }
+  remember(): void {
+    if (this.programs.size >= 4096) this.programs.delete(this.programs.values().next().value!)
+    this.programs.add(this.key)
+  }
+}
+
 /** A program where a run finds it: whether the run's partition holds it, and its bytes. */
 interface ProgramSource { readonly held: () => boolean; readonly read: () => Uint8Array }
 
@@ -1003,10 +1023,10 @@ const inHand = (bytes: Uint8Array): ProgramSource => ({ held: () => true, read: 
  * process nor `builds` holds it built: a kept build is the program whole. What this process compiled
  * for another store or partition is no way around this one's: the run must find the program, or a
  * build of it, where it reads. `own`: the run wrote the program itself, so no kept build is asked
- * for and none is kept.
+ * for and none is kept. Such programs are the ones that crash (what `configure` tries), so theirs has exact traps from the start.
  */
-function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes: number, use: ProgramUse, builds?: RunBuilds, own = false): CompiledV3Module {
-  const plainKey = `${source}:${maxMemoryBytes}`, stoppingKey = `${plainKey}:stopping`
+function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes: number, asked: ProgramUse, builds?: RunBuilds, own = false): CompiledV3Module {
+  const plainKey = `${source}:${maxMemoryBytes}`, stoppingKey = `${plainKey}:stopping`, use = deepPrograms.has(plainKey) ? 'child' : asked
   const fits = (mod: CompiledV3Module | undefined): mod is CompiledV3Module => mod !== undefined &&
     (mod.dynamic || mod.runsWhole === true || (use === 'plain' ? mod.stoppable === undefined : (use === 'child' || mod.coop) === (mod.stoppable !== undefined)))
   if (own || program.held()) for (const key of use === 'child' ? [stoppingKey, plainKey] : [plainKey, stoppingKey]) {
@@ -1033,7 +1053,7 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
   }
   const bytes = program.read()
   const lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || use === 'root' && callsProcesses(bytes) ? 'stopping' : 'static'
-  const build = mainBuild(bytes, maxMemoryBytes, lowering)
+  const build = mainBuild(bytes, maxMemoryBytes, lowering, own)
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
   const key = lowering === 'stopping' ? stoppingKey : plainKey, mod = openBuild(key, build, lowering)
@@ -1050,19 +1070,21 @@ function openBuild(key: string, build: Uint8Array, lowering: MainLowering): Comp
   const form = lowering === 'static' ? null : openForkBuild(build), source = form?.source ?? build, dynamic = lowering === 'main'
   if (dynamic && form === null) throw new HostFaultError('wasi: a program build cannot be read')
   return {
-    key, bytes: build, dynamic, starts: assertCallable(source, dynamic), segmentsFit: segmentsFit(source), coop: callsProcesses(source),
-    ...(form === null ? {} : { stoppable: form.program, pausingSource: form.source }), ...(lowering === 'stopping' && form === null ? { runsWhole: true } : {}),
+    key: form?.exactTraps === true ? `${key}:exact` : key, bytes: build, dynamic, starts: assertCallable(source, dynamic), segmentsFit: segmentsFit(source), coop: callsProcesses(source),
+    ...(form === null ? {} : { stoppable: form.program, pausingSource: form.source, ...(form.exactTraps ? { exactTraps: true } : {}) }), ...(lowering === 'stopping' && form === null ? { runsWhole: true } : {}),
   }
 }
 
 /** `mod`, a form that stops, with the fuel exact at every trap. It stops and goes on at the same places. */
 function exactForm(mod: CompiledV3Module): CompiledV3Module {
-  if (mod.exact !== undefined) return mod.exact
-  const code = openPausing(mod.pausingSource!, undefined, true), emitted = code.emit()
-  let step = emitted.next()
-  while (step.done !== true) step = emitted.next()
-  const { module: _module, compiling: _compiling, engineHash: _hash, ...same } = mod
-  return mod.exact = { ...same, key: `${mod.key}:exact`, bytes: step.value, stoppable: new StoppableProgram(code) }
+  if (mod.exactTraps === true) return mod
+  return mod.exact ??= openBuild(mod.key, exactForkBuild(mod.bytes), mod.dynamic ? 'main' : 'stopping')
+}
+/** `library`, for a program with exact traps. */
+function exactLibrary(library: OpenLibrary): OpenLibrary {
+  if (library.exact !== undefined) return library.exact
+  const build = exactForkBuild(library.build)
+  return library.exact = { key: `${library.key}:exact`, build, program: openForkBuild(build)!.program, module: compileWasmSync(build, 'wasi-proc-v3.side') }
 }
 
 /** The module a run runs the program at `source` as. One with a name that is no UTF-8 is refused as any malformed one. */
@@ -2067,12 +2089,20 @@ class WasiExitSignal extends Error {
   }
 }
 
+/** A process whose program another takes the place of (`proc_exec`): what that is, is in its `ProcessTurn`. */
+class WasiReplaced extends Error {}
+
+/** A process that ends itself with a signal (`proc_kill`). */
+class WasiSignalled extends Error {
+  constructor(readonly signal: number) { super(`WASI_SIGNAL:${signal}`) }
+}
+
 class WasiGuestTrap extends Error {}
 
 /** Whether `error` ends the run, or stops this device's attempt at it, whichever process it was thrown in. */
 const endsRun = (error: unknown): boolean => [
   PendingProcQueryError, MissingDependencyError, PendingWasmCompileError, FuelExhaustedError, TooManyQueriesError, WasmStackExhaustedError, WasmModuleRejectedError,
-  HostFaultError, WasiGuestTrap, WasiDeadlockError, AwayLostError,
+  HostFaultError, WasiGuestTrap, WasiDeadlockError, AwayLostError, OtherFormError,
 ].some(kind => error instanceof kind)
 
 class WasiDeadlockError extends Error {
@@ -2123,8 +2153,13 @@ interface OpenFd {
   offset: number
   /** What standard input gives, or the answer of `/dev/chronolog`. */
   data: Uint8Array
-  /** A file's content. A drive file keeps what it was when it was opened. */
+  /**
+   * A file's content: one for all descriptions open at a path. A drive file is as it was when the first of
+   * them opened it, with what this run writes.
+   */
   readonly content?: PagedFile
+  /** Its file was removed or replaced: what is written now shows in no path. */
+  detached?: true
   packageDir?: NonNullable<ReturnType<DemandVfs['readdir']>>
   /** `/dev/chronolog`: the request written so far (its answer is `data`). */
   request?: Uint8Array
@@ -2134,6 +2169,11 @@ interface OpenFd {
 
 function fdSize(entry: OpenFd): number {
   return entry.content?.byteLength ?? entry.data.byteLength
+}
+
+/** The descriptions open of the file at `path`, in every process of the run. */
+function* openAt(shared: SharedProcState, path: string): Generator<OpenFd, undefined> {
+  for (const job of shared.opened) for (const entry of job()) if (entry.path === path && !entry.detached && entry.kind === 'file') yield entry
 }
 
 /** Observes a run without changing it (process proofs record their witness this way). */
@@ -2274,6 +2314,8 @@ interface SharedProcState {
   readonly exactTraps: boolean
   /** What each job that runs holds (`runJob`), outermost first. */
   readonly jobs: ((visit: HeldVisitor, file: (entry: OpenFd) => void) => void)[]
+  /** What the processes of each job have open. */
+  readonly opened: (() => Iterable<OpenFd>)[]
   /** The units of call depth of each process whose frames stay on the host's stack while others run. */
   readonly stacked: (() => number)[]
   /** Whose budget is used now, the fuel there was when that began, and what of it the process has to leave. */
@@ -2282,6 +2324,8 @@ interface SharedProcState {
   readonly vfs: DemandVfs
   readonly fuel: FuelMeter
   readonly writesAllowed: ReadonlySet<string>
+  /** The run's first process was started with `UID=0`: it writes files whatever their mode. */
+  superuser: boolean
   readonly stagedWrites: Record<string, { command: string; arguments: JsonValue }[]>
   /** What each write staged takes, in the order they were staged (`posix-processes-v1`). */
   readonly stagedSizes: number[]
@@ -2391,6 +2435,9 @@ interface ProcessState {
   nextFd: number
   rngCounter: number
   lastOut: Uint8Array
+  /** The signals it takes itself (`sig_catch`), and those queued for its `sig_next`, the oldest first. */
+  caught: bigint
+  readonly pending: number[]
 }
 
 /** Where a process has to let others go on. */
@@ -2398,6 +2445,8 @@ interface ProcessTurn {
   readonly scheduler: ExtScheduler<OpenFd>
   /** Why it stops: it waits, and then makes the call `again`; it goes on `after` the call, or `yields` and does so after the others; its turn is `over`; or it forks. */
   stop: 'again' | 'after' | 'yields' | 'over' | 'fork' | null
+  /** The program that takes the process's place when this one has left (`proc_exec`). */
+  replacement?: { readonly program: ResolvedProgram; readonly launch: ProcessLaunch; readonly budget: FuelBudget; readonly table: ExtDescriptors<OpenFd> }
   /** Its turn is over once its counter holds no more than this. */
   over: bigint
   /** The `fork` it stopped at: where the PID goes, and once that has been made its answer. */
@@ -2467,25 +2516,38 @@ function buildProcessHost(
     return bytes.byteLength
   }
 
-  /** The path a call names, through the links on its way, the last name's own only with `follow`; or the errno. */
-  const resolveRel = (dirFd: number, relPtr: number, relLen: number, follow = true): string | number => {
-    const base = fds.get(dirFd)
-    if (base === undefined || (base.kind !== 'preopen' && base.kind !== 'dir')) return ERRNO_INVAL
+  /**
+   * The path a call names, through the links on its way, the last name's own only with `follow`; or
+   * the errno. A path written as a directory's (`new/`) names no file: `lookup` follows the link
+   * there and refuses one, `entry` refuses the name itself, and a function answers in their place.
+   */
+  const resolveRel = (dirFd: number, relPtr: number, relLen: number, follow = true,
+    slashed: 'lookup' | 'entry' | ((full: string) => string | number) = 'lookup'): string | number => {
+    const base = baseDirectory(fds, dirFd)
+    if (base === undefined) return ERRNO_INVAL
     const rel = readStr(relPtr, relLen)
-    return resolvePath(rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`), follow)
+    if (rel === '') return ERRNO_NOENT
+    const slash = namesDirectory(rel)
+    const full = resolvePath(rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`), follow || slash && slashed === 'lookup')
+    if (typeof full === 'number' || !slash) return full
+    if (typeof slashed === 'function') return slashed(full)
+    const st = shared.vfs.stat(full)
+    return st !== null && st.kind !== 'dir' ? ERRNO_NOTDIR : full
   }
   const resolvePath = (path: string, follow: boolean): string | number => {
-    const parts = posixProcesses ? path.split('/') : []
     // What is above a link is above where it leads
-    for (let up = parts.indexOf('..'); up > 0; up = parts.indexOf('..')) {
-      const above = resolvePath(parts.slice(0, up).join('/') || '/', true)
-      if (typeof above === 'number') return above
-      parts.splice(0, up + 1, ...parentOf(above).split('/').filter((part, i) => i === 0 || part !== ''))
-      path = parts.join('/')
-    }
-    const plain = normPath(path)
+    const left = leaveDirectories(path, before => {
+      const at = resolvePath(before, true)
+      if (typeof at === 'number') return at
+      const st = shared.vfs.stat(at)
+      return st === null ? ERRNO_NOENT : st.kind === 'dir' ? at : ERRNO_NOTDIR
+    })
+    if (typeof left === 'number') return left
+    const plain = normPath(left)
     return plain === null ? ERRNO_INVAL : shared.vfs.resolve(plain, follow)
   }
+  /** A name that is to be made: the errno of one written as a directory's. */
+  const notMade = (full: string, there: number): number => shared.vfs.stat(full) === null ? ERRNO_NOENT : there
 
   const writeFilestat = (bufPtr: number, st: NonNullable<ReturnType<DemandVfs['stat']>>) => {
     writeWasiFilestat(u8(), dv(), bufPtr, st)
@@ -2544,7 +2606,12 @@ function buildProcessHost(
     chargeHost(whole ? Math.max(bytes, size) : bytes + file.reads(size))
     if (!shared.vfs.room(file.allocates(size, offset, length))) return ERRNO_NOSPC
     change(file)
-    return entry.control ? ERRNO_SUCCESS : shared.vfs.writeFile(entry.path, file)
+    return entry.control || entry.detached ? ERRNO_SUCCESS : shared.vfs.writeFile(entry.path, file)
+  }
+  /** What has the file at `path` open keeps it, apart from the tree: it is removed or replaced. */
+  const detach = (path: string): void => {
+    for (const entry of openAt(shared, path)) entry.detached = true
+    table.net.locks.drop(path)
   }
   /** Resize a file: what it gains costs what writing it would, though it takes no room. */
   const resize = (entry: OpenFd, size: number): number =>
@@ -2603,6 +2670,7 @@ function buildProcessHost(
   const ext = new WasiExt(table, {
     memory: u8, dataView: dv, charge: chargeHost,
     scheduler: turn.scheduler, ...(posixProcesses ? { spawnLimits: POSIX_SPAWN_LIMITS } : {}),
+    nextSignal: () => procState.pending.shift() ?? 0,
     write(file, offset, bytes) {
       return changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
     },
@@ -2614,7 +2682,7 @@ function buildProcessHost(
     const entry = fds.get(fd)
     if (entry === undefined) return ERRNO_BADF
     if (entry.kind === 'file') {
-      const st = shared.vfs.stat(entry.path)
+      const st = entry.detached ? null : shared.vfs.stat(entry.path)
       if (extended) writePosixMode(dv(), outPtr, st ?? { kind: 'file', readOnly: !entry.writable })
       writeFilestat(outPtr, st ?? { kind: 'file', ino: 10, size: fdSize(entry), mode: 0o644, updatedAtMs: shared.timeMs, readOnly: !entry.writable })
       dv().setBigUint64((outPtr >>> 0) + 32, BigInt(fdSize(entry)), true)
@@ -2657,11 +2725,12 @@ function buildProcessHost(
       if (!posixProcesses) return ERRNO_NOSYS
       if ((mode >>> 0) > 0o777) return ERRNO_INVAL
       const entry = fds.get(fd)
-      return entry === undefined ? ERRNO_BADF : shared.vfs.chmod(entry.path, mode)
+      return entry === undefined ? ERRNO_BADF : entry.detached ? ERRNO_SUCCESS : shared.vfs.chmod(entry.path, mode)
     },
   }
   const flushControl = (entry: OpenFd | undefined): number => entry === undefined ? ERRNO_SUCCESS
     : flushChronologControlFd(entry, (control, bytes) => shared.vfs.sendControl(control, bytes))
+  const syncFd = (fd: number): number => !fds.has(fd) && !table.handles.has(fd) ? ERRNO_BADF : flushControl(fds.get(fd))
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
       chargeHost()
@@ -2724,19 +2793,16 @@ function buildProcessHost(
     },
     fd_prestat_get: (fd: number, outPtr: number) => {
       chargeHost()
-      const entry = fds.get(fd)
-      if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
+      if (!isRoot(fds, fd)) return ERRNO_BADF
       const view = dv()
       view.setUint8(outPtr >>> 0, 0) // PREOPENTYPE_DIR
-      view.setUint32((outPtr >>> 0) + 4, utf8(entry.path).byteLength, true)
+      view.setUint32((outPtr >>> 0) + 4, 1, true)
       return ERRNO_SUCCESS
     },
     fd_prestat_dir_name: (fd: number, pathPtr: number, pathLen: number) => {
       chargeHost()
-      const entry = fds.get(fd)
-      if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
-      const b = utf8(entry.path)
-      u8().set(b.subarray(0, pathLen >>> 0), pathPtr >>> 0)
+      if (!isRoot(fds, fd)) return ERRNO_BADF
+      u8().set(utf8('/').subarray(0, pathLen >>> 0), pathPtr >>> 0)
       return ERRNO_SUCCESS
     },
     fd_fdstat_get: (fd: number, outPtr: number) => {
@@ -2751,7 +2817,7 @@ function buildProcessHost(
         : entry.kind === 'preopen' || entry.kind === 'dir' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE
       view.setUint8(p, ft)
       view.setUint16(p + 2, entry.append ? 1 : 0, true)
-      const rights = 0x1fff_ffffn
+      const rights = descriptorRights(entry)
       view.setBigUint64(p + 8, rights, true)
       view.setBigUint64(p + 16, rights, true)
       return ERRNO_SUCCESS
@@ -2910,13 +2976,17 @@ function buildProcessHost(
       const closeRc = table.close(fd)
       return flushRc !== ERRNO_SUCCESS ? flushRc : closeRc
     },
-    fd_sync: (fd: number) => flushControl(fds.get(fd)),
-    fd_datasync: (fd: number) => flushControl(fds.get(fd)),
+    fd_sync: (fd: number) => syncFd(fd),
+    fd_datasync: (fd: number) => syncFd(fd),
     fd_advise: () => ERRNO_SUCCESS,
     path_open: (dirFd: number, lookup: number, pathPtr: number, pathLen: number, oflags: number, rightsBase: bigint, _rightsInh: bigint, fdflags: number, outFdPtr: number) => {
       chargeHost(pathLen >>> 0)
       const exclusive = (oflags & 5) === 5
-      const full = resolveRel(dirFd, pathPtr, pathLen, (lookup & 1) !== 0 && !exclusive)
+      // `O_CREAT` of a directory's name makes nothing
+      const full = resolveRel(dirFd, pathPtr, pathLen, (lookup & 1) !== 0 && !exclusive, (oflags & 1) === 0 ? 'lookup' : full => {
+        const above = shared.vfs.stat(parentOf(full))
+        return above === null ? ERRNO_NOENT : above.kind === 'dir' ? ERRNO_ISDIR : ERRNO_NOTDIR
+      })
       if (typeof full === 'number') return full
       const fd = table.openSlot(procState.nextFd)
       if (fd < 0) return 33
@@ -2936,11 +3006,13 @@ function buildProcessHost(
       if (cfs !== null && ChronologFs.split(full) !== null) {
         const opened = openChronologVirtualPath(cfs, full, oflags)
         if (!opened.ok) return opened.errno
-        if (opened.content instanceof Uint8Array && !shared.vfs.room(opened.content.byteLength)) return ERRNO_NOMEM
+        const held = opened.writable && opened.control === undefined ? openAt(shared, full).next().value?.content : undefined
+        if (held === undefined && opened.content instanceof Uint8Array && !shared.vfs.room(opened.content.byteLength)) return ERRNO_NOMEM
+        if ((oflags & 8) !== 0) held?.truncate(0)
         procState.nextFd = fd + 1
         fds.set(fd, {
-          kind: opened.kind, path: full, writable: opened.writable, append, offset: 0, data: new Uint8Array(0),
-          ...(opened.kind === 'file' ? { content: shared.vfs.file(opened.content) } : {}),
+          kind: opened.kind, path: full, writable: opened.writable && opensToWrite(rightsBase), append, offset: 0, data: new Uint8Array(0),
+          ...(opened.kind === 'file' ? { content: held ?? shared.vfs.file(opened.content) } : {}),
           ...(opened.control ? { control: opened.control } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
@@ -2976,42 +3048,60 @@ function buildProcessHost(
         return ERRNO_SUCCESS
       }
       if (trunc && st.readOnly) return ERRNO_ROFS
+      // A file without its owner's write bit is opened to read. One made here is written through this descriptor, whatever mode it gets
+      const sealed = !st.readOnly && (st.mode & 0o200) === 0 && !shared.superuser
+      if (sealed && (trunc || (rightsBase & 64n) !== 0n)) return ERRNO_ACCES
       if (!trunc && (rightsBase & 2n) !== 0n) shared.vfs.noteRead(full)
-      const content = trunc ? shared.vfs.file(new Uint8Array(0)) : shared.vfs.open(full)
+      // Those who have the file open see what is written through this descriptor, and it sees what they write
+      const content = openAt(shared, full).next().value?.content ?? (trunc ? shared.vfs.file(new Uint8Array(0)) : shared.vfs.open(full))
       if (trunc) {
+        content.truncate(0)
         const rc = shared.vfs.writeFile(full, content)
         if (rc !== ERRNO_SUCCESS) return rc
       }
       procState.nextFd = fd + 1
-      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data: new Uint8Array(0), content })
+      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly && !sealed && opensToWrite(rightsBase), append, offset: 0, data: new Uint8Array(0), content })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return ERRNO_SUCCESS
     },
     path_filestat_get: pathStat,
     path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false, full => full)
       return typeof full === 'number' ? full : shared.vfs.mkdir(full)
     },
     path_remove_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false, full => full)
       return typeof full === 'number' ? full : shared.vfs.unlink(full, true)
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen, false)
-      return typeof full === 'number' ? full : shared.vfs.unlink(full, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false, 'entry')
+      if (typeof full === 'number') return full
+      const rc = shared.vfs.unlink(full, false)
+      if (rc === ERRNO_SUCCESS) detach(full)
+      return rc
     },
     path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
       chargeHost((oldLen >>> 0) + (newLen >>> 0))
-      const from = resolveRel(oldFd, oldPtr, oldLen, false)
-      const to = resolveRel(newFd, newPtr, newLen, false)
+      const from = resolveRel(oldFd, oldPtr, oldLen, false, 'entry')
+      // Only a directory goes to a directory's name
+      const to = resolveRel(newFd, newPtr, newLen, false, full => {
+        if (typeof from === 'number') return from
+        const moved = shared.vfs.stat(from)
+        if (moved === null) return ERRNO_NOENT
+        if (moved.kind !== 'dir') return ERRNO_NOTDIR
+        const there = shared.vfs.stat(full)
+        return there !== null && there.kind !== 'dir' ? ERRNO_NOTDIR : full
+      })
       if (typeof from === 'number') return from
       if (typeof to === 'number') return to
       const rc = shared.vfs.rename(from, to)
-      // This invocation's descriptors of what moved go with it
-      if (rc === ERRNO_SUCCESS) for (const entry of fds.values()) entry.path = movedPath(entry.path, from, to) ?? entry.path
+      if (rc !== ERRNO_SUCCESS || from === to) return rc
+      detach(to)
+      // What is open of what moved goes with it
+      for (const job of shared.opened) for (const entry of job()) if (!entry.detached) entry.path = movedPath(entry.path, from, to) ?? entry.path
       return rc
     },
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
@@ -3032,12 +3122,12 @@ function buildProcessHost(
       if (!posixProcesses) return ERRNO_NOSYS
       const target = readStr(targetPtr, targetLen)
       if (target === '' || target.length > MAX_LINK_TARGET) return target === '' ? ERRNO_NOENT : ERRNO_NAMETOOLONG
-      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false, full => notMade(full, ERRNO_EXIST))
       return typeof full === 'number' ? full : shared.vfs.symlink(target, full)
     },
     // A file is its path, on the drive as in /tmp: two names for one file would be two files, and a
-    // write to one would not show in the other
-    path_link: () => posixProcesses ? ERRNO_NOTSUP : ERRNO_NOSYS,
+    // write to one would not show in the other. EPERM, as of a file system that has no hard links
+    path_link: () => ERRNO_PERM,
     // Without `posix-processes-v1` these change nothing, and always answered success.
     path_filestat_set_times: (dirFd: number, lookup: number, pathPtr: number, pathLen: number, _atim: bigint, mtim: bigint, flags: number) => {
       if (!posixProcesses) return ERRNO_SUCCESS
@@ -3049,7 +3139,7 @@ function buildProcessHost(
       if (!posixProcesses) return ERRNO_SUCCESS
       chargeHost()
       const entry = fds.get(fd)
-      return entry === undefined ? ERRNO_BADF : setTime(entry.path, mtim, flags)
+      return entry === undefined ? ERRNO_BADF : entry.detached ? ERRNO_SUCCESS : setTime(entry.path, mtim, flags)
     },
     // A run-to-completion process can observe no later event. When nothing is ready the earliest
     // timeout elapses at once; with no timeout the wait could never end (EDEADLK).
@@ -3351,8 +3441,9 @@ function buildProcessHost(
     runtime.depthGlobal = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
     runtime.sliceGlobal = exports[PAUSE_SLICE] as WebAssembly.Global | undefined
   }
-  const flushAllControls = (): void => {
-    for (const entry of fds.values()) flushControl(entry)
+  /** `kept`: the descriptions that stay open in the program that takes this one's place. */
+  const flushAllControls = (kept?: ReadonlySet<OpenFd>): void => {
+    for (const entry of fds.values()) if (kept?.has(entry) !== true) flushControl(entry)
   }
   return {
     imports, dl, ext, runtime, bindInstance, syncFuelFromWasm, syncFuelToWasm, chargeHost, chargeOps, exhausted, started, fileProgram, childProgram, beginTurn, frameUnits, flushAllControls,
@@ -3432,10 +3523,16 @@ function* runJob(
   /** The proof guest stops every program where it waits: a job where one goes on instead has another order there. */
   const unprovable = (call: string): void => { if (shared.exactTraps) throw notProvable(call) }
 
-  const make = (pid: number, resolved: ResolvedProgram, given: ProcessLaunch, budget: FuelBudget, table: ExtDescriptors<OpenFd>, from?: JobProcess): JobProcess => {
-    const exact = shared.exactTraps && resolved.mod.stoppable !== undefined
+  /** `from`: what a `fork` copies. `was`: the state of the program that this one takes the place of. */
+  const make = (pid: number, resolved: ResolvedProgram, given: ProcessLaunch, budget: FuelBudget, table: ExtDescriptors<OpenFd>, from?: JobProcess, was?: ProcessState): JobProcess => {
+    const exact = resolved.mod.stoppable !== undefined && (shared.exactTraps || crashedPrograms.has(resolved.mod.key))
     const own = exact ? { ...resolved, mod: exactForm(resolved.mod) } : resolved
-    const state: ProcessState = { table, output, nextFd: from?.state.nextFd ?? 4, rngCounter: 0, lastOut: from?.state.lastOut ?? new Uint8Array(0) }
+    const state: ProcessState = {
+      table, output, nextFd: from?.state.nextFd ?? was?.nextFd ?? 4, rngCounter: was?.rngCounter ?? 0, lastOut: from?.state.lastOut ?? new Uint8Array(0),
+      // A copy has its parent's dispositions, which are in its memory, and no signal that was queued. A new program in a
+      // process's place takes no signal itself yet, and has those that are queued for it
+      caught: from?.state.caught ?? 0n, pending: was?.pending ?? [],
+    }
     const stop = (how: NonNullable<ProcessTurn['stop']>): number => {
       turn.stop = how
       if (turn.inside === 0 && host.runtime.calls !== undefined) host.runtime.calls.stopping = true
@@ -3445,7 +3542,14 @@ function* runJob(
       stop: null, over: -1n, fork: null, inside: own.mod.stoppable === undefined ? 1 : 0,
       scheduler: {
         schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
-        start(named, args, child, options) {
+        used: () => shared.fuel.used,
+        signalled: () => state.pending.length > 0,
+        open: () => [...procs.values()].flatMap(p => [...p.state.table.files.values()]),
+        leave() {
+          host.syncFuelFromWasm()
+          throw new WasiReplaced()
+        },
+        start(named, args, child, options, replaces) {
           const path = readable(() => shared.vfs.resolve(named, true))
           if (typeof path === 'number') return path
           const name = packageCommand(posixProcesses ? path.replace(/^(?:\/usr)?\/bin\//u, '/pkg/') : path)
@@ -3454,27 +3558,70 @@ function* runJob(
           if (typeof started === 'number') return started
           if (started.mod.stoppable === undefined && stackFull(shared)) return ERRNO_AGAIN
           host.started()
+          const launch = { args, env: { ...started.defaults, ...(options.env ?? given.env) }, cwd: options.cwd ?? given.cwd }
+          const its = within(budget, leastFuel(started.maxFuel, options.maxFuel))
+          if (replaces) {
+            turn.replacement = { program: started, launch, budget: its, table: child }
+            return 0
+          }
           const later = turn.inside > 0
           if (later) unprovable('posix_spawn')
           const next = schedule.start(pid, { ends: child.pipeEnds(), later })
           if (typeof next === 'string') return next === 'EAGAIN' ? ERRNO_AGAIN : ERRNO_NOMEM
           if (!later) stop('after')
           child.schedule = schedule
-          procs.set(next, make(next, started, { args, env: { ...started.defaults, ...(options.env ?? given.env) }, cwd: options.cwd ?? given.cwd },
-            within(budget, leastFuel(started.maxFuel, options.maxFuel)), child))
+          procs.set(next, make(next, started, launch, its, child))
           return 0
         },
       },
       pass() {
-        if (schedule.ready.length === 0) return false
+        if (!schedule.contended) return false
         schedule.pass(pid)
         return true
       },
     }
+    if (posixProcesses) Object.assign(turn.scheduler, {
+      catches: (signals: bigint) => { state.caught = signals },
+      kill: (target: number, signal: number): number => {
+        if (signal < 0 || signal > 64) return ERRNO_INVAL
+        if (target <= 0 || !schedule.has(target)) return ERRNO_SRCH
+        const other = procs.get(target)
+        // One that has ended takes no signal
+        if (signal === 0 || other === undefined) return 0
+        const { caught, pending } = other.state
+        if ((caught >> BigInt(signal - 1) & 1n) !== 0n) {
+          if (!pending.includes(signal)) pending.push(signal)
+          // Its wait ends: the call is made again, and answers `AGAIN` if it has nothing to deliver
+          schedule.interrupt(target)
+        } else if (!SIGNALS_NOT_ENDING.has(signal)) {
+          if (other !== proc) finish(other, { exitCode: 0, signal })
+          else {
+            host.syncFuelFromWasm()
+            throw new WasiSignalled(signal)
+          }
+        }
+        return 0
+      },
+    })
     const host = buildProcessHost(shared, own, given, level, budget, state, turn)
     if (own.mod.stoppable === undefined || own.mod.dynamic) letOthersRun(host.imports, turn, () => { others(proc) })
     const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, libraries: from?.libraries ?? new Map<string, OpenLibrary>(), frames: null, image: null, away: null, asked: null, callsAway: 0, staysFor: 0, staysNext: 4 }
     return proc
+  }
+
+  /** The program that `proc` has started in its own place takes it: the process stays what the others know of it. */
+  const replace = (proc: JobProcess): void => {
+    const { program: its, launch, budget, table } = proc.turn.replacement!, { pid } = proc
+    proc.host.flushAllControls(new Set(table.files.values()))
+    // The new ends first: a pipe that only this process holds stays
+    for (const end of table.pipeEnds()) schedule.open(pid, end)
+    proc.state.table.closeHandles()
+    schedule.holds(pid, 0)
+    live.delete(proc)
+    proc.away?.end()
+    proc.live = proc.frames = proc.image = proc.away = proc.asked = null
+    table.schedule = schedule
+    procs.set(pid, make(pid, its, launch, budget, table, undefined, proc.state))
   }
 
   /** `proc` ended. */
@@ -3523,7 +3670,7 @@ function* runJob(
   }
 
   /** The loader of `proc`'s new instance, with the libraries it had. */
-  const link = ({ host, turn, libraries, program: { memory: maxMemory }, launch: { cwd, env } }: JobProcess, instances: StoppableInstances, exports: WebAssembly.Exports, had: ProcessImage['libraries']): DynamicLinker => {
+  const link = ({ host, turn, libraries, program: { memory: maxMemory, mod: { exactTraps } }, launch: { cwd, env } }: JobProcess, instances: StoppableInstances, exports: WebAssembly.Exports, had: ProcessImage['libraries']): DynamicLinker => {
     const linker = new DynamicLinker({
       readFile: named => {
         const path = shared.vfs.resolve(named, true)
@@ -3542,7 +3689,7 @@ function* runJob(
       charge: bytes => host.chargeHost(bytes),
       // A library shares the process's memory, so it counts toward the process's maximum.
       compile: side => {
-        const library = openLibrary(side, maxMemory, shared.builds)
+        const opened = openLibrary(side, maxMemory, shared.builds), library = exactTraps === true ? exactLibrary(opened) : opened
         libraries.set(side.hash, library)
         return library.module
       },
@@ -3553,7 +3700,8 @@ function* runJob(
         slice.value = -1n
         try {
           return host.runtime.calls!.within(call, () => {
-            host.runtime.depthGlobal!.value = WASM_MAX_CALL_DEPTH + 1
+            unprovable('dlopen')
+            host.runtime.depthGlobal!.value = PROCESS_MAX_CALL_DEPTH + 1
             throw new WebAssembly.RuntimeError('call stack of a constructor')
           })
         } finally {
@@ -3765,6 +3913,7 @@ function* runJob(
   /** How `proc` ended by `error`; null when that is settled. What ends the run, or this device's part in it, passes on. */
   const ending = (proc: JobProcess, error: unknown): ProcessEnd | null => {
     if (error instanceof EndedProcessError) return null
+    if (error instanceof WasiSignalled) return { exitCode: 0, signal: error.signal }
     if (error instanceof ProgramFuelLimitError) { spent(proc, error); return null }
     if (endsRun(error) || proc.live === null) throw error
     const { host } = proc, { exports } = proc.live
@@ -3783,7 +3932,13 @@ function* runJob(
     }
     // Under `posix-processes-v1` a fault ends the process that made it, as a signal does, not the run.
     const child = posixProcesses && (level > 0 || proc.pid > 1)
-    if ((host.runtime.depthGlobal!.value as number) > WASM_MAX_CALL_DEPTH || outOfFrames(exports)) {
+    const { mod } = proc.program, depth = host.runtime.depthGlobal!.value as number
+    if (mod.stoppable === undefined && depth > WASM_MAX_CALL_DEPTH) {
+      if (mod.runsWhole !== true) throw new OtherFormError(deepPrograms, mod.key)
+      // The proof guest has room for more
+      unprovable('a deep call')
+    }
+    if (depth > (mod.stoppable === undefined ? WASM_MAX_CALL_DEPTH : PROCESS_MAX_CALL_DEPTH) || outOfFrames(exports)) {
       if (!child) throw new WasmStackExhaustedError()
       return { exitCode: 0, signal: SIGSEGV }
     }
@@ -3791,6 +3946,8 @@ function* runJob(
     // catch its traps there and name them, or the program is recorded as crashed for our mistake.
     if (!(error instanceof WebAssembly.RuntimeError)) throw error
     if (!child) throw new WasiGuestTrap()
+    // The others go on with the fuel it left
+    if (mod.stoppable !== undefined && mod.exactTraps !== true) throw new OtherFormError(crashedPrograms, mod.key)
     return { exitCode: 0, signal: SIGILL }
   }
 
@@ -3803,6 +3960,7 @@ function* runJob(
     try {
       let exitCode: number | null
       try { exitCode = yield* run(proc) } catch (error) {
+        if (error instanceof WasiReplaced) { replace(proc); return }
         if (!(error instanceof WasiExitSignal)) throw error
         exitCode = error.code
       }
@@ -3818,7 +3976,7 @@ function* runJob(
     while (done === null && (until === undefined || schedule.live(until.pid))) {
       const below = new Set(stack.filter(p => p !== until).map(p => p.pid))
       if (stack.length > 0 && stackFull(shared)) for (const p of procs.values()) if (p !== until && p.program.mod.stoppable === undefined) below.add(p.pid)
-      const next = schedule.next(below)
+      const next = schedule.next(below, shared.fuel.used)
       if (next.kind === 'deadlock' || next.kind === 'idle') throw new WasiDeadlockError()
       if (next.kind === 'done') { done = next; return }
       const proc = procs.get(next.pid)!
@@ -3862,6 +4020,9 @@ function* runJob(
     for (const { host } of procs.values()) host.ext.walkHeld(visit, file)
     for (const chunk of schedule.held()) visit.buffer(chunk)
   })
+  shared.opened.push(function* () {
+    for (const { host } of procs.values()) yield* [...host.ext.table.files.values(), ...host.ext.mappedFiles()]
+  })
   try {
     yield* go()
     const { exitCode, signal } = done!
@@ -3871,6 +4032,7 @@ function* runJob(
     }
   } finally {
     shared.jobs.pop()
+    shared.opened.pop()
     for (const { away } of procs.values()) away?.end()
     shared.syncFuel = syncFuel
     shared.charge = charge
@@ -4197,6 +4359,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           vfs,
           fuel,
           writesAllowed,
+          superuser: false,
           stagedWrites: Object.create(null) as SharedProcState['stagedWrites'],
           stagedSizes: [],
           lookupUser: wasiProcUsers(context),
@@ -4221,6 +4384,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           onMissing,
           builds,
           jobs: [],
+          opened: [],
           stacked: [],
           turn: { budget: RUN_BUDGET, from: maxFuel, floor: 0 },
           wrapImports: options.observer?.wrapImports,
@@ -4257,6 +4421,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0], 'root')
+          shared.superuser = { ...exec.defaults, ...env }.UID === '0'
           let res: JobEnd
           try {
             // The root program and those the top of the job starts are compiled before they run, not by stopping the run
@@ -4265,7 +4430,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             for (; step.done !== true; step = job.next()) await (step.value instanceof Promise ? step.value : compileV3Async(step.value))
             res = step.value
           } catch (error) {
-            if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError) && !(error instanceof PendingWasmCompileError)) {
+            if (![MissingDependencyError, PendingProcQueryError, PendingWasmCompileError, OtherFormError].some(kind => error instanceof kind)) {
               options.observer?.reads?.(readsSoFar(vfs, shared))
               options.observer?.fuelRemaining?.(shared.fuel.remaining)
             }
@@ -4274,7 +4439,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (ahead.past) { await answer(); continue }
           options.observer?.fuelRemaining?.(shared.fuel.remaining)
           // The program used the budget its package sets: the run ends as when the run's fuel is out.
-          if (res.signal !== null) {
+          if (res.signal === SIGXCPU) {
             const reads = readsSoFar(vfs, shared)
             options.observer?.reads?.(reads)
             return { output: { rejected: 'wasi:fuel_exhausted' }, reads }
@@ -4289,7 +4454,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const rawCwd = cwdFile !== undefined && cwdFile.byteLength <= 4096 ? (recordedText(cwdFile.bytes()) ?? '').trim() : ''
           const finalCwd = rawCwd.startsWith('/') ? (normPath(rawCwd) ?? undefined) : undefined
           let output: WasiProcV3Output = {
-            exitCode: res.exitCode,
+            ...(res.signal === null ? { exitCode: res.exitCode } : { exitCode: 128 + res.signal, signal: res.signal }),
             stdout: recordedText(res.stdout) ?? '',
             stderr: recordedText(res.stderr) ?? '',
             ...(finalCwd !== undefined ? { cwd: finalCwd } : {}),
@@ -4336,6 +4501,13 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (err instanceof PendingWasmCompileError) {
             perfCount('wasi-proc-v3.compile-restart')
             await err.compile()
+            compiles++
+            continue
+          }
+          if (err instanceof OtherFormError) {
+            perfCount('wasi-proc-v3.form-restart')
+            err.remember()
+            programs.clear()
             compiles++
             continue
           }

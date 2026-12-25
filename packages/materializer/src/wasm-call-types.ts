@@ -96,10 +96,10 @@ const CALLS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     poll_event: 'ii', await_input: 'i', await_http: 'ii', tty_size: '', present_frame: 'ii',
   },
   wasi_ext: {
-    pipe: 'i', dup2: 'ii', posix_spawn: 'iiiiiii', waitpid: 'iii', mmap: 'iiiiiIi', munmap: 'ii', mprotect: 'iii', msync: 'iii',
+    pipe: 'i', dup2: 'ii', posix_spawn: 'iiiiiii', proc_exec: 'iiiiii', waitpid: 'iii', mmap: 'iiiiiIi', munmap: 'ii', mprotect: 'iii', msync: 'iii',
     sock_open: 'iii', sock_bind: 'iii', sock_listen: 'ii', sock_accept: 'ii', sock_connect: 'iii', sock_poll: 'iii',
     fd_stat: 'ii', path_stat: 'iiiii', tty_get: 'ii', tty_set: 'iii', sig_next: 'i', proc_ids: 'i', setsid: 'i',
-    fork: 'ii', path_chmod: 'iiii', fd_chmod: 'ii',
+    fork: 'ii', path_chmod: 'iiii', fd_chmod: 'ii', proc_kill: 'ii', sig_catch: 'ii', fd_lock: 'ii',
   },
 }
 /** The calls only one of the hosts has. */

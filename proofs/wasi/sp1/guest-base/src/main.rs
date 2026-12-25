@@ -23,6 +23,7 @@ use chronolog_wasi_proof_core::host::{
     HOST_CALL_FUEL, SIGXCPU,
 };
 use chronolog_wasi_proof_core::json::{js_cmp, parse as parse_json, Json};
+use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity, IO_PROFILE};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, End};
@@ -46,8 +47,8 @@ const COPY_PAGE: usize = 4096;
 const ERRNO_AGAIN: u32 = 6;
 const ERRNO_NOMEM: u32 = 48;
 const SIGKILL: i32 = 9;
-const WASM_STACK_BYTES: usize = 2 * 1024 * 1024;
-const FP_STACK_BYTES: usize = 128 * 1024;
+/// A record for each call that nests, those of the first and of the one past the limit too.
+const FP_STACK_BYTES: usize = (WASM_MAX_CALL_DEPTH as usize + 4) * CALL_FRAME_BYTES as usize;
 
 // --- SP1 v6.10.0 syscalls --------------------------------------------------------------------
 const SYS_HALT: u64 = 0x0000_0000;
@@ -138,7 +139,9 @@ unsafe impl GlobalAlloc for BumpAlloc {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    // Told to who runs it; no proof comes of it
+    say(&alloc::format!("{info}"));
     syscall_halt(1)
 }
 
@@ -167,6 +170,11 @@ fn syscall_write(fd: u64, ptr: *const u8, len: usize) {
     unsafe {
         asm!("ecall", in("t0") SYS_WRITE, in("a0") fd, in("a1") ptr, in("a2") len);
     }
+}
+
+fn say(text: &str) {
+    syscall_write(2, text.as_ptr(), text.len());
+    syscall_write(2, b"\n".as_ptr(), 1);
 }
 
 fn commit_journal_and_halt(journal: &[u8]) -> ! {
@@ -848,6 +856,7 @@ fn mode_b_setup(mut inv: Invocation, bundle: &BundleMetaView<'_>) -> (Header, Sh
     sh.answers = core::mem::take(&mut inv.answers).into_iter().collect();
     sh.users = core::mem::take(&mut inv.users).into_iter().collect();
     sh.vfs.log_files = inv.queries_log;
+    sh.superuser = inv.env.iter().any(|(name, value)| name == "UID" && value == "0");
     sh.set_limit(inv.max_fuel);
     let own = sh.within(None, inv.program_limits.max_fuel);
     sh.run_for(own);
@@ -1286,6 +1295,24 @@ fn eval_const_bytes(c: &ConstExpr, globals: &[[u8; 16]]) -> [u8; 16] {
     b
 }
 
+/// The stacks of processes that have ended: the heap gives nothing back. A program reads nothing of one that it has not written.
+static mut STACKS: Vec<Vec<u64>> = Vec::new();
+fn take_stack(bytes: usize) -> Vec<u64> {
+    let stacks = unsafe { &mut *core::ptr::addr_of_mut!(STACKS) };
+    let words = bytes.div_ceil(8);
+    match stacks.iter().position(|s| s.len() == words) {
+        Some(i) => stacks.swap_remove(i),
+        None => alloc_fresh_zeroed_u64(words),
+    }
+}
+impl Drop for NativeLive {
+    fn drop(&mut self) {
+        let stacks = unsafe { &mut *core::ptr::addr_of_mut!(STACKS) };
+        stacks.push(core::mem::take(&mut self.wasm_stack));
+        stacks.push(core::mem::take(&mut self.fp_stack));
+    }
+}
+
 /// Complete live state of one native RV64IM coroutine process.
 struct NativeLive {
     bundle_code_base: u64,
@@ -1341,8 +1368,8 @@ impl NativeLive {
             }
         }
 
-        let mut wasm_stack = alloc_fresh_zeroed_u64(WASM_STACK_BYTES / 8);
-        let mut fp_stack = alloc_fresh_zeroed_u64(FP_STACK_BYTES / 8);
+        let mut wasm_stack = take_stack(meta_ref.stack_bytes as usize);
+        let mut fp_stack = take_stack(FP_STACK_BYTES);
         let wasm_base = wasm_stack.as_mut_ptr() as u64;
         let fp_base = fp_stack.as_mut_ptr() as u64;
 
@@ -1435,14 +1462,14 @@ impl NativeLive {
 
         let used_wasm_bytes = (self.ctx.sp_wasm.wrapping_sub(parent_wasm_base) as usize)
             .saturating_add(frame_slack)
-            .min(WASM_STACK_BYTES);
+            .min(meta.stack_bytes as usize);
         let used_wasm_words = (used_wasm_bytes + 7) / 8;
-        let mut wasm_stack = alloc_fresh_zeroed_u64(WASM_STACK_BYTES / 8);
+        let mut wasm_stack = take_stack(meta.stack_bytes as usize);
         wasm_stack[..used_wasm_words].copy_from_slice(&self.wasm_stack[..used_wasm_words]);
 
         let used_fp_bytes = (self.ctx.fp_stack.wrapping_sub(parent_fp_base) as usize).min(FP_STACK_BYTES);
         let used_fp_words = (used_fp_bytes + 7) / 8;
-        let mut fp_stack = alloc_fresh_zeroed_u64(FP_STACK_BYTES / 8);
+        let mut fp_stack = take_stack(FP_STACK_BYTES);
         fp_stack[..used_fp_words].copy_from_slice(&self.fp_stack[..used_fp_words]);
 
         let child_wasm_base = wasm_stack.as_mut_ptr() as u64;
@@ -1733,9 +1760,10 @@ impl NativeJob {
             }
         };
         let meta = unsafe { &*proc.meta };
-        if meta.whole {
+        // Taking its place ends the program, so one that cannot stop may
+        if meta.whole && !matches!(how, Turn::Exec { .. }) {
             let call = match how {
-                Turn::Again | Turn::After => "wait",
+                Turn::Again | Turn::After | Turn::Exec { .. } => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
@@ -1769,6 +1797,23 @@ impl NativeJob {
                     }
                 }
                 self.measure(pid, live.memory_bytes());
+            }
+            Turn::Exec { exe, launch, mut table, max_fuel } => {
+                let bundle = unsafe { &*self.bundle };
+                let meta = find_module(bundle, &self.sh, exe)? as *const StampedModuleView<'static>;
+                self.sh.schedule.holds(pid, 0);
+                // The new ends first: a pipe that only this process holds stays
+                for end in self.sh.pipe_ends(&table) {
+                    self.sh.schedule.open(pid, end);
+                }
+                table.pid = pid as i32;
+                let limits = self.sh.executables[exe].limits.max_fuel;
+                let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
+                let (sink, depth) = (proc.process.sink, proc.process.depth());
+                let new = NativeJobProcess { meta, budget, process: Process::build(launch, table, sink, depth), live: None };
+                let mut was = core::mem::replace(proc, new).process;
+                self.sh.close_handles(was.table_mut());
+                proc.process.keep(&was);
             }
             Turn::Fork { pid_out } => {
                 if self.measure(pid, live.memory_bytes()) {
@@ -1830,6 +1875,9 @@ pub extern "C" fn rust_main() -> ! {
         Some(_) => Err(Stop::FuelLimit),
     });
     let id = ModuleIdentity { module: root_meta.module_hash };
-    let finished = conclude(&header, &id, &mut sh, Some(sink), res).unwrap_or_else(|_| syscall_halt(2));
+    let finished = conclude(&header, &id, &mut sh, Some(sink), res).unwrap_or_else(|stop| {
+        say(&alloc::format!("{stop:?}"));
+        syscall_halt(2)
+    });
     commit_journal_and_halt(&finished.journal)
 }

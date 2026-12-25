@@ -18,9 +18,11 @@ function assemble(text: string): Uint8Array {
 /**
  * `main` forks `children` times. Each process then computes for `rounds` rounds, longer the later it was started, and in each writes its
  * letter and what it has computed to the file /tmp/log and to stdout. The first waits for them all, then prints the file. `ends`: what a child does last.
+ * `then`: what the first does before it waits.
  */
 const program = (options?: Parameters<typeof programText>[0]): Uint8Array => assemble(programText(options))
-const programText = ({ children = 3, rounds = 4, work = 12_000_000, ends = '' } = {}): string => `(module
+const programText = ({ children = 3, rounds = 4, work = 12_000_000, ends = '', then = '' } = {}): string => `(module
+  (import "wasi_ext" "proc_kill" (func $kill (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -66,6 +68,7 @@ const programText = ({ children = 3, rounds = 4, work = 12_000_000, ends = '' } 
         (call $exit (local.get $i))))
       (br $l)))
     (call $work (i32.const 0) (local.get $log))
+    ${then}
     (local.set $i (i32.const 0))
     (block $none (loop $l
       (br_if $none (i32.ge_u (local.get $i) (i32.const ${children})))
@@ -193,6 +196,31 @@ describe('processes in workers', () => {
     const here = await run(bytes), there = await run(bytes, workers())
     expect(there.result).toEqual(here.result)
     expect(there.home).toBeGreaterThan(0)
+    expect(there.lost).toBe(0)
+  })
+
+  it('a process that computes in a worker is killed where it would be here, with the same output and fuel', async () => {
+    // The last child, PID 4, computes longest
+    const bytes = program({ then: '(call $ok (call $kill (i32.const 4) (i32.const 15)))' }), here = await run(bytes), there = await run(bytes, workers())
+    const { stdout, stderr } = here.result.output as { stdout: string; stderr: string }
+    // It waits for all three; the last one's status is its signal, and it wrote less than its four rounds
+    expect(stdout.match(/^paaaaaaa$/gmu)).toHaveLength(1)
+    expect(stderr.match(/^D/gmu)?.length ?? 0).toBeLessThan(4)
+    expect(there.result).toEqual(here.result)
+    expect(there.away).toBeGreaterThan(1)
+    expect(there.lost).toBe(0)
+  })
+
+  it('a wait with a time limit runs out at the same fuel with and without workers', async () => {
+    // The first sleeps 100 ms beside children that compute longer, then kills the last
+    const sleep = `(memory.fill (i32.const 700) (i32.const 0) (i32.const 48)) (i32.store (i32.const 716) (i32.const 1))
+      (i64.store (i32.const 724) (i64.const 100000000)) (call $ok (call $poll (i32.const 700) (i32.const 800) (i32.const 1) (i32.const 840)))`
+    const text = programText({ then: `${sleep} (call $ok (call $kill (i32.const 4) (i32.const 15)))`, work: 30_000_000 })
+    const bytes = assemble(text.replace('(import "wasi_ext" "proc_kill"', '(import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))\n  (import "wasi_ext" "proc_kill"'))
+    const here = await run(bytes), there = await run(bytes, workers())
+    expect((here.result.output as { stderr: string }).stderr.match(/^D/gmu)?.length ?? 0).toBeLessThan(4)
+    expect(there.result).toEqual(here.result)
+    expect(there.away).toBeGreaterThan(1)
     expect(there.lost).toBe(0)
   })
 

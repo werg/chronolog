@@ -49,6 +49,7 @@ const ERRNO_NOENT: u32 = 44;
 const ERRNO_NOSPC: u32 = 51;
 const ERRNO_NOSYS: u32 = 52;
 const ERRNO_NOTDIR: u32 = 54;
+const ERRNO_PERM: u32 = 63;
 const ERRNO_NOTTY: u32 = 59;
 const ERRNO_PIPE: u32 = 64;
 const ERRNO_ROFS: u32 = 69;
@@ -113,6 +114,8 @@ pub enum Turn {
     After,
     Fork { pid_out: u32 },
     Start { exe: usize, launch: Launch, table: Table, max_fuel: Option<u64>, pid_out: u32 },
+    /// `proc_exec`: the program takes the place of the one that called.
+    Exec { exe: usize, launch: Launch, table: Table, max_fuel: Option<u64> },
 }
 
 fn turn<T>(how: Turn) -> Result<T, Stop> {
@@ -210,8 +213,15 @@ pub enum FdKind {
     Device,
 }
 
+/// The descriptor by which a program's libc reaches every absolute path.
+const ROOT_FD: i32 = 3;
+const ALL_RIGHTS: u64 = 0x1fff_ffff;
+const RIGHT_FD_WRITE: u64 = 0x40;
+
 /// An open file description (`OpenFd`), shared by every descriptor that refers to it.
 pub struct OpenFd {
+    /// The descriptors of all processes that refer to it.
+    refs: u32,
     kind: FdKind,
     path: String,
     writable: bool,
@@ -221,11 +231,19 @@ pub struct OpenFd {
     /// A drive file as the run found it, which no write has changed yet: `PagedFile`'s base.
     base: bool,
     package_dir: Option<Vec<vfs::DirItem>>,
+    /// Which file it is: descriptions with the same number share its content.
+    file: usize,
+    /// The file was removed or replaced: what is written now shows in no path.
+    detached: bool,
 }
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), base: false, package_dir: None }
+        OpenFd { refs: 1, kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), base: false, package_dir: None, file: 0, detached: false }
+    }
+    /// Whether it has the file at `path` open.
+    fn opens(&self, path: &str) -> bool {
+        self.refs > 0 && self.kind == FdKind::File && !self.detached && self.path == path
     }
     fn size(&self) -> u64 {
         self.data.len() as u64
@@ -242,11 +260,13 @@ struct Endpoint {
 pub struct Net {
     endpoints: BTreeMap<u32, Endpoint>,
     next_id: u32,
+    /// `FileLocks`: the descriptions that hold a lock, by index, and whether it is exclusive.
+    locks: BTreeMap<usize, bool>,
 }
 
 impl Net {
     fn new() -> Net {
-        Net { endpoints: BTreeMap::new(), next_id: 1 }
+        Net { endpoints: BTreeMap::new(), next_id: 1, locks: BTreeMap::new() }
     }
     fn create(&mut self, at: PipeEnd) -> u32 {
         let id = self.next_id;
@@ -323,6 +343,8 @@ pub struct Shared {
     pub executables: Vec<Executable>,
     pub(crate) spawn_count: u32,
     pub writes_allowed: Vec<String>,
+    /// The run's first process was started with `UID=0`: it writes files whatever their mode.
+    pub superuser: bool,
     /// Staged topic writes, in first-write topic order.
     pub staged: Vec<(String, Vec<Json>)>,
     pub queries_log: bool,
@@ -519,6 +541,30 @@ impl Shared {
         Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), net: self.nets.len() - 1, pid: 1, ppid: 0 }
     }
 
+    /// `FileLocks.take`: flock's operations on the description `desc`; with 16, whether it could be taken.
+    fn lock(&mut self, net: usize, desc: usize, op: i32) -> u32 {
+        let locks = &mut self.nets[net].locks;
+        if op == 8 {
+            locks.remove(&desc);
+            return ERRNO_SUCCESS;
+        }
+        let exclusive = op & 2 != 0;
+        let path = &self.descs[desc].path;
+        if locks.iter().any(|(&holder, &holds)| holder != desc && (exclusive || holds) && &self.descs[holder].path == path) {
+            return ERRNO_AGAIN;
+        }
+        if op & 16 == 0 {
+            locks.insert(desc, exclusive);
+        }
+        ERRNO_SUCCESS
+    }
+
+    /// The file at `path` was removed or replaced: what comes there is another, which nothing holds.
+    fn unlock_path(&mut self, net: usize, path: &str) {
+        let descs = &self.descs;
+        self.nets[net].locks.retain(|&desc, _| descs[desc].path != path);
+    }
+
     fn endpoint(&self, table: &Table, fd: i32) -> Option<&Endpoint> {
         self.nets[table.net].endpoints.get(table.handles.get(&fd)?)
     }
@@ -533,7 +579,12 @@ impl Shared {
                 ERRNO_SUCCESS
             }
             None => {
-                if table.files.remove(&fd).is_some() {
+                if let Some(desc) = table.files.remove(&fd) {
+                    self.descs[desc].refs -= 1;
+                    // With its last descriptor a description gives up its lock
+                    if self.descs[desc].refs == 0 {
+                        self.nets[table.net].locks.remove(&desc);
+                    }
                     ERRNO_SUCCESS
                 } else {
                     ERRNO_BADF
@@ -554,6 +605,7 @@ impl Shared {
         self.close(table, to);
         match (file, id) {
             (Some(f), _) => {
+                self.descs[f].refs += 1;
                 table.files.insert(to, f);
             }
             (None, Some(id)) => {
@@ -573,7 +625,8 @@ impl Shared {
     }
 
     pub fn close_handles(&mut self, table: &mut Table) {
-        for fd in table.handles.keys().copied().collect::<Vec<i32>>() {
+        let held = table.handles.keys().chain(table.files.keys()).copied().collect::<Vec<i32>>();
+        for fd in held {
             self.close(table, fd);
         }
     }
@@ -583,7 +636,17 @@ impl Shared {
         for id in table.handles.values() {
             self.nets[table.net].endpoints.get_mut(id).expect("endpoint").refs += 1;
         }
+        for &desc in table.files.values() {
+            self.descs[desc].refs += 1;
+        }
         Table { files: table.files.clone(), handles: table.handles.clone(), nonblock: BTreeSet::new(), net: table.net, pid, ppid: table.pid }
+    }
+
+    /// `table.replacement()`: the table of the program that takes this process's place.
+    fn replacement(&mut self, table: &Table) -> Table {
+        let mut next = self.inherit(table, table.pid);
+        (next.ppid, next.nonblock) = (table.ppid, table.nonblock.clone());
+        next
     }
 
     fn askable(&self, topic: &str) -> bool {
@@ -755,10 +818,11 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("deflate_raw", "iiii"), ("inflate_raw", "iiii"), ("spawn", "iiii"), ("last_out_len", ""), ("read_last_out", "ii"), ("zk_verify", "iiiii"),
     ]),
     ("wasi_ext", &[
-        ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("waitpid", "iii"), ("mmap", "iiiiiIi"), ("munmap", "ii"),
+        ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("proc_exec", "iiiiii"), ("waitpid", "iii"), ("mmap", "iiiiiIi"), ("munmap", "ii"),
         ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
         ("sock_connect", "iii"), ("sock_poll", "iii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
         ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
+        ("proc_kill", "ii"), ("sig_catch", "ii"), ("fd_lock", "ii"),
     ]),
 ];
 
@@ -987,6 +1051,11 @@ impl Process {
         self.depth
     }
 
+    /// What `proc_exec` keeps of this process's part in the host, for the program that takes its place.
+    pub fn keep(&mut self, was: &Process) {
+        (self.next_fd, self.rng_counter) = (was.next_fd, was.rng_counter);
+    }
+
     pub fn table_mut(&mut self) -> &mut Table {
         &mut self.table
     }
@@ -1002,6 +1071,15 @@ impl Process {
         self.table.files.get(&fd).map(|&i| &sh.descs[i])
     }
 
+    /// Whether `fd` is the root directory to a libc that looks for it (`isRoot`): also where the program
+    /// closed the number, or put something other than a directory there.
+    fn is_root(&self, sh: &Shared, fd: i32) -> bool {
+        match self.entry(sh, fd).map(|e| e.kind) {
+            Some(FdKind::Preopen) => true,
+            kind => fd == ROOT_FD && kind != Some(FdKind::Dir),
+        }
+    }
+
     fn write_out(&mut self, inst: &mut dyn Instance, bytes: Vec<u8>, out_ptr: u32, out_cap: u32) -> HostResult {
         let n = bytes.len();
         let copy = n.min(out_cap as usize);
@@ -1012,20 +1090,53 @@ impl Process {
         Ok(n as u32)
     }
 
-    fn resolve_rel(&self, sh: &Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32) -> Result<Option<String>, Stop> {
-        let Some(base) = self.entry(sh, dir_fd) else { return Ok(None) };
-        if base.kind != FdKind::Preopen && base.kind != FdKind::Dir {
-            return Ok(None);
-        }
+    /// `resolveRel`: the path a call names and whether it is written as a directory's, or the errno.
+    fn resolve_rel(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32) -> Result<Result<(String, bool), u32>, Stop> {
+        let base = match self.entry(sh, dir_fd) {
+            _ if self.is_root(sh, dir_fd) => "/",
+            Some(dir) if dir.kind == FdKind::Dir => &dir.path,
+            _ => return Ok(Err(ERRNO_INVAL)),
+        };
         let rel = read_str(mem, ptr, len)?;
+        if rel.is_empty() {
+            return Ok(Err(ERRNO_NOENT));
+        }
+        let slash = vfs::names_directory(&rel);
         let combined = if rel.starts_with('/') {
             rel
-        } else if base.path == "/" {
+        } else if base == "/" {
             alloc::format!("/{rel}")
         } else {
-            alloc::format!("{}/{rel}", base.path)
+            alloc::format!("{base}/{rel}")
         };
-        Ok(vfs::norm_path(&combined))
+        // `..` steps out of a directory that is there
+        let mut parts: Vec<String> = combined.split('/').map(String::from).collect();
+        while let Some(up) = parts.iter().position(|p| p == "..").filter(|&up| up > 0) {
+            let Some(before) = vfs::norm_path(&parts[..up].join("/")) else { return Ok(Err(ERRNO_INVAL)) };
+            match sh.vfs.stat(&before)? {
+                None => return Ok(Err(ERRNO_NOENT)),
+                Some(st) if st.kind != NodeKind::Dir => return Ok(Err(ERRNO_NOTDIR)),
+                Some(_) => {}
+            }
+            let mut left: Vec<String> = vfs::parent_of(&before).split('/').map(String::from).collect();
+            if left.iter().all(String::is_empty) {
+                left = alloc::vec![String::new()];
+            }
+            parts.splice(0..=up, left);
+        }
+        Ok(vfs::norm_path(&parts.join("/")).map(|full| (full, slash)).ok_or(ERRNO_INVAL))
+    }
+
+    /// `resolveRel` for a call that looks at what is there: a directory's name names no file.
+    fn resolve_there(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32) -> Result<Result<String, u32>, Stop> {
+        let (full, slash) = match self.resolve_rel(sh, mem, dir_fd, ptr, len)? {
+            Ok(found) => found,
+            Err(errno) => return Ok(Err(errno)),
+        };
+        if slash && sh.vfs.stat(&full)?.is_some_and(|st| st.kind != NodeKind::Dir) {
+            return Ok(Err(ERRNO_NOTDIR));
+        }
+        Ok(Ok(full))
     }
 
     /// Install a description at the next free slot (`table.openSlot(nextFd)`).
@@ -1035,12 +1146,32 @@ impl Process {
         self.next_fd = fd + 1;
     }
 
-    /// `prepareWrite(entry, end)` then the bytes, keeping the overlay copy unshared.
+    /// The other descriptions of the file that the one at `index` has open.
+    fn sharers(sh: &Shared, index: usize) -> Vec<usize> {
+        let file = sh.descs[index].file;
+        (0..sh.descs.len()).filter(|&i| i != index && sh.descs[i].file == file && sh.descs[i].kind == FdKind::File && sh.descs[i].refs > 0).collect()
+    }
+
+    /// What has the file at `path` open keeps it, apart from the tree: it is removed or replaced.
+    fn detach(&self, sh: &mut Shared, path: &str) {
+        for d in &mut sh.descs {
+            if d.opens(path) {
+                d.detached = true;
+            }
+        }
+        sh.unlock_path(self.table.net, path);
+    }
+
+    /// Change the content of the file and of all who have it open.
     fn mutate_file(sh: &mut Shared, index: usize, f: impl FnOnce(&mut Vec<u8>)) {
         let path = sh.descs[index].path.clone();
-        // The overlay holds this description's last written view; take it back so the write
-        // below does not copy the whole file.
-        if let Some((ns_tmp, sub)) = overlay_slot(&path) {
+        let sharers = Self::sharers(sh, index);
+        // The others and the overlay hold the same bytes. They let go of them, so that the change
+        // does not copy the whole file.
+        for &i in &sharers {
+            sh.descs[i].data = Rc::default();
+        }
+        if let (false, Some((ns_tmp, sub))) = (sh.descs[index].detached, overlay_slot(&path)) {
             let map = if ns_tmp { &mut sh.vfs.tmp_nodes } else { &mut sh.vfs.mnt_overlay };
             if let Some(node) = map.get_mut(&sub) {
                 if Rc::ptr_eq(&node.bytes, &sh.descs[index].data) {
@@ -1050,6 +1181,12 @@ impl Process {
         }
         let d = &mut sh.descs[index];
         f(Rc::make_mut(&mut d.data));
+        d.base = false;
+        let data = d.data.clone();
+        for i in sharers {
+            sh.descs[i].data = data.clone();
+            sh.descs[i].base = false;
+        }
     }
 
     /// The file `fd` when the program may change it, or the error for that.
@@ -1081,9 +1218,11 @@ impl Process {
         sh.charge_host(inst, bytes + stays)?;
         if changed {
             Self::mutate_file(sh, index, |data| change(inst.memory(), data));
-            sh.descs[index].base = false;
         }
-        let OpenFd { path, data, base, .. } = &sh.descs[index];
+        let OpenFd { path, data, base, detached, .. } = &sh.descs[index];
+        if *detached {
+            return Ok(ERRNO_SUCCESS);
+        }
         sh.vfs.write_file_shared(path, data.clone(), *base, 0o644)
     }
 
@@ -1161,25 +1300,21 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "fd_prestat_get") => {
                 sh.charge_host(inst, 0)?;
-                let Some(e) = self.entry(sh, s(0)) else { return Ok(ERRNO_BADF) };
-                if e.kind != FdKind::Preopen {
+                if !self.is_root(sh, s(0)) {
                     return Ok(ERRNO_BADF);
                 }
-                let len = e.path.len() as u32;
                 let mem = inst.memory();
                 set_u8(mem, u64::from(u(1)), 0)?;
-                set_u32(mem, u64::from(u(1)) + 4, len)?;
+                set_u32(mem, u64::from(u(1)) + 4, 1)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_prestat_dir_name") => {
                 sh.charge_host(inst, 0)?;
-                let Some(e) = self.entry(sh, s(0)) else { return Ok(ERRNO_BADF) };
-                if e.kind != FdKind::Preopen {
+                if !self.is_root(sh, s(0)) {
                     return Ok(ERRNO_BADF);
                 }
-                let path = e.path.as_bytes().to_vec();
-                let n = (u(2) as usize).min(path.len());
-                set_bytes(inst.memory(), &path[..n], u64::from(u(1)))?;
+                let n = (u(2) as usize).min(1);
+                set_bytes(inst.memory(), &b"/"[..n], u64::from(u(1)))?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_fdstat_get") => {
@@ -1194,12 +1329,13 @@ impl Process {
                     FdKind::File => FILETYPE_REGULAR_FILE,
                 };
                 let append = u16::from(e.append);
+                let rights = if e.kind == FdKind::File && !e.writable { ALL_RIGHTS & !RIGHT_FD_WRITE } else { ALL_RIGHTS };
                 let p = u64::from(u(1));
                 let mem = inst.memory();
                 set_u8(mem, p, ft)?;
                 set_u16(mem, p + 2, append)?;
-                set_u64(mem, p + 8, 0x1fff_ffff)?;
-                set_u64(mem, p + 16, 0x1fff_ffff)?;
+                set_u64(mem, p + 8, rights)?;
+                set_u64(mem, p + 16, rights)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_fdstat_set_flags") => {
@@ -1236,7 +1372,8 @@ impl Process {
                 let path = sh.descs[i].path.clone();
                 let p = u64::from(u(1));
                 if sh.descs[i].kind == FdKind::File {
-                    let st = sh.vfs.stat(&path)?.unwrap_or(Stat {
+                    let there = if sh.descs[i].detached { None } else { sh.vfs.stat(&path)? };
+                    let st = there.unwrap_or(Stat {
                         kind: NodeKind::File,
                         ino: 10,
                         size: sh.descs[i].size() as i64,
@@ -1336,9 +1473,10 @@ impl Process {
                 sh.charge_host(inst, 0)?;
                 Ok(sh.close(&mut self.table, s(0)))
             }
-            ("wasi_snapshot_preview1", "fd_sync")
-            | ("wasi_snapshot_preview1", "fd_datasync")
-            | ("wasi_snapshot_preview1", "fd_advise")
+            ("wasi_snapshot_preview1", "fd_sync" | "fd_datasync") => {
+                Ok(if self.table.files.contains_key(&s(0)) || self.table.handles.contains_key(&s(0)) { ERRNO_SUCCESS } else { ERRNO_BADF })
+            }
+            ("wasi_snapshot_preview1", "fd_advise")
             | ("wasi_snapshot_preview1", "path_filestat_set_times")
             | ("wasi_snapshot_preview1", "fd_filestat_set_times") => Ok(ERRNO_SUCCESS),
             ("wasi_snapshot_preview1", "sched_yield") => {
@@ -1350,16 +1488,20 @@ impl Process {
                 turn(Turn::After)
             }
             ("wasi_snapshot_preview1", "path_symlink")
-            | ("wasi_snapshot_preview1", "path_link")
             | ("wasi_snapshot_preview1", "sock_accept")
             | ("wasi_snapshot_preview1", "sock_recv")
             | ("wasi_snapshot_preview1", "sock_send")
             | ("wasi_snapshot_preview1", "sock_shutdown")
             | ("wasi_snapshot_preview1", "proc_raise") => Ok(ERRNO_NOSYS),
-            ("wasi_snapshot_preview1", "path_open") => self.path_open(sh, inst, s(0), u(2), u(3), s(4), s(7), u(8)),
+            // A drive holds no two names of one file
+            ("wasi_snapshot_preview1", "path_link") => Ok(ERRNO_PERM),
+            ("wasi_snapshot_preview1", "path_open") => self.path_open(sh, inst, s(0), u(2), u(3), s(4), big(5) as u64, s(7), u(8)),
             ("wasi_snapshot_preview1", "path_filestat_get") => {
                 sh.charge_host(inst, u64::from(u(3)))?;
-                let Some(full) = self.resolve_rel(sh, inst.memory(), s(0), u(2), u(3))? else { return Ok(ERRNO_INVAL) };
+                let full = match self.resolve_there(sh, inst.memory(), s(0), u(2), u(3))? {
+                    Ok(full) => full,
+                    Err(errno) => return Ok(errno),
+                };
                 let Some(st) = sh.vfs.stat(&full)? else { return Ok(ERRNO_NOENT) };
                 write_filestat(inst.memory(), u64::from(u(4)), &st)?;
                 Ok(ERRNO_SUCCESS)
@@ -1368,24 +1510,55 @@ impl Process {
             | ("wasi_snapshot_preview1", "path_remove_directory")
             | ("wasi_snapshot_preview1", "path_unlink_file") => {
                 sh.charge_host(inst, u64::from(u(2)))?;
-                let Some(full) = self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2))? else { return Ok(ERRNO_INVAL) };
+                // A file written as a directory is not unlinked; the others take the name as it is
+                let found = if field == "path_unlink_file" {
+                    self.resolve_there(sh, inst.memory(), s(0), u(1), u(2))?
+                } else {
+                    self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2))?.map(|(full, _)| full)
+                };
+                let full = match found {
+                    Ok(full) => full,
+                    Err(errno) => return Ok(errno),
+                };
                 match field {
                     "path_create_directory" => sh.vfs.mkdir(&full, 0o755),
                     "path_remove_directory" => sh.vfs.unlink(&full, true),
-                    _ => sh.vfs.unlink(&full, false),
+                    _ => {
+                        let rc = sh.vfs.unlink(&full, false)?;
+                        if rc == vfs::ERRNO_SUCCESS {
+                            self.detach(sh, &full);
+                        }
+                        Ok(rc)
+                    }
                 }
             }
             ("wasi_snapshot_preview1", "path_rename") => {
                 sh.charge_host(inst, u64::from(u(2)) + u64::from(u(5)))?;
-                let from = self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2))?;
-                let to = self.resolve_rel(sh, inst.memory(), s(3), u(4), u(5))?;
-                let (Some(from), Some(to)) = (from, to) else { return Ok(ERRNO_INVAL) };
+                let from = self.resolve_there(sh, inst.memory(), s(0), u(1), u(2))?;
+                let to = match self.resolve_rel(sh, inst.memory(), s(3), u(4), u(5))? {
+                    // Only a directory goes to a directory's name
+                    Ok((to, true)) => match &from {
+                        Err(errno) => Err(*errno),
+                        Ok(from) => match sh.vfs.stat(from)? {
+                            None => Err(ERRNO_NOENT),
+                            Some(moved) if moved.kind != NodeKind::Dir => Err(ERRNO_NOTDIR),
+                            Some(_) if sh.vfs.stat(&to)?.is_some_and(|st| st.kind != NodeKind::Dir) => Err(ERRNO_NOTDIR),
+                            Some(_) => Ok(to),
+                        },
+                    },
+                    other => other.map(|(to, _)| to),
+                };
+                let (from, to) = match (from, to) {
+                    (Ok(from), Ok(to)) => (from, to),
+                    (Err(errno), _) | (_, Err(errno)) => return Ok(errno),
+                };
                 let rc = sh.vfs.rename(&from, &to)?;
-                // This process's descriptions of what moved go with it
-                if rc == vfs::ERRNO_SUCCESS {
-                    for &i in self.table.files.values() {
-                        if let Some(next) = vfs::moved_path(&sh.descs[i].path, &from, &to) {
-                            sh.descs[i].path = next;
+                if rc == vfs::ERRNO_SUCCESS && from != to {
+                    self.detach(sh, &to);
+                    // What is open of what moved goes with it
+                    for d in sh.descs.iter_mut().filter(|d| d.refs > 0 && !d.detached) {
+                        if let Some(next) = vfs::moved_path(&d.path, &from, &to) {
+                            d.path = next;
                         }
                     }
                 }
@@ -1393,7 +1566,10 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "path_readlink") => {
                 sh.charge_host(inst, u64::from(u(2)))?;
-                let Some(full) = self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2))? else { return Ok(ERRNO_INVAL) };
+                let full = match self.resolve_there(sh, inst.memory(), s(0), u(1), u(2))? {
+                    Ok(full) => full,
+                    Err(errno) => return Ok(errno),
+                };
                 let Some(st) = sh.vfs.stat(&full)? else { return Ok(ERRNO_NOENT) };
                 let (NodeKind::Symlink, Some(target)) = (st.kind, st.target) else { return Ok(ERRNO_INVAL) };
                 let tb = target.into_bytes();
@@ -1570,23 +1746,32 @@ impl Process {
                 // No `flush` host hook in a run: the replaced description needs no write-back.
                 Ok(sh.dup2(&mut self.table, s(0), s(1)))
             }
-            ("wasi_ext", "posix_spawn") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), s(6)),
+            ("wasi_ext", "posix_spawn") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), Some(s(6))),
+            ("wasi_ext", "proc_exec") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), None),
             ("wasi_ext", "waitpid") => {
                 sh.charge_host(inst, 0)?;
                 if s(2) & !1 != 0 {
                     return Ok(ERRNO_INVAL);
                 }
-                if !valid(inst.memory(), s(1), 4) {
+                // Any child (-1) answers with its status and then its PID
+                let (me, any) = (self.table.pid as u32, s(0) == -1);
+                if !valid(inst.memory(), s(1), if any { 8 } else { 4 }) {
                     return Ok(ERRNO_FAULT);
                 }
                 let wait = s(2) & 1 == 0;
-                match sh.schedule.reap(self.table.pid as u32, s(0) as u32, wait) {
+                let Some(child) = (if any { sh.schedule.first_ended(me) } else { Some(s(0) as u32) }) else {
+                    return Ok(ERRNO_CHILD);
+                };
+                match sh.schedule.reap(me, child, wait) {
                     None => Ok(ERRNO_CHILD),
                     Some(None) if wait => turn(Turn::Again),
                     Some(None) => Ok(ERRNO_AGAIN),
                     Some(Some(end)) => {
                         let status = end.signal.map_or((end.exit_code & 255) << 8, |signal| signal & 0x7f);
                         set_u32(inst.memory(), u64::from(u(1)), status as u32)?;
+                        if any {
+                            set_u32(inst.memory(), u64::from(u(1)) + 4, child)?;
+                        }
                         Ok(ERRNO_SUCCESS)
                     }
                 }
@@ -1597,6 +1782,22 @@ impl Process {
                     return Ok(ERRNO_INVAL);
                 }
                 turn(Turn::Fork { pid_out: u(1) })
+            }
+            // Signals between processes are `posix-processes-v1`'s, which no proof covers.
+            ("wasi_ext", "proc_kill") | ("wasi_ext", "sig_catch") => {
+                sh.charge_host(inst, 0)?;
+                Ok(ERRNO_NOSYS)
+            }
+            ("wasi_ext", "fd_lock") => {
+                sh.charge_host(inst, 0)?;
+                let op = s(1);
+                let Some(&desc) = self.table.files.get(&s(0)) else {
+                    return Ok(if self.table.handles.contains_key(&s(0)) { ERRNO_INVAL } else { ERRNO_BADF });
+                };
+                if !matches!(sh.descs[desc].kind, FdKind::File | FdKind::Dir) || !matches!(op, 1 | 2 | 8 | 17 | 18) {
+                    return Ok(ERRNO_INVAL);
+                }
+                Ok(sh.lock(self.table.net, desc, op))
             }
             ("wasi_ext", "setsid") => {
                 sh.charge_host(inst, 0)?;
@@ -1779,9 +1980,25 @@ impl Process {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn path_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, dir_fd: i32, path_ptr: u32, path_len: u32, oflags: i32, fdflags: i32, out_fd: u32) -> HostResult {
+    fn path_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, dir_fd: i32, path_ptr: u32, path_len: u32, oflags: i32, rights: u64, fdflags: i32, out_fd: u32) -> HostResult {
         sh.charge_host(inst, u64::from(path_len))?;
-        let Some(full) = self.resolve_rel(sh, inst.memory(), dir_fd, path_ptr, path_len)? else { return Ok(ERRNO_INVAL) };
+        // `O_CREAT` of a directory's name makes nothing
+        let found = if oflags & 1 == 0 {
+            self.resolve_there(sh, inst.memory(), dir_fd, path_ptr, path_len)?
+        } else {
+            match self.resolve_rel(sh, inst.memory(), dir_fd, path_ptr, path_len)? {
+                Ok((full, true)) => Err(match sh.vfs.stat(&vfs::parent_of(&full))? {
+                    None => ERRNO_NOENT,
+                    Some(above) if above.kind == NodeKind::Dir => vfs::ERRNO_ISDIR,
+                    Some(_) => ERRNO_NOTDIR,
+                }),
+                other => other.map(|(full, _)| full),
+            }
+        };
+        let full = match found {
+            Ok(full) => full,
+            Err(errno) => return Ok(errno),
+        };
         let fd = self.table.open_slot(self.next_fd);
         if fd < 0 {
             return Ok(ERRNO_MFILE);
@@ -1829,6 +2046,7 @@ impl Process {
                 None => self.install(sh, fd, OpenFd::new(FdKind::Device, &full, true, false, Vec::new())),
                 Some(t) => {
                     let Some(&desc) = self.table.files.get(&t) else { return Ok(ERRNO_BADF) };
+                    sh.descs[desc].refs += 1;
                     self.table.files.insert(fd, desc);
                     self.next_fd = fd + 1;
                 }
@@ -1839,22 +2057,34 @@ impl Process {
         if trunc && st.read_only {
             return Ok(ERRNO_ROFS);
         }
-        let (data, base) = if trunc {
-            Default::default()
-        } else {
-            match sh.vfs.open_committed(&full)? {
-                Some(bytes) => (bytes, true),
+        // A file without its owner's write bit is opened to read. One made here is written through this descriptor
+        let sealed = !st.read_only && st.mode & 0o200 == 0 && !sh.superuser;
+        if sealed && (trunc || rights & RIGHT_FD_WRITE != 0) {
+            return Ok(ERRNO_ACCES);
+        }
+        // Those who have the file open see what is written through this descriptor, and it sees what they write
+        let shared = sh.descs.iter().position(|d| d.opens(&full));
+        let (data, base) = match shared {
+            _ if trunc => Default::default(),
+            Some(i) => (sh.descs[i].data.clone(), sh.descs[i].base),
+            None => match sh.vfs.open_committed(&full)? {
+                Some(bytes) => (Rc::new(bytes), true),
                 None => sh.vfs.read_overlay(&full),
-            }
+            },
         };
         if trunc {
+            for d in sh.descs.iter_mut().filter(|d| d.opens(&full)) {
+                d.data = data.clone();
+                d.base = false;
+            }
             let rc = sh.vfs.write_file(&full, Vec::new(), 0o644)?;
             if rc != ERRNO_SUCCESS {
                 return Ok(rc);
             }
         }
-        let mut desc = OpenFd::new(FdKind::File, &full, !st.read_only, append, data);
-        desc.base = base;
+        let writable = !st.read_only && !sealed && (rights == 0 || rights & RIGHT_FD_WRITE != 0);
+        let file = shared.map_or(sh.descs.len(), |i| sh.descs[i].file);
+        let desc = OpenFd { data, base, file, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
         self.install(sh, fd, desc);
         set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
         Ok(ERRNO_SUCCESS)
@@ -1962,14 +2192,14 @@ impl Process {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn posix_spawn(&mut self, sh: &mut Shared, inst: &mut dyn Instance, path_ptr: i32, path_len: i32, argv: i32, len: i32, actions: i32, count: i32, out: i32) -> HostResult {
+    fn posix_spawn(&mut self, sh: &mut Shared, inst: &mut dyn Instance, path_ptr: i32, path_len: i32, argv: i32, len: i32, actions: i32, count: i32, out: Option<i32>) -> HostResult {
         sh.charge_host(inst, 0)?;
         if !(1..=4096).contains(&path_len) || !(0..=65536).contains(&len) || !(0..=256).contains(&count) {
             return Ok(ERRNO_INVAL);
         }
         {
             let mem = inst.memory();
-            if !valid(mem, path_ptr, i64::from(path_len)) || !valid(mem, argv, i64::from(len)) || !valid(mem, actions, i64::from(count) * 12) || !valid(mem, out, 4) {
+            if !valid(mem, path_ptr, i64::from(path_len)) || !valid(mem, argv, i64::from(len)) || !valid(mem, actions, i64::from(count) * 12) || out.is_some_and(|out| !valid(mem, out, 4)) {
                 return Ok(ERRNO_FAULT);
             }
         }
@@ -1988,7 +2218,10 @@ impl Process {
             return Ok(ERRNO_INVAL);
         }
         // It has its PID, and the job counts its pipe ends, once it is started (`reference.rs`)
-        let mut child = sh.inherit(&self.table, 0);
+        let mut child = match out {
+            Some(_) => sh.inherit(&self.table, 0),
+            None => sh.replacement(&self.table),
+        };
         let mut env: Option<Vec<(String, String)>> = None;
         let mut cwd: Option<String> = None;
         let mut max_fuel: Option<u64> = None;
@@ -2037,7 +2270,10 @@ impl Process {
             Ok(ERRNO_SUCCESS)
         })();
         match started {
-            Some((exe, launch)) => turn(Turn::Start { exe, launch, table: child, max_fuel, pid_out: out as u32 }),
+            Some((exe, launch)) => turn(match out {
+                Some(out) => Turn::Start { exe, launch, table: child, max_fuel, pid_out: out as u32 },
+                None => Turn::Exec { exe, launch, table: child, max_fuel },
+            }),
             None => {
                 sh.close_handles(&mut child);
                 result

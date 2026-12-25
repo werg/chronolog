@@ -107,7 +107,8 @@ topic answer.
 Host fuel charges, the fuel global synchronization, the order of range faults and the trap
 classification follow `wasi-proc-v3.ts`. A child's trap ends the whole run, classified with
 its own globals: `fuel_exhausted` when the fuel global is at or below zero,
-then `stack_exhausted` above the weighted depth 1024, else `trapped`. A call the profile does not
+then `stack_exhausted` above the weighted depth 65,536, else `trapped`. Where the guest itself has no room for a program's
+frames, nothing is proved. A call the profile does not
 cover stops the guest (`UNSUPPORTED_IMPORT`): nothing is proved rather than something different.
 The metering rewriter is also ported (`meter.rs`), so every engine runs the same metered program
 and `fuel.used` is the same number everywhere.
@@ -283,23 +284,23 @@ for a module that imports it; the `posix/v1` host refuses the call, so a run tha
 Cycle counts are exact. Times are upper bounds, since the computers ran other jobs too; those that name
 no computer are from one with 16 threads and 30 GB.
 
-**posix/v1 runs** (statement v2), with the reference image `5f8c0232…` and jets of the translator
-`681ffc1a…`. Proved on 2026-12-23 with `r0vm` 3.1.0 on an ARM computer, on 6 of its cores and without a
-graphics card. Rows without a time were only executed.
+**posix/v1 runs** (statement v2), with the reference image `214f7d54…` and jets of the translator
+`5e5961b7…`. Proved on 2026-12-25 with `r0vm` 3.1.0 on 4 threads of an x86-64 computer, without a
+graphics card and beside other work. Rows without a time were only executed.
 
-| Run | Fuel used | Engine | User / total cycles | Segments | Running | Proving the segments | Joining them | In all |
-| --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,104 | reference | 1,101,600 / 1,835,008 | 4 (po2 19) | | | | |
-| | | jet | 266,177 / 524,288 | 1 (po2 19) | 0.02 s | 51 s | 11 s | 1 min 02 s |
-| `drive-cat` (121 KB Rust `tool` module) | 18,159 | reference | 42,453,052 / 48,758,784 | 47 (po2 20) | | | | |
-| | | jet | 864,492 / 1,572,864 | 2 (po2 20) | | | | |
-| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,397,209 / 3,670,016 | 4 (po2 20) | 0.07 s | 6 min 33 s | 1 min 15 s | 7 min 48 s |
-| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 21,714 | reference | 42,820,692 / 49,283,072 | 47 (po2 20) | | | | |
-| | | jet | 833,442 / 1,572,864 | 2 (po2 20) | 0.06 s | 2 min 47 s | 33 s | 3 min 19 s |
+| Run | Fuel used | Engine | User / total cycles | Segments | In all |
+| --- | ---: | --- | ---: | --- | ---: |
+| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,079 | reference | 1,179,255 / 2,097,152 | 4 (po2 19) | |
+| | | jet | 269,827 / 524,288 | 1 (po2 19) | 5 min 38 s |
+| `drive-cat` (121 KB Rust `tool` module) | 14,032 | reference | 50,329,990 / 57,671,680 | 55 (po2 20) | |
+| | | jet | 869,177 / 1,572,864 | 2 (po2 20) | |
+| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,449 | reference | 2,753,011 / 4,325,376 | 9 (po2 19) | 49 min 48 s |
+| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 16,744 | reference | 50,725,121 / 57,671,680 | 55 (po2 20) | |
+| | | jet | 839,043 / 1,572,864 | 3 (po2 19) | 12 min 05 s |
 
-Over 80% of the time is the proof of the segments: about 1 min 50 s for a full one of 2^20 cycles, half
-of that for 2^19. Joining takes about 11 s for each segment, to make its proof one that can be joined, and 11 s for each
-join. Peak memory was 4.8 GB at po2 19 and 9.6 GB at po2 20, and every receipt is about 225 KB. The
+Nearly all of the time is the proof of the segments, and it grows with the total cycles. An ARM computer
+with 6 free cores took between a quarter and a sixth of these times for an earlier guest. Peak memory was 4.8 GB at
+po2 19 and 9.6 GB at po2 20, and every receipt is about 225 KB. The
 `drive-mv-dir` jet proves the one `move` a one-shot run stages for a directory rename. The committed
 receipts are `proofs/wasi/fixtures/proofs/notes-jet` and `drive-mv-dir-jet` (jets) and
 `proofs/wasi/fixtures/proofs/pipeline` (reference), each verified in `wasi-process-proof.test.ts`.

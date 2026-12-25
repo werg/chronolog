@@ -329,10 +329,21 @@ own continuation and receipt checks.
 The v3 process host and its WASI continuations provide `wasi_ext` by default. Each call returns an `i32` WASI errno (zero on success). Arguments are `i32` except the `i64` file offset. Pointers address little-endian guest memory. There is no host process, filesystem or network access.
 
 - `pipe(fds)` writes two descriptors, read end first. Use Preview 1 `fd_read`, `fd_write` and `fd_close` for pipes and sockets. `dup2(old, new)` aliases an open description, including its cursor. A full stream or empty live pipe returns `AGAIN`; closing the last writer permits EOF, and closing the last reader makes writes fail with `PIPE`.
-- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` starts a program beside the one that calls ([who runs](#processes-as-posix-programs-expect)), on the same fuel and with a copy of its descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) `[4, ptr, len]` (start in an absolute working directory) or `[5, lo, hi]` (the most fuel the child may use, a positive safe integer in two u32 words: see [Program limits](#program-limits)); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). `waitpid` waits for the child; with `WNOHANG` it answers at once. `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2. A process with 128 children it has not reaped (4,096 with `posix-processes-v1`) gets `EAGAIN` from `posix_spawn`.
+- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` starts a program beside the one that calls ([who runs](#processes-as-posix-programs-expect)), on the same fuel and with a copy of its descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) `[4, ptr, len]` (start in an absolute working directory) or `[5, lo, hi]` (the most fuel the child may use, a positive safe integer in two u32 words: see [Program limits](#program-limits)); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). `waitpid` waits for the child; with `WNOHANG` it answers at once. A `pid` of -1 is any child: of those that have ended the one that did first, in the order of turns, and `statusOut` then holds 8 bytes, the status and that child's PID; without children it is `ECHILD`. `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2. A process with 128 children it has not reaped (4,096 with `posix-processes-v1`) gets `EAGAIN` from `posix_spawn`.
+- `proc_exec(path, pathLen, argv, argvLen, actions, count)` puts that program in the place of the one that calls. Paths, arguments, actions, errnos and fuel are `posix_spawn`'s; what is found before the start (`NOENT`, `NOEXEC`, `ACCES`, `INVAL`, a failed action) is the answer, and the caller goes on as it was. Otherwise the call does not return: the process keeps its PID, parent, children and unreaped children, its descriptors (the actions close the close-on-exec ones) with their `O_NONBLOCK`, its file locks and the signals queued for it, and the directory and environment unless actions 3 and 4 give others. The old program's memory is dropped and it takes no signal itself (`sig_catch` starts anew). `waitpid` sees only the new program's end; in the first process the run or job ends as the new program does. A control file that an action closes is sent. A program that cannot stop may call it.
 - `fd_stat(fd, out)` and `path_stat(dirfd, flags, path, length, out)` return a 64-byte Preview 1 filestat followed by the low nine permission bits in a little-endian u32. Both use the same path rules as the corresponding Preview 1 queries. The path flags accept only the lookup-follow bit. An invalid buffer returns EFAULT. The mode describes the node, independent of how the caller opened it. Read-only mounts remove write bits. This metadata grants no access.
 - `tty_get(fd, record)` and `tty_set(fd, action, record)` read and set the mode of the process's terminal as a 52-byte `chronolog-tty/v1` record: `iflag`, `oflag`, `cflag`, `lflag` (u32), `cc[32]`, then `cols` and `rows` (u16), with Linux flag and `V*` numbering. The size is the terminal's and `tty_set` ignores it. Actions are 0 (now), 1 (after output drains, which it always has) and 2 (also discard unread input). A descriptor that is not the terminal answers `NOTTY` (59), a closed one `BADF`. Only proc-tree processes with a `tty` have a terminal: their standard descriptors and `/dev/tty` (`NXIO` without one). The host applies the mode to input as it arrives: canonical lines with `VERASE`, `VWERASE`, `VKILL` and `VEOF`, `ICRNL`/`INLCR`/`IGNCR`/`ISTRIP`, echo with `ECHOCTL`/`ECHOE`/`ECHOK`/`ECHOKE`, and `ISIG` characters that discard unread input (unless `NOFLSH`) and queue `SIGINT`, `SIGQUIT` or `SIGTSTP`. Output gets `OPOST`/`ONLCR`/`OCRNL`. Descriptors 1 and 2 both write to the terminal, as on a POSIX tty: a process with a `tty` records what it writes to stderr in `stdout`, in the order of the writes, and so does a child's stderr delivered to it (`stderr` stays empty). CPython's banner, prompts and tracebacks therefore show in the terminal. A process without a terminal keeps the two streams apart. `VTIME`, `VLNEXT`, `VREPRINT`, flow control and baud rates have no effect. Terminal descriptors lack the seek and tell rights, which is how Preview 1 libcs recognize a tty. A read with nothing readable answers `AGAIN` and suspends the process at its next poll point (unless `O_NONBLOCK` is set, or raw mode has `VMIN` 0); retrying after the resume makes the read block. A proc-tree process starts in raw mode when spawned with `tty.raw`, otherwise cooked, and its record shows the mode as `tty.raw` (no `ICANON`) and `tty.echo`.
-- `sig_next(out)` takes the oldest pending signal number from the process's inbox (terminal `ISIG` characters and proc-tree `signal`/`resize` deliveries), or stores 0. Taking one cancels the wait of a read or poll that has just answered `AGAIN`, so the guest can run its handler first.
+- `proc_kill(pid, signal)` and `sig_catch(low, high)` send signals between the processes of a one-shot run with `posix-processes-v1` and of a long-running job ([signals](#signals-between-processes)); in other one-shot runs and in proofs they are `ENOSYS`.
+- `fd_lock(fd, operation)` takes or gives up an advisory lock on the whole file (or directory) `fd` is open on,
+  without waiting: 1 shared, 2 exclusive, 8 unlock (`flock`'s numbers); 17 and 18 only ask whether 1 or 2 could be
+  taken. `AGAIN` when another open description holds what excludes it, `BADF` for no descriptor, `INVAL` for another
+  operation, a pipe, a socket or a standard stream. A libc waits by asking again after a turn of the others. The lock
+  belongs to the open description: `dup` and `fork` share it, a second `open` of the file does not, also in the same
+  process (unlike `fcntl`'s record locks, which a libc has to build on this), and it goes when the last descriptor is
+  closed or its processes end. There are no byte ranges and no owner to read back. The file is the one of that name:
+  removing the name or renaming another file onto it leaves what comes there unlocked. Locks are between the processes
+  of one job, never between runs, and a checkpoint keeps them.
+- `sig_next(out)` takes the oldest pending signal number from the process's inbox (terminal `ISIG` characters, proc-tree `signal`/`resize` deliveries and `proc_kill`), or stores 0. Taking one cancels the wait of a read or poll that has just answered `AGAIN`, so the guest can run its handler first.
 - In a proc-tree quantum, `poll_oneoff` answers what is ready now; otherwise it answers `AGAIN` and suspends the process until input arrives or its earliest clock deadline (`waitReason` `input` with `waitTimeoutMs`, or `stdin` without a clock). Relative clocks restart on each call, so a libc that retries should convert them to absolute ones. Waiting only on descriptors that no delivery can make ready is `DEADLK`.
 - A proc-tree quantum also answers `fd_pread` on files (`SPIPE` on stdio, pipes and sockets) and `path_readlink` on drive links. It keeps no times a process can set: `fd_filestat_set_times` and `path_filestat_set_times` answer `NOTSUP`.
 - A proc-tree process mounts packages read-only at `/pkg/<name>`, through the same package view as a one-shot run: the descriptor's `packages` with the process's `spawn` `packages` over them. They are step inputs and part of the process's `stateRoot`, so a replay and a fork read the same bytes, and a narrowed `vfsAllow` does not hide them. Reading them records no drive read. A package file open across a suspension is reopened from the package on resume and never copied into the checkpoint. Creating or truncating under `/pkg` answers `ROFS`, writing to a package file `BADF`. Outside `/mnt` and `/pkg` only the root directory exists: a missing path there is `NOENT` (a program probing a search path such as `/usr/lib/python3.13` moves on), and creating one is `ROFS` (`INVAL` in a one-shot run, whose namespaces are its own).
@@ -341,6 +352,18 @@ The v3 process host and its WASI continuations provide `wasi_ext` by default. Ea
 - `sock_open(domain, type, fdOut)` accepts `AF_UNIX` (1) or `AF_INET` (2) and `SOCK_STREAM` (1) or `SOCK_DGRAM` (2). `sock_bind(fd, addr, len)` and `sock_connect(fd, addr, len)` use absolute Unix paths or literal `127.0.0.1:port` UTF-8 strings. Stream servers call `sock_listen(fd, backlog)` then `sock_accept(fd, fdOut)`. `sock_poll(fds, count, readyOut)` checks `{i32 fd, i16 events, i16 revents}` records without blocking; masks are `POLLIN` (1), `POLLOUT` (4), `POLLERR` (8), `POLLHUP` (16) and `POLLNVAL` (32).
 
 The local namespace is bounded to 128 endpoints with 64 KiB socket receive rings and at most 256 queued datagrams per endpoint. A pipe holds 64 KiB, and a job has at most 8,192 pipe ends. Pipes and sockets report Preview 1 `fdstat` (`O_NONBLOCK` where it was set) and `filestat` (bytes queued), and take part in `poll_oneoff`. Descriptor numbers are below 1024. A process can hold 128 mappings of up to 16 MiB each, subject to its linear memory limit.
+
+**Paths**, in every run, mean what they do in Linux. `..` steps out of a directory that is there
+(`missing/..` is `ENOENT`, `file/..` `ENOTDIR`). A path that ends in `/` or `/.` names a directory:
+a file there is `ENOTDIR`, and `path_open` with `O_CREAT` makes nothing (`EISDIR`). The empty path is
+`ENOENT`. `fd_sync` and `fd_datasync` of a descriptor that is not open are `EBADF`.
+
+A file whose mode lacks its owner's write bit (`chmod 444`; a drive can hold one from an earlier run) is
+opened to read only: asking for the write right or for `O_TRUNC` is `EACCES`, in every run, long-running
+program and proof. A descriptor opened before the mode changed still writes, as does the one that made the
+file, whatever mode it asked for. A run or job whose first process was started with `UID=0` in its
+environment (how the OS marks `sudo`) is not refused; what a program sets for itself or a child later does
+not count. Directories, reading and running are not governed by modes, and neither are removing and renaming.
 
 ## Processes as POSIX programs expect
 
@@ -359,7 +382,12 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   (`process-workers.ts`; [how](FASTER_PROGRAMS.md#at-the-same-time-with-the-same-result)). Its calls are answered in the order above, so nothing in the result shows it.
 - **Waiting.** `waitpid`, a read of an empty pipe, a write to a full one and `poll_oneoff` on pipes stop the process
   there; with `WNOHANG` or `O_NONBLOCK` they answer `EAGAIN`. A `poll` with a time limit, as each
-  sleep is, elapses once no other process can go on. A pipe holds 64 KiB. A write of up to 4,096 bytes goes in
+  sleep is, elapses once no other process can go on, or once the run has used, since the wait began, the work of that
+  much time: 1,500,000,000 fuel for a second (`PROCESS_WORK_PER_SECOND`), so `sleep 1; kill` gets its turn beside a
+  process that never stops. It is decided between turns, in their fixed order: limits that come at one boundary go by
+  when they are due, then by PID. While one waits so, a process that computes gives up its turn as to one that is ready.
+  The clocks count as before (the monotonic one a microsecond for each unit of fuel), so a deadline given as a time on
+  them also passes when that clock reaches it. A pipe holds 64 KiB. A write of up to 4,096 bytes goes in
   whole or waits; a longer one goes in as room comes and answers with all of it, or with `O_NONBLOCK` with what fitted.
 - **Bounds.** Nothing counts the processes a run starts, nor how deep. Each start (`posix_spawn`, `spawn`, `fork`)
   charges 1,000,000 fuel (`WASI_PROC_V3_PROCESS_START_FUEL`) as `wasmOps`, so `maxFuel` ends a program that never stops
@@ -385,8 +413,30 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   it `ENOSYS`. Where it waits, the others go on from inside its call; the child it starts runs after those that are ready,
   and a pipe takes 64 MiB from it. `waitpid` with `WNOHANG` lets the others go on first. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8
   besides its frames) a start is `EAGAIN`. A run in which one waits or starts another is not provable.
+- <a id="signals-between-processes"></a>**Signals.** `proc_kill(pid, signal)` of a process of the run, 0 to 64: 0 only
+  asks whether it is there; `ESRCH` for a PID that is none (one that ended and is not waited for is still there, and takes
+  nothing). `pid` is one process: a libc resolves its own group itself. A signal that the target takes itself is queued
+  for its `sig_next`, once however often it is sent, and ends a wait of the target: its `fd_read`, `fd_write`,
+  `waitpid` or `poll` answers `EAGAIN`, whatever came in since, so that a libc runs the handler and then asks again or
+  answers `EINTR` (a write that had put something in says how much instead). While one is queued none of these waits:
+  what there is to give is given, else it is `EAGAIN`. Any other ends the target at once, and `waitpid` reads the signal, except SIGCHLD, SIGCONT, SIGURG, SIGWINCH and
+  the stop signals, which change nothing. A process that ends itself this way does not return from the call; the run's
+  first process then ends the run with exit code `128 + n` and `signal: n` in its output. A signal takes effect at the
+  sender's call, which has its place in the order of turns, also when the target computes in a worker.
+  The host does not see a libc's handlers: `sig_catch(low, high)` names, as a mask of 64 bits (bit `n - 1` for signal
+  `n`), the signals that the process handles, ignores or blocks. It replaces the mask; SIGKILL and SIGSTOP are never in
+  it. A `fork` keeps it, a `posix_spawn` starts with none. In a long-running job the calls are the same, without the
+  field: the checkpoint keeps each process's mask and the signals queued for it, and a signal ends a wait in the same way. What the job's inbox delivers (`ISIG`, proc-tree `signal`) goes by its
+  own [rules](#a-long-running-job), not by the mask.
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
+- **Deep calls.** A program's calls nest up to 65,536 units of depth ([the rules](WASM_RULES.md#3-weighted-call-depth)), about as many as in
+  the 8 MiB of stack it has on Linux. The fastest form of a program has 1,024 of them on the engine's stack. A run in which one needs
+  more begins again with that program in the form that keeps its frames in memory, and this device remembers it. One that has no such form (the
+  programs that cannot stop) ends at 1,024.
+- **Fuel after a crash.** The others go on with exactly the fuel that was left when a process crashed. The fast form does not know it
+  ([why](OWN_PAUSING.md#1-fuel-in-a-register)), so the run begins again with that program in the form that does. A program that the run itself wrote, such as
+  the ones `configure` tries, has that form from the start.
 - **Programs that cannot start.** Starting a file or package that would be refused as a run's own
   program, whose segments lie outside its memory or tables, or that has no `_start` is `ENOEXEC`
   (`proc:not_executable` from `chronolog_proc.spawn`). That is decided before any of it runs: what a
@@ -421,9 +471,9 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   pipes included, as a shell's `<(command)` needs.
 - **Descriptor numbers.** A new descriptor gets the lowest number that is free, as POSIX has it. 3 stays the
   root directory's, also when a program closed it. In the other runs `path_open` counts upwards.
-- **Hard links.** `path_link` is `ENOTSUP`. A drive keeps a file under its path, so a second name
-  would be a second file, and a write to one would not show in the other. Git then renames, and an
-  archiver has to copy. (Without the field it is `ENOSYS`.)
+- **Hard links.** There are none, on the drive or in `/tmp`, in any run: `path_link` is `EPERM`, as on a file system
+  without them. A drive keeps a file under its path, so a second name would be a second file, and a write to one would
+  not show in the other. A program falls back on a rename or a copy.
 - **Modes and times.** `path_chmod(dirfd, path, len, mode)` and `fd_chmod(fd, mode)` set a mode, and
   `fd_filestat_set_times` and `path_filestat_set_times` a modification time (an access time reads as
   the modification time). A linked program (a module that exports `_start`) is executable until its
@@ -562,6 +612,17 @@ to `maxMemoryBytes` in each file. A write past that fails with `FBIG` and writes
 the drive in pages is changed in place whatever its size; one stored as a blob counts with all its
 bytes as soon as it is changed. Files of `/src` and the control files are written whole, so there
 the size itself is held to `maxMemoryBytes`.
+
+**Descriptor 3 is the root directory for a libc**, which reaches every path by it. A program doesn't know that, so
+paths are found from 3 also after it closed the number or put a file or a pipe there, in the programs it starts too, and
+`fd_prestat_get` goes on naming it. Only a directory of the program's own at 3 is what paths from 3 begin in.
+
+**A file open more than once is one file**, as on Linux: what is written through one descriptor shows
+in all others at once, in every process of the run and after a checkpoint, and an `O_TRUNC` empties it for
+all. A rename takes it along. Once it is removed, or another file is renamed over it, those who have it
+open go on with it, and what they write shows in no path. A descriptor opened without the right to write
+(`O_RDONLY`) answers `EBADF` to a write, and `fcntl(F_GETFL)` says so. If somebody else puts another file at the
+path between two steps, a resident process keeps the one it has open, and an `open` from then on gets the new one.
 
 **What a run changes in `/src` lands as one commit when it ends.** A resident process keeps its changes
 in its checkpoint until then: each step sees what the earlier ones wrote, on any device, and the
@@ -1010,7 +1071,8 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
   signal is a recorded input of the step and the boundary is a fuel count, so the executing
   replica, a trusting one and a reopened one agree on where it landed. A signal to a process that
   has ended is refused (`proc:already_terminated`). Under `polls: 'fuel'` and `'io'` the same
-  default actions apply at their stops.
+  default actions apply at their stops. A `proc_kill` from another process of the job does not wait for a boundary:
+  it acts at the call, by the target's [mask](#signals-between-processes).
 - **All processes of a job stop.** What it starts runs in the same slices and takes signals at the same
   boundaries ([a long-running job](#a-long-running-job)).
 - **A run this device prepares can be aborted.** `LogApplicationSession.submit` and `simulate`
@@ -1083,7 +1145,7 @@ whatever its processes did in it. They run by the schedule of a one-shot run ([w
 from step to step: where a step ends within a turn, the same process goes on with the rest of it in the next. So the
 processes take the same turns, and the job gives the same output and fuel, however it is cut into steps.
 
-- **What can be a process.** `fork`, `posix_spawn` of a package command, of a file in `/tmp` or on the drive, and what those
+- **What can be a process.** `fork`, `posix_spawn` and `proc_exec` of a package command, of a file in `/tmp` or on the drive, and what those
   start, at any depth. The program is made to stop where it waits when it is first needed, unless its package has that build
   ready (`tool.continuation`, or a kept build). One of which no such form can be made (several tables or memories) is `ENOEXEC`.
 - **Waiting.** `waitpid`, a read of an empty pipe, a write to a full one, `poll`, a sleep, a read of the terminal and an HTTP request

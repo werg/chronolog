@@ -7,7 +7,7 @@
 //! `fork`: the same instructions give it the same memory and the same frames.
 
 use crate::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
-use crate::meter::{WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT};
+use crate::meter::{WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH};
 use crate::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use crate::statement::{Invocation, ModuleIdentity};
 use crate::{classify, conclude, setup, End};
@@ -20,7 +20,7 @@ use core::cell::RefCell;
 use core::fmt;
 use wasmi::{
     AsContextMut, Caller, CompilationMode, Config, Engine, Error, Extern, ExternType, Func, Global, Linker, Memory, Module, ResumableCall,
-    ResumableCallHostTrap, Store, Val,
+    ResumableCallHostTrap, Store, TrapCode, Val,
 };
 
 const COPY_PAGE: usize = 4096;
@@ -223,8 +223,8 @@ pub fn config() -> Config {
         .floats(true)
         .consume_fuel(false)
         .compilation_mode(CompilationMode::LazyTranslation)
-        // The injected depth meter traps at 1024 weighted frames; never trap earlier.
-        .set_max_recursion_depth(4096)
+        // The injected depth meter ends a program first. The engine's own limit is no outcome of the program's (`enter`)
+        .set_max_recursion_depth(WASM_MAX_CALL_DEPTH as usize + 64)
         .set_max_stack_height(64 * 1024 * 1024);
     c
 }
@@ -423,6 +423,7 @@ fn go_on(live: &mut Live) -> Result<Option<Turn>, End> {
         Ok(ResumableCall::OutOfFuel(_)) => Err(End::Stopped(Stop::Fault("ENGINE: fuel is the program's own".to_string()))),
         Err(e) => match stopped(&e) {
             Some(stop) => Err(End::Stopped(stop)),
+            None if e.as_trap_code() == Some(TrapCode::StackOverflow) => Err(End::Stopped(Stop::Fault("ENGINE: no room for the frames of a program".to_string()))),
             None if e.as_trap_code().is_some() => Err(live.trap()),
             None => Err(End::Stopped(Stop::Fault(alloc::format!("ENGINE: {e}")))),
         },
@@ -535,9 +536,10 @@ impl Job {
             Ok(None) => return Ok(None),
             Err(end) => return classify(&mut self.sh, &mut live.inst(), end).map(Some),
         };
-        if proc.program.whole {
+        // Taking its place ends the program, so one that cannot stop may
+        if proc.program.whole && !matches!(how, Turn::Exec { .. }) {
             let call = match how {
-                Turn::Again | Turn::After => "wait",
+                Turn::Again | Turn::After | Turn::Exec { .. } => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
@@ -565,6 +567,22 @@ impl Job {
                     }
                 }
                 self.measure(pid, live.memory_bytes());
+            }
+            Turn::Exec { exe, launch, mut table, max_fuel } => {
+                let program = self.ctx.child(&self.sh, exe)?;
+                self.sh.schedule.holds(pid, 0);
+                // The new ends first: a pipe that only this process holds stays
+                for end in self.sh.pipe_ends(&table) {
+                    self.sh.schedule.open(pid, end);
+                }
+                table.pid = pid as i32;
+                let limits = self.sh.executables[exe].limits.max_fuel;
+                let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
+                let (sink, depth) = (live.process().sink, live.process().depth());
+                let new = JobProcess::new(program, budget, Process::build(launch, table, sink, depth));
+                let mut was = core::mem::replace(proc, new).into_process().expect("process");
+                self.sh.close_handles(was.table_mut());
+                proc.process.as_mut().expect("process").keep(&was);
             }
             Turn::Fork { pid_out } => {
                 if self.measure(pid, live.memory_bytes()) {

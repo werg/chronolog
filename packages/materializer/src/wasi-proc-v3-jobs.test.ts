@@ -236,3 +236,229 @@ describe('a job in steps', () => {
     expect(await parts(casRef(await forks.cas.put(new TextEncoder().encode('{"format":"other","memoryBytes":1}'), [], 'public')), [])).toEqual({ whole: [], programs: [], memories: [] })
   })
 })
+
+describe('signals between the processes of a job', () => {
+  const SIGNALS = `
+    (import "wasi_ext" "proc_kill" (func $kill (param i32 i32) (result i32)))
+    (import "wasi_ext" "sig_catch" (func $catch (param i32 i32) (result i32)))
+    (import "wasi_ext" "sig_next" (func $next (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+    ;; How the child ${'`'}pid${'`'} ended: its signal, then its exit code
+    (func $reap (param $pid i32)
+      (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
+      (call $num (i32.and (i32.load (i32.const 36)) (i32.const 127)))
+      (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8))))
+    ;; A byte through the pipe at 16: the child says it is there, the parent waits for it
+    (func $ready (call $put (i32.load (i32.const 20)) (i32.const 64) (i32.const 1)))
+    (func $await
+      (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
+      (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8))))`
+
+  it('ends one that waits or computes, and reaches one that takes the signal itself, however the steps are cut', async () => {
+    const program = await job(`(module ${PRELUDE} ${SIGNALS}
+      (func (export "_start") (local $pid i32)
+        (drop (call $pipe (i32.const 16)))
+        (drop (call $pipe (i32.const 24)))
+        ;; One that reads a pipe nothing is written to
+        (local.set $pid (call $dofork))
+        (if (i32.eqz (local.get $pid)) (then
+          (call $ready)
+          (drop (call $read (i32.load (i32.const 24)) (i32.const 0) (i32.const 1) (i32.const 8)))
+          (call $exit (i32.const 9))))
+        (call $await)
+        (call $num (call $kill (local.get $pid) (i32.const 15)))
+        (call $reap (local.get $pid))
+        ;; It is gone
+        (call $num (call $kill (local.get $pid) (i32.const 15)))
+        ;; One that never stops by itself
+        (local.set $pid (call $dofork))
+        (if (i32.eqz (local.get $pid)) (then (loop $on (drop (call $yield)) (br $on))))
+        (call $num (call $kill (local.get $pid) (i32.const 9)))
+        (call $reap (local.get $pid))
+        ;; One that takes SIGTERM: it is queued, the child takes it and exits as it likes
+        (local.set $pid (call $dofork))
+        (if (i32.eqz (local.get $pid)) (then
+          (drop (call $catch (i32.const 16384) (i32.const 0)))
+          (call $ready)
+          (loop $w (drop (call $yield)) (br_if $w (i32.eqz (block (result i32) (drop (call $next (i32.const 44))) (i32.load (i32.const 44))))))
+          (call $num (i32.load (i32.const 44)))
+          (call $exit (i32.const 5))))
+        (call $await)
+        (call $num (call $kill (local.get $pid) (i32.const 15)))
+        (call $reap (local.get $pid))
+        ;; Refused: no such process, no such signal
+        (call $num (call $kill (i32.const 99) (i32.const 15)))
+        (call $num (call $kill (local.get $pid) (i32.const 65)))))`)
+    const whole = (await runAll(program, 100_000_000)).at(-1)!
+    expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: '00 15 00 71 00 09 00 00 15 00 05 71 28 ' })
+    const warm = await runAll(program, 300)
+    expect(warm.length).toBeGreaterThan(3)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: whole.stdout })
+    for (const memory of ['cold', 'eager'] as const) expect(await runAll(program, 300, memory)).toEqual(warm)
+  })
+
+  it('waits for any child, and ends a wait for a signal that is taken, also one whose pipe has closed since', async () => {
+    const program = await job(`(module ${PRELUDE} ${SIGNALS}
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+      (func $any
+        (i64.store (i32.const 48) (i64.const 0))
+        (call $num (call $waitpid (i32.const -1) (i32.const 48) (i32.const 0)))
+        (call $num (i32.shr_u (i32.load (i32.const 48)) (i32.const 8)))
+        (call $num (i32.load (i32.const 52))))
+      (func (export "_start") (local $pid i32)
+        (if (i32.eqz (call $dofork)) (then (drop (call $yield)) (drop (call $yield)) (drop (call $yield)) (call $exit (i32.const 1))))
+        (if (i32.eqz (call $dofork)) (then (call $exit (i32.const 2))))
+        (call $any) (call $any) (call $any)
+        ;; A child that takes SIGTERM waits in a read; its parent signals it and closes the other end
+        (drop (call $pipe (i32.const 16)))
+        (drop (call $pipe (i32.const 24)))
+        (local.set $pid (call $dofork))
+        (if (i32.eqz (local.get $pid)) (then
+          (drop (call $catch (i32.const 16384) (i32.const 0)))
+          (drop (call $close (i32.load (i32.const 28))))
+          (call $ready)
+          (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
+          (call $num (call $read (i32.load (i32.const 24)) (i32.const 0) (i32.const 1) (i32.const 8)))
+          (drop (call $next (i32.const 44)))
+          (call $num (i32.load (i32.const 44)))
+          (call $exit (i32.const 5))))
+        (call $await)
+        (call $num (call $kill (local.get $pid) (i32.const 15)))
+        (drop (call $close (i32.load (i32.const 28))))
+        (call $reap (local.get $pid))))`)
+    const whole = (await runAll(program, 100_000_000)).at(-1)!
+    expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: '00 02 03 00 01 02 12 00 00 00 06 15 00 05 ' })
+    const warm = await runAll(program, 300)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', stdout: whole.stdout })
+    for (const memory of ['cold', 'eager'] as const) expect(await runAll(program, 300, memory)).toEqual(warm)
+  })
+
+  it('ends the job\'s first process by a child\'s signal or its own', async () => {
+    const byChild = await job(`(module ${PRELUDE} ${SIGNALS}
+      (func (export "_start")
+        (if (i32.eqz (call $dofork)) (then (call $num (call $kill (i32.const 1) (i32.const 15))) (call $exit (i32.const 0))))
+        (loop $on (drop (call $yield)) (br $on))))`)
+    const ended = (await runAll(byChild, 400)).at(-1)!
+    expect(ended).toMatchObject({ status: 'exited', exitCode: 143, signal: 15, stdout: '00 ' })
+    const own = await job(`(module ${PRELUDE} ${SIGNALS}
+      (func (export "_start")
+        ;; SIGCHLD ends nothing
+        (call $num (call $kill (i32.const 1) (i32.const 17)))
+        (drop (call $kill (i32.const 1) (i32.const 2)))
+        (call $num (i32.const 1))))`)
+    expect((await runAll(own, 100_000_000)).at(-1)).toMatchObject({ status: 'exited', exitCode: 130, signal: 2, stdout: '00 ' })
+  })
+
+  it('keeps what a process by itself takes, and the signal that waits for it, from step to step', async () => {
+    const alone = await job(`(module ${PRELUDE} ${SIGNALS}
+      (func (export "_start") (local $i i32)
+        (drop (call $catch (i32.const 512) (i32.const 0)))
+        (call $num (call $kill (i32.const 1) (i32.const 10)))
+        (loop $on (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $on (i32.lt_u (local.get $i) (i32.const 2000))))
+        (drop (call $next (i32.const 44)))
+        (call $num (i32.load (i32.const 44)))))`)
+    const warm = await runAll(alone, 300)
+    expect(warm.length).toBeGreaterThan(3)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: '00 10 ' })
+    expect(await runAll(alone, 300, 'cold')).toEqual(warm)
+  })
+})
+
+describe('exec in a job', () => {
+  const EXEC = `
+    (import "wasi_ext" "proc_exec" (func $exec (param i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_ext" "proc_ids" (func $ids (param i32) (result i32)))
+    (import "wasi_ext" "proc_kill" (func $kill (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_ext" "fd_lock" (func $lock (param i32 i32) (result i32)))
+    (import "wasi_ext" "sig_catch" (func $catch (param i32 i32) (result i32)))
+    (data (i32.const 144) "pkg/who")
+    ;; A description of its own of a package's program, to lock
+    (func $file (result i32)
+      (drop (call $open (i32.const 3) (i32.const 0) (i32.const 144) (i32.const 7) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 48)))
+      (i32.load (i32.const 48)))
+    (data (i32.const 96) "/pkg/who")
+    (data (i32.const 112) "/pkg/none")
+    (data (i32.const 128) "/pkg/spin")
+    (func $run (param $path i32) (param $n i32) (param $actions i32) (result i32)
+      (call $exec (local.get $path) (local.get $n) (i32.const 0) (i32.const 0) (i32.const 300) (local.get $actions)))
+    ;; How the child ${'`'}pid${'`'} ended: its signal, then its exit code
+    (func $reap (param $pid i32)
+      (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
+      (call $num (i32.and (i32.load (i32.const 36)) (i32.const 127)))
+      (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8))))
+    ;; Standard output goes to the pipe at 16, and neither end of it stays by its own number
+    (func $redirect
+      (i32.store (i32.const 300) (i32.const 1)) (i32.store (i32.const 304) (i32.load (i32.const 20))) (i32.store (i32.const 308) (i32.const 1))
+      (i32.store (i32.const 312) (i32.const 2)) (i32.store (i32.const 316) (i32.load (i32.const 16)))
+      (i32.store (i32.const 324) (i32.const 2)) (i32.store (i32.const 328) (i32.load (i32.const 20))))
+    (func $drain (local $n i32)
+      (loop $more
+        (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 64))
+        (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8)))
+        (local.set $n (i32.load (i32.const 8)))
+        (if (local.get $n) (then (call $put (i32.const 1) (i32.const 600) (local.get $n)) (br $more)))))`
+  /** Its PID and parent, then it works a while and exits 7. */
+  const WHO = `(module ${PRELUDE} ${EXEC} (func (export "_start") (local $i i32)
+    (drop (call $ids (i32.const 200)))
+    (call $num (i32.load (i32.const 200))) (call $num (i32.load (i32.const 204)))
+    (loop $on (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $on (i32.lt_u (local.get $i) (i32.const 2000))))
+    (call $exit (i32.const 7))))`
+  const SPIN = `(module ${PRELUDE}
+    (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+    (func (export "_start") (call $put (i32.const 1) (i32.const 64) (i32.const 1)) (loop $on (drop (call $yield)) (br $on))))`
+  const packages = { who: WHO, spin: SPIN }
+
+  it('puts the program in the place of a fork\'s copy, which keeps its PID and parent, and goes on where there is none', async () => {
+    const parent = await job(`(module ${PRELUDE} ${EXEC} (func (export "_start") (local $pid i32)
+      (drop (call $pipe (i32.const 16)))
+      (local.set $pid (call $dofork))
+      (if (i32.eqz (local.get $pid)) (then
+        ;; Refused: there is no such package, and the copy goes on
+        (call $num (call $run (i32.const 112) (i32.const 9) (i32.const 0)))
+        (call $redirect)
+        (call $num (call $run (i32.const 96) (i32.const 8) (i32.const 3)))
+        (call $exit (i32.const 1))))
+      (drop (call $close (i32.load (i32.const 20))))
+      (call $drain)
+      (call $num (local.get $pid))
+      (call $reap (local.get $pid))
+      ;; The program that takes the place has the lock of the one before, and takes no signal that one took: a signal
+      ;; to the PID that the parent knows ends it
+      (drop (call $pipe (i32.const 16)))
+      (local.set $pid (call $dofork))
+      (if (i32.eqz (local.get $pid)) (then
+        (drop (call $lock (call $file) (i32.const 2)))
+        (drop (call $catch (i32.const 16384) (i32.const 0)))
+        (call $redirect)
+        (drop (call $run (i32.const 128) (i32.const 9) (i32.const 3)))
+        (call $exit (i32.const 1))))
+      (drop (call $close (i32.load (i32.const 20))))
+      (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 0) (i32.const 8)))
+      (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
+      (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8)))
+      (call $num (call $lock (call $file) (i32.const 1)))
+      (drop (call $kill (local.get $pid) (i32.const 15)))
+      (call $reap (local.get $pid))
+      (call $num (call $lock (call $file) (i32.const 1)))))`, { packages })
+    const whole = (await runAll(parent, 100_000_000)).at(-1)!
+    expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: '44 02 01 02 00 07 06 15 00 00 ' })
+    const warm = await runAll(parent, 400)
+    expect(warm.length).toBeGreaterThan(3)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: whole.stdout })
+    for (const memory of ['cold', 'eager'] as const) expect(await runAll(parent, 400, memory)).toEqual(warm)
+  })
+
+  it('takes the first process\'s place, whose end is the new program\'s, however the steps are cut', async () => {
+    const alone = await job(`(module ${PRELUDE} ${EXEC} (func (export "_start")
+      (drop (call $run (i32.const 96) (i32.const 8) (i32.const 0)))
+      (call $exit (i32.const 1))))`, { packages })
+    const whole = (await runAll(alone, 100_000_000)).at(-1)!
+    expect(whole).toMatchObject({ status: 'exited', exitCode: 7, stdout: '01 00 ' })
+    const warm = await runAll(alone, 300)
+    expect(warm.length).toBeGreaterThan(3)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 7, stdout: '01 00 ' })
+    for (const memory of ['cold', 'eager'] as const) expect(await runAll(alone, 300, memory)).toEqual(warm)
+  })
+})

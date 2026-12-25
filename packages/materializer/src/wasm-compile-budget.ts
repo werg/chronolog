@@ -21,6 +21,7 @@
  */
 import { assertWasmEngineLimits } from './wasm-engine-limits.js'
 import { WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
+import { simdOpInfo } from './wasm-rules.js'
 
 /** The most locals × control constructs (block, loop, if, try, try_table) one function may have. */
 export const WASM_COMPILE_BUDGET = 1 << 24
@@ -131,6 +132,14 @@ function countBlocks(r: WasmReader, end: number): number {
       if (sub === 8 || sub === 10 || sub === 12 || sub === 14) { r.u32(); r.u32(); continue }
       if (sub === 9 || sub === 11 || sub === 13 || (sub >= 15 && sub <= 17)) { r.u32(); continue }
       throw new WasmModuleRejectedError(`compile_cost_0xfc_${sub}`)
+    }
+    if (op === 0xfd) {
+      const sub = r.u32(), imm = simdOpInfo(sub)?.imm
+      if (imm === undefined) throw new WasmModuleRejectedError(`compile_cost_0xfd_${sub}`)
+      if (imm === 'v128' || imm === 'shuffle') r.skip(16)
+      if (imm === 'memarg' || imm === 'memarg_lane') skipMemArg(r)
+      if (imm === 'lane' || imm === 'memarg_lane') r.skip(1)
+      continue
     }
     throw new WasmModuleRejectedError(`compile_cost_0x${op.toString(16)}`)
   }

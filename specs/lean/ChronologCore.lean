@@ -1112,9 +1112,10 @@ def ChainReaches (trusted : Nat → Prop)
 theorem totalFuel_append (c1 c2 : List QuantumStep) :
     totalFuel (c1 ++ c2) = totalFuel c1 + totalFuel c2 := by
   induction c1 with
-  | nil => simp [totalFuel]
+  | nil => exact (Nat.zero_add _).symm
   | cons s rest ih =>
-    simp only [List.cons_append, totalFuel, ih, Nat.add_assoc]
+    show s.fuelUsed + totalFuel (rest ++ c2) = s.fuelUsed + totalFuel rest + totalFuel c2
+    rw [ih, Nat.add_assoc]
 
 /-- Any valid non-empty quantum chain telescopes from `(head.prevRam, head.prevCkpt, head.stepIndex)`
     to `(last.nextRam, last.nextCkpt, head.stepIndex + steps.length - 1)` with every step VK trusted. -/
@@ -1135,30 +1136,19 @@ theorem chain_telescope (trusted : Nat → Prop) (steps : List QuantumStep)
   | cons s rest ih =>
     cases rest with
     | nil =>
-      simp only [ChainValid] at hvalid
-      refine ⟨?_, ?_, ?_⟩
-      · simp
-      · simp only [List.head_cons, List.getLast_singleton, List.length_singleton,
-          Nat.add_sub_cancel]
-        exact ⟨hvalid, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      refine ⟨rfl, ⟨hvalid, rfl, rfl, rfl, rfl, rfl, rfl⟩, ?_⟩
       · intro x hx
         cases hx with
         | head => exact hvalid
         | tail _ h => cases h
     | cons s₂ tail =>
-      simp only [ChainValid] at hvalid
-      rcases hvalid with ⟨ht1, hidx, hram, hckpt, hrest⟩
+      obtain ⟨ht1, hidx, hram, hckpt, hrest⟩ := hvalid
       have hne2 : s₂ :: tail ≠ [] := List.cons_ne_nil s₂ tail
       obtain ⟨hlastIdx, hreach, hall⟩ := ih hne2 hrest
-      have hlenEq :
-          s₂.stepIndex + (s₂ :: tail).length - 1 = s.stepIndex + (s :: s₂ :: tail).length - 1 := by
-        simp only [List.length_cons, ← hidx]
-        omega
-      refine ⟨?_, ?_, ?_⟩
-      · rw [List.getLast_cons hne2, List.head_cons, ← hlenEq]
-        exact hlastIdx
-      · rw [List.head_cons, List.getLast_cons hne2]
-        refine ⟨ht1, rfl, rfl, rfl, ?_⟩
+      have hlenEq : s₂.stepIndex + tail.length = s.stepIndex + (tail.length + 1) := by
+        rw [← hidx, Nat.add_assoc, Nat.add_comm 1]
+      refine ⟨hlastIdx.trans hlenEq, ⟨ht1, rfl, rfl, rfl, ?_⟩, ?_⟩
+      · show ChainReaches trusted (s.stepIndex + 1) s.nextRam s.nextCkpt (s.stepIndex + (tail.length + 1)) _ _ _
         rw [hidx, hram, hckpt, ← hlenEq]
         exact hreach
       · intro x hx
@@ -1184,17 +1174,11 @@ theorem chain_append_valid (trusted : Nat → Prop)
       cases c2 with
       | nil => exact False.elim (h2ne rfl)
       | cons t ts =>
-        simp only [List.getLast_singleton] at hRam hCkpt hStep
-        simp only [List.head_cons] at hRam hCkpt hStep
-        simp only [ChainValid] at hv1
         exact ⟨hv1, hStep, hRam, hCkpt, hv2⟩
     | cons s₂ tail =>
-      simp only [ChainValid] at hv1
-      rcases hv1 with ⟨ht1, hidx, hram1, hckpt1, hrest⟩
+      obtain ⟨ht1, hidx, hram1, hckpt1, hrest⟩ := hv1
       have hne2 : s₂ :: tail ≠ [] := List.cons_ne_nil s₂ tail
-      simp only [List.getLast_cons hne2] at hRam hCkpt hStep
-      have htail := ih hne2 hrest hRam hCkpt hStep
-      exact ⟨ht1, hidx, hram1, hckpt1, htail⟩
+      exact ⟨ht1, hidx, hram1, hckpt1, ih hne2 hrest hRam hCkpt hStep⟩
 
 structure VkAttestation where
   signer : Nat

@@ -15,8 +15,16 @@ use alloc::format;
 pub const WASM_RULES_VERSION: &str = "chronolog-wasm-rules/v2";
 /// What a stretch may charge at most for code behind the first `br_if` or `if` in it (docs/WASM_RULES.md, section 2).
 pub const WASM_STRETCH_OVERRUN: i64 = 16;
-pub const WASM_MAX_CALL_DEPTH: i64 = 1024;
+/// `PROCESS_MAX_CALL_DEPTH` of the runtime: how deep the calls of a process may nest.
+pub const WASM_MAX_CALL_DEPTH: i64 = 65_536;
+/// `WASM_MAX_CALL_DEPTH` of the runtime: no engine's stack has room for a frame heavier than this.
+pub const WASM_HEAVIEST_FRAME: i64 = 1024;
 pub const WASM_LOCALS_PER_DEPTH_UNIT: u64 = 16;
+/// What a frame whose parameters and locals weigh `locals` adds to the depth: past every limit when it is too heavy.
+pub fn frame_weight(locals: u64) -> i64 {
+    let units = 1 + ((locals + 3) / WASM_LOCALS_PER_DEPTH_UNIT) as i64;
+    if units > WASM_HEAVIEST_FRAME { WASM_MAX_CALL_DEPTH + 1 } else { units }
+}
 const WASM_BULK_BYTES_SHIFT: u8 = 6;
 const VAL_V128: u8 = 0x7b;
 const CANONICAL_F32X4_NAN: [u8; 16] = [
@@ -536,7 +544,7 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
     let scratch_grow = scratch_i32 + 3;
     let scratch_v128 = scratch_i32 + 4;
     let mut body_out = Vec::with_capacity(body.len() * 2 + 64);
-    let weight = 1 + ((local_weight + 3) / WASM_LOCALS_PER_DEPTH_UNIT) as i64;
+    let weight = frame_weight(local_weight);
     let exit = depth_exit_sequence(m.depth_global, weight);
     depth_enter_sequence(&mut body_out, m.depth_global, weight);
     body_out.push(0x02);

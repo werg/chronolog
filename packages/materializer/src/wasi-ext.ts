@@ -1,12 +1,12 @@
 import { base64ToBytes, bytesToBase64, decodeUtf8 } from '@chronolog/canonical'
 import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
-import { PROCESS_PIPE_ATOMIC, type PipeEnd, type ProcessSchedule } from './process-schedule.js'
+import { PROCESS_PIPE_ATOMIC, PROCESS_WORK_PER_SECOND, type PipeEnd, type ProcessSchedule } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
-const NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PERM = 63, PIPE = 64
+const NOMEM = 48, NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PERM = 63, PIPE = 64
 const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, MAX_DATAGRAMS = 256
 /** The pipe ends and sockets of a job. */
 const MAX_JOB_ENDPOINTS = 8192
@@ -36,9 +36,45 @@ export const POSIX_SPAWN_LIMITS: ExtSpawnLimits = { argBytes: 2 * 1024 * 1024, a
 const PID_MAX = 4_194_304
 interface FileDescription {
   readonly kind: string
+  /** Where it is open. */
+  readonly path: string
   readonly writable: boolean
   /** A file's content. */
   readonly content?: { readonly byteLength: number; readInto(offset: number, out: Uint8Array): unknown }
+}
+
+/** `fd_lock`'s operations, with `flock`'s numbers; `LOCK_TEST` added to a lock only asks whether it could be taken. */
+export const LOCK_SH = 1, LOCK_EX = 2, LOCK_UN = 8, LOCK_TEST = 16
+
+/**
+ * The advisory locks of one job's processes (`fd_lock`): of whole files, held by open descriptions, which
+ * `fork` and `dup` share. A lock goes when no process has a descriptor of its holder any more.
+ */
+export class FileLocks {
+  /** By holder: whether its lock is exclusive. */
+  readonly held = new Map<{ readonly path: string }, boolean>()
+
+  /** `open`: every description a process of the job has a descriptor of. An errno. */
+  take(file: { readonly path: string }, op: number, open: () => Iterable<unknown>): number {
+    if (op === LOCK_UN) {
+      this.held.delete(file)
+      return 0
+    }
+    const exclusive = (op & LOCK_EX) !== 0
+    let live: Set<unknown> | undefined
+    for (const [holder, holds] of this.held) {
+      if (holder === file || holder.path !== file.path || !(exclusive || holds)) continue
+      if ((live ??= new Set(open())).has(holder)) return AGAIN
+      this.held.delete(holder)
+    }
+    if ((op & LOCK_TEST) === 0) this.held.set(file, exclusive)
+    return 0
+  }
+
+  /** The file at `path` was removed or replaced: what comes there is another, which nothing holds. */
+  drop(path: string): void {
+    for (const holder of this.held.keys()) if (holder.path === path) this.held.delete(holder)
+  }
 }
 
 interface Endpoint {
@@ -85,6 +121,7 @@ export interface StoredWasiExt {
 
 // One local namespace for a synchronous process tree. Only numeric references cross a checkpoint.
 export class LocalNetwork {
+  readonly locks = new FileLocks()
   readonly endpoints = new Map<number, Endpoint>()
   nextId = 1
 
@@ -193,8 +230,15 @@ export class ExtDescriptors<F extends FileDescription> {
     for (const fd of [...this.handles.keys()]) this.close(fd)
   }
 
-  inherit(pid = 0): ExtDescriptors<F> {
-    const child = new ExtDescriptors(new Map(this.files), this.net, pid, this.pid, this.first)
+  /** The table of the program that takes this process's place (`proc_exec`): its descriptors, until the actions close some. */
+  replacement(): ExtDescriptors<F> {
+    const next = this.inherit(this.pid, this.ppid)
+    for (const fd of this.nonblock) next.nonblock.add(fd)
+    return next
+  }
+
+  inherit(pid = 0, ppid = this.pid): ExtDescriptors<F> {
+    const child = new ExtDescriptors(new Map(this.files), this.net, pid, ppid, this.first)
     for (const [fd, id] of this.handles) {
       this.net.endpoints.get(id)!.refs++
       child.handles.set(fd, id)
@@ -233,20 +277,39 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly schedule: ProcessSchedule
   /** What a pipe takes from this process before it waits: more from one that cannot be stopped there. */
   readonly capacity: number
-  /** Starts the child, whose PID is the schedule's next, with the table it is to have, and stops for it if it runs first. An errno when it cannot. */
-  readonly start: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => number
+  /**
+   * Starts the child, whose PID is the schedule's next, with the table it is to have, and stops for it if it runs first. An errno
+   * when it cannot. `replaces`: the program takes the place of this process (`proc_exec`) and no child is made.
+   */
+  readonly start: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions, replaces: boolean) => number
+  /** Ends the program that has started its replacement, in a host that does not stop it (`started`). */
+  readonly leave?: () => never
   /** The process stops at this call. `again`: when it goes on it makes the call again; `after`: it goes on after it. */
   readonly stop: (how: 'again' | 'after' | 'yields') => number
   /** For a start that has to be asked again: the child, or the errno of one whose program does not run. */
   readonly started?: () => number | { readonly pid: number } | undefined
   /** The process may wait for what is outside the job, so its host says how a poll waits. */
   readonly outside?: true
+  /** `kill` of a process of the job: an errno. A process that ends itself does not return. */
+  readonly kill?: (pid: number, signal: number) => number
+  /** The signals that the process takes itself (bit n-1 for signal n): a `kill` queues them for `sig_next`. */
+  readonly catches?: (signals: bigint) => void
+  /** The fuel the run has used, by which a time limit passes while others compute. Not of a host that waits `outside`. */
+  readonly used?: () => number
+  /** Whether a signal that the process takes itself is queued for it: no call of its then waits, but answers `AGAIN`. */
+  readonly signalled?: () => boolean
+  /** Every description that a live process of the job has a descriptor of. */
+  readonly open: () => Iterable<F>
 }
 
 /** The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux. */
 export const SIGXCPU = 24
 /** The signals that end a process whose program trapped, and one whose call stack ran out. */
 export const SIGILL = 4, SIGSEGV = 11, SIGKILL = 9
+/** The signals that end nothing by default: SIGCHLD, SIGCONT, SIGURG, SIGWINCH and the stop signals. */
+export const SIGNALS_NOT_ENDING: ReadonlySet<number> = new Set([17, 18, 19, 20, 21, 22, 23, 28])
+/** SIGKILL and SIGSTOP, which no process takes itself. */
+export const SIGNALS_NOT_CAUGHT = 1n << 8n | 1n << 18n
 
 interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
@@ -465,15 +528,17 @@ export class WasiExt<F extends FileDescription> {
     return 0
   }
 
-  private spawn(pathPtr: number, pathLen: number, argv: number, len: number, actions: number, count: number, out: number): number {
+  /** `posix_spawn`, and `proc_exec`, which has nowhere to write a PID (`out` null). */
+  private spawn(pathPtr: number, pathLen: number, argv: number, len: number, actions: number, count: number, out: number | null): number {
+    const replaces = out === null
     const { scheduler } = this.host, { schedule } = scheduler, started = scheduler.started?.()
     if (typeof started === 'number') return started
-    if (started !== undefined) { this.put(out, started.pid); return 0 }
+    if (started !== undefined) { this.put(out!, started.pid); return 0 }
     this.host.charge()
     const limits = this.host.spawnLimits ?? SPAWN_LIMITS
     if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > limits.argBytes || count < 0 || count > 256) return INVAL
-    if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || !this.valid(out, 4)) return FAULT
-    if (schedule.childrenOf(this.table.pid) >= limits.children || schedule.nextPid >= PID_MAX) return AGAIN
+    if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || (!replaces && !this.valid(out, 4))) return FAULT
+    if (!replaces && (schedule.childrenOf(this.table.pid) >= limits.children || schedule.nextPid >= PID_MAX)) return AGAIN
     this.host.charge(pathLen + len + count * 12)
     const path = this.text(pathPtr, pathLen)
     if (path === undefined) return INVAL
@@ -484,8 +549,8 @@ export class WasiExt<F extends FileDescription> {
     const args = len ? argText.split('\0') : [path]
     if (args.at(-1) === '') args.pop()
     if (args.length > limits.args) return INVAL
-    const pid = schedule.nextPid
-    const child = this.table.inherit(pid), view = this.view()
+    const pid = replaces ? this.table.pid : schedule.nextPid
+    const child = replaces ? this.table.replacement() : this.table.inherit(pid), view = this.view()
     const options: { env?: Record<string, string>; cwd?: string; maxFuel?: number } = {}
     let runs = false
     try {
@@ -508,11 +573,12 @@ export class WasiExt<F extends FileDescription> {
         else rc = INVAL
         if (rc) return rc
       }
-      const errno = scheduler.start(path, args, child, options)
+      const errno = scheduler.start(path, args, child, options, replaces)
       if (errno !== 0) return errno
       runs = true
       if (scheduler.started !== undefined) return scheduler.stop('again')
-      this.put(out, pid)
+      if (replaces) scheduler.leave!()
+      this.put(out!, pid)
       return 0
     } finally {
       if (!runs) child.closeHandles()
@@ -615,14 +681,31 @@ export class WasiExt<F extends FileDescription> {
    */
   /**
    * A poll that found nothing waits for the first of its pipes that changes. One with a time limit, as every sleep is, lets the
-   * others go on as long as one of them can, since no time passes while they do not. Answers whether the process stops.
+   * others go on: it elapses once none of them can, or once they have done the work of that much time since it began
+   * (`PROCESS_WORK_PER_SECOND`). `limit`: what is left of it, in nanoseconds. Answers whether the process stops.
    */
-  private waitForPipes(ends: readonly PipeEnd[], limited: boolean): number | null {
-    const { scheduler: { schedule, stop } } = this.host
-    if (limited ? schedule.ready.length === 0 : ends.length === 0) return null
-    if (limited) schedule.pass(this.table.pid); else schedule.waitFor(this.table.pid, ends)
+  private waitForPipes(ends: readonly PipeEnd[], limit: bigint | null): number | null {
+    const { scheduler: { schedule, stop, used } } = this.host, { pid } = this.table
+    const timer = schedule.timer(pid)
+    // A time limit that is over is something to deliver, which comes before a signal
+    if (limit !== null && timer?.elapsed === true) return null
+    if (this.signalled()) {
+      schedule.awake(pid)
+      return AGAIN
+    }
+    if (limit === null) {
+      if (ends.length === 0) return null
+      schedule.waitFor(pid, ends)
+    } else {
+      const now = used!(), work = (limit * BigInt(PROCESS_WORK_PER_SECOND) + 999_999_999n) / 1_000_000_000n
+      const due = timer?.due ?? now + Number(work < BigInt(Number.MAX_SAFE_INTEGER) ? work : BigInt(Number.MAX_SAFE_INTEGER))
+      if (now >= due || !schedule.contended) return null
+      schedule.sleep(pid, ends, due)
+    }
     return stop('again')
   }
+
+  private signalled(): boolean { return this.host.scheduler.signalled?.() === true }
 
   /** The pipe ends that a poll asks about. */
   private polledPipes(inPtr: number, count: number): PipeEnd[] {
@@ -634,13 +717,25 @@ export class WasiExt<F extends FileDescription> {
   private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean): number {
     const { schedule, capacity, stop } = this.host.scheduler, { pid } = this.table
     let size = 0
+    if (wait && schedule.interrupted(pid)) {
+      // A write that had put something in answers with that; anything else only says that there is a signal
+      if (!write || this.table.sent === 0) return AGAIN
+      size = this.table.sent
+      this.table.sent = 0
+      this.host.charge(size + vectors.length * 8)
+      this.put(out, size)
+      return 0
+    }
+    // What can be delivered is; a signal that is queued only takes the place of the wait
+    const waits = wait && !this.signalled()
     if (write) {
       // A write that waits goes in as room comes, and answers with all of it, as on Linux
       for (size = this.table.sent; ;) {
-        const room = schedule.mayWrite(pid, pipe, total - size, wait, capacity)
+        const room = schedule.mayWrite(pid, pipe, total - size, waits, capacity)
         if (room === 'EPIPE') { if (size === 0) return PIPE; else break }
         if (room < Math.min(total - size, 1)) {
-          if (!wait) return AGAIN
+          // One that a signal ends has written what has gone in
+          if (!waits) { if (size === 0) { this.table.sent = 0; return AGAIN } break }
           this.table.sent = size
           return stop('again')
         }
@@ -650,8 +745,8 @@ export class WasiExt<F extends FileDescription> {
       }
       this.table.sent = 0
     } else {
-      const bytes = schedule.read(pid, pipe, total, wait)
-      if (bytes === null) return wait ? stop('again') : AGAIN
+      const bytes = schedule.read(pid, pipe, total, waits)
+      if (bytes === null) return waits ? stop('again') : AGAIN
       for (const vector of vectors) {
         const part = bytes.subarray(size, size + vector.length)
         vector.set(part)
@@ -670,6 +765,10 @@ export class WasiExt<F extends FileDescription> {
     if (count <= 0 || count > MAX_FDS) return { rc: INVAL }
     if (!this.valid(inPtr, count * 48) || !this.valid(outPtr, count * 32) || !this.valid(neventsPtr, 4)) return { rc: FAULT }
     this.host.charge(count * 48, count)
+    if (this.host.scheduler.schedule.interrupted(this.table.pid)) {
+      this.host.scheduler.schedule.awake(this.table.pid)
+      return { rc: AGAIN }
+    }
     const view = this.view()
     const events: { userdata: bigint; error: number; type: number; nbytes: bigint; hangup: boolean }[] = []
     let deadline: bigint | null = null
@@ -704,9 +803,10 @@ export class WasiExt<F extends FileDescription> {
     if (!events.length) {
       const ends = this.polledPipes(inPtr, count)
       if (this.host.scheduler.outside === true) return { rc: 0, block: deadline, ends }
-      const stops = this.waitForPipes(ends, deadline !== null)
+      const stops = this.waitForPipes(ends, deadline)
       return stops === null ? { rc: 0, block: deadline } : { rc: stops }
     }
+    this.host.scheduler.schedule.awake(this.table.pid)
     const memory = this.host.memory()
     memory.fill(0, outPtr >>> 0, (outPtr >>> 0) + events.length * 32)
     events.forEach((event, i) => {
@@ -752,14 +852,23 @@ export class WasiExt<F extends FileDescription> {
     },
     posix_spawn: (path: number, n: number, argv: number, len: number, actions: number, count: number, out: number) =>
       this.spawn(path, n, argv, len, actions, count, out),
+    proc_exec: (path: number, n: number, argv: number, len: number, actions: number, count: number) =>
+      this.spawn(path, n, argv, len, actions, count, null),
     waitpid: (pid: number, out: number, options: number) => {
       this.host.charge()
       if (options & ~1) return INVAL
-      if (!this.valid(out, 4)) return FAULT
-      const { scheduler } = this.host, wait = !(options & 1), ended = scheduler.schedule.reap(this.table.pid, pid, wait)
+      // Any child (-1) answers with its status and then its PID
+      const any = pid === -1
+      if (!this.valid(out, any ? 8 : 4)) return FAULT
+      const { scheduler } = this.host, { schedule } = scheduler, me = this.table.pid
+      if (!(options & 1) && schedule.interrupted(me)) return AGAIN
+      const wait = !(options & 1) && !this.signalled(), child = any ? schedule.firstEnded(me) : pid
+      if (child === null) return CHILD
+      const ended = schedule.reap(me, child, wait)
       if (ended === 'ECHILD') return CHILD
       if (ended === null) return wait ? scheduler.stop('again') : AGAIN
       this.put(out, ended.signal !== null ? ended.signal & 0x7f : (ended.exitCode & 255) << 8)
+      if (any) this.put((out >>> 0) + 4, child)
       return 0
     },
     mmap: (_addr: number, len: number, prot: number, flags: number, fd: number, offset: bigint, out: number) =>
@@ -816,6 +925,26 @@ export class WasiExt<F extends FileDescription> {
       this.host.charge()
       if (!this.valid(out, 4)) return FAULT
       this.put(out, this.host.nextSignal?.() ?? 0)
+      return 0
+    },
+    proc_kill: (pid: number, signal: number) => {
+      this.host.charge()
+      return this.host.scheduler.kill?.(pid, signal) ?? NOSYS
+    },
+    /** The mask's halves: signals 1-32 and 33-64. */
+    fd_lock: (fd: number, op: number) => {
+      this.host.charge()
+      const file = this.table.files.get(fd)
+      if (file === undefined) return this.table.handles.has(fd) ? INVAL : BADF
+      // Only what has a name in a file system is locked
+      if ((file.kind !== 'file' && file.kind !== 'dir') || ![LOCK_SH, LOCK_EX, LOCK_UN, LOCK_TEST | LOCK_SH, LOCK_TEST | LOCK_EX].includes(op)) return INVAL
+      return this.table.net.locks.take(file, op, this.host.scheduler.open)
+    },
+    sig_catch: (low: number, high: number) => {
+      this.host.charge()
+      const { catches } = this.host.scheduler
+      if (catches === undefined) return NOSYS
+      catches((BigInt(low >>> 0) | BigInt(high >>> 0) << 32n) & ~SIGNALS_NOT_CAUGHT)
       return 0
     },
     /** This process's PID and its parent's (0 for the namespace's first process). */

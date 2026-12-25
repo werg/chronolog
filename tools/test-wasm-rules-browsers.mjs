@@ -21,7 +21,7 @@ const corpus = JSON.parse(readFileSync(corpusPath, 'utf8'))
 
 const browserEntry = `
 import { base64ToBytes } from './packages/canonical/src/index.ts'
-import { instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WasmModuleRejectedError } from './packages/materializer/src/wasm-instrumentation.ts'
+import { instrumentWasmModule, PROCESS_MAX_CALL_DEPTH, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WasmModuleRejectedError } from './packages/materializer/src/wasm-instrumentation.ts'
 import { compilePausing, PAUSE_MEMORY } from './packages/materializer/src/wasm-pausing.ts'
 import { PausingRunner } from './packages/materializer/src/wasm-pausing-run.fixture.ts'
 
@@ -63,7 +63,7 @@ function makeWasiImports(getMem, getFuel, hostWrap = fn => fn()) {
 function runMetered(wasm, maxFuel, maxMemoryBytes) {
   let bytes
   try {
-    bytes = instrumentWasmModule(wasm, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: maxMemoryBytes }).bytes
+    bytes = instrumentWasmModule(wasm, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: maxMemoryBytes, maxCallDepth: PROCESS_MAX_CALL_DEPTH }).bytes
   } catch (err) {
     if (err instanceof WasmModuleRejectedError) return { outcome: 'module_rejected', exitCode: null, stdout: '', fuelUsed: 0, rejectReason: err.reason }
     throw err
@@ -84,7 +84,7 @@ function runMetered(wasm, maxFuel, maxMemoryBytes) {
     if (err instanceof WebAssembly.RuntimeError) {
       const left = Number(box.fg.value)
       if (left <= 0) return { outcome: 'fuel_exhausted', exitCode: null, stdout: '', fuelUsed: maxFuel }
-      if (dg.value > 1024) return { outcome: 'stack_exhausted', exitCode: null, stdout: '', fuelUsed: maxFuel - left }
+      if (dg.value > PROCESS_MAX_CALL_DEPTH) return { outcome: 'stack_exhausted', exitCode: null, stdout: '', fuelUsed: maxFuel - left }
       return { outcome: 'trapped', exitCode: null, stdout: '', fuelUsed: maxFuel - left }
     }
     throw err

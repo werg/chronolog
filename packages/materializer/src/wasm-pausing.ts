@@ -272,7 +272,7 @@ type Wait = 'waits' | 'stops' | 'zero' | 'always'
 const WAITS: ReadonlyMap<string, Wait> = new Map([
   ['wasi_snapshot_preview1.fd_read', 'waits'], ['wasi_snapshot_preview1.fd_write', 'waits'], ['wasi_snapshot_preview1.poll_oneoff', 'waits'],
   ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'waits'], ['chronolog_proc.await_input', 'zero'],
-  ['wasi_ext.fork', 'stops'], ['wasi_ext.posix_spawn', 'stops'],
+  ['wasi_ext.fork', 'stops'], ['wasi_ext.posix_spawn', 'stops'], ['wasi_ext.proc_exec', 'stops'],
 ])
 /** Of a one-shot program (`forks`): the child it starts is there when the call returns. It comes home from a worker to load a library. */
 const FORKS: ReadonlyMap<string, Wait> = new Map([...WAITS, ['wasi_ext.posix_spawn', 'always'], ...Object.keys(DYNAMIC_LINK_FUNCTIONS).map((name): [string, Wait] => [`env.${name}`, 'stops'])])

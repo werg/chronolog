@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use chronolog_wasi_proof_core::admission;
 use chronolog_wasi_proof_core::cas::blob_dag_hash;
 use chronolog_wasi_proof_core::host::Stop;
-use chronolog_wasi_proof_core::meter::{WASM_LOCALS_PER_DEPTH_UNIT, WASM_STRETCH_OVERRUN};
+use chronolog_wasi_proof_core::meter::{frame_weight, WASM_STRETCH_OVERRUN};
 use wasmparser::{
     BlockType, CompositeInnerType, ConstExpr as WpConstExpr, DataKind, ElementItems, ElementKind,
     ExternalKind, Operator, Parser, Payload, TypeRef, ValType as WpValType,
@@ -756,7 +756,7 @@ fn compile_function(
         }
     }
     let num_locals = param_count + local_types.len() as u32;
-    let depth_weight = 1 + ((local_weight + 3) / WASM_LOCALS_PER_DEPTH_UNIT) as i64;
+    let depth_weight = frame_weight(local_weight);
 
     let mut fc = FuncCompiler {
         types,

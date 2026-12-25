@@ -31,7 +31,9 @@ Fuel is a signed 64-bit counter initialized to the invocation's budget.
 
 Every function entry adds `weight = 1 + floor((weightedParams + weightedLocals + 3) / 16)` to the call-depth counter (subtracted on return), where each scalar parameter/local (`i32`/`i64`/`f32`/`f64`) has weight **1** and each `v128` parameter/local has weight **4**.
 
-Exceeding `WASM_MAX_CALL_DEPTH` (`1024`, or the configured `maxDepth` for frame-spilling continuations) halts execution with `stack_exhausted`.
+Exceeding the limit halts execution with `stack_exhausted`. For a process (`wasi-proc-v3`) the limit is `PROCESS_MAX_CALL_DEPTH`, 65,536: 8 MiB of locals, the stack a program has on Linux. For a program that stops and resumes it is the configured `maxDepth`. Elsewhere it is `WASM_MAX_CALL_DEPTH`, 1,024, which every engine's own stack holds. A function whose weight is above 1,024 exceeds every limit.
+
+An engine keeps deep calls off its own stack, or refuses the run as a fault of the device. Its own stack's end is never an outcome.
 
 ## 4. NaN canonicalization
 

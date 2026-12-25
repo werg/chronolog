@@ -9,7 +9,15 @@ flags=("--remap-path-prefix=${CARGO_HOME:-${HOME}/.cargo}=/chronolog/cargo")
 if [[ -n "${CARGO_MANIFEST_DIR:-}" && -n "${CARGO_PKG_NAME:-}" ]]; then
   flags+=("--remap-path-prefix=${CARGO_MANIFEST_DIR}=/chronolog/rust/${CARGO_PKG_NAME}-${CARGO_PKG_VERSION:-0}")
 fi
-if [[ "${CARGO_PKG_NAME:-}" == chronolog-wasi-* || "${CARGO_PKG_NAME:-}" == chronolog-wasm-compiler || "${CARGO_MANIFEST_DIR:-}" == */proofs/wasi/sp1/sha2-sp1 ]]; then
+own=
+if [[ -n "${CHRONOLOG_EVERY_CRATE:-}" && -n "${CARGO_PKG_NAME:-}" ]]; then
+  # The SP1 guests: Cargo's metadata also has the host and the standard library's place in it, and functions are laid out by
+  # name. A crate may be there twice, for the host and the guest or with other features.
+  own="$(printf '%s\n' "$@" | sed -nE '/^(feature=|--target$)/p' | sort -u | sha256sum | cut -c1-16)"
+elif [[ "${CARGO_PKG_NAME:-}" == chronolog-wasi-* || "${CARGO_PKG_NAME:-}" == chronolog-wasm-compiler || "${CARGO_MANIFEST_DIR:-}" == */proofs/wasi/sp1/sha2-sp1 ]]; then
+  own=0
+fi
+if [[ -n "$own" ]]; then
   # Unlike many rustc flags, metadata values accumulate rather than override.
   args=()
   while (( $# )); do
@@ -18,6 +26,7 @@ if [[ "${CARGO_PKG_NAME:-}" == chronolog-wasi-* || "${CARGO_PKG_NAME:-}" == chro
     else args+=("$1"); shift
     fi
   done
-  set -- "${args[@]}" "-Cmetadata=${CARGO_PKG_NAME}-${CARGO_PKG_VERSION:-0}"
+  [[ "$own" == 0 ]] && own= || own="-$own"
+  set -- "${args[@]}" "-Cmetadata=${CARGO_PKG_NAME}-${CARGO_PKG_VERSION:-0}$own"
 fi
 exec "$rustc" "$@" "${flags[@]}"

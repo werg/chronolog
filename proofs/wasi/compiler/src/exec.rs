@@ -1132,9 +1132,10 @@ impl Job {
             Ok(None) => return Ok(None),
             Err(end) => return classify(&mut self.sh, live, end).map(Some),
         };
-        if proc.program.header.whole {
+        // Taking its place ends the program, so one that cannot stop may
+        if proc.program.header.whole && !matches!(how, Turn::Exec { .. }) {
             let call = match how {
-                Turn::Again | Turn::After => "wait",
+                Turn::Again | Turn::After | Turn::Exec { .. } => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
@@ -1162,6 +1163,22 @@ impl Job {
                     }
                 }
                 self.measure(pid, live.memory().len() as u64);
+            }
+            Turn::Exec { exe, launch, mut table, max_fuel } => {
+                let program = self.ctx.child(&self.sh, exe)?;
+                self.sh.schedule.holds(pid, 0);
+                // The new ends first: a pipe that only this process holds stays
+                for end in self.sh.pipe_ends(&table) {
+                    self.sh.schedule.open(pid, end);
+                }
+                table.pid = pid as i32;
+                let limits = self.sh.executables[exe].limits.max_fuel;
+                let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
+                let (sink, depth) = (proc.process.sink, proc.process.depth());
+                let new = JobProcess::new(program, budget, Process::build(launch, table, sink, depth));
+                let mut was = core::mem::replace(proc, new).process;
+                self.sh.close_handles(was.table_mut());
+                proc.process.keep(&was);
             }
             Turn::Fork { pid_out } => {
                 if self.measure(pid, live.memory().len() as u64) {

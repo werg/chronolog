@@ -8,7 +8,7 @@ import type { ProcessImage } from './process-image.js'
 import { readGlobals, writeGlobals, type StoppableInstances, type StoppableProgram } from './wasm-stoppable-calls.js'
 
 /** A library's build, opened and compiled. `key` names it: its source and memory cap. */
-export interface OpenLibrary { readonly key: string; readonly build: Uint8Array; readonly program: StoppableProgram; readonly module: WebAssembly.Module }
+export interface OpenLibrary { readonly key: string; readonly build: Uint8Array; readonly program: StoppableProgram; readonly module: WebAssembly.Module; /** For a program with exact traps. */ exact?: OpenLibrary }
 /** Those a process has loaded, by the hash of their source. */
 export type Libraries = ReadonlyMap<string, OpenLibrary>
 

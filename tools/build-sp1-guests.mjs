@@ -123,12 +123,15 @@ for (const g of selected) {
     '-C target-feature=+m',
     '-C relocation-model=static',
     '-C force-frame-pointers=no',
+    // Their names have ids that no one needs
+    '-C strip=symbols',
   ].join(' ')
   const env = {
     ...process.env,
     PATH: `${process.env.HOME ?? ''}/.cargo/bin:${process.env.PATH ?? ''}`,
     RUSTC_WRAPPER: `${root}proofs/wasi/scripts/rustc-reproducible.sh`,
     RUSTFLAGS: rustflags,
+    CHRONOLOG_EVERY_CRATE: '1',
   }
   const lockedArgs = existsSync(`${cwd}/Cargo.lock`) ? ['--locked'] : []
   const args = [

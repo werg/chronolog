@@ -20,6 +20,8 @@ use chronolog_wasm_compiler::rv64im::{
     ctx_off, emit_rv64im, eval_host_conv, eval_host_float_bin, eval_host_float_un, host_abi_off,
     Rv64Config, Rv64Image, CALL_FRAME_BYTES, SLOT_BYTES,
 };
+use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
+use chronolog_wasm_compiler::sp1_elf::stack_bytes;
 use chronolog_wasm_compiler::{compile_module, simd, CompiledModule, TargetArch};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,9 +37,8 @@ const CTX_BASE: u64 = 0x3000_0000;
 const HOST_STACK_BASE: u64 = 0x4000_0000;
 const HOST_STACK_SIZE: usize = 64 * 1024;
 const WASM_STACK_BASE: u64 = 0x5000_0000;
-const WASM_STACK_SIZE: usize = 4 * 1024 * 1024;
 const FP_STACK_BASE: u64 = 0x6000_0000;
-const FP_STACK_SIZE: usize = 256 * 1024;
+const FP_STACK_SIZE: usize = (WASM_MAX_CALL_DEPTH as usize + 4) * CALL_FRAME_BYTES as usize;
 const LINEAR_MEM_BASE: u64 = 0x8000_0000;
 const EXIT_SENTINEL_PC: u64 = 0xFFFF_FFFF_FFFF_FFF0;
 
@@ -143,12 +144,12 @@ impl Rv64Instance {
             }
         }
         let mut inst = Self {
+            wasm_stack: vec![0u8; stack_bytes(&module.funcs) as usize],
             module,
             image,
             cfg,
             ctx_mem: [0u8; 128],
             host_stack: vec![0u8; HOST_STACK_SIZE],
-            wasm_stack: vec![0u8; WASM_STACK_SIZE],
             fp_stack: vec![0u8; FP_STACK_SIZE],
             linear_mem,
             globals,
@@ -1023,9 +1024,9 @@ impl Rv64Job {
             Ok(None) => return Ok(None),
             Err(end) => return classify(&mut self.sh, live, end).map(Some),
         };
-        if proc.compiled.header.whole {
+        if proc.compiled.header.whole && !matches!(how, Turn::Exec { .. }) {
             let call = match how {
-                Turn::Again | Turn::After => "wait",
+                Turn::Again | Turn::After | Turn::Exec { .. } => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
@@ -1059,6 +1060,21 @@ impl Rv64Job {
                     }
                 }
                 self.measure(pid, live.memory().len() as u64);
+            }
+            Turn::Exec { exe, launch, mut table, max_fuel } => {
+                let (compiled, image) = self.ctx.child(&self.sh, exe)?;
+                self.sh.schedule.holds(pid, 0);
+                for end in self.sh.pipe_ends(&table) {
+                    self.sh.schedule.open(pid, end);
+                }
+                table.pid = pid as i32;
+                let limits = self.sh.executables[exe].limits.max_fuel;
+                let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
+                let (sink, depth) = (proc.process.sink, proc.process.depth());
+                let new = Rv64JobProcess { compiled, image, budget, process: Process::build(launch, table, sink, depth), live: None };
+                let mut was = core::mem::replace(proc, new).process;
+                self.sh.close_handles(was.table_mut());
+                proc.process.keep(&was);
             }
             Turn::Fork { pid_out } => {
                 if self.measure(pid, live.memory().len() as u64) {
