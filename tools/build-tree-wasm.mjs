@@ -29,12 +29,12 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 async function sourceDigest() {
   const files = ['Cargo.toml', 'Cargo.lock']
   for (const crate of ['tree', 'tree-wasm']) {
-    files.push(`${crate}/Cargo.toml`, ...(await readdir(join(core, crate, 'src'), { recursive: true })).filter(f => f.endsWith('.rs')).map(f => `${crate}/src/${f}`))
+    files.push(`${crate}/Cargo.toml`, ...(await readdir(join(core, crate, 'src'), { recursive: true })).filter(f => f.endsWith('.rs')).map(f => `${crate}/src/${f.replaceAll('\\', '/')}`))
   }
   files.sort()
   const h = createHash('sha256').update(FLAGS)
-  for (const f of files) h.update(`${f}\0`).update(await readFile(join(core, f))).update('\0')
-  h.update(await readFile(join(root, 'rust-toolchain.toml')))
+  for (const f of files) h.update(`${f}\0`).update((await readFile(join(core, f), 'utf8')).replaceAll('\r\n', '\n')).update('\0')
+  h.update((await readFile(join(root, 'rust-toolchain.toml'), 'utf8')).replaceAll('\r\n', '\n'))
   return { files: files.map(f => `rust/core/${f}`), sha256: h.digest('hex') }
 }
 
