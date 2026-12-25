@@ -3659,8 +3659,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const secret = named.at(-1)
   const secretless = secret?.relation === 'seat_secret' ? named.slice(0, -1) : named
   const joinParts = secretless.at(-1)?.relation === 'wrap_key' ? secretless.slice(0, -1) : secretless
-  const boundRedemption = joinParts.length === 2 && joinParts[0]!.relation === 'join' && ['redeem', 'seated'].includes(joinParts[1]!.relation)
-  const selfAdmission = joinParts.length === 1 && ['join', 'open_join', 'redeem', 'seated'].includes(joinParts[0]!.relation)
+  const allSeated = (parts: readonly Said[]): boolean => parts.length >= 1 && parts.every(a => a.relation === 'seated')
+  const boundRedemption = joinParts.length >= 2 && joinParts[0]!.relation === 'join' && (
+    (joinParts.length === 2 && joinParts[1]!.relation === 'redeem') || allSeated(joinParts.slice(1))
+  )
+  const selfAdmission = (joinParts.length === 1 && ['join', 'open_join', 'redeem'].includes(joinParts[0]!.relation)) || allSeated(joinParts)
   if ((assertions.length === 0 && entry.shown.length === 0) || (selfJoins.length > 0 && !selfAdmission && !boundRedemption)) {
     return reject('AUTHORITY_MALFORMED', 'a join stands alone in its entry')
   }

@@ -6,7 +6,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./native": "./src/native.ts",
-    "./indexeddb-browser": "./src/indexeddb-bytes-store.ts"
+    "./indexeddb-browser": "./src/indexeddb-bytes-store.ts",
+    "./merkle-pages": "./src/merkle-pages.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

@@ -83,6 +83,18 @@ describe('somebody comes in by the seat they have in another log', () => {
     expect(outcome(p.enter(ann))).toBe('ok')
     expect(early.map(({ who, seat, root }) => outcome(p.submit(who, [...seat.says], Math.max(p.now() + MIN, h.now()), root)))).toEqual(['ok', 'ok'])
   })
+
+  it('admits a person who holds multiple audiences on the source log in one self-admission entry', () => {
+    const h = home(), p = here(h), [ann] = h.people
+    h.ok(h.owner, [grant(pid(ann), 'admin')])
+    p.ok(p.owner, [grant(fromSubject('home', 'admin'), 'admin')])
+    const seat = ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), ann.id, h.now())!
+    expect(seat.says.length).toBe(2)
+    expect(outcome(p.say(ann, seat, [{ relation: 'display_name', displayName: 'Ann' }]))).toBe('ok')
+    expect(p.writes(ann)).toBe(true)
+    expect(can(p.state(), pid(ann), 'admit', PAGE, p.now())).toBe(true)
+    expectReplay(p)
+  })
 })
 
 describe('somebody who lost the right there', () => {

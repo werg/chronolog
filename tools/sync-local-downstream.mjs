@@ -54,7 +54,7 @@ function detectArtifactDir(targetDir, targetPkg) {
       if (slash > 0) return rel.slice(0, slash)
     }
   }
-  return 'test/artifacts'
+  return 'test/artifacts/external'
 }
 
 const { values, positionals } = parseArgs({
