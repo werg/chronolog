@@ -1706,7 +1706,8 @@ export class DerivationTable implements DeriveHost {
       }
       const topicState = Object.hasOwn(view.topics, topicName) ? await loadedTopic(view.topics, topicName) as JsonValue : null
       const binding = getOwn(view.topicBindings, topicName)
-      if (binding === undefined) return { value: topicState }
+      // A topic with no state yet answers null: an answer is JSON
+      if (binding === undefined) return { value: topicState ?? null }
       const res = await this.#options.sandbox.invoke({
         imports: binding.imports ?? view.imports,
         ...(view.topicBindings !== undefined ? { topicBindings: view.topicBindings } : {}),
@@ -1732,7 +1733,7 @@ export class DerivationTable implements DeriveHost {
         // The run that asks waits on the answer: a pooled host never queues it
         ...scheduled({ ...run, nested: true }),
       })
-      return res.ok ? { value: res.value } : { error: `${res.code}${res.detail ? `:${res.detail}` : ''}` }
+      return res.ok ? { value: res.value ?? null } : { error: `${res.code}${res.detail ? `:${res.detail}` : ''}` }
     }
   }
 

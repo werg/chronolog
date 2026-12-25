@@ -6,6 +6,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackage
 import {
   executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
+import { device } from './wasi-proc-v3-test-fixture.js'
 
 // Symbolic links and `/nix` in a one-shot run with `posix-processes-v1`.
 
@@ -205,4 +206,15 @@ it('syncs what is open, and answers EBADF for what is not', async () => {
     expect((await run([['make', 'tmp/f'], ['sync', '4'], ['datasync', '1'], ['close', '4'], ['sync', '4'], ['datasync', '4'], ['sync', '999']], { posix })).stdout)
       .toBe('00 00 00 00 08 08 08 ')
   }
+})
+
+it('answers for /proc where the process table is a topic nothing was written to', async () => {
+  const d = await device()
+  const look = async (path: string, procs: unknown) => {
+    const wasm = program([['open', path]])
+    const fn = await d.describeProgram(wasm, wasm, true)
+    return ((await d.table(fn)({}, { topics: { procs }, imports: {} } as never)).known.output as { stdout: string }).stdout
+  }
+  expect(await look('proc/self/exe', undefined)).toBe('44 ')
+  expect(await look('proc/7/cmdline', { procs: { '7': { command: 'x' } } })).toBe('00 ')
 })
