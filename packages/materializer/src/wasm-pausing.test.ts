@@ -3,8 +3,9 @@ import { setImmediate as breathe } from 'node:timers/promises'
 import { describe, expect, it } from 'vitest'
 import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { assemble, PROGRAM, randomProgram } from './wasm-deep-calls-test-programs.js'
-import { compareCall, compareFrames, compareFuels, comparePages, compareStops, Host, MOST, ofRun, OPTIONS, reference, TINY } from './wasm-pausing-compare.fixture.js'
+import { compareCall, compareFrames, compareFuels, comparePages, compareStops, compareTight, Host, MOST, ofRun, OPTIONS, reference, TINY } from './wasm-pausing-compare.fixture.js'
 import { CALL_STOPS, compilePausing } from './wasm-pausing.js'
+import { tightenWasmModule } from './wasm-tight.js'
 import { nestedModule, randomModule } from './wasm-pausing-programs.fixture.js'
 import { PausingRunner, type PausingOutcome } from './wasm-pausing-run.fixture.js'
 
@@ -15,6 +16,57 @@ async function programs<T>(count: number, compare: (seed: number) => T): Promise
   return out
 }
 const total = (list: readonly number[]): number => list.reduce((a, b) => a + b, 0)
+
+describe('the tight form of the canonical module', () => {
+  it('ends random programs as the canonical one does, at any fuel, with the same counters', async () => {
+    const ends = (await programs(120, compareTight)).flat()
+    for (const status of ['returned', 'trapped', 'fuel_exhausted']) expect(ends, status).toContain(status)
+  }, 60_000)
+
+  it('makes a NaN canonical where its bits are read, and not between two sums', () => {
+    const bytes = assemble(`(module (memory (export "memory") 1 1)
+      (func (export "run") (param f64 f64) (result i64) (local $s v128) (local $i i32)
+        (loop $l
+          (local.set $s (f64x2.add (f64x2.mul (local.get $s) (local.get $s)) (f64x2.sub (f64x2.mul (f64x2.splat (local.get 0)) (f64x2.splat (local.get 1))) (local.get $s))))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 4))))
+        (v128.store (i32.const 0) (local.get $s))
+        (i64.reinterpret_f64 (f64.sub (f64x2.extract_lane 1 (local.get $s)) (local.get 0)))))`)
+    // How often a canonical NaN of two lanes is in the code: for each vector operation, or once for the store and once for the lane
+    const often = (code: Uint8Array): number => Buffer.from(code).toString('hex').split('fd0c000000000000f87f000000000000f87f').length - 1
+    expect(often(instrumentWasmModule(bytes, OPTIONS).bytes)).toBe(4)
+    expect(often(tightenWasmModule(bytes, OPTIONS).bytes)).toBe(2)
+    for (const args of [[Infinity, 0], [NaN, 1], [2, 3]]) {
+      for (const fuel of [1000n, 40n]) expect(reference(bytes, 'run', args, fuel, tightenWasmModule)).toEqual(reference(bytes, 'run', args, fuel))
+    }
+    expect(reference(bytes, 'run', [Infinity, 0], 1000n, tightenWasmModule).value).toContain(String(0x7ff8000000000000n))
+  })
+
+  it('tells the values apart that one local holds: loaded bits stay, results become canonical where they are read', () => {
+    // $x is a loaded NaN with bits of its own, then the result of 0 * infinity, on each way; the loop hands one of the two on
+    const bytes = assemble(`(module (memory (export "memory") 1 1) (data (i32.const 64) "\\ef\\be\\ad\\de\\00\\00\\f8\\7f")
+      (func (export "run") (param i32 f64) (result i64) (local $x f64) (local $i i32)
+        (local.set $x (f64.load (i32.const 64)))
+        (f64.store (i32.const 0) (local.get $x))
+        (local.set $x (f64.mul (local.get 1) (f64.const 0)))
+        (loop $l
+          (local.set $x (f64.add (local.get $x) (f64.const 1)))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 3))))
+        (f64.store (i32.const 8) (local.get $x))
+        (if (i32.eq (local.get 0) (i32.const 1)) (then (local.set $x (f64.load (i32.const 64)))))
+        (block $b
+          (br_if $b (i32.ne (local.get 0) (i32.const 2)))
+          (local.set $x (f64.load (i32.const 64)))
+          (local.set $x (f64.sub (local.get $x) (local.get 1))))
+        (i64.reinterpret_f64 (local.get $x))))`)
+    const loaded = 0x7ff80000deadbeefn, canonical = 0x7ff8000000000000n
+    for (const [way, want] of [[0, canonical], [1, loaded], [2, canonical]] as const) {
+      const seen = reference(bytes, 'run', [way, Infinity], 1000n, tightenWasmModule)
+      expect(seen).toEqual(reference(bytes, 'run', [way, Infinity], 1000n))
+      expect(seen.value).toContain(String(want))
+      expect(compareCall(bytes, 'run', [way, Infinity], 1000n)).toBe('returned')
+    }
+  })
+})
 
 describe('the pausing pass', () => {
   it('runs random programs as the canonical module does, at any fuel', async () => {

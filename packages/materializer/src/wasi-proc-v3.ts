@@ -59,6 +59,7 @@ import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, Pendi
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
+import { tightenWasmModule } from './wasm-tight.js'
 import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
 import { COPY_PAGE, copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
 import { AwayLostError, changedIn, comesHomeAt, type AwayMessage, type AwayProcess, type ProcessWorkers } from './process-workers.js'
@@ -70,7 +71,6 @@ import {
   FuelMeter,
   HOST_CALL_FUEL,
   hostBytesFuel,
-  instrumentWasmModule,
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_GROW_REFUSED_GLOBAL_EXPORT,
@@ -938,7 +938,7 @@ export function wasiProcV3Build(source: Uint8Array, options: { readonly maxMemor
 type MainLowering = Exclude<WasiProcV3Lowering, 'side'>
 
 function sideBuild(prepared: Uint8Array, maxMemoryBytes: number): Uint8Array {
-  return instrumentWasmModule(lowerWasmExceptions(prepared, 'side'), { linking: 'side', memoryMaxBytes: maxMemoryBytes }).bytes
+  return tightenWasmModule(lowerWasmExceptions(prepared, 'side'), { linking: 'side', memoryMaxBytes: maxMemoryBytes }).bytes
 }
 
 function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowering): Uint8Array {
@@ -947,7 +947,7 @@ function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowe
     if (error instanceof WasmModuleRejectedError) return mainBuild(bytes, maxMemoryBytes, 'static')
     throw error
   }
-  return instrumentWasmModule(lowerWasmExceptions(bytes, lowering), {
+  return tightenWasmModule(lowerWasmExceptions(bytes, lowering), {
     allowWasiImports: true,
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,

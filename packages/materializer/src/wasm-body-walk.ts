@@ -235,6 +235,120 @@ interface Frame {
 
 const numeric = (type: number): NumericType => type === I32 || type === I64 || type === F32 || type === F64 || type === V128 ? type : reject('reference_or_vector_value')
 
+/** Values times instructions up to which the values of a body's locals are told apart. */
+const MOST_FLOAT_VALUES = 1 << 24
+
+/**
+ * Which values of the floating-point locals reach which reads. A compiler uses one local for several values, each of its own
+ * origin: those that a read may take either of (and what they are joined from) make one set, and what is known is known of a set.
+ */
+class FloatValues {
+  /** How many such locals there are; their place among them, or -1. */
+  readonly count: number
+  readonly #place: Int32Array
+  /** The value each holds here. */
+  held: Int32Array
+  /** Of each value: the set it is in, what it may hold, and the ones it is joined from. */
+  readonly #parent: number[] = []
+  readonly #from: (number[] | undefined)[] = []
+  kinds: number[] = []
+  readonly #used: boolean[] = []
+  readonly #apart: boolean
+  /** The block that joined it, or 0. */
+  readonly #owner: number[] = []
+  #blocks = 1
+  /** Around the code: what the locals hold where a branch goes to (null while none does), and did at an `if`. */
+  readonly #labels: { readonly id: number; readonly loop: boolean; join: Int32Array | null; before: Int32Array | null }[]
+
+  constructor(locals: readonly NumericType[], params: number, size: number) {
+    this.#place = new Int32Array(locals.length).fill(-1)
+    let count = 0
+    locals.forEach((t, l) => { if (t === F32 || t === F64 || t === V128) this.#place[l] = count++ })
+    this.count = count
+    this.#apart = count * size <= MOST_FLOAT_VALUES
+    this.held = new Int32Array(count)
+    // A parameter holds bits of the caller's, any other local a zero; then the values that stops keep, one for each local
+    locals.forEach((_, l) => { if (this.has(l)) this.held[this.#place[l]!] = this.#value(l < params ? -1 : 0) })
+    if (this.#apart) for (let i = 0; i < count; i++) this.#value(0)
+    this.#labels = [{ id: this.#blocks++, loop: false, join: null, before: null }]
+  }
+
+  has(local: number): boolean { return this.#place[local]! >= 0 }
+  #value(kind: number, from?: number[], owner = 0): number { this.#parent.push(this.kinds.length); this.#from.push(from); this.#owner.push(owner); this.#used.push(false); return this.kinds.push(kind) - 1 }
+  use(value: number): void { this.#used[value] = true }
+  read(local: number): number { const value = this.held[this.#place[local]!]!; this.use(value); return value }
+  write(local: number): number { return this.#apart ? this.held[this.#place[local]!] = this.#value(0) : this.held[this.#place[local]!]! }
+  /** What frames keep of the local at any stop. */
+  saved(local: number): number { return this.#apart ? this.count + this.#place[local]! : this.#place[local]! }
+
+  open(op: number): void {
+    if (this.count === 0 || !this.#apart) return
+    const id = this.#blocks++
+    if (op === 0x03) this.held = this.held.map(value => this.#value(0, [value], id))
+    this.#labels.push({ id, loop: op === 0x03, join: op === 0x03 ? this.held.slice() : null, before: op === 0x04 ? this.held.slice() : null })
+  }
+  #meet(label: { readonly id: number; join: Int32Array | null }, held: Int32Array): void {
+    const { join, id } = label
+    if (join === null) { label.join = held.slice(); return }
+    for (let i = 0; i < join.length; i++) {
+      const value = held[i]!, there = join[i]!
+      if (value === there) continue
+      if (this.#owner[there] === id) this.#from[there]!.push(value)
+      else join[i] = this.#value(0, [there, value], id)
+    }
+  }
+  branch(depth: number): void {
+    if (this.count > 0 && this.#apart && depth < this.#labels.length) this.#meet(this.#labels[this.#labels.length - 1 - depth]!, this.held)
+  }
+  otherwise(dead: boolean): void {
+    if (this.count === 0 || !this.#apart) return
+    const label = this.#labels.at(-1)!
+    if (!dead) this.#meet(label, this.held)
+    this.held = label.before!
+    label.before = null
+  }
+  close(dead: boolean): void {
+    if (this.count === 0 || !this.#apart) return
+    const label = this.#labels.pop()!
+    // To the end of a loop leads its code alone, and past an `if` without `else` also the way around it
+    if (label.loop) return
+    if (!dead) this.#meet(label, this.held)
+    if (label.before !== null) this.#meet(label, label.before)
+    if (label.join !== null) this.held = label.join
+  }
+
+  root(value: number): number {
+    const parent = this.#parent
+    while (parent[value] !== value) value = parent[value] = parent[parent[value]!]!
+    return value
+  }
+  #unite(a: number, b: number): void {
+    const x = this.root(a), y = this.root(b)
+    if (x === y) return
+    this.#parent[y] = x
+    this.kinds[x] = this.kinds[x] === -1 || this.kinds[y] === -1 ? -1 : 0
+  }
+  /** Makes the sets: a value that is read, or lives at a stop, is one with those it is joined from. */
+  join(stops: readonly { readonly held: Int32Array; readonly live: readonly number[] }[]): void {
+    if (!this.#apart) return
+    for (const { held, live } of stops) for (const local of live) {
+      if (!this.has(local)) continue
+      const value = held[this.#place[local]!]!
+      this.use(value)
+      this.#unite(this.saved(local), value)
+    }
+    const open: number[] = []
+    this.#used.forEach((used, value) => { if (used) open.push(value) })
+    while (open.length > 0) {
+      const value = open.pop()!
+      for (const from of this.#from[value] ?? []) {
+        this.#unite(value, from)
+        if (!this.#used[from]) { this.#used[from] = true; open.push(from) }
+      }
+    }
+  }
+}
+
 /**
  * Walks one body. `stops(callee)` says whether a call of that function may stop (null: through the
  * table), `slices` whether the function itself has stops at its entry and its loops.
@@ -258,12 +372,13 @@ export function walkBody(
   const regions = new Map<number, WalkRegion>(), elseOf = new Map<number, number>()
   const sites: StopSite[] = []
 
-  // Inter-local NaN provenance (Part C): 0=unwritten/zero, 1..4=arithmetic-only of NanKind, -1=MAY_HOLD_BITS.
-  const localKind = new Int8Array(locals.length)
-  for (let p = 0; p < type.params.length; p++) localKind[p] = -1
-  // Every write to a local (producer instruction index) and every consumption of a local.get/local.tee.
-  const localWrites: { readonly local: number; readonly producer: number }[] = []
-  const localReads: { readonly at: number; readonly local: number; readonly consumerOp: number; readonly consumerSub: number; readonly forceBits: boolean }[] = []
+  const floats = new FloatValues(locals, type.params.length, body.length)
+  // Every write of a floating-point local (the instruction its value comes from), and every use of what one is read for
+  const localWrites: { readonly value: number; readonly producer: number }[] = []
+  const localReads: { readonly at: number; readonly consumerOp: number; readonly consumerSub: number; readonly forceBits: boolean }[] = []
+  /** By instruction: which value of its local a `local.get` or `local.tee` of a floating-point one leaves. */
+  const valueAt = new Int32Array(floats.count > 0 ? most : 0)
+  const siteValues: { readonly site: StopSite; readonly held: Int32Array }[] = []
 
   const known = checks === null ? null : new KnownPages(body, locals, type.params.length, checks.form, checks.prove, most)
 
@@ -276,7 +391,7 @@ export function walkBody(
     if (producer < 0) return
     const pOp = ops[producer]!
     if (pOp === 0x20 || pOp === 0x22) {
-      localReads.push({ at: producer, local: immediate[producer]!, consumerOp, consumerSub, forceBits })
+      if (floats.has(immediate[producer]!)) localReads.push({ at: producer, consumerOp, consumerSub, forceBits })
       return
     }
     const kind = nanKindOf(pOp, subs[producer]!)
@@ -339,6 +454,7 @@ export function walkBody(
     keep(height)
     const site: StopSite = { number, at, results, operands: types.slice(0, height), live: [] }
     sites.push(site)
+    if (floats.count > 0) siteValues.push({ site, held: floats.held.slice() })
     frames.forEach((frame, i) => {
       const inner = frames[i + 1]
       const { places } = frame.region, last = places.at(-1)
@@ -395,6 +511,7 @@ export function walkBody(
       const region: WalkRegion = { at, places: [], base: height, params: t.params }
       regions.set(at, region)
       frames.push({ at, op, base: height, params: t.params, results: t.results, region })
+      floats.open(op)
       known?.open(op)
       if (number >= 0 && slices.loops) { addSite(number, at, NO_TYPES, types.length); known?.site() }
       continue
@@ -407,6 +524,7 @@ export function walkBody(
       dead[i] = 0
       types.length = from.length = frame.base
       if (marked > frame.base) marked = frame.base
+      floats.otherwise(isDead)
       known?.otherwise(isDead, frame.base)
       produce(frame.params, i)
       const region: WalkRegion = { at: i, places: [], base: frame.base, params: frame.params }
@@ -424,6 +542,7 @@ export function walkBody(
       dead[i] = 0
       types.length = from.length = frame.base
       if (marked > frame.base) marked = frame.base
+      floats.close(isDead)
       known?.close(isDead, frame.base)
       produce(frame.results, i)
       isDead = false
@@ -452,6 +571,7 @@ export function walkBody(
       if (isDead) continue
       if (op === 0x0d) pop(op)
       branchValues(label)
+      floats.branch(label)
       known?.branch(label)
       if (op === 0x0c) isDead = true
       continue
@@ -462,7 +582,7 @@ export function walkBody(
       const targets = new Set<number>()
       for (let j = 0; j <= n; j++) targets.add(label = r.u32())
       if (isDead) continue
-      if (known !== null) for (const target of targets) known.branch(target)
+      for (const target of targets) { floats.branch(target); known?.branch(target) }
       pop(op)
       branchValues(label)
       isDead = true
@@ -472,15 +592,19 @@ export function walkBody(
       const index = r.u32()
       immediate[i] = index
       if (isDead) continue
-      if (op === 0x20) { produce([locals[index]!], i); known?.read(index) }
-      else if (op === 0x21) {
+      if (op === 0x20) {
+        if (floats.has(index)) valueAt[i] = floats.read(index)
+        produce([locals[index]!], i)
+        known?.read(index)
+      } else if (op === 0x21 || op === 0x22) {
         known?.write(index)
         const { producer } = popRaw()
-        localWrites.push({ local: index, producer })
-      } else if (op === 0x22) {
-        known?.write(index)
-        const { producer } = popRaw()
-        localWrites.push({ local: index, producer })
+        if (floats.has(index)) {
+          const value = floats.write(index)
+          localWrites.push({ value, producer })
+          if (op === 0x22) { valueAt[i] = value; floats.use(value) }
+        }
+        if (op === 0x21) continue
         produce([locals[index]!], i)
         known?.read(index)
       } else if (op === 0x23) produce([module.globals[index]!], i)
@@ -587,61 +711,46 @@ export function walkBody(
     return false
   }
 
-  // Resolve inter-local NaN provenance to fixed point (Part C).
-  for (let changed = true; changed;) {
-    changed = false
-    for (const { local: dst, producer } of localWrites) {
-      if (localKind[dst] === -1) continue
-      let pKind: number = -1
-      if (producer >= 0) {
-        const pOp = ops[producer]!
-        if (pOp === 0x20 || pOp === 0x22) {
-          const srcKind = localKind[immediate[producer]!]!
-          pKind = srcKind === 0 ? 0 : srcKind > 0 ? srcKind : -1
-        } else if (isNonNanProducer(producer)) {
-          pKind = 0
-        } else {
-          const k = nanKindOf(pOp, subs[producer]!)
-          pKind = k > 0 ? k : -1
-        }
-      }
-      if (pKind === -1) {
-        localKind[dst] = -1
-        changed = true
-      } else if (pKind > 0) {
-        if (localKind[dst] === 0) { localKind[dst] = pKind; changed = true }
-        else if (localKind[dst] !== pKind) { localKind[dst] = -1; changed = true }
-      }
-    }
-  }
-  // Apply final NaN cleaning decisions:
-  // - Writes into a MAY_HOLD_BITS local clean their arithmetic producer immediately (preserving loaded NaN bits).
-  // - Reads from an ARITH_ONLY local clean only at bit-observing consumers.
-  for (const { local: dst, producer } of localWrites) {
-    if (localKind[dst] !== -1 || producer < 0) continue
-    const pOp = ops[producer]!
-    if (pOp === 0x20 || pOp === 0x22) {
-      const srcKind = localKind[immediate[producer]!]!
-      if (srcKind > 0) cleanLocalGet[producer] = srcKind
-    } else {
-      const k = nanKindOf(pOp, subs[producer]!)
-      if (k > 0) canonical[producer] = k
-    }
-  }
-  for (const { at, local: src, consumerOp, consumerSub, forceBits } of localReads) {
-    const k = localKind[src]!
-    if (k > 0 && (forceBits || !takesAnyNanKind(consumerOp, consumerSub, k as NanKind))) {
-      cleanLocalGet[at] = k
-    }
-  }
   const localNanKind = new Uint8Array(locals.length)
-  for (let l = 0; l < locals.length; l++) if (localKind[l]! > 0) localNanKind[l] = localKind[l]!
-
   const walk: BodyWalk = {
     params: type.params.length, locals, count: i, ops, subs, start, immediate, dead, charge, entryCharge, canonical, cleanLocalGet, localNanKind, base, kept,
     results: resultsOf, regions, sites, elseOf, pages: known,
   }
   if (sites.length > 0) findLive(walk, body)
+  if (floats.count === 0) return walk
+
+  // What each set of values may hold: 0 zeros and other numbers, 1..4 results of arithmetic of that `NanKind`, -1 bits from elsewhere
+  floats.join(siteValues.map(({ site, held }) => ({ held, live: site.live })))
+  const { kinds } = floats
+  for (let changed = true; changed;) {
+    changed = false
+    for (const { value, producer } of localWrites) {
+      const to = floats.root(value)
+      if (kinds[to] === -1) continue
+      let kind = -1
+      if (producer >= 0) {
+        const pOp = ops[producer]!
+        kind = pOp === 0x20 || pOp === 0x22 ? kinds[floats.root(valueAt[producer]!)]! : isNonNanProducer(producer) ? 0 : nanKindOf(pOp, subs[producer]!) || -1
+      }
+      if (kind === 0 || kind === kinds[to]) continue
+      kinds[to] = kinds[to] === 0 ? kind : -1
+      changed = true
+    }
+  }
+  // Written where bits from elsewhere may lie too, a result is made canonical at once (theirs stay as they are); else where its bits are read
+  for (const { value, producer } of localWrites) {
+    if (producer < 0 || kinds[floats.root(value)] !== -1) continue
+    const pOp = ops[producer]!
+    if (pOp === 0x20 || pOp === 0x22) {
+      const kind = kinds[floats.root(valueAt[producer]!)]!
+      if (kind > 0) cleanLocalGet[producer] = kind
+    } else canonical[producer] = nanKindOf(pOp, subs[producer]!)
+  }
+  for (const { at, consumerOp, consumerSub, forceBits } of localReads) {
+    const kind = kinds[floats.root(valueAt[at]!)]!
+    if (kind > 0 && (forceBits || !takesAnyNanKind(consumerOp, consumerSub, kind as NanKind))) cleanLocalGet[at] = kind
+  }
+  locals.forEach((_, l) => { if (floats.has(l)) localNanKind[l] = Math.max(0, kinds[floats.root(floats.saved(l))]!) })
   return walk
 }
 

@@ -19,7 +19,7 @@ Runs standalone `runtime: 'wasm-pure'` reducers (`chronolog-wasm/v1` ABI) and `c
 - injected fuel metering at every function entry, loop header and branch join, plus dynamic charges for bulk memory ops;
 - a call-depth cap (`WASM_MAX_CALL_DEPTH = 1024`, `vm:stack_exhausted`);
 - exactly one memory at most, which must declare a maximum no larger than genesis `maxMemoryBytes` (`vm:limit`);
-- NaN canonicalization after every float op whose NaN payload is platform-dependent;
+- NaN canonicalization after every float op whose NaN payload is platform-dependent (one-shot programs: where the payload can be read, `wasm-tight.ts`);
 - rejection of SIMD, threads/atomics, shared or 64-bit memory, multi-memory, exceptions, tail calls, GC and start functions (`vm:module_rejected`). Imports are limited to `chronolog.{sha256, cas_put, cas_get}`.
 
 ## Fuel and the SQLite driver contract (`@chronolog/materializer/fuel`, `/sqlite-driver`)

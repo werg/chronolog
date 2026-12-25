@@ -6,6 +6,7 @@ import { deepStrictEqual } from 'node:assert/strict'
 import { instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
 import { compilePausing, PAUSE_MEMORY, type PausingProgram } from './wasm-pausing.js'
 import { randomModule } from './wasm-pausing-programs.fixture.js'
+import { tightenWasmModule } from './wasm-tight.js'
 import { PausingRunner, type PausedState, type PausingOutcome } from './wasm-pausing-run.fixture.js'
 
 export const OPTIONS = { memoryMaxBytes: 8 << 16, allowWasiImports: true, allowProcImports: true } as const
@@ -36,9 +37,9 @@ export class Host {
   }
 }
 
-export function reference(bytes: Uint8Array, entry: string, args: readonly (number | bigint)[], fuel: bigint): Seen {
+export function reference(bytes: Uint8Array, entry: string, args: readonly (number | bigint)[], fuel: bigint, instrument: typeof tightenWasmModule = instrumentWasmModule): Seen {
   const host = new Host(true)
-  const e = new WebAssembly.Instance(new WebAssembly.Module(instrumentWasmModule(bytes, OPTIONS).bytes), host.imports).exports as Record<string, WebAssembly.ExportValue>
+  const e = new WebAssembly.Instance(new WebAssembly.Module(instrument(bytes, OPTIONS).bytes), host.imports).exports as Record<string, WebAssembly.ExportValue>
   const left = e[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global, depth = e[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
   left.value = fuel
   let status = 'returned', value: unknown
@@ -96,6 +97,17 @@ export function compareFuels(seed: number): string[] {
   return [...fuels].filter(fuel => fuel >= 0n).map((fuel, i) => {
     const host = new Host(), expected = reference(bytes, entry, args, fuel), stack = i % 3 === 2 ? TINY : undefined
     deepStrictEqual(ofRun(new PausingRunner(program, host.imports, undefined, [], stack).start(entry, args, fuel), fuel, host), expected, `program ${seed}, fuel ${fuel}, stack ${stack}`)
+    return expected.status
+  })
+}
+
+/** One random program in the tight form of the canonical module, at 20 fuel limits. Returns how it ended at each. */
+export function compareTight(seed: number): string[] {
+  const { bytes, entry, args } = randomModule(seed), used = reference(bytes, entry, args, MOST).fuel ?? MOST
+  const fuels = new Set([MOST, 0n, 1n, used, used - 1n, used + 1n, ...Array.from({ length: 14 }, (_, i) => used * BigInt(i + 1) / 15n)])
+  return [...fuels].filter(fuel => fuel >= 0n).map(fuel => {
+    const expected = reference(bytes, entry, args, fuel)
+    deepStrictEqual(reference(bytes, entry, args, fuel, tightenWasmModule), expected, `program ${seed}, tight, fuel ${fuel}`)
     return expected.status
   })
 }

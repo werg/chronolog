@@ -2,7 +2,7 @@
  * Shared conformance suite for `chronolog-wasm-rules/v1` (docs/WASM_RULES.md).
  *
  * Executes every case in `proofs/wasi/fixtures/rules-corpus.json` through:
- *   1. TS `instrumentWasmModule`
+ *   1. TS `instrumentWasmModule`, and `tightenWasmModule`, its form for one-shot runs
  *   2. TS `compilePausing` (fast, exactTrap, checked pages, and sliced stop/resume)
  *   3. `executeWasiProcV3`
  *
@@ -16,6 +16,7 @@ import {
   instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WasmModuleRejectedError,
 } from '@chronolog/materializer'
 import { compilePausing, PAUSE_MEMORY } from '../../materializer/src/wasm-pausing.js'
+import { tightenWasmModule } from '../../materializer/src/wasm-tight.js'
 import { WASM_RULES_VERSION } from '../../materializer/src/wasm-rules.js'
 import { PausingRunner } from '../../materializer/src/wasm-pausing-run.fixture.js'
 
@@ -70,10 +71,10 @@ function makeWasiImports(getMem: () => WebAssembly.Memory, getFuel: () => WebAss
   return { imports, stdout: () => new TextDecoder().decode(new Uint8Array(stdout)), exitCode: () => exitCode }
 }
 
-function runMeteredCase(wasm: Uint8Array, maxFuel: number, maxMemoryBytes: number) {
+function runMeteredCase(wasm: Uint8Array, maxFuel: number, maxMemoryBytes: number, instrument: typeof tightenWasmModule = instrumentWasmModule) {
   let bytes: Uint8Array<ArrayBuffer>
   try {
-    bytes = instrumentWasmModule(wasm, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: maxMemoryBytes }).bytes
+    bytes = instrument(wasm, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: maxMemoryBytes }).bytes
   } catch (err) {
     if (err instanceof WasmModuleRejectedError) {
       return { outcome: 'module_rejected' as const, exitCode: null, stdout: '', fuelUsed: 0, rejectReason: err.reason }
@@ -162,6 +163,7 @@ describe(`shared Wasm rules conformance corpus (${WASM_RULES_VERSION})`, () => {
       const wasm = base64ToBytes(c.wasmBase64)
       const metered = runMeteredCase(wasm, c.maxFuel, c.maxMemoryBytes)
       expect(metered).toMatchObject(c.expected)
+      expect(runMeteredCase(wasm, c.maxFuel, c.maxMemoryBytes, tightenWasmModule), 'tight').toMatchObject(c.expected)
       for (const mode of ['fast', 'exactTrap', 'checked', 'sliced'] as const) {
         const res = runPausingCase(wasm, c.maxFuel, c.maxMemoryBytes, mode)
         expect(res, `mode=${mode}`).toMatchObject(c.expected)

@@ -1,10 +1,10 @@
 /**
  * Compares random programs of the pausing pass with the canonical ones for as long as wanted. The tests take the first few.
- *   npx tsx bench/pausing/search.ts first count [fuels|stops|pages|frames ...]
+ *   npx tsx bench/pausing/search.ts first count [fuels|stops|pages|frames|tight ...]
  */
-import { compareFrames, compareFuels, comparePages, compareStops } from '../../packages/materializer/src/wasm-pausing-compare.fixture.js'
+import { compareFrames, compareFuels, comparePages, compareStops, compareTight } from '../../packages/materializer/src/wasm-pausing-compare.fixture.js'
 
-const COMPARE: Record<string, (seed: number) => unknown> = { fuels: compareFuels, stops: compareStops, pages: comparePages, frames: compareFrames }
+const COMPARE: Record<string, (seed: number) => unknown> = { fuels: compareFuels, stops: compareStops, pages: comparePages, frames: compareFrames, tight: compareTight }
 const [first = '0', count = '1000', ...kinds] = process.argv.slice(2), wanted = kinds.length > 0 ? kinds : Object.keys(COMPARE)
 const start = performance.now(), failed: string[] = []
 for (let seed = Number(first); seed < Number(first) + Number(count); seed++) for (const kind of wanted) {

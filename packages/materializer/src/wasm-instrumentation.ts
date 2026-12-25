@@ -438,6 +438,15 @@ function depthExitSequence(depthGlobal: number, weight: number): number[] {
   return [0x23, ...g, 0x41, ...encodeS64(BigInt(weight)), 0x6b, 0x24, ...g]
 }
 
+/**
+ * What `walkBody` (wasm-body-walk.ts) finds out of a body: by instruction, the kind of number (`NanKind`)
+ * whose NaNs have to be made canonical after it, since the bits may be read. The operations are in `ops`.
+ */
+export interface BodyAnalysis { readonly ops: Uint8Array; readonly count: number; readonly canonical: Uint8Array; readonly cleanLocalGet: Uint8Array }
+/** Looks at one body, or answers null for one it does not know how to follow. */
+export type AnalyseBody = (module: { readonly types: readonly { readonly params: readonly number[]; readonly results: readonly number[] }[]; readonly functions: readonly number[]; readonly globals: readonly number[] },
+  type: number, body: Uint8Array) => BodyAnalysis | null
+
 interface FunctionMetering {
   readonly fuelGlobal: number
   readonly depthGlobal: number
@@ -451,6 +460,14 @@ interface FunctionMetering {
   readonly parameterWeight: number
   readonly policy: InstrumentationPolicy
   readonly stats: { maxFuelDebit: number; sites: number }
+  readonly analysis: BodyAnalysis | null
+}
+
+/** `chargeSequence` with the counter in a local as well: the global has it before anything can trap or be called, and is not read. */
+function localChargeSequence(fuelGlobal: number, local: number, cost: number): number[] {
+  if (cost <= 0) return []
+  const g = encodeU32(fuelGlobal), l = encodeU32(local)
+  return [0x20, ...l, 0x42, ...encodeS64(BigInt(cost)), 0x7d, 0x22, ...l, 0x24, ...g, 0x20, ...l, 0x42, 0x00, 0x53, 0x04, 0x40, 0x00, 0x0b]
 }
 
 /**
@@ -470,7 +487,7 @@ function growCheckSequence(growGlobal: number, delta: number, result: number, ma
 }
 
 function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, metering: FunctionMetering): number[] {
-  const { fuelGlobal, depthGlobal, policy, stats } = metering
+  const { fuelGlobal, depthGlobal, policy, stats, analysis } = metering
   const r = new WasmReader(body)
   const localGroups = r.u32()
   const locals: number[] = []
@@ -495,24 +512,28 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
   const added = scratchGrow + 1 - localCount
   const weight = 1 + Math.floor((localWeight + (policy.forbidFloats ? added : 3)) / WASM_LOCALS_PER_DEPTH_UNIT)
   const exit = depthExitSequence(depthGlobal, weight)
+  let usesV128Scratch = analysis !== null && (analysis.canonical.some(kind => kind > 2) || analysis.cleanLocalGet.some(kind => kind > 2))
+  // Where code comes round again the counter is in a local, read back after what may have charged it elsewhere
+  const loops = analysis !== null && policy.poll === undefined && analysis.ops.subarray(0, analysis.count).includes(0x03)
+  const fuelLocal = scratchGrow + 1 + (usesV128Scratch ? 1 : 0)
+  const reload = loops ? [0x23, ...encodeU32(fuelGlobal), 0x21, ...encodeU32(fuelLocal)] : []
   const bodyOut: number[] = []
-  bodyOut.push(...depthEnterSequence(depthGlobal, weight))
+  bodyOut.push(...depthEnterSequence(depthGlobal, weight), ...reload)
   bodyOut.push(0x02, ...metering.resultBlockType)
 
-  let usesV128Scratch = false
   let segment: number[] = []
   let cost = 0
   const closeSegment = (): void => {
     stats.maxFuelDebit = Math.max(stats.maxFuelDebit, cost)
     if (cost > 0) stats.sites++
-    for (const b of chargeSequence(fuelGlobal, cost, policy.poll)) bodyOut.push(b)
+    for (const b of loops ? localChargeSequence(fuelGlobal, fuelLocal, cost) : chargeSequence(fuelGlobal, cost, policy.poll)) bodyOut.push(b)
     for (const b of segment) bodyOut.push(b)
     segment = []
     cost = 0
   }
   let depth = 1
   let finished = false
-  while (!r.done) {
+  for (let at = 0; !r.done; at++) {
     if (finished) throw new WasmModuleRejectedError('code_after_function_end')
     const start = r.pos
     const op = r.byte()
@@ -523,6 +544,7 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
       stats.maxFuelDebit = Math.max(stats.maxFuelDebit, Math.floor(0xffff_ffff / (1 << WASM_BULK_BYTES_SHIFT)))
       stats.sites++
       for (const b of bulkChargeSequence(fuelGlobal, scratchI32, policy.poll)) segment.push(b)
+      segment.push(...reload)
     }
     if (op === 0x0f) for (const b of exit) segment.push(b)
     if (op === 0x40) segment.push(0x22, ...encodeU32(scratchI32))
@@ -530,7 +552,11 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
       segment.push(op, ...encodeU32(metering.globalIndex(new WasmReader(body.subarray(start + 1, r.pos)).u32())))
     } else for (let i = start; i < r.pos; i++) segment.push(body[i]!)
     if (op === 0x40) segment.push(...growCheckSequence(metering.growGlobal, scratchI32, scratchGrow, metering.memoryMaxPages))
-    if (FLOAT32_NAN_OPS.has(op)) segment.push(...canonicalizeF32(scratchF32))
+    if (op === 0x10 || op === 0x11) segment.push(...reload)
+    if (analysis !== null) {
+      const kind = analysis.canonical[at]! || analysis.cleanLocalGet[at]!
+      if (kind !== 0) segment.push(...kind === 1 ? canonicalizeF32(scratchF32) : kind === 2 ? canonicalizeF64(scratchF64) : kind === 3 ? canonicalizeF32x4(scratchV128) : canonicalizeF64x2(scratchV128))
+    } else if (FLOAT32_NAN_OPS.has(op)) segment.push(...canonicalizeF32(scratchF32))
     else if (FLOAT64_NAN_OPS.has(op)) segment.push(...canonicalizeF64(scratchF64))
     else if (simd !== undefined && simd.nan !== 0) {
       usesV128Scratch = true
@@ -552,11 +578,12 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
   closeSegment()
   // The original final `end` closed the wrapper block; leave the frame, then end the function.
   bodyOut.push(...exit, 0x0b)
-  const totalAdded = added + (usesV128Scratch ? 1 : 0)
+  const totalAdded = added + (usesV128Scratch ? 1 : 0) + (loops ? 1 : 0)
   const out: number[] = [...encodeU32(localGroups + totalAdded), ...locals, 0x01, 0x7f]
   if (!policy.forbidFloats) out.push(0x01, 0x7d, 0x01, 0x7c)
   out.push(0x01, 0x7f)
   if (usesV128Scratch) out.push(0x01, VAL_V128)
+  if (loops) out.push(0x01, 0x7e)
   for (const b of bodyOut) out.push(b)
   return out
 }
@@ -612,10 +639,14 @@ export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOpt
   return rewriteWasm(bytes, options, policy, 'validate-only')
 }
 
-export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): InstrumentedWasm {
+/**
+ * The canonical form, or with `analyse` one that does the same with less: a program cannot tell them apart, nor can its host
+ * by the outcome, the memory, or the counters, whether it returns, traps or runs out of fuel (`tightenWasmModule`).
+ */
+export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}, analyse?: AnalyseBody): InstrumentedWasm {
   const policy: InstrumentationPolicy = options.forbidFloats !== true && options.fixedMemories !== true ? PRODUCTION_ADMISSION
     : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}) }
-  const result = rewriteWasm(bytes, options, policy, 'rewrite')
+  const result = rewriteWasm(bytes, options, policy, 'rewrite', analyse)
   if (policy.forbidFloats) rewriteWasm(result.bytes, options, policy, 'validate-output')
   return { bytes: result.bytes, maxMemoryBytes: result.maxMemoryBytes }
 }
@@ -679,11 +710,11 @@ function shiftExports(body: Uint8Array, globalIndex: (index: number) => number):
   return new Uint8Array(out)
 }
 
-function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, mode?: 'rewrite'): NativeInstrumentedWasm
+function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, mode?: 'rewrite', analyse?: AnalyseBody): NativeInstrumentedWasm
 function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, mode: 'validate-output'): void
 function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, mode: 'validate-only'): { readonly maxMemoryBytes: number }
 function rewriteWasm(
-  bytes: Uint8Array, options: InstrumentWasmOptions, allowed: InstrumentationPolicy, mode: 'rewrite' | 'validate-output' | 'validate-only' = 'rewrite',
+  bytes: Uint8Array, options: InstrumentWasmOptions, allowed: InstrumentationPolicy, mode: 'rewrite' | 'validate-output' | 'validate-only' = 'rewrite', analyse?: AnalyseBody,
 ): NativeInstrumentedWasm | { readonly maxMemoryBytes: number } | void {
   let policy = allowed
   const allowWasiImports = options.allowWasiImports === true
@@ -768,7 +799,7 @@ function rewriteWasm(
           if (pt === VAL_V128) hasV128 = true
           parameterWeight += pt === VAL_V128 ? 4 : 1
         }
-        if (allowProcImports || options.linking !== undefined) typeParams.push(body.subarray(paramsStart, s.pos))
+        if (allowProcImports || options.linking !== undefined || analyse !== undefined) typeParams.push(body.subarray(paramsStart, s.pos))
         const results = s.u32()
         const resultTypes: number[] = []
         for (let j = 0; j < results; j++) {
@@ -1116,6 +1147,9 @@ function rewriteWasm(
     if (id === 10 && codeBodies !== null) {
       const content = new PackedCode()
       content.append(encodeU32(codeBodies.length))
+      const module = analyse === undefined ? null : {
+        types: typeParams.map((params, i) => ({ params: [...params], results: typeResults[i]! })), functions: funcTypes, globals: globalTypes.map(global => global.type),
+      }
       codeBodies.forEach((fnBody, i) => {
         const params = typeParamCounts[funcTypes[importedFuncs + i]!]
         if (params === undefined) throw new WasmModuleRejectedError('type_index')
@@ -1124,6 +1158,7 @@ function rewriteWasm(
           memoryMaxPages: memoryMaxBytes / 65_536, resultBlockType: blockTypes[i]!,
           parameterWeight: typeParamWeights[funcTypes[importedFuncs + i]!]!,
           policy: importedFuncs + i === unpolledStartFunctionIndex ? constructorPolicy : policy, stats,
+          analysis: module === null ? null : analyse!(module, funcTypes[importedFuncs + i]!, fnBody),
         })
         content.append(encodeU32(instrumented.length))
         content.append(instrumented)
