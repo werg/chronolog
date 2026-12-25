@@ -12,6 +12,9 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 
 | Before | Now |
 | --- | --- |
+| `proc-tree` rows for the children of a job (`<job pid>.<child pid>`), `pipes`, `reserved`, `guestPid`, `waitPid`, `nextGuestPid`; `waitReason` `child` and `pipe` | One row for the job: `processes` lists those that live, `leader` how the first one ended. A signal goes to the job and reaches those at its terminal |
+| `httpRequest` of a process only with `waitReason: 'http:<id>'` | Look at `httpRequest` alone: a request may wait beside a prompt or a sleep. Its answer needs the `incarnation` and the `requestId` |
+| `replayBase` | `wasmCheckpointParts`: what a device needs to go on from a checkpoint, for each of its processes |
 | A key's hex as the name of a person or device; `signalKeyId`, `keyFingerprint`, `signalRecipientDigest` | The key's id: `identity.id`, or `principalOf(key)` from `@chronolog/canonical`. A whole key stays in an `invite`, and with the first entry of its owner |
 | `LogApplicationSession.removeMember` | `removeDevice`, or `removePerson` for all that a person has. Both take `proofs` |
 | `LogApplicationSession.approveRecovery` | `LogEntrance.approveRecovery(device, { attempts } \| { code })`: a helper need not be on the log |

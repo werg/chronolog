@@ -56,10 +56,14 @@ const SPAWN = wat(`(module ${WRITE} (import "chronolog_proc" "spawn" (func $spaw
   (func (export "_start") (i32.store (i32.const 0) (i32.const 1024))
     (i32.store (i32.const 4) (call $spawn (i32.const 64) (i32.const 15) (i32.const 1024) (i32.const 4096)))
     (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
-/** A resident program that spawns `/pkg/p` as POSIX does. */
+/** A resident program that spawns `/pkg/p` as POSIX does: it exits with the errno, or 100 and how the child ended. */
 const POSIX_SPAWN = wat(`(module (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32))) (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (memory (export "memory") 1 64) (data (i32.const 64) "/pkg/p") (data (i32.const 96) "p\\00")
-  (func (export "_start") (if (call $spawn (i32.const 64) (i32.const 6) (i32.const 96) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 1024)) (then (unreachable)))))`)
+  (func (export "_start") (local $errno i32)
+    (if (local.tee $errno (call $spawn (i32.const 64) (i32.const 6) (i32.const 96) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 1024))) (then (call $exit (local.get $errno))))
+    (drop (call $wait (i32.load (i32.const 1024)) (i32.const 1028) (i32.const 0)))
+    (call $exit (i32.add (i32.const 100) (i32.load (i32.const 1028))))))`)
 
 interface Outcome { readonly rejected?: string; readonly exitCode?: number; readonly stdout?: string; readonly stderr?: string; readonly stdoutRef?: string; readonly stdoutDeltaRef?: string; readonly stderrRef?: string }
 
@@ -75,22 +79,23 @@ async function execute(root: Uint8Array, way: { readonly resident?: boolean } = 
   return { output: output as Outcome, cas }
 }
 
-/** What `bytes` records as the root and as a child of a one-shot run, and as a resident process's child. */
+/** What `bytes` records as the root and as a child of a one-shot run, and what a resident process hears of it as its child. */
 async function everyWay(bytes: Uint8Array) {
   const record = async (...args: Parameters<typeof execute>) => (await execute(...args)).output.rejected
   return {
     root: await record(bytes), child: await record(SPAWN, {}, bytes),
-    residentChild: await record(POSIX_SPAWN, { resident: true }, bytes),
+    residentChild: await execute(POSIX_SPAWN, { resident: true }, bytes).then(({ output }) => output.rejected ?? output.exitCode),
   }
 }
 const alike = (rejected: string | undefined) => ({ root: rejected, child: rejected })
 
 it('records a crash as wasi:trapped', async () => {
   const body = '(unreachable)'
-  expect(await everyWay(run(body))).toEqual({ ...alike('wasi:trapped'), residentChild: 'wasi:wasm_continuation_guest_trap' })
+  // Its parent in a job hears of a signal (SIGILL), and goes on
+  expect(await everyWay(run(body))).toEqual({ ...alike('wasi:trapped'), residentChild: 100 + 4 })
   expect((await execute(run(body), { resident: true })).output).toMatchObject({ rejected: 'wasi:wasm_continuation_guest_trap' })
   // The same program without the crash ends as it always did
-  expect(await everyWay(run('(nop)'))).toEqual({ ...alike(undefined), residentChild: undefined })
+  expect(await everyWay(run('(nop)'))).toEqual({ ...alike(undefined), residentChild: 100 })
 })
 
 it('records output that is no UTF-8 text as a blob, each stream for itself, and text as text', async () => {
@@ -144,8 +149,10 @@ it('shows what a resident process writes that is no text as a terminal does, the
 
 it('refuses a module that only metering makes larger than an engine takes, wherever it runs', async () => {
   // Metering adds four locals
-  expect(await everyWay(program(locals(49_997)))).toEqual({ ...alike('wasi:module_rejected'), residentChild: 'wasi:module_rejected' })
-  expect(await everyWay(program(locals(49_996)))).toEqual({ ...alike(undefined), residentChild: undefined })
+  expect(await everyWay(program(locals(49_997)))).toEqual({ ...alike('wasi:module_rejected'), residentChild: 45 })
+  // The form of a process that goes on in steps has a few more
+  expect(await everyWay(program(locals(49_996)))).toEqual({ ...alike(undefined), residentChild: 45 })
+  expect(await everyWay(program(locals(49_900)))).toEqual({ ...alike(undefined), residentChild: 100 })
 })
 
 it('refuses what every engine refuses, and nothing an engine takes', () => {
@@ -159,8 +166,9 @@ it('refuses what every engine refuses, and nothing an engine takes', () => {
 
 it('bounds the entries of all tables a program starts with, before any engine makes them', async () => {
   const half = WASM_TABLE_ENTRIES / 2
-  expect(await everyWay(program(NOTHING, [half, half]))).toEqual({ ...alike(undefined), residentChild: undefined })
-  expect(await everyWay(program(NOTHING, [half, half, 1]))).toEqual({ ...alike('wasi:module_rejected'), residentChild: 'wasi:module_rejected' })
+  // A process that goes on in steps has one table
+  expect(await everyWay(program(NOTHING, [half, half]))).toEqual({ ...alike(undefined), residentChild: 45 })
+  expect(await everyWay(program(NOTHING, [half, half, 1]))).toEqual({ ...alike('wasi:module_rejected'), residentChild: 45 })
 })
 
 /** A one-shot program that ends with the errno of its `posix_spawn` of `/pkg/p`. */
@@ -198,7 +206,7 @@ it.each<[string, (cas: ContentAddressedStore) => Promise<string>]>([
   expect(await ways.root()).toEqual({ rejected: 'wasi:module_rejected' })
   expect(await ways.spawn()).toMatchObject({ exitCode: 0, stdout: '{"ok":false,"code":"proc:not_executable"}' })
   expect(await ways.posixSpawn()).toMatchObject({ exitCode: 45 })
-  expect(await ways.resident()).toEqual({ rejected: 'wasi:run_failed' })
+  expect(await ways.resident()).toMatchObject({ status: 'exited', exitCode: 45 })
 })
 
 it('a program of which a part is not here yet has no outcome, and runs once it is', async () => {

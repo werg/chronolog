@@ -1,0 +1,238 @@
+// A long-running job (docs/WASI_PROCESSES.md, "A long-running job"): its processes take turns within a step and between steps,
+// and what they do is the same however the steps are cut and wherever each of them is kept.
+import binaryen from 'binaryen'
+import { afterEach, describe, expect, it } from 'vitest'
+import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag, readCasClosure } from '@chronolog/records'
+import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { clearSideBuilds, clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+
+afterEach(() => { clearWarmContinuationInstances() })
+
+function wasm(wat: string): Uint8Array {
+  const imports = wat.match(/^\s*\(import .*$/gmu) ?? []
+  const module = binaryen.parseText(wat.replace(/^\s*\(import .*$/gmu, '').replace('(module', () => ['(module', ...imports].join('\n')))
+  try {
+    module.setFeatures(binaryen.Features.All)
+    expect(module.validate()).toBe(1)
+    return module.emitBinary()
+  } finally { module.dispose() }
+}
+
+const PRELUDE = `
+  (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+  (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+  (import "wasi_ext" "setsid" (func $setsid (param i32) (result i32)))
+  (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 64) "child ")
+  (data (i32.const 80) "parent ")
+  (func $put (param $fd i32) (param $at i32) (param $n i32)
+    (i32.store (i32.const 0) (local.get $at)) (i32.store (i32.const 4) (local.get $n))
+    (drop (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8))))
+  (func $num (param $n i32)
+    (i32.store8 (i32.const 512) (i32.add (i32.const 48) (i32.div_u (local.get $n) (i32.const 10))))
+    (i32.store8 (i32.const 513) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+    (i32.store8 (i32.const 514) (i32.const 32))
+    (call $put (i32.const 1) (i32.const 512) (i32.const 3)))
+  ;; The PID (0 in the child) goes to 32
+  (func $dofork (result i32)
+    (if (call $fork (i32.const 0) (i32.const 32)) (then (return (i32.const -1))))
+    (i32.load (i32.const 32)))`
+
+const FORKS = `(module ${PRELUDE}
+  (global $g (mut i32) (i32.const 11))
+  (func $inner (param $local i32)
+    (local $pid i32)
+    (local.set $pid (call $dofork))
+    (if (i32.eqz (local.get $pid)) (then
+      (call $num (local.get $local)) (call $num (global.get $g)) (call $num (i32.load (i32.const 40)))
+      (global.set $g (i32.const 90)) (i32.store (i32.const 40) (i32.const 91))
+      (call $put (i32.load (i32.const 20)) (i32.const 64) (i32.const 6))
+      (call $exit (i32.const 7))))
+    (call $num (local.get $local)) (call $num (global.get $g)) (call $num (i32.load (i32.const 40)))
+    (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 32))
+    (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $put (i32.const 1) (i32.const 600) (i32.load (i32.const 8)))
+    (call $num (local.get $pid))
+    (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
+    (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8))))
+  (func (export "_start")
+    (drop (call $pipe (i32.const 16)))
+    (i32.store (i32.const 40) (i32.const 12))
+    (global.set $g (i32.const 21))
+    (call $inner (i32.const 31))
+    (call $put (i32.const 1) (i32.const 80) (i32.const 7))))`
+
+
+const CALLS = `
+  (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+  (func $sleep (param $ms i32)
+    (memory.fill (i32.const 700) (i32.const 0) (i32.const 48))
+    (i32.store (i32.const 716) (i32.const 1))
+    (i64.store (i32.const 724) (i64.mul (i64.extend_i32_u (local.get $ms)) (i64.const 1000000)))
+    (drop (call $poll (i32.const 700) (i32.const 800) (i32.const 1) (i32.const 840))))
+  ;; Reads up to 32 bytes of standard input to 600 and writes them
+  (func $echo
+    (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 32))
+    (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $put (i32.const 1) (i32.const 600) (i32.load (i32.const 8))))`
+
+type Memory = 'warm' | 'cold' | 'eager'
+interface Job { readonly cas: ContentAddressedStore; readonly step: (quantum: Record<string, JsonValue>, how?: { readonly memory?: Memory; readonly timeMs?: number }) => Promise<WasiProcV3QuantumOutput & { readonly rejected?: string }> }
+
+async function job(program: string, { packages = {}, residency = true }: { packages?: Record<string, string>; residency?: boolean } = {}): Promise<Job> {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), limits = { maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024 }
+  const descriptor = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 256 * 1024, maxFuel: 1_000_000_000,
+    program: await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(program), { ...limits, allowWasi: true, residency }), 'public'),
+    packages: Object.fromEntries(await Promise.all(Object.entries(packages).map(async ([name, wat]) => [name, casRef(await cas.put(wasm(wat), [], 'public'))]))),
+  }
+  return { cas, step: async (quantum, { memory = 'warm', timeMs = 1_000 } = {}) => {
+    if (memory !== 'warm') clearWarmContinuationInstances()
+    const { output } = await executeWasiProcV3({
+      cas, descriptor, partition: 'public', context: {}, ...(memory === 'eager' ? { memory: 'eager' as const } : {}),
+      inputs: { timeMs, quantum: { entry: '_start', argv: ['job'], tty: { cols: 80, rows: 24, raw: true }, ...quantum } },
+    })
+    return output as never
+  } }
+}
+/** Steps of `quantumFuel` until it ends or waits: every output. */
+async function runAll({ step }: Job, quantumFuel: number, memory: Memory = 'warm'): Promise<WasiProcV3QuantumOutput[]> {
+  const all = [await step({ quantumFuel }, { memory })]
+  while (all.at(-1)!.waitReason === 'quantum') all.push(await step({ quantumFuel, checkpointRoot: all.at(-1)!.checkpointRoot! }, { memory }))
+  return all
+}
+
+describe('a job in steps', () => {
+  it.each([true, false])('copies a process with fork, and is the same in one step and in many, kept, loaded and filled (page checks: %s)', async residency => {
+    const forks = await job(FORKS, { residency }), whole = await runAll(forks, 100_000_000)
+    expect(whole).toHaveLength(1)
+    expect(whole[0]).toMatchObject({ status: 'exited', exitCode: 0, stdout: '31 21 12 31 21 12 child 02 07 parent ' })
+    const warm = await runAll(forks, 150)
+    expect(warm.length).toBeGreaterThan(3)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: whole[0]!.stdout })
+    expect(warm.some(out => out.processes?.length === 2)).toBe(true)
+    for (const memory of ['cold', 'eager'] as const) expect(await runAll(forks, 150, memory)).toEqual(warm)
+  })
+
+  it('runs a program from a package beside its parent, which hears how it crashed and goes on', async () => {
+    const crash = `(module ${PRELUDE} (func (export "_start") (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (unreachable)))`
+    const parent = await job(`(module ${PRELUDE} ${CALLS} (data (i32.const 96) "/pkg/crash")
+      (func (export "_start")
+        (call $num (call $spawn (i32.const 96) (i32.const 10) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+        (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
+        (call $num (i32.load (i32.const 36)))
+        (i32.store8 (i32.const 100) (i32.const 88))
+        (call $num (call $spawn (i32.const 96) (i32.const 10) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))))`, { packages: { crash } })
+    // SIGILL; then ENOENT for a name that no package has
+    const [whole] = await runAll(parent, 100_000_000)
+    expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'child 00 04 44 ' })
+    const warm = await runAll(parent, 400)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: whole!.stdout })
+    expect(await runAll(parent, 400, 'cold')).toEqual(warm)
+  })
+
+  it('takes input for one process while another sleeps, and goes on with that one after the first has ended', async () => {
+    const { step } = await job(`(module ${PRELUDE} ${CALLS}
+      (func (export "_start")
+        (if (i32.eqz (call $dofork)) (then (call $sleep (i32.const 50)) (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (call $exit (i32.const 3))))
+        (call $echo) (call $echo) (call $exit (i32.const 5))))`)
+    const first = await step({}, { timeMs: 1_000 })
+    expect(first).toMatchObject({ status: 'suspended', waitReason: 'input', waitTimeoutMs: 50, stdout: '' })
+    const typed = await step({ checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'stdin', data: 'one ' }] }, { timeMs: 1_010, memory: 'cold' })
+    expect(typed).toMatchObject({ status: 'suspended', waitReason: 'input', waitTimeoutMs: 40, stdout: 'one ' })
+    const ended = await step({ checkpointRoot: typed.checkpointRoot!, deliveries: [{ kind: 'stdin', data: 'two ' }] }, { timeMs: 1_020 })
+    expect(ended).toMatchObject({ status: 'suspended', waitTimeoutMs: 30, stdout: 'one two ', leader: { exitCode: 5 } })
+    // Too early: nothing happens
+    const early = await step({ checkpointRoot: ended.checkpointRoot! }, { timeMs: 1_049 })
+    expect(early).toMatchObject({ status: 'suspended', waitTimeoutMs: 1, quantumFuelUsed: 0 })
+    expect(await step({ checkpointRoot: early.checkpointRoot! }, { timeMs: 1_050, memory: 'cold' })).toMatchObject({ status: 'exited', exitCode: 5, stdout: 'one two child ' })
+  })
+
+  it('ends the process group at the terminal at Ctrl-C, and leaves a session of its own alone', async () => {
+    const spins = `(loop $on (br $on))`
+    const waits = await job(`(module ${PRELUDE} (func (export "_start") (local $pid i32)
+      (if (i32.eqz (local.tee $pid (call $dofork))) (then ${spins}))
+      (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))))`)
+    const running = await waits.step({ quantumFuel: 3_000_000 })
+    expect(running).toMatchObject({ status: 'suspended', waitReason: 'quantum', processes: [{ pid: 1, state: 'ready' }, { pid: 2, ppid: 1, state: 'ready' }] })
+    const signal = [{ kind: 'signal', signal: 'SIGINT', signo: 2 }]
+    expect(await waits.step({ quantumFuel: 3_000_000, checkpointRoot: running.checkpointRoot!, deliveries: signal })).toMatchObject({ status: 'exited', exitCode: 130, signal: 2 })
+    const prompt = await job(`(module ${PRELUDE} ${CALLS} (func (export "_start")
+      (if (i32.eqz (call $dofork)) (then (drop (call $setsid (i32.const 36)))
+        (call $sleep (i32.const 50)) (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (call $exit (i32.const 0))))
+      (call $echo)))`)
+    const idle = await prompt.step({}), left = await prompt.step({ checkpointRoot: idle.checkpointRoot!, deliveries: signal })
+    expect(left).toMatchObject({ status: 'suspended', leader: { exitCode: 130, signal: 2 }, processes: [{ pid: 2, ppid: 0 }] })
+    expect(await prompt.step({ checkpointRoot: left.checkpointRoot! }, { timeMs: 1_050 })).toMatchObject({ status: 'exited', exitCode: 130, stdout: 'child ' })
+  })
+
+  it('begins the time of a poll anew after a signal has ended the one before', async () => {
+    const { step } = await job(`(module ${PRELUDE} ${CALLS}
+      (func (export "raise") (param i32) (result i32) (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (i32.const 0))
+      (func (export "_start") (call $sleep (i32.const 50)) (call $sleep (i32.const 50)) (call $put (i32.const 1) (i32.const 80) (i32.const 7))))`)
+    const first = await step({}, { timeMs: 1_000 })
+    expect(first).toMatchObject({ status: 'suspended', waitTimeoutMs: 50 })
+    const second = await step({ checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'signal', signal: 'SIGINT', signo: 2 }] }, { timeMs: 1_040, memory: 'cold' })
+    expect(second).toMatchObject({ status: 'suspended', waitTimeoutMs: 50, stdout: 'child ' })
+    expect(await step({ checkpointRoot: second.checkpointRoot! }, { timeMs: 1_090 })).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'child parent ' })
+  })
+
+  it('takes the build that a package has ready for its program, with the same outcome as one that this device makes', async () => {
+    const child = wasm(`(module ${PRELUDE} (func (export "_start") (call $put (i32.const 1) (i32.const 64) (i32.const 6))))`)
+    const parent = wasm(`(module ${PRELUDE} ${CALLS} (data (i32.const 96) "/pkg/p") (func (export "_start")
+      (call $num (call $spawn (i32.const 96) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+      (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))))`)
+    const run = async (ready: boolean) => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), limits = { allowWasi: true, maxMemoryBytes: 256 * 1024 }
+      const put = async (bytes: Uint8Array) => putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, { ...limits, polls: 'io+fuel', residency: true }), 'public')
+      const { ref } = await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': child }, tool: { bin: { p: 'bin/p.wasm' }, ...(ready ? { continuation: { p: await put(child) } } : {}) } }, 'public')
+      const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 256 * 1024, maxFuel: 10_000_000, program: await put(parent), packages: { p: ref } }
+      clearSideBuilds()
+      resetPerfCounters()
+      const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })
+      return { output, made: perfCounters()['wasi-proc-v3.program-built'] ?? 0 }
+    }
+    const made = await run(false)
+    expect(made).toMatchObject({ output: { status: 'exited', exitCode: 0, stdout: 'child 00 ' }, made: 1 })
+    expect(await run(true)).toEqual({ ...made, made: 0 })
+  })
+
+  it('keeps the descriptors that a single process has duplicated', async () => {
+    const { step } = await job(`(module ${PRELUDE} ${CALLS}
+      (import "wasi_ext" "dup2" (func $dup2 (param i32 i32) (result i32)))
+      (func (export "_start") (call $num (call $dup2 (i32.const 1) (i32.const 9))) (call $echo) (call $put (i32.const 9) (i32.const 64) (i32.const 6))))`)
+    const first = await step({})
+    expect(first).toMatchObject({ status: 'suspended', waitReason: 'stdin', stdout: '00 ' })
+    expect(await step({ checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'stdin', data: 'one ' }] }, { memory: 'cold' })).toMatchObject({ status: 'exited', exitCode: 0, stdout: '00 one child ' })
+  })
+
+  it('names all that a device needs to go on from a checkpoint, for each of its processes', async () => {
+    const forks = await job(FORKS), all = await runAll(forks, 40)
+    const parts = (ref: string, asked: string[][]) => wasmCheckpointParts(parseCasRef(ref), async hashes => { asked.push([...hashes]); return forks.cas.getMany(hashes, 'public') })
+    let several = 0
+    for (const { checkpointRoot, processes } of all) {
+      if (typeof checkpointRoot !== 'string') continue
+      const asked: string[][] = [], { whole, programs, memories } = await parts(checkpointRoot, asked)
+      // A copy has the memory of the one it was made of, until either writes
+      expect(memories.length).toBeLessThanOrEqual(processes?.length ?? 1)
+      if (memories.length === 2) several++
+      // Its header, and then every image in one go
+      expect(asked.length).toBeLessThanOrEqual(2)
+      const named = await readCasClosure(forks.cas, [...whole, ...programs, ...memories.map(({ root }) => root)]), hashes = new Set([...asked.flat(), ...named.nodes.map(({ hash }) => hash)])
+      const { nodes } = await readCasClosure(forks.cas, [parseCasRef(checkpointRoot)])
+      expect(nodes.map(({ hash }) => hash).filter(hash => !hashes.has(hash))).toEqual([])
+    }
+    expect(several).toBeGreaterThan(0)
+    // What is no checkpoint names nothing
+    expect(await parts(casRef(await forks.cas.put(new TextEncoder().encode('{"format":"other","memoryBytes":1}'), [], 'public')), [])).toEqual({ whole: [], programs: [], memories: [] })
+  })
+})

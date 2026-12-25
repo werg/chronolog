@@ -1,5 +1,5 @@
 /** Fetching ahead what a process of `wasi-proc-v3` needs for its first step (docs/LAZY_MEMORY.md#idle-prefetch). Loaded with the first process. */
-import { continuationProgramRest, prefetchVfsDrive, readWasiProcV3Descriptor, replayBase, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream, wasiProcV3Packages } from '@chronolog/materializer/derivation-table'
+import { continuationProgramRest, prefetchVfsDrive, readWasiProcV3Descriptor, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream, wasmCheckpointParts, wasiProcV3Packages } from '@chronolog/materializer/derivation-table'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { IdleFetch } from './idle-prefetch.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -94,41 +94,19 @@ export class ProcessPrefetch {
     }
     if (ckptHash !== null) {
       tasks.push((async () => {
-        let ckptNode = await cas.get(ckptHash, 'public')
-        if (ckptNode === null) {
-          await fetch([ckptHash], { links: false })
-          ckptNode = await cas.get(ckptHash, 'public')
-        }
-        // One that saved no memory: what is read is in the saved one it names
-        const saved = ckptNode === null ? undefined : replayBase(ckptNode)
-        if (saved !== undefined) {
-          if (await cas.get(saved, 'public') === null) await fetch([saved], { links: false })
-          ckptNode = await cas.get(saved, 'public')
-        }
-        if (ckptNode === null || ckptNode.bytes.byteLength > 256 * 1024) return
-        let parsed: {
-          readonly memoryRoot?: unknown
-          readonly memoryBytes?: unknown
-          readonly stackRoot?: unknown
-          readonly wasiStateRoot?: unknown
-          readonly tmpRoot?: unknown
-          readonly linkRoot?: unknown
-        }
-        try { parsed = JSON.parse(new TextDecoder().decode(ckptNode.bytes)) as typeof parsed }
-        catch { return }
-        const metaHashes: string[] = []
-        for (const ref of [parsed.stackRoot, parsed.wasiStateRoot, parsed.tmpRoot, parsed.linkRoot]) {
-          const mh = typeof ref === 'string' ? CAS_REF_HEX.exec(ref)?.[1] : undefined
-          if (mh !== undefined && await cas.get(mh, 'public') === null) metaHashes.push(mh)
-        }
-        const memHash = typeof parsed.memoryRoot === 'string' ? CAS_REF_HEX.exec(parsed.memoryRoot)?.[1] : undefined
-        const memBytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) ? parsed.memoryBytes : 0
-        const sub: Promise<unknown>[] = []
-        if (metaHashes.length > 0) sub.push(fetch(metaHashes))
-        if (memHash !== undefined && memBytes > 0 && memBytes <= 128 * 1024 * 1024 && await cas.get(memHash, 'public') === null) {
+        const lacking = async (hashes: readonly string[]) => { const held = await cas.getMany(hashes, 'public', { view: true }); return hashes.filter((_, i) => held[i] === null) }
+        const { whole, programs, memories } = await wasmCheckpointParts(ckptHash, async hashes => {
+          const want = await lacking(hashes)
+          if (want.length > 0) await fetch(want, { links: false })
+          return cas.getMany(hashes, 'public')
+        })
+        const sub: Promise<unknown>[] = [], want = await lacking([...whole, ...programs])
+        if (want.length > 0) sub.push(fetch(want))
+        for (const { root, bytes } of memories) {
+          if (bytes === 0 || bytes > 128 * 1024 * 1024 || await cas.get(root, 'public') !== null) continue
           sub.push((async () => {
-            if (await this.streamMemory(cas, memHash, memBytes)) return
-            await fetch([memHash], { closure: 'adaptive' })
+            if (await this.streamMemory(cas, root, bytes)) return
+            await fetch([root], { closure: 'adaptive' })
           })())
         }
         if (sub.length > 0) await Promise.all(sub)

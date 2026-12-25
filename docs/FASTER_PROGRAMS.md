@@ -1,7 +1,7 @@
 # Faster programs: what to change in how Chronolog runs Wasm
 
 Status, 2026-12-25: A, B, C and D are in place, and so are the limits but one. **E is in place for one-shot runs** and their
-proofs. Resident processes still have the old way, and nothing runs ahead. Two smaller changes came before these: programs stay ready for longer
+proofs. Nothing runs ahead yet. Two smaller changes came before these: programs stay ready for longer
 ([WASI_PROCESSES.md](WASI_PROCESSES.md), "A program between its steps"), and a small step is noted instead of saved
 ([WASI_PROCESSES.md](WASI_PROCESSES.md), "What a step saves").
 
@@ -96,16 +96,15 @@ Lines typed into CPython in a public domain (`bench/pausing/session.ts --public`
 
 ## E. One kind of process
 
-**One-shot runs** (a command in a fold or a derivation) have the new kind ([WASI_PROCESSES.md](WASI_PROCESSES.md), "Processes
-as POSIX programs expect"). **Resident processes** (shell, Python, server) do not yet:
+One-shot runs (a command in a fold or a derivation) and long-running programs (shell, Python, server) have the same processes, on one
+schedule ([WASI_PROCESSES.md](WASI_PROCESSES.md), "Processes as POSIX programs expect" and "A long-running job"):
 
-| | One-shot run | Resident process |
+| | One-shot run | Long-running job |
 |---|---|---|
-| Can stop and go on | Where it waits. Lacking content still starts the run over (up to 256 times) | Yes |
-| `fork` | Yes | No |
-| Children | Processes of the job, by the schedule | Processes of their own with a fact per step, if the package has a stoppable build; else nested |
-| How many | 4,096 at a time, any depth | 16 a step |
-| When a child must wait for a pipe | It waits, and others go on | The parent's step is undone and made again |
+| Can stop and go on | Where it waits. Lacking content still starts the run over (up to 256 times) | Yes, also at the end of a step |
+| `fork`, pipes, any depth | Yes | Yes |
+| How many | 4,096 at a time | The same |
+| A fact | One for the run | One for each step of the job |
 | At the same time | Never | Never |
 
 ### The process
@@ -166,14 +165,12 @@ nothing nests, not that they run at once.
 
 ### Between a job and the log
 
-A step of a job is one fact, whatever its processes did. The facts for steps of children, their limit of 8 chained slices per
-fact and the undoing of a step when a nested child must wait all go. The process table (`proc-tree`) keeps a row for each live process
-of a job, for `ps`, signals and the terminal, written with the step. A process that leaves its job (`setsid`, a server started
-with `&` from a shell that ends) becomes a job of its own at the end of the step in which that happens; pipes between two jobs are kept
-by the process table as today.
+A step of a job is one fact, whatever its processes did. The process table (`proc-tree`) keeps one row for the job, which lists its live
+processes for `ps`. A process with a session of its own (`setsid`, a server started with `&` from a shell that ends) stays in the job, which
+goes on after its first process for as long as that one does.
 
-A noted step (what a step was given, no memory) holds for a job as for a program: it is noted if none of its processes read or
-wrote outside the job.
+A step is noted (what it was given, no memory) while the job has one process. *Open:* the same for a job of several, if none of them read
+or wrote outside it.
 
 ### Proofs
 
@@ -193,7 +190,7 @@ single program.
 | Depth of the tree | 16 or 64 | None | Nothing nests on the engine's stack |
 | Memory of a job | 1 GB above the program's | 4 GB. The youngest process ends when it is more. A device keeps 32 instances, and of the other processes only the pages they wrote | Must be the same on each device |
 | Restarts for lacking content | 8 and 256 | None: it goes on (not built: 256) | |
-| Slices of children per fact | 8 | None: the step's fuel (not built) | |
+| Slices of children per fact | 8 | None: the step's fuel | |
 
 A device without room for a job that is within its limit says so as a fault of the device, and takes another's result if there is one.
 
@@ -202,7 +199,7 @@ A device without room for a job that is within its limit says so as a fault of t
 - A small runtime of its own for jobs (2026-12-24) knew only `/tmp` and pipes: no drive, topics, terminal or network, a clock at 0 and
   no random bytes. Its scheduler and model were the start of the ones that are there.
 - A resident runtime on the same scheduler (2026-12-24) lost what the present one can: a program that opens libraries did not start
-  (Python), and a job was never kept between two steps, so each step read and wrote all of its memory. Step 4 has to begin with these.
+  (Python), and a job was never kept between two steps, so each step read and wrote all of its memory. The one that is there began with these.
 - Running ahead, tried in the scheduler itself, was a second way through every call. It has to be one device's matter, beside the schedule.
 
 ### Steps to it
@@ -211,11 +208,10 @@ Each lands by itself and leaves the tree working.
 
 1. One-shot runs of a single program on the pausing form; lacking content pauses. `MAX_STOPS` and starting over go. *Open.*
 2. The scheduler as a pure state machine (`process-schedule.ts`: events in, next process out), with a bounded model (`ProcessSchedule.tla`):
-   no lost byte, no process that waits for what has happened, no fuel past a limit. *In place.* `ChildProcesses` and `ProcessPipes`
-   describe what resident processes do, until step 4.
+   no lost byte, no process that waits for what has happened, no fuel past a limit. *In place.*
 3. Children of one-shot runs through it. Nested calls and their limits go. *In place*, but for `chronolog_proc.spawn`, whose answer is
    the whole output of what it runs: it runs a job within the call.
-4. Resident jobs through it: checkpoint of a job, `fork` in resident programs, process table by step. Facts for steps of children go. *Open.*
+4. Long-running jobs through it: checkpoint of a job, `fork`, one row and one fact a step for the whole of it. *In place.*
 5. The reference guest. *In place.*
 6. Running ahead. *Open.*
 7. The shell: a pipeline and `&` in the OS's shell use `fork` or `posix_spawn` freely, bash from the image without patches. *Open.*

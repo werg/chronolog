@@ -9,14 +9,12 @@ import type { JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 
-// A sliced job's child process may get pipe ends as its standard streams, as
-// `subprocess.run(capture_output=True)` gives it (docs/WASI_PROCESSES.md#child-processes). The pipe
-// is the process tree's: a read of an empty pipe and a write to a full one wait while another
-// process holds the other end, the processes holding a pipe go on in the fact that changes it, and
-// a process that ends lets go of its ends. Every replica folds the same tree.
+// The pipes of a job (docs/WASI_PROCESSES.md, "A long-running job"): a read of an empty one and a write to a full one wait while
+// another process holds the other end, whichever step that goes on in. A process that ends lets go of its ends. Every replica
+// folds the same tree.
 
 const SLACK_MS = 2_500
-const QUANTUM = 200_000
+const QUANTUM = 400_000
 const MEMORY = { maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024 }
 
 interface ProcessRow {
@@ -25,8 +23,6 @@ interface ProcessRow {
   readonly exitCode: number | null
   readonly step: number
   readonly waitReason: string | null
-  readonly command?: string
-  readonly signal?: number
 }
 
 function wasm(text: string): Uint8Array {
@@ -115,8 +111,7 @@ function relay(wait: boolean): Uint8Array {
       (call $exit (i32.add (i32.shr_u (i32.load (i32.const 24)) (i32.const 8)) (i32.shr_u (i32.load (i32.const 28)) (i32.const 8))))))`)
 }
 
-// Gives `/pkg/fd5` the pipe's write end (fd 5) as itself, passed explicitly with dup2(w, w) when
-// `keep`, and reads the pipe to end of file: writes `got:` and what it read, exits with the child's code.
+// Leaves `/pkg/fd5` the pipe's write end (fd 5) when `keep`, or closes it in the child, and reads the pipe to end of file: writes `got:` and what it read, exits with the child's code.
 function pass(keep: boolean): Uint8Array {
   return wasm(`(module ${IMPORTS}
     (memory (export "memory") 2)
@@ -125,10 +120,10 @@ function pass(keep: boolean): Uint8Array {
     (func (export "_start") (local $rc i32) (local $n i32) (local $len i32)
       (drop (call $pipe (i32.const 0)))
       (if (i32.ne (i32.load (i32.const 4)) (i32.const 5)) (then (call $exit (i32.const 250))))
-      ;; In the child: close(r)${keep ? ', dup2(w, w)' : ''}
+      ;; In the child: close(r)${keep ? '' : ', close(w)'}
       (i32.store (i32.const 32) (i32.const 2)) (i32.store (i32.const 36) (i32.load (i32.const 0))) (i32.store (i32.const 40) (i32.const 0))
-      (i32.store (i32.const 44) (i32.const 1)) (i32.store (i32.const 48) (i32.load (i32.const 4))) (i32.store (i32.const 52) (i32.load (i32.const 4)))
-      (local.set $rc (call $spawn (i32.const 100) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 32) (i32.const ${keep ? 2 : 1}) (i32.const 16)))
+      (i32.store (i32.const 44) (i32.const 2)) (i32.store (i32.const 48) (i32.load (i32.const 4))) (i32.store (i32.const 52) (i32.const 0))
+      (local.set $rc (call $spawn (i32.const 100) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 32) (i32.const ${keep ? 1 : 2}) (i32.const 16)))
       (if (local.get $rc) (then (call $exit (i32.add (i32.const 100) (local.get $rc)))))
       (drop (call $close (i32.load (i32.const 4))))
       (block $done (loop $l
@@ -295,7 +290,6 @@ async function fixture(context: TestContext) {
   })).ok).toBe(true)
   await app.sync()
   const tree = (session = app) => session.query<ProcessRow[]>('procs', { query: 'tree', arguments: {} })
-  const pipes = (session = app) => session.query<{ id: string; bytes: number; readers: string[]; writers: string[] }[]>('procs', { query: 'pipes', arguments: {} })
   const row = async (pid: string) => (await tree()).find(p => p.pid === pid)
   const get = (pid: string) => app.query<Record<string, JsonValue>>('procs', { query: 'get', arguments: { pid } })
   async function send(command: string, args: Record<string, JsonValue>) {
@@ -307,9 +301,10 @@ async function fixture(context: TestContext) {
     pid, descriptorRef: descriptors[program]!, argv: [pid], packages, tty: { cols: 80, rows: 24 },
     halt: { mode: 'quantum', fuelPolicy: 'per-transition', maxFuel: 1_000_000_000, quantumFuel: QUANTUM },
   })
-  /** Step a process while it is busy (a slice at a time), at most `limit` times. */
-  const stepWhileBusy = async (pid: string, limit = 6) => {
-    for (let i = 0; i < limit && (await row(pid))?.status === 'yielded'; i++) expect(await send('step', { pid })).toMatchObject({ outcome: 'accepted' })
+  /** Steps of `pid` while it is busy, a slice at a time, until it ends. */
+  const ends = async (pid: string) => {
+    for (let i = 0; i < 40 && (await row(pid))?.status === 'yielded'; i++) expect(await send('step', { pid })).toMatchObject({ outcome: 'accepted' })
+    return get(pid)
   }
   async function reopen(mode: 'execute' | 'trust') {
     const replica = await LogApplicationSession.open({
@@ -321,134 +316,59 @@ async function fixture(context: TestContext) {
     expect(replica.session.interruptedFolds.size).toBe(0)
     return replica
   }
-  return { tree, pipes, row, get, send, spawn, stepWhileBusy, reopen }
+  /** Every replica that reads the log from its start has the same tree. */
+  const agrees = async () => {
+    const final = await tree()
+    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+  }
+  return { row, get, send, spawn, ends, agrees }
 }
 
-describe('pipes between processes', () => {
-  it('captures a child process\'s output through a pipe: the reader waits for it, and reads end of file once it exits', async context => {
-    const { tree, pipes, row, get, spawn, stepWhileBusy, reopen } = await fixture(context)
-    // A child that writes at once and exits: one fact, the child a process of its own.
-    expect(await spawn('run', 'hello')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('run.2')).toMatchObject({ command: 'hello', status: 'exited', exitCode: 3 })
-    expect(await row('run')).toMatchObject({ status: 'exited', exitCode: 3 })
-    // What the child wrote went to its parent through the pipe, not to the terminal.
-    expect(await get('run')).toMatchObject({ stdout: 'got:hi\r\n' })
-    // A child that writes, runs a few slices, then writes again: its reader waits on the pipe.
-    expect(await spawn('cap', 'slow')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('cap')).toMatchObject({ status: 'waiting', waitReason: 'pipe' })
-    expect(await row('cap.2')).toMatchObject({ command: 'slow', status: 'yielded' })
-    expect(await pipes()).toEqual([{ id: 'cap:1', bytes: 0, readers: ['cap'], writers: ['cap.2'] }])
-    await stepWhileBusy('cap.2')
-    expect(await row('cap.2')).toMatchObject({ status: 'exited', exitCode: 0 })
-    expect(await row('cap')).toMatchObject({ status: 'exited', exitCode: 0 })
-    expect(await get('cap')).toMatchObject({ stdout: 'got:a\r\nb\r\n' })
-    // Nobody holds it any more: it is gone.
-    expect(await pipes()).toEqual([])
-    // The nearest refusal: a command without a stoppable build runs inside the step, its pipe local.
-    expect(await spawn('old', 'inline')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('old')).toMatchObject({ status: 'exited', exitCode: 3 })
-    expect(await row('old.2')).toBeUndefined()
-    expect(await get('old')).toMatchObject({ stdout: 'got:hi\r\n' })
-    const final = await tree()
-    for (const mode of ['execute', 'trust'] as const) {
-      const replica = await reopen(mode)
-      expect(await tree(replica)).toEqual(final)
-      expect(await pipes(replica)).toEqual([])
+describe('pipes within a job', () => {
+  it("gives a reader what its writer writes, over any number of steps, and end of file once that has ended", async context => {
+    const { row, spawn, ends, agrees } = await fixture(context)
+    // What the child writes goes to its parent through the pipe, not to the terminal
+    for (const [pid, program, exitCode, stdout] of [['run', 'hello', 3, 'got:hi\r\n'], ['made', 'inline', 3, 'got:hi\r\n'], ['cap', 'slow', 0, 'got:a\r\nb\r\n']] as const) {
+      expect(await spawn(pid, program)).toMatchObject({ outcome: 'accepted' })
+      expect(await ends(pid)).toMatchObject({ status: 'exited', exitCode, stdout })
     }
-  })
-
-  it('makes a writer wait while its pipe is full, and gives a reader end of file when its writer is killed', async context => {
-    const { tree, pipes, row, send, spawn, stepWhileBusy, reopen } = await fixture(context)
-    // 100 KiB through a pipe of 64 KiB: the writer waits until the reader takes some.
+    expect((await row('cap'))!.step).toBeGreaterThan(2)
+    // 100 KiB through a pipe of 64 KiB: the writer waits until the reader has taken some
     expect(await spawn('big', 'flood')).toMatchObject({ outcome: 'accepted' })
-    await stepWhileBusy('big.2')
-    await stepWhileBusy('big')
-    // Its first step filled the pipe and waited; the reader's reads woke it until it was done.
-    expect(await row('big.2')).toMatchObject({ command: 'flood', status: 'exited', exitCode: 0, step: 2 })
-    expect(await row('big')).toMatchObject({ status: 'exited', exitCode: 100 })
-    // A writer that never writes: killing it closes its end, and its reader reads end of file.
-    expect(await spawn('hang', 'loop')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('hang')).toMatchObject({ status: 'waiting', waitReason: 'pipe' })
-    expect(await send('signal', { pid: 'hang.2', signal: 'SIGKILL' })).toMatchObject({ outcome: 'accepted' })
-    expect(await row('hang.2')).toMatchObject({ status: 'killed', exitCode: 137 })
-    expect(await row('hang')).toMatchObject({ status: 'exited', exitCode: 64 + 9 })
-    expect(await pipes()).toEqual([])
-    const final = await tree()
-    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+    expect(await ends('big')).toMatchObject({ status: 'exited', exitCode: 100 })
+    await agrees()
   })
 
-  it('gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes', async context => {
-    const { tree, pipes, row, get, spawn, stepWhileBusy, reopen } = await fixture(context)
-    // The job waits until the pipe has a line, then starts a reader without a stoppable build inside
-    // its step. The reader reads it and would wait for more: the step is given up, the line kept.
-    expect(await spawn('relay', 'relay')).toMatchObject({ outcome: 'accepted' })
-    // Its first step waited for the line, its second was given up.
-    expect(await row('relay')).toMatchObject({ status: 'waiting', waitReason: 'pipe', step: 2 })
-    expect(await row('relay.2')).toMatchObject({ command: 'slow', status: 'yielded' })
-    expect(await pipes()).toEqual([{ id: 'relay:1', bytes: 2, readers: ['relay'], writers: ['relay.2'] }])
-    // The writer writes its second line and exits: the step runs again, and the reader reads both lines and end of file.
-    await stepWhileBusy('relay.2')
-    expect(await row('relay.2')).toMatchObject({ status: 'exited', exitCode: 0 })
-    expect(await row('relay')).toMatchObject({ status: 'exited', exitCode: 5 })
-    expect(await get('relay')).toMatchObject({ stdout: 'got:a\r\nb\r\n' })
-    expect(await pipes()).toEqual([])
-    // The nearest refusal: a reader inside the step that made the pipe cannot wait for it (EAGAIN).
-    expect(await spawn('early', 'early')).toMatchObject({ outcome: 'accepted' })
-    await stepWhileBusy('early.2')
-    expect(await row('early')).toMatchObject({ status: 'exited', exitCode: 106 })
-    // A child process whose first step is given up gets its pipe stdin again when that step runs again.
-    expect(await spawn('feed', 'feed')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('feed.2')).toMatchObject({ command: 'runrd', status: 'waiting', waitReason: 'pipe' })
-    expect(await get('feed.2')).toMatchObject({ checkpointRoot: null })
-    await stepWhileBusy('feed')
-    expect(await row('feed.2')).toMatchObject({ status: 'exited', exitCode: 5 })
-    expect(await row('feed')).toMatchObject({ status: 'exited', exitCode: 5 })
-    expect(await get('feed')).toMatchObject({ stdout: 'got:a\r\n' })
-    const final = await tree()
-    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+  it('lets a process that has its end from another wait for it, whoever wrote and whenever it was started', async context => {
+    const { spawn, ends, agrees } = await fixture(context)
+    // Two children that share a pipe: the reader is started once there is a line, or before; or by a child of its own
+    for (const [pid, program, stdout] of [['relay', 'relay', 'got:a\r\nb\r\n'], ['early', 'early', 'got:a\r\nb\r\n'], ['feed', 'feed', 'got:a\r\n']] as const) {
+      expect(await spawn(pid, program)).toMatchObject({ outcome: 'accepted' })
+      expect(await ends(pid)).toMatchObject({ status: 'exited', exitCode: 5, stdout })
+    }
+    await agrees()
   })
 
-  it('passes a child process a pipe end above its standard streams that its spawn names, and closes the others', async context => {
-    const { tree, row, get, spawn, reopen } = await fixture(context)
-    // dup2(w, w) in its file actions: the child process holds the write end at fd 5 and writes there.
-    expect(await spawn('pass', 'pass')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('pass.2')).toMatchObject({ command: 'fd5', status: 'exited', exitCode: 0 })
-    expect(await row('pass')).toMatchObject({ status: 'exited', exitCode: 0 })
-    expect(await get('pass')).toMatchObject({ stdout: 'got:kept\r\n' })
-    // The nearest refusal: not named, fd 5 closes in the child as if close-on-exec (EBADF), and the reader reads end of file.
-    expect(await spawn('closed', 'closed')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('closed.2')).toMatchObject({ command: 'fd5', status: 'exited', exitCode: 8 })
-    expect(await row('closed')).toMatchObject({ status: 'exited', exitCode: 8 })
-    expect(await get('closed')).toMatchObject({ stdout: 'got:' })
-    // Passed a descriptor that is not a pipe end (its root, as fd 6): the child runs inside the step.
-    expect(await spawn('root', 'root')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('root')).toMatchObject({ status: 'exited', exitCode: 3 })
-    expect(await row('root.2')).toBeUndefined()
-    const final = await tree()
-    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+  it('leaves a child the descriptors above its standard streams that its spawn does not close', async context => {
+    const { spawn, ends, agrees } = await fixture(context)
+    // It holds the write end at fd 5 and writes there. The nearest refusal: closed in the child (EBADF), and the reader reads
+    // end of file. The last is passed its root, as fd 6
+    for (const [pid, exitCode, stdout] of [['pass', 0, 'got:kept\r\n'], ['closed', 8, 'got:'], ['root', 3, 'hi\r\n']] as const) {
+      expect(await spawn(pid, pid)).toMatchObject({ outcome: 'accepted' })
+      expect(await ends(pid)).toMatchObject({ status: 'exited', exitCode, stdout })
+    }
+    await agrees()
   })
 
-  it('lets a fork hold the pipe ends its process holds: the reader reads end of file once both writers let go', async context => {
-    const { tree, pipes, row, get, send, spawn, stepWhileBusy, reopen } = await fixture(context)
+  it('gives a fork of a job all of it, with pipes and processes of its own', async context => {
+    const { row, get, send, spawn, ends, agrees } = await fixture(context)
     expect(await spawn('cap', 'slow')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('cap')).toMatchObject({ status: 'waiting', waitReason: 'pipe' })
-    // A fork of the writer after its first line holds the write end too, and has a PID of its own.
-    expect(await send('fork', { pid: 'cap.2', childPid: 'twin' })).toMatchObject({ outcome: 'accepted' })
-    expect(await pipes()).toEqual([{ id: 'cap:1', bytes: 0, readers: ['cap'], writers: ['cap.2', 'twin'] }])
-    expect(await get('twin')).toMatchObject({ guestPid: 3, parentPid: 'cap.2' })
-    expect(await get('cap')).toMatchObject({ nextGuestPid: 4 })
-    // Its process writes its second line and exits; the fork still holds the write end, so the reader waits on.
-    await stepWhileBusy('cap.2')
-    expect(await row('cap.2')).toMatchObject({ status: 'exited', exitCode: 0 })
-    expect(await row('cap')).toMatchObject({ status: 'waiting', waitReason: 'pipe' })
-    expect(await pipes()).toEqual([{ id: 'cap:1', bytes: 0, readers: ['cap'], writers: ['twin'] }])
-    // The fork goes on from the same point: its second line reaches the reader, then end of file.
-    await stepWhileBusy('twin')
-    expect(await row('twin')).toMatchObject({ status: 'exited', exitCode: 0 })
-    expect(await row('cap')).toMatchObject({ status: 'exited', exitCode: 0 })
-    expect(await get('cap')).toMatchObject({ stdout: 'got:a\r\nb\r\nb\r\n' })
-    expect(await pipes()).toEqual([])
-    const final = await tree()
-    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+    expect(await send('step', { pid: 'cap' })).toMatchObject({ outcome: 'accepted' })
+    expect(await row('cap')).toMatchObject({ status: 'yielded', processes: [{ pid: 1 }, { pid: 2 }] })
+    expect(await send('fork', { pid: 'cap', childPid: 'twin' })).toMatchObject({ outcome: 'accepted' })
+    expect(await send('signal', { pid: 'cap', signal: 'SIGKILL' })).toMatchObject({ outcome: 'accepted' })
+    expect(await ends('twin')).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'got:a\r\nb\r\n' })
+    expect(await get('cap')).toMatchObject({ status: 'killed', exitCode: 137 })
+    await agrees()
   })
 })

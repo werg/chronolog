@@ -42,8 +42,8 @@ import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
 } from './wasi-held.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
-import { PROCESS_PIPE_CAPACITY, PROCESS_TURN_FUEL, ProcessSchedule, type ProcessEnd } from './process-schedule.js'
-import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
+import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, type ProcessEnd } from './process-schedule.js'
+import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
@@ -105,7 +105,7 @@ export const WASI_PROC_V3_PROFILE = 'wasi-proc-v3' as const
  */
 export const WASI_PROC_V3_PROCESSES_V1 = 'posix-processes-v1' as const
 /** About what an instance costs a host to make (a few milliseconds), in the fuel of the work it could do meanwhile. */
-export const WASI_PROC_V3_PROCESS_START_FUEL = 1_000_000
+export const WASI_PROC_V3_PROCESS_START_FUEL = PROCESS_START_FUEL
 /**
  * Drive files a run writes are recorded in its output inline (`writeFile { base64 }`), in path
  * order, while each fits in what remains of this many bytes; any other file is stored as a blob
@@ -1171,26 +1171,32 @@ function executableEntry(
  * A package command's stoppable build (`tool.continuation`): the command named `binName`, or the
  * package's first command when it has none by that name, as `resolveExecutableWasm` picks it.
  */
-export function resolveCommandBuild(
+function commandProgram(
   cas: ContentAddressedStore,
   refOrHash: string,
   partition: CasPartition | 'any',
   binName: string,
-): { readonly programRef: string; readonly defaults: Readonly<Record<string, string>>; readonly maxFuel?: number } | undefined {
-  const hash = tryParseCasRef(refOrHash) ?? refOrHash
-  if (!HEX64_RE.test(hash)) return undefined
-  const node = cas.getSyncView(hash, partition)
+  descriptor: Pick<WasiProcV3Descriptor, 'maxMemoryBytes'>,
+): QuantumProgram | null {
+  let found: ReturnType<typeof resolveExecutable>
+  try { found = resolveExecutable(cas, refOrHash, partition, binName) } catch (error) {
+    if (error instanceof NotAProgramError) return null
+    throw error
+  }
+  const hash = tryParseCasRef(refOrHash) ?? refOrHash, node = cas.getSyncView(hash, partition), { program, toolEnv, limits } = found
   if (node === null) throw new MissingContentNodesError(hash)
-  const pkg = isWasmMagic(node.bytes) ? null : packageNodeOf(node)
-  const builds = pkg?.tool?.continuation
-  if (pkg === null || builds === undefined) return undefined
-  const bin = pkg.tool?.bin ?? {}
-  const key = Object.hasOwn(bin, binName) ? binName : pkg.wasm?.entry === undefined ? Object.keys(bin)[0] : undefined
-  const programRef = key !== undefined && Object.hasOwn(builds, key) ? builds[key] : undefined
-  if (programRef === undefined) return undefined
+  const pkg = isWasmMagic(node.bytes) ? null : packageNodeOf(node), bin = pkg?.tool?.bin ?? {}, builds = pkg?.tool?.continuation ?? {}
+  const key = Object.hasOwn(bin, binName) ? binName : pkg?.wasm?.entry === undefined ? Object.keys(bin)[0] : undefined
   return {
-    programRef, defaults: pkg.tool?.env ?? {},
-    ...(pkg.tool?.limits?.maxFuel !== undefined ? { maxFuel: pkg.tool.limits.maxFuel } : {}),
+    ...(key !== undefined && Object.hasOwn(builds, key) ? { programRef: builds[key]! } : {}),
+    read: () => {
+      try { return program.read() } catch (error) {
+        if (error instanceof NotAProgramError) return null
+        throw error
+      }
+    },
+    defaults: toolEnv ?? {}, maxMemoryBytes: wasiProgramMemory(descriptor, limits),
+    ...(limits?.maxFuel === undefined ? {} : { maxFuel: limits.maxFuel }),
   }
 }
 
@@ -2597,7 +2603,6 @@ function buildProcessHost(
     write(file, offset, bytes) {
       return changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
     },
-    spawn: () => ERRNO_NOSYS,
   })
 
   const fdStat = (fd: number, outPtr: number, extended = false) => {
@@ -3664,7 +3669,7 @@ function* runJob(
       const below = new Set(stack.filter(p => p !== until).map(p => p.pid))
       if (stack.length > 0 && stackFull(shared)) for (const p of procs.values()) if (p !== until && p.program.mod.stoppable === undefined) below.add(p.pid)
       const next = schedule.next(below)
-      if (next.kind === 'deadlock') throw new WasiDeadlockError()
+      if (next.kind === 'deadlock' || next.kind === 'idle') throw new WasiDeadlockError()
       if (next.kind === 'done') { done = next; return }
       const proc = procs.get(next.pid)!
       if (proc === until) return
@@ -3845,20 +3850,6 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   }
 
   if (isRecord(inputs.quantum)) {
-    const compiling: RunPrograms = { awaited: new Set(), inPlace: false }
-    // A program a resident process spawns, from a package or a file.
-    // Its package's limits apply as in a one-shot run.
-    const child = (source: string, program: ProgramSource, defaults: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => {
-      const memory = wasiProgramMemory(descriptor, limits)
-      const mod = compileV3Module(source, program, memory, 'plain', builds)
-      return {
-        module: v3Module(mod, compiling), defaults,
-        ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
-        // A dynamic child runs to completion inside its parent's step, so it loads side modules
-        // as a one-shot run does.
-        ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, memory, builds) } : {}),
-      }
-    }
     // What a checkpoint that saved no memory needs to make this step again, wherever its process goes on
     const { image: _image, packages: _packages, ...pinned } = descriptor
     const { quantum: _quantum, packages: _inputs, ...rest } = inputs
@@ -3870,14 +3861,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       programRef: descriptor.program,
       descriptorMaxFuel: descriptor.maxFuel,
       descriptorMaxMemoryBytes: descriptor.maxMemoryBytes,
-      resolveChild(name) {
-        if (!Object.hasOwn(effectivePackages, name)) return undefined
-        const exec = resolveExecutable(cas, effectivePackages[name]!, readPart, name)
-        return child(exec.wasmHash, exec.program, exec.toolEnv ?? {}, exec.limits)
-      },
-      compileChild: bytes => child(computeBlobDagHash(bytes), inHand(bytes), {}),
-      commandBuild: name => Object.hasOwn(effectivePackages, name)
-        ? resolveCommandBuild(cas, effectivePackages[name]!, readPart, name) : undefined,
+      isCommand: name => Object.hasOwn(effectivePackages, name),
+      programOf: name => commandProgram(cas, effectivePackages[name]!, readPart, name, descriptor),
       quantum: inputs.quantum,
       packages: effectivePackages,
       context,

@@ -73,23 +73,23 @@ async function ended(bytes: Uint8Array, way: Way): Promise<string | number> {
 }
 
 type Ended = string | number
-/** [what, program, how a one-shot run of it ends, and one that is a child, a resident process, a child of one] */
+/** [what, program, how a one-shot run of it ends, and one that is a child, a resident process, a child of one, whose parent exits as it did, or with 99 if it was not started] */
 const cases: [string, () => Uint8Array, Ended, Ended, Ended][] = [
   ['a call that is right', () => answer('(call $random (i32.const 8) (i32.const 8))'), 0, 0, 0],
   ['a path that is no UTF-8', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 6) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 8))', 'tmp/\\ff\\fe'), 25, 25, 25],
   ['a result outside memory', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 5) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const -2))', 'tmp/a'), 21, 21, 21],
   ['a buffer outside memory', () => answer('(block (result i32) (i32.store (i32.const 0) (i32.const -8)) (i32.store (i32.const 4) (i32.const 4)) (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))'), 21, 21, 21],
-  ['a query that is no JSON', () => answer('(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 3) (i32.const 1024) (i32.const 64))', 'vfs{x}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
+  ['a query that is no JSON', () => answer('(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 3) (i32.const 1024) (i32.const 64))', 'vfs{x}'), -2, 'wasi:module_rejected', 99],
   ['a query of 100,000 levels', () => program(`(memory.fill (i32.const 4096) (i32.const 91) (i32.const 100000)) (memory.fill (i32.const 104096) (i32.const 93) (i32.const 100000))
-    (call $exit (call $query (i32.const 64) (i32.const 3) (i32.const 4096) (i32.const 200000) (i32.const 1024) (i32.const 64)))`, 'vfs', '(memory (export "memory") 8 64)'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['SQL that is no text', () => answer('(call $sql (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 22) (i32.const 1024) (i32.const 64))', '{"sql":{"toString":1}}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['a child whose input is no base64', () => answer('(call $spawn (i32.const 64) (i32.const 36) (i32.const 1024) (i32.const 64))', '{"package":"p","stdinBase64":"!!!!"}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['half a character to a child', () => answer('(call $spawn (i32.const 64) (i32.const 34) (i32.const 1024) (i32.const 64))', '{"package":"p","args":["\\5cud800"]}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['a segment outside memory', () => wat('(module (memory (export "memory") 1 1) (data (i32.const 65535) "abc") (func (export "_start")))'), 'wasi:trapped', 'wasi:wasm_continuation_guest_trap', 'wasi:wasm_continuation_guest_trap'],
-  ['a call nobody has', () => wat('(module (import "wasi_snapshot_preview1" "nothing" (func $n)) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['a call of another type, never made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['no memory to answer into', () => program('(drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))', '', '(memory 1 64)'), 'wasi:module_rejected', 0, 'wasi:module_rejected'],
-  ['a start function that takes an i64', () => wat('(module (memory (export "memory") 1 1) (func (export "_start") (param i64)))'), 'wasi:module_rejected', 'wasi:run_failed', 'wasi:module_rejected'],
+    (call $exit (call $query (i32.const 64) (i32.const 3) (i32.const 4096) (i32.const 200000) (i32.const 1024) (i32.const 64)))`, 'vfs', '(memory (export "memory") 8 64)'), -2, 'wasi:module_rejected', 99],
+  ['SQL that is no text', () => answer('(call $sql (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 22) (i32.const 1024) (i32.const 64))', '{"sql":{"toString":1}}'), -2, 'wasi:module_rejected', 99],
+  ['a child whose input is no base64', () => answer('(call $spawn (i32.const 64) (i32.const 36) (i32.const 1024) (i32.const 64))', '{"package":"p","stdinBase64":"!!!!"}'), -2, 'wasi:module_rejected', 99],
+  ['half a character to a child', () => answer('(call $spawn (i32.const 64) (i32.const 34) (i32.const 1024) (i32.const 64))', '{"package":"p","args":["\\5cud800"]}'), -2, 'wasi:module_rejected', 99],
+  ['a segment outside memory', () => wat('(module (memory (export "memory") 1 1) (data (i32.const 65535) "abc") (func (export "_start")))'), 'wasi:trapped', 'wasi:wasm_continuation_guest_trap', 99],
+  ['a call nobody has', () => wat('(module (import "wasi_snapshot_preview1" "nothing" (func $n)) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 99],
+  ['a call of another type, never made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 99],
+  ['no memory to answer into', () => program('(drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))', '', '(memory 1 64)'), 'wasi:module_rejected', 0, 0],
+  ['a start function that takes an i64', () => wat('(module (memory (export "memory") 1 1) (func (export "_start") (param i64)))'), 'wasi:module_rejected', 'wasi:run_failed', 99],
 ]
 
 describe('what a program passes wrongly', () => {

@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { assemble, PROGRAM, randomProgram } from './wasm-deep-calls-test-programs.js'
 import { compareCall, compareFrames, compareFuels, comparePages, compareStops, Host, MOST, ofRun, OPTIONS, reference, TINY } from './wasm-pausing-compare.fixture.js'
-import { compilePausing } from './wasm-pausing.js'
+import { CALL_STOPS, compilePausing } from './wasm-pausing.js'
 import { nestedModule, randomModule } from './wasm-pausing-programs.fixture.js'
 import { PausingRunner, type PausingOutcome } from './wasm-pausing-run.fixture.js'
 
@@ -84,7 +84,7 @@ describe('the pausing pass', () => {
       return { asked: () => asked, imports: {
         wasi_snapshot_preview1: { sched_yield: () => 0, fd_read: (_fd: number, _iovs: number, _n: number, size: number) => {
           asked++
-          if (refused < blocked) { refused++; return 6 }
+          if (refused < blocked) { refused++; return CALL_STOPS }
           refused = 0
           const view = new DataView(memory().buffer), byte = bytes[next++]
           view.setUint32(size, byte === undefined ? 0 : 1, true)
@@ -133,14 +133,18 @@ describe('the pausing pass', () => {
       expect(new DataView((ended.exports['memory'] as WebAssembly.Memory).buffer).getUint32(0, true)).toBe(3)
     })
 
-    it('hands on the refusal when it goes on and there is still nothing', () => {
+    it('asks as often as it takes, and hands on an answer that no wait is for', () => {
       const bytes = assemble(READS('(call $read (i32.const 0) (i32.const 8) (i32.const 1) (i32.const 16))'))
       let memory!: WebAssembly.Memory
-      const host = input(() => memory, [3], 2), runner = new PausingRunner(compilePausing(bytes, WAITING), host.imports, () => true)
-      const stopped = runner.start('run', [7n], 10_000n, -1n, e => { memory = e['memory'] as WebAssembly.Memory })
-      if (stopped.status !== 'stopped') throw new Error(stopped.status)
-      expect(runner.resume(stopped.state, -1n, e => { memory = e['memory'] as WebAssembly.Memory })).toMatchObject({ status: 'returned', value: 1_000_000n })
-      expect(host.asked()).toBe(2)
+      const take = (e: Record<string, WebAssembly.ExportValue>): void => { memory = e['memory'] as WebAssembly.Memory }
+      const host = input(() => memory, [], 3), runner = new PausingRunner(compilePausing(bytes, WAITING), host.imports, () => true)
+      let outcome = runner.start('run', [7n], 10_000n, -1n, take), stops = 0
+      for (; outcome.status === 'stopped'; stops++) outcome = runner.resume(outcome.state, -1n, take)
+      expect(outcome).toMatchObject({ status: 'returned', value: 0n })
+      expect([stops, host.asked()]).toEqual([3, 4])
+      // EAGAIN of a descriptor that does not block
+      const refusing = new PausingRunner(compilePausing(bytes, WAITING), { wasi_snapshot_preview1: { sched_yield: () => 0, fd_read: () => 6 }, chronolog_proc: { await_input: () => 3 } }, () => true)
+      expect(refusing.start('run', [7n], 10_000n)).toMatchObject({ status: 'returned', value: 1_000_000n })
     })
   })
 
@@ -153,7 +157,7 @@ describe('the pausing pass', () => {
       (func (export "run") (param $rounds i32) (result i32) (local $s i32)
         (loop $l (global.set $round (i32.add (global.get $round) (i32.const 1))) (local.set $s (i32.add (i32.mul (local.get $s) (i32.const 3)) (global.get $round))) (br_if $l (i32.lt_u (global.get $round) (local.get $rounds)))) (local.get $s))
       (func (export "wait") (result i32) (call $read (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))))`
-    const bytes = assemble(HANDLED), program = compilePausing(bytes, OPTIONS), blocked = { wasi_snapshot_preview1: { fd_read: () => 6 } }
+    const bytes = assemble(HANDLED), program = compilePausing(bytes, OPTIONS), blocked = { wasi_snapshot_preview1: { fd_read: () => CALL_STOPS } }
     const log = (outcome: PausingOutcome & { readonly exports: Record<string, WebAssembly.ExportValue> }): number[] => {
       const words = new Uint32Array((outcome.exports['memory'] as WebAssembly.Memory).buffer, 0, 8)
       return [...words.subarray(0, words.indexOf(0))]

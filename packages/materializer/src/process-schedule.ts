@@ -10,6 +10,8 @@
 /** The fuel of one turn, after which a process lets the others go on. */
 export const PROCESS_TURN_FUEL = 100_000_000
 export const PROCESS_PIPE_CAPACITY = 65_536
+/** What it costs a process to start another. */
+export const PROCESS_START_FUEL = 1_000_000
 /** A write of no more than this goes into a pipe whole or not at all. */
 export const PROCESS_PIPE_ATOMIC = 4096
 export const MAX_JOB_PROCS = 4096
@@ -19,8 +21,19 @@ export const DEFAULT_MAX_JOB_MEMORY_BYTES = 4 * 1024 * 1024 * 1024
 export type PipeEndKind = 'read' | 'write'
 export interface PipeEnd { readonly pipe: number; readonly end: PipeEndKind }
 
-type Wait =
-  | { readonly kind: 'pipe'; readonly ends: readonly PipeEnd[]; readonly room: number }
+/** What a process waits for that no other process of its job can give it: any of these. Only a long-running job has such waits. */
+export interface OutsideWait {
+  readonly stdin?: true
+  /** Until this time, in milliseconds. */
+  readonly until?: number
+  /** The answer to the HTTP request of this id. */
+  readonly http?: string
+  /** Anything sent to it. */
+  readonly event?: true
+}
+
+export type Wait =
+  | { readonly kind: 'pipe'; readonly ends: readonly PipeEnd[]; readonly room: number; readonly outside?: OutsideWait }
   | { readonly kind: 'child'; readonly pid: number }
 
 export interface ProcessEnd { readonly exitCode: number; readonly signal: number | null }
@@ -33,6 +46,9 @@ interface Scheduled {
   wait: Wait | null
   end: ProcessEnd | null
   memory: number
+  /** Its session and process group, each named by the process that began it. A child is in its parent's. */
+  session: number
+  group: number
   /** The pipe ends it holds, as often as it has descriptors for them. */
   readonly ends: Map<string, { readonly at: PipeEnd; count: number }>
 }
@@ -51,6 +67,32 @@ export type SchedulePick =
   | ({ readonly kind: 'done' } & ProcessEnd)
   /** The first process waits for what can no longer happen. */
   | { readonly kind: 'deadlock' }
+  /** Nobody goes on before something happens outside the job (`outside`). */
+  | { readonly kind: 'idle' }
+
+/** A schedule between two turns, as a checkpoint keeps it (`ProcessSchedule.snapshot`). Lists go by PID and by pipe. */
+export interface ProcessScheduleState {
+  readonly nextPid: number
+  readonly nextPipe: number
+  /** The process group at the terminal, where it is not the first process's. */
+  readonly terminal?: number
+  /** The process that a step stopped within its turn, and what it used of that. It is the next. */
+  readonly cut?: { readonly pid: number; readonly used: number }
+  /** The next first. */
+  readonly ready: readonly number[]
+  readonly processes: readonly {
+    readonly pid: number
+    readonly parent: number
+    readonly wait: Wait | null
+    readonly end: ProcessEnd | null
+    readonly memory: number
+    /** Its process group and session, where they are not the first process's. */
+    readonly group?: number
+    readonly session?: number
+    readonly ends: readonly { readonly at: PipeEnd; readonly count: number }[]
+  }[]
+  readonly pipes: readonly { readonly pipe: number; readonly bytes: Uint8Array }[]
+}
 
 const NOBODY: ReadonlySet<number> = new Set()
 const byPid = (a: number, b: number): number => a - b
@@ -58,14 +100,64 @@ const byPid = (a: number, b: number): number => a - b
 export class ProcessSchedule {
   #nextPid = 2
   #nextPipe = 1
+  #terminal = 1
+  #cut: { readonly pid: number; readonly used: number } | null = null
   #running: number | null = null
   #memory = 0
   #live = 1
   readonly #ready: number[] = [1]
-  readonly #procs = new Map<number, Scheduled>([[1, { pid: 1, parent: 0, state: 'ready', wait: null, end: null, memory: 0, ends: new Map() }]])
+  readonly #procs = new Map<number, Scheduled>([[1, { pid: 1, parent: 0, state: 'ready', wait: null, end: null, memory: 0, session: 1, group: 1, ends: new Map() }]])
   readonly #pipes = new Map<number, Pipe>()
 
   constructor(readonly limits: { readonly memory: number; readonly processes: number } = { memory: DEFAULT_MAX_JOB_MEMORY_BYTES, processes: MAX_JOB_PROCS }) {}
+
+  /** The schedule that `snapshot` gave. A state that no schedule can be in is refused. */
+  static restore(state: ProcessScheduleState, limits?: ProcessSchedule['limits']): ProcessSchedule {
+    const s = new ProcessSchedule(limits), ready = new Set(state.ready)
+    const need = (ok: boolean): void => { if (!ok) throw new Error('PROCESS_SCHEDULE_STATE_INVALID') }
+    s.#procs.clear()
+    s.#ready.length = s.#live = 0
+    for (const { pipe, bytes } of state.pipes) {
+      need(pipe > 0 && pipe < state.nextPipe && !s.#pipes.has(pipe))
+      s.#pipes.set(pipe, { chunks: bytes.byteLength === 0 ? [] : [bytes], length: bytes.byteLength, read: new Set(), write: new Set() })
+    }
+    for (const { pid, parent, wait, end, memory, group = 1, session = 1, ends } of state.processes) {
+      need(pid > 0 && pid < state.nextPid && !s.#procs.has(pid) && memory >= 0 && [wait !== null, end !== null, ready.has(pid)].filter(Boolean).length === 1)
+      s.#procs.set(pid, { pid, parent, state: end !== null ? 'ended' : wait !== null ? 'waiting' : 'ready', wait, end, memory: end !== null ? 0 : memory, session, group, ends: new Map() })
+      if (end !== null) { need(ends.length === 0); continue }
+      s.#live++
+      s.#memory += memory
+      for (const { at, count } of ends) { need(count > 0 && s.#pipes.has(at.pipe)); s.#hold(pid, at, count) }
+    }
+    need(s.#procs.has(1) && ready.size === state.ready.length && state.ready.every(pid => s.#procs.has(pid)))
+    for (const { read, write } of s.#pipes.values()) need(read.size + write.size > 0)
+    need(state.cut === undefined || (state.ready[0] === state.cut.pid && state.cut.used >= 0))
+    s.#ready.push(...state.ready)
+    s.#terminal = state.terminal ?? 1
+    s.#cut = state.cut ?? null
+    s.#nextPid = state.nextPid
+    s.#nextPipe = state.nextPipe
+    return s
+  }
+
+  /** The schedule between two turns. */
+  snapshot(): ProcessScheduleState {
+    if (this.#running !== null) throw new Error(`PROCESS_SCHEDULE_RUNNING:${this.#running}`)
+    return {
+      nextPid: this.#nextPid, nextPipe: this.#nextPipe, ready: [...this.#ready],
+      ...(this.#terminal === 1 ? {} : { terminal: this.#terminal }), ...(this.#cut === null ? {} : { cut: this.#cut }),
+      processes: [...this.#procs.values()].sort((a, b) => a.pid - b.pid).map(({ pid, parent, wait, end, memory, group, session, ends }) => ({
+        pid, parent, wait, end, memory: end !== null ? 0 : memory, ...(group === 1 ? {} : { group }), ...(session === 1 ? {} : { session }),
+        ends: [...ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1)).map(({ at, count }) => ({ at, count })),
+      })),
+      pipes: [...this.#pipes].sort(([a], [b]) => a - b).map(([pipe, { chunks, length }]) => {
+        const bytes = new Uint8Array(length)
+        let at = 0
+        for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength }
+        return { pipe, bytes }
+      }),
+    }
+  }
 
   /** The PID the next child gets. */
   get nextPid(): number { return this.#nextPid }
@@ -99,16 +191,51 @@ export class ProcessSchedule {
       return { kind: 'run', pid }
     }
     const { end } = this.#procs.get(1)!
-    return end === null || this.#ready.length > 0 ? { kind: 'deadlock' } : { kind: 'done', ...end }
+    if (this.#ready.length > 0) return { kind: 'deadlock' }
+    // Those that the first process leaves behind go on in a session of their own, or as long as what they wait for comes by itself
+    for (const { pid, outside } of this.outside()) if (end === null || outside.until !== undefined || outside.http !== undefined || this.#procs.get(pid)!.session !== 1) return { kind: 'idle' }
+    return end === null ? { kind: 'deadlock' } : { kind: 'done', ...end }
+  }
+
+  /** The processes that wait for something outside the job, by PID. */
+  outside(): { readonly pid: number; readonly outside: OutsideWait }[] {
+    return [...this.#procs.values()].flatMap(({ pid, wait }) => wait?.kind === 'pipe' && wait.outside !== undefined ? [{ pid, outside: wait.outside }] : [])
+      .sort((a, b) => a.pid - b.pid)
+  }
+
+  /** Something happened outside the job: `pid` looks whether it is what it waits for. */
+  wake(pid: number): void { if (this.waits(pid)) this.#wake([this.#procs.get(pid)!]) }
+
+  /** The process that has just begun to wait does not after all. */
+  unblock(pid: number): void {
+    const p = this.#one(pid)
+    if (this.#running !== null || p.state !== 'waiting') throw new Error(`PROCESS_SCHEDULE_NOT_WAITING:${pid}`)
+    p.state = 'running'
+    p.wait = null
+    this.#running = pid
   }
 
   /** The turn of the process that runs is over: it goes on after those that are ready. */
-  pass(pid: number): void {
+  pass(pid: number): void { this.#stops(pid); this.#ready.push(pid) }
+
+  /**
+   * The step is over within a turn of the process that runs, which has used `used` of it. It goes on with the rest in the next
+   * step, so the processes take the same turns however a job is cut into steps.
+   */
+  cut(pid: number, used: number): void { this.#stops(pid); this.#ready.unshift(pid); this.#cut = { pid, used } }
+
+  #stops(pid: number): void {
     const p = this.#one(pid)
     if (this.#running !== pid) throw new Error(`PROCESS_SCHEDULE_NOT_RUNNING:${pid}`)
     p.state = 'ready'
     this.#running = null
-    this.#ready.push(pid)
+  }
+
+  /** What the process that `next` has picked used of its turn before, in the last step. */
+  taken(pid: number): number {
+    const used = this.#cut?.pid === pid ? this.#cut.used : 0
+    this.#cut = null
+    return used
   }
 
   /**
@@ -121,7 +248,7 @@ export class ProcessSchedule {
     if (this.#live >= this.limits.processes) return 'EAGAIN'
     if (this.#memory + memory > this.limits.memory) return 'ENOMEM'
     const pid = this.#nextPid++
-    this.#procs.set(pid, { pid, parent, state: later ? 'ready' : 'running', wait: null, end: null, memory, ends: new Map() })
+    this.#procs.set(pid, { pid, parent, state: later ? 'ready' : 'running', wait: null, end: null, memory, session: from.session, group: from.group, ends: new Map() })
     this.#live++
     this.#memory += memory
     if (fork) for (const { at, count } of from.ends.values()) this.#hold(pid, at, count)
@@ -174,6 +301,54 @@ export class ProcessSchedule {
     const parent = this.#procs.get(p.parent)
     if (parent === undefined) { if (pid !== 1) this.#procs.delete(pid) }
     else if (parent.wait?.kind === 'child' && parent.wait.pid === pid) this.#wake([parent])
+  }
+
+  /** `child` never ran, since its program is none: nobody hears of it. */
+  abandon(child: number): void {
+    this.end(child, { exitCode: 127, signal: null })
+    this.#procs.delete(child)
+  }
+
+  /** `pid` begins a session and a process group of its own, or leads one already. Not one that leads a group alone: others may be in that. */
+  setsid(pid: number): 'EPERM' | null {
+    const p = this.#one(pid)
+    if (p.session === pid) return null
+    if (p.group === pid) return 'EPERM'
+    p.session = p.group = pid
+    return null
+  }
+
+  /** `pid` puts `target`, itself or a child, into the process group `group`, or into one that this begins. */
+  setpgid(pid: number, target: number, group: number): 'ESRCH' | 'EPERM' | null {
+    const { session } = this.#one(pid), p = this.#procs.get(target)
+    if (p === undefined || p.state === 'ended' || (target !== pid && p.parent !== pid)) return 'ESRCH'
+    if (p.session !== session || p.session === target || (group !== target && !this.members(group).some(at => this.#procs.get(at)!.session === session))) return 'EPERM'
+    p.group = group
+    return null
+  }
+  /** The process group and session of `pid`; undefined once it has ended. */
+  placeOf(pid: number): { readonly group: number; readonly session: number } | undefined {
+    const p = this.#procs.get(pid)
+    return p === undefined || p.state === 'ended' ? undefined : { group: p.group, session: p.session }
+  }
+  /** Those that live of a process group, by PID. */
+  members(group: number): number[] { return [...this.#procs.values()].filter(p => p.state !== 'ended' && p.group === group).map(p => p.pid).sort(byPid) }
+
+  /** The process group at the terminal, which gets its signals. */
+  get terminal(): number { return this.#terminal }
+  /** `pid` puts a process group of its session at the terminal, which is that of the first session. */
+  setTerminal(pid: number, group: number): 'ENOTTY' | 'EPERM' | null {
+    if (this.#one(pid).session !== 1) return 'ENOTTY'
+    if (!this.members(group).some(at => this.#procs.get(at)!.session === 1)) return 'EPERM'
+    this.#terminal = group
+    return null
+  }
+
+  /** The children of `pid` that live or that it has not asked about. */
+  childrenOf(pid: number): number {
+    let n = 0
+    for (const { parent } of this.#procs.values()) if (parent === pid) n++
+    return n
   }
 
   /** How child `child` ended, which can be asked once. `null` while it lives; `wait`: then the process waits for it. */
@@ -273,8 +448,24 @@ export class ProcessSchedule {
     return out
   }
 
-  /** Waits until one of `ends` can be read or written. */
-  waitFor(pid: number, ends: readonly PipeEnd[]): void { this.#block(this.#one(pid), { kind: 'pipe', ends, room: PROCESS_PIPE_ATOMIC }) }
+  /** Waits until one of `ends` can be read or written, or for something `outside` the job. */
+  waitFor(pid: number, ends: readonly PipeEnd[], outside?: OutsideWait): void {
+    this.#block(this.#one(pid), { kind: 'pipe', ends, room: PROCESS_PIPE_ATOMIC, ...(outside === undefined ? {} : { outside }) })
+  }
+
+  /** Whose turn it is. */
+  get running(): number | null { return this.#running }
+  /** How many pipes there are. */
+  get pipes(): number { return this.#pipes.size }
+  /** The parent of `pid`; 0 once that has ended. */
+  parentOf(pid: number): number { return this.#procs.get(pid)?.parent ?? 0 }
+  /** The processes that live, by PID. */
+  living(): number[] { return [...this.#procs.values()].filter(p => p.state !== 'ended').map(p => p.pid).sort(byPid) }
+  /** How `pid` ended, if there is a record of it. */
+  endOf(pid: number): ProcessEnd | null { return this.#procs.get(pid)?.end ?? null }
+
+  /** What `pid` waits for now. */
+  waitOf(pid: number): Wait | null { return this.#procs.get(pid)?.wait ?? null }
 
   /** The bytes in the pipes. */
   *held(): Generator<Uint8Array> { for (const { chunks } of this.#pipes.values()) yield* chunks }

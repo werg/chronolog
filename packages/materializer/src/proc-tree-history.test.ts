@@ -78,13 +78,6 @@ describe('chronolog/proc-tree checkpoints and what it sends', () => {
       expect(forked()).toBe(expected)
       expect(forks()).toEqual(its)
     }
-    // A step given up is still to come
-    expect(await run('fork', { pid: 'a', childPid: 'c' })).toMatchObject({ ok: true })
-    next({ rewound: true, waitReason: 'pipe', checkpointRoot: (state().procs.a as unknown as { checkpointRoot: string }).checkpointRoot })
-    for (const expected of [true, true, undefined]) {
-      expect(await run('deliver', { pid: 'c', kind: 'message', data: 'go', step: true })).toMatchObject({ ok: true })
-      expect(forked()).toBe(expected)
-    }
   })
 
   it('goes by the clock of whoever runs it, never back behind its last step, and wakes by that clock and not by the date', async context => {
@@ -229,13 +222,28 @@ describe('chronolog/proc-tree permissions on a running process', () => {
   const OWNER = 'b'.repeat(64), MEMBER = 'c'.repeat(64), ADMIN = 'a'.repeat(64), GUEST = 'd'.repeat(64)
   const anonymous = { account: null }
 
-  it('lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not; its child processes follow', async context => {
+  it('shows the processes of a job where there are several, and goes on with it while a request of one waits', async context => {
     const { run, next, state } = await harness(context)
+    const processes = [{ pid: 1, ppid: 0, name: 'sh', state: 'waiting', fuelUsed: '5' }, { pid: 2, ppid: 1, name: 'fetch', state: 'waiting', fuelUsed: '3' }]
+    const httpRequest = { id: 'r', method: 'GET', url: 'https://example.com/' }
+    next({ processes, httpRequest, waitReason: 'stdin' })
+    expect(await run('spawn', { pid: 'p' })).toMatchObject({ ok: true })
+    expect(state().procs.p).toMatchObject({ status: 'waiting', waitReason: 'stdin', httpRequest, processes })
+    // Its prompt takes input all the same; then only the request is left to wait for
+    next({ processes, leader: { exitCode: 3 }, httpRequest, waitReason: 'http:r' })
+    expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'x', step: true })).toMatchObject({ ok: true })
+    expect(state().procs.p).toMatchObject({ waitReason: 'http:r', httpRequest, leader: { exitCode: 3 } })
+    expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'x', step: true })).toMatchObject({ ok: false, code: 'proc:http_pending' })
+    // A signal ends that wait too
+    next({ waitReason: 'stdin' })
+    expect(await run('signal', { pid: 'p', signal: 'SIGINT', step: true })).toMatchObject({ ok: true })
+    expect(state().procs.p).toMatchObject({ waitReason: 'stdin', httpRequest: null })
+    for (const key of ['processes', 'leader']) expect(state().procs.p).not.toHaveProperty(key)
+  })
+
+  it('lets its owner or an administrator change who may type into a terminal, so members keep it and guests do not', async context => {
+    const { run, state } = await harness(context)
     expect(await run('spawn', { pid: 'term', permissions: { deliver: 'writers', signal: 'writers' } })).toMatchObject({ ok: true })
-    // A child process it started (a job), which takes its permissions
-    next({ spawned: [{ pid: 2, command: 'sh', argv: ['sh'], cwd: '/mnt', env: {} }] })
-    expect(await run('step', { pid: 'term' })).toMatchObject({ ok: true })
-    expect(state().procs['term.2']?.permissions).toMatchObject({ deliver: 'writers' })
     // Where guests write, `writers` lets a guest type
     expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'x' }, GUEST, anonymous)).toMatchObject({ ok: true })
     // Only its owner or an administrator changes it: a member that may write may not
@@ -245,10 +253,8 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     expect(await run('setPermissions', { pid: 'term', permissions: { read: 'members' } })).toMatchObject({ ok: false, code: 'proc:invalid_permissions' })
     expect(await run('setPermissions', { pid: 'term', permissions: { deliver: 'members', signal: 'members' } })).toMatchObject({ ok: true })
     expect(state().procs['term']?.permissions).toMatchObject({ compute: 'writers', deliver: 'members', signal: 'members', fork: 'owner' })
-    expect(state().procs['term.2']?.permissions).toMatchObject({ deliver: 'members', signal: 'members' })
-    // Read-only for guests, the job included; a member still types
+    // Read-only for guests; a member still types
     expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'x' }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:deliver_denied' })
-    expect(await run('deliver', { pid: 'term.2', kind: 'stdin', data: 'x' }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:deliver_denied' })
     expect(await run('signal', { pid: 'term', signal: 'SIGINT' }, GUEST, anonymous)).toMatchObject({ ok: false, code: 'proc:signal_denied' })
     expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'y' }, MEMBER)).toMatchObject({ ok: true })
     // An administrator opens it again

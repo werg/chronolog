@@ -26,12 +26,12 @@ import {
 } from './wasm-dynamic-linking.js'
 
 /** What the pass makes (docs/OWN_PAUSING.md). A change to the numbers a frame holds is another transform. */
-export const WASM_CONTINUATION_TRANSFORM = 'chronolog-pausing/v1' as const
+export const WASM_CONTINUATION_TRANSFORM = 'chronolog-pausing/v2' as const
 /**
  * The same with a check before a memory access that its page is there (docs/LAZY_MEMORY.md): a resume
  * may then start with pages of its image absent and fill each when the program first touches it.
  */
-export const WASM_CONTINUATION_RESIDENT_TRANSFORM = 'chronolog-pausing/v1+pages' as const
+export const WASM_CONTINUATION_RESIDENT_TRANSFORM = 'chronolog-pausing/v2+pages' as const
 export type WasmContinuationTransform = typeof WASM_CONTINUATION_TRANSFORM | typeof WASM_CONTINUATION_RESIDENT_TRANSFORM
 export const WASM_CONTINUATION_CHECKPOINT = 'chronolog-wasm-continuation/v3' as const
 /** What a page of a lazily filled memory holds. */
@@ -91,8 +91,9 @@ export interface WasmContinuationQuantumOptions {
    * Optional callback receiving the live guest linear memory right after instantiation. With
    * `lazyMemory`, `residency` is how the host makes a range resident before it reads or writes it.
    * `stopNext`, called from a host import, has the program ask `shouldYield` at its next stop.
+   * `asksSignals`: the program asks for its signals itself.
    */
-  readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global, residency: ContinuationResidency | undefined, stopNext: () => void) => void
+  readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global, residency: ContinuationResidency | undefined, stopNext: () => void, asksSignals: boolean) => void
   /**
    * Resume a resident program (`WASM_CONTINUATION_RESIDENT_TRANSFORM`) without its memory image:
    * the checkpoint's memory is empty and each page is filled from here when the program or the host
@@ -126,6 +127,8 @@ export interface WasmContinuationQuantumOptions {
    * content-addressed warm `WebAssembly.Instance` reuse with move semantics.
    */
   readonly warmCheckpointKey?: string
+  /** Internal: go on in the instance that `hold` gave, with the row of that result (its memory left out). */
+  readonly held?: HeldContinuation
   /**
    * Internal: when true, `memory` on the result may borrow the live `WebAssembly.Memory` buffer
    * directly without slicing/zeroing absent pages (safe when consumed synchronously before parking).
@@ -316,6 +319,11 @@ type QuantumResult<CheckpointFields> = QuantumObservations & (
      * content-addressed checkpoint root after all CAS writes succeed.
      */
     readonly parkWarmInstance?: (nextCheckpointKey: string, snapshotMemory?: Uint8Array, state?: unknown, snapshotHashes?: Uint8Array) => void
+    /**
+     * Instead of that: the live instance for the process's next turn in the same step (`held`), which counts the pages it
+     * touches on from here. Nothing is saved, so whoever has it answers for the memory.
+     */
+    readonly hold?: () => HeldContinuation
   })
   | {
     readonly status: 'returned'; readonly value: number | bigint | readonly (number | bigint)[] | undefined
@@ -505,6 +513,8 @@ interface ModuleImportInfo {
   readonly imports: readonly WebAssembly.ModuleImportDescriptor[]
   readonly hasDynamicLinking: boolean
   readonly handlesSignals: boolean
+  /** Whether it asks for its signals itself: a wait of such a program is not ended for it (`Wait` in wasm-pausing.ts). */
+  readonly asksSignals: boolean
   /** Whether it takes its signals through its `raise`, where it goes on after a stop and where it waits. */
   readonly raises: boolean
   /** Whether the module imports its guest linear memory (`PAUSE_MODULE.PAUSE_MEMORY`) for zero-copy changeover. */
@@ -518,11 +528,14 @@ function inspectModuleImports(module: WebAssembly.Module): ModuleImportInfo {
   let info = moduleImportCache.get(module)
   if (info === undefined) {
     const imports = WebAssembly.Module.imports(module)
+    const has = (module: string, name: string): boolean => imports.some(i => i.module === module && i.name === name)
+    const raises = has(PAUSE_MODULE, 'signal'), asksSignals = has('wasi_ext', 'sig_next') || (!raises && has('chronolog_proc', 'poll_event'))
     info = {
       imports,
       hasDynamicLinking: imports.some(i => i.module === 'env' && i.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, i.name)),
-      handlesSignals: imports.some(i => (i.module === 'wasi_ext' && i.name === 'sig_next') || (i.module === 'chronolog_proc' && i.name === 'poll_event') || (i.module === PAUSE_MODULE && i.name === 'signal')),
-      raises: imports.some(i => i.module === PAUSE_MODULE && i.name === 'signal'),
+      handlesSignals: raises || asksSignals,
+      asksSignals,
+      raises,
       importsMemory: imports.some(i => i.module === PAUSE_MODULE && i.kind === 'memory' && i.name === PAUSE_MEMORY),
       allFunctionImports: imports.every(i => i.kind === 'function' || (i.module === PAUSE_MODULE && i.kind === 'memory' && i.name === PAUSE_MEMORY)),
     }
@@ -578,6 +591,13 @@ interface WarmContinuationInstance {
   readonly parkedAtMs: number
 }
 
+/** A process between two turns of a step: its instance, whose memory is saved nowhere. */
+export interface HeldContinuation {
+  readonly at: WarmContinuationInstance
+  /** Per page of the image that the step began with: 1 as long as no turn has touched it. */
+  readonly absent: Uint8Array | undefined
+}
+
 /** Each kept instance also holds address space and compiled code that its bytes do not say. */
 const MAX_WARM_INSTANCES = 16
 /** How long a program is kept after its last step while somebody looks at the page (`setWarmContinuationIdle`). */
@@ -592,9 +612,21 @@ export interface KeptPrograms { readonly checkpoints: readonly string[]; readonl
 
 /** Hear of every change of what is kept here (a reducer worker tells its host, which sends a program's next step there). */
 export function onWarmContinuations(listener: ((kept: KeptPrograms) => void) | undefined): void { warmListener = listener }
+/** The checkpoints of several processes, and the hashes these are saved under (`warmContinuationsOf`). */
+const warmJobs = new Map<string, readonly string[]>()
+const MAX_WARM_JOBS = 32
 const warmChanged = (): void => {
   // A checkpoint's key ends with its reference, and that with its hash
-  warmListener?.({ checkpoints: [...warmInstances.keys()].map(key => key.slice(-64)), bytes: warmInstanceBytes })
+  const kept = new Set([...warmInstances.keys()].map(key => key.slice(-64)))
+  for (const [checkpoint, processes] of warmJobs) if (processes.some(hash => kept.has(hash))) kept.add(checkpoint); else warmJobs.delete(checkpoint)
+  warmListener?.({ checkpoints: [...kept], bytes: warmInstanceBytes })
+}
+/** The checkpoint `checkpoint` has the processes saved under `processes`, whose instances are kept each by itself. */
+export function warmContinuationsOf(checkpoint: string, processes: readonly string[]): void {
+  warmJobs.delete(checkpoint)
+  warmJobs.set(checkpoint, processes)
+  if (warmJobs.size > MAX_WARM_JOBS) warmJobs.delete(warmJobs.keys().next().value!)
+  warmChanged()
 }
 /** How much memory the kept instances may hold (undefined: what suits the device). */
 export function setWarmContinuationBytes(bytes: number | undefined): void {
@@ -1336,12 +1368,13 @@ export async function runContinuationParts(
   // The form without page checks serves while the whole image is there: in memory that was filled at once, or once all of it was touched
   const ready = !exactTrap && residentProgram ? compiledReady.get(unguardedKeyOf(program.moduleHash)) ?? null : null
   // A start keeps the checks where the next step has them too, or that one could not go on in its instance
-  const eagerUnguarded = lazy === undefined && (checkpoint !== undefined || options.preferUnguardedWarm === true) ? ready : null
+  const held = options.held
+  const eagerUnguarded = held === undefined && lazy === undefined && (checkpoint !== undefined || options.preferUnguardedWarm === true) ? ready : null
   const unguardedReady = options.preferUnguardedWarm === true ? ready : null
   // A program that starts here comes back, or another run of it does
   if (!exactTrap && residentProgram && options.preferUnguardedWarm === true && checkpoint === undefined && ready === null) void compileUnguarded(program).catch(() => undefined)
-  let activeModule: WebAssembly.Module = eagerUnguarded ?? module
-  let isUnguarded = eagerUnguarded !== null || (exactTrap && (!residentProgram || lazy === undefined))
+  let activeModule: WebAssembly.Module = held?.at.module ?? eagerUnguarded ?? module
+  let isUnguarded = held !== undefined ? held.at.unguarded : eagerUnguarded !== null || (exactTrap && (!residentProgram || lazy === undefined))
   const importInfo = inspectModuleImports(activeModule)
   const linking = importInfo.hasDynamicLinking ? options.linking : undefined
   const previous = checkpoint === undefined ? undefined
@@ -1375,14 +1408,16 @@ export async function runContinuationParts(
   // A lazily resumed image (docs/LAZY_MEMORY.md): pages of the image start absent and are filled
   // from `lazy` when the program (`miss`) or the host (`touch`) first touches them. Filling is
   // invisible to the program: no fuel, no quantum boundary, no checkpoint.
-  const imageBytes = lazy?.byteLength ?? previous?.memory.length ?? 0
-  const imagePages = Math.ceil(imageBytes / WASM_CONTINUATION_RESIDENT_PAGE)
-  const canUseWarmCache = !exactTrap && importInfo.allFunctionImports && options.borrowMemory === true
-    && hasRequiredSlotImports(importInfo, options.extraImports)
+  const imageBytes = held?.at.imageBytes ?? lazy?.byteLength ?? previous?.memory.length ?? 0
+  const imagePages = Math.ceil((held === undefined ? imageBytes : lazy?.byteLength ?? 0) / WASM_CONTINUATION_RESIDENT_PAGE)
+  // Its host can be another one in its next turn
+  const slotted = importInfo.allFunctionImports && options.borrowMemory === true && hasRequiredSlotImports(importInfo, options.extraImports)
+  const canUseWarmCache = slotted && !exactTrap
   const allowedWarmModules = unguardedReady !== null && unguardedReady !== module
     ? [activeModule, module, unguardedReady]
     : [activeModule]
-  const rawWarmHit = (canUseWarmCache && previous !== undefined && options.warmCheckpointKey !== undefined)
+  if (held !== undefined && (previous === undefined || !slotted || held.at.commitment !== commitment || held.at.hasDynamicLinking !== (linking !== undefined))) fail('HELD')
+  const rawWarmHit = held !== undefined ? held.at : (canUseWarmCache && previous !== undefined && options.warmCheckpointKey !== undefined)
     ? takeWarmInstance(
         `${commitment}:${options.warmCheckpointKey}`,
         commitment, entryName, argsImage, fuelPolicy, maxFuel, imageBytes, linking !== undefined, previous.link,
@@ -1390,11 +1425,11 @@ export async function runContinuationParts(
       )
     : undefined
   // A guarded lazy resume without `preferUnguardedWarm` must not reuse an unguarded instance (it tracks absentPages).
-  const warmHit = (rawWarmHit !== undefined && rawWarmHit.unguarded && lazy !== undefined && options.preferUnguardedWarm !== true)
+  const warmHit = (rawWarmHit !== undefined && held === undefined && rawWarmHit.unguarded && lazy !== undefined && options.preferUnguardedWarm !== true)
     ? undefined
     : rawWarmHit
   let promotedFromWarm: WarmContinuationInstance | undefined
-  if (warmHit !== undefined && lazy !== undefined && options.preferUnguardedWarm === true) {
+  if (warmHit !== undefined && !exactTrap && (lazy !== undefined || held !== undefined) && options.preferUnguardedWarm === true) {
     if (warmHit.unguarded) {
       activeModule = warmHit.module
       isUnguarded = true
@@ -1412,11 +1447,11 @@ export async function runContinuationParts(
     isUnguarded = true
   }
   let activeLazy = isUnguarded ? undefined : lazy
-  if (previous !== undefined && options.warmCheckpointKey !== undefined) {
+  if (held === undefined && previous !== undefined && options.warmCheckpointKey !== undefined) {
     perfCount(warmHit !== undefined ? 'wasm-continuation.warm-instance-hit' : 'wasm-continuation.warm-instance-miss')
   }
   /** Per page of the image: 0 touched in this step, 1 not yet touched, 2 speculated past. */
-  const absentPages = new Uint8Array(activeLazy === undefined ? 0 : imagePages)
+  const absentPages = activeLazy === undefined ? new Uint8Array(0) : held?.absent ?? new Uint8Array(imagePages)
   /** For a warm checkout: 1 = `memory.buffer` already holds exact bytes for this page (zero CAS read). */
   const warmResident = warmHit?.residentPages
   let remainingAbsentCount = 0
@@ -1547,7 +1582,7 @@ export async function runContinuationParts(
     }
     let nextSlot: WarmHostSlot | undefined
     let imports: WebAssembly.Imports
-    if (canUseWarmCache) {
+    if (slotted) {
       nextSlot = { current: host }
       imports = buildSlotImports(targetInfo, nextSlot, nextDl, memForImport)
     } else {
@@ -1595,7 +1630,7 @@ export async function runContinuationParts(
   const sideOf = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   try {
     sliceGlobal = globalExport(instance, PAUSE_SLICE)
-    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = 2n ** 63n - 1n })
+    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals)
     if (promotedFromWarm !== undefined) {
       // Zero-copy promotion from a fully-resident guarded warm instance to the unguarded variant:
       // the unguarded module imported `promotedFromWarm.memory` directly, so zero bytes are copied.
@@ -1604,7 +1639,10 @@ export async function runContinuationParts(
     } else if (warmHit !== undefined) {
       // Warm instance already holds the exact post-unwind linear memory and globals
       // for this checkpointRoot.
-      if (activeLazy !== undefined) {
+      if (held !== undefined) {
+        // Its pages are as its last turn left them
+        if (previous!.memory.length !== 0 || imageBytes !== memory.buffer.byteLength) return fail('CHECKPOINT_MEMORY')
+      } else if (activeLazy !== undefined) {
         if (previous!.memory.length !== 0 || imageBytes % PAGE !== 0 || imageBytes > program.maxMemoryBytes) {
           return fail('CHECKPOINT_MEMORY')
         }
@@ -1732,7 +1770,7 @@ export async function runContinuationParts(
               calls = new StoppableCalls(modules)
               restoreGlobals(instance, program.globals, liveGlobals)
               globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
-              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = 2n ** 63n - 1n })
+              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals)
               sliceGlobal.value = stepSliceMark
               from = modules.frames.unpackFrames(result.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
               perfCount('wasm-continuation.mid-step-promote')
@@ -1824,8 +1862,16 @@ export async function runContinuationParts(
       linker.instances.map((side, i) => readGlobals(side, sideOf(linker.state.modules[i]!.hash).globals)),
     )]),
   ]
-  const canPark = slot !== undefined && signal === undefined
+  const canHold = slot !== undefined && signal === undefined
+  const canPark = canHold && !exactTrap
   let parked = false
+  const now = (): WarmContinuationInstance => ({
+    key: '', module: activeModule, commitment, entryName, argsImage, fuelPolicy, maxFuel, instance, modules, memory,
+    residentPages: loadedPages(), unguarded: isUnguarded, imageBytes: memory.buffer.byteLength, accountingBytes: memory.buffer.byteLength,
+    slot: slot!, dl, hasDynamicLinking: linking !== undefined,
+    ...(linker === undefined ? {} : { libraries: { linker, programs: sidePrograms, row: row[12] as Uint8Array } }),
+    parkedAtMs: Date.now(),
+  })
   const parkWarmInstance = canPark ? (nextCheckpointKey: string, snapshotMemory?: Uint8Array, state?: unknown, snapshotHashes?: Uint8Array): void => {
     if (parked) return
     parked = true
@@ -1836,33 +1882,18 @@ export async function runContinuationParts(
     const validHashes = snapshotHashes !== undefined && (state !== undefined || snapshotHashes.byteLength === expectedHashLen)
       ? snapshotHashes : undefined
     parkWarmInstanceEntry({
+      ...now(),
       key: `${commitment}:${nextCheckpointKey}`,
-      module: activeModule,
-      commitment,
-      entryName,
-      argsImage,
-      fuelPolicy,
-      maxFuel,
-      instance,
-      modules,
-      memory,
-      residentPages: loadedPages(),
       ...(validSnapshot !== undefined ? { snapshotMemory: validSnapshot } : {}),
       ...(validHashes !== undefined ? { snapshotHashes: validHashes } : {}),
       ...(state !== undefined ? { state } : {}),
-      unguarded: isUnguarded,
-      imageBytes: nextImageBytes,
       accountingBytes: nextImageBytes + (validSnapshot?.byteLength ?? 0) + (validHashes?.byteLength ?? 0),
-      slot: slot!,
-      dl,
-      hasDynamicLinking: linking !== undefined,
-      ...(linker === undefined ? {} : { libraries: { linker, programs: sidePrograms, row: row[12] as Uint8Array } }),
-      parkedAtMs: Date.now(),
     })
   } : undefined
   return {
     status: 'suspended', row, ...observations,
     ...(linker === undefined ? {} : { libraries: linker.state.modules.map(m => sideOf(m.hash)) }),
     ...(parkWarmInstance !== undefined ? { parkWarmInstance } : {}),
+    ...(canHold ? { hold: () => { parked = true; return { at: now(), absent: activeLazy === undefined ? undefined : absentPages } } } : {}),
   }
 }

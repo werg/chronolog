@@ -27,9 +27,9 @@ export type { MissingContent } from './derivation-job.js'
 export { clearWarmContinuationInstances, continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
-import { replayBase } from './wasm-replay-checkpoint.js'
-export { replayBase }
-import { continuationProgramRest, WASM_MERKLE_CHECKPOINT_FORMAT, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
+import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
+export { wasmCheckpointParts }
+import { continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
@@ -1074,57 +1074,23 @@ export class DerivationTable implements DeriveHost {
       if (!isWasiQuantum(request.inputs)) return
       const rawCkpt = (request.inputs as { readonly quantum: { readonly checkpointRoot?: unknown } }).quantum.checkpointRoot
       if (typeof rawCkpt !== 'string' || !CAS_REF.test(rawCkpt)) return
-      const ckptHash = parseCasRef(rawCkpt)
-      let ckptNode = await cas.get(ckptHash, partition)
-      if (ckptNode === null) {
-        await fetch([ckptHash], { links: false })
-        ckptNode = await cas.get(ckptHash, partition)
-      }
-      // One that saved no memory: what is read is in the saved one it names
-      const saved = ckptNode === null ? undefined : replayBase(ckptNode)
-      if (saved !== undefined) {
-        ckptNode = await cas.get(saved, partition)
-        if (ckptNode === null) {
-          await fetch([saved], { links: false })
-          ckptNode = await cas.get(saved, partition)
-        }
-      }
-      if (ckptNode === null || ckptNode.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return
-      let parsed: {
-        readonly format?: unknown
-        readonly memoryRoot?: unknown
-        readonly memoryBytes?: unknown
-        readonly stackRoot?: unknown
-        readonly wasiStateRoot?: unknown
-        readonly tmpRoot?: unknown
-        readonly linkRoot?: unknown
-      }
-      try {
-        parsed = JSON.parse(new TextDecoder().decode(ckptNode.bytes)) as typeof parsed
-      } catch {
-        return
-      }
-      if (parsed.format !== WASM_MERKLE_CHECKPOINT_FORMAT) return
-      const metaRefs = [parsed.stackRoot, parsed.wasiStateRoot, parsed.tmpRoot, parsed.linkRoot]
-        .filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref))
-        .map(parseCasRef)
-      const memHash = typeof parsed.memoryRoot === 'string' && CAS_REF.test(parsed.memoryRoot)
-        ? parseCasRef(parsed.memoryRoot) : null
-      const memBytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) && parsed.memoryBytes >= 0
-        ? parsed.memoryBytes : 0
+      const { whole, programs, memories } = await wasmCheckpointParts(parseCasRef(rawCkpt), async hashes => {
+        const lacking = await unheld([...hashes])
+        if (lacking.length > 0) await fetch(lacking, { links: false })
+        return cas.getMany(hashes, partition)
+      })
+      const tasks: Promise<unknown>[] = []
+      const wantMeta = await unheld([...whole, ...programs])
+      if (wantMeta.length > 0) tasks.push(fetch(wantMeta))
       // Cold checkpoint resume: stream the whole verified MerklePageFile image via a single
       // edge-cached `GET /getBlob` request (~330 KiB structure nodes persisted to CAS for CoW
       // commits; flat image + leaf index shared in RAM with reducer-worker). Warm CoW deltas
       // (when this table already holds a prior memory image) use adaptive closure to fetch only
       // the few dirty branches, and fall back to adaptive closure if blob streaming is unavailable.
-      const wantMem = memHash !== null && memBytes > 0 && memBytes <= 128 * 1024 * 1024
-        && !this.#pagesHeld.has(memHash)
-      const tasks: Promise<unknown>[] = []
-      const wantMeta = await unheld(metaRefs)
-      if (wantMeta.length > 0) tasks.push(fetch(wantMeta))
-      if (wantMem) {
+      for (const [i, { root: memHash, bytes: memBytes }] of memories.entries()) {
+        if (memBytes === 0 || memBytes > 128 * 1024 * 1024 || this.#pagesHeld.has(memHash)) continue
         const fetchBlob = this.#options.fetchBlob
-        if (fetchBlob !== undefined && this.#pagesHeld.size === 0) {
+        if (i === 0 && fetchBlob !== undefined && this.#pagesHeld.size === 0) {
           tasks.push((async () => {
             const streamed = await warmMerkleMemoryFromStream(
               cas,
@@ -1578,32 +1544,19 @@ export class DerivationTable implements DeriveHost {
     }
   }
 
-  /** The memory root a quantum resumes from: its checkpoint's (fetched if this replica lacks it), or none. */
-  async #quantumMemoryRoot(inputs: JsonValue): Promise<{ readonly root: string; readonly bytes: number }[]> {
-    const fetch = this.#options.fetchClaimNodes
+  /** The memory a quantum resumes from: that of each process of its checkpoint (fetched if this replica lacks it), or none. */
+  async #quantumMemories(inputs: JsonValue): Promise<readonly { readonly root: string; readonly bytes: number }[]> {
+    const fetch = this.#options.fetchClaimNodes, partition = this.#readPartition
     const checkpoint = isWasiQuantum(inputs) ? (inputs as { readonly quantum: { readonly checkpointRoot?: unknown } }).quantum.checkpointRoot : undefined
     const hash = typeof checkpoint === 'string' ? CAS_REF.exec(checkpoint)?.[1] : undefined
     if (hash === undefined) return []
-    const partition = this.partition
-    const readPart = this.#readPartition
-    const read = async (at: string) => {
-      const node = await this.#options.cas.get(at, readPart)
-      if (node !== null || partition !== 'public' || fetch === undefined) return node
-      await fetch([at]).catch(() => {})
-      return this.#options.cas.get(at, readPart)
-    }
-    let node = await read(hash)
-    const saved = node === null ? undefined : replayBase(node)
-    if (saved !== undefined) node = await read(saved)
-    if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return []
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { readonly format?: unknown; readonly memoryRoot?: unknown; readonly memoryBytes?: unknown }
-      const root = parsed.format === WASM_MERKLE_CHECKPOINT_FORMAT && typeof parsed.memoryRoot === 'string' ? CAS_REF.exec(parsed.memoryRoot)?.[1] : undefined
-      const bytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) && parsed.memoryBytes >= 0 ? parsed.memoryBytes : 0
-      return root === undefined ? [] : [{ root, bytes }]
-    } catch {
-      return []
-    }
+    const { memories } = await wasmCheckpointParts(hash, async hashes => {
+      const nodes = await this.#options.cas.getMany(hashes, partition), lacking = hashes.filter((_, i) => nodes[i] === null)
+      if (lacking.length === 0 || this.partition !== 'public' || fetch === undefined) return nodes
+      await fetch(lacking).catch(() => {})
+      return this.#options.cas.getMany(hashes, partition)
+    })
+    return memories
   }
 
   #contentInScope(ref: JsonValue): boolean {
@@ -1750,7 +1703,7 @@ export class DerivationTable implements DeriveHost {
       const sb = this.#options.sandbox as { readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel, run) : undefined
-      const resume = await this.#quantumMemoryRoot(request.inputs)
+      const resume = await this.#quantumMemories(request.inputs)
       const advised = await this.#prefetchPages(keys, resume.map(r => r.root))
       // A one-shot run this device may have to stop runs where an abort can end it. A job's step
       // stops at its fuel slices instead.

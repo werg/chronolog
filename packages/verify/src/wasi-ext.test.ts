@@ -157,7 +157,7 @@ async function install(cas: ContentAddressedStore, continuation = false) {
     maxMemoryBytes: 131072, allowWasi: true, stackMemoryBytes: 65536,
   }), 'public') : casRef(await cas.put(source, [], 'public'))
   return { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref,
-    packages: { echo: casRef(await cas.put(wasm(child), [], 'public')) }, maxMemoryBytes: 131072, maxFuel: 100_000 } as const
+    packages: { echo: casRef(await cas.put(wasm(child), [], 'public')) }, maxMemoryBytes: 131072, maxFuel: continuation ? 10_000_000 : 100_000 } as const
 }
 const expected = { exitCode: 0, stdout: 'hi', stderr: '', commands: [
   { command: 'writeFile', arguments: { path: '/f', base64: 'SGloaQ==', mode: 420 } },
@@ -195,7 +195,7 @@ it('restores open endpoints, aliases, wait status and mappings in fresh quantum 
     }
     throw new Error('continuation did not finish')
   }
-  const uninterrupted = await run(100_000)
+  const uninterrupted = await run(10_000_000)
   const resumed = await run(32)
   expect(resumed.steps).toBeGreaterThan(5)
   expect(resumed.fuel).toBe(uninterrupted.fuel)

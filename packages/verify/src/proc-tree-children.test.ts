@@ -9,13 +9,12 @@ import type { JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 
-// A job's children are processes of its own group (docs/WASI_PROCESSES.md): a job compiled with
-// `polls: 'io+fuel'` that spawns a package command with a stoppable build gets a child process,
-// sliced like the job. The job's `waitpid` waits for it, Ctrl-C reaches the job's foreground chain,
-// and the child's budget comes out of what the job has left. Every replica folds the same tree.
+// A row of the process tree is a job (docs/WASI_PROCESSES.md, "A long-running job"): its first process and all that
+// come of it, which take turns within its steps. Every replica folds the same tree.
 
 const SLACK_MS = 2_500
-const QUANTUM = 200_000
+/** Enough to start a process and run a little of it. */
+const QUANTUM = 2_000_000
 const MEMORY = { maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024 }
 
 interface ProcessRow {
@@ -25,8 +24,8 @@ interface ProcessRow {
   readonly fuelUsed: string
   readonly step: number
   readonly waitReason: string | null
-  readonly command?: string
   readonly signal?: number
+  readonly processes?: readonly { readonly pid: number; readonly ppid: number; readonly state: string }[]
 }
 
 function wasm(text: string): Uint8Array {
@@ -93,7 +92,7 @@ const WHO = wasm(`(module
     (drop (call $ids (i32.const 0)))
     (call $exit (i32.add (i32.mul (i32.load (i32.const 0)) (i32.const 10)) (i32.load (i32.const 4))))))`)
 
-// Spawns and reaps 130 children running inside its step, then spawns children without reaping them
+// Spawns and reaps 130 children, then spawns children without reaping them
 // until a spawn fails: exits with how many it spawned then, or 99 if none failed or not with EAGAIN.
 const MANY = wasm(`(module
   (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -134,7 +133,7 @@ async function fixture(context: TestContext) {
   const std = await seedStandardModules(app.cas)
   const stoppable = async (bytes: Uint8Array) =>
     putWasmContinuationProgram(app.cas, await compileWasmContinuation(bytes, { ...MEMORY, allowWasi: true, polls: 'io+fuel' }))
-  // A package command with a stoppable build, and one without (it runs inside its parent's step).
+  // A package command with a stoppable build ready, and one without, which whoever runs it makes
   const pkg = async (name: string, bytes: Uint8Array, options: { readonly build?: boolean; readonly maxFuel?: number } = {}) =>
     (await putPackageDag(app.cas, {
       name, runtime: 'wasi-proc-v3', files: { [`bin/${name}.wasm`]: bytes },
@@ -178,6 +177,11 @@ async function fixture(context: TestContext) {
     await app.sync()
     return op.materialized()
   }
+  /** Steps of `pid` while it is busy, `most` at most. */
+  const stepped = async (pid: string, most: number) => {
+    for (let i = 0; i < most && (await row(pid))?.status === 'yielded'; i++) expect(await send('step', { pid })).toMatchObject({ outcome: 'accepted' })
+    return row(pid)
+  }
   const spawn = (pid: string, program: string, halt: Record<string, JsonValue> = {}, extra: Record<string, JsonValue> = {}) => send('spawn', {
     pid, descriptorRef: descriptors[program]!, argv: [pid], packages, tty: { cols: 80, rows: 24 },
     halt: { mode: 'quantum', fuelPolicy: 'per-transition', maxFuel: 1_000_000_000, quantumFuel: QUANTUM, ...halt }, ...extra,
@@ -192,138 +196,93 @@ async function fixture(context: TestContext) {
     expect(replica.session.interruptedFolds.size).toBe(0)
     return replica
   }
-  return { tree, row, get, send, spawn, reopen }
-}
-
-describe("a job's children are processes", () => {
-  it('runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline', async context => {
-    const { tree, row, get, spawn, reopen } = await fixture(context)
-    expect(await spawn('run', 'hello')).toMatchObject({ outcome: 'accepted' })
-    // The parent spawned, waited, and went on when the child ended: one fact.
-    expect(await row('run.2')).toMatchObject({ pid: 'run.2', command: 'hello', status: 'exited', exitCode: 3, step: 1 })
-    expect(await row('run')).toMatchObject({ pid: 'run', status: 'exited', exitCode: 3, step: 2 })
-    const job = await get('run')
-    // The child's output joins the parent's; the parent paid what the child used.
-    expect(job).toMatchObject({ stdout: 'hi\r\n', stdoutDelta: 'hi\r\n', reserved: '0' })
-    const child = await get('run.2')
-    expect(BigInt(job.fuelUsed as string)).toBeGreaterThan(BigInt(child.fuelUsed as string))
-    // The nearest refusal: a command without a stoppable build runs inside the step, as before.
-    expect(await spawn('old', 'inline')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('old')).toMatchObject({ status: 'exited', exitCode: 3, step: 1 })
-    expect(await row('old.2')).toBeUndefined()
+  /** Every replica that reads the log from its start has the same tree. */
+  const agrees = async () => {
     const final = await tree()
     for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+  }
+  return { tree, row, get, send, spawn, stepped, agrees }
+}
+
+describe('a job of several processes', () => {
+  it('runs a child beside its parent in one step, and has one row for what both did', async context => {
+    const { tree, get, spawn, agrees } = await fixture(context)
+    for (const [pid, program] of [['run', 'hello'], ['made', 'inline']] as const) {
+      expect(await spawn(pid, program)).toMatchObject({ outcome: 'accepted' })
+      const job = await get(pid)
+      expect(job).toMatchObject({ status: 'exited', exitCode: 3, step: 1, stdout: 'hi\r\n', stdoutDelta: 'hi\r\n' })
+      expect(job).not.toHaveProperty('processes')
+      // It paid for the start of the child
+      expect(Number(job.fuelUsed)).toBeGreaterThan(1_000_000)
+    }
+    expect((await tree()).map(({ pid }) => pid).sort()).toEqual(['made', 'run'])
+    await agrees()
   })
 
   it("numbers a job's processes as one tree: each sees its own PID and its parent's, and no two share one", async context => {
-    const { tree, row, get, spawn, reopen } = await fixture(context)
-    // The job is PID 1; its child process is the PID its posix_spawn returned, its parent the job.
-    expect(await spawn('one', 'who')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('one.2')).toMatchObject({ command: 'who', status: 'exited', exitCode: 21 })
-    expect(await row('one')).toMatchObject({ status: 'exited', exitCode: 21 })
-    // A child's own child process gets the tree's next PID, not one its parent's siblings had.
-    expect(await spawn('two', 'mid')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('two.2')).toMatchObject({ command: 'mid', status: 'exited', exitCode: 32 })
-    expect(await row('two.2.3')).toMatchObject({ command: 'who', status: 'exited', exitCode: 32 })
-    expect(await row('two')).toMatchObject({ status: 'exited', exitCode: 32 })
-    expect(await get('two')).toMatchObject({ nextGuestPid: 4 })
-    // A child inside the step sees the same numbers.
-    expect(await spawn('three', 'whoin')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('three')).toMatchObject({ status: 'exited', exitCode: 21 })
+    const { row, spawn, stepped, agrees } = await fixture(context)
+    // The job is PID 1; its child has the PID its posix_spawn returned, and its own child the next one
+    for (const [pid, program, exitCode] of [['one', 'who', 21], ['two', 'mid', 32], ['three', 'whoin', 21]] as const) {
+      expect(await spawn(pid, program)).toMatchObject({ outcome: 'accepted' })
+      expect(await stepped(pid, 4)).toMatchObject({ status: 'exited', exitCode })
+    }
     // PIDs go on past 129; the nearest refusal: the 129th child not yet reaped fails with EAGAIN.
-    expect(await spawn('many', 'many', { quantumFuel: 100 * QUANTUM })).toMatchObject({ outcome: 'accepted' })
+    expect(await spawn('many', 'many', { quantumFuel: 400_000_000 })).toMatchObject({ outcome: 'accepted' })
     expect(await row('many')).toMatchObject({ status: 'exited', exitCode: 128 })
-    const final = await tree()
-    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+    await agrees()
   })
 
-  it("sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides", async context => {
-    const { tree, row, send, spawn, reopen } = await fixture(context)
+  it('gives Ctrl-C to all processes at the terminal: the child stops, and its parent decides for itself', async context => {
+    const { row, send, spawn, agrees } = await fixture(context)
     expect(await spawn('job', 'loop')).toMatchObject({ outcome: 'accepted' })
-    expect(await row('job')).toMatchObject({ status: 'waiting', waitReason: 'child', step: 1 })
-    expect(await row('job.2')).toMatchObject({ command: 'loop', status: 'yielded', step: 1 })
-    expect(await send('step', { pid: 'job.2' })).toMatchObject({ outcome: 'accepted' })
-    expect(await row('job.2')).toMatchObject({ status: 'yielded', step: 2 })
-    // Ctrl-C at the job's terminal reaches the child that reads it; both end by SIGINT's default action.
+    expect(await send('step', { pid: 'job' })).toMatchObject({ outcome: 'accepted' })
+    // The child is still in its first turn, which is longer than these steps: its parent has yet to come to its `waitpid`
+    expect(await row('job')).toMatchObject({ status: 'yielded', waitReason: 'quantum', processes: [{ pid: 1, ppid: 0, state: 'ready' }, { pid: 2, ppid: 1, state: 'ready' }] })
+    // Both end by SIGINT's default action
     expect(await send('deliver', { pid: 'job', kind: 'stdin', data: '\x03', step: true })).toMatchObject({ outcome: 'accepted' })
-    expect(await row('job.2')).toMatchObject({ status: 'exited', exitCode: 130, signal: 2, step: 3 })
-    expect(await row('job')).toMatchObject({ status: 'exited', exitCode: 130, signal: 2, step: 2 })
-    // A parent whose handler ignores SIGINT sees its child stopped by it (WIFSIGNALED) and goes on.
+    expect(await row('job')).toMatchObject({ status: 'exited', exitCode: 130, signal: 2, step: 3 })
+    // A parent whose handler ignores SIGINT hears how its child ended (WIFSIGNALED), and goes on
     expect(await spawn('deaf', 'deaf')).toMatchObject({ outcome: 'accepted' })
     expect(await send('signal', { pid: 'deaf', signal: 'SIGINT', step: true })).toMatchObject({ outcome: 'accepted' })
-    expect(await row('deaf.2')).toMatchObject({ status: 'exited', exitCode: 130, signal: 2 })
     expect(await row('deaf')).toMatchObject({ status: 'exited', exitCode: 66 })
-    // SIGKILL ends a job and the children it started.
+    // SIGKILL ends the job with all in it
     expect(await spawn('gone', 'loop')).toMatchObject({ outcome: 'accepted' })
     expect(await send('signal', { pid: 'gone', signal: 'SIGKILL' })).toMatchObject({ outcome: 'accepted' })
     expect(await row('gone')).toMatchObject({ status: 'killed', exitCode: 137 })
-    expect(await row('gone.2')).toMatchObject({ status: 'killed', exitCode: 137 })
-    // The nearest refusal: a signal to a child that has ended.
-    expect(await send('signal', { pid: 'job.2', signal: 'SIGINT' })).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:already_terminated' })
-    const final = await tree()
-    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+    expect(await row('gone')).not.toHaveProperty('processes')
+    // The nearest refusal: a signal to a job that has ended.
+    expect(await send('signal', { pid: 'gone', signal: 'SIGINT' })).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:already_terminated' })
+    await agrees()
   })
 
-  it("takes a child's budget out of what its parent has left, and stops a child at it with SIGXCPU", async context => {
-    const { tree, row, get, send, spawn, reopen } = await fixture(context)
+  it('stops a child at its budget with SIGXCPU, and its parent goes on; what they share ends the job', async context => {
+    const { get, send, spawn, stepped, agrees } = await fixture(context)
     const budget = { capabilities: { fuelBudget: 100 * QUANTUM } }
-    // Its package's budget is less than the parent's rest: the parent sets it aside while it runs.
-    expect(await spawn('own', 'short', {}, budget)).toMatchObject({ outcome: 'accepted' })
-    expect(await get('own')).toMatchObject({ reserved: String(3 * QUANTUM), waitReason: 'child' })
-    // Its budget is used up in a few slices: it ends with SIGXCPU, and the parent learns it and goes on.
-    for (let i = 0; i < 4 && (await row('own.2'))?.status === 'yielded'; i++) {
-      expect(await send('step', { pid: 'own.2' })).toMatchObject({ outcome: 'accepted' })
+    // Its package's budget, and the one its parent started it with
+    for (const [pid, program] of [['own', 'short'], ['given', 'given']] as const) {
+      expect(await spawn(pid, program, {}, budget)).toMatchObject({ outcome: 'accepted' })
+      expect(await stepped(pid, 6)).toMatchObject({ status: 'exited', exitCode: 64 + 24 })
+      expect(Number((await get(pid)).fuelUsed)).toBeGreaterThan(3 * QUANTUM)
+      expect(Number((await get(pid)).fuelUsed)).toBeLessThan(4 * QUANTUM)
     }
-    expect(await row('own.2')).toMatchObject({ status: 'killed', signal: 24, exitCode: 152 })
-    expect(await row('own')).toMatchObject({ status: 'exited', exitCode: 88 })
-    const job = await get('own')
-    expect(job).toMatchObject({ reserved: '0' })
-    expect(BigInt(job.fuelUsed as string)).toBeGreaterThanOrEqual(BigInt((await get('own.2')).fuelUsed as string))
-    // The same for a child started with that much, whose package has no budget.
-    expect(await spawn('given', 'given', {}, budget)).toMatchObject({ outcome: 'accepted' })
-    expect(await get('given')).toMatchObject({ reserved: String(3 * QUANTUM), waitReason: 'child' })
-    for (let i = 0; i < 4 && (await row('given.2'))?.status === 'yielded'; i++) {
-      expect(await send('step', { pid: 'given.2' })).toMatchObject({ outcome: 'accepted' })
-    }
-    expect(await row('given.2')).toMatchObject({ status: 'killed', signal: 24, exitCode: 152 })
-    expect(await row('given')).toMatchObject({ status: 'exited', exitCode: 88 })
-    // The nearest refusal: a child given the rest of its parent's budget that uses it ends the parent too.
+    // The nearest refusal: the job's own budget is less, and there is nothing left to go on with
     expect(await spawn('shared', 'short', {}, { capabilities: { fuelBudget: 2 * QUANTUM } })).toMatchObject({ outcome: 'accepted' })
-    for (let i = 0; i < 3 && (await row('shared.2'))?.status === 'yielded'; i++) {
-      expect(await send('step', { pid: 'shared.2' })).toMatchObject({ outcome: 'accepted' })
-    }
-    expect(await row('shared.2')).toMatchObject({ status: 'killed', signal: 24 })
-    expect(await row('shared')).toMatchObject({ status: 'killed', signal: 24 })
-    const final = await tree()
-    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+    expect(await send('step', { pid: 'shared' })).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:wasi:wasm_continuation_fuel_exhausted' })
+    await agrees()
   })
 
-  it('gives each step of a child what a step of its parent may use, where that renews, and no budget for its life', async context => {
-    const { tree, row, get, send, spawn, reopen } = await fixture(context)
-    const terminal = { maxFuel: 12_000_000, quantumFuel: 6_000_000 }
-    const stepped = async (pid: string, most: number) => {
-      for (let i = 0; i < most && (await row(pid))?.status === 'yielded'; i++) expect(await send('step', { pid })).toMatchObject({ outcome: 'accepted' })
-    }
-    expect(await spawn('build', 'count', terminal)).toMatchObject({ outcome: 'accepted' })
-    await stepped('build.2', 8)
-    expect(await row('build.2')).toMatchObject({ status: 'exited', exitCode: 5 })
-    expect(await row('build')).toMatchObject({ status: 'exited', exitCode: 5 })
-    const used = BigInt((await get('build.2')).fuelUsed as string)
-    expect(used).toBeGreaterThan(12_000_000n)
-    expect(BigInt((await get('build')).fuelUsed as string)).toBeGreaterThan(used)
-    // One that never ends goes on past that too, a step at a time, until Ctrl-C: its parent then goes on.
+  it('goes on for any number of steps where each renews what it may use, but for a child with a budget for its life', async context => {
+    const { row, get, send, spawn, stepped, agrees } = await fixture(context)
+    expect(await spawn('build', 'count', { maxFuel: 12_000_000, quantumFuel: 6_000_000 })).toMatchObject({ outcome: 'accepted' })
+    expect(await stepped('build', 8)).toMatchObject({ status: 'exited', exitCode: 5 })
+    expect(Number((await get('build')).fuelUsed)).toBeGreaterThan(12_000_000)
+    // One that never ends goes on past that too, until Ctrl-C
     expect(await spawn('endless', 'deaf', { maxFuel: 2 * QUANTUM })).toMatchObject({ outcome: 'accepted' })
-    await stepped('endless.2', 4)
-    expect(await get('endless.2')).toMatchObject({ status: 'yielded', step: 5 })
+    expect(await stepped('endless', 4)).toMatchObject({ status: 'yielded', step: 5 })
     expect(await send('signal', { pid: 'endless', signal: 'SIGINT', step: true })).toMatchObject({ outcome: 'accepted' })
     expect(await row('endless')).toMatchObject({ status: 'exited', exitCode: 66 })
-    // The nearest refusal: its package's budget is for its life, over any number of steps, and is not its parent's.
     expect(await spawn('limited', 'short', { maxFuel: 2 * QUANTUM })).toMatchObject({ outcome: 'accepted' })
-    expect(await get('limited')).toMatchObject({ reserved: '0' })
-    await stepped('limited.2', 5)
-    expect(await row('limited.2')).toMatchObject({ status: 'killed', signal: 24 })
-    expect(await row('limited')).toMatchObject({ status: 'exited', exitCode: 88 })
-    const final = await tree()
-    for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
+    expect(await stepped('limited', 6)).toMatchObject({ status: 'exited', exitCode: 64 + 24 })
+    await agrees()
   })
 })

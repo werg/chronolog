@@ -347,8 +347,8 @@ The local namespace is bounded to 128 endpoints with 64 KiB socket receive rings
 A one-shot descriptor with `processes: 'posix-processes-v1'` runs shells, `make` and `configure`
 scripts. A run without the field has the same processes, `fork` and pipes, but no modes or times, a start costs nothing, and a trap in any process ends the run. The field is part of the descriptor, so every replica runs the same rules. Such a run
 cannot be proved (`WASI_PROCESS_NOT_PROVABLE:processes`), one without the field can
-([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)). Resident programs have neither yet: there `fork`, `path_chmod` and `fd_chmod`
-answer `ENOSYS`.
+([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)). Long-running programs have the same processes ([a long-running job](#a-long-running-job)),
+but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
 
 - **Who runs.** One process at a time, in an order that every replica finds the same way (`process-schedule.ts`;
   `specs/tla/ProcessSchedule.tla`). A child runs first and its parent next. A process runs until it waits, ends, calls
@@ -735,9 +735,8 @@ asks the store for no name.
 A one-shot run has a private `/tmp` that ends with it. A resident (proc-tree) process has one too.
 It lives as long as the process, listed at the root beside `/mnt` and `/pkg`. It is the
 process's own: never on the drive or in its history, never staged as a command, and outside
-`vfsAllow`. A program it runs inside its step (`posix_spawn`) shares it, as in a one-shot run; a
-child that runs as a process of its own starts with an empty one, and a fork with a copy, as with
-memory. A process opens, creates, writes, reads, lists, stats, removes and makes directories
+`vfsAllow`. All processes of a job share it, as in a one-shot run; a fork of the job (the
+process tree's `fork`) has a copy, as with memory. A process opens, creates, writes, reads, lists, stats, removes and makes directories
 in it with the same calls as on the drive, and can run or load a program from it.
 
 Its bytes are kept in the process's checkpoint, so a step that resumes it sees what the last
@@ -1010,10 +1009,8 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
   replica, a trusting one and a reopened one agree on where it landed. A signal to a process that
   has ended is refused (`proc:already_terminated`). Under `polls: 'fuel'` and `'io'` the same
   default actions apply at their stops.
-- **A sliced job's children are processes.** See [child processes](#child-processes). A child
-  that runs inside the step instead (no stoppable build, a pipe, a one-shot run) cannot stop at a
-  slice: a signal queued for the job reaches it only when the step ends, and its own budget
-  (`tool.limits.maxFuel`, [program limits](#program-limits)) bounds it.
+- **All processes of a job stop.** What it starts runs in the same slices and takes signals at the same
+  boundaries ([a long-running job](#a-long-running-job)).
 - **A run this device prepares can be aborted.** `LogApplicationSession.submit` and `simulate`
   (also through a page's owner port) take an `AbortSignal`. An abort while the device prepares
   the write, including running its derivations before signing (`attest: true`), rejects with the
@@ -1071,91 +1068,49 @@ same checkpoint:
 
 - it goes on from a checkpoint, and the program loads its pages one by one (`residency`);
 - it read nothing of the drive, the log or the accounts' content, gave no commands and wrote no topic;
-- it has no pipe to another process and is no fork of one, and starts no process;
+- the job has one process, which is no fork, and starts none;
 - its `/tmp`, its libraries and the contents of its open files are those of the saved checkpoint;
 - the steps since the saved one, with it, are at most 32 and used at most 500,000,000 fuel, and the note is at most 32 KiB.
 
 Any other step saves. `quantum.save: true` asks for it, for a checkpoint that others are to start from, such as a template.
 
-### Child processes
+### A long-running job
 
-A job compiled with `polls: 'io+fuel'` runs a package command it spawns (`posix_spawn` of
-`/pkg/<name>`) as a process of its own when the package has a stoppable build of that command:
-`tool.continuation` maps a command name to a stored continuation program compiled with
-`polls: 'io+fuel'` from its `bin` file. Nothing is compiled when the job runs. The child is the
-proc-tree process `<job pid>.<child pid>` (`command` names what it runs), runs under the job's
-descriptor, packages and capabilities, in slices of the job's `quantumFuel`, and starts in the
-fact where the job spawned it.
+A resident program and all it starts are one job: one row of the process tree, one checkpoint, and one fact for each step,
+whatever its processes did in it. They run by the schedule of a one-shot run ([who runs](#processes-as-posix-programs-expect)), which goes on
+from step to step: where a step ends within a turn, the same process goes on with the rest of it in the next. So the
+processes take the same turns, and the job gives the same output and fuel, however it is cut into steps.
 
-- **Waiting.** `posix_spawn` returns at once. Under `polls: 'io+fuel'`, `waitpid` is a wait
-  point: a job waiting for a running child stops (`waitReason: 'child'`, `waitPid`), and in the
-  fact where the child ends the job learns its wait status (the exit code, or the signal that
-  stopped it) and goes on. A short child is then a single fact. With `WNOHANG`, `waitpid`
-  answers `EAGAIN` while the child runs. One fact runs at most 8 such chained quanta; the rest
-  wait for the next step.
-- **Fuel.** At the spawn the child's budget is the least of its package's `tool.limits.maxFuel`, the
-  fuel it is started with and what the job has left, as for a child inside the step. A job with a
-  lifetime budget (`capabilities.fuelBudget`, or `fuelPolicy: 'lifetime'`) sets that much aside
-  (`reserved`) while the child runs and pays what the child used when it ends. A job whose
-  budget renews each step (`per-transition`) sets nothing aside: each step of its child may use the
-  job's `maxFuel`, and the child has a budget for its life only where its package or its start sets one, so a long
-  build runs to its end and Ctrl-C stops an endless one. A child that
-  uses its own budget ends with SIGXCPU and the job's `waitpid` reports it; one that uses a
-  budget it shared with the job leaves the job none, and both end with SIGXCPU.
-- **Process IDs.** A job's tree numbers its processes from one counter: the job is PID 1 with
-  parent 0, a child process sees the PID its parent's `posix_spawn` returned and its parent's
-  PID (`proc_ids`), and a process's children, as processes or inside its step, get PIDs no other
-  process of the tree has had. The job's record keeps the next one (`nextGuestPid`).
-- **Terminal and signals.** Input to a job (`deliver`) reaches its foreground process: the child
-  it waits for, down the chain. A signal to a job is queued for every process in that chain, each
-  taking it at its next boundary, and `step: true` runs the one in front. Ctrl-C typed at a
-  child's terminal reaches the processes waiting for it too. SIGKILL ends a job and the child
-  processes it started. A job that ends on its own leaves its children running.
-- **Output.** A child writes to the standard output and error it shares with the job: what it
-  writes shows in the job's `stdoutDelta` in the same fact and joins the job's streams when the
-  job next runs.
-- **Pipes.** A child's descriptors 0 to 2 may be pipe ends, as `subprocess.run(capture_output=True)`,
-  `Popen` and a shell pipeline give them, and so may descriptors from 4 on that its spawn passes
-  it explicitly: a file action `dup2(old, fd)` with `fd` above 2, `dup2(fd, fd)` included, keeps
-  `fd` open in the child, as `pass_fds` does (at most 16). Such a pipe becomes a pipe between processes, kept by
-  the process tree (`pipes` query): it holds up to 64 KiB, stored as content between steps, and
-  knows which processes hold its read and write ends. A blocking read of an empty pipe, a write
-  to a full one and a `poll` on such ends wait (`waitReason: 'pipe'`) while another process holds
-  the other end; a read once no writer is left is end of file, and a write once no reader is left
-  fails with `EPIPE`. In the fact where a step changes a pipe (its bytes or who holds it), the
-  processes waiting on it go on (up to the fact's 8 chained quanta; others are left ready to step).
-  A process that ends, by exiting or a signal, lets go of its ends. A fork (the `fork` command)
-  holds the ends its process holds when it forks and gets a PID of its own; a fork of an earlier
-  step holds none, and the ends its checkpoint has read end of file. A descriptor set `O_NONBLOCK`
-  answers `EAGAIN` instead of waiting. Under `polls: 'io+fuel'`, `fd_write` is a wait point like
-  `fd_read`.
-- **A child inside the step that would wait on a pipe.** A child running inside its parent's
-  step cannot stop there. When it would wait on a pipe between processes that was there when
-  the step began, and another process can still add bytes (a read) or make room (a write), the
-  step is given up: the process stays as it was before it, its input kept, pays the fuel the
-  step used, and waits (`waitReason: 'pipe'`); once the pipe changes the step runs again from
-  its start. A pipe made in that step, or one that cannot change in its favor (a read of a full
-  pipe, a write that filled an empty one), answers `EAGAIN` as before: such a child gets no more
-  than one pipe's 64 KiB from another process.
-- **What stays inside the step.** A command without a stoppable build, a program file, a child
-  whose descriptor 0 to 2 is a socket, one passed a socket, a file or descriptor 3 (its
-  preopened root), the children of a child inside the step (it cannot wait for them), and every
-  child of a one-shot run. A child process gets its descriptors 0 to 2 and those passed to it:
-  its other descriptors close, as if close-on-exec.
-- **Proofs and replicas.** Each child step is an ordinary proc-tree step: replicas that execute,
-  trust a claim or fold lazily treat it as any other. Process proofs do not cover steps.
+- **What can be a process.** `fork`, `posix_spawn` of a package command, of a file in `/tmp` or on the drive, and what those
+  start, at any depth. The program is made to stop where it waits when it is first needed, unless its package has that build
+  ready (`tool.continuation`, or a kept build). One of which no such form can be made (several tables or memories) is `ENOEXEC`.
+- **Waiting.** `waitpid`, a read of an empty pipe, a write to a full one, `poll`, a sleep, a read of the terminal and an HTTP request
+  stop the process that makes them. The others go on. A step ends when its `quantumFuel` is used or when nobody can go on before
+  something comes from outside. `waitReason` says what the job as a whole waits for: `quantum` (one can go on), `stdin`,
+  `input` (input, a time or a signal, with `waitTimeoutMs` for the first time) or `http:<id>` when there is nothing but answers to wait for. A
+  request that waits beside a prompt is in `httpRequest` all the same, so the host can send it while the prompt takes input.
+- **The first process.** When it ends while others can still go on, `leader` has its exit code. The job goes on as long as one of
+  them is ready, sleeps or waits for an answer, and one that has a session of its own (`setsid`) also while it waits for input or a signal. Then the job ends
+  with the code of the first.
+- **Terminal and signals.** The processes share the job's terminal. A signal to the job, and Ctrl-C typed at the terminal, go to the
+  process group there: the first process and what it started, but for those that began a session of their own. Each
+  takes it at its next boundary. SIGKILL ends the job with all in it.
+- **Faults.** A child that traps ends with SIGILL, SIGSEGV where its stack was used up, and its parent goes on. The first process's trap ends the job.
+- **Fuel.** The job pays for all its processes, and 1,000,000 for each start. A child has the lesser of its package's `tool.limits.maxFuel` and the
+  fuel it is started with, within what the process that started it has. Where that is used up it ends with SIGXCPU, with all it started, and its parent hears of
+  it. Where the job's own is, the job ends.
+- **Limits.** Those of a one-shot run: 4,096 processes, 4 GiB of memories, 64 KiB in a pipe. A device keeps the instances of 24 processes of a
+  job, or 1 GiB of them, and saves the others in the middle of a step. No result shows that.
+- **The checkpoint.** A job of one process has the checkpoint it always had. One of several names an image for each process
+  (`chronolog-wasm-process/v1`: its memory, frames, libraries and program), and has the queue, the pipes, `/tmp` and the open files once for all.
+  A process that did not run keeps its image. A copy that has not written shares the memory of the one it was made from.
+- **What is shown.** `processes` lists up to 64 that live, with their PID, parent, name, state and fuel, where there is more than the first.
+- **Proofs.** Process proofs do not cover steps.
 
-The bounded model [ChildProcesses](../specs/tla/ChildProcesses.tla) checks that a job and its
-child never use more than the job's budget and that the job's ledger counts the child's fuel,
-that the reservation covers a running child and is released when it ends, that a job never
-waits for a child that ended, that Ctrl-C while the job waits reaches the child and that a child
-that used a shared budget ends the job. The bounded model [ProcessPipes](../specs/tla/ProcessPipes.tla)
-checks that a pipe between processes loses and makes up no byte and holds no more than its
-capacity, that no process waits on a pipe that cannot change for it (a reader on a pipe no writer
-holds or none can add to, a writer on room or on its reader's end), a step given up included, that a process that ended holds no end,
-and that end of file comes only once every writer, a fork of one included, let go and every
-byte was read. Tests:
-`proc-tree-children.test.ts` and `proc-tree-pipes.test.ts`.
+The bounded model [ProcessSchedule](../specs/tla/ProcessSchedule.tla) checks that no byte of a pipe is lost or made up, that
+nobody waits for what is there already, that a process that ended holds nothing, that fuel limits end the right ones, and that a
+step's end within a turn lets no other process go first. Tests: `wasi-proc-v3-jobs.test.ts`, `process-schedule.test.ts`, `proc-tree-children.test.ts` and
+`proc-tree-pipes.test.ts`.
 
 ### Who may use a process
 
@@ -1164,12 +1119,11 @@ Each proc-tree process has four permissions, set at `spawn`: `compute` (step it,
 `owner`) and `fork` (default `owner`). Each is one of `owner` (the account or key that spawned
 it), `writers` (whoever may write the topic: members with the writer role and, where the log
 takes guest writes, guests), `members` (members with the writer role only, never a guest),
-`admins`, `anyone`, or `{ principals: [...] }`. An administrator may always. A child process
-takes its job's permissions when it starts.
+`admins`, `anyone`, or `{ principals: [...] }`. An administrator may always.
 
 `setPermissions { pid, permissions }` changes some of them on a process that has not ended: only
 its owner or an administrator may (`proc:permissions_denied`), only with those four names and
-rules (`proc:invalid_permissions`), and the change reaches the child processes it runs. So a
+rules (`proc:invalid_permissions`). So a
 shared terminal spawned with `deliver: 'writers'` becomes read-only for guests with
 `setPermissions { pid, permissions: { deliver: 'members', signal: 'members' } }`, while members go
 on typing. Test: `proc-tree-history.test.ts`.

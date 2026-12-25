@@ -58,11 +58,11 @@ describe('commands compiled for deep calls', () => {
     expect(await run((await compileDeepCalls(nest(2_000_000), frames)).bytes)).toEqual({ rejected: 'wasi:stack_exhausted' })
   })
 
-  it('do so as the child of a command and of a process that can be stopped', async () => {
+  it('do so as the child of a command; a process that can be stopped nests them as deep by itself', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const child = (await compileDeepCalls(nest(20_000), frames)).bytes
     expect(await run(parent, child)).toMatchObject({ exitCode: 20_000 % 101 })
-    const once = await descriptor(cas, parent, child)
+    const once = await descriptor(cas, parent, nest(20_000))
     const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(parent, { allowWasi: true, maxMemoryBytes: limits.maxMemoryBytes, stackMemoryBytes: 64 * 1024 }), 'public')
     const { output } = await executeWasiProcV3({ cas, descriptor: { ...once, program }, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })
     expect(output).toMatchObject({ status: 'exited', exitCode: 20_000 % 101 })

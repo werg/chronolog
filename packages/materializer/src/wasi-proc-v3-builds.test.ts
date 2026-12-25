@@ -14,8 +14,6 @@ import { WASI_PROC_V3_BUILD_FORMAT, WASM_CONTINUATION_BUILD_FORMAT, wasiProcV3Bu
 import { HOST_READS } from './reducer-host.js'
 import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
-import { compileWasmContinuation } from './wasm-continuation-compiler.js'
-import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { WASM_COMPILE_BUDGET } from './wasm-compile-budget.js'
 import {
@@ -278,7 +276,7 @@ describe('one-shot builds', () => {
     await expect(run(device, store())).rejects.toMatchObject({ hash: computeBlobDagHash(counter) })
   })
 
-  it('takes the form that stops wherever a program runs: as the first of a run, started by another, and in a step of a resident one', async () => {
+  it('takes the form that stops wherever a program runs: as the first of a run, and started by another', async () => {
     const key = (tool: Uint8Array, lowering: 'static' | 'stopping') => wasiProcV3BuildKey(computeBlobDagHash(tool), { maxMemoryBytes: MEMORY, lowering })
     const parent = wasm(`(module
       (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -288,23 +286,22 @@ describe('one-shot builds', () => {
         (if (call $spawn (i32.const 64) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 128)) (then (unreachable)))
         (if (call $wait (i32.load (i32.const 128)) (i32.const 132) (i32.const 0)) (then (unreachable)))
         (if (i32.load (i32.const 132)) (then (unreachable)))))`)
-    const run = async (how: 'first' | 'child' | 'resident', lowering?: 'static' | 'stopping', tool = counter) => {
+    const run = async (how: 'first' | 'child', lowering?: 'static' | 'stopping', tool = counter) => {
       cold()
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
       const builds = lowering === undefined ? {} : { [key(tool, lowering)]: casRef((await putBlobDag(cas, wasiProcV3Build(tool, { maxMemoryBytes: MEMORY, lowering }))).hash) }
       const pkg = casRef((await putPackageDag(cas, {
         runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': tool }, wasm: { entry: 'bin/p.wasm', abi: 'wasi-proc-v3' }, tool: { bin: { p: 'bin/p.wasm' }, builds },
       })).hash)
-      const program = how === 'first' ? pkg : how === 'child' ? casRef((await putBlobDag(cas, parent)).hash)
-        : await putWasmContinuationProgram(cas, await compileWasmContinuation(parent, { allowWasi: true, maxMemoryBytes: MEMORY, stackMemoryBytes: 64 * 1024 }), 'public')
+      const program = how === 'first' ? pkg : casRef((await putBlobDag(cas, parent)).hash)
       resetPerfCounters()
       const { output } = await executeWasiProcV3({
-        cas, partition: 'public', context: {}, inputs: how === 'resident' ? { quantum: { entry: '_start', quantumFuel: FUEL } } : { args: ['p'] },
+        cas, partition: 'public', context: {}, inputs: { args: ['p'] },
         descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: { p: pkg }, maxMemoryBytes: MEMORY, maxFuel: FUEL },
       })
       return { output, taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
     }
-    for (const how of ['first', 'child', 'resident'] as const) {
+    for (const how of ['first', 'child'] as const) {
       const without = await run(how)
       expect(without.output).toMatchObject({ stdout: 'ok\n' })
       expect(await run(how, 'stopping')).toEqual({ output: without.output, taken: 1 })
@@ -315,7 +312,7 @@ describe('one-shot builds', () => {
     const whole = wasm(`(module (memory (export "memory") 1) (table 1 1 funcref)
       (func (export "_start") (table.set (i32.const 0) (table.get (i32.const 0)))))`, true)
     expect(wasiProcV3Build(whole, { maxMemoryBytes: MEMORY, lowering: 'stopping' })).toEqual(wasiProcV3Build(whole, { maxMemoryBytes: MEMORY, lowering: 'static' }))
-    for (const how of ['first', 'child', 'resident'] as const) {
+    for (const how of ['first', 'child'] as const) {
       const without = await run(how, undefined, whole)
       expect(without.output).not.toHaveProperty('rejected')
       expect(await run(how, 'stopping', whole)).toEqual({ output: without.output, taken: 1 })

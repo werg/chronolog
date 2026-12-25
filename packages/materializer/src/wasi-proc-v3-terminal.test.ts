@@ -31,6 +31,21 @@ const PROGRAM = (() => {
   return bytes
 })()
 
+/** Writes the same with a child that writes "B" and "D\n" to 2, and ends before its parent goes on. */
+const FORKS = (() => {
+  const put = (fd: number, at: number, len: number) =>
+    `(i32.store (i32.const 8) (i32.const ${at})) (i32.store (i32.const 12) (i32.const ${len})) (drop (call $write (i32.const ${fd}) (i32.const 8) (i32.const 1) (i32.const 16)))`
+  const child = (writes: string) => `(drop (call $fork (i32.const 0) (i32.const 32))) (if (i32.eqz (i32.load (i32.const 32))) (then ${writes} (call $exit (i32.const 0)))) (drop (call $wait (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))`
+  const module = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32))) (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+    (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32))) (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+    (memory (export "memory") 1) (data (i32.const 100) "aBc\\0aD\\0aef")
+    (func (export "_start") ${put(1, 100, 1)} ${child(put(2, 101, 1))} ${put(1, 102, 2)} ${child(put(2, 104, 2))} ${put(2, 106, 1)} ${put(1, 107, 1)}))`)
+  const bytes = module.emitBinary()
+  module.dispose()
+  return bytes
+})()
+
 interface Output { status?: string; checkpointRoot?: string; stdout?: string; stderr?: string; exitCode?: number; cumulativeFuelUsed?: string }
 
 async function setup(bytes = PROGRAM) {
@@ -39,7 +54,7 @@ async function setup(bytes = PROGRAM) {
   const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, {
     allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
   }), 'public')
-  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 100_000 } as const
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 10_000_000 } as const
   const step = (on: ContentAddressedStore) => async (quantum: Record<string, JsonValue>) => (await executeWasiProcV3({
     cas: on, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', ...quantum } },
   })).output as Output
@@ -71,14 +86,9 @@ describe('a resident process\'s standard error', () => {
     expect([state.stdout, state.stderr, state.cumulativeFuelUsed]).toEqual([whole.stdout, whole.stderr, whole.cumulativeFuelUsed])
   })
 
-  it('takes a child\'s standard error to its terminal in the order delivered', async () => {
-    const { run } = await setup()
-    const first = await run({ tty: {} })
-    const out = await run({ checkpointRoot: first.checkpointRoot!, deliveries: [
-      { kind: 'output', fd: 2, data: 'x' }, { kind: 'output', fd: 1, data: 'y' }, { kind: 'output', fd: 2, data: 'z' }, ...GO,
-    ] })
-    expect(out).toMatchObject({ status: 'exited', stdout: 'aBc\r\nD\r\nxyzef' })
-    expect(out.stderr ?? '').toBe('')
+  it('takes a child\'s to the same terminal, in the order of the writes', async () => {
+    const { run } = await setup(FORKS)
+    expect(await run({ tty: {} })).toMatchObject({ status: 'exited', stdout: 'aBc\r\nD\r\nef', stderr: '' })
   })
 })
 

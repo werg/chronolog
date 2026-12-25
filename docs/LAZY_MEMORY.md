@@ -130,7 +130,7 @@ compiled with `compileWasmContinuation(bytes, { residency: true })`. It is **off
 (see [the gate](#gate)).
 
 - **A new transform version.** A program built with the check has the format
-  `chronolog-pausing/v1+pages`
+  `chronolog-pausing/v2+pages`
   (`WASM_CONTINUATION_RESIDENT_TRANSFORM`). Its code, and so its module hash and program identity,
   differ from a build without the check. Existing programs keep their keys and load whole images. A
   side module is built with the check exactly when its main is, and a main refuses a stored side

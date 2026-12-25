@@ -109,7 +109,7 @@ export interface PausingOptions extends Pick<WasmInstrumentationOptions, 'allowW
    */
   readonly exactTrap?: boolean
 }
-/** What the host answers a call of a one-shot program (`forks`) to have it stop there: when it goes on it asks again. No errno is negative. */
+/** What the host answers a call where the program may wait to have it stop there: when it goes on it asks again. No errno is negative. */
 export const CALL_STOPS = -1
 
 /** What `compilePausing` makes. */
@@ -253,20 +253,20 @@ interface Source {
   readonly data: Uint8Array | null
 }
 
-/** Imports where a program may wait, and the answer that says it would have to. */
-type Wait = 'again' | 'zero' | 'always' | 'stops'
-const WAITS: ReadonlyMap<string, Wait> = new Map([
-  ['wasi_snapshot_preview1.fd_read', 'again'], ['wasi_snapshot_preview1.fd_write', 'again'], ['wasi_snapshot_preview1.poll_oneoff', 'again'],
-  ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'again'], ['chronolog_proc.await_input', 'zero'],
-])
 /**
- * Of a one-shot program (`forks`): it also stops where it started another one, or a copy of itself. There `EAGAIN` is the answer
- * to one that does not wait, and one that waits stops as often as it takes: another may have been first.
+ * Imports where a program may stop. `waits`: where the host answers `CALL_STOPS`, and the call is made again as often as it
+ * takes, since another process may have been first; a signal ends it. `stops`: the same, but no signal does. `zero`: that is the
+ * answer which says that the program would have to wait. `always`: after the call.
  */
-const FORKS: ReadonlyMap<string, Wait> = new Map([
-  ...[...WAITS].map(([name, kind]) => [name, kind === 'again' ? 'stops' : kind] as const), ['wasi_ext.posix_spawn', 'always'], ['wasi_ext.fork', 'stops'],
+type Wait = 'waits' | 'stops' | 'zero' | 'always'
+const WAITS: ReadonlyMap<string, Wait> = new Map([
+  ['wasi_snapshot_preview1.fd_read', 'waits'], ['wasi_snapshot_preview1.fd_write', 'waits'], ['wasi_snapshot_preview1.poll_oneoff', 'waits'],
+  ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'waits'], ['chronolog_proc.await_input', 'zero'],
+  ['wasi_ext.fork', 'stops'], ['wasi_ext.posix_spawn', 'stops'],
 ])
-const EAGAIN = 6, EINTR = 27
+/** Of a one-shot program (`forks`): the child it starts is there when the call returns. */
+const FORKS: ReadonlyMap<string, Wait> = new Map([...WAITS, ['wasi_ext.posix_spawn', 'always']])
+const EINTR = 27
 const RAISE = 'raise'
 
 /**
@@ -313,24 +313,22 @@ function extend(source: Source): Extended {
   for (const { index, type, kind } of waiting) {
     const n = types[type]!.params.length, w = new ByteWriter().u32(1).u32(1).op(I32)
     const call = (): void => { for (let i = 0; i < n; i++) w.get(i); w.call(index).set(n) }
-    const ifBlocked = (then: () => void): void => { w.get(n); if (kind === 'zero') w.op(0x45); else w.i32(EAGAIN).op(0x46); w.op(0x04, 0x40); then(); w.end() }
-    /** A signal that is there ends the wait. */
-    const unlessInterrupted = (then?: () => void): void => {
-      if (kind !== 'again' || !interrupted) { then?.(); return }
-      w.call(raiseAll).op(0x04, 0x40).i32(EINTR).set(n)
-      if (then !== undefined) { w.op(0x05); then() }
-      w.end()
-    }
-    if (kind === 'stops') {
+    if (kind === 'waits' || kind === 'stops') {
+      // A signal that is there ends a wait. One that came while the program was stopped does so only if the call still has to wait
+      const signals = kind === 'waits' && interrupted
       w.op(0x03, 0x40)
       call()
-      w.get(n).i32(CALL_STOPS).op(0x46).op(0x04, 0x40).call(stop).op(0x0c).u32(1).end().end()
-      waits.set(index, imported + add(type, w.get(n)))
-      continue
+      w.get(n).i32(CALL_STOPS).op(0x46).op(0x04, 0x40)
+      if (signals) w.call(raiseAll).op(0x04, 0x40).i32(EINTR).set(n).op(0x05)
+      w.call(stop).op(0x0c).u32(signals ? 2 : 1)
+      if (signals) w.end()
+      w.end().end()
+    } else {
+      call()
+      if (kind === 'zero') w.get(n).op(0x45).op(0x04, 0x40).call(stop)
+      else w.call(stop)
+      if (kind === 'zero') { call(); w.end() }
     }
-    call()
-    if (kind === 'always') w.call(stop)
-    else ifBlocked(() => { unlessInterrupted(() => { w.call(stop); call(); if (kind === 'again' && interrupted) ifBlocked(() => { unlessInterrupted() }) }) })
     waits.set(index, imported + add(type, w.get(n)))
   }
   const returns = new Map<string, number>()

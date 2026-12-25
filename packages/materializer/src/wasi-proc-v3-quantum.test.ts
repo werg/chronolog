@@ -11,7 +11,7 @@ import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { digestStr, driveTreeCommands, type DriveTree } from './wasi-proc-v3-vfs.js'
 import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
-import { clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { clearSideBuilds, clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads,
@@ -1063,7 +1063,7 @@ it('runs a C++ program that throws and catches where it waits, in one quantum or
   expect(await run({ stdin: 'ab!' })).toEqual({ rejected: 'wasi:wasm_continuation_guest_trap' })
 })
 
-it('a quantum that spawns a large /pkg child stops to compile it asynchronously, then runs; output, fuel and reads match the sync-only path', async () => {
+it('a step that starts a large /pkg child compiles it beside its parent without running the step again; output, fuel and reads match the sync-only path', async () => {
   // The child prints its message; 70 KB of data make it a large module
   const message = 'hello-from-a-large-quantum-child'
   const child = wat(`(module
@@ -1090,28 +1090,30 @@ it('a quantum that spawns a large /pkg child stops to compile it asynchronously,
     allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
   }), 'public')
   const descriptor = {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 1_000_000,
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 10_000_000,
     packages: { child: casRef(await cas.put(child, [], 'public')) },
   }
   const run = async () => {
     clearPureWasiProcV3Memo()
     clearCompiledWasiProcV3Modules()
+    clearSideBuilds()
     resetWasmCompileCounters()
     resetPerfCounters()
     // A run that ends in an error is recorded as one, so the comparison below reports it
     const res = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {},
-      inputs: { quantum: { entry: '_start', quantumFuel: 500_000 } } })
+      inputs: { quantum: { entry: '_start', quantumFuel: 5_000_000 } } })
       .catch((error: unknown) => ({ output: { error: String(error) } as JsonValue, reads: null }))
-    return { output: res.output, reads: res.reads, counters: { ...wasmCompileCounters }, restarts: perfCounters()['wasi-proc-v3.compile-restart'] ?? 0 }
+    return { output: res.output, reads: res.reads, counters: { ...wasmCompileCounters }, built: perfCounters()['wasi-proc-v3.program-built'] ?? 0, restarts: perfCounters()['wasi-proc-v3.compile-restart'] ?? 0 }
   }
   const prepared = await run()
-  expect(prepared.restarts).toBe(1)
+  expect(prepared.restarts).toBe(0)
   expect(prepared.output).toMatchObject({ status: 'exited', stdout: message })
-  expect(prepared.counters).toMatchObject({ async: 1, sync: 0, syncLarge: 0 })
+  expect(prepared.counters).toMatchObject({ sync: 0, syncLarge: 0 })
+  expect(prepared.built).toBe(1)
   setSyncWasmCompiles(true)
   let syncOnly: Awaited<ReturnType<typeof run>>
   try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
-  expect(syncOnly.counters).toMatchObject({ async: 0, sync: 1, syncLarge: 1 })
+  expect(syncOnly.built).toBe(1)
   expect(syncOnly.restarts).toBe(0)
   expect(syncOnly.output).toEqual(prepared.output)
   expect(syncOnly.reads).toEqual(prepared.reads)

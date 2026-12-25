@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, ProcessSchedule } from './process-schedule.js'
+import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, ProcessSchedule, type ProcessScheduleState } from './process-schedule.js'
 
 const run = (pid: number) => ({ kind: 'run', pid })
 const child = (s: ProcessSchedule, parent: number): number => {
@@ -8,6 +8,15 @@ const child = (s: ProcessSchedule, parent: number): number => {
   return pid
 }
 const exit = (exitCode: number) => ({ exitCode, signal: null })
+
+/** The state of `s` when the turn of `pid` is cut, which then goes on. */
+function cutAt(s: ProcessSchedule, pid: number, used = 0): ProcessScheduleState {
+  s.cut(pid, used)
+  const state = s.snapshot()
+  s.next()
+  s.taken(pid)
+  return state
+}
 
 describe('the schedule of a job', () => {
   it('runs a child first, then its parent, then who has waited, by PID', () => {
@@ -145,5 +154,107 @@ describe('the schedule of a job', () => {
     s.read(a, pipe, 1, true)
     expect(s.next(new Set([1]))).toEqual({ kind: 'deadlock' })
     expect(s.next()).toEqual(run(1))
+  })
+
+  it('goes on from a snapshot as if it had not stopped', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    const pipe = s.pipe(1), reader = child(s, 1)
+    s.read(reader, pipe, 10, true)
+    s.next()
+    const ended = child(s, 1)
+    s.end(ended, exit(4))
+    s.next()
+    expect(() => s.snapshot()).toThrow('PROCESS_SCHEDULE_RUNNING:1')
+    expect(s.mayWrite(1, pipe, 3, true)).toBe(3)
+    s.put(pipe, new Uint8Array([1, 2]))
+    s.put(pipe, new Uint8Array([3]))
+    s.holds(1, 65_536)
+    s.pass(1)
+    const state = s.snapshot(), again = ProcessSchedule.restore(state)
+    expect(again.snapshot()).toEqual(state)
+    for (const at of [s, again]) {
+      expect(at.memory).toBe(65_536)
+      expect(at.next()).toEqual(run(reader))
+      expect(at.read(reader, pipe, 10, true)).toEqual(new Uint8Array([1, 2, 3]))
+      // It holds the write end too, as a copy does: the pipe has not ended
+      expect(at.read(reader, pipe, 10, true)).toBeNull()
+      expect(at.next()).toEqual(run(1))
+      expect(at.reap(1, ended, true)).toEqual(exit(4))
+      expect(child(at, 1)).toBe(4)
+    }
+  })
+
+  it('is idle while a process waits for something outside the job, and wakes only who is told', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    const pipe = s.pipe(1), reader = child(s, 1)
+    s.waitFor(reader, [{ pipe, end: 'read' }], { stdin: true, until: 500 })
+    s.next()
+    s.waitFor(1, [], { http: 'a' })
+    expect(s.next()).toEqual({ kind: 'idle' })
+    expect(s.outside()).toEqual([{ pid: 1, outside: { http: 'a' } }, { pid: reader, outside: { stdin: true, until: 500 } }])
+    expect(ProcessSchedule.restore(s.snapshot()).outside()).toEqual(s.outside())
+    s.wake(1)
+    expect(s.next()).toEqual(run(1))
+    // The pipe it waits for as well wakes it too
+    s.put(pipe, new Uint8Array(1))
+    expect(s.ready).toEqual([reader])
+    // A signal that is there ends a wait before it has begun
+    s.waitFor(1, [], { event: true })
+    s.unblock(1)
+    expect(s.next()).toEqual(run(1))
+  })
+
+  it('goes on after the first process for one whose wait ends by itself, not for one that waits for somebody', () => {
+    for (const [outside, kind] of [[{ until: 5 }, 'idle'], [{ http: 'a' }, 'idle'], [{ stdin: true }, 'done'], [{ event: true }, 'done']] as const) {
+      const s = new ProcessSchedule()
+      s.next()
+      s.waitFor(child(s, 1), [], outside)
+      s.next()
+      s.end(1, exit(2))
+      expect(s.next()).toMatchObject({ kind })
+    }
+  })
+
+  it('keeps process groups and sessions, and gives the terminal to a group of the first session', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    const job = child(s, 1)
+    expect(s.setpgid(job, job, job)).toBeNull()
+    const part = child(s, job)
+    expect([s.placeOf(part), s.members(job), s.members(1)]).toEqual([{ group: job, session: 1 }, [job, part], [1]])
+    expect(s.setTerminal(part, job)).toBeNull()
+    expect(s.terminal).toBe(job)
+    expect(ProcessSchedule.restore({ ...cutAt(s, part) }).members(job)).toEqual([job, part])
+    // Nobody is in that group; a process that is not its child; one that leads a group
+    expect([s.setTerminal(part, 99), s.setpgid(part, job, part), s.setsid(job)]).toEqual(['EPERM', 'ESRCH', 'EPERM'])
+    expect(s.setsid(part)).toBeNull()
+    expect([s.placeOf(part), s.setTerminal(part, part), s.setpgid(1, job, part)]).toEqual([{ group: part, session: part }, 'ENOTTY', 'EPERM'])
+  })
+
+  it('goes on with the rest of a turn that the end of a step cut, before all others', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    const one = child(s, 1)
+    const again = ProcessSchedule.restore(cutAt(s, one, 7))
+    expect(again.next()).toEqual({ kind: 'run', pid: one })
+    expect([again.taken(one), again.taken(one)]).toEqual([7, 0])
+    again.pass(one)
+    expect(again.next()).toEqual({ kind: 'run', pid: 1 })
+    expect(again.taken(1)).toBe(0)
+  })
+
+  it('refuses a state that no schedule can be in', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    s.pipe(1)
+    s.pass(1)
+    const state = s.snapshot(), [first] = state.processes
+    for (const bad of [
+      { ...state, ready: [] }, { ...state, ready: [1, 1] }, { ...state, ready: [1, 2] }, { ...state, processes: [] },
+      { ...state, processes: [{ ...first!, end: exit(0) }] }, { ...state, pipes: [] }, { ...state, nextPipe: 1 },
+      { ...state, processes: [{ ...first!, ends: [] }] },
+    ]) expect(() => ProcessSchedule.restore(bad)).toThrow('PROCESS_SCHEDULE_STATE_INVALID')
   })
 })
