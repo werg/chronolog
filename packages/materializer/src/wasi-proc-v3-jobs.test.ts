@@ -462,3 +462,34 @@ describe('exec in a job', () => {
     for (const memory of ['cold', 'eager'] as const) expect(await runAll(alone, 300, memory)).toEqual(warm)
   })
 })
+
+it('begins a program with the root directory at 3 where its parent has closed that, and with what its parent put there', async () => {
+  const wat = (body: string) => `(module ${PRELUDE}
+    (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_ext" "proc_exec" (func $exec (param i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_ext" "dup2" (func $dup2 (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $stat (param i32 i32) (result i32)))
+    (data (i32.const 96) "/pkg/what")
+    ;; The errno and the type: 3 a directory, 2 a terminal or a standard stream
+    (func $what (call $num (call $stat (i32.const 3) (i32.const 200))) (call $num (i32.load8_u (i32.const 200))))
+    (func $start
+      (drop (call $spawn (i32.const 96) (i32.const 9) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+      (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0))))
+    (func (export "_start") ${body}))`
+  const packages = { what: wat('(call $what)') }
+  const parent = wat(`(drop (call $close (i32.const 3))) (call $start) (call $num (call $stat (i32.const 3) (i32.const 200)))
+    (drop (call $dup2 (i32.const 1) (i32.const 3))) (call $start) (drop (call $close (i32.const 3)))
+    (drop (call $exec (i32.const 96) (i32.const 9) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))`)
+  // The parent itself has none any more: 8 is EBADF
+  const stdout = '00 03 08 00 02 00 03 '
+  const spawns = await job(parent, { packages })
+  expect((await runAll(spawns, 100_000_000)).at(-1)).toMatchObject({ status: 'exited', stdout })
+  expect((await runAll(spawns, 200, 'cold')).at(-1)).toMatchObject({ status: 'exited', stdout })
+  const { cas } = spawns, put = async (bytes: Uint8Array) => casRef(await cas.put(bytes, [], 'public'))
+  const { output } = await executeWasiProcV3({
+    cas, partition: 'public', context: {}, inputs: {},
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: 'posix-processes-v1', program: await put(wasm(parent)), packages: { what: await put(wasm(packages.what)) }, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000_000 },
+  })
+  expect(output).toMatchObject({ exitCode: 0, stdout })
+})

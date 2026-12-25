@@ -620,7 +620,8 @@ the size itself is held to `maxMemoryBytes`.
 
 **Descriptor 3 is the root directory for a libc**, which reaches every path by it. A program doesn't know that, so
 paths are found from 3 also after it closed the number or put a file or a pipe there, in the programs it starts too, and
-`fd_prestat_get` goes on naming it. Only a directory of the program's own at 3 is what paths from 3 begin in.
+`fd_prestat_get` goes on naming it. Only a directory of the program's own at 3 is what paths from 3 begin in. A program that
+`posix_spawn` or `proc_exec` starts has the root open at 3 again where its parent had closed the number, since a libc asks for its rights too.
 
 **A file open more than once is one file**, as on Linux: what is written through one descriptor shows
 in all others at once, in every process of the run and after a checkpoint, and an `O_TRUNC` empties it for

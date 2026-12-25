@@ -304,6 +304,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly until?: (nanoseconds: bigint | null) => OutsideWait | undefined
   /** Starts a thread that is entered with `arg`: its ID, or an errno below zero. Without it a program has the one it began with. */
   readonly startThread?: (arg: number) => number
+  /** The root directory, which a program that starts has open at 3 where its parent has closed that. */
+  readonly root: () => F
   /** Every description that a live process of the job has a descriptor of. */
   readonly open: () => Iterable<F>
 }
@@ -581,6 +583,8 @@ export class WasiExt<F extends FileDescription> {
         else rc = INVAL
         if (rc) return rc
       }
+      // A libc looks for its files there, and asks what it may do with them
+      if (!child.files.has(3) && !child.handles.has(3)) child.files.set(3, scheduler.root())
       const errno = scheduler.start(path, args, child, options, replaces)
       if (errno !== 0) return errno
       runs = true

@@ -2170,6 +2170,7 @@ interface OpenFd {
   /** For a control file, what it commands: sent on sync, on close and when the program ends. */
   readonly control?: ControlFile
 }
+const root = (): OpenFd => ({ kind: 'preopen', path: '/', writable: true, append: false, offset: 0, data: new Uint8Array(0) })
 
 function fdSize(entry: OpenFd): number {
   return entry.content?.byteLength ?? entry.data.byteLength
@@ -3562,6 +3563,7 @@ function* runJob(
         used: () => shared.fuel.used,
         signalled: () => state.pending.length > 0,
         open: () => [...procs.values()].flatMap(p => [...p.state.table.files.values()]),
+        root,
         leave() {
           host.syncFuelFromWasm()
           throw new WasiReplaced()
@@ -4062,7 +4064,7 @@ function* runJob(
     [0, { kind: 'stdin', path: '/dev/stdin', writable: false, append: false, offset: 0, data: launch.stdin }],
     [1, { kind: 'stdout', path: '/dev/stdout', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [2, { kind: 'stderr', path: '/dev/stderr', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
-    [3, { kind: 'preopen', path: '/', writable: true, append: false, offset: 0, data: new Uint8Array(0) }],
+    [3, root()],
   ]), undefined, 1, 0, posixProcesses ? 0 : undefined)
   first.schedule = schedule
   procs.set(1, make(1, program, launch, within(caller, maxFuel), first))

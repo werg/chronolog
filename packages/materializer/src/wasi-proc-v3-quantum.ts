@@ -2626,6 +2626,10 @@ function buildQuantumWasiHost(init: {
           return tid
         },
         open: () => [...processes.values()].flatMap(p => [...p.ext.table.files.values()]),
+        root: () => {
+          extUsed = true
+          return builtin('preopen', true)
+        },
         started() {
           const { started } = me
           me.started = undefined
