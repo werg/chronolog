@@ -536,6 +536,23 @@ describe('LogApplicationSession.branch', () => {
     expect(await joined.query('counter', null)).toBe(4)
   }, 60_000)
 
+  it('lets a client change nothing where only what the app sends counts', async context => {
+    const { app } = await setupCounter(context), [binding] = app.session.bindings().filter(b => b.topics.includes('counter')), ch = new MessageChannel(), add = { updates: [{ topic: 'counter', command: 'add', input: { delta: 1, tag: 't' } }] }
+    const send = async () => (await (await app.submit({ ...add, approved: true })).materialized()).outcome
+    const extensions = { methods: { 'app.add': send }, access: { 'app.add': 'write' as const } }
+    const stop = serveLogApplication(app, ch.port1, { access: 'write', extensions })
+    context.onTestFinished(() => { stop(); ch.port1.close(); ch.port2.close() })
+    const client = await connectLogApplication(ch.port2)
+    context.onTestFinished(() => client.close())
+    await app.rebindTopic({ topic: 'counter', module: binding!.module, imports: binding!.imports, config: { approves: true } })
+    const before = await app.query('counter', null)
+    await expect(client.submit(add)).rejects.toThrow('ENTRY_NEEDS_APPROVAL:counter')
+    await expect(app.submit(add)).rejects.toThrow('ENTRY_NEEDS_APPROVAL:counter')
+    expect(await app.query('counter', null)).toBe(before)
+    expect(await client.extensions.call('app.add', [])).toBe('accepted')
+    expect(await app.query('counter', null)).toBe(Number(before) + 1)
+  }, 60_000)
+
   it('takes no word from a client that somebody agreed to a write', async context => {
     const { app } = await setupCounter(context), ch = new MessageChannel(), stop = serveLogApplication(app, ch.port1, { access: 'write' })
     context.onTestFinished(() => { stop(); ch.port1.close(); ch.port2.close() })

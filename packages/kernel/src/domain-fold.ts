@@ -357,6 +357,11 @@ export interface DomainProgram {
    * still judged as its author's.
    */
   readonly takesFrom?: readonly string[]
+  /**
+   * Its topics take only entries whose author was asked (`LogEntry.approved`), also from other topics' programs. Where a device serves its pages over a port
+   * (`serveLogApplication`), that is only what the app beside the key sends, and nothing that a page's own code does.
+   */
+  readonly approves?: boolean
   /** What it returns holds no half of a character (a module's: the sandbox sees to it), so the fold needn't look. */
   readonly wellFormed?: boolean
   /** How much older than an entry's date the clock may be that its author's run saw (`LogEntry.clock`), in ms; without it, not at all. */
@@ -1050,7 +1055,10 @@ export class DomainFoldEngine {
   }
 
   /** Whether commands to `topic` count only with their author's approval, as far as this engine's bindings say. */
-  approves(topic: string): boolean { return this.#batches.get(this.programAt(topic) ?? '')?.approves === true }
+  approves(topic: string): boolean {
+    const hash = this.programAt(topic) ?? this.programAt(templateOf(topic) ?? '') ?? ''
+    return (this.#batches.get(hash) ?? this.#programs.get(hash))?.approves === true
+  }
 
   /** Whose signatures `entry` holds beside its author's, as this engine's batch programs say: it has to name them (`LogEntry.signers`). */
   signersOf(entry: LogEntry): readonly Uint8Array[] {
@@ -2265,6 +2273,7 @@ export class DomainFoldEngine {
             const prog = progHash ? this.#programs.get(progHash) : undefined
             // The log bound the topic to this program: a device that does not have it cannot decide
             if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${progHash ?? 'unbound'}` })
+            if (prog.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${topic}`)
             meter.charge('jsTicks', 5)
             asked = undefined
             const { res, commit } = await reduceStaged(prog, topic, prevState, command, input, ctx)
@@ -2293,6 +2302,7 @@ export class DomainFoldEngine {
               if (targetSince !== undefined ? placeOf(row) < targetSince : targetHash === undefined) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
               const targetProg = targetHash ? this.#programs.get(targetHash) : undefined
               if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
+              if (targetProg.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${target}`)
               // A topic says whose writes it takes: the author's rights alone would let any program they run write anywhere
               const taken = targetProg.takesFrom, sender = templateOf(topic)
               if (taken?.includes(topic) !== true && (sender === undefined || taken?.includes(sender) !== true)) throw new ProgramRejectedError(`APPLY_NOT_TAKEN:${target}`, `from ${topic}`)

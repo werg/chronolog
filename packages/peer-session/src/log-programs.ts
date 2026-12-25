@@ -306,6 +306,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   const clockBehindMs = (binding.config as { clockBehindMs?: unknown } | null)?.clockBehindMs
   return {
     ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
+    // `config.approves`: only entries whose author was asked (kernel `DomainProgram.approves`)
+    ...((binding.config as { approves?: unknown } | null)?.approves === true ? { approves: true } : {}),
     ...(Array.isArray(takesFrom) && takesFrom.every((v): v is string => typeof v === 'string') ? { takesFrom } : {}),
     ...(Number.isSafeInteger(clockBehindMs) && (clockBehindMs as number) > 0 ? { clockBehindMs: clockBehindMs as number } : {}),
     hash: binding.programHash,
