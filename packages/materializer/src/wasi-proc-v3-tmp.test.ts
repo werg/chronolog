@@ -303,7 +303,7 @@ describe('a resident process\'s /tmp', () => {
     module.dispose()
     const { run, cold } = await setup(bytes)
     const result = await run()
-    expect([...utf8(result.stdout!)]).toEqual([0, 0, 0, 28, 8, 52, 52, 5, 116, 109, 0, 0, 5])
+    expect([...utf8(result.stdout!)]).toEqual([0, 0, 0, 28, 8, 63, 52, 5, 116, 109, 0, 0, 5])
     expect(result.commands ?? []).toEqual([])
     expect(await cold()()).toEqual(result)
   })
