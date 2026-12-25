@@ -3059,21 +3059,27 @@ function buildProcessHost(
       return n
     },
     // zk_verify(receipt, receiptLen, journal, journalLen, image) -> 1 valid, 0 invalid, -2 bad
-    // arguments, -3 over the fixed verifier budget. `image` is 0 (the pinned reference image) or
-    // 32 bytes naming a jet image the caller has already decided to trust. The pinned verifier
-    // runs natively for a fixed charge: the verdict depends on the bytes alone.
+    // arguments, -3 over the fixed verifier budget. `image` is 0 (the pinned RISC Zero reference
+    // image) or 32 bytes naming a jet image or SP1 Mode B verifying key the caller has already
+    // decided to trust. `CGZ1`-framed compressed receipts (~803 KiB) dispatch to the pinned SP1
+    // Hypercube v6.10.0 verifier (requiring explicit 32-byte `image`); raw receipts dispatch to
+    // the pinned RISC Zero verifier. The pinned verifier runs natively for a fixed charge: the
+    // verdict depends on the bytes alone.
     zk_verify: (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, imagePtr: number) => {
       const rl = receiptLen >>> 0, jl = journalLen >>> 0, size = u8().byteLength
       if (rl === 0 || rl > 1024 * 1024 || jl > 32768 || (receiptPtr >>> 0) + rl > size || (journalPtr >>> 0) + jl > size ||
         (imagePtr !== 0 && (imagePtr >>> 0) + 32 > size)) return -2
+      const receipt = readMem(receiptPtr, rl).slice()
+      const isSp1 = rl >= 8 && receipt[0] === 0x43 && receipt[1] === 0x47 && receipt[2] === 0x5a && receipt[3] === 0x31
+      if (isSp1 && imagePtr === 0) return -2
       chargeHost(rl + jl)
       syncFuelFromWasm()
       chargeUnits(ZK_VERIFY_FUEL)
       syncFuelToWasm()
       // The first call may stop the run to load it. So the answer never says whether it was there
-      const verifier = loadedReceiptVerifier()
+      const verifier = loadedReceiptVerifier(isSp1 ? 'sp1-rv64-wasi/v1' : 'risc0-wasi/v1')
       const input = {
-        receipt: readMem(receiptPtr, rl).slice(), journal: readMem(journalPtr, jl).slice(),
+        receipt, journal: readMem(journalPtr, jl).slice(),
         ...(imagePtr === 0 ? {} : { image: readMem(imagePtr, 32).slice() }),
       }
       try {

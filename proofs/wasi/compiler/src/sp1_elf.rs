@@ -25,6 +25,10 @@ pub const SENTINEL_BUNDLE_CODE_VADDR: u64 = 0x4348_524F_4E4F_4344; // "CHRONOCD"
 pub const SENTINEL_BUNDLE_META_VADDR: u64 = 0x4348_524F_4E4F_4D54; // "CHRONOMT"
 pub const SENTINEL_BUNDLE_META_LEN: u64 = 0x4348_524F_4E4F_4D4C;   // "CHRONOML"
 
+/// 4-byte prefix for pre-hashed child executables in Mode B witnesses: `CHMH || module_hash[32]`.
+/// The guest verifies `module_hash` is present in `BundleMeta` (cryptographically bound by SP1's VK).
+pub const MODE_B_HASH_MAGIC: &[u8; 4] = b"CHMH";
+
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
@@ -41,6 +45,7 @@ pub struct StampedModuleMeta {
     pub root_return_off: u32,
     pub code_rel_off: u32,
     pub code_bytes: u32,
+    pub max_frame_slots: u32,
     pub start_func: Option<u32>,
     pub has_memory_export: bool,
     pub segments_fit: bool,
@@ -63,10 +68,50 @@ pub struct BundleMeta {
     pub modules: Vec<StampedModuleMeta>,
 }
 
+/// Zero-copy view of one data segment directly inside `PF_R` (`BundleMeta` segment).
+#[derive(Debug, Clone)]
+pub struct DataSegmentView<'a> {
+    pub offset: Option<ConstExpr>,
+    pub bytes: &'a [u8],
+}
+
+/// Zero-copy view of one compiled module's metadata directly inside `PF_R` (no heap copies of
+/// `func_offsets`, `br_table_offsets`, or `data_segments` bytes at guest boot!).
+#[derive(Debug, Clone)]
+pub struct StampedModuleView<'a> {
+    pub module_hash: [u8; 32],
+    pub max_memory_bytes: u64,
+    pub entry_trampoline_off: u32,
+    pub root_return_off: u32,
+    pub code_rel_off: u32,
+    pub code_bytes: u32,
+    pub max_frame_slots: u32,
+    pub start_func: Option<u32>,
+    pub has_memory_export: bool,
+    pub segments_fit: bool,
+    pub whole: bool,
+    pub memory: Option<MemoryDef>,
+    pub func_offsets: &'a [u32],
+    pub br_table_offsets: &'a [u32],
+    pub types: Vec<FuncSig>,
+    pub func_type_indices: &'a [u32],
+    pub imports: Vec<(&'a str, &'a str, u32)>,
+    pub globals: Vec<GlobalDef>,
+    pub tables: Vec<TableDef>,
+    pub elements: Vec<ElemSegment>,
+    pub data_segments: Vec<DataSegmentView<'a>>,
+}
+
+/// Complete zero-copy view of `BundleMeta` mapped in `PF_R`.
+#[derive(Debug, Clone)]
+pub struct BundleMetaView<'a> {
+    pub modules: Vec<StampedModuleView<'a>>,
+}
+
 impl BundleMeta {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer(Vec::new());
-        w.bytes(b"CHB1");
+        w.bytes(b"CHB2");
         w.u32(self.modules.len() as u32);
         for m in &self.modules {
             w.bytes(&m.module_hash);
@@ -75,6 +120,7 @@ impl BundleMeta {
             w.u32(m.root_return_off);
             w.u32(m.code_rel_off);
             w.u32(m.code_bytes);
+            w.u32(m.max_frame_slots);
             w.u32(m.start_func.unwrap_or(u32::MAX));
             w.u8(u8::from(m.has_memory_export));
             w.u8(u8::from(m.segments_fit));
@@ -88,10 +134,12 @@ impl BundleMeta {
                 }
             }
             w.u32(m.func_offsets.len() as u32);
+            w.align4();
             for &off in &m.func_offsets {
                 w.u32(off);
             }
             w.u32(m.br_table_offsets.len() as u32);
+            w.align4();
             for &off in &m.br_table_offsets {
                 w.u32(off);
             }
@@ -103,6 +151,7 @@ impl BundleMeta {
                 for &t in &sig.results { w.u8(enc_vt(t)); }
             }
             w.u32(m.func_type_indices.len() as u32);
+            w.align4();
             for &ti in &m.func_type_indices { w.u32(ti); }
             w.u32(m.imports.len() as u32);
             for (mo, fi, ti) in &m.imports {
@@ -146,8 +195,48 @@ impl BundleMeta {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let view = BundleMetaView::decode(bytes)?;
+        Ok(BundleMeta {
+            modules: view
+                .modules
+                .into_iter()
+                .map(|m| StampedModuleMeta {
+                    module_hash: m.module_hash,
+                    max_memory_bytes: m.max_memory_bytes,
+                    entry_trampoline_off: m.entry_trampoline_off,
+                    root_return_off: m.root_return_off,
+                    code_rel_off: m.code_rel_off,
+                    code_bytes: m.code_bytes,
+                    max_frame_slots: m.max_frame_slots,
+                    start_func: m.start_func,
+                    has_memory_export: m.has_memory_export,
+                    segments_fit: m.segments_fit,
+                    whole: m.whole,
+                    memory: m.memory,
+                    func_offsets: m.func_offsets.to_vec(),
+                    br_table_offsets: m.br_table_offsets.to_vec(),
+                    types: m.types,
+                    func_type_indices: m.func_type_indices.to_vec(),
+                    imports: m.imports.into_iter().map(|(a, b, t)| (String::from(a), String::from(b), t)).collect(),
+                    globals: m.globals,
+                    tables: m.tables,
+                    elements: m.elements,
+                    data_segments: m
+                        .data_segments
+                        .into_iter()
+                        .map(|d| DataSegment { offset: d.offset, bytes: d.bytes.to_vec() })
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+}
+
+impl<'a> BundleMetaView<'a> {
+    /// Zero-copy decode of a 4-byte-aligned `CHB2` `BundleMeta` slice mapped in `PF_R`.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, String> {
         let mut r = Reader { b: bytes, pos: 0 };
-        if r.slice(4)? != b"CHB1" {
+        if r.slice(4)? != b"CHB2" {
             return Err("BUNDLE_META_BAD_MAGIC".into());
         }
         let n = r.u32()? as usize;
@@ -159,6 +248,7 @@ impl BundleMeta {
             let root_return_off = r.u32()?;
             let code_rel_off = r.u32()?;
             let code_bytes = r.u32()?;
+            let max_frame_slots = r.u32()?;
             let sf = r.u32()?;
             let start_func = (sf != u32::MAX).then_some(sf);
             let has_memory_export = r.u8()? != 0;
@@ -170,11 +260,11 @@ impl BundleMeta {
                 None
             };
             let n_fo = r.u32()? as usize;
-            let mut func_offsets = Vec::with_capacity(n_fo);
-            for _ in 0..n_fo { func_offsets.push(r.u32()?); }
+            r.align4()?;
+            let func_offsets = r.u32_slice(n_fo)?;
             let n_bt = r.u32()? as usize;
-            let mut br_table_offsets = Vec::with_capacity(n_bt);
-            for _ in 0..n_bt { br_table_offsets.push(r.u32()?); }
+            r.align4()?;
+            let br_table_offsets = r.u32_slice(n_bt)?;
             let n_ty = r.u32()? as usize;
             let mut types = Vec::with_capacity(n_ty);
             for _ in 0..n_ty {
@@ -187,13 +277,13 @@ impl BundleMeta {
                 types.push(FuncSig { params, results });
             }
             let n_ft = r.u32()? as usize;
-            let mut func_type_indices = Vec::with_capacity(n_ft);
-            for _ in 0..n_ft { func_type_indices.push(r.u32()?); }
+            r.align4()?;
+            let func_type_indices = r.u32_slice(n_ft)?;
             let n_imp = r.u32()? as usize;
             let mut imports = Vec::with_capacity(n_imp);
             for _ in 0..n_imp {
-                let mo = r.str()?;
-                let fi = r.str()?;
+                let mo = r.str_ref()?;
+                let fi = r.str_ref()?;
                 let ti = r.u32()?;
                 imports.push((mo, fi, ti));
             }
@@ -232,16 +322,17 @@ impl BundleMeta {
             for _ in 0..n_d {
                 let offset = if r.u8()? != 0 { Some(dec_const(&mut r)?) } else { None };
                 let len = r.u32()? as usize;
-                let bytes = r.slice(len)?.to_vec();
-                data_segments.push(DataSegment { offset, bytes });
+                let bytes = r.slice(len)?;
+                data_segments.push(DataSegmentView { offset, bytes });
             }
-            modules.push(StampedModuleMeta {
+            modules.push(StampedModuleView {
                 module_hash,
                 max_memory_bytes,
                 entry_trampoline_off,
                 root_return_off,
                 code_rel_off,
                 code_bytes,
+                max_frame_slots,
                 start_func,
                 has_memory_export,
                 segments_fit,
@@ -258,7 +349,7 @@ impl BundleMeta {
                 data_segments,
             });
         }
-        Ok(BundleMeta { modules })
+        Ok(BundleMetaView { modules })
     }
 }
 
@@ -323,6 +414,7 @@ pub fn stamp_sp1_elf(base_elf: &[u8], modules: &[(&CompiledModule, &Rv64Image)])
         let code_rel_off = code_blob.len() as u32;
         let bytes = img.to_bytes();
         code_blob.extend_from_slice(&bytes);
+        let max_frame_slots = cm.funcs.iter().map(|f| f.frame_slots).max().unwrap_or(0);
         meta_mods.push(StampedModuleMeta {
             module_hash: cm.header.module_hash,
             max_memory_bytes: cm.header.max_memory_bytes,
@@ -330,6 +422,7 @@ pub fn stamp_sp1_elf(base_elf: &[u8], modules: &[(&CompiledModule, &Rv64Image)])
             root_return_off: img.root_return_off,
             code_rel_off,
             code_bytes: bytes.len() as u32,
+            max_frame_slots,
             start_func: cm.header.start_func,
             has_memory_export: cm.header.has_memory_export,
             segments_fit: cm.header.segments_fit,
@@ -492,6 +585,7 @@ impl Writer {
     fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn bytes(&mut self, b: &[u8]) { self.0.extend_from_slice(b); }
     fn str(&mut self, s: &str) { self.u32(s.len() as u32); self.bytes(s.as_bytes()); }
+    fn align4(&mut self) { while !self.0.len().is_multiple_of(4) { self.0.push(0); } }
 }
 
 struct Reader<'a> { b: &'a [u8], pos: usize }
@@ -502,12 +596,28 @@ impl<'a> Reader<'a> {
         self.pos += n;
         Ok(s)
     }
+    fn align4(&mut self) -> Result<(), String> {
+        let pad = (4 - (self.pos & 3)) & 3;
+        let _ = self.slice(pad)?;
+        Ok(())
+    }
+    fn u32_slice(&mut self, count: usize) -> Result<&'a [u32], String> {
+        let raw = self.slice(count.checked_mul(4).ok_or("BUNDLE_META_EOF")?)?;
+        if count == 0 {
+            return Ok(&[]);
+        }
+        if (raw.as_ptr() as usize) & 3 != 0 {
+            return Err("BUNDLE_META_UNALIGNED".into());
+        }
+        // SAFETY: little-endian target (`riscv64im`/`x86_64`/`aarch64`/`wasm32`), 4-byte aligned, exact byte length.
+        Ok(unsafe { core::slice::from_raw_parts(raw.as_ptr() as *const u32, count) })
+    }
     fn u8(&mut self) -> Result<u8, String> { Ok(self.slice(1)?[0]) }
     fn u32(&mut self) -> Result<u32, String> { Ok(u32::from_le_bytes(self.slice(4)?.try_into().unwrap())) }
     fn u64(&mut self) -> Result<u64, String> { Ok(u64::from_le_bytes(self.slice(8)?.try_into().unwrap())) }
-    fn str(&mut self) -> Result<String, String> {
+    fn str_ref(&mut self) -> Result<&'a str, String> {
         let len = self.u32()? as usize;
-        core::str::from_utf8(self.slice(len)?).map(String::from).map_err(|_| "BUNDLE_META_UTF8".into())
+        core::str::from_utf8(self.slice(len)?).map_err(|_| "BUNDLE_META_UTF8".into())
     }
 }
 

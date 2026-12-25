@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 bincode = "=1.3.3"
 getrandom = { version = "0.2", features = ["custom"] }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 sp1-verifier = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33", default-features = false, features = ["full"] }
 sp1-primitives = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33", default-features = false }
 

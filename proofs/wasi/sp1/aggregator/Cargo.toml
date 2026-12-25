@@ -1,0 +1,23 @@
+[package]
+name = "chronolog-wasi-sp1-aggregator"
+version = "0.1.0"
+edition = "2021"
+description = "SP1 Hypercube v6.10.0 RV64IM recursive batch proof aggregator (folds N WASI process proofs into 1)"
+
+[workspace]
+
+[[bin]]
+name = "wasi-sp1-aggregator"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = { version = "0.10.9", default-features = false }
+
+[patch.crates-io]
+sha2 = { path = "../sha2-sp1" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

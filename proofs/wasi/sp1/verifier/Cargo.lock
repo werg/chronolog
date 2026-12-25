@@ -202,6 +202,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "getrandom 0.2.17",
+ "miniz_oxide",
  "sp1-primitives 6.10.0 (git+https://github.com/succinctlabs/sp1.git?rev=d83ed91f96701209613720708f36ffce0e98ed33)",
  "sp1-verifier",
 ]

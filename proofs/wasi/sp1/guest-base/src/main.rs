@@ -12,18 +12,20 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
+use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_ref, domain_hasher};
+use chronolog_wasi_proof_core::host::{Executable, Instance, Launch, Limits, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
+use chronolog_wasi_proof_core::json::{js_cmp, Json};
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
-use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
-use chronolog_wasi_proof_core::{classify, conclude, root_process, setup, End};
+use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity, IO_PROFILE};
+use chronolog_wasi_proof_core::{classify, conclude, root_process, End};
 use chronolog_wasm_compiler::ir::{ConstExpr, ValType};
 use chronolog_wasm_compiler::rv64im::{
     eval_host_conv, eval_host_float_bin, eval_host_float_un, CALL_FRAME_BYTES, SLOT_BYTES,
 };
 use chronolog_wasm_compiler::simd;
 use chronolog_wasm_compiler::sp1_elf::{
-    BundleMeta, StampedModuleMeta, SENTINEL_BUNDLE_CODE_VADDR, SENTINEL_BUNDLE_META_LEN,
-    SENTINEL_BUNDLE_META_VADDR,
+    BundleMetaView, StampedModuleView, MODE_B_HASH_MAGIC, SENTINEL_BUNDLE_CODE_VADDR,
+    SENTINEL_BUNDLE_META_LEN, SENTINEL_BUNDLE_META_VADDR,
 };
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::{asm, global_asm};
@@ -38,8 +40,6 @@ const ERRNO_NOMEM: u32 = 48;
 const SIGKILL: i32 = 9;
 const WASM_STACK_BYTES: usize = 2 * 1024 * 1024;
 const FP_STACK_BYTES: usize = 128 * 1024;
-/// Upper bound of live active frame slots copied on `fork()` past `sp_wasm` (4096 slots = 64 KiB).
-const FORK_FRAME_SLACK_BYTES: usize = 64 * 1024;
 
 // --- SP1 v6.10.0 syscalls --------------------------------------------------------------------
 const SYS_HALT: u64 = 0x0000_0000;
@@ -178,19 +178,123 @@ fn alloc_fresh_zeroed_u64(len: usize) -> Vec<u64> {
     v
 }
 
-/// Read the `chronolog-wasi-proof-input/v2` witness blob from SP1's hint stream.
-/// SP1 requires `HINT_READ` destination to be 8-byte aligned and padded to 4-byte multiple.
-fn read_witness_input() -> Vec<u8> {
+/// Read the `chronolog-wasi-proof-input/v2` witness blob directly into 8-byte-aligned words
+/// (zero second allocation / memcpy).
+fn read_witness_words() -> (Vec<u64>, usize) {
     let len = syscall_hint_len();
     let cap = (len + 7) & !7;
     let mut words = alloc_fresh_zeroed_u64(cap / 8);
     if len > 0 {
         syscall_hint_read(words.as_mut_ptr() as *mut u8, len);
     }
-    let mut bytes = Vec::with_capacity(len);
-    let raw = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, len) };
-    bytes.extend_from_slice(raw);
-    bytes
+    (words, len)
+}
+
+/// Extract a pre-hashed Mode B module hash (`CHMH || hash[32]`) if present and bound in `bundle`,
+/// otherwise fall back to computing `blob_dag_hash(raw)`.
+fn resolve_exe_hash(bundle: &BundleMetaView<'_>, module_field: &[u8]) -> [u8; 32] {
+    if module_field.len() == 36 && &module_field[..4] == MODE_B_HASH_MAGIC {
+        let hash: [u8; 32] = module_field[4..36].try_into().unwrap();
+        assert!(
+            bundle.modules.iter().any(|m| m.module_hash == hash),
+            "SP1_MODE_B_UNBOUND_EXE_HASH"
+        );
+        return hash;
+    }
+    blob_dag_hash(module_field)
+}
+
+/// Mode B `setup`: identical to `chronolog_wasi_proof_core::setup`, except pre-hashed child
+/// executables (`CHMH || hash`) skip redundant SHA-256 hashing because their `module_hash` is
+/// already cryptographically bound in the ELF's `BundleMeta` (committed by the SP1 VK).
+fn mode_b_setup(mut inv: Invocation, bundle: &BundleMetaView<'_>) -> (Header, Shared, Launch, Vec<u8>) {
+    let pre_state = {
+        let mut executables: Vec<&Executable> = inv.executables.iter().collect();
+        executables.sort_by(|a, b| js_cmp(&a.package, &b.package).then_with(|| js_cmp(&a.bin, &b.bin)));
+        let mut writes = inv.writes.clone();
+        writes.sort_by(|a, b| js_cmp(a, b));
+        writes.dedup();
+        let str_list = |items: &[alloc::string::String]| -> Json {
+            Json::Array(items.iter().map(|s| Json::Str(s.clone())).collect())
+        };
+        let obj = |entries: Vec<(&str, Json)>| -> Json {
+            Json::Object(entries.into_iter().map(|(k, v)| (alloc::string::String::from(k), v)).collect())
+        };
+        let limits_json = |l: &Limits| -> Option<Json> {
+            if l.is_empty() { return None; }
+            let mut entries = Vec::new();
+            if let Some(f) = l.max_fuel { entries.push(("maxFuel", Json::Int(f as i64))); }
+            if let Some(m) = l.max_memory_bytes { entries.push(("maxMemoryBytes", Json::Int(m as i64))); }
+            Some(obj(entries))
+        };
+        let mut doc = obj(vec![
+            ("args", str_list(&inv.args)),
+            ("cwd", Json::Str(inv.cwd.clone())),
+            ("env", str_list(&inv.env_list())),
+            (
+                "executables",
+                Json::Array(
+                    executables
+                        .iter()
+                        .map(|e| {
+                            let mut entries = vec![
+                                ("bin", Json::Str(e.bin.clone())),
+                                ("env", Json::Object(e.env.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())),
+                            ];
+                            if let Some(l) = limits_json(&e.limits) {
+                                entries.push(("limits", l));
+                            }
+                            let hash = resolve_exe_hash(bundle, &e.module);
+                            entries.push(("module", Json::Str(cas_ref(&hash))));
+                            entries.push(("package", Json::Str(e.package.clone())));
+                            obj(entries)
+                        })
+                        .collect(),
+                ),
+            ),
+            ("intentId", Json::Str(inv.intent_id.clone())),
+            ("io", Json::Str(alloc::string::String::from(IO_PROFILE))),
+            ("maxFuel", Json::Int(inv.max_fuel as i64)),
+            ("maxMemoryBytes", Json::Int(inv.max_memory_bytes as i64)),
+            ("packageInodes", Json::Bool(inv.package_inodes)),
+            ("packages", Json::Object(inv.packages.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())),
+            ("queriesLog", Json::Bool(inv.queries_log)),
+            ("timeMs", Json::Int(inv.time_ms)),
+            ("writes", str_list(&writes)),
+        ]);
+        if let (Some(l), Json::Object(entries)) = (limits_json(&inv.program_limits), &mut doc) {
+            entries.push((alloc::string::String::from("programLimits"), l));
+        }
+        let mut h = domain_hasher("chronolog-wasi-pre-state/v2");
+        h.update(inv.salt);
+        h.update(doc.canonical_string().as_bytes());
+        h.finalize().into()
+    };
+    let header = Header {
+        pre_state,
+        input: inv.input_digest(),
+        salt: inv.salt,
+        max_fuel: inv.max_fuel,
+        max_memory_bytes: inv.max_memory_bytes,
+    };
+    let names = inv.packages.iter().map(|(n, _)| n.clone()).collect();
+    let mut sh = Shared::default();
+    sh.time_ms = inv.time_ms;
+    sh.intent_id = core::mem::take(&mut inv.intent_id);
+    sh.max_memory_bytes = inv.max_memory_bytes;
+    sh.vfs = chronolog_wasi_proof_core::vfs::Vfs::new(core::mem::take(&mut inv.drive), names, inv.package_inodes, inv.time_ms);
+    sh.packages = core::mem::take(&mut inv.packages);
+    sh.executables = core::mem::take(&mut inv.executables);
+    sh.writes_allowed = core::mem::take(&mut inv.writes);
+    sh.queries_log = inv.queries_log;
+    sh.answers = core::mem::take(&mut inv.answers).into_iter().collect();
+    sh.users = core::mem::take(&mut inv.users).into_iter().collect();
+    sh.vfs.log_files = inv.queries_log;
+    sh.set_limit(inv.max_fuel);
+    let own = sh.within(None, inv.program_limits.max_fuel);
+    sh.run_for(own);
+    let launch = Launch { args: core::mem::take(&mut inv.args), env: core::mem::take(&mut inv.env), cwd: core::mem::take(&mut inv.cwd) };
+    (header, sh, launch, core::mem::take(&mut inv.stdin))
 }
 
 // --- Runtime InstanceCtx & HostAbi matching `chronolog_wasm_compiler::rv64im` ----------------
@@ -266,8 +370,8 @@ struct PendingImport {
 
 struct RuntimeState {
     bundle_code_base: u64,
-    bundle: *const BundleMeta,
-    meta: *const StampedModuleMeta,
+    bundle: *const BundleMetaView<'static>,
+    meta: *const StampedModuleView<'static>,
     sh: *mut Shared,
     proc: *mut Process,
     wasm_stack_base: u64,
@@ -303,12 +407,12 @@ impl Instance for NativeInstance<'_> {
 
 struct BundleSpawner {
     bundle_code_base: u64,
-    bundle: *const BundleMeta,
+    bundle: *const BundleMetaView<'static>,
 }
 
-fn find_module<'a>(bundle: &'a BundleMeta, sh: &Shared, exe: usize) -> Result<&'a StampedModuleMeta, Stop> {
+fn find_module<'a>(bundle: &'a BundleMetaView<'static>, sh: &Shared, exe: usize) -> Result<&'a StampedModuleView<'static>, Stop> {
     let of = &sh.executables[exe];
-    let hash = chronolog_wasi_proof_core::cas::blob_dag_hash(&of.module);
+    let hash = resolve_exe_hash(bundle, &of.module);
     let max_mem = sh.program_memory(&of.limits);
     bundle
         .modules
@@ -623,8 +727,8 @@ fn eval_const_bytes(c: &ConstExpr, globals: &[[u8; 16]]) -> [u8; 16] {
 /// Complete live state of one native RV64IM coroutine process.
 struct NativeLive {
     bundle_code_base: u64,
-    bundle: *const BundleMeta,
-    meta: *const StampedModuleMeta,
+    bundle: *const BundleMetaView<'static>,
+    meta: *const StampedModuleView<'static>,
     wasm_stack: Vec<u64>,
     fp_stack: Vec<u64>,
     rt: RuntimeState,
@@ -635,8 +739,8 @@ struct NativeLive {
 impl NativeLive {
     fn instantiate(
         bundle_code_base: u64,
-        bundle: *const BundleMeta,
-        meta: *const StampedModuleMeta,
+        bundle: *const BundleMetaView<'static>,
+        meta: *const StampedModuleView<'static>,
     ) -> Result<Self, Stop> {
         let meta_ref = unsafe { &*meta };
         if !meta_ref.segments_fit {
@@ -740,17 +844,31 @@ impl NativeLive {
         }
     }
 
-    /// True O(state) `fork()`: clones linear memory + live prefix of `wasm_stack`/`fp_stack`
-    /// with pointer relocation and ZERO replay of prior host calls.
+    /// True O(state) `fork()`: sparse-copies only non-zero 4 KiB linear-memory pages (fresh SP1
+    /// bump memory is already zeroed by `MemoryGlobalInit`) and only the exact live `wasm_stack`
+    /// prefix (`sp_wasm + max_frame_slots * 16`) with `fp_stack` pointer relocation and ZERO replay.
     fn fork_clone(&self) -> Self {
         let mut linear_mem = alloc_fresh_zeroed(self.rt.linear_mem.len());
-        linear_mem.copy_from_slice(&self.rt.linear_mem);
+        for (page_idx, src_page) in self.rt.linear_mem.chunks(COPY_PAGE).enumerate() {
+            let non_zero = if src_page.len() == COPY_PAGE && (src_page.as_ptr() as usize & 7) == 0 {
+                let words = unsafe { core::slice::from_raw_parts(src_page.as_ptr() as *const u64, COPY_PAGE / 8) };
+                words.iter().any(|&w| w != 0)
+            } else {
+                src_page.iter().any(|&b| b != 0)
+            };
+            if non_zero {
+                let start = page_idx * COPY_PAGE;
+                linear_mem[start..start + src_page.len()].copy_from_slice(src_page);
+            }
+        }
 
         let parent_wasm_base = self.wasm_stack.as_ptr() as u64;
         let parent_fp_base = self.fp_stack.as_ptr() as u64;
+        let meta = unsafe { &*self.meta };
+        let frame_slack = (meta.max_frame_slots as usize).saturating_mul(SLOT_BYTES as usize);
 
         let used_wasm_bytes = (self.ctx.sp_wasm.wrapping_sub(parent_wasm_base) as usize)
-            .saturating_add(FORK_FRAME_SLACK_BYTES)
+            .saturating_add(frame_slack)
             .min(WASM_STACK_BYTES);
         let used_wasm_words = (used_wasm_bytes + 7) / 8;
         let mut wasm_stack = alloc_fresh_zeroed_u64(WASM_STACK_BYTES / 8);
@@ -919,7 +1037,7 @@ fn errno(refused: Refused) -> u32 {
 }
 
 struct NativeJobProcess {
-    meta: *const StampedModuleMeta,
+    meta: *const StampedModuleView<'static>,
     budget: Option<usize>,
     process: Process,
     live: Option<NativeLive>,
@@ -927,7 +1045,7 @@ struct NativeJobProcess {
 
 struct NativeJob {
     bundle_code_base: u64,
-    bundle: *const BundleMeta,
+    bundle: *const BundleMetaView<'static>,
     sh: Shared,
     procs: BTreeMap<u32, NativeJobProcess>,
     caller: Option<usize>,
@@ -935,9 +1053,9 @@ struct NativeJob {
 
 fn run_native_job(
     bundle_code_base: u64,
-    bundle: *const BundleMeta,
+    bundle: *const BundleMetaView<'static>,
     mut sh: Shared,
-    root_meta: *const StampedModuleMeta,
+    root_meta: *const StampedModuleView<'static>,
     first: Process,
     caller: Option<usize>,
 ) -> (Result<ProcessEnd, Stop>, Shared) {
@@ -1056,7 +1174,7 @@ impl NativeJob {
             }
             Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
                 let bundle = unsafe { &*self.bundle };
-                let child_meta = find_module(bundle, &self.sh, exe)? as *const StampedModuleMeta;
+                let child_meta = find_module(bundle, &self.sh, exe)? as *const StampedModuleView<'static>;
                 let ends = self.sh.pipe_ends(&table);
                 match self.sh.schedule.start(pid, Some(&ends)) {
                     Err(refused) => {
@@ -1114,16 +1232,17 @@ pub extern "C" fn rust_main() -> ! {
     let meta_vaddr = unsafe { core::ptr::read_volatile(&BUNDLE_HEADER[1]) };
     let meta_len = unsafe { core::ptr::read_volatile(&BUNDLE_HEADER[2]) } as usize;
     assert!((0x7800_0000..0x8000_0000).contains(&code_vaddr), "UNSTAMPED_BASE_ELF");
-    let meta_slice = unsafe { core::slice::from_raw_parts(meta_vaddr as *const u8, meta_len) };
-    let bundle = BundleMeta::decode(meta_slice).expect("BUNDLE_META_INVALID");
+    let meta_slice: &'static [u8] = unsafe { core::slice::from_raw_parts(meta_vaddr as *const u8, meta_len) };
+    let bundle = BundleMetaView::decode(meta_slice).expect("BUNDLE_META_INVALID");
 
-    let input = read_witness_input();
-    let (inv, module) = Invocation::decode(&input).expect("WASI_PROCESS_INPUT_INVALID");
+    let (witness_words, witness_len) = read_witness_words();
+    let input = unsafe { core::slice::from_raw_parts(witness_words.as_ptr() as *const u8, witness_len) };
+    let (inv, module) = Invocation::decode(input).expect("WASI_PROCESS_INPUT_INVALID");
     assert!(module.is_empty(), "SP1 Mode B bundle carries its compiled module(s)");
     let root_meta = &bundle.modules[0];
     assert_eq!(inv.program_memory(), root_meta.max_memory_bytes, "SP1_BUNDLE_PROGRAM_MEMORY_MISMATCH");
 
-    let (header, mut sh, launch, stdin) = setup(inv);
+    let (header, mut sh, launch, stdin) = mode_b_setup(inv, &bundle);
     let root = root_process(&mut sh, launch, stdin);
     let sink = root.sink;
     let (result, mut sh) = run_native_job(code_vaddr, &bundle, sh, root_meta, root, None);

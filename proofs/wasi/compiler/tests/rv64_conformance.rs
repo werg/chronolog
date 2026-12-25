@@ -1337,8 +1337,8 @@ fn rv64im_matches_all_cases_json() {
         }
     }
     eprintln!("RV64IM cases.json parity (strict SP1 alignment): {matched}/{} exact matches!", cases.len());
-    assert_eq!(matched, cases.len(), "expected 100% cases.json to match RV64IM");
     assert!(failures.is_empty(), "{} RV64IM failures:\n{}", failures.len(), failures.join("\n"));
+    assert_eq!(matched, cases.len(), "expected 100% cases.json to match RV64IM");
 }
 
 #[test]
@@ -1399,4 +1399,36 @@ fn rv64im_direct_fork_clone_without_replay() {
     assert_eq!(final_end.exit_code, 0);
     assert_eq!(fork_calls, 1, "RV64IM forked child must NOT replay fork()");
     eprintln!("RV64IM direct fork clone PASS (fork_calls={fork_calls})");
+}
+
+#[path = "fuzz_diff.rs"]
+mod fuzz_gen;
+
+#[test]
+fn rv64im_matches_ir_across_200_fuzzed_modules() {
+    let cfg = Rv64Config { unaligned_memory: false };
+    let make_inv = |max_fuel: u64| Invocation {
+        args: vec!["fuzz".into()],
+        cwd: "/mnt".into(),
+        intent_id: "0".repeat(64),
+        max_fuel,
+        max_memory_bytes: 4 * 65_536,
+        ..Default::default()
+    };
+    let mut total_cycles = 0u64;
+    for seed in 0..200 {
+        let wasm = fuzz_gen::gen_random_wasm_seed(seed);
+        let ir = chronolog_wasm_compiler::exec::run(make_inv(200_000), &wasm)
+            .unwrap_or_else(|e| panic!("seed {seed}: IR err: {e}"));
+        let (rv, cyc, _) = run_rv64(make_inv(200_000), &wasm, cfg)
+            .unwrap_or_else(|e| panic!("seed {seed}: RV64 err: {e}"));
+        total_cycles += cyc;
+        assert_eq!(
+            rv.journal, ir.journal,
+            "seed {seed}: RV64IM diverged from IR:\n  IR  {}\n  RV  {}",
+            String::from_utf8_lossy(&ir.journal),
+            String::from_utf8_lossy(&rv.journal)
+        );
+    }
+    eprintln!("RV64IM vs IR differential fuzz: 200/200 byte-identical journals (total_rv64_cycles={total_cycles})");
 }

@@ -5,7 +5,7 @@ import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8,
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
-  CasContentInvalidError, casRef, computeBlobDagHash, parseCasRef, putBlobDag, readBlobDag, readMerklePageGraph,
+  CasContentInvalidError, casRef, computeBlobDagHash, deflateRawDeterministic, parseCasRef, putBlobDag, readBlobDag, readMerklePageGraph,
   type CasPartition, type ChronologProgramLimits, type ContentAddressedStore,
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
@@ -847,6 +847,110 @@ export async function verifyWasiProcessReceipt(
     maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY,
     maxReceiptBytes: WASI_PROCESS_MAX_RECEIPT_BYTES[profile],
   })
+}
+
+/** Magic prefix (`CGZ1`) for deterministic RFC 1951 deflate-compressed SP1 receipts (`~1.21 MiB -> ~803 KiB`). */
+export const SP1_COMPRESSED_RECEIPT_MAGIC = new Uint8Array([0x43, 0x47, 0x5a, 0x31])
+
+function adler32(bytes: Uint8Array): number {
+  let s1 = 1, s2 = 0
+  for (let i = 0; i < bytes.length; ) {
+    const end = Math.min(i + 5552, bytes.length)
+    for (; i < end; i++) {
+      s1 += bytes[i]!
+      s2 += s1
+    }
+    s1 %= 65521
+    s2 %= 65521
+  }
+  return ((s2 << 16) | s1) >>> 0
+}
+
+/**
+ * Wrap a raw SP1 compressed receipt (`[1, 0, 0, 0]...`) in deterministic
+ * `CGZ1 || u32_le(rawLen) || raw_deflate || u32_le(adler32)` framing accepted directly by
+ * `sp1-receipt-verifier.wasm` and in-OS `chronolog_proc.zk_verify`.
+ */
+export function compressSp1Receipt(raw: Uint8Array): Uint8Array {
+  if (raw.length < 4 || raw.length > WASI_PROCESS_MAX_RECEIPT_BYTES['sp1-rv64-wasi/v1']) {
+    throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
+  }
+  if (raw[0] === 0x43 && raw[1] === 0x47 && raw[2] === 0x5a && raw[3] === 0x31) return Uint8Array.from(raw)
+  const deflated = deflateRawDeterministic(raw)
+  const header = new Uint8Array(8)
+  header.set(SP1_COMPRESSED_RECEIPT_MAGIC, 0)
+  new DataView(header.buffer).setUint32(4, raw.length, true)
+  const trailer = new Uint8Array(4)
+  new DataView(trailer.buffer).setUint32(0, adler32(raw), true)
+  return concatBytes(header, deflated, trailer)
+}
+
+export const WASI_PROCESS_BATCH_JOURNAL_FORMAT = 'chronolog-wasi-process-batch/v1' as const
+
+export interface WasiProcessBatchRun {
+  readonly vk: string
+  readonly journalSha256: string
+}
+
+export interface WasiProcessBatchStatement {
+  readonly format: typeof WASI_PROCESS_BATCH_JOURNAL_FORMAT
+  readonly runs: readonly WasiProcessBatchRun[]
+}
+
+/** Parse and canonically validate a recursive SP1 batch aggregator journal (`chronolog-wasi-process-batch/v1`). */
+export function parseWasiProcessBatchJournal(bytes: Uint8Array): WasiProcessBatchStatement {
+  if (bytes.length === 0 || bytes.length > 32768) throw new Error('WASI_PROCESS_JOURNAL_INVALID')
+  let text: string, parsed: unknown
+  try { text = decodeUtf8(bytes); parsed = JSON.parse(text) } catch { throw new Error('WASI_PROCESS_JOURNAL_INVALID') }
+  if (!isRecord(parsed) || parsed.format !== WASI_PROCESS_BATCH_JOURNAL_FORMAT || !Array.isArray(parsed.runs) ||
+    parsed.runs.length === 0 || parsed.runs.length > 64) {
+    throw new Error('WASI_PROCESS_JOURNAL_INVALID')
+  }
+  const runs: WasiProcessBatchRun[] = []
+  for (const item of parsed.runs) {
+    if (!isRecord(item) || typeof item.vk !== 'string' || !HEX64.test(item.vk) ||
+      typeof item.journalSha256 !== 'string' || !HEX64.test(item.journalSha256)) {
+      throw new Error('WASI_PROCESS_JOURNAL_INVALID')
+    }
+    runs.push({ vk: item.vk, journalSha256: item.journalSha256 })
+  }
+  const canonical = `{"format":"${WASI_PROCESS_BATCH_JOURNAL_FORMAT}","runs":[${runs.map(r => `{"journalSha256":"${r.journalSha256}","vk":"${r.vk}"}`).join(',')}]}`
+  if (text !== canonical) throw new Error('WASI_PROCESS_JOURNAL_NON_CANONICAL')
+  return { format: WASI_PROCESS_BATCH_JOURNAL_FORMAT, runs }
+}
+
+/**
+ * Verify ONE recursive SP1 batch proof (`wasi-sp1-aggregator`) that folds `N` individual SP1
+ * process proofs into a single constant-size receipt (`~803 KiB` compressed, `~222k` verifier fuel).
+ * If `input.runs` is provided, every supplied `(vk, journal)` pair must match the batch journal in order.
+ */
+export async function verifyWasiProcessBatchProof(
+  input: {
+    readonly receipt: Uint8Array
+    readonly journal: Uint8Array
+    readonly aggregatorVk: string
+    readonly runs?: readonly { readonly vk: string; readonly journal: Uint8Array | string }[]
+  },
+  options: { readonly fuel?: FuelMeter } = {},
+): Promise<WasiProcessBatchStatement> {
+  if (!HEX64.test(input.aggregatorVk)) throw new Error('WASI_PROCESS_PROOF_IMAGE_INVALID')
+  const statement = parseWasiProcessBatchJournal(input.journal)
+  if (input.runs !== undefined) {
+    if (input.runs.length !== statement.runs.length) throw new Error('WASI_PROCESS_BATCH_MISMATCH')
+    for (let i = 0; i < input.runs.length; i++) {
+      const expected = input.runs[i]!
+      const actual = statement.runs[i]!
+      const jBytes = typeof expected.journal === 'string' ? utf8(expected.journal) : expected.journal
+      if (expected.vk !== actual.vk || bytesToHex(sha256Sync(jBytes)) !== actual.journalSha256) {
+        throw new Error('WASI_PROCESS_BATCH_MISMATCH')
+      }
+    }
+  }
+  await verifyWasiProcessReceipt(
+    { receipt: input.receipt, journal: input.journal, image: hexToBytes(input.aggregatorVk) },
+    { profile: 'sp1-rv64-wasi/v1', ...(options.fuel === undefined ? {} : { fuel: options.fuel }) },
+  )
+  return statement
 }
 
 export interface WasiProcessProofOptions {
