@@ -166,6 +166,9 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 ### Outer shell
 
+- Somebody who comes in by their seat in another log comes in by all the audiences they are in there. Two at once were refused
+  with `AUTHORITY_UNAUTHORIZED`, since such a join brings its key and its name along.
+- `installStateTree` is enough where a runtime compiles no WebAssembly: the check of proofs uses the same module.
 - **A command puts ten thousand files on a drive.** A page written weighed 512 fuel, as much as a million steps of JavaScript, and a byte handed to the host 1, so a command with 1,700 new files, or a megabyte of values, was refused as `vm:fuel_exhausted`. A page written weighs 64 now, one read 8, and 64 bytes 1 (`BYTES_PER_FUEL`, `counterFuel`).
 - **A command that reads hundreds of files works again.** `cat * | wc -l` in a directory of 600 ended as `reducer:crash`: what a run read was held to the limit of its output, 64 KiB.
 - **A small step of a resident program takes a quarter of the time.** Each step copied the whole program and compared it with the copy, 40 MB for CPython: `x = 1` typed into it took 24 ms in Node, of which it ran for half a millisecond, and takes 6 ms now.

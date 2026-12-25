@@ -151,20 +151,27 @@ export class TreeModule<E extends CheckExports = CheckExports> {
  * One instance for the whole program, compiled from the embedded copy on first use, or before that by `preload` without blocking. When it breaks off, the next
  * use starts another one.
  */
+let installedTreeModule: WebAssembly.Module | undefined
+
 export function lazily<T extends { readonly lost: boolean }>(name: string, wasm: PackedBytes, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void } {
   let compiled: WebAssembly.Module | undefined
   let loaded: T | undefined
+  const installed = (): WebAssembly.Module | undefined => compiled ?? (name === 'tree-check' ? installedTreeModule : undefined)
   return {
     load: () => {
-      if (loaded === undefined || loaded.lost) loaded = make(compiled ??= compileWasmSync(unpack(wasm), name))
+      if (loaded === undefined || loaded.lost) loaded = make(installed() ?? (compiled = compileWasmSync(unpack(wasm), name)))
       return loaded
     },
     preload: async () => {
-      if (compiled !== undefined) return
+      if (installed() !== undefined) return
       const ready = await compileWasm(await unpackAhead(wasm), name)
       loaded ??= make(compiled ??= ready)
     },
-    // A runtime that refuses to compile WebAssembly hands over the module it was built with, before the first use
-    install: module => { compiled ??= module },
+    // A runtime that refuses to compile WebAssembly hands over the module it was built with, before the first use.
+    // `tree.wasm` exports every check entry too, so installing `tree` satisfies `tree-check` unless one is given for it.
+    install: module => {
+      compiled ??= module
+      if (name === 'tree') installedTreeModule ??= module
+    },
   }
 }

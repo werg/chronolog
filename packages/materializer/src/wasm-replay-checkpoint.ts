@@ -94,6 +94,7 @@ export function readReplayCheckpoint(node: { readonly bytes: Uint8Array; readonl
 
 /** The saved checkpoint (its hash) a node names if it is one of these: what a device fetches ahead of a step from there. */
 export function replayBase(node: { readonly bytes: Uint8Array; readonly links: readonly string[] }): string | undefined {
-  const text = node.bytes.byteLength > LIMITS.maxBytes ? '' : decodeUtf8(node.bytes)
-  return text.includes(WASM_REPLAY_CHECKPOINT_FORMAT) ? readReplayCheckpoint(node)?.base.slice(-64) : undefined
+  // These are JSON; other nodes may hold bytes that are no text
+  if (node.bytes[0] !== 0x7b || node.bytes.byteLength > LIMITS.maxBytes) return undefined
+  return readReplayCheckpoint(node)?.base.slice(-64)
 }

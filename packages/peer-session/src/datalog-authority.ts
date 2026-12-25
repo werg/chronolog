@@ -3651,7 +3651,7 @@ export const tryProposal = (genesis: AuthorityGenesis, regs: AuthorityRegisters,
 
 function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, current: ReferenceResult, entry: Stated, assertions: readonly Said[], nowMs: number, fold?: AuthorityFoldSession, check?: AuthorityCheck, trying = false): AuthorityApplyResult {
   const selfJoins = assertions.filter(a => a.relation === 'join' || a.relation === 'open_join')
-  // A join stands alone, except an attested join followed by the redemption of an invite bound to its
+  // A join stands alone (one by a seat elsewhere says each audience it is in), except an attested join followed by the redemption of an invite bound to its
   // account, then the joining device's wrap key (so it is sealed keys without coming back), then the
   // commitment of its person's secret, then its display name (so the others know it by the name its
   // person confirmed), all without another fact
@@ -3659,8 +3659,9 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const secret = named.at(-1)
   const secretless = secret?.relation === 'seat_secret' ? named.slice(0, -1) : named
   const joinParts = secretless.at(-1)?.relation === 'wrap_key' ? secretless.slice(0, -1) : secretless
-  const boundRedemption = joinParts.length === 2 && joinParts[0]!.relation === 'join' && ['redeem', 'seated'].includes(joinParts[1]!.relation)
-  const selfAdmission = joinParts.length === 1 && ['join', 'open_join', 'redeem', 'seated'].includes(joinParts[0]!.relation)
+  const seats = (parts: readonly Said[]): boolean => parts.length > 0 && parts.every(a => a.relation === 'seated')
+  const boundRedemption = joinParts[0]?.relation === 'join' && ((joinParts.length === 2 && joinParts[1]!.relation === 'redeem') || seats(joinParts.slice(1)))
+  const selfAdmission = seats(joinParts) || (joinParts.length === 1 && ['join', 'open_join', 'redeem'].includes(joinParts[0]!.relation))
   if ((assertions.length === 0 && entry.shown.length === 0) || (selfJoins.length > 0 && !selfAdmission && !boundRedemption)) {
     return reject('AUTHORITY_MALFORMED', 'a join stands alone in its entry')
   }

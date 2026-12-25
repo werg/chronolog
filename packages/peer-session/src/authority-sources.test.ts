@@ -1,6 +1,6 @@
 /** Who is in here because another log has them in an audience (docs/SHOWN.md §1): both authorities as folds, and between them only signed roots and rows. */
 import { can, fromSubject, PAGE } from '@chronolog/authority'
-import { compareBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, compareBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { ShownRow } from '@chronolog/kernel'
 import { pathsOf, sourceValue, wordValues, type SourceRule } from '@chronolog/state-tree/shown'
 import { describe, expect, it } from 'vitest'
@@ -82,6 +82,22 @@ describe('somebody comes in by the seat they have in another log', () => {
     for (let i = 0; i < 5; i++) h.ok(h.owner, [{ relation: 'admit', principalHex: createLogIdentity().id }])
     expect(outcome(p.enter(ann))).toBe('ok')
     expect(early.map(({ who, seat, root }) => outcome(p.submit(who, [...seat.says], Math.max(p.now() + MIN, h.now()), root)))).toEqual(['ok', 'ok'])
+  })
+
+  it('by all the audiences they are in at once, with the key and the name a join brings', () => {
+    const h = home(), p = here(h), [ann, ben] = h.people
+    h.ok(h.owner, [grant(pid(ann), 'admin')])
+    p.ok(p.owner, [grant(fromSubject('home', 'admin'), 'admin')])
+    const seat = ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), ann.id, h.now())!
+    expect(seat.says.map(s => s.relation === 'seated' && s.audience).sort()).toEqual(['admin', 'writer'])
+    const brings = (who: LogPrincipalIdentity): AuthorityAssertion[] => [{ relation: 'wrap_key', wrapKeyHex: bytesToHex(who.wrapPublicKey) }, { relation: 'display_name', displayName: 'Ann' }]
+    // With what lets nobody in between, or from somebody else, it is no join
+    expect(p.say(ann, seat, [grant(pid(ben), 'writer'), ...brings(ann)]).ok).toBe(false)
+    expect(p.say(ben, seat, brings(ben)).ok).toBe(false)
+    expect([p.writes(ann), p.writes(ben)]).toEqual([false, false])
+    expect(outcome(p.say(ann, seat, brings(ann)))).toBe('ok')
+    expect([p.writes(ann), p.regs().wrapKeys.get(ann.id), [...p.regs().displayNames.values()]]).toEqual([true, bytesToHex(ann.wrapPublicKey), ['Ann']])
+    expectReplay(p)
   })
 })
 
