@@ -132,6 +132,8 @@ describe('an idle page', () => {
       await advance(1_000)
     }
     expect(settled).toBe(true)
+    // A notice of that vote may still be on its way to a member: real work, which on a busy machine is behind the simulated clock
+    for (let i = 0; i < 10; i++) { await new Promise(resolve => { setImmediate(resolve) }); await advance(1_000) }
     // The setup window did cost the closing vote (the meter sees it)
     expect(hostCalls.get('submitEntries') ?? 0).toBeGreaterThanOrEqual(1)
 
