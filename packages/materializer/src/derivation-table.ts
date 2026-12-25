@@ -1,4 +1,4 @@
-import { bytesToBase64, getOwn, utf8, perfCount } from '@chronolog/canonical'
+import { bytesToBase64, getOwn, principalOf, utf8, perfCount } from '@chronolog/canonical'
 import { claimsIn, sealedClaim, type SealedClaim } from '@chronolog/derivations'
 import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type LogEntry, type PendingStep, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue, type SignedClaim } from '@chronolog/protocol'
@@ -239,8 +239,8 @@ export interface DerivationTableOptions {
   readonly proofs?: (drvHash: string) => readonly WasiProcessProofOrBatch[]
   /** Live on-log `chronolog-wasi-sp1-vk/v1` claims indexed by `DerivationClaimIndex` (merged with `processProofs.vkAttestations`). */
   readonly vkAttestations?: () => readonly SignedClaim[]
-  /** Which jet images / SP1 VK attestations this replica trusts when it adopts `proofs`. */
-  readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkAttestations' | 'trustedVkSigners' | 'vkThreshold'>
+  /** Which jet images / SP1 VK attestations / compile proofs this replica trusts when it adopts `proofs`. */
+  readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkAttestations' | 'trustedVkSigners' | 'vkThreshold' | 'compileProofs' | 'trustedVkBindings'>
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
   readonly onProofRejected?: (drvHash: string, error: unknown) => void
   /**
@@ -438,6 +438,22 @@ function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
   map.delete(key)
   map.set(key, value)
   if (map.size > HOT_PAGES_ROOTS) map.delete(map.keys().next().value as K)
+}
+
+/** Whether `rootHash` and every node it links (bounded to `maxNodes`) are held in `cas`. */
+async function hasBlobTree(cas: ContentAddressedStore, rootHash: string, partition: CasPartition | 'any', maxNodes = 4096): Promise<boolean> {
+  const seen = new Set<string>()
+  const stack = [rootHash]
+  while (stack.length > 0) {
+    const hash = stack.pop()!
+    if (seen.has(hash)) continue
+    if (seen.size >= maxNodes) return false
+    seen.add(hash)
+    const node = await cas.get(hash, partition)
+    if (node === null) return false
+    for (const link of node.links) if (!seen.has(link)) stack.push(link)
+  }
+  return true
 }
 // A request context is bounded independently. Its recorded read-set adds exactly one
 // object, one depth level and twelve JSON bytes ({"context":...}).
@@ -882,7 +898,55 @@ export class DerivationTable implements DeriveHost {
     const partition = this.partition
     const readPart = this.#readPartition
     const proofs = this.#options.proofs!(keys.drvHash)
-    if (proofs.length > 0) await this.#fetchImage(d)
+    if (proofs.length === 0) return null
+    await this.#fetchImage(d)
+
+    // Prefetch all public blob DAGs and executable packages referenced by candidate proof(s)
+    // before adoption so cold replicas adopt proofs on the first try without CAS_MISSING_NODE.
+    const cas = this.#options.cas
+    const blobRoots = new Set<string>()
+    const execRoots = new Set<string>()
+    const addRef = (ref: unknown, target = blobRoots): void => {
+      if (typeof ref !== 'string') return
+      const h = CAS_REF.exec(ref)?.[1]
+      if (h !== undefined) target.add(h)
+    }
+    addRef(d.program, execRoots)
+    if (request.inputs !== null && typeof request.inputs === 'object' && !Array.isArray(request.inputs)) {
+      addRef((request.inputs as Record<string, JsonValue>).stdinRef)
+    }
+    for (const proof of proofs) {
+      if (isWasiProcessBatchProof(proof)) {
+        addRef(proof.receiptRef)
+        addRef(proof.batchJournalRef)
+        for (const e of proof.entries) {
+          addRef(e.journalRef)
+          addRef(e.outputRef)
+          addRef(e.readsRef)
+          for (const ex of e.executables) addRef(ex.package, execRoots)
+        }
+      } else {
+        addRef(proof.proof.receiptRef)
+        addRef(proof.proof.journalRef)
+        addRef(proof.outputRef)
+        addRef(proof.readsRef)
+        for (const ex of proof.executables) addRef(ex.package, execRoots)
+      }
+    }
+    for (const h of execRoots) blobRoots.add(h)
+    if (blobRoots.size > 0 && this.#options.prefetchRun !== undefined) {
+      const missing: string[] = []
+      for (const h of blobRoots) {
+        if (!(await hasBlobTree(cas, h, readPart))) missing.push(h)
+      }
+      if (missing.length > 0) await this.#options.prefetchRun(missing).catch(() => {})
+    }
+    // Warm executable roots (and first blob chunk) into CAS sync cache for `resolveExecutableIdentity`.
+    for (const h of execRoots) {
+      const node = await cas.get(h, readPart)
+      if (node !== null && node.links.length > 0) await cas.get(node.links[0]!, readPart)
+    }
+
     const policy = this.#options.policy
     const pp = this.#options.processProofs
     const dynamicVks = this.#options.vkAttestations?.() ?? []
@@ -897,23 +961,44 @@ export class DerivationTable implements DeriveHost {
         : {}),
     }
     for (const proof of proofs) {
+      let adopted: Awaited<ReturnType<typeof adoptWasiProcessProof>>
       try {
-        const adopted = isWasiProcessBatchProof(proof)
-          ? await adoptWasiProcessBatchProof(this.#options.cas, readPart, d, request.inputs, proof, { ...adoptOptions, verifiedBatches: this.#verifiedBatches })
-          : await adoptWasiProcessProof(this.#options.cas, readPart, d, request.inputs, proof, adoptOptions)
-        if (!(await this.#valid(d, request, adopted.observed as unknown as JsonValue, view, run))) throw new Error('WASI_PROCESS_READS_STALE')
-        const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
-        const reads = storedWasiProcV3Reads(adopted.reads as unknown as JsonValue, request.context)
-        const proofRef = isWasiProcessBatchProof(proof) ? proof.receiptRef : proof.proof.receiptRef
-        return {
-          profile: d.profile, request, keys, output: adopted.output,
-          outputRoot: `cas:sha256-${await store(adopted.output)}`,
-          readsRoot: `cas:sha256-${await store(reads, true)}`,
-          basis: 'proven', claimers: [], reads, proofRef,
-          ...(doesQueryLog(d) ? { view } : {}),
-        }
+        adopted = isWasiProcessBatchProof(proof)
+          ? await adoptWasiProcessBatchProof(cas, readPart, d, request.inputs, proof, { ...adoptOptions, verifiedBatches: this.#verifiedBatches })
+          : await adoptWasiProcessProof(cas, readPart, d, request.inputs, proof, adoptOptions)
       } catch (error) {
         this.#options.onProofRejected?.(keys.drvHash, error)
+        continue
+      }
+      // Validate observed reads against this request's context. Fetch missing drive Prolly nodes
+      // via `fetchClaimNodes` so a cold replica does not re-verify the proof or discard it on
+      // MissingDependencyError; if still missing, let the error propagate to the fold loop.
+      let valid: boolean
+      for (let fetched = 0; ; fetched++) {
+        try {
+          valid = await this.#valid(d, request, adopted.observed as unknown as JsonValue, view, run)
+          break
+        } catch (error) {
+          if (error instanceof MissingDependencyError && fetched < 64 && this.#options.fetchClaimNodes !== undefined) {
+            await this.#options.fetchClaimNodes([error.hash]).catch(() => {})
+            if ((await cas.get(error.hash, readPart)) !== null) continue
+          }
+          throw error
+        }
+      }
+      if (!valid) {
+        this.#options.onProofRejected?.(keys.drvHash, new Error('WASI_PROCESS_READS_STALE'))
+        continue
+      }
+      const store = (v: JsonValue, reads = false) => cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
+      const reads = storedWasiProcV3Reads(adopted.reads as unknown as JsonValue, request.context)
+      const proofRef = isWasiProcessBatchProof(proof) ? proof.receiptRef : proof.proof.receiptRef
+      return {
+        profile: d.profile, request, keys, output: adopted.output,
+        outputRoot: `cas:sha256-${await store(adopted.output)}`,
+        readsRoot: `cas:sha256-${await store(reads, true)}`,
+        basis: 'proven', claimers: [], reads, proofRef,
+        ...(doesQueryLog(d) ? { view } : {}),
       }
     }
     return null
@@ -1789,7 +1874,7 @@ function scheduled(run: DeriveScheduling | undefined, fallback?: ComputePriority
 export class DerivationClaimIndex {
   readonly #byDrv = new Map<string, DerivationClaim[]>()
   readonly #proofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessProofOrBatch }[]>()
-  readonly #vkAttestations: { readonly label: string; readonly claim: SignedClaim }[] = []
+  readonly #vkAttestations: { readonly label: string; readonly entryId: string; readonly signerHex: string; readonly claim: SignedClaim }[] = []
   readonly #seen = new Set<string>()
 
   /** `label`: who may read the entry's domain. */
@@ -1814,7 +1899,7 @@ export class DerivationClaimIndex {
         const key = `vk:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
         if (!this.#seen.has(key)) {
           this.#seen.add(key)
-          this.#vkAttestations.push({ label, claim: ctx.signedClaim as SignedClaim })
+          this.#vkAttestations.push({ label, entryId: c.entryId, signerHex: c.signerHex, claim: ctx.signedClaim as SignedClaim })
         }
         continue
       }
@@ -1888,8 +1973,15 @@ export class DerivationClaimIndex {
     return (label === undefined ? list : list.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
   }
 
-  /** Signed `chronolog-wasi-sp1-vk/v1` attestations indexed within `label` (or public). */
-  vkAttestations(label?: string): readonly SignedClaim[] {
-    return (label === undefined ? this.#vkAttestations : this.#vkAttestations.filter(v => v.label === label || v.label === 'public')).map(v => v.claim)
+  /** Signed `chronolog-wasi-sp1-vk/v1` attestations indexed within `label` (or public), optionally filtered by authority. */
+  vkAttestations(label?: string, filter?: (meta: { readonly signerHex: string; readonly factId: string }) => boolean): readonly SignedClaim[] {
+    return this.#vkAttestations
+      .filter(v => (label === undefined || v.label === label || v.label === 'public') &&
+        (filter === undefined || (
+          filter({ signerHex: v.signerHex, factId: v.entryId }) &&
+          typeof v.claim.signer === 'string' &&
+          (principalOf(v.claim.signer) === v.signerHex || filter({ signerHex: principalOf(v.claim.signer), factId: v.entryId }))
+        )))
+      .map(v => v.claim)
   }
 }

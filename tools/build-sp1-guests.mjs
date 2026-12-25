@@ -1,10 +1,12 @@
-// Reproducibly build the three SP1 Hypercube v6.10.0 RV64IM guests:
+// Reproducibly build the five SP1 Hypercube v6.10.0 RV64IM guests:
 //   - wasi-sp1-base       (Mode B base host ELF for 1 ms Wasm->RV64IM stamping)
 //   - wasi-sp1-ref        (universal SP1 reference guest: runs any Wasm module under 1 pinned VK)
-//   - wasi-sp1-aggregator (recursive N-to-1 batch proof aggregator under 1 pinned VK)
+//   - wasi-sp1-compiler   (proof-carrying Mode B compiler guest under 1 pinned VK)
+//   - wasi-sp1-quantum    (Merkle-paged Wasm continuation quantum guest under 1 pinned VK)
+//   - wasi-sp1-aggregator (recursive N-to-1 batch & multi-quantum chain guest under 1 pinned VK)
 //
 // Usage:
-//   node tools/build-sp1-guests.mjs [--guest base|ref|aggregator|all]
+//   node tools/build-sp1-guests.mjs [--guest base|ref|compiler|quantum|aggregator|all]
 import { Buffer } from 'node:buffer'
 import { spawnSync } from 'node:child_process'
 import console from 'node:console'
@@ -25,11 +27,12 @@ const GUESTS = [
   { id: 'base', dir: 'guest-base', bin: 'wasi-sp1-base' },
   { id: 'ref', dir: 'guest-ref', bin: 'wasi-sp1-ref' },
   { id: 'compiler', dir: 'guest-compiler', bin: 'wasi-sp1-compiler' },
+  { id: 'quantum', dir: 'guest-quantum', bin: 'wasi-sp1-quantum' },
   { id: 'aggregator', dir: 'aggregator', bin: 'wasi-sp1-aggregator' },
 ]
 
 const selected = only === 'all' ? GUESTS : GUESTS.filter(g => g.id === only)
-if (selected.length === 0) throw new Error(`Unknown --guest ${only}; expected base|ref|compiler|aggregator|all`)
+if (selected.length === 0) throw new Error(`Unknown --guest ${only}; expected base|ref|compiler|quantum|aggregator|all`)
 
 await mkdir(artifactsDir, { recursive: true })
 

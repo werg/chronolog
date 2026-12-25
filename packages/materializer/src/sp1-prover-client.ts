@@ -1,16 +1,18 @@
 /**
- * Live TypeScript HTTP client for a warm `wasi-sp1-prover serve [--gpu] [--aggregator <elf>]` worker.
+ * Live TypeScript HTTP client for a warm `wasi-sp1-prover serve [--gpu] [--aggregator <elf>] [--bearer-token <token>]` worker.
  *
  * Supports:
  * - `GET /health`
  * - `POST /vk` (stamp + cached SP1 VK derivation)
  * - `POST /prove` (single or recursive `--deferred` `chronolog_proc.zk_verify` proving)
  * - `POST /prove-batch` (recursive N-to-1 `wasi-sp1-aggregator` batch folding)
+ * - `POST /prove-chain` (recursive multi-quantum `wasi-sp1-aggregator` chain folding)
  */
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import type { ContentAddressedStore } from '@chronolog/records'
 import {
   parseWasiProcessBatchJournal,
+  parseWasiProcessChainJournal,
   parseWasiProcessJournal,
   putWasiProcessBatchProof,
   putWasiProcessProof,
@@ -72,6 +74,8 @@ export interface Sp1ProverClientOptions {
   readonly fetch?: typeof fetch
   /** Request timeout in milliseconds (default `600_000` for GPU/CPU proving). */
   readonly timeoutMs?: number
+  /** Optional bearer token sent as `Authorization: Bearer <token>` on `POST` requests. */
+  readonly bearerToken?: string
 }
 
 export interface Sp1ProverClient {
@@ -80,6 +84,7 @@ export interface Sp1ProverClient {
   vk(input: WasiProcessProofInput): Promise<Sp1ProverVkResponse>
   prove(input: WasiProcessProofInput, options?: { readonly deferred?: readonly Sp1DeferredProofInput[] }): Promise<Sp1ProverProveResponse>
   proveBatch(items: readonly Sp1BatchItemInput[]): Promise<Sp1ProverBatchResponse>
+  proveChain(items: readonly Sp1BatchItemInput[]): Promise<Sp1ProverBatchResponse>
   /**
    * Prove a `runWasiProcessForProof` run against the warm worker, check that the proved journal
    * matches `run.journal` byte-for-byte, and store a ready-to-adopt `WasiProcessProof` in `cas`.
@@ -132,6 +137,12 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
   const fetchFn = options.fetch ?? globalThis.fetch
   const timeoutMs = options.timeoutMs ?? 600_000
   if (typeof fetchFn !== 'function') throw new Error('SP1_PROVER_FETCH_UNAVAILABLE')
+  const postHeaders: Record<string, string> = {
+    'content-type': 'application/json',
+    ...(options.bearerToken !== undefined && options.bearerToken.length > 0
+      ? { Authorization: `Bearer ${options.bearerToken}` }
+      : {}),
+  }
 
   const health = (): Promise<Sp1ProverHealth> =>
     requestJson<Sp1ProverHealth>(fetchFn, `${cleanUrl}/health`, { method: 'GET' }, Math.min(timeoutMs, 15_000))
@@ -140,7 +151,7 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
     requestJson<Sp1ProverVkResponse>(
       fetchFn,
       `${cleanUrl}/vk`,
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) },
+      { method: 'POST', headers: postHeaders, body: JSON.stringify(input) },
       timeoutMs,
     )
 
@@ -160,7 +171,7 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
     }>(
       fetchFn,
       `${cleanUrl}/prove`,
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
+      { method: 'POST', headers: postHeaders, body: JSON.stringify(body) },
       timeoutMs,
     )
     parseWasiProcessJournal(raw.journal)
@@ -182,10 +193,30 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
     }>(
       fetchFn,
       `${cleanUrl}/prove-batch`,
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ items }) },
+      { method: 'POST', headers: postHeaders, body: JSON.stringify({ items }) },
       timeoutMs,
     )
     parseWasiProcessBatchJournal(new TextEncoder().encode(raw.journal))
+    return {
+      aggregatorVk: raw.aggregatorVk,
+      journal: raw.journal,
+      receipt: hexToBytes(raw.receiptHex),
+    }
+  }
+
+  const proveChain = async (items: readonly Sp1BatchItemInput[]): Promise<Sp1ProverBatchResponse> => {
+    if (items.length === 0 || items.length > 64) throw new Error('WASI_PROCESS_CHAIN_MISMATCH')
+    const raw = await requestJson<{
+      readonly aggregatorVk: string
+      readonly journal: string
+      readonly receiptHex: string
+    }>(
+      fetchFn,
+      `${cleanUrl}/prove-chain`,
+      { method: 'POST', headers: postHeaders, body: JSON.stringify({ items }) },
+      timeoutMs,
+    )
+    parseWasiProcessChainJournal(new TextEncoder().encode(raw.journal))
     return {
       aggregatorVk: raw.aggregatorVk,
       journal: raw.journal,
@@ -261,5 +292,5 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
     })
   }
 
-  return { baseUrl: cleanUrl, health, vk, prove, proveBatch, proveRun, proveRunsBatch }
+  return { baseUrl: cleanUrl, health, vk, prove, proveBatch, proveChain, proveRun, proveRunsBatch }
 }

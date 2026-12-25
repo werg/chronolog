@@ -5,13 +5,16 @@ on:
     paths:
       - 'proofs/**'
       - 'packages/materializer/assets/receipt-verifier*.wasm'
+      - 'packages/materializer/assets/sp1-receipt-verifier*.wasm'
       - 'packages/materializer/src/receipt-*'
+      - 'packages/materializer/src/sp1-*'
       - 'packages/materializer/src/wasi-process-*'
       - 'packages/materializer/src/wasm-sandbox.ts'
       - 'packages/materializer/src/wasm-instrumentation.ts'
       - 'packages/canonical/**'
       - 'test/receipt-verifier/**'
       - 'tools/*receipt-verifier*'
+      - 'tools/*sp1*'
       - 'tools/lib/receipt-verifier-inputs.ts'
       - 'tools/install-proof-toolchain.sh'
       - 'package.json'
@@ -54,13 +57,21 @@ jobs:
           cache-dependency-path: ${{ matrix.layout }}/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: tools/install-proof-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" all
-      - name: Rebuild the pinned receipt checker
+      - name: Rebuild the pinned receipt checkers (RISC Zero + SP1)
         run: |
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"
           node tools/build-receipt-verifier.mjs
-          git diff --exit-code -- packages/materializer/src/receipt-verifier-artifact.ts packages/materializer/assets
+          node tools/build-sp1-receipt-verifier.mjs
+          git diff --exit-code -- packages/materializer/src/receipt-verifier-artifact.ts packages/materializer/src/sp1-receipt-verifier-artifact.ts packages/materializer/src/sp1-receipt-verifier-wasm.ts packages/materializer/assets
           cargo test --locked --release --manifest-path proofs/wasi/Cargo.toml -p chronolog-wasi-verifier
           pnpm exec vitest run packages/verify/src/receipt-verifier-pins.test.ts
+      - name: Test and lint the deterministic Wasm->RV64IM compiler
+        run: |
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          rustup component add --toolchain 1.93.1 clippy
+          cargo test --locked --manifest-path proofs/wasi/compiler/Cargo.toml
+          cargo clippy --locked --manifest-path proofs/wasi/compiler/Cargo.toml --no-deps --all-targets -- -D warnings
+          cargo check --locked --manifest-path proofs/wasi/compiler/Cargo.toml --target wasm32-unknown-unknown
       - name: Check the committed process receipts in Node, Chromium and workerd
         run: |
           pnpm exec playwright install --with-deps chromium

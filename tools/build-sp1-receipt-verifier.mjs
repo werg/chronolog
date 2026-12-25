@@ -19,8 +19,12 @@ const run = (/** @type {string} */ command, /** @type {string[]} */ args, env = 
 
 run(
   process.env.CHRONOLOG_PROOF_CARGO ?? 'cargo',
-  ['build', '-j4', '--release', '--manifest-path', `${sp1Dir}/Cargo.toml`, '--lib', '--target', 'wasm32-unknown-unknown'],
-  { ...process.env, RUSTFLAGS: '-C link-arg=--max-memory=16777216' },
+  ['build', '-j4', '--locked', '--release', '--manifest-path', `${sp1Dir}/Cargo.toml`, '--lib', '--target', 'wasm32-unknown-unknown'],
+  {
+    ...process.env,
+    RUSTC_WRAPPER: `${root}proofs/wasi/scripts/rustc-reproducible.sh`,
+    RUSTFLAGS: '-C link-arg=--max-memory=16777216',
+  },
 )
 await mkdir(artifactsDir, { recursive: true })
 await copyFile(

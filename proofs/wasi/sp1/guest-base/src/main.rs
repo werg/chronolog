@@ -61,6 +61,13 @@ const FD_PUBLIC_VALUES: u64 = 13;
 const ZK_VERIFY_FUEL: u64 = 20_000_000;
 /// Matches `MAX_COMPRESS_BYTES` in `packages/materializer/src/wasi-proc-v3.ts`.
 const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
+/// Matches `MAX_RECEIPT_BYTES` in `proofs/wasi/sp1/verifier/src/lib.rs`.
+const MAX_SP1_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
+const RUN_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-run/v3\",";
+const BATCH_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-batch/v1\",";
+const QUANTUM_STEP_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-quantum-step/v1\",";
+const COMPILE_FORMAT_MARKER: &[u8] = b",\"format\":\"chronolog-wasi-sp1-compile/v1\",";
+const CHAIN_FORMAT_MARKER: &[u8] = b",\"format\":\"chronolog-wasi-process-chain/v1\",";
 
 /// Running KoalaBear Poseidon2 digest of all recursive `chronolog_proc.zk_verify` proofs verified
 /// during this SP1 execution (stays `[0; 8]` when no `zk_verify` call ran).
@@ -193,6 +200,62 @@ fn host_bytes_units(bytes: u64) -> u64 {
     HOST_CALL_FUEL + extra
 }
 
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn allowed_sp1_journal(journal: &[u8]) -> bool {
+    journal.starts_with(RUN_JOURNAL_PREFIX)
+        || journal.starts_with(BATCH_JOURNAL_PREFIX)
+        || journal.starts_with(QUANTUM_STEP_PREFIX)
+        || (journal.starts_with(b"{\"baseHost\":\"sha256:") && contains_subslice(journal, COMPILE_FORMAT_MARKER))
+        || (journal.starts_with(b"{\"endCheckpointRoot\":\"") && contains_subslice(journal, CHAIN_FORMAT_MARKER))
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for chunk in bytes.chunks(5552) {
+        for &b in chunk {
+            s1 += b as u32;
+            s2 += s1;
+        }
+        s1 %= MOD;
+        s2 %= MOD;
+    }
+    (s2 << 16) | s1
+}
+
+/// Strictly validate a `CGZ1 || u32_le(declared_len) || rfc1951_deflate || u32_le(adler32)`
+/// container in guest memory so corrupted, truncated, or bad-Adler receipts genuinely prove
+/// `zk_verify(...) == 0` without invoking `SYS_VERIFY_SP1_PROOF`, matching JS `wasi-proc-v3.ts`.
+fn validate_cgz1_container(receipt: &[u8]) -> bool {
+    if receipt.len() <= 12 || &receipt[..4] != b"CGZ1" {
+        return false;
+    }
+    let declared_len = u32::from_le_bytes(receipt[4..8].try_into().unwrap()) as usize;
+    if !(4..=MAX_SP1_RECEIPT_BYTES).contains(&declared_len) {
+        return false;
+    }
+    let expected_adler = u32::from_le_bytes(receipt[receipt.len() - 4..].try_into().unwrap());
+    let payload = &receipt[8..receipt.len() - 4];
+    let mut out = alloc_fresh_zeroed(declared_len);
+    let mut decomp = miniz_oxide::inflate::core::DecompressorOxide::new();
+    let (status, consumed, written) = miniz_oxide::inflate::core::decompress(
+        &mut decomp,
+        payload,
+        &mut out,
+        0,
+        miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    status == miniz_oxide::inflate::TINFLStatus::Done
+        && consumed == payload.len()
+        && written == declared_len
+        && out[..4] == [1, 0, 0, 0]
+        && adler32(&out) == expected_adler
+}
+
 /// SP1-native host extensions layered cleanly over `chronolog_wasi_proof_core`:
 /// - `chronolog_proc.zk_verify`: recursive SP1 `CGZ1` receipt verification via `VERIFY_SP1_PROOF`
 ///   (`0x1B`) + KoalaBear Poseidon2 `COMMIT_DEFERRED` (`0x1A`), with bit-exact `wasi-proc-v3.ts`
@@ -235,9 +298,11 @@ fn call_import_with_sp1_ext(
                     return Ok((-2i32) as u32);
                 }
                 let vk_bytes: [u8; 32] = inst.memory()[ip..ip + 32].try_into().unwrap();
-                let pv_bytes: [u8; 32] = Sha256::digest(&inst.memory()[jp..jp + jl]).into();
                 charge_host_units(sh, inst, host_bytes_units((rl + jl) as u64))?;
                 charge_host_units(sh, inst, ZK_VERIFY_FUEL)?;
+                if vk_bytes == [0u8; 32] {
+                    return Ok(0);
+                }
                 let mut vk_limbs = [0u32; 8];
                 for j in 0..8 {
                     let limb = u32::from_le_bytes(vk_bytes[j * 4..(j + 1) * 4].try_into().unwrap());
@@ -246,6 +311,15 @@ fn call_import_with_sp1_ext(
                     }
                     vk_limbs[j] = limb;
                 }
+                let pv_bytes: [u8; 32] = {
+                    let mem = inst.memory();
+                    let journal = &mem[jp..jp + jl];
+                    let receipt = &mem[rp..rp + rl];
+                    if !allowed_sp1_journal(journal) || !validate_cgz1_container(receipt) {
+                        return Ok(0);
+                    }
+                    Sha256::digest(journal).into()
+                };
                 let mut vk_u64 = [0u64; 4];
                 let mut pv_u64 = [0u64; 4];
                 for w in 0..4 {

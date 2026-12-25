@@ -1,0 +1,25 @@
+[package]
+name = "chronolog-wasi-sp1-guest-quantum"
+version = "0.1.0"
+edition = "2021"
+description = "SP1 Hypercube v6.10.0 RV64IM Merkle-paged resident Wasm continuation quantum guest"
+
+[workspace]
+
+[[bin]]
+name = "wasi-sp1-quantum"
+path = "src/main.rs"
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../../core" }
+chronolog-wasm-compiler = { path = "../../compiler" }
+sha2 = { version = "0.10.9", default-features = false }
+
+[patch.crates-io]
+sha2 = { path = "../sha2-sp1" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

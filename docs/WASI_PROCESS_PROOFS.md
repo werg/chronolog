@@ -474,3 +474,63 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   pinned toolchain.
 - **Disclosed output size.** Disclosed outputs and read sets are limited to one blob tree level
   (1 MiB).
+
+## SP1 Hypercube `v6.10.0` RV64IM Profile (`sp1-rv64-wasi/v1`)
+
+Alongside `risc0-wasi/v1`, Chronolog ships a pure hash-based STARK profile on SP1 Hypercube `v6.10.0`
+(RV64IM, KoalaBear Poseidon2, zero trusted setup) with an import-free, metered wasm32 verifier
+(`packages/materializer/assets/sp1-receipt-verifier-metered.wasm`, verified identically on Node,
+Chromium, and Cloudflare `workerd`).
+
+### Guests & Pinned Artifacts (`packages/materializer/src/sp1-guest-artifacts.ts`)
+
+1. **`wasi-sp1-base` (Mode B base host ELF)**: `proofs/wasi/compiler` compiles Wasm modules directly
+   to RV64IM machine code in a single deterministic pass and stamps them into `wasi-sp1-base` in ~1 ms
+   (no `wasm2c`, no LLVM). Supports multi-process pipelines (`call-fork`, `pipe`, `pipeline`),
+   `chronolog_proc.inflate_raw`, and recursive `chronolog_proc.zk_verify` with full `CGZ1` + Adler-32
+   validation so corrupted or truncated receipts genuinely prove `zk_verify == 0`.
+2. **`wasi-sp1-ref` (Universal reference guest)**: Runs any Wasm module under one pinned verifying
+   key (`WASI_SP1_REFERENCE_VK`) with zero `trustedJetImages` allowlist or VK attestation.
+3. **`wasi-sp1-compiler` (Proof-carrying Mode B compiler)**: Runs `compile_module` + `emit_rv64im` +
+   `stamp_sp1_elf` inside SP1 under one pinned `WASI_SP1_COMPILER_VK`, committing
+   `chronolog-wasi-sp1-compile/v1` (`baseHost`, `modules`, `maxMemoryBytes`, `stampedElfSha256`).
+   `verifyWasiProcessProof` accepts Mode B executions via `compileProofs` + `trustedVkBindings`
+   without trusting an external compiler toolchain.
+4. **`wasi-sp1-quantum` (Merkle-paged resident continuation guest)**: Executes bounded Wasm
+   continuation quanta (`chronolog-wasi-quantum-step/v1`) over sparse 4 KiB SHA-256 Merkle linear
+   memory (`merkle_ram_root`) and canonical VM checkpoints (`CQCK` v1) under one pinned
+   `WASI_SP1_QUANTUM_VK`.
+5. **`wasi-sp1-aggregator` (Recursive N-to-1 batch & chain guest)**: Folds up to 64 compressed SP1
+   receipts into one ~812 KiB `CGZ1` STARK receipt under `WASI_SP1_AGGREGATOR_VK` — either arbitrary
+   process batches (`chronolog-wasi-process-batch/v1`) or continuous multi-quantum chains
+   (`chronolog-wasi-process-chain/v1`, checking `ramRoot_i -> ramRoot_{i+1}`,
+   `checkpointRoot_i -> checkpointRoot_{i+1}`, and `stepIndex` continuity).
+
+### Measured NVIDIA GB10 GPU Performance (`wasi-sp1-prover --gpu`)
+
+| Workload | Guest | RV64IM Insns | SP1 Gas | GB10 GPU Prove | Receipt (`CGZ1`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `notes` | Mode B | 328,494 | 425,348 | 12.86 s (cold) / ~2.5 s (warm) | 799.6 KiB |
+| `pipeline` (2-proc) | Mode B | 398,329 | 488,410 | 3.72 s | 808.7 KiB |
+| `call-fork` | Mode B | 550,711 | 551,961 | 2.43 s | 802.1 KiB |
+| `notes-ref` | `wasi-sp1-ref` | 823,094 | 1,088,622 | 2.70 s | 809.1 KiB |
+| `batch-3` (3 runs -> 1) | `wasi-sp1-aggregator` | — | — | ~3.6 s | 811.9 KiB |
+| `qchain` (3 real quanta of `float.wasm`) | `wasi-sp1-quantum` + `aggregator` | 806k–870k / step | 0.97M–1.11M / step | 2.53–2.72 s / step + chain fold | 813.0 KiB |
+| `heavy-sum-sort` (32 KiB, 11.18M Wasm fuel) | Mode B (multi-shard) | 34,392,412 | 31,949,399 | 14.73 s (2.34M insns/s) | 806.8 KiB |
+| `compile-notes` (Mode B self-compile) | `wasi-sp1-compiler` | 29,686,336 | 44,362,477 | 18.55 s | 808.7 KiB |
+| `zk-verify-smoke` (recursive `zk_verify=1`) | Mode B + deferred | — | — | 18.46 s | 807.6 KiB |
+| `zk-verify-neg` (valid=1, corrupt=0, trunc=0) | Mode B + deferred | — | — | 42.33 s | 802.4 KiB |
+
+### Prover Worker, On-Log Plumbing & In-OS `zk`
+
+- **Warm worker (`wasi-sp1-prover serve`)**: Enforces 16 MiB body cap (`413`), 64 KiB header cap,
+  30 s read timeout (`408`), and optional constant-time Bearer token auth (`--bearer-token` /
+  `CHRONOLOG_SP1_PROVER_TOKEN`, returning `401` on unauthorized `POST`s while keeping `GET /health`
+  open). Exposes `/health`, `/vk`, `/prove`, `/prove-batch`, and `/prove-chain`, mirrored by
+  `createSp1ProverClient`.
+- **Cold-CAS & authority gating**: `DerivationTable` prefetches missing proof blob DAGs and drive
+  Prolly nodes before adoption; `LogSession` and `PastReads` filter `DerivationClaimIndex.vkAttestations`
+  through live `authorityView` + withdrawn-entry checks on both the entry author and inner signed claim.
+- **In-OS `zk verify`**: Verifies `chronolog-wasi-process-proof/v2` (`risc0-wasi/v1` + `sp1-rv64-wasi/v1`),
+  `chronolog-wasi-process-batch-proof/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
+  `chronolog-wasi-process-chain-proof/v1` (`--step-vk`, `--compiler-vk`, `--aggregator-vk`).

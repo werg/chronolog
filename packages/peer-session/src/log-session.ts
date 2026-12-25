@@ -1761,7 +1761,7 @@ export class LogSession {
           policy: derive?.policy ?? { mode: 'execute' },
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
           proofs: drvHash => claims.proofs(drvHash, label),
-          vkAttestations: () => claims.vkAttestations(label),
+          vkAttestations: () => claims.vkAttestations(label, c => this.#claimAllowed(c)),
           claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
           // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`)
           ...(derive?.deferUnclaimedMs === undefined || derive.policy.mode !== 'trust' ? {} : { defer: {

@@ -1,14 +1,15 @@
 //! Stamp Mode B RV64IM ELFs + witnesses (and universal `wasi-sp1-ref` witnesses) for GPU/CPU proving.
 //!
 //! Usage:
-//!   cargo run --release --example stamp_sp1 -- <base-elf> <ref-elf> <out-dir> [--case <name>]... [--ref-case <name>]... [--input <name> <input.json> <journal.json>]...
+//!   cargo run --release --example stamp_sp1 -- <base-elf> <ref-elf> <out-dir> [--case <name>]... [--ref-case <name>]... [--input <name> <input.json> <journal.json>]... [--heavy-sum-sort <bytes>]...
 
-use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash};
+use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, cas_ref};
 use chronolog_wasi_proof_core::host::{base64_decode, Executable, Limits, UserAnswer};
 use chronolog_wasi_proof_core::json::parse as parse_json;
 use chronolog_wasi_proof_core::statement::Invocation;
 use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
 use chronolog_wasm_compiler::abi::TargetArch;
+use chronolog_wasm_compiler::exec::quantum::{encode_quantum_witness, run_quantum_step};
 use chronolog_wasm_compiler::frontend::compile_module;
 use chronolog_wasm_compiler::rv64im::{emit_rv64im, Rv64Config};
 use chronolog_wasm_compiler::sp1_elf::{stamp_sp1_elf, MODE_B_HASH_MAGIC};
@@ -156,6 +157,55 @@ fn decode_invocation(v: &Value, base_dir: &Path) -> (Invocation, Vec<u8>) {
     (inv, module)
 }
 
+fn build_heavy_sum_sort_stdin(target_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(target_bytes);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    while out.len() + 16 <= target_bytes {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let line = format!("{:08x}-{:06x}\n", (state >> 32) as u32, (state & 0x00ff_ffff) as u32);
+        out.extend_from_slice(line.as_bytes());
+    }
+    if out.len() < target_bytes {
+        let rem = target_bytes - out.len();
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let hex = format!("{state:016x}");
+        if rem > 1 {
+            out.extend_from_slice(&hex.as_bytes()[..rem - 1]);
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+fn build_heavy_sum_sort_invocation(module: &[u8], stdin: Vec<u8>) -> Invocation {
+    let module_ref = cas_ref(&blob_dag_hash(module));
+    Invocation {
+        args: vec!["sum".to_string(), "--sort".to_string()],
+        env: vec![],
+        cwd: "/mnt".to_string(),
+        stdin,
+        time_ms: 1_765_584_000_000,
+        intent_id: "5f".repeat(32),
+        max_fuel: 200_000_000,
+        max_memory_bytes: 16 * 1024 * 1024,
+        salt: [0u8; 32],
+        package_inodes: false,
+        queries_log: false,
+        executables: vec![Executable {
+            package: module_ref,
+            bin: "sum".to_string(),
+            module: module.to_vec(),
+            env: vec![],
+            limits: Limits::default(),
+        }],
+        ..Default::default()
+    }
+}
+
 fn stamp_mode_b(base_elf: &[u8], mut inv: Invocation, module: &[u8]) -> (Vec<u8>, Vec<u8>, f64) {
     let t0 = Instant::now();
     let cfg = Rv64Config { unaligned_memory: false };
@@ -243,6 +293,90 @@ fn main() {
                 std::fs::copy(&journal_path, out_dir.join(format!("{name}.journal"))).unwrap();
                 println!("[mode-b-input] {name}: elf={} B, witness={} B, stamp={ms:.2} ms", elf.len(), witness.len());
                 i += 4;
+            }
+            "--heavy-sum-sort" => {
+                let target_bytes: usize = args[i + 1].parse().expect("--heavy-sum-sort <bytes>");
+                let module = std::fs::read(fixtures_dir.join("sum.wasm")).expect("read sum.wasm");
+                let stdin = build_heavy_sum_sort_stdin(target_bytes);
+                let inv_exec = build_heavy_sum_sort_invocation(&module, stdin.clone());
+                let finished = chronolog_wasm_compiler::exec::run(inv_exec, &module)
+                    .expect("compute expected heavy-sum-sort journal");
+                let inv_stamp = build_heavy_sum_sort_invocation(&module, stdin);
+                let (elf, witness, ms) = stamp_mode_b(&base_elf, inv_stamp, &module);
+                std::fs::write(out_dir.join("heavy-sum-sort.elf"), &elf).unwrap();
+                std::fs::write(out_dir.join("heavy-sum-sort.witness"), &witness).unwrap();
+                std::fs::write(out_dir.join("heavy-sum-sort.journal"), &finished.journal).unwrap();
+                println!(
+                    "[mode-b-heavy] heavy-sum-sort ({target_bytes} B): elf={} B, witness={} B, stamp={ms:.2} ms, journal={}",
+                    elf.len(),
+                    witness.len(),
+                    String::from_utf8_lossy(&finished.journal)
+                );
+                i += 2;
+            }
+            "--compile-case" => {
+                let name = &args[i + 1];
+                let entry = cases.iter().find(|c| c["name"].as_str() == Some(name.as_str())).unwrap_or_else(|| panic!("no case {name}"));
+                let (inv, module) = decode_invocation(&entry["input"], &fixtures_dir);
+                let mut witness = Vec::new();
+                witness.extend_from_slice(b"CHCO");
+                witness.extend_from_slice(&(base_elf.len() as u32).to_le_bytes());
+                witness.extend_from_slice(&base_elf);
+                witness.extend_from_slice(&inv.max_memory_bytes.to_le_bytes());
+                witness.extend_from_slice(&1u32.to_le_bytes());
+                witness.push(0u8); // is_child = false
+                witness.extend_from_slice(&inv.program_memory().to_le_bytes());
+                witness.extend_from_slice(&(module.len() as u32).to_le_bytes());
+                witness.extend_from_slice(&module);
+                std::fs::write(out_dir.join(format!("compile-{name}.witness")), &witness).unwrap();
+                println!("[sp1-compiler] compile-{name}: witness={} B", witness.len());
+                i += 2;
+            }
+            "--quantum-chain" => {
+                let name = &args[i + 1];
+                let wasm_rel = &args[i + 2];
+                let max_step_fuel: u64 = args[i + 3].parse().expect("max_step_fuel");
+                let max_steps: u64 = args[i + 4].parse().expect("max_steps");
+                let module = std::fs::read(fixtures_dir.join(wasm_rel)).unwrap_or_else(|e| panic!("read {wasm_rel}: {e}"));
+                let max_memory_bytes: u64 = 16 * 1024 * 1024;
+                let mut prev_ram: Vec<u8> = Vec::new();
+                let mut prev_ckpt: Option<Vec<u8>> = None;
+                for step_index in 0..max_steps {
+                    let witness = encode_quantum_witness(
+                        max_memory_bytes,
+                        step_index,
+                        max_step_fuel,
+                        &module,
+                        &prev_ram,
+                        prev_ckpt.as_deref(),
+                        &[],
+                    );
+                    let res = run_quantum_step(
+                        &module,
+                        max_memory_bytes,
+                        step_index,
+                        max_step_fuel,
+                        &prev_ram,
+                        prev_ckpt.as_deref(),
+                        &[],
+                    )
+                    .expect("run_quantum_step");
+                    std::fs::write(out_dir.join(format!("{name}-step-{step_index}.witness")), &witness).unwrap();
+                    std::fs::write(out_dir.join(format!("{name}-step-{step_index}.journal")), &res.journal).unwrap();
+                    println!(
+                        "[sp1-quantum] {name}-step-{step_index}: witness={} B, halted={}, fuel={}, journal={}",
+                        witness.len(),
+                        res.halted,
+                        res.fuel_used,
+                        String::from_utf8_lossy(&res.journal)
+                    );
+                    prev_ram = res.next_ram;
+                    prev_ckpt = Some(res.next_checkpoint);
+                    if res.halted {
+                        break;
+                    }
+                }
+                i += 5;
             }
             other => panic!("unknown arg {other}"),
         }

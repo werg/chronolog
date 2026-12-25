@@ -4,7 +4,7 @@ import type { LogSessionOptions, VerificationPolicy, VerifySetting } from './log
 type Options = NonNullable<LogSessionOptions['modules']>['derive']
 type ProcessProofs = NonNullable<NonNullable<Options>['processProofs']>
 export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane'])
-export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages', 'vkAttestations', 'trustedVkSigners', 'vkThreshold'])
+export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages', 'vkAttestations', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings'])
 
 /** Refuses a key it does not know (`OPTION_UNKNOWN:<key>`), at each level. */
 export function assertDeriveOptions(options: Options, where: string): void {
@@ -25,7 +25,7 @@ function signersById(signers: Iterable<string>): ReadonlySet<string> {
  */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
-  const { policy, processProofs, verify, deferUnclaimedMs } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkAttestations = processProofs?.vkAttestations
+  const { policy, processProofs, verify, deferUnclaimedMs } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkAttestations = processProofs?.vkAttestations, compileProofs = processProofs?.compileProofs, trustedVkBindings = processProofs?.trustedVkBindings
   if (deferUnclaimedMs !== undefined && !(typeof deferUnclaimedMs === 'number' && deferUnclaimedMs >= 0)) throw new Error('DERIVE_DEFER_INVALID')
   return {
     ...options,
@@ -37,6 +37,8 @@ export function captureLogDeriveOptions(options: Options): Options {
         ...(images === undefined ? {} : { trustedJetImages: new Set(images) }),
         ...(vkSigners === undefined ? {} : { trustedVkSigners: vkSigners === '*' ? '*' : signersById(vkSigners) }),
         ...(vkAttestations === undefined ? {} : { vkAttestations: vkAttestations.map(c => structuredClone(c)) }),
+        ...(compileProofs === undefined ? {} : { compileProofs: compileProofs.map(c => structuredClone(c)) }),
+        ...(trustedVkBindings === undefined ? {} : { trustedVkBindings: new Map(trustedVkBindings) }),
       },
     }),
   }

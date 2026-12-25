@@ -33,7 +33,7 @@ import { getCommittedVfsChildren, INVALID_READ, wasiDriveRoot, type VfsEntry } f
 import { WASI_PACKAGE_NAME_RE } from './wasi-ext.js'
 import { hasWasmExceptions, lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
-import { FuelMeter, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import { FuelExhaustedError, FuelMeter, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import { WASM_RULES_VERSION } from './wasm-rules.js'
 import { getProllyEntrySync } from '@chronolog/prolly'
 
@@ -643,6 +643,8 @@ export interface WasiProcessSp1Build {
   readonly baseHost: string
   /** 64-hex KoalaBear verifying key hash (`bincode::serialize(&vk.hash_koalabear())`). */
   readonly vkHash: string
+  /** Optional 64-hex SHA-256 of the stamped Mode B RV64IM ELF (binds a `WasiSp1CompileProof` to `vkHash`). */
+  readonly stampedElfSha256?: string
 }
 
 export const WASI_SP1_VK_ATTESTATION_FORMAT = 'chronolog-wasi-sp1-vk/v1' as const
@@ -666,6 +668,7 @@ function isValidSp1Build(sp1: unknown): sp1 is WasiProcessSp1Build {
     typeof sp1.baseHost === 'string' && sp1.baseHost.startsWith('sha256:') &&
     Number.isSafeInteger(sp1.maxMemoryBytes) && (sp1.maxMemoryBytes as number) > 0 &&
     typeof sp1.vkHash === 'string' && HEX64.test(sp1.vkHash) &&
+    (sp1.stampedElfSha256 === undefined || (typeof sp1.stampedElfSha256 === 'string' && HEX64.test(sp1.stampedElfSha256))) &&
     Array.isArray(sp1.modules) && sp1.modules.length > 0 &&
     sp1.modules.every(m => typeof m === 'string' && CAS_REF_RE.test(m))
 }
@@ -676,6 +679,7 @@ function sp1BuildsEqual(a: WasiProcessSp1Build, b: WasiProcessSp1Build): boolean
     a.baseHost === b.baseHost &&
     a.maxMemoryBytes === b.maxMemoryBytes &&
     a.vkHash === b.vkHash &&
+    a.stampedElfSha256 === b.stampedElfSha256 &&
     a.modules.length === b.modules.length &&
     a.modules.every((m, i) => m === b.modules[i])
 }
@@ -874,13 +878,18 @@ export interface VerifyWasiProcessProofOptions extends Omit<VerifyWasiProcessRec
   readonly trustedVkSigners?: ReadonlySet<string> | '*'
   /** Distinct trusted VK signers required per Mode B build (default `1`). */
   readonly vkThreshold?: number
+  /** Proof-carrying Mode B compilation certificates (`wasi-sp1-compiler`), used with `trustedVkBindings`. */
+  readonly compileProofs?: readonly WasiSp1CompileProof[]
+  /** Trusted `stampedElfSha256 -> vkHash` bindings (e.g., from local `wasi-sp1-prover vk` or verified VK setup). */
+  readonly trustedVkBindings?: ReadonlyMap<string, string>
   readonly expect?: WasiProcessExpectation
   /** The salt of the expected invocation, to check disclosed reads (zero when public). */
   readonly salt?: Uint8Array
 }
 const VERIFY_WASI_PROCESS_RECEIPT_OPTIONS = optionKeys<VerifyWasiProcessReceiptOptions>()(['fuel', 'profile'])
 const VERIFY_WASI_PROCESS_PROOF_OPTIONS = optionKeys<VerifyWasiProcessProofOptions>()([
-  'fuel', 'trustedJetImages', 'vkAttestations', 'trustedVkSigners', 'vkThreshold', 'expect', 'salt',
+  'fuel', 'trustedJetImages', 'vkAttestations', 'trustedVkSigners', 'vkThreshold',
+  'compileProofs', 'trustedVkBindings', 'expect', 'salt',
 ])
 const WASI_PROCESS_EXPECTATION = optionKeys<WasiProcessExpectation>()(['module', 'invocation', 'output'])
 
@@ -933,10 +942,18 @@ export async function verifyWasiProcessProof(
     image = hexToBytes(WASI_SP1_REFERENCE_VK)
   } else if (proof.proof.engine === 'aot') {
     const sp1 = proof.proof.sp1
-    if (sp1 === undefined || !isTrustedSp1Build(sp1, options) || sp1.vkHash !== proof.proof.image) {
+    if (sp1 === undefined || sp1.vkHash !== proof.proof.image) {
       throw new Error('WASI_PROCESS_JET_UNTRUSTED')
     }
-    if (!isValidSp1Build(sp1) || !sp1.modules.includes(statement.module) || sp1.maxMemoryBytes !== statement.maxMemoryBytes) {
+    const trusted = isTrustedSp1Build(sp1, options)
+    if (!trusted) {
+      if (!isValidSp1Build(sp1) || !sp1.modules.includes(statement.module) || sp1.maxMemoryBytes !== statement.maxMemoryBytes) {
+        throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+      }
+      if (!(await verifySp1BuildViaCompileProof(cas, sp1, options, fuel))) {
+        throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+      }
+    } else if (!isValidSp1Build(sp1) || !sp1.modules.includes(statement.module) || sp1.maxMemoryBytes !== statement.maxMemoryBytes) {
       throw new Error('WASI_PROCESS_JET_MISMATCH')
     }
     image = hexToBytes(sp1.vkHash)
@@ -971,6 +988,7 @@ export async function verifyWasiProcessProof(
   // Bindings first (cheap); the metered receipt check last.
   const {
     trustedJetImages: _jets, vkAttestations: _vks, trustedVkSigners: _vkSigners, vkThreshold: _vkThreshold,
+    compileProofs: _compileProofs, trustedVkBindings: _trustedVkBindings,
     expect: _expect, salt: _salt, ...verifier
   } = options
   await verifyWasiProcessReceipt({ receipt, journal: journalBytes, ...(image === undefined ? {} : { image }) }, { ...verifier, profile, fuel })
@@ -1204,6 +1222,10 @@ export interface WasiProcessProofOptions {
   readonly trustedVkSigners?: ReadonlySet<string> | '*'
   /** Distinct trusted VK signers required per Mode B build (default `1`). */
   readonly vkThreshold?: number
+  /** Proof-carrying Mode B compilation certificates (`wasi-sp1-compiler`), used with `trustedVkBindings`. */
+  readonly compileProofs?: readonly WasiSp1CompileProof[]
+  /** Trusted `stampedElfSha256 -> vkHash` bindings (e.g., from local `wasi-sp1-prover vk` or verified VK setup). */
+  readonly trustedVkBindings?: ReadonlyMap<string, string>
   readonly fuel?: FuelMeter
   /** Optional per-table cache of already-verified recursive batch STARK receipts (`receiptRef:batchJournalRef:aggregatorVk -> statement`). */
   readonly verifiedBatches?: Map<string, WasiProcessBatchStatement>
@@ -1294,10 +1316,18 @@ export async function adoptWasiProcessBatchProof(
     }
   } else if (matchedEntry.engine === 'aot') {
     const sp1 = matchedEntry.sp1
-    if (sp1 === undefined || !isTrustedSp1Build(sp1, options) || sp1.vkHash !== matchedEntry.image) {
+    if (sp1 === undefined || sp1.vkHash !== matchedEntry.image) {
       throw new Error('WASI_PROCESS_JET_UNTRUSTED')
     }
-    if (!isValidSp1Build(sp1) || !sp1.modules.includes(matchedStatement.module) || sp1.maxMemoryBytes !== matchedStatement.maxMemoryBytes) {
+    const trusted = isTrustedSp1Build(sp1, options)
+    if (!trusted) {
+      if (!isValidSp1Build(sp1) || !sp1.modules.includes(matchedStatement.module) || sp1.maxMemoryBytes !== matchedStatement.maxMemoryBytes) {
+        throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+      }
+      if (!(await verifySp1BuildViaCompileProof(cas, sp1, options, fuel))) {
+        throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+      }
+    } else if (!isValidSp1Build(sp1) || !sp1.modules.includes(matchedStatement.module) || sp1.maxMemoryBytes !== matchedStatement.maxMemoryBytes) {
       throw new Error('WASI_PROCESS_JET_MISMATCH')
     }
   } else {
@@ -1466,6 +1496,61 @@ export async function putWasiSp1CompileProof(
   }
 }
 
+/** Self-contained bundle of a proof-carrying compilation certificate for in-OS `zk verify`. */
+export async function wasiSp1CompileProofBundle(
+  cas: ContentAddressedStore,
+  certificate: WasiSp1CompileProof,
+): Promise<{ readonly certificate: WasiSp1CompileProof; readonly blobs: Readonly<Record<string, string>> }> {
+  const blobs: Record<string, string> = {}
+  for (const ref of new Set([certificate.receiptRef, certificate.journalRef])) {
+    blobs[ref] = bytesToBase64(await readProofBlob(cas, ref, 8 * 1024 * 1024 + 65536, new FuelMeter(1_000_000_000)))
+  }
+  return { certificate, blobs }
+}
+
+async function verifySp1BuildViaCompileProof(
+  cas: ContentAddressedStore,
+  sp1: WasiProcessSp1Build,
+  options: {
+    readonly compileProofs?: readonly WasiSp1CompileProof[]
+    readonly trustedVkBindings?: ReadonlyMap<string, string>
+  },
+  fuel: FuelMeter,
+): Promise<boolean> {
+  if (sp1.stampedElfSha256 === undefined || sp1.baseHost !== WASI_SP1_BASE_HOST_REF) return false
+  if (options.compileProofs === undefined || options.compileProofs.length === 0) return false
+  if (options.trustedVkBindings?.get(sp1.stampedElfSha256) !== sp1.vkHash) return false
+  for (const cp of options.compileProofs) {
+    if (cp.format !== WASI_SP1_COMPILE_PROOF_FORMAT || cp.profile !== 'sp1-rv64-wasi/v1' ||
+      cp.verifierRef !== SP1_RECEIPT_VERIFIER_CAS_REF || cp.compilerVk !== WASI_SP1_COMPILER_VK) {
+      continue
+    }
+    let stmt: WasiSp1CompileStatement
+    try {
+      const jBytes = await readProofBlob(cas, cp.journalRef, 32768, fuel)
+      stmt = parseWasiSp1CompileJournal(jBytes)
+    } catch (error) {
+      if (error instanceof FuelExhaustedError) throw error
+      continue
+    }
+    if (stmt.stampedElfSha256 !== sp1.stampedElfSha256 ||
+      stmt.baseHost !== sp1.baseHost ||
+      stmt.compiler !== sp1.compiler ||
+      stmt.maxMemoryBytes !== sp1.maxMemoryBytes ||
+      stmt.modules.length !== sp1.modules.length ||
+      !stmt.modules.every((m, i) => m === sp1.modules[i])) {
+      continue
+    }
+    try {
+      await verifyWasiSp1CompileProof(cas, cp, { fuel, expectedBaseHost: WASI_SP1_BASE_HOST_REF })
+      return true
+    } catch (error) {
+      if (error instanceof FuelExhaustedError) throw error
+    }
+  }
+  return false
+}
+
 /**
  * Verify a proof-carrying Mode B compilation certificate (`wasi-sp1-compiler`), proving without
  * trusting any external compiler that compiling `(modules, maxMemoryBytes)` onto `baseHost` yields
@@ -1601,6 +1686,18 @@ export async function putWasiProcessChainProof(
     receiptRef: await blob(input.receipt),
     chainJournalRef: await blob(utf8(input.chainJournal)),
   }
+}
+
+/** Self-contained bundle of a recursive multi-quantum chain proof for in-OS `zk verify`. */
+export async function wasiProcessChainProofBundle(
+  cas: ContentAddressedStore,
+  certificate: WasiProcessChainProof,
+): Promise<{ readonly certificate: WasiProcessChainProof; readonly blobs: Readonly<Record<string, string>> }> {
+  const blobs: Record<string, string> = {}
+  for (const ref of new Set([certificate.receiptRef, certificate.chainJournalRef])) {
+    blobs[ref] = bytesToBase64(await readProofBlob(cas, ref, 8 * 1024 * 1024 + 65536, new FuelMeter(1_000_000_000)))
+  }
+  return { certificate, blobs }
 }
 
 /**

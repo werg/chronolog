@@ -3,20 +3,38 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import {
-  DerivationClaimIndex, DerivationTable, putWasiProcessBatchProof, putWasiProcessProof,
+  DerivationClaimIndex, DerivationTable, QuickJsSandbox, putWasiProcessBatchProof, putWasiProcessProof,
   runWasiProcessForProof, signWasiSp1VkAttestation, wasiProcessBatchProofClaimNote,
   wasiProcessProofClaimNote, wasiSp1VkClaimNote, WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_HOST_REF,
   type WasiProcessSp1Build,
 } from '@chronolog/materializer'
 import { DeriveKeyMemo } from '../../materializer/src/derive-bridge.js'
 import { scenarioStore, type Case } from '../../materializer/src/wasi-process-proof-fixture.js'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag } from '@chronolog/records'
 import { entryBy } from '../../kernel/src/entry.fixture.js'
+import { written } from './entries.fixture.js'
 import { createLogIdentity } from './log-session-identity.js'
+import { createLog, LogService, LogSession } from './log-session.js'
 
 const FIXTURES = new URL('../../../proofs/wasi/fixtures/', import.meta.url)
 const CASES = JSON.parse(readFileSync(new URL('cases.json', FIXTURES), 'utf8')) as Case[]
 const COMPILER_ID = 'chronolog-wasm-compiler/0.1.0+rv64im-sp1-v6.10.0'
+
+const NOTES_REDUCER = `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const out = derive({
+      fn: ctx.config.derive.descriptors[0],
+      inputs: tx.payload.inputs,
+      context: tx.payload.context,
+    });
+    if (out.rejected) return { ok: false, code: out.rejected };
+    return { ok: true, state: { count: (state?.count ?? 0) + 1, out } };
+  },
+  query(state) { return state; },
+};
+`
 
 function readSp1Fixture(name: string) {
   const dir = new URL(`proofs-sp1/${name}/`, FIXTURES)
@@ -88,6 +106,9 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
     index.ingest(batchEntry, 'public')
 
     expect(index.vkAttestations('public')).toHaveLength(3)
+    expect(index.vkAttestations('public', ({ signerHex, factId }) => signerHex === authority.id && factId === vkEntry.id)).toHaveLength(3)
+    expect(index.vkAttestations('public', ({ signerHex }) => signerHex !== authority.id)).toHaveLength(0)
+    expect(index.vkAttestations('public', ({ factId }) => factId !== vkEntry.id)).toHaveLength(0)
     expect(index.proofs(items[0]!.drvHash, 'public')).toHaveLength(2) // batch + single
     expect(index.proofs(items[1]!.drvHash, 'public')).toHaveLength(1) // batch
     expect(index.proofs(items[2]!.drvHash, 'public')).toHaveLength(1) // batch
@@ -109,6 +130,180 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       const ans = table.known(item.req)
       expect(ans?.basis).toBe('proven')
       expect(ans?.output).toEqual(item.run.output)
+    }
+  }, 120_000)
+
+  it('cold LogSession adopts SP1 Mode B proof over LogService with empty CAS and rejects untrusted VK signers', async () => {
+    const sandbox = new QuickJsSandbox()
+    try {
+      const notesCase = CASES.find(x => x.name === 'notes')!
+      const writerStore = new MemoryBytesStore()
+      const writerCas = new ContentAddressedStore({ store: writerStore })
+      const st = await scenarioStore(notesCase.scenario, writerCas)
+      const run = await runWasiProcessForProof({
+        cas: writerCas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic,
+      })
+      const fx = readSp1Fixture('notes')
+      const sp1: WasiProcessSp1Build = {
+        format: 'chronolog-wasi-sp1-build/v1',
+        modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.statement.maxMemoryBytes,
+        compiler: COMPILER_ID,
+        baseHost: WASI_SP1_BASE_HOST_REF,
+        vkHash: fx.vkHex,
+      }
+      const req = { fn: st.fn, inputs: st.inputs, context: st.context }
+      const drvHash = new DeriveKeyMemo().keys(req, {
+        profile: st.descriptor.profile, maxFuel: st.descriptor.maxFuel, maxMemoryBytes: st.descriptor.maxMemoryBytes,
+      }).drvHash
+      const proof = await putWasiProcessProof(writerCas, {
+        profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, sp1,
+        receipt: fx.receipt, journal: fx.journal,
+        executables: run.invocation.executables, output: run.output, reads: run.observed,
+      })
+      const reducerPkg = await putPackageDag(writerCas, {
+        name: 'test/notes-sp1-reducer', version: '1.0.0', runtime: 'esm-quickjs',
+        files: { 'index.mjs': NOTES_REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'],
+      }, 'public')
+
+      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+      const owner = createLogIdentity()
+      const ownerKey = await importSigningPrivateKey(owner.signingSeed)
+      const vkClaim = await signWasiSp1VkAttestation(sp1, owner.publicKeyHex, ownerKey)
+
+      const genesis = await createLog(host, {
+        creator: owner, creatorAccountId: 'owner',
+        domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }],
+      })
+      const writer = new LogSession({
+        logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+        modules: { cas: writerCas, sandbox },
+      })
+      await writer.bootFromHost()
+      expect((await writer.bindTopic({
+        domain: 'os', topic: 'process', module: reducerPkg.ref, imports: {},
+        config: { derive: { descriptors: [st.fn] } },
+      })).ok).toBe(true)
+
+      // Publish descriptor (+ wasm), reducer, drive tree, and all SP1 proof blob DAGs to LogService.
+      const driveRoot = (st.context.drive as { readonly treeRoot: string }).treeRoot
+      await writer.publishContent([
+        parseCasRef(st.fn),
+        parseCasRef(reducerPkg.ref),
+        parseCasRef(driveRoot),
+        parseCasRef(proof.proof.receiptRef),
+        parseCasRef(proof.proof.journalRef),
+        parseCasRef(proof.outputRef!),
+        parseCasRef(proof.readsRef!),
+      ])
+
+      // Author the command WITHOUT ordinary execution claims (`attest: false`) so cold readers MUST prove it.
+      const authored = await writer.authorCommand({
+        domain: 'os', topic: 'process', command: 'run',
+        input: { inputs: st.inputs, context: st.context },
+        attest: false,
+      })
+      expect(authored.provisionalOutcome?.status).toBe('accepted')
+      await writer.syncWithHost()
+      const expected = await writer.query('os', 'process', null)
+      expect(expected).toEqual({ count: 1, out: run.output })
+
+      // Publish on-log SP1 VK attestation + SP1 Mode B proof claim notes signed by owner.
+      const proofEntry = written(owner, {
+        logId: genesis.logId, domain: 'os', at: writer.nextAuthorTime('os'),
+        commands: [],
+        notes: [
+          wasiSp1VkClaimNote(vkClaim),
+          wasiProcessProofClaimNote(drvHash, proof),
+        ],
+      })
+      expect(await host.submitEntries(genesis.logId, { domain: 'os', items: [proofEntry] })).toMatchObject([{ ok: true }])
+
+      // Cold reader with a completely separate, EMPTY MemoryBytesStore + ContentAddressedStore
+      // and ZERO manual `trustedJetImages`.
+      const coldStore = new MemoryBytesStore()
+      const coldCas = new ContentAddressedStore({ store: coldStore })
+      const reader = new LogSession({
+        logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+        modules: {
+          cas: coldCas,
+          sandbox,
+          derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } },
+        },
+      })
+      await reader.bootFromHost()
+      expect(reader.interruptedFolds.size).toBe(0)
+      expect(await reader.query('os', 'process', null)).toEqual(expected)
+      expect(reader.attestation({ domain: 'os' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
+      expect(reader.costs().instantiations).toBe(0)
+
+      // Untrusted signer's VK attestation MUST be rejected by a cold reader — both under an explicit
+      // trustedSigners allowlist AND under `trustedSigners: '*'` (live LogSession authority gating).
+      const untrusted = createLogIdentity()
+      const untrustedKey = await importSigningPrivateKey(untrusted.signingSeed)
+      const untrustedVkClaim = await signWasiSp1VkAttestation(sp1, untrusted.publicKeyHex, untrustedKey)
+
+      const untrustedGenesis = await createLog(host, {
+        creator: owner, creatorAccountId: 'owner',
+        domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }],
+      })
+      const untrustedWriter = new LogSession({
+        logId: untrustedGenesis.logId, identity: owner, host, domains: untrustedGenesis.domains,
+        modules: { cas: writerCas, sandbox },
+      })
+      await untrustedWriter.bootFromHost()
+      expect((await untrustedWriter.bindTopic({
+        domain: 'os', topic: 'process', module: reducerPkg.ref, imports: {},
+        config: { derive: { descriptors: [st.fn] } },
+      })).ok).toBe(true)
+      await untrustedWriter.publishContent([
+        parseCasRef(st.fn),
+        parseCasRef(reducerPkg.ref),
+        parseCasRef(driveRoot),
+        parseCasRef(proof.proof.receiptRef),
+        parseCasRef(proof.proof.journalRef),
+        parseCasRef(proof.outputRef!),
+        parseCasRef(proof.readsRef!),
+      ])
+      await untrustedWriter.authorCommand({
+        domain: 'os', topic: 'process', command: 'run',
+        input: { inputs: st.inputs, context: st.context },
+        attest: false,
+      })
+      await untrustedWriter.syncWithHost()
+      // Even when wrapped in an owner-authored entry, the inner VK claim signed by `untrusted` must be rejected.
+      const untrustedProofEntry = written(owner, {
+        logId: untrustedGenesis.logId, domain: 'os', at: untrustedWriter.nextAuthorTime('os'),
+        commands: [],
+        notes: [
+          wasiSp1VkClaimNote(untrustedVkClaim),
+          wasiProcessProofClaimNote(drvHash, proof),
+        ],
+      })
+      expect(await host.submitEntries(untrustedGenesis.logId, { domain: 'os', items: [untrustedProofEntry] })).toMatchObject([{ ok: true }])
+
+      for (const trustedSigners of [new Set([owner.id]), '*' as const]) {
+        const coldRejectReader = new LogSession({
+          logId: untrustedGenesis.logId, identity: createLogIdentity(), host, domains: untrustedGenesis.domains,
+          modules: {
+            cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
+            sandbox,
+            derive: { policy: { mode: 'claims-only', trustedSigners, threshold: 1 } },
+          },
+        })
+        await coldRejectReader.bootFromHost()
+        expect(coldRejectReader.interruptedFolds.size).toBe(1)
+        expect(coldRejectReader.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+        expect(await coldRejectReader.query('os', 'process', null)).toBeNull()
+        expect(coldRejectReader.attestation({ domain: 'os' }).proven).toBe(0)
+        await coldRejectReader.close()
+      }
+
+      await untrustedWriter.close()
+      await reader.close()
+      await writer.close()
+    } finally {
+      sandbox.dispose()
     }
   }, 120_000)
 })

@@ -1,15 +1,17 @@
 //! `zk`: the Chronolog OS process-proof command (wasm32-wasip1).
 //!
 //! ```text
-//! zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--salt <hex>] [--print] [--portable]
+//! zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--compiler-vk <hex>] [--step-vk <hex>] [--salt <hex>] [--print] [--portable]
 //! zk image                                                 print the pinned RISC Zero reference image id
-//! zk sp1-image                                             print the pinned SP1 reference & aggregator VKs
+//! zk sp1-image                                             print the pinned SP1 reference, aggregator & compiler VKs
 //! zk prove ...                                             refused: proving is owner-run, native
 //! ```
 //!
 //! `verify` supports:
 //! - `chronolog-wasi-process-proof/v2` (`risc0-wasi/v1` reference/jet and `sp1-rv64-wasi/v1` reference/aot)
 //! - `chronolog-wasi-process-batch-proof/v1` (`sp1-rv64-wasi/v1` recursive N-to-1 batch proofs)
+//! - `chronolog-wasi-sp1-compile-proof/v1` (`sp1-rv64-wasi/v1` proof-carrying Mode B compilation proofs)
+//! - `chronolog-wasi-process-chain-proof/v1` (`sp1-rv64-wasi/v1` recursive multi-quantum chain proofs)
 //!
 //! Every blob is checked against its blob DAG reference, disclosed output and read sets against
 //! the journal's digests, and receipts against the runtime's pinned verifier (`chronolog_proc.zk_verify`).
@@ -18,11 +20,11 @@ use std::io::Read;
 use std::process::ExitCode;
 
 /// Pinned universal SP1 Hypercube v6.10.0 reference guest VK (`wasi-sp1-ref`).
-const SP1_REFERENCE_VK_HEX: &str = "8d7c527bcaa6f347ad743a3881f4b76ade44f87dbe0bbd4f890f8a6a0e65ce06";
+const SP1_REFERENCE_VK_HEX: &str = "167b5842930315125e7a486701aaa23aeb3ae41d313af013641d523b1b9bf46b";
 /// Pinned SP1 Hypercube v6.10.0 recursive batch & multi-quantum chain aggregator VK (`wasi-sp1-aggregator`).
 const SP1_AGGREGATOR_VK_HEX: &str = "2f9d1d17072d8e168fcd3e5a21b14d363653af149beca74cf28c16063f570e0a";
 /// Pinned SP1 Hypercube v6.10.0 proof-carrying Mode B compiler VK (`wasi-sp1-compiler`).
-const SP1_COMPILER_VK_HEX: &str = "1a728a0c6cc58d1c10f1c8443571623f2cceb55a29dedc16d403ec553eef3f58";
+const SP1_COMPILER_VK_HEX: &str = "14e1e157aeec2f11fdd5a632bcacc91734d52927bf3fcc73695ee50e3e38d06b";
 
 fn b64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
@@ -201,10 +203,90 @@ fn verify_batch(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
     }
 }
 
+fn verify_compile(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let cert = &bundle["certificate"];
+    if cert["profile"] != "sp1-rv64-wasi/v1" {
+        return fail("compile proof must use profile sp1-rv64-wasi/v1");
+    }
+    let expected_vk = flag("--compiler-vk").unwrap_or_else(|| SP1_COMPILER_VK_HEX.to_string());
+    let Some(vk) = hex_bytes32(&expected_vk) else {
+        return fail("invalid --compiler-vk hex");
+    };
+    if cert["compilerVk"].as_str() != Some(expected_vk.as_str()) {
+        return fail("compile proof compilerVk does not match the trusted compiler VK");
+    }
+    let (receipt, journal) = match (check_blob(bundle, &cert["receiptRef"]), check_blob(bundle, &cert["journalRef"])) {
+        (Ok(Some(r)), Ok(Some(j))) => (r, j),
+        (Err(e), _) | (_, Err(e)) => return fail(&e),
+        _ => return fail("compile certificate lacks receiptRef or journalRef"),
+    };
+    let Ok(journal_text) = std::str::from_utf8(&journal) else { return fail("compile journal is not UTF-8") };
+    let Ok(stmt) = serde_json::from_str::<serde_json::Value>(journal_text) else { return fail("compile journal is not JSON") };
+    if stmt["format"] != "chronolog-wasi-sp1-compile/v1" {
+        return fail("compile journal format is not chronolog-wasi-sp1-compile/v1");
+    }
+    match check_sp1_receipt(&receipt, &journal, &vk) {
+        Ok(true) => {
+            println!("verified compile {journal_text}");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => fail("compile receipt does not verify"),
+        Err(e) => fail(e),
+    }
+}
+
+fn verify_chain(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let cert = &bundle["certificate"];
+    if cert["profile"] != "sp1-rv64-wasi/v1" {
+        return fail("chain proof must use profile sp1-rv64-wasi/v1");
+    }
+    let expected_agg_vk = flag("--aggregator-vk").unwrap_or_else(|| SP1_AGGREGATOR_VK_HEX.to_string());
+    let Some(agg_vk) = hex_bytes32(&expected_agg_vk) else {
+        return fail("invalid --aggregator-vk hex");
+    };
+    if cert["aggregatorVk"].as_str() != Some(expected_agg_vk.as_str()) {
+        return fail("chain proof aggregatorVk does not match the trusted aggregator VK");
+    }
+    let (receipt, chain_journal) = match (check_blob(bundle, &cert["receiptRef"]), check_blob(bundle, &cert["chainJournalRef"])) {
+        (Ok(Some(r)), Ok(Some(j))) => (r, j),
+        (Err(e), _) | (_, Err(e)) => return fail(&e),
+        _ => return fail("chain certificate lacks receiptRef or chainJournalRef"),
+    };
+    let Ok(chain_text) = std::str::from_utf8(&chain_journal) else { return fail("chain journal is not UTF-8") };
+    let Ok(stmt) = serde_json::from_str::<serde_json::Value>(chain_text) else { return fail("chain journal is not JSON") };
+    if stmt["format"] != "chronolog-wasi-process-chain/v1" {
+        return fail("chain journal format is not chronolog-wasi-process-chain/v1");
+    }
+    let Some(steps_count) = stmt["stepsCount"].as_u64().filter(|&n| (1..=64).contains(&n)) else {
+        return fail("chain journal lacks valid stepsCount");
+    };
+    let Some(step_vks) = stmt["stepVks"].as_array().filter(|v| v.len() == steps_count as usize) else {
+        return fail("chain journal lacks valid stepVks");
+    };
+    if let Some(expected_step_vk) = flag("--step-vk") {
+        if hex_bytes32(&expected_step_vk).is_none() {
+            return fail("invalid --step-vk hex");
+        }
+        if !step_vks.iter().all(|v| v.as_str() == Some(expected_step_vk.as_str())) {
+            return fail("chain proof stepVks does not match --step-vk");
+        }
+    }
+    match check_sp1_receipt(&receipt, &chain_journal, &agg_vk) {
+        Ok(true) => {
+            println!("verified chain ({steps_count} steps) {chain_text}");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => fail("chain receipt does not verify"),
+        Err(e) => fail(e),
+    }
+}
+
 fn verify(args: &[String]) -> ExitCode {
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let Some(path) = args.first().filter(|a| *a == "-" || !a.starts_with("--")) else {
-        eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--salt <hex>] [--print] [--portable]");
+        eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--compiler-vk <hex>] [--step-vk <hex>] [--salt <hex>] [--print] [--portable]");
         return ExitCode::from(2);
     };
     let mut bytes = Vec::new();
@@ -216,6 +298,12 @@ fn verify(args: &[String]) -> ExitCode {
     let cert = &bundle["certificate"];
     if cert["format"] == "chronolog-wasi-process-batch-proof/v1" {
         return verify_batch(&bundle, args);
+    }
+    if cert["format"] == "chronolog-wasi-sp1-compile-proof/v1" {
+        return verify_compile(&bundle, args);
+    }
+    if cert["format"] == "chronolog-wasi-process-chain-proof/v1" {
+        return verify_chain(&bundle, args);
     }
     let profile = cert["proof"]["profile"].as_str().unwrap_or("");
     if cert["format"] != "chronolog-wasi-process-proof/v2" || (profile != "risc0-wasi/v1" && profile != "sp1-rv64-wasi/v1") {
@@ -317,7 +405,7 @@ fn main() -> ExitCode {
             ExitCode::from(69)
         }
         _ => {
-            eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--salt <hex>] [--print] [--portable] | zk image | zk sp1-image | zk prove (host only)");
+            eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--compiler-vk <hex>] [--step-vk <hex>] [--salt <hex>] [--print] [--portable] | zk image | zk sp1-image | zk prove (host only)");
             ExitCode::from(2)
         }
     }
