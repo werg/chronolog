@@ -236,3 +236,94 @@ describe('a job in steps', () => {
     expect(await parts(casRef(await forks.cas.put(new TextEncoder().encode('{"format":"other","memoryBytes":1}'), [], 'public')), [])).toEqual({ whole: [], programs: [], memories: [] })
   })
 })
+
+describe('signals between the processes of a job', () => {
+  const SIGNALS = `
+    (import "wasi_ext" "proc_kill" (func $kill (param i32 i32) (result i32)))
+    (import "wasi_ext" "sig_catch" (func $catch (param i32 i32) (result i32)))
+    (import "wasi_ext" "sig_next" (func $next (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+    ;; How the child ${'`'}pid${'`'} ended: its signal, then its exit code
+    (func $reap (param $pid i32)
+      (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
+      (call $num (i32.and (i32.load (i32.const 36)) (i32.const 127)))
+      (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8))))
+    ;; A byte through the pipe at 16: the child says it is there, the parent waits for it
+    (func $ready (call $put (i32.load (i32.const 20)) (i32.const 64) (i32.const 1)))
+    (func $await
+      (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
+      (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8))))`
+
+  it('ends one that waits or computes, and reaches one that takes the signal itself, however the steps are cut', async () => {
+    const program = await job(`(module ${PRELUDE} ${SIGNALS}
+      (func (export "_start") (local $pid i32)
+        (drop (call $pipe (i32.const 16)))
+        (drop (call $pipe (i32.const 24)))
+        ;; One that reads a pipe nothing is written to
+        (local.set $pid (call $dofork))
+        (if (i32.eqz (local.get $pid)) (then
+          (call $ready)
+          (drop (call $read (i32.load (i32.const 24)) (i32.const 0) (i32.const 1) (i32.const 8)))
+          (call $exit (i32.const 9))))
+        (call $await)
+        (call $num (call $kill (local.get $pid) (i32.const 15)))
+        (call $reap (local.get $pid))
+        ;; It is gone
+        (call $num (call $kill (local.get $pid) (i32.const 15)))
+        ;; One that never stops by itself
+        (local.set $pid (call $dofork))
+        (if (i32.eqz (local.get $pid)) (then (loop $on (drop (call $yield)) (br $on))))
+        (call $num (call $kill (local.get $pid) (i32.const 9)))
+        (call $reap (local.get $pid))
+        ;; One that takes SIGTERM: it is queued, the child takes it and exits as it likes
+        (local.set $pid (call $dofork))
+        (if (i32.eqz (local.get $pid)) (then
+          (drop (call $catch (i32.const 16384) (i32.const 0)))
+          (call $ready)
+          (loop $w (drop (call $yield)) (br_if $w (i32.eqz (block (result i32) (drop (call $next (i32.const 44))) (i32.load (i32.const 44))))))
+          (call $num (i32.load (i32.const 44)))
+          (call $exit (i32.const 5))))
+        (call $await)
+        (call $num (call $kill (local.get $pid) (i32.const 15)))
+        (call $reap (local.get $pid))
+        ;; Refused: no such process, no such signal
+        (call $num (call $kill (i32.const 99) (i32.const 15)))
+        (call $num (call $kill (local.get $pid) (i32.const 65)))))`)
+    const whole = (await runAll(program, 100_000_000)).at(-1)!
+    expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: '00 15 00 71 00 09 00 00 15 00 05 71 28 ' })
+    const warm = await runAll(program, 300)
+    expect(warm.length).toBeGreaterThan(3)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: whole.stdout })
+    for (const memory of ['cold', 'eager'] as const) expect(await runAll(program, 300, memory)).toEqual(warm)
+  })
+
+  it('ends the job\'s first process by a child\'s signal or its own', async () => {
+    const byChild = await job(`(module ${PRELUDE} ${SIGNALS}
+      (func (export "_start")
+        (if (i32.eqz (call $dofork)) (then (call $num (call $kill (i32.const 1) (i32.const 15))) (call $exit (i32.const 0))))
+        (loop $on (drop (call $yield)) (br $on))))`)
+    const ended = (await runAll(byChild, 400)).at(-1)!
+    expect(ended).toMatchObject({ status: 'exited', exitCode: 143, signal: 15, stdout: '00 ' })
+    const own = await job(`(module ${PRELUDE} ${SIGNALS}
+      (func (export "_start")
+        ;; SIGCHLD ends nothing
+        (call $num (call $kill (i32.const 1) (i32.const 17)))
+        (drop (call $kill (i32.const 1) (i32.const 2)))
+        (call $num (i32.const 1))))`)
+    expect((await runAll(own, 100_000_000)).at(-1)).toMatchObject({ status: 'exited', exitCode: 130, signal: 2, stdout: '00 ' })
+  })
+
+  it('keeps what a process by itself takes, and the signal that waits for it, from step to step', async () => {
+    const alone = await job(`(module ${PRELUDE} ${SIGNALS}
+      (func (export "_start") (local $i i32)
+        (drop (call $catch (i32.const 512) (i32.const 0)))
+        (call $num (call $kill (i32.const 1) (i32.const 10)))
+        (loop $on (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $on (i32.lt_u (local.get $i) (i32.const 2000))))
+        (drop (call $next (i32.const 44)))
+        (call $num (i32.load (i32.const 44)))))`)
+    const warm = await runAll(alone, 300)
+    expect(warm.length).toBeGreaterThan(3)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: '00 10 ' })
+    expect(await runAll(alone, 300, 'cold')).toEqual(warm)
+  })
+})

@@ -257,6 +257,9 @@ interface StoredWasiHostState {
   readonly clockMs?: number
   /** The sockets of its processes. */
   readonly endpoints?: StoredEndpoints
+  /** Of a job of one process: its `StoredJobProcess.caught` and `pending`. */
+  readonly caught?: string
+  readonly pending?: readonly number[]
   /** The file locks held (`fd_lock`): the number of the holder in `openFds`, and whether the lock is exclusive. */
   readonly locks?: readonly (readonly [fd: number, exclusive: boolean])[]
   /** The PID the next child gets, once there was one. */
@@ -307,6 +310,9 @@ interface HostProcess {
   asksSignals: boolean
   /** It takes what is sent to it (`poll_event`). */
   takesEvents: boolean
+  /** The signals it takes itself (`sig_catch`, bit n-1 for signal n), and those a `kill` has queued for it. */
+  caught: bigint
+  pending: number[]
   readonly ext: WasiExt<QuantumFd>
   nextFd: number
   keepResult: boolean
@@ -339,6 +345,9 @@ interface StoredJobProcess {
   readonly pollSince?: number
   readonly started?: number | { readonly pid: number }
   readonly asksSignals?: true
+  /** `HostProcess.caught`, in decimal, and `pending`. */
+  readonly caught?: string
+  readonly pending?: readonly number[]
 }
 
 /** A job of several processes, or of one with pipes, between two steps. */
@@ -2020,11 +2029,35 @@ function buildQuantumWasiHost(init: {
     const signo = Number.isSafeInteger(d.signo) ? d.signo! : SIGNAL_NUMBERS[d.signal ?? ''] ?? 0
     return signo > 0 && signo < 65 ? signo : 0
   }
-  const signalled = (): boolean => inbox.some(d => signalOf(d) !== 0)
+  const signalled = (): boolean => me.pending.length > 0 || inbox.some(d => signalOf(d) !== 0)
+  /** The processes that a `kill` of this step ended, for who keeps their instances (`killed`). */
+  let ended: { readonly pid: number; readonly signal: number }[] = []
+  /** `proc_kill`, as in a one-shot run. */
+  const kill = (target: number, signal: number): number => {
+    if (signal < 0 || signal > 64) return 28 // EINVAL
+    if (target <= 0 || !schedule.has(target)) return 71 // ESRCH
+    const other = processes.get(target)
+    // One that has ended takes no signal
+    if (signal === 0 || other === undefined) return 0
+    if ((other.caught >> BigInt(signal - 1) & 1n) !== 0n) {
+      if (!other.pending.includes(signal)) other.pending.push(signal)
+      if (schedule.waits(target)) schedule.wake(target)
+    } else if (!SIGNALS_NOT_ENDING.has(signal)) {
+      if (other === me) throw new WasmContinuationExitSignal(128 + signal, signal)
+      const self = me
+      end(target, { exitCode: 0, signal })
+      me = self
+      ended.push({ pid: target, signal })
+    }
+    return 0
+  }
   const nextSignal = (): number => {
-    const i = inbox.findIndex(d => signalOf(d) !== 0)
-    if (i < 0) return 0
-    const [d] = inbox.splice(i, 1)
+    let signo = me.pending.shift()
+    if (signo === undefined) {
+      const i = inbox.findIndex(d => signalOf(d) !== 0)
+      if (i < 0) return 0
+      signo = signalOf(inbox.splice(i, 1)[0]!)
+    }
     // A taken signal interrupts the read or poll that asked to wait: the guest handles it first.
     me.wants = null
     me.pollSince = undefined
@@ -2032,7 +2065,7 @@ function buildQuantumWasiHost(init: {
       me.stopped = false
       if (schedule.waits(me.pid)) schedule.unblock(me.pid)
     }
-    return signalOf(d!)
+    return signo
   }
   // At a quantum boundary of a program that takes no signals itself: the oldest queued signal
   // whose default action ends a process (all but the ignored and the job-control ones).
@@ -2515,6 +2548,8 @@ function buildQuantumWasiHost(init: {
       },
       scheduler: {
         schedule, capacity: PROCESS_PIPE_CAPACITY, stop, outside: true,
+        catches: (signals: bigint) => { me.caught = signals },
+        kill,
         open: () => [...processes.values()].flatMap(p => [...p.ext.table.files.values()]),
         started() {
           const { started } = me
@@ -2582,7 +2617,7 @@ function buildQuantumWasiHost(init: {
   function addProcess(pid: number, launch: ProcessLaunch, table: ExtDescriptors<QuantumFd>, name = (launch.args[0] ?? '').slice(0, 256)): HostProcess {
     const proc: HostProcess = {
       pid, name, guest: new ResidentGuestMemory(), fuel: restoring, turnStart: 0n, usedBefore: 0n, stopNext: () => undefined, asksSignals: false, takesEvents: false,
-      ext: makeExt(table), nextFd: 4, ...launched(launch), keepResult: false, lastOut: new Uint8Array(0), rngCounter: 0,
+      caught: 0n, pending: [], ext: makeExt(table), nextFd: 4, ...launched(launch), keepResult: false, lastOut: new Uint8Array(0), rngCounter: 0,
       stopped: false, wants: null, yields: false, starts: null, started: undefined,
     }
     processes.set(pid, proc)
@@ -2599,6 +2634,8 @@ function buildQuantumWasiHost(init: {
     ...(init.state.ext === undefined ? {} : { ext: init.state.ext }), rng: init.state.rngCounter,
     ...(init.state.httpResultBase64 === undefined ? {} : { result: init.state.httpResultBase64 }),
     ...(init.state.pollSince === undefined ? {} : { pollSince: init.state.pollSince }),
+    ...(init.state.caught === undefined ? {} : { caught: init.state.caught }),
+    ...(init.state.pending === undefined ? {} : { pending: init.state.pending }),
   }]
   for (const p of restored) {
     const table = new ExtDescriptors<QuantumFd>(new Map(p.fds.flatMap(([fd, id]) => { const file = open.get(id); return file === undefined ? [] : [[fd, file] as const] })), net, p.pid, p.parent ?? 0)
@@ -2609,6 +2646,8 @@ function buildQuantumWasiHost(init: {
     proc.rngCounter = p.rng ?? 0
     proc.started = p.started
     proc.asksSignals = p.asksSignals === true
+    proc.caught = BigInt(p.caught ?? 0)
+    proc.pending = [...p.pending ?? []]
     if (p.pollSince !== undefined) proc.pollSince = p.pollSince
     if (p.result !== undefined) { proc.keepResult = true; proc.lastOut = base64ToBytes(p.result) }
   }
@@ -3565,7 +3604,7 @@ function buildQuantumWasiHost(init: {
       return me.lastOut.length
     },
     await_input: (timeoutMs: number) => {
-      if (inbox.length > 0 || stdinOff < stdinBuf.byteLength) return 1
+      if (inbox.length > 0 || me.pending.length > 0 || stdinOff < stdinBuf.byteLength) return 1
       me.wants = { event: true, stdin: true, ...(timeoutMs > 0 ? { until: init.timeMs + timeoutMs } : {}) }
       return 0
     },
@@ -3700,10 +3739,17 @@ function buildQuantumWasiHost(init: {
       child.keepResult = from.keepResult
       child.lastOut = from.lastOut
       child.asksSignals = from.asksSignals
+      child.caught = from.caught
       child.started = { pid: 0 }
       return { pid }
     },
     end,
+    /** Those that a `kill` has ended since this was asked. */
+    killed: (): readonly { readonly pid: number; readonly signal: number }[] => {
+      const gone = ended
+      ended = []
+      return gone
+    },
     /** The job ends: so do those that are left. */
     endAll: (): void => { for (const pid of [...processes.keys()].reverse()) end(pid, { exitCode: 0, signal: SIGKILL }) },
     requestOf: (id: string): Readonly<Record<string, JsonValue>> | undefined => requests.get(id),
@@ -3756,6 +3802,8 @@ function buildQuantumWasiHost(init: {
           ...(p.rngCounter > 0 ? { rng: p.rngCounter } : {}), ...(p.keepResult ? { result: bytesToBase64(p.lastOut) } : {}),
           ...(p.pollSince === undefined ? {} : { pollSince: p.pollSince }), ...(p.started === undefined ? {} : { started: p.started }),
           ...(p.asksSignals ? { asksSignals: true as const } : {}),
+          ...(p.caught !== 0n ? { caught: p.caught.toString() } : {}),
+          ...(p.pending.length > 0 ? { pending: [...p.pending] } : {}),
         }
       })
       const locks = [...net.locks.held].flatMap(([holder, exclusive]) => {
@@ -3788,6 +3836,8 @@ function buildQuantumWasiHost(init: {
         ...(locks.length > 0 ? { locks } : {}),
         ...(!several && nextPid > 2 ? { nextPid } : {}),
         ...(!several && since !== undefined ? { pollSince: since } : {}),
+        ...(!several && one!.caught !== undefined ? { caught: one!.caught } : {}),
+        ...(!several && one!.pending !== undefined ? { pending: one!.pending } : {}),
         ...(tty !== undefined ? { tty } : {}),
         ...(tty !== undefined ? { terminal: {
           termios, lineBase64: bytesToBase64(line),
@@ -4975,6 +5025,14 @@ async function runStep(
     if (pid === 1 || (code !== 'WASM_CONTINUATION_GUEST_TRAP' && code !== 'WASM_CONTINUATION_DEPTH_EXHAUSTED')) throw new RunError(error)
     return { exitCode: 0, signal: code === 'WASM_CONTINUATION_GUEST_TRAP' ? SIGILL : SIGSEGV }
   }
+  /** What a `kill` in the turn ended is dropped here too. */
+  const reap = (): void => {
+    for (const { pid, signal } of host?.killed() ?? []) {
+      if (pid === 1) leader = { exitCode: 128 + signal, signal, value: serializeQuantumReturn(128 + signal) }
+      live.get(pid)?.close()
+      for (const at of [live, nodes, starts, budgets]) at.delete(pid)
+    }
+  }
   /** The last turn ended where its process asked for a child, and goes on with the answer. */
   let asked = false
   /** One turn of `pid`. */
@@ -4987,11 +5045,13 @@ async function runStep(
       const how = crash(pid, error), used = Number((error as WasmContinuationFailure).fuelUsed ?? host.turnUsed())
       host.pause(used)
       pay(pid, used)
+      reap()
       if (host.schedule.live(pid)) end(pid, how)
       return null
     }
     pay(pid, res.quantumFuelUsed)
     if (host === null) return res
+    reap()
     const { schedule } = host, starts = host.starts()
     asked = starts !== null
     if (res.status !== 'returned' && schedule.live(pid)) {
