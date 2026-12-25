@@ -26,9 +26,10 @@ import {
 const MEMORY = 4 * 1024 * 1024
 const FUEL = 50_000_000
 
-function wasm(wat: string): Uint8Array {
+function wasm(wat: string, features = false): Uint8Array {
   const module = binaryen.parseText(wat)
   try {
+    if (features) module.setFeatures(binaryen.Features.All)
     expect(module.validate()).toBe(1)
     return module.emitBinary()
   } finally { module.dispose() }
@@ -278,7 +279,7 @@ describe('one-shot builds', () => {
   })
 
   it('takes the form that stops wherever a program runs: as the first of a run, started by another, and in a step of a resident one', async () => {
-    const key = (lowering: 'static' | 'stopping') => wasiProcV3BuildKey(computeBlobDagHash(counter), { maxMemoryBytes: MEMORY, lowering })
+    const key = (tool: Uint8Array, lowering: 'static' | 'stopping') => wasiProcV3BuildKey(computeBlobDagHash(tool), { maxMemoryBytes: MEMORY, lowering })
     const parent = wasm(`(module
       (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
       (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
@@ -287,12 +288,12 @@ describe('one-shot builds', () => {
         (if (call $spawn (i32.const 64) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 128)) (then (unreachable)))
         (if (call $wait (i32.load (i32.const 128)) (i32.const 132) (i32.const 0)) (then (unreachable)))
         (if (i32.load (i32.const 132)) (then (unreachable)))))`)
-    const run = async (how: 'first' | 'child' | 'resident', lowering?: 'static' | 'stopping') => {
+    const run = async (how: 'first' | 'child' | 'resident', lowering?: 'static' | 'stopping', tool = counter) => {
       cold()
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const builds = lowering === undefined ? {} : { [key(lowering)]: casRef((await putBlobDag(cas, wasiProcV3Build(counter, { maxMemoryBytes: MEMORY, lowering }))).hash) }
+      const builds = lowering === undefined ? {} : { [key(tool, lowering)]: casRef((await putBlobDag(cas, wasiProcV3Build(tool, { maxMemoryBytes: MEMORY, lowering }))).hash) }
       const pkg = casRef((await putPackageDag(cas, {
-        runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': counter }, wasm: { entry: 'bin/p.wasm', abi: 'wasi-proc-v3' }, tool: { bin: { p: 'bin/p.wasm' }, builds },
+        runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': tool }, wasm: { entry: 'bin/p.wasm', abi: 'wasi-proc-v3' }, tool: { bin: { p: 'bin/p.wasm' }, builds },
       })).hash)
       const program = how === 'first' ? pkg : how === 'child' ? casRef((await putBlobDag(cas, parent)).hash)
         : await putWasmContinuationProgram(cas, await compileWasmContinuation(parent, { allowWasi: true, maxMemoryBytes: MEMORY, stackMemoryBytes: 64 * 1024 }), 'public')
@@ -309,6 +310,15 @@ describe('one-shot builds', () => {
       expect(await run(how, 'stopping')).toEqual({ output: without.output, taken: 1 })
       // The other form has no place to stop at, which a program that another starts needs
       expect(await run(how, 'static')).toEqual({ output: without.output, taken: how === 'child' ? 0 : 1 })
+    }
+    // A program that cannot stop has a build under the same key, which is the plain one
+    const whole = wasm(`(module (memory (export "memory") 1) (table 1 1 funcref)
+      (func (export "_start") (table.set (i32.const 0) (table.get (i32.const 0)))))`, true)
+    expect(wasiProcV3Build(whole, { maxMemoryBytes: MEMORY, lowering: 'stopping' })).toEqual(wasiProcV3Build(whole, { maxMemoryBytes: MEMORY, lowering: 'static' }))
+    for (const how of ['first', 'child', 'resident'] as const) {
+      const without = await run(how, undefined, whole)
+      expect(without.output).not.toHaveProperty('rejected')
+      expect(await run(how, 'stopping', whole)).toEqual({ output: without.output, taken: 1 })
     }
   })
 

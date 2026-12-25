@@ -852,7 +852,7 @@ class RunBuilds {
 
   /** Whether this process holds the build `root` compiled, and the run's partition holds it. */
   #compiled(root: string, lowering: WasiProcV3Lowering): boolean {
-    return (lowering === 'side' ? takenSideCache : takenV3Cache).has(root) && this.cas.getSyncView(root, this.readPart) !== null
+    return (lowering === 'side' ? takenSideCache.has(root) : takenV3Cache.has(`${lowering}:${root}`)) && this.cas.getSyncView(root, this.readPart) !== null
   }
 
   /** `answer` with its bytes, unless the build is compiled already. One asked for ahead is read now; one that cannot be is loaded first. */
@@ -940,7 +940,11 @@ function sideBuild(prepared: Uint8Array, maxMemoryBytes: number): Uint8Array {
 }
 
 function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowering): Uint8Array {
-  if (lowering === 'stopping') return compileForkBuild(lowerWasmExceptions(bytes, 'static'), maxMemoryBytes)
+  if (lowering === 'stopping') try { return compileForkBuild(lowerWasmExceptions(bytes, 'static'), maxMemoryBytes) } catch (error) {
+    // Refused by its bytes, so alike on every device: it runs whole, and its `fork` answers ENOSYS
+    if (error instanceof WasmModuleRejectedError) return mainBuild(bytes, maxMemoryBytes, 'static')
+    throw error
+  }
   return instrumentWasmModule(lowerWasmExceptions(bytes, lowering), {
     allowWasiImports: true,
     allowProcImports: true,
@@ -991,27 +995,21 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
   if (!own) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : use === 'plain' ? [ANY_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
     const stored = builds?.takeMain(source, maxMemoryBytes, lowerings) ?? null
     if (stored === null) break
-    let taken = takenV3Cache.get(stored.root)
+    let taken = takenV3Cache.get(`${stored.lowering}:${stored.root}`)
     if (taken === undefined) {
       perfCount('wasi-proc-v3.build-taken')
       taken = openBuild(stored.lowering === 'stopping' ? stoppingKey : plainKey, stored.bytes!, stored.lowering)
-      cacheSet(takenV3Cache, stored.root, taken)
+      cacheSet(takenV3Cache, `${stored.lowering}:${stored.root}`, taken)
     }
     // Any program may run in the form that stops: rather that than building the other one
     if (use !== 'child' && taken.stoppable !== undefined || fits(taken)) return taken
   }
   const bytes = program.read()
-  let lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || use === 'root' && callsProcesses(bytes) ? 'stopping' : 'static', build: Uint8Array, refused = false
-  try { build = mainBuild(bytes, maxMemoryBytes, lowering) } catch (error) {
-    if (lowering !== 'stopping' || !(error instanceof WasmModuleRejectedError)) throw error
-    // Refused by its bytes, so alike on every device: it runs, and its `fork` answers ENOSYS
-    refused = true
-    lowering = 'static'
-    build = mainBuild(bytes, maxMemoryBytes, lowering)
-  }
+  const lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || use === 'root' && callsProcesses(bytes) ? 'stopping' : 'static'
+  const build = mainBuild(bytes, maxMemoryBytes, lowering)
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
-  const key = lowering === 'stopping' ? stoppingKey : plainKey, mod = openBuild(key, build, lowering, refused)
+  const key = lowering === 'stopping' ? stoppingKey : plainKey, mod = openBuild(key, build, lowering)
   if (own) ownV3Cache.set(key, mod)
   else {
     builds?.made(wasiProcV3BuildKey(source, { maxMemoryBytes, lowering }), build)
@@ -1020,12 +1018,12 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
   return mod
 }
 
-function openBuild(key: string, build: Uint8Array, lowering: MainLowering, refused = false): CompiledV3Module {
+function openBuild(key: string, build: Uint8Array, lowering: MainLowering): CompiledV3Module {
   assertWasmCompilable(build)
   const form = lowering === 'stopping' ? openForkBuild(build) : null, source = form?.source ?? build, dynamic = lowering === 'main'
   return {
     key, bytes: build, dynamic, starts: assertCallable(source, dynamic), segmentsFit: segmentsFit(source), coop: callsProcesses(source),
-    ...(form === null ? {} : { stoppable: form.program, pausingSource: form.source }), ...(dynamic || refused ? { runsWhole: true } : {}),
+    ...(form === null ? {} : { stoppable: form.program, pausingSource: form.source }), ...(dynamic || lowering === 'stopping' && form === null ? { runsWhole: true } : {}),
   }
 }
 

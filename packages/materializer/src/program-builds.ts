@@ -80,7 +80,7 @@ export function continuationBuildKey(sourceHash: string, options: WasmContinuati
  * A one-shot program as `executeWasiProcV3` runs it: the source with its exception handling lowered
  * (`lowering`: `static`, `main` for a dynamic main, `side` for a side module it loads) and
  * metered (`instrumentWasmModule`). `stopping`: one that stops where it waits for another process
- * (`compileForkBuild`), as those that programs start do.
+ * (`compileForkBuild`), as those that programs start do, or runs whole if it cannot (then as `static`).
  */
 // v2: a main program is named by its blob root (`wasiProcV3BuildSource`)
 export const WASI_PROC_V3_BUILD_FORMAT = 'chronolog-build/wasi-proc-v3/v2' as const

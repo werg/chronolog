@@ -377,6 +377,7 @@ answer `ENOSYS`.
   `_start` and the call. A program needs no build of its own for it: one that another started, or that has a call to start or
   wait for another, runs in the form that stops ([OWN_PAUSING.md](OWN_PAUSING.md)), kept like other builds (`lowering: 'stopping'`).
   A package that pins that build (`tool.builds`) needs no `static` one: it serves a first program and a resident step too.
+  Of a program that cannot stop it is the plain form.
 - **Programs that cannot stop.** One that opens libraries, changes its table or has passive segments runs whole. `fork` answers
   it `ENOSYS`. Where it waits, the others go on from inside its call; the child it starts runs after those that are ready,
   and a pipe takes 64 MiB from it. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8

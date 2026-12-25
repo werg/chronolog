@@ -3,7 +3,6 @@
  * (docs/WASI_PROCESSES.md, "Who runs"). It goes on from its frames, and in a copy's instance as well as in its own. The build
  * is the module with the source for the functions' resumed forms in a section of its own, which engines pass over.
  */
-import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { compilePausing, openPausing } from './wasm-pausing.js'
 import { StoppableProgram } from './wasm-stoppable-calls.js'
 
@@ -22,10 +21,10 @@ export function compileForkBuild(lowered: Uint8Array, memoryMaxBytes: number): U
   return out
 }
 
-/** `source`: the program before the pass, which has its imports and exports. */
-export function openForkBuild(build: Uint8Array): { readonly source: Uint8Array; readonly program: StoppableProgram } {
+/** `source`: the program before the pass, which has its imports and exports. `null`: the build of a program that has no such form. */
+export function openForkBuild(build: Uint8Array): { readonly source: Uint8Array; readonly program: StoppableProgram } | null {
   const at = build.length < 4 ? 0 : new DataView(build.buffer, build.byteOffset + build.length - 4, 4).getUint32(0, true)
-  if (at < SECTION.length || at > build.length - 4 || SECTION.some((b, i) => build[at - SECTION.length + i] !== b)) throw new WasmModuleRejectedError('no_fork_build')
+  if (at < SECTION.length || at > build.length - 4 || SECTION.some((b, i) => build[at - SECTION.length + i] !== b)) return null
   const source = build.subarray(at, build.length - 4)
   return { source, program: new StoppableProgram(openPausing(source)) }
 }
