@@ -1,0 +1,201 @@
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { Worker } from 'node:worker_threads'
+import binaryen from 'binaryen'
+import { afterEach, describe, expect, it } from 'vitest'
+import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { changedIn, createProcessWorkers, serveProcessWorker, touchedBy, type ProcessWorkers } from './process-workers.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+
+// Processes that compute in workers give what they give without (docs/FASTER_PROGRAMS.md, "At the same time, with the same result").
+
+function assemble(text: string): Uint8Array {
+  const module = binaryen.parseText(text)
+  try { return module.emitBinary() } finally { module.dispose() }
+}
+
+/**
+ * `main` forks `children` times. Each process then computes for `rounds` rounds, longer the later it was started, and in each writes its
+ * letter and what it has computed to the file /tmp/log and to stdout. The first waits for them all, then prints the file. `ends`: what a child does last.
+ */
+const program = ({ children = 3, rounds = 4, work = 12_000_000, ends = '' } = {}): Uint8Array => assemble(`(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+  (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 3 16)
+  (data (i32.const 100) "tmp/log")
+  (global $x (mut i32) (i32.const 1))
+  (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+  (func $compute (param $n i32)
+    (loop $l
+      (global.set $x (i32.add (i32.mul (global.get $x) (i32.const 1103515245)) (i32.const 12345)))
+      (i32.store (i32.add (i32.const 4096) (i32.and (global.get $x) (i32.const 0xfffc))) (global.get $x))
+      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+  (func $hex (param $v i32) (param $to i32) (local $i i32)
+    (loop $l
+      (i32.store8 (i32.add (local.get $to) (local.get $i)) (i32.add (i32.const 97) (i32.and (i32.shr_u (local.get $v) (i32.mul (local.get $i) (i32.const 4))) (i32.const 15))))
+      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 8)))))
+  (func $say (param $fd i32) (param $who i32)
+    (i32.store8 (i32.const 200) (i32.add (i32.const 65) (local.get $who)))
+    (call $hex (i32.xor (global.get $x) (i32.load (i32.const 8192))) (i32.const 201))
+    (i32.store8 (i32.const 209) (i32.const 10))
+    (i32.store (i32.const 8) (i32.const 200)) (i32.store (i32.const 12) (i32.const 10))
+    (call $ok (call $write (local.get $fd) (i32.const 8) (i32.const 1) (i32.const 16))))
+  (func $work (param $who i32) (param $log i32) (local $round i32)
+    (loop $l
+      (call $compute (i32.mul (i32.const ${work}) (i32.add (local.get $who) (i32.const 1))))
+      (call $say (local.get $log) (local.get $who))
+      (call $say (i32.const 1) (local.get $who))
+      (br_if $l (i32.lt_u (local.tee $round (i32.add (local.get $round) (i32.const 1))) (i32.const ${rounds})))))
+  (func (export "_start") (local $i i32) (local $log i32)
+    (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 7) (i32.const 9) (i64.const -1) (i64.const -1) (i32.const 1) (i32.const 0)))
+    (local.set $log (i32.load (i32.const 0)))
+    (block $done (loop $l
+      (br_if $done (i32.ge_u (local.get $i) (i32.const ${children})))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (call $ok (call $fork (i32.const 0) (i32.const 24)))
+      (i32.store (i32.add (i32.const 300) (i32.shl (local.get $i) (i32.const 2))) (i32.load (i32.const 24)))
+      (if (i32.eqz (i32.load (i32.const 24))) (then
+        (call $work (local.get $i) (local.get $log))
+        ${ends}
+        (call $exit (local.get $i))))
+      (br $l)))
+    (call $work (i32.const 0) (local.get $log))
+    (local.set $i (i32.const 0))
+    (block $none (loop $l
+      (br_if $none (i32.ge_u (local.get $i) (i32.const ${children})))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (call $ok (call $waitpid (i32.load (i32.add (i32.const 300) (i32.shl (local.get $i) (i32.const 2)))) (i32.const 28) (i32.const 0)))
+      (call $hex (i32.load (i32.const 28)) (i32.const 200)) (i32.store8 (i32.const 208) (i32.const 10))
+      (i32.store (i32.const 8) (i32.const 200)) (i32.store (i32.const 12) (i32.const 9))
+      (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16)))
+      (br $l)))
+    (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 7) (i32.const 0) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)))
+    (i32.store (i32.const 8) (i32.const 80000)) (i32.store (i32.const 12) (i32.const 8192))
+    (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)))
+    (i32.store (i32.const 12) (i32.load (i32.const 16)))
+    (call $ok (call $write (i32.const 2) (i32.const 8) (i32.const 1) (i32.const 16)))))`)
+
+/** Workers on this thread. `late`: how much longer than what came before each thing they say takes. */
+function workersHere(most = 4, late = () => 0): ProcessWorkers {
+  return createProcessWorkers(() => {
+    let toHost: (message: unknown) => void = () => {}, toWorker: (message: unknown) => void = () => {}, gone = false, said = Promise.resolve()
+    serveProcessWorker({ postMessage: message => { said = said.then(() => new Promise(resolve => { setTimeout(resolve, late()) })).then(() => { if (!gone) toHost(message) }) }, onMessage: listener => { toWorker = listener } })
+    return {
+      postMessage: message => { queueMicrotask(() => { if (!gone) toWorker(message) }) }, onMessage: listener => { toHost = listener },
+      onError() {}, terminate() { gone = true },
+    }
+  }, { most, environment: { hardwareConcurrency: 16 } })
+}
+
+/** The same on threads. */
+function threads(): ProcessWorkers {
+  const tsx = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href, entry = new URL('./process-workers.ts', import.meta.url).href
+  const code = `const { parentPort } = require('node:worker_threads')
+    import(${JSON.stringify(tsx)}).then(m => m.register()).then(() => import(${JSON.stringify(entry)})).then(({ serveProcessWorker }) => {
+      serveProcessWorker({ postMessage: (message, transfer) => parentPort.postMessage(message, transfer ?? []), onMessage: listener => parentPort.on('message', listener) })
+    })`
+  return createProcessWorkers(() => {
+    const worker = new Worker(code, { eval: true })
+    worker.unref()
+    return {
+      postMessage: (message, transfer) => { worker.postMessage(message, transfer ?? []) }, onMessage: listener => { worker.on('message', listener) },
+      onError: listener => { worker.on('error', listener) }, setBusy: busy => { if (busy) worker.ref(); else worker.unref() }, terminate: () => worker.terminate(),
+    }
+  }, { environment: { hardwareConcurrency: 16 } })
+}
+
+const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+async function run(bytes: Uint8Array, workers?: ProcessWorkers, maxFuel = 100_000_000_000) {
+  resetPerfCounters()
+  const program = casRef(await cas.put(bytes, [], 'public'))
+  const result = await executeWasiProcV3({
+    cas, partition: 'public', context: {}, inputs: { args: ['p'], cwd: '/tmp' }, ...(workers === undefined ? {} : { workers }),
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: {}, processes: WASI_PROC_V3_PROCESSES_V1, maxMemoryBytes: 1 << 20, maxFuel },
+  })
+  const counts = perfCounters()
+  return { result, away: counts['wasi-proc-v3.process-away'] ?? 0, home: counts['wasi-proc-v3.process-home'] ?? 0, lost: counts['wasi-proc-v3.workers-lost'] ?? 0 }
+}
+
+describe('processes in workers', () => {
+  const open: ProcessWorkers[] = []
+  const workers = (...args: Parameters<typeof workersHere>): ProcessWorkers => { const w = workersHere(...args); open.push(w); return w }
+  afterEach(() => { for (const w of open.splice(0)) w.close() })
+
+  it('processes that compute and write one file give the same output, file, order and fuel, however late a worker is', async () => {
+    const bytes = program(), here = await run(bytes)
+    expect((here.result.output as { stderr: string }).stderr.split('\n')).toHaveLength(17)
+    let n = 0
+    for (const late of [() => 0, () => (n++ % 5 === 0 ? 6 : 0)]) {
+      const there = await run(bytes, workers(4, late))
+      expect(there.result).toEqual(here.result)
+      expect(there.away).toBeGreaterThan(1)
+      expect(there.lost).toBe(0)
+    }
+  })
+
+  it('a child that traps in a worker ends with its signal, and the others go on', async () => {
+    const bytes = program({ ends: '(call $compute (i32.const 30000000)) (unreachable)' }), here = await run(bytes), there = await run(bytes, workers())
+    expect((here.result.output as { stdout: string }).stdout).toContain('eaaaaaaa')
+    expect(there.result).toEqual(here.result)
+    expect(there.away).toBeGreaterThan(1)
+    expect(there.lost).toBe(0)
+  })
+
+  it('a fork of a process that is away is made here, with its memory as it is', async () => {
+    const bytes = program({ ends: '(call $ok (call $fork (i32.const 0) (i32.const 24))) (call $say (i32.const 1) (i32.add (local.get $i) (i32.const 10)))' })
+    const here = await run(bytes), there = await run(bytes, workers())
+    expect(there.result).toEqual(here.result)
+    expect(there.home).toBeGreaterThan(0)
+    expect(there.lost).toBe(0)
+  })
+
+  it('the run ends at the same fuel limit, wherever it is reached', async () => {
+    const bytes = program(), all = await run(bytes), used = (all.result.output as { usage: { wasmOps: number } }).usage.wasmOps
+    for (const part of [0.35, 0.6, 0.93]) {
+      const limit = Math.floor(used * part), here = await run(bytes, undefined, limit).catch((error: unknown) => error), there = await run(bytes, workers(), limit).catch((error: unknown) => error)
+      expect(String((there as { result?: unknown }).result === undefined ? there : JSON.stringify((there as { result: unknown }).result)))
+        .toBe(String((here as { result?: unknown }).result === undefined ? here : JSON.stringify((here as { result: unknown }).result)))
+    }
+  })
+
+  it('a run whose worker dies is made again without workers', async () => {
+    const bytes = program(), here = await run(bytes)
+    const dying = createProcessWorkers(() => {
+      let fail: (error: Error) => void = () => {}
+      return { postMessage() { setTimeout(() => { fail(new Error('gone')) }, 1) }, onMessage: listener => { setTimeout(() => { listener({ t: 'ready' }) }, 0) }, onError: listener => { fail = listener }, terminate() {} }
+    }, { most: 2, environment: { hardwareConcurrency: 16 } })
+    open.push(dying)
+    const there = await run(bytes, dying)
+    expect(there.lost).toBe(1)
+    expect(there.result).toEqual(here.result)
+  })
+
+  it('on threads of their own they give the same, and the run ends sooner', { timeout: 60_000 }, async () => {
+    const bytes = program({ children: 7, rounds: 3, work: 20_000_000 }), w = threads()
+    open.push(w)
+    const timed = async (workers?: ProcessWorkers) => { const start = performance.now(), ran = await run(bytes, workers); return { ...ran, ms: performance.now() - start } }
+    // Compiled, and with the workers up
+    await timed(w)
+    const here = await timed(), there = await timed(w)
+    expect(there.result).toEqual(here.result)
+    expect(there.away).toBeGreaterThan(3)
+    expect(there.lost).toBe(0)
+    expect(there.ms).toBeLessThan(here.ms)
+  })
+
+  it('a call takes the bytes it may touch along, and brings back what changed', () => {
+    const memory = new Uint8Array(65_536), view = new DataView(memory.buffer)
+    view.setUint32(8, 1000, true); view.setUint32(12, 5000, true)
+    view.setUint32(16, 65_530, true); view.setUint32(20, 100, true)
+    const sent = touchedBy('wasi_snapshot_preview1', 'fd_read', [4, 8, 2, 40], memory)
+    expect(sent.map(([at, bytes]) => [at, bytes.length])).toEqual([[8, 16], [40, 4], [1000, 5000], [65_530, 6]])
+    memory[5500] = 7
+    expect(changedIn(sent, memory).map(([at, bytes]) => [at, bytes.length])).toEqual([[5500, 500]])
+    expect(touchedBy('chronolog_proc', 'cas_put', [0, 0], memory).map(([at, bytes]) => [at, bytes.length])).toEqual([[0, 65_536]])
+  })
+})

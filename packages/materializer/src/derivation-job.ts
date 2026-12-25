@@ -10,6 +10,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import type { QuantumObservations, QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
+import type { ProcessWorkers } from './process-workers.js'
 import type { WasiProgramBuilds } from './program-builds.js'
 
 /** One derivation run: plain data (it is posted to a reducer worker as it is). */
@@ -52,6 +53,8 @@ export interface DerivationJobEnv {
   readonly background?: boolean
   /** Builds kept beyond one run (`WasiProgramBuilds`; host reads on a reducer worker). */
   readonly programBuilds?: WasiProgramBuilds
+  /** Where the processes of a run may compute while others do: the worker's that has the run. */
+  readonly processWorkers?: ProcessWorkers
   /** On this thread only: fetch content nodes this device lacks, for a lazy resume's pages (`fetchClaimNodes`). */
   readonly fetchNodes?: (hashes: readonly string[]) => Promise<unknown>
   /** Fetch from the log what this device's store lacks for a run, which waits for it (a host read on a reducer worker). */
@@ -90,6 +93,7 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(env.jetRegistry === undefined ? {} : { jetRegistry: env.jetRegistry }),
       ...(job.auditMode === undefined ? {} : { auditMode: job.auditMode }),
       ...(env.programBuilds === undefined ? {} : { programBuilds: env.programBuilds }),
+      ...(env.processWorkers === undefined ? {} : { workers: env.processWorkers }),
       ...(env.fetchNodes === undefined ? {} : { fetchNodes: env.fetchNodes }),
       ...(env.fetchMissing === undefined ? {} : { fetchMissing: env.fetchMissing }),
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),

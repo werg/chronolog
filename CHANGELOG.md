@@ -195,6 +195,9 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   runs follows the same rules, and proves runs that fork.
   A write to a pipe that waits goes in as room comes and answers with all of it, as on Linux. A native engine
   (`runWithEngine`) is no longer given programs that other processes start or that start others.
+- **Processes of a one-shot run compute at the same time.** One that has used a whole turn while others were ready goes on in a worker, and comes back for its calls, which are still answered one at a time in the order of the schedule: output, files, fuel and what was read are the same as without workers. Node 24, Chrome 137, Firefox 153 and Safari 27; elsewhere, and on a phone, all stays on one thread. The worker that has the run starts them itself (at most three in a browser).
+- **What is sent to a program that takes events (`poll_event`) ends its wait for typing** in a long-running job: the read answers `EAGAIN`, as it does for a signal, and the program goes back to its events.
+- **A process of a job may start a package's own build (`tool.continuation`) that could take more memory than the descriptor gives a process.** It runs, and ends with `SIGKILL` once it does take more. Before, starting it said `ENOEXEC`.
 - **Breaking: pin the `stopping` build of a program that others start** (`wasiProcV3Build(…, { lowering: 'stopping' })`; `fork` is
   gone). A pinned `static` build is not taken for these. The `stopping` one is taken wherever a program runs, so a package needs no other.
 - **Functions with up to 16,000 locals nest as deep as any other** in a program that can be stopped. Those of more than 8,000 went only as deep as in a one-shot run.

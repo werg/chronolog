@@ -1,8 +1,9 @@
 /** The Node reducer host (docs/KERNEL_WORKER.md): reducer workers on `worker_threads`. */
 import { Worker } from 'node:worker_threads'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
-import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
+import { createWorkerReducerHost, type WorkerReducerHost, type WorkerReducerHostOptions } from '@chronolog/materializer/reducer-host'
 import { createWasiRunLane, type WasiRunLane } from '@chronolog/materializer'
+import { nodeReducerEndpoint } from './reducer-endpoints.js'
 
 /** The pool's size and timing (`WorkerReducerHostOptions`) pass through unchanged. */
 export interface NodeReducerHostOptions extends Pick<WorkerReducerHostOptions, 'maxWorkers' | 'nestedWorkers' | 'agingMs' | 'startupTimeoutMs' | 'idleMs' | 'spareAfterMs'> {
@@ -18,32 +19,6 @@ export interface NodeReducerHostOptions extends Pick<WorkerReducerHostOptions, '
    * runs reducer calls in process until then instead of compiling two workers at once.
    */
   readonly deferStart?: boolean
-}
-
-/** The parts of a Node `worker_threads` Worker a reducer endpoint uses. */
-export interface NodeReducerWorker {
-  postMessage(message: unknown, transfer?: readonly ArrayBuffer[]): void
-  on(event: 'message', listener: (message: unknown) => void): unknown
-  on(event: 'error', listener: (error: Error) => void): unknown
-  on(event: 'exit', listener: (code: number) => void): unknown
-  ref(): void
-  unref(): void
-  terminate(): Promise<number>
-}
-
-export function nodeReducerEndpoint(worker: NodeReducerWorker): ReducerWorkerEndpoint {
-  // Idle reducer workers never keep the process alive.
-  worker.unref()
-  return {
-    postMessage: (message, transfer) => { worker.postMessage(message, transfer === undefined ? [] : transfer) },
-    onMessage: listener => { worker.on('message', listener) },
-    onError: listener => {
-      worker.on('error', listener)
-      worker.on('exit', code => { listener(new Error(`REDUCER_WORKER_EXIT: ${code}`)) })
-    },
-    setBusy: busy => { if (busy) worker.ref(); else worker.unref() },
-    terminate: () => worker.terminate(),
-  }
 }
 
 const NODE_REDUCER_HOST_OPTIONS = optionKeys<NodeReducerHostOptions>()([

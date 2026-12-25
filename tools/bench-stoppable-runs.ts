@@ -26,7 +26,7 @@ import {
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from '../packages/materializer/src/wasm-continuation-compiler.js'
-import { nodeReducerEndpoint } from '../packages/peer-session/src/reducer-host-node.js'
+import { nodeReducerEndpoint } from '../packages/peer-session/src/reducer-endpoints.js'
 
 const argv = process.argv.slice(2)
 const flag = (name: string, fallback: number): number => {

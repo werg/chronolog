@@ -91,9 +91,9 @@ export interface WasmContinuationQuantumOptions {
    * Optional callback receiving the live guest linear memory right after instantiation. With
    * `lazyMemory`, `residency` is how the host makes a range resident before it reads or writes it.
    * `stopNext`, called from a host import, has the program ask `shouldYield` at its next stop.
-   * `asksSignals`: the program asks for its signals itself.
+   * `asksSignals`: the program asks for its signals itself. `takesEvents`: and for what else is sent to it.
    */
-  readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global, residency: ContinuationResidency | undefined, stopNext: () => void, asksSignals: boolean) => void
+  readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global, residency: ContinuationResidency | undefined, stopNext: () => void, asksSignals: boolean, takesEvents: boolean) => void
   /**
    * Resume a resident program (`WASM_CONTINUATION_RESIDENT_TRANSFORM`) without its memory image:
    * the checkpoint's memory is empty and each page is filled from here when the program or the host
@@ -515,6 +515,8 @@ interface ModuleImportInfo {
   readonly handlesSignals: boolean
   /** Whether it asks for its signals itself: a wait of such a program is not ended for it (`Wait` in wasm-pausing.ts). */
   readonly asksSignals: boolean
+  /** Whether it takes what is sent to it (`poll_event`): its wait for typing ends for that too. */
+  readonly takesEvents: boolean
   /** Whether it takes its signals through its `raise`, where it goes on after a stop and where it waits. */
   readonly raises: boolean
   /** Whether the module imports its guest linear memory (`PAUSE_MODULE.PAUSE_MEMORY`) for zero-copy changeover. */
@@ -529,12 +531,13 @@ function inspectModuleImports(module: WebAssembly.Module): ModuleImportInfo {
   if (info === undefined) {
     const imports = WebAssembly.Module.imports(module)
     const has = (module: string, name: string): boolean => imports.some(i => i.module === module && i.name === name)
-    const raises = has(PAUSE_MODULE, 'signal'), asksSignals = has('wasi_ext', 'sig_next') || (!raises && has('chronolog_proc', 'poll_event'))
+    const raises = has(PAUSE_MODULE, 'signal'), takesEvents = has('chronolog_proc', 'poll_event'), asksSignals = has('wasi_ext', 'sig_next') || (!raises && takesEvents)
     info = {
       imports,
       hasDynamicLinking: imports.some(i => i.module === 'env' && i.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, i.name)),
       handlesSignals: raises || asksSignals,
       asksSignals,
+      takesEvents,
       raises,
       importsMemory: imports.some(i => i.module === PAUSE_MODULE && i.kind === 'memory' && i.name === PAUSE_MEMORY),
       allFunctionImports: imports.every(i => i.kind === 'function' || (i.module === PAUSE_MODULE && i.kind === 'memory' && i.name === PAUSE_MEMORY)),
@@ -1630,7 +1633,7 @@ export async function runContinuationParts(
   const sideOf = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   try {
     sliceGlobal = globalExport(instance, PAUSE_SLICE)
-    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals)
+    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals, importInfo.takesEvents)
     if (promotedFromWarm !== undefined) {
       // Zero-copy promotion from a fully-resident guarded warm instance to the unguarded variant:
       // the unguarded module imported `promotedFromWarm.memory` directly, so zero bytes are copied.
@@ -1770,7 +1773,7 @@ export async function runContinuationParts(
               calls = new StoppableCalls(modules)
               restoreGlobals(instance, program.globals, liveGlobals)
               globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
-              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals)
+              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals, importInfo.takesEvents)
               sliceGlobal.value = stepSliceMark
               from = modules.frames.unpackFrames(result.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
               perfCount('wasm-continuation.mid-step-promote')

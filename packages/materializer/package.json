@@ -18,6 +18,7 @@
     "./wasi-proc-v3-derivation": "./src/wasi-proc-v3-derivation.ts",
     "./reducer-worker": "./src/reducer-worker.ts",
     "./wasi-run-lane": "./src/wasi-run-lane.ts",
+    "./process-workers": "./src/process-workers.ts",
     "./builtin-runtime": "./src/builtin-runtime.ts",
     "./builtin-need": "./src/builtin-need.ts",
     "./program-start": "./src/program-start.ts",

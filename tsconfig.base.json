@@ -85,6 +85,9 @@
       "@chronolog/materializer/reducer-worker": [
         "./packages/materializer/src/reducer-worker.ts"
       ],
+      "@chronolog/materializer/process-workers": [
+        "./packages/materializer/src/process-workers.ts"
+      ],
       "@chronolog/materializer/wasi-run-lane": [
         "./packages/materializer/src/wasi-run-lane.ts"
       ],

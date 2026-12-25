@@ -304,6 +304,8 @@ interface HostProcess {
   stopNext: () => void
   /** It asks for its signals itself. */
   asksSignals: boolean
+  /** It takes what is sent to it (`poll_event`). */
+  takesEvents: boolean
   readonly ext: WasiExt<QuantumFd>
   nextFd: number
   keepResult: boolean
@@ -2048,6 +2050,8 @@ function buildQuantumWasiHost(init: {
     me.stopped = true
     return CALL_STOPS
   }
+  /** Neither a signal nor the answer to a request, for which a process waits as such. */
+  const isEvent = (d: ProcInboxDelivery): boolean => d.kind !== 'signal' && d.kind !== 'http'
   /** The process waits for something `outside` the job, or for one of `ends`. One that asks for its signals itself hears of them first. */
   const waitFor = (outside: OutsideWait, ends: readonly PipeEnd[] = []): number => {
     if (me.asksSignals && signalled()) return 6
@@ -2547,7 +2551,7 @@ function buildQuantumWasiHost(init: {
   }
   function addProcess(pid: number, launch: ProcessLaunch, table: ExtDescriptors<QuantumFd>, name = (launch.args[0] ?? '').slice(0, 256)): HostProcess {
     const proc: HostProcess = {
-      pid, name, guest: new ResidentGuestMemory(), fuel: restoring, turnStart: 0n, usedBefore: 0n, stopNext: () => undefined, asksSignals: false,
+      pid, name, guest: new ResidentGuestMemory(), fuel: restoring, turnStart: 0n, usedBefore: 0n, stopNext: () => undefined, asksSignals: false, takesEvents: false,
       ext: makeExt(table), nextFd: 4, ...launched(launch), keepResult: false, lastOut: new Uint8Array(0), rngCounter: 0,
       stopped: false, wants: null, yields: false, starts: null, started: undefined,
     }
@@ -2782,7 +2786,9 @@ function buildQuantumWasiHost(init: {
         const waits = tty !== undefined && tty.blockingStdin !== false && (termios.lflag & ICANON || termios.cc[VMIN] !== 0)
         if (total === 0 && asked > 0 && waits) {
           if (stdinNonblock) return 6
-          return waitFor({ stdin: true })
+          // A program with events of its own goes back to them when one comes: the read says AGAIN
+          if (me.takesEvents && inbox.some(isEvent)) return 6
+          return waitFor(me.takesEvents ? { stdin: true, event: true } : { stdin: true })
         }
         return 0
       }
@@ -3568,7 +3574,7 @@ function buildQuantumWasiHost(init: {
   // What has come since the last step wakes those that wait for it
   for (const { pid, outside } of schedule.outside()) {
     me = processes.get(pid)!
-    if ((outside.until !== undefined && outside.until <= init.timeMs) || (outside.event === true && inbox.some(d => d.kind !== 'signal')) ||
+    if ((outside.until !== undefined && outside.until <= init.timeMs) || (outside.event === true && inbox.some(isEvent)) ||
         (outside.http !== undefined && inbox.some(d => d.kind === 'http' && d.requestId === outside.http)) ||
         (outside.stdin === true && (stdinOff < stdinBuf.byteLength || (tty !== undefined && terminalReadable().eof)))) schedule.wake(pid)
   }
@@ -3589,12 +3595,13 @@ function buildQuantumWasiHost(init: {
       me.stopped = me.yields = false
       me.wants = null
     },
-    bindMemory: (memory: WebAssembly.Memory, counter: WebAssembly.Global, resident: ContinuationResidency | undefined, stopNext: () => void, asksSignals: boolean): void => {
+    bindMemory: (memory: WebAssembly.Memory, counter: WebAssembly.Global, resident: ContinuationResidency | undefined, stopNext: () => void, asksSignals: boolean, takesEvents: boolean): void => {
       me.guest.exported = memory
       me.guest.residency = resident
       me.fuel = counter
       me.stopNext = stopNext
       me.asksSignals = asksSignals
+      me.takesEvents = takesEvents
     },
     /** Its turn is over, for which it paid `used`. Where the program goes on by itself until it stops, it begins to wait now. */
     pause: (used: number): void => {
@@ -4817,7 +4824,6 @@ async function runStep(
     if (saved.format !== WASM_PROCESS_FORMAT || !CAS_REF_RE.test(saved.program)) invalid()
     if (pid !== 1) host!.launch(pid, { args: saved.args, env: saved.env, cwd: saved.cwd })
     const its = saved.program === programRef ? program : await readContinuationProgram(cas, saved.program, readPart, true)
-    assertContinuationProgramAdmitted(its.maxMemoryBytes, options.descriptorMaxMemoryBytes)
     nodes.delete(pid)
     return open(pid, {
       program: its, entry: pid === 1 ? entryName : '_start', args: pid === 1 ? args : [], base: BigInt(saved.base ?? '0'),
@@ -4875,7 +4881,7 @@ async function runStep(
       if (!(error instanceof WasmModuleRejectedError)) throw error
     }
     const start = made?.program.entries.find(e => e.name === '_start')
-    if (made === null || start === undefined || coerceQuantumArgs(start, []) === undefined || made.program.maxMemoryBytes > options.descriptorMaxMemoryBytes) {
+    if (made === null || start === undefined || coerceQuantumArgs(start, []) === undefined) {
       host!.refuseChild(child)
       host!.answer(pid, NOT_A_PROGRAM)
       return
@@ -4914,8 +4920,12 @@ async function runStep(
     if (host === null) return res
     const { schedule } = host, starts = host.starts()
     asked = starts !== null
-    const over = res.status === 'returned' || !schedule.live(pid) ? null : schedule.holds(pid, proc.bytes)
-    for (let next = over; next !== null; next = schedule.over()) end(next, { exitCode: 0, signal: SIGKILL })
+    if (res.status !== 'returned' && schedule.live(pid)) {
+      schedule.holds(pid, proc.bytes)
+      // A package's own build may say that it could take more than the descriptor gives a process: it runs, and ends once it does
+      if (proc.bytes > options.descriptorMaxMemoryBytes) end(pid, { exitCode: 0, signal: SIGKILL })
+    }
+    for (let next = schedule.over(); next !== null; next = schedule.over()) end(next, { exitCode: 0, signal: SIGKILL })
     if (!schedule.live(pid)) {
       // A child it had just started has no program yet, and nobody who hears of it
       if (starts !== null && starts !== 'fork') host.refuseChild(starts.pid)

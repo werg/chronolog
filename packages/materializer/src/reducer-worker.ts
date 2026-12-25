@@ -16,6 +16,7 @@ import type { DeriveHost } from './derive-bridge.js'
 import type { DerivationJobEnv } from './derivation-job.js'
 import type * as Continuations from './wasm-continuation-prototype.js'
 import { MACHINE_BUILTIN_ID } from './machine-name.js'
+import type { ProcessWorkers } from './process-workers.js'
 import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
 import {
   fromWireError, parseCasStoreKey, toWireError,
@@ -31,6 +32,8 @@ export interface ReducerWorkerPort {
 export interface ServeReducerWorkerOptions {
   /** Build the SQLite-CAS driver from the module the session posted (null: the worker's own default). */
   readonly loadSqliteDriver?: (module: WebAssembly.Module | null) => Promise<SqliteBuiltinDriver>
+  /** Where the processes of a WASI run may compute while others do. */
+  readonly processWorkers?: ProcessWorkers
   /** Byte bound of each worker CAS cache (default 48 MiB). */
   readonly cacheBytes?: number
   /**
@@ -501,7 +504,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         }
         const call = (cas: ContentAddressedStore, registry?: DerivationJobEnv['jetRegistry']) => async () => {
           const [{ runDerivationJob }] = await Promise.all([import('./derivation-job.js'), continuations()])
-          return runDerivationJob(message.job, { ...hosted, cas, ...(registry === undefined ? {} : { jetRegistry: registry }) })
+          return runDerivationJob(message.job, { ...hosted, cas, ...(registry === undefined ? {} : { jetRegistry: registry }), ...(options.processWorkers === undefined ? {} : { processWorkers: options.processWorkers }) })
         }
         if (message.loopback !== undefined) {
           // In process the session's jets apply, as in a bare sandbox; on a worker, those it sent

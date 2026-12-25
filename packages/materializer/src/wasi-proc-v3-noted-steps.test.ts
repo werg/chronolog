@@ -9,7 +9,7 @@ import './reducer-host-local.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import { REPLAY_MAX_STEPS, readReplayCheckpoint, type ReplayCheckpoint } from './wasm-replay-checkpoint.js'
+import { REPLAY_MAX_STEPS, readReplayCheckpoint, replayBase, type ReplayCheckpoint } from './wasm-replay-checkpoint.js'
 
 // Small steps are noted and not saved (`wasm-replay-checkpoint.ts`): every device gives the same checkpoints and ends alike.
 
@@ -139,6 +139,11 @@ describe.each(['public', 'private'] as const)('steps of a %s process that save n
 })
 
 describe('a noted step', () => {
+  it('has a node that is no text name no saved checkpoint', () => {
+    expect(replayBase({ bytes: Uint8Array.of(0xff, 0xfe, 0x00, 0x7b), links: [] })).toBeUndefined()
+    expect(replayBase({ bytes: Uint8Array.of(0x7b, 0xff, 0x7d), links: [] })).toBeUndefined()
+  })
+
   it('is made again once, and a long session saves its memory from time to time', async () => {
     const s = await setup()
     const outputs = await s.type(Array.from({ length: REPLAY_MAX_STEPS + 3 }, () => 'a'), () => ({ cas: s.cas }))
