@@ -49,7 +49,7 @@ const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
 export const WASI_EXT_IMPORT_MODULE = 'wasi_ext'
 // Each call returns a single i32 errno. Only mmap's offset is i64.
 const wasiExtParams = new Map<string, number>([
-  ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['waitpid', 3], ['mmap', 7],
+  ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['proc_exec', 6], ['waitpid', 3], ['mmap', 7],
   ['munmap', 2], ['mprotect', 3], ['msync', 3], ['sock_open', 3], ['sock_bind', 3],
   ['sock_listen', 2], ['sock_accept', 2], ['sock_connect', 3], ['sock_poll', 3],
   ['fd_stat', 2], ['path_stat', 5],

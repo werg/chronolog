@@ -230,8 +230,15 @@ export class ExtDescriptors<F extends FileDescription> {
     for (const fd of [...this.handles.keys()]) this.close(fd)
   }
 
-  inherit(pid = 0): ExtDescriptors<F> {
-    const child = new ExtDescriptors(new Map(this.files), this.net, pid, this.pid, this.first)
+  /** The table of the program that takes this process's place (`proc_exec`): its descriptors, until the actions close some. */
+  replacement(): ExtDescriptors<F> {
+    const next = this.inherit(this.pid, this.ppid)
+    for (const fd of this.nonblock) next.nonblock.add(fd)
+    return next
+  }
+
+  inherit(pid = 0, ppid = this.pid): ExtDescriptors<F> {
+    const child = new ExtDescriptors(new Map(this.files), this.net, pid, ppid, this.first)
     for (const [fd, id] of this.handles) {
       this.net.endpoints.get(id)!.refs++
       child.handles.set(fd, id)
@@ -270,8 +277,13 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly schedule: ProcessSchedule
   /** What a pipe takes from this process before it waits: more from one that cannot be stopped there. */
   readonly capacity: number
-  /** Starts the child, whose PID is the schedule's next, with the table it is to have, and stops for it if it runs first. An errno when it cannot. */
-  readonly start: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => number
+  /**
+   * Starts the child, whose PID is the schedule's next, with the table it is to have, and stops for it if it runs first. An errno
+   * when it cannot. `replaces`: the program takes the place of this process (`proc_exec`) and no child is made.
+   */
+  readonly start: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions, replaces: boolean) => number
+  /** Ends the program that has started its replacement, in a host that does not stop it (`started`). */
+  readonly leave?: () => never
   /** The process stops at this call. `again`: when it goes on it makes the call again; `after`: it goes on after it. */
   readonly stop: (how: 'again' | 'after' | 'yields') => number
   /** For a start that has to be asked again: the child, or the errno of one whose program does not run. */
@@ -512,15 +524,17 @@ export class WasiExt<F extends FileDescription> {
     return 0
   }
 
-  private spawn(pathPtr: number, pathLen: number, argv: number, len: number, actions: number, count: number, out: number): number {
+  /** `posix_spawn`, and `proc_exec`, which has nowhere to write a PID (`out` null). */
+  private spawn(pathPtr: number, pathLen: number, argv: number, len: number, actions: number, count: number, out: number | null): number {
+    const replaces = out === null
     const { scheduler } = this.host, { schedule } = scheduler, started = scheduler.started?.()
     if (typeof started === 'number') return started
-    if (started !== undefined) { this.put(out, started.pid); return 0 }
+    if (started !== undefined) { this.put(out!, started.pid); return 0 }
     this.host.charge()
     const limits = this.host.spawnLimits ?? SPAWN_LIMITS
     if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > limits.argBytes || count < 0 || count > 256) return INVAL
-    if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || !this.valid(out, 4)) return FAULT
-    if (schedule.childrenOf(this.table.pid) >= limits.children || schedule.nextPid >= PID_MAX) return AGAIN
+    if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || (!replaces && !this.valid(out, 4))) return FAULT
+    if (!replaces && (schedule.childrenOf(this.table.pid) >= limits.children || schedule.nextPid >= PID_MAX)) return AGAIN
     this.host.charge(pathLen + len + count * 12)
     const path = this.text(pathPtr, pathLen)
     if (path === undefined) return INVAL
@@ -531,8 +545,8 @@ export class WasiExt<F extends FileDescription> {
     const args = len ? argText.split('\0') : [path]
     if (args.at(-1) === '') args.pop()
     if (args.length > limits.args) return INVAL
-    const pid = schedule.nextPid
-    const child = this.table.inherit(pid), view = this.view()
+    const pid = replaces ? this.table.pid : schedule.nextPid
+    const child = replaces ? this.table.replacement() : this.table.inherit(pid), view = this.view()
     const options: { env?: Record<string, string>; cwd?: string; maxFuel?: number } = {}
     let runs = false
     try {
@@ -555,11 +569,12 @@ export class WasiExt<F extends FileDescription> {
         else rc = INVAL
         if (rc) return rc
       }
-      const errno = scheduler.start(path, args, child, options)
+      const errno = scheduler.start(path, args, child, options, replaces)
       if (errno !== 0) return errno
       runs = true
       if (scheduler.started !== undefined) return scheduler.stop('again')
-      this.put(out, pid)
+      if (replaces) scheduler.leave!()
+      this.put(out!, pid)
       return 0
     } finally {
       if (!runs) child.closeHandles()
@@ -799,6 +814,8 @@ export class WasiExt<F extends FileDescription> {
     },
     posix_spawn: (path: number, n: number, argv: number, len: number, actions: number, count: number, out: number) =>
       this.spawn(path, n, argv, len, actions, count, out),
+    proc_exec: (path: number, n: number, argv: number, len: number, actions: number, count: number) =>
+      this.spawn(path, n, argv, len, actions, count, null),
     waitpid: (pid: number, out: number, options: number) => {
       this.host.charge()
       if (options & ~1) return INVAL

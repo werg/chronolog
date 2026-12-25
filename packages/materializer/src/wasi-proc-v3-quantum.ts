@@ -326,7 +326,13 @@ interface HostProcess {
   /** Since when it waits in a `poll`, in milliseconds. */
   pollSince?: number | undefined
   /** What it has stopped for to start. */
-  starts: 'fork' | { readonly pid: number; readonly program: ChildProgram; readonly maxFuel?: number } | null
+  starts: 'fork' | {
+    readonly pid: number; readonly program: ChildProgram; readonly maxFuel?: number
+    /** Of a `proc_exec`: what takes the process's place; `pid` is its own. */
+    readonly replaces?: { readonly launch: ProcessLaunch; readonly table: ExtDescriptors<QuantumFd> }
+  } | null
+  /** Its program is not the one it began with (`proc_exec`). */
+  replaced: boolean
   /** The answer to that, for when it asks again. */
   started: number | { readonly pid: number } | undefined
 }
@@ -345,6 +351,7 @@ interface StoredJobProcess {
   readonly pollSince?: number
   readonly started?: number | { readonly pid: number }
   readonly asksSignals?: true
+  readonly replaced?: true
   /** `HostProcess.caught`, in decimal, and `pending`. */
   readonly caught?: string
   readonly pending?: readonly number[]
@@ -389,6 +396,8 @@ interface StoredImage {
 interface StoredProcess extends StoredImage, ProcessLaunch {
   readonly format: typeof WASM_PROCESS_FORMAT
   readonly program: string
+  /** The first process's: another program has taken its place (`proc_exec`), with a launch of its own. */
+  readonly replaced?: true
   /** What its counter showed when it was copied (`fork`). */
   readonly base?: string
 }
@@ -2557,7 +2566,7 @@ function buildQuantumWasiHost(init: {
           return started
         },
         /** The child is there at once. Its program is looked up while its parent is stopped, and one that is none is taken back (`refuseChild`). */
-        start(named, args, child, options) {
+        start(named, args, child, options, replaces) {
           const path = named.replace(/^(?:\/usr)?\/bin\//u, '/pkg/'), name = packageCommand(path)
           let program: ChildProgram
           if (name !== null) {
@@ -2573,10 +2582,16 @@ function buildQuantumWasiHost(init: {
             program = { bytes }
           }
           pay(PROCESS_START_FUEL)
+          const launch = { args, env: options.env ?? me.launch.env, cwd: options.cwd ?? me.launch.cwd }
+          const most = options.maxFuel === undefined ? {} : { maxFuel: options.maxFuel }
+          if (replaces) {
+            me.starts = { pid: me.pid, program, ...most, replaces: { launch, table: child } }
+            return 0
+          }
           const pid = schedule.start(me.pid, { ends: child.pipeEnds() })
           if (typeof pid === 'string') return pid === 'EAGAIN' ? 6 : 48
-          addProcess(pid, { args, env: options.env ?? me.launch.env, cwd: options.cwd ?? me.launch.cwd }, child)
-          me.starts = { pid, program, ...(options.maxFuel === undefined ? {} : { maxFuel: options.maxFuel }) }
+          addProcess(pid, launch, child)
+          me.starts = { pid, program, ...most }
           return 0
         },
       },
@@ -2618,7 +2633,7 @@ function buildQuantumWasiHost(init: {
     const proc: HostProcess = {
       pid, name, guest: new ResidentGuestMemory(), fuel: restoring, turnStart: 0n, usedBefore: 0n, stopNext: () => undefined, asksSignals: false, takesEvents: false,
       caught: 0n, pending: [], ext: makeExt(table), nextFd: 4, ...launched(launch), keepResult: false, lastOut: new Uint8Array(0), rngCounter: 0,
-      stopped: false, wants: null, yields: false, starts: null, started: undefined,
+      stopped: false, wants: null, yields: false, starts: null, started: undefined, replaced: false,
     }
     processes.set(pid, proc)
     return proc
@@ -2646,6 +2661,7 @@ function buildQuantumWasiHost(init: {
     proc.rngCounter = p.rng ?? 0
     proc.started = p.started
     proc.asksSignals = p.asksSignals === true
+    proc.replaced = p.replaced === true
     proc.caught = BigInt(p.caught ?? 0)
     proc.pending = [...p.pending ?? []]
     if (p.pollSince !== undefined) proc.pollSince = p.pollSince
@@ -3740,10 +3756,25 @@ function buildQuantumWasiHost(init: {
       child.lastOut = from.lastOut
       child.asksSignals = from.asksSignals
       child.caught = from.caught
+      child.replaced = from.replaced
       child.started = { pid: 0 }
       return { pid }
     },
     end,
+    /** The program that `pid` asked for takes its place (`proc_exec`): the process stays what the others know of it. */
+    replace: (pid: number, { launch, table }: { readonly launch: ProcessLaunch; readonly table: ExtDescriptors<QuantumFd> }): void => {
+      const was = processes.get(pid)!, kept = new Set(table.files.values())
+      me = was
+      for (const file of was.ext.table.files.values()) if (!kept.has(file)) flush(file, true)
+      // The new ends first: a pipe that only this process holds stays
+      for (const end of table.pipeEnds()) schedule.open(pid, end)
+      was.ext.table.closeHandles()
+      schedule.holds(pid, 0)
+      const proc = addProcess(pid, launch, table)
+      Object.assign(proc, { nextFd: was.nextFd, rngCounter: was.rngCounter, pending: was.pending, replaced: true })
+      me = proc
+    },
+    replaced: (pid: number): boolean => processes.get(pid)?.replaced === true,
     /** Those that a `kill` has ended since this was asked. */
     killed: (): readonly { readonly pid: number; readonly signal: number }[] => {
       const gone = ended
@@ -3771,7 +3802,7 @@ function buildQuantumWasiHost(init: {
       const src = chronologFs?.work(saveContent)
       const { nextPid } = schedule, first = processes.get(1), asked = new Set(schedule.outside().map(({ outside }) => outside.http))
       // One process without pipes has its descriptors' own numbers there
-      const several = !alone || schedule.size > 1 || first === undefined || schedule.pipes > 0 || schedule.terminal !== 1 || schedule.placeOf(1)?.group !== 1 || first.started !== undefined
+      const several = !alone || schedule.size > 1 || first === undefined || schedule.pipes > 0 || schedule.terminal !== 1 || schedule.placeOf(1)?.group !== 1 || first.started !== undefined || first.replaced
       if (several) extUsed = true
       const openFds: StoredOpenFd[] = [], saved = new Map<QuantumFd, number>()
       // A shared mapping holds an open description even after its last fd closes. It has a negative number.
@@ -3802,6 +3833,7 @@ function buildQuantumWasiHost(init: {
           ...(p.rngCounter > 0 ? { rng: p.rngCounter } : {}), ...(p.keepResult ? { result: bytesToBase64(p.lastOut) } : {}),
           ...(p.pollSince === undefined ? {} : { pollSince: p.pollSince }), ...(p.started === undefined ? {} : { started: p.started }),
           ...(p.asksSignals ? { asksSignals: true as const } : {}),
+          ...(p.replaced ? { replaced: true as const } : {}),
           ...(p.caught !== 0n ? { caught: p.caught.toString() } : {}),
           ...(p.pending.length > 0 ? { pending: [...p.pending] } : {}),
         }
@@ -4946,11 +4978,13 @@ async function runStep(
     if (found === null) throw new MissingDependencyError(hash, 'cas')
     const saved = JSON.parse(decodeUtf8(found.bytes)) as StoredProcess
     if (saved.format !== WASM_PROCESS_FORMAT || !CAS_REF_RE.test(saved.program)) invalid()
-    if (pid !== 1) host!.launch(pid, { args: saved.args, env: saved.env, cwd: saved.cwd })
+    // The first process has its launch from the job, unless another program has taken its place
+    const own = pid === 1 && saved.replaced !== true
+    if (!own) host!.launch(pid, { args: saved.args, env: saved.env, cwd: saved.cwd })
     const its = saved.program === programRef ? program : await readContinuationProgram(cas, saved.program, readPart, true)
     nodes.delete(pid)
     return open(pid, {
-      program: its, entry: pid === 1 ? entryName : '_start', args: pid === 1 ? args : [], base: BigInt(saved.base ?? '0'),
+      program: its, entry: own ? entryName : '_start', args: own ? args : [], base: BigInt(saved.base ?? '0'),
       source: { ref: saved.program, linked: found.links.includes(parseCasRef(saved.program)) },
     }, { kind: 'image', image: saved, links: found.links, key: `${partition}:${node.ref}` })
   }
@@ -4958,7 +4992,9 @@ async function runStep(
   const store = async (proc: StepProcess): Promise<void> => {
     const { pid, start: { source, base } } = proc, { image, links, ...memory } = await proc.save(), launch = host!.launchOf(pid)
     const node: StoredProcess = {
-      format: WASM_PROCESS_FORMAT, program: source.ref, ...(pid === 1 ? { args: [], env: {}, cwd: '/' } : { args: launch.args, env: launch.env, cwd: launch.cwd }),
+      format: WASM_PROCESS_FORMAT, program: source.ref,
+      ...(pid === 1 && !host!.replaced(1) ? { args: [], env: {}, cwd: '/' } : { args: launch.args, env: launch.env, cwd: launch.cwd }),
+      ...(pid === 1 && host!.replaced(1) ? { replaced: true as const } : {}),
       ...(base > 0n ? { base: base.toString() } : {}), ...image,
     }
     const ref = casRef(await cas.put(utf8(canonicalJson(node as unknown as JsonValue)), [...links, ...(source.linked ? [parseCasRef(source.ref)] : [])], partition))
@@ -4993,7 +5029,7 @@ async function runStep(
       await open(answer.pid, { ...proc.start, base: proc.used }, { kind: 'copy', of: proc })
       return
     }
-    const child = started.pid
+    const child = started.pid, { replaces } = started
     let made: Awaited<ReturnType<typeof startedProgram>> = null, given: QuantumProgram | null = null
     try {
       if ('command' in started.program) {
@@ -5006,11 +5042,18 @@ async function runStep(
     }
     const start = made?.program.entries.find(e => e.name === '_start')
     if (made === null || start === undefined || coerceQuantumArgs(start, []) === undefined) {
-      host!.refuseChild(child)
+      if (replaces === undefined) host!.refuseChild(child)
+      else replaces.table.closeHandles()
       host!.answer(pid, NOT_A_PROGRAM)
       return
     }
-    host!.answer(pid, { pid: child })
+    if (replaces === undefined) host!.answer(pid, { pid: child })
+    else {
+      host!.replace(pid, replaces)
+      live.get(pid)?.close()
+      live.delete(pid)
+      nodes.delete(pid)
+    }
     const launch = host!.launchOf(child)
     if (given !== null) host!.launch(child, { ...launch, env: { ...given.defaults, ...launch.env } })
     starts.set(child, { program: made.program, entry: '_start', args: [], source: { ref: made.ref, linked: given?.programRef === undefined }, base: 0n })
@@ -5062,7 +5105,10 @@ async function runStep(
     for (let next = schedule.over(); next !== null; next = schedule.over()) end(next, { exitCode: 0, signal: SIGKILL })
     if (!schedule.live(pid)) {
       // A child it had just started has no program yet, and nobody who hears of it
-      if (starts !== null && starts !== 'fork') host.refuseChild(starts.pid)
+      if (starts !== null && starts !== 'fork') {
+        if (starts.replaces === undefined) host.refuseChild(starts.pid)
+        else starts.replaces.table.closeHandles()
+      }
       return null
     }
     if (res.status === 'returned') {

@@ -114,6 +114,8 @@ pub enum Turn {
     After,
     Fork { pid_out: u32 },
     Start { exe: usize, launch: Launch, table: Table, max_fuel: Option<u64>, pid_out: u32 },
+    /// `proc_exec`: the program takes the place of the one that called.
+    Exec { exe: usize, launch: Launch, table: Table, max_fuel: Option<u64> },
 }
 
 fn turn<T>(how: Turn) -> Result<T, Stop> {
@@ -627,6 +629,13 @@ impl Shared {
         Table { files: table.files.clone(), handles: table.handles.clone(), nonblock: BTreeSet::new(), net: table.net, pid, ppid: table.pid }
     }
 
+    /// `table.replacement()`: the table of the program that takes this process's place.
+    fn replacement(&mut self, table: &Table) -> Table {
+        let mut next = self.inherit(table, table.pid);
+        (next.ppid, next.nonblock) = (table.ppid, table.nonblock.clone());
+        next
+    }
+
     fn askable(&self, topic: &str) -> bool {
         self.staged.iter().any(|(t, _)| t == topic)
     }
@@ -796,7 +805,7 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("deflate_raw", "iiii"), ("inflate_raw", "iiii"), ("spawn", "iiii"), ("last_out_len", ""), ("read_last_out", "ii"), ("zk_verify", "iiiii"),
     ]),
     ("wasi_ext", &[
-        ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("waitpid", "iii"), ("mmap", "iiiiiIi"), ("munmap", "ii"),
+        ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("proc_exec", "iiiiii"), ("waitpid", "iii"), ("mmap", "iiiiiIi"), ("munmap", "ii"),
         ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
         ("sock_connect", "iii"), ("sock_poll", "iii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
         ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
@@ -1027,6 +1036,11 @@ impl Process {
 
     pub fn depth(&self) -> u32 {
         self.depth
+    }
+
+    /// What `proc_exec` keeps of this process's part in the host, for the program that takes its place.
+    pub fn keep(&mut self, was: &Process) {
+        (self.next_fd, self.rng_counter) = (was.next_fd, was.rng_counter);
     }
 
     pub fn table_mut(&mut self) -> &mut Table {
@@ -1685,7 +1699,8 @@ impl Process {
                 // No `flush` host hook in a run: the replaced description needs no write-back.
                 Ok(sh.dup2(&mut self.table, s(0), s(1)))
             }
-            ("wasi_ext", "posix_spawn") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), s(6)),
+            ("wasi_ext", "posix_spawn") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), Some(s(6))),
+            ("wasi_ext", "proc_exec") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), None),
             ("wasi_ext", "waitpid") => {
                 sh.charge_host(inst, 0)?;
                 if s(2) & !1 != 0 {
@@ -2115,14 +2130,14 @@ impl Process {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn posix_spawn(&mut self, sh: &mut Shared, inst: &mut dyn Instance, path_ptr: i32, path_len: i32, argv: i32, len: i32, actions: i32, count: i32, out: i32) -> HostResult {
+    fn posix_spawn(&mut self, sh: &mut Shared, inst: &mut dyn Instance, path_ptr: i32, path_len: i32, argv: i32, len: i32, actions: i32, count: i32, out: Option<i32>) -> HostResult {
         sh.charge_host(inst, 0)?;
         if !(1..=4096).contains(&path_len) || !(0..=65536).contains(&len) || !(0..=256).contains(&count) {
             return Ok(ERRNO_INVAL);
         }
         {
             let mem = inst.memory();
-            if !valid(mem, path_ptr, i64::from(path_len)) || !valid(mem, argv, i64::from(len)) || !valid(mem, actions, i64::from(count) * 12) || !valid(mem, out, 4) {
+            if !valid(mem, path_ptr, i64::from(path_len)) || !valid(mem, argv, i64::from(len)) || !valid(mem, actions, i64::from(count) * 12) || out.is_some_and(|out| !valid(mem, out, 4)) {
                 return Ok(ERRNO_FAULT);
             }
         }
@@ -2141,7 +2156,10 @@ impl Process {
             return Ok(ERRNO_INVAL);
         }
         // It has its PID, and the job counts its pipe ends, once it is started (`reference.rs`)
-        let mut child = sh.inherit(&self.table, 0);
+        let mut child = match out {
+            Some(_) => sh.inherit(&self.table, 0),
+            None => sh.replacement(&self.table),
+        };
         let mut env: Option<Vec<(String, String)>> = None;
         let mut cwd: Option<String> = None;
         let mut max_fuel: Option<u64> = None;
@@ -2190,7 +2208,10 @@ impl Process {
             Ok(ERRNO_SUCCESS)
         })();
         match started {
-            Some((exe, launch)) => turn(Turn::Start { exe, launch, table: child, max_fuel, pid_out: out as u32 }),
+            Some((exe, launch)) => turn(match out {
+                Some(out) => Turn::Start { exe, launch, table: child, max_fuel, pid_out: out as u32 },
+                None => Turn::Exec { exe, launch, table: child, max_fuel },
+            }),
             None => {
                 sh.close_handles(&mut child);
                 result

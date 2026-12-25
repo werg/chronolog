@@ -2070,6 +2070,9 @@ class WasiExitSignal extends Error {
   }
 }
 
+/** A process whose program another takes the place of (`proc_exec`): what that is, is in its `ProcessTurn`. */
+class WasiReplaced extends Error {}
+
 /** A process that ends itself with a signal (`proc_kill`). */
 class WasiSignalled extends Error {
   constructor(readonly signal: number) { super(`WASI_SIGNAL:${signal}`) }
@@ -2411,6 +2414,8 @@ interface ProcessTurn {
   readonly scheduler: ExtScheduler<OpenFd>
   /** Why it stops: it waits, and then makes the call `again`; it goes on `after` the call, or `yields` and does so after the others; its turn is `over`; or it forks. */
   stop: 'again' | 'after' | 'yields' | 'over' | 'fork' | null
+  /** The program that takes the process's place when this one has left (`proc_exec`). */
+  replacement?: { readonly program: ResolvedProgram; readonly launch: ProcessLaunch; readonly budget: FuelBudget; readonly table: ExtDescriptors<OpenFd> }
   /** Its turn is over once its counter holds no more than this. */
   over: bigint
   /** The `fork` it stopped at: where the PID goes, and once that has been made its answer. */
@@ -3398,8 +3403,9 @@ function buildProcessHost(
     runtime.depthGlobal = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
     runtime.sliceGlobal = exports[PAUSE_SLICE] as WebAssembly.Global | undefined
   }
-  const flushAllControls = (): void => {
-    for (const entry of fds.values()) flushControl(entry)
+  /** `kept`: the descriptions that stay open in the program that takes this one's place. */
+  const flushAllControls = (kept?: ReadonlySet<OpenFd>): void => {
+    for (const entry of fds.values()) if (kept?.has(entry) !== true) flushControl(entry)
   }
   return {
     imports, dl, ext, runtime, bindInstance, syncFuelFromWasm, syncFuelToWasm, chargeHost, chargeOps, exhausted, started, fileProgram, childProgram, beginTurn, frameUnits, flushAllControls,
@@ -3479,13 +3485,15 @@ function* runJob(
   /** The proof guest stops every program where it waits: a job where one goes on instead has another order there. */
   const unprovable = (call: string): void => { if (shared.exactTraps) throw notProvable(call) }
 
-  const make = (pid: number, resolved: ResolvedProgram, given: ProcessLaunch, budget: FuelBudget, table: ExtDescriptors<OpenFd>, from?: JobProcess): JobProcess => {
+  /** `from`: what a `fork` copies. `was`: the state of the program that this one takes the place of. */
+  const make = (pid: number, resolved: ResolvedProgram, given: ProcessLaunch, budget: FuelBudget, table: ExtDescriptors<OpenFd>, from?: JobProcess, was?: ProcessState): JobProcess => {
     const exact = shared.exactTraps && resolved.mod.stoppable !== undefined
     const own = exact ? { ...resolved, mod: exactForm(resolved.mod) } : resolved
     const state: ProcessState = {
-      table, output, nextFd: from?.state.nextFd ?? 4, rngCounter: 0, lastOut: from?.state.lastOut ?? new Uint8Array(0),
-      // A copy has its parent's dispositions, which are in its memory, and no signal that was queued
-      caught: from?.state.caught ?? 0n, pending: [],
+      table, output, nextFd: from?.state.nextFd ?? was?.nextFd ?? 4, rngCounter: was?.rngCounter ?? 0, lastOut: from?.state.lastOut ?? new Uint8Array(0),
+      // A copy has its parent's dispositions, which are in its memory, and no signal that was queued. A new program in a
+      // process's place takes no signal itself yet, and has those that are queued for it
+      caught: from?.state.caught ?? 0n, pending: was?.pending ?? [],
     }
     const stop = (how: NonNullable<ProcessTurn['stop']>): number => {
       turn.stop = how
@@ -3497,7 +3505,11 @@ function* runJob(
       scheduler: {
         schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
         open: () => [...procs.values()].flatMap(p => [...p.state.table.files.values()]),
-        start(named, args, child, options) {
+        leave() {
+          host.syncFuelFromWasm()
+          throw new WasiReplaced()
+        },
+        start(named, args, child, options, replaces) {
           const path = readable(() => shared.vfs.resolve(named, true))
           if (typeof path === 'number') return path
           const name = packageCommand(posixProcesses ? path.replace(/^(?:\/usr)?\/bin\//u, '/pkg/') : path)
@@ -3506,14 +3518,19 @@ function* runJob(
           if (typeof started === 'number') return started
           if (started.mod.stoppable === undefined && stackFull(shared)) return ERRNO_AGAIN
           host.started()
+          const launch = { args, env: { ...started.defaults, ...(options.env ?? given.env) }, cwd: options.cwd ?? given.cwd }
+          const its = within(budget, leastFuel(started.maxFuel, options.maxFuel))
+          if (replaces) {
+            turn.replacement = { program: started, launch, budget: its, table: child }
+            return 0
+          }
           const later = turn.inside > 0
           if (later) unprovable('posix_spawn')
           const next = schedule.start(pid, { ends: child.pipeEnds(), later })
           if (typeof next === 'string') return next === 'EAGAIN' ? ERRNO_AGAIN : ERRNO_NOMEM
           if (!later) stop('after')
           child.schedule = schedule
-          procs.set(next, make(next, started, { args, env: { ...started.defaults, ...(options.env ?? given.env) }, cwd: options.cwd ?? given.cwd },
-            within(budget, leastFuel(started.maxFuel, options.maxFuel)), child))
+          procs.set(next, make(next, started, launch, its, child))
           return 0
         },
       },
@@ -3548,6 +3565,21 @@ function* runJob(
     if (own.mod.stoppable === undefined || own.mod.dynamic) letOthersRun(host.imports, turn, () => { others(proc) })
     const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, libraries: from?.libraries ?? new Map<string, OpenLibrary>(), frames: null, image: null, away: null, asked: null, callsAway: 0, staysFor: 0, staysNext: 4 }
     return proc
+  }
+
+  /** The program that `proc` has started in its own place takes it: the process stays what the others know of it. */
+  const replace = (proc: JobProcess): void => {
+    const { program: its, launch, budget, table } = proc.turn.replacement!, { pid } = proc
+    proc.host.flushAllControls(new Set(table.files.values()))
+    // The new ends first: a pipe that only this process holds stays
+    for (const end of table.pipeEnds()) schedule.open(pid, end)
+    proc.state.table.closeHandles()
+    schedule.holds(pid, 0)
+    live.delete(proc)
+    proc.away?.end()
+    proc.live = proc.frames = proc.image = proc.away = proc.asked = null
+    table.schedule = schedule
+    procs.set(pid, make(pid, its, launch, budget, table, undefined, proc.state))
   }
 
   /** `proc` ended. */
@@ -3877,6 +3909,7 @@ function* runJob(
     try {
       let exitCode: number | null
       try { exitCode = yield* run(proc) } catch (error) {
+        if (error instanceof WasiReplaced) { replace(proc); return }
         if (!(error instanceof WasiExitSignal)) throw error
         exitCode = error.code
       }

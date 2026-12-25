@@ -7765,5 +7765,68 @@
    "users": []
   },
   "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-bf7a00a3ed860f8ea492dcfc1160f361eece34dba06aabd41c97cd1593923d3a\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"951e12e6937ab850a8527484d791d512126e7083cbc67e8f232c2a6ba839f832\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"3339d38ec6d1fd66ae552f04e1318621a7874e13ff3596aa14e2d34c7e9d454d\",\"postState\":\"d8c86b07b1bf3c0f4db7a3291dd76a985f80186c39c40b2d9a6c067fe3a63b99\",\"outputs\":\"aaffe8a3b555757d80bbb130666515d07c26c0dc11d848e01988bda658cc433a\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":730}}"
+ },
+ {
+  "name": "exec",
+  "scenario": {
+   "module": "wat/exec.wasm",
+   "args": [
+    "paths"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "packages": {
+    "who": {
+     "module": "wat/exec-who.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/exec.wasm",
+   "args": [
+    "paths"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "who": "cas:sha256-e92f82d32e8cbba7bc884d1804d5ee3e0cd9244c855a5246d720522156e955ad"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-a4984c4427afa2e94d37c6cbfdeb8b8f825bab8550cc21d5530789ecd4159069",
+     "bin": "paths",
+     "module": "wat/exec.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-e92f82d32e8cbba7bc884d1804d5ee3e0cd9244c855a5246d720522156e955ad",
+     "bin": "who",
+     "module": "wat/exec-who.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a4984c4427afa2e94d37c6cbfdeb8b8f825bab8550cc21d5530789ecd4159069\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"3656faf9acdc97f95af87c42bdb593c8db18f9b610a09b98fd430b26fa2b9add\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"5cbd6915a9f6dca12ad3e1c04968566c5105df91d48cf14410436e4557a4abf0\",\"outcome\":\"exit\",\"exitCode\":7,\"fuel\":{\"limit\":40000000,\"used\":5564}}"
  }
 ]

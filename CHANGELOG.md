@@ -14,6 +14,7 @@ Programs are compiled and charged differently, so this goes out as 0.5.0 and not
 - **A file without its owner's write bit is not written**: opening it for writing or truncating is `EACCES` (`chmod 444 f; echo y > f` succeeded), except where the run started with `UID=0`. Wasm processes and their proofs.
 - **File locks between the processes of a job**: `wasi_ext.fd_lock` takes, gives up and asks about whole-file locks, for a libc's `flock` and `fcntl` locks. Wasm processes and their proofs.
 - **`kill` works in long-running programs**: `wasi_ext.proc_kill` and `sig_catch`, `ENOSYS` there before, so `kill %1` in a terminal did nothing. Checkpoints keep the masks and queued signals.
+- **A real `exec`**: `wasi_ext.proc_exec` puts a program in the place of the one that calls, which keeps its PID, parent, children, descriptors, locks and queued signals. A libc that emulated it with a child left a husk that a signal killed while the program ran on. Wasm processes and their proofs.
 - **`link` answers `EPERM`** (it was `ENOTSUP` or `ENOSYS`): a drive cannot hold two names of one file, and programs that make hard links fall back on `EPERM`.
 - **`fsync` of a descriptor that is not open is `EBADF`**; it answered success.
 - **Processes of a `posix-processes-v1` run signal each other**: `wasi_ext.proc_kill` ends one that waits or computes (or the caller), and `sig_catch` names the signals a process takes itself. A libc has to call them; a first process that ends by a signal now says so (`signal`, exit code 128 + n) where the run was refused as out of fuel.

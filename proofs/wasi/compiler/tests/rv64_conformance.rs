@@ -1023,9 +1023,9 @@ impl Rv64Job {
             Ok(None) => return Ok(None),
             Err(end) => return classify(&mut self.sh, live, end).map(Some),
         };
-        if proc.compiled.header.whole {
+        if proc.compiled.header.whole && !matches!(how, Turn::Exec { .. }) {
             let call = match how {
-                Turn::Again | Turn::After => "wait",
+                Turn::Again | Turn::After | Turn::Exec { .. } => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
@@ -1059,6 +1059,21 @@ impl Rv64Job {
                     }
                 }
                 self.measure(pid, live.memory().len() as u64);
+            }
+            Turn::Exec { exe, launch, mut table, max_fuel } => {
+                let (compiled, image) = self.ctx.child(&self.sh, exe)?;
+                self.sh.schedule.holds(pid, 0);
+                for end in self.sh.pipe_ends(&table) {
+                    self.sh.schedule.open(pid, end);
+                }
+                table.pid = pid as i32;
+                let limits = self.sh.executables[exe].limits.max_fuel;
+                let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
+                let (sink, depth) = (proc.process.sink, proc.process.depth());
+                let new = Rv64JobProcess { compiled, image, budget, process: Process::build(launch, table, sink, depth), live: None };
+                let mut was = core::mem::replace(proc, new).process;
+                self.sh.close_handles(was.table_mut());
+                proc.process.keep(&was);
             }
             Turn::Fork { pid_out } => {
                 if self.measure(pid, live.memory().len() as u64) {
