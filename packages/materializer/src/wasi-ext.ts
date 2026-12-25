@@ -4,7 +4,7 @@ import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
 import { PROCESS_PIPE_ATOMIC, PROCESS_WORK_PER_SECOND, type OutsideWait, type PipeEnd, type ProcessSchedule } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
-const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14
+const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, SRCH = 71
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
 const NOMEM = 48, NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PERM = 63, PIPE = 64
 const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, MAX_DATAGRAMS = 256
@@ -304,6 +304,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly until?: (nanoseconds: bigint | null) => OutsideWait | undefined
   /** Starts a thread that is entered with `arg`: its ID, or an errno below zero. Without it a program has the one it began with. */
   readonly startThread?: (arg: number) => number
+  /** Throws what ends the thread that runs, and with the last one the process, with the status 0. */
+  readonly endThread: () => never
   /** The root directory, which a program that starts has open at 3 where its parent has closed that. */
   readonly root: () => F
   /** Every description that a live process of the job has a descriptor of. */
@@ -891,6 +893,16 @@ export class WasiExt<F extends FileDescription> {
     thread_start: (arg: number) => {
       this.host.charge()
       return this.host.scheduler.startThread?.(arg) ?? -AGAIN
+    },
+    /** The thread ends here, whatever it is in the middle of. */
+    thread_exit: () => {
+      this.host.charge()
+      return this.host.scheduler.endThread()
+    },
+    /** Ends the wait that another thread of the process may be in: its call answers `AGAIN`, `futex_wait` 0. */
+    thread_interrupt: (tid: number) => {
+      this.host.charge()
+      return this.host.scheduler.schedule.interruptThread(this.table.pid, tid) ? 0 : SRCH
     },
     /**
      * Waits at the word `at` of the memory until `futex_wake` (0) or for so many nanoseconds (2), without an end where that is

@@ -236,7 +236,9 @@ fn compiler_matches_all_runtime_cases_json_journals() {
         };
         let (inv, module) = request_value(&input, &dir).unwrap();
         let result = exec::run(inv, &module);
-        match (case["journal"].as_str(), case["unprovable"].as_str().or(case["refused"].as_str()), result) {
+        // Programs with threads are the reference engine's
+        let refused = if name.starts_with("threads-") { Some("wasi_ext.thread_start") } else { case["unprovable"].as_str().or(case["refused"].as_str()) };
+        match (case["journal"].as_str().filter(|_| refused.is_none()), refused, result) {
             (Some(journal), None, Ok(f)) if f.journal == journal.as_bytes() => matched += 1,
             (Some(journal), None, Ok(f)) => failures.push(format!("{name}:\n  runtime  {journal}\n  compiler {}", String::from_utf8_lossy(&f.journal))),
             (Some(_), None, Err(e)) => failures.push(format!("{name}: compiler failed: {e}")),
@@ -363,10 +365,10 @@ fn fork_clones_coroutine_directly_without_replay() {
     };
     let mut counters = exec::ExecCounters::default();
     let final_end = loop {
-        match host.sched.next() {
+        match host.sched.next(0) {
             Pick::Done(end) => break end,
             Pick::Deadlock => panic!("unexpected deadlock in fork-pipe"),
-            Pick::Run(pid) => {
+            Pick::Run(pid, _) => {
                 host.cur_pid = pid;
                 let mut live = procs.remove(&pid).unwrap();
                 match live.step(&mut host, &mut counters) {

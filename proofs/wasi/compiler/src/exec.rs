@@ -1045,10 +1045,10 @@ fn run_job(ctx: &Rc<CoreCtx>, mut sh: Shared, program: Rc<CompiledModule>, first
     let first = JobProcess::new(program, sh.budget, first);
     let mut job = Job { ctx: ctx.clone(), sh, procs: BTreeMap::from([(1, first)]), caller };
     let ended = loop {
-        match job.sh.schedule.next() {
+        match job.sh.schedule.next(job.sh.used()) {
             Pick::Done(end) => break Ok(end),
             Pick::Deadlock => break Err(Stop::Deadlock),
-            Pick::Run(pid) => {
+            Pick::Run(pid, _) => {
                 if let Err(stop) = job.turn(pid) {
                     break Err(stop);
                 }
@@ -1135,14 +1135,15 @@ impl Job {
         // Taking its place ends the program, so one that cannot stop may
         if proc.program.header.whole && !matches!(how, Turn::Exec { .. }) {
             let call = match how {
-                Turn::Again | Turn::After | Turn::Exec { .. } => "wait",
+                Turn::Again | Turn::After | Turn::Ended | Turn::Exec { .. } => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
             return Err(Stop::Unsupported(alloc::format!("{call} of a program that cannot stop")));
         }
         match how {
-            Turn::Again | Turn::After => {
+            // No program starts threads on this engine (`Instance::has_threads`)
+            Turn::Again | Turn::After | Turn::Ended => {
                 self.measure(pid, live.memory().len() as u64);
             }
             Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {

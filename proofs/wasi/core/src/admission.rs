@@ -63,7 +63,7 @@ fn refused(bytes: &[u8]) -> Stop {
 /// The calls a program makes to run others, or to let them run (`callsProcesses`).
 fn process_call(module: &str, name: &str) -> bool {
     match module {
-        "wasi_ext" => matches!(name, "fork" | "posix_spawn" | "pipe" | "waitpid" | "setsid"),
+        "wasi_ext" => matches!(name, "fork" | "posix_spawn" | "pipe" | "waitpid" | "setsid" | "thread_start"),
         _ => module == "wasi_snapshot_preview1" && name == "sched_yield",
     }
 }
@@ -75,7 +75,7 @@ const STOPPING_LOCALS: u64 = 20_000;
 const STOPPING_PAIRS: u64 = COMPILE_BUDGET >> 4;
 
 /// Whether the runtime may have no form of a program that stops where it waits (`wasm-pausing.ts` refuses reference
-/// values, several tables, segments used while it runs, and functions that grow too large): such a program lets others run
+/// values, several tables, segments used where it could stop, and functions that grow too large): such a program lets others run
 /// from inside its calls, in another order, or cannot `fork`. Says so of some that have one. `child`: another started it.
 pub fn may_run_whole(bytes: &[u8], child: bool) -> Result<bool, Rejected> {
     let sections = sections(bytes)?;
@@ -165,16 +165,20 @@ pub fn may_run_whole(bytes: &[u8], child: bool) -> Result<bool, Rejected> {
                             return Ok(true);
                         }
                     }
+                    // What the lowering of threads makes of `memory.init` (`wasm-threads-lowering.ts`)
+                    if puts_segment(&mut r, end) {
+                        continue;
+                    }
                     match plain_constructs(&mut r, end)? {
                         Some(n) if size <= STOPPING_SIZE && locals <= STOPPING_LOCALS && locals * n <= STOPPING_PAIRS => {}
                         _ => return Ok(true),
                     }
                 }
                 _ => {
-                    if r.u32()? == 1 {
-                        return Ok(true);
+                    // One that `memory.init` puts there needs no place
+                    if r.u32()? != 1 {
+                        constant(&mut r, &[])?;
                     }
-                    constant(&mut r, &[])?;
                     let length = r.u32()?;
                     r.skip(length as usize)?;
                 }
@@ -185,7 +189,7 @@ pub fn may_run_whole(bytes: &[u8], child: bool) -> Result<bool, Rejected> {
 }
 
 /// Each section of a module, by id.
-fn sections(bytes: &[u8]) -> Result<Vec<(u8, Reader<'_>)>, Rejected> {
+pub(crate) fn sections(bytes: &[u8]) -> Result<Vec<(u8, Reader<'_>)>, Rejected> {
     let mut top = Reader::new(bytes);
     top.skip(8)?;
     let mut out = Vec::new();
@@ -382,6 +386,19 @@ impl<'a> Module<'a> {
     }
 }
 
+/// Whether a function's code is `memory.init` of its three parameters and nothing else, and reads past it then.
+fn puts_segment(r: &mut Reader, end: usize) -> bool {
+    let code = &r.bytes[r.pos.min(end)..end];
+    let puts = code.strip_prefix(&[0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 8]).is_some_and(|rest| {
+        let mut segment = Reader::new(rest);
+        segment.u32().is_ok() && rest[segment.pos..] == [0, 0x0b]
+    });
+    if puts {
+        r.pos = end;
+    }
+    puts
+}
+
 /// `constructs` of a function that handles no reference and changes no segment while it runs, else `None`.
 fn plain_constructs(r: &mut Reader, end: usize) -> Result<Option<u64>, Rejected> {
     let mut n = 0;
@@ -429,7 +446,7 @@ fn offset(r: &mut Reader, globals: &[Option<i32>]) -> Result<u32, Rejected> {
 }
 
 /// The i32 a constant expression gives, or `None` for a value of another type.
-fn constant(r: &mut Reader, globals: &[Option<i32>]) -> Result<Option<i32>, Rejected> {
+pub(crate) fn constant(r: &mut Reader, globals: &[Option<i32>]) -> Result<Option<i32>, Rejected> {
     let mut value = None;
     loop {
         match r.byte()? {

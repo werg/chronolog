@@ -16,7 +16,7 @@
 //! not safe integers.
 
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
-use crate::schedule::{Blocked, End as PipeSide, PipeEnd, ProcessEnd, ProcessSchedule};
+use crate::schedule::{PROCESS_PIPE_ATOMIC, Blocked, End as PipeSide, PipeEnd, ProcessEnd, ProcessSchedule};
 use crate::vfs::{self, NodeKind, Stat, Vfs};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -39,6 +39,8 @@ const ERRNO_ACCES: u32 = 2;
 const ERRNO_AGAIN: u32 = 6;
 const ERRNO_BADF: u32 = 8;
 const ERRNO_CHILD: u32 = 12;
+const ERRNO_SRCH: u32 = 71;
+const ERRNO_DEADLK: u32 = 16;
 const ERRNO_EXIST: u32 = 20;
 const ERRNO_FAULT: u32 = 21;
 const ERRNO_FBIG: u32 = 22;
@@ -64,6 +66,12 @@ pub trait Instance {
     fn memory(&mut self) -> &mut [u8];
     fn fuel(&mut self) -> i64;
     fn set_fuel(&mut self, value: i64);
+    /// Whether the program can start threads (`docs/THREADS.md`), on an engine that knows them.
+    fn has_threads(&mut self) -> Result<bool, Stop> {
+        unsupported("wasi_ext.thread_start (the reference image proves runs with threads)")
+    }
+    /// The thread `tid` begins, with a copy of the globals: `wasi_thread_start(tid, arg)`.
+    fn start_thread(&mut self, _tid: u32, _arg: u32) {}
 }
 
 /// Runs a job inside a call (`chronolog_proc.spawn`) on the same engine.
@@ -112,10 +120,19 @@ pub enum Turn {
     Again,
     /// It goes on after the call.
     After,
+    /// Its thread has ended, and others go on.
+    Ended,
     Fork { pid_out: u32 },
     Start { exe: usize, launch: Launch, table: Table, max_fuel: Option<u64>, pid_out: u32 },
     /// `proc_exec`: the program takes the place of the one that called.
     Exec { exe: usize, launch: Launch, table: Table, max_fuel: Option<u64> },
+}
+
+/// What a poll finds.
+enum Polled {
+    Answers(u32),
+    /// Nothing yet, but the end of so many nanoseconds, the only thing it waits for; `None`: nothing will ever be there.
+    Waits(Option<u128>),
 }
 
 fn turn<T>(how: Turn) -> Result<T, Stop> {
@@ -241,6 +258,10 @@ impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
         OpenFd { refs: 1, kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), base: false, package_dir: None, file: 0, detached: false }
     }
+    /// The root directory, which a program has open at 3 when it starts.
+    fn root() -> OpenFd {
+        OpenFd::new(FdKind::Preopen, "/", true, false, Vec::new())
+    }
     /// Whether it has the file at `path` open.
     fn opens(&self, path: &str) -> bool {
         self.refs > 0 && self.kind == FdKind::File && !self.detached && self.path == path
@@ -361,6 +382,14 @@ pub struct Shared {
 impl Shared {
     pub fn used(&self) -> u64 {
         self.limit - self.remaining
+    }
+    /// What a clock shows, in nanoseconds: 0 the time of the run, the others the fuel it has used.
+    fn clock(&self, id: u32) -> u64 {
+        if id == 0 {
+            self.time_ms.wrapping_mul(1_000_000) as u64
+        } else {
+            self.used().wrapping_mul(1_000)
+        }
     }
     pub fn remaining(&self) -> u64 {
         self.remaining
@@ -535,7 +564,7 @@ impl Shared {
         self.descs.push(OpenFd::new(FdKind::Stdin, "/dev/stdin", false, false, stdin));
         self.descs.push(OpenFd::new(FdKind::Stdout, "/dev/stdout", true, true, Vec::new()));
         self.descs.push(OpenFd::new(FdKind::Stderr, "/dev/stderr", true, true, Vec::new()));
-        self.descs.push(OpenFd::new(FdKind::Preopen, "/", true, false, Vec::new()));
+        self.descs.push(OpenFd::root());
         self.nets.push(Net::new());
         let files = (0..4).map(|fd| (fd, base + fd as usize)).collect();
         Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), net: self.nets.len() - 1, pid: 1, ppid: 0 }
@@ -823,6 +852,7 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("sock_connect", "iii"), ("sock_poll", "iii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
         ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
         ("proc_kill", "ii"), ("sig_catch", "ii"), ("fd_lock", "ii"),
+        ("thread_start", "i"), ("thread_exit", ""), ("thread_interrupt", "i"), ("futex_wait", "iI"), ("futex_wake", "ii"),
     ]),
 ];
 
@@ -830,6 +860,12 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
 pub fn call_params(module: &str, field: &str) -> Option<&'static str> {
     let (_, calls) = CALLS.iter().find(|(name, _)| *name == module)?;
     calls.iter().find(|(name, _)| *name == field).map(|(_, params)| *params)
+}
+
+/// The work that stands for so much time (`PROCESS_WORK_PER_SECOND`).
+fn work_in(nanoseconds: u128) -> u64 {
+    let work = (nanoseconds * 1_500_000_000).div_ceil(1_000_000_000);
+    work.min(crate::json::MAX_SAFE_INTEGER as u128) as u64
 }
 
 /// `listFuel`: what a list of `count` items costs beside its call, which covers the first 16.
@@ -1008,8 +1044,8 @@ pub struct Process {
     next_fd: i32,
     pub sink: usize,
     depth: u32,
-    /// What the write to a pipe that waits has put in.
-    sent: u64,
+    /// What the write of a thread to a pipe has put in, while it waits.
+    sent: BTreeMap<u32, u64>,
 }
 
 impl Process {
@@ -1025,7 +1061,7 @@ impl Process {
             next_fd: 4,
             sink,
             depth,
-            sent: 0,
+            sent: BTreeMap::new(),
         }
     }
 
@@ -1043,7 +1079,7 @@ impl Process {
             next_fd: self.next_fd,
             sink: self.sink,
             depth: self.depth,
-            sent: 0,
+            sent: BTreeMap::new(),
         }
     }
 
@@ -1280,7 +1316,7 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "clock_time_get") => {
                 sh.charge_host(inst, 0)?;
-                let ns = if s(0) == 0 { sh.time_ms.wrapping_mul(1_000_000) as u64 } else { sh.used().wrapping_mul(1_000) };
+                let ns = sh.clock(u(0));
                 set_u64(inst.memory(), u64::from(u(2)), ns)?;
                 Ok(ERRNO_SUCCESS)
             }
@@ -1481,7 +1517,7 @@ impl Process {
             | ("wasi_snapshot_preview1", "fd_filestat_set_times") => Ok(ERRNO_SUCCESS),
             ("wasi_snapshot_preview1", "sched_yield") => {
                 sh.charge_host(inst, 0)?;
-                if !sh.schedule.others_ready() {
+                if !sh.schedule.contended() {
                     return Ok(ERRNO_SUCCESS);
                 }
                 sh.schedule.pass(self.table.pid as u32);
@@ -1579,7 +1615,14 @@ impl Process {
                 set_u32(mem, u64::from(u(5)), n as u32)?;
                 Ok(ERRNO_SUCCESS)
             }
-            ("wasi_snapshot_preview1", "poll_oneoff") => unsupported("wasi_snapshot_preview1.poll_oneoff"),
+            ("wasi_snapshot_preview1", "poll_oneoff") => match self.poll(sh, inst, [s(0), s(1), s(2), s(3)], 0)? {
+                Polled::Answers(errno) => Ok(errno),
+                Polled::Waits(None) => Ok(ERRNO_DEADLK),
+                Polled::Waits(Some(left)) => match self.poll(sh, inst, [s(0), s(1), s(2), s(3)], left)? {
+                    Polled::Answers(errno) => Ok(errno),
+                    Polled::Waits(_) => Ok(ERRNO_SUCCESS),
+                },
+            },
             ("wasi_snapshot_preview1", "proc_exit") => {
                 sh.sync_from(inst)?;
                 Err(Stop::Exit(s(0)))
@@ -1782,6 +1825,53 @@ impl Process {
                     return Ok(ERRNO_INVAL);
                 }
                 turn(Turn::Fork { pid_out: u(1) })
+            }
+            ("wasi_ext", "thread_start") => {
+                sh.charge_host(inst, 0)?;
+                if !inst.has_threads()? {
+                    return Ok(ERRNO_AGAIN.wrapping_neg());
+                }
+                Ok(match sh.schedule.start_thread(self.table.pid as u32) {
+                    Ok(tid) => {
+                        inst.start_thread(tid, u(0));
+                        tid
+                    }
+                    Err(_) => ERRNO_AGAIN.wrapping_neg(),
+                })
+            }
+            ("wasi_ext", "thread_exit") => {
+                sh.charge_host(inst, 0)?;
+                if sh.schedule.threads_of(self.table.pid as u32) > 1 {
+                    return turn(Turn::Ended);
+                }
+                sh.sync_from(inst)?;
+                Err(Stop::Exit(0))
+            }
+            ("wasi_ext", "thread_interrupt") => {
+                sh.charge_host(inst, 0)?;
+                Ok(if sh.schedule.interrupt_thread(self.table.pid as u32, u(0)) { 0 } else { ERRNO_SRCH })
+            }
+            // 0: `futex_wake` ended the wait, 2: its time was over
+            ("wasi_ext", "futex_wait") => {
+                sh.charge_host(inst, 0)?;
+                let (pid, nanoseconds) = (self.table.pid as u32, big(1));
+                let timer = sh.schedule.timer(pid);
+                if sh.schedule.interrupted(pid) {
+                    sh.schedule.awake(pid);
+                    return Ok(0);
+                }
+                let due = (nanoseconds >= 0).then(|| timer.map_or_else(|| sh.used() + work_in(nanoseconds as u128), |t| t.due));
+                if due.is_some_and(|due| timer.is_some_and(|t| t.elapsed) || sh.used() >= due || !sh.schedule.contended()) {
+                    sh.schedule.awake(pid);
+                    return Ok(2);
+                }
+                sh.schedule.wait_at(pid, u(0), due);
+                turn(Turn::Again)
+            }
+            ("wasi_ext", "futex_wake") => {
+                let woken = sh.schedule.wake_at(self.table.pid as u32, u(0), u(1));
+                sh.charge_call(inst, 0, u64::from(woken))?;
+                Ok(woken)
             }
             // Signals between processes are `posix-processes-v1`'s, which no proof covers.
             ("wasi_ext", "proc_kill") | ("wasi_ext", "sig_catch") => {
@@ -2123,6 +2213,97 @@ impl Process {
         Ok(ERRNO_SUCCESS)
     }
 
+    /// `WasiExt.poll`, once that much time more has passed: the events, or that none is there yet.
+    fn poll(&mut self, sh: &mut Shared, inst: &mut dyn Instance, [subscriptions, out, count, events_out]: [i32; 4], elapse: u128) -> Result<Polled, Stop> {
+        struct Event {
+            userdata: u64,
+            error: u32,
+            kind: u8,
+            nbytes: u64,
+            hangup: bool,
+        }
+        sh.charge_host(inst, 0)?;
+        if count <= 0 || count > MAX_FDS {
+            return Ok(Polled::Answers(ERRNO_INVAL));
+        }
+        let mem = inst.memory();
+        if !valid(mem, subscriptions, i64::from(count) * 48) || !valid(mem, out, i64::from(count) * 32) || !valid(mem, events_out, 4) {
+            return Ok(Polled::Answers(ERRNO_FAULT));
+        }
+        sh.charge_call(inst, count as u64 * 48, count as u64)?;
+        let pid = self.table.pid as u32;
+        let (mut events, mut expired, mut ends, mut left) = (Vec::new(), Vec::new(), Vec::new(), None);
+        for k in 0..count as usize {
+            let at = subscriptions as u32 as usize + k * 48;
+            let asks: [u8; 48] = inst.memory()[at..at + 48].try_into().expect("48 bytes");
+            let long = |from: usize| u64::from_le_bytes(asks[from..from + 8].try_into().expect("8 bytes"));
+            let word = |from: usize| u32::from_le_bytes(asks[from..from + 4].try_into().expect("4 bytes"));
+            let event = |error: u32, nbytes: u64, hangup: bool| Event { userdata: long(0), error, kind: asks[8], nbytes, hangup };
+            match asks[8] {
+                0 if word(16) > 3 => events.push(event(ERRNO_INVAL, 0, false)),
+                0 => {
+                    let now = if asks[40] & 1 == 0 { 0 } else { sh.clock(word(16)) };
+                    let rest = i128::from(long(24)) - i128::from(now) - elapse as i128;
+                    if rest <= 0 {
+                        expired.push(event(0, 0, false));
+                    } else {
+                        left = Some(left.map_or(rest as u128, |least: u128| least.min(rest as u128)));
+                    }
+                }
+                1 | 2 => {
+                    let fd = word(16) as i32;
+                    if let Some(&id) = self.table.handles.get(&fd) {
+                        let (pipe, side) = sh.nets[self.table.net].endpoints[&id].at;
+                        ends.push((pipe, side));
+                        let (length, room, readers, writers) = sh.schedule.state(pipe);
+                        if asks[8] == 1 && side == PipeSide::Read && (length > 0 || !writers) {
+                            events.push(event(0, length as u64, !writers));
+                        } else if asks[8] == 2 && side == PipeSide::Write && (!readers || room >= PROCESS_PIPE_ATOMIC) {
+                            events.push(event(if readers { 0 } else { ERRNO_PIPE }, room as u64, !readers));
+                        }
+                    } else {
+                        events.push(match self.entry(sh, fd) {
+                            None => event(ERRNO_BADF, 0, false),
+                            Some(e) if matches!(e.kind, FdKind::Stdin | FdKind::File) => event(0, e.size().saturating_sub(e.offset as u64), false),
+                            Some(_) => event(0, 0, false),
+                        });
+                    }
+                }
+                _ => events.push(event(ERRNO_INVAL, 0, false)),
+            }
+        }
+        if events.is_empty() {
+            events = expired;
+        }
+        if events.is_empty() {
+            // Of a wait that has a time limit, that comes first: it lets the others go on, and is over once they have done the work
+            let timer = sh.schedule.timer(pid);
+            let due = left.map(|left| timer.map_or_else(|| sh.used() + work_in(left), |t| t.due));
+            let over = match due {
+                Some(due) => timer.is_some_and(|t| t.elapsed) || sh.used() >= due || !sh.schedule.contended(),
+                None => ends.is_empty(),
+            };
+            if over {
+                return Ok(Polled::Waits(left));
+            }
+            sh.schedule.wait_for(pid, ends, due);
+            return turn(Turn::Again);
+        }
+        sh.schedule.awake(pid);
+        let mem = inst.memory();
+        for (k, event) in events.iter().enumerate() {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&event.userdata.to_le_bytes());
+            bytes[8..10].copy_from_slice(&(event.error as u16).to_le_bytes());
+            bytes[10] = event.kind;
+            bytes[16..24].copy_from_slice(&event.nbytes.to_le_bytes());
+            bytes[24] = u8::from(event.hangup);
+            set_bytes(mem, &bytes, u64::from(out as u32) + k as u64 * 32)?;
+        }
+        set_u32(mem, u64::from(events_out as u32), events.len() as u32)?;
+        Ok(Polled::Answers(ERRNO_SUCCESS))
+    }
+
     /// `WasiExt.transfer` for a pipe end.
     #[allow(clippy::too_many_arguments)]
     fn ext_transfer(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, ptr: i32, count: i32, out: i32, write: bool) -> HostResult {
@@ -2156,7 +2337,8 @@ impl Process {
         let mut size = 0u64;
         if write {
             // A write that waits goes in as room comes, and answers with all of it, as on Linux
-            size = self.sent;
+            let thread = sh.schedule.thread().unwrap_or(pid);
+            size = self.sent.remove(&thread).unwrap_or(0);
             loop {
                 let room = match sh.schedule.may_write(pid, pipe, total - size, wait) {
                     Ok(room) => room as u64,
@@ -2164,7 +2346,7 @@ impl Process {
                     Err(Blocked::BrokenPipe) => break,
                     Err(Blocked::Waits) if !wait => return Ok(ERRNO_AGAIN),
                     Err(Blocked::Waits) => {
-                        self.sent = size;
+                        self.sent.insert(thread, size);
                         return turn(Turn::Again);
                     }
                 };
@@ -2174,7 +2356,6 @@ impl Process {
                     break;
                 }
             }
-            self.sent = 0;
         } else {
             let Some(bytes) = sh.schedule.read(pid, pipe, total, wait) else {
                 return if wait { turn(Turn::Again) } else { Ok(ERRNO_AGAIN) };
@@ -2249,6 +2430,11 @@ impl Process {
                 if rc != 0 {
                     return Ok(rc);
                 }
+            }
+            // A libc looks for its files there, and asks what it may do with them
+            if !child.files.contains_key(&ROOT_FD) && !child.handles.contains_key(&ROOT_FD) {
+                child.files.insert(ROOT_FD, sh.descs.len());
+                sh.descs.push(OpenFd::root());
             }
             let Some(name) = package_command(&path) else {
                 // The runtime runs a program file by its path; posix/v1 proves no such run.

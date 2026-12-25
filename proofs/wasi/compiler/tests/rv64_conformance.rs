@@ -933,10 +933,10 @@ fn run_rv64_job(
     let first = Rv64JobProcess { compiled, image, budget: sh.budget, process: first, live: None };
     let mut job = Rv64Job { ctx: ctx.clone(), sh, procs: BTreeMap::from([(1, first)]), caller };
     let ended = loop {
-        match job.sh.schedule.next() {
+        match job.sh.schedule.next(job.sh.used()) {
             Pick::Done(end) => break Ok(end),
             Pick::Deadlock => break Err(Stop::Deadlock),
-            Pick::Run(pid) => {
+            Pick::Run(pid, _) => {
                 if let Err(stop) = job.turn(pid) {
                     break Err(stop);
                 }
@@ -1026,14 +1026,14 @@ impl Rv64Job {
         };
         if proc.compiled.header.whole && !matches!(how, Turn::Exec { .. }) {
             let call = match how {
-                Turn::Again | Turn::After | Turn::Exec { .. } => "wait",
+                Turn::Again | Turn::After | Turn::Ended | Turn::Exec { .. } => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
             return Err(Stop::Unsupported(format!("{call} of a program that cannot stop")));
         }
         match how {
-            Turn::Again | Turn::After => {
+            Turn::Again | Turn::After | Turn::Ended => {
                 self.measure(pid, live.memory().len() as u64);
             }
             Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
@@ -1346,7 +1346,9 @@ fn rv64im_matches_all_cases_json() {
         };
         let (inv, module) = request_value(&input, &dir).unwrap();
         let result = run_rv64(inv, &module, cfg);
-        match (case["journal"].as_str(), case["unprovable"].as_str().or(case["refused"].as_str()), result) {
+        // Programs with threads are the reference engine's
+        let refused = if name.starts_with("threads-") { Some("wasi_ext.thread_start") } else { case["unprovable"].as_str().or(case["refused"].as_str()) };
+        match (case["journal"].as_str().filter(|_| refused.is_none()), refused, result) {
             (Some(journal), None, Ok((f, cycles, helpers))) if f.journal == journal.as_bytes() => {
                 matched += 1;
                 if matches!(name, "notes" | "drive-cat" | "drive-mv-dir" | "filter-upper" | "sum-sort" | "pipeline" | "fork-pipe") {
@@ -1387,10 +1389,10 @@ fn rv64im_direct_fork_clone_without_replay() {
     let mut fork_calls = 0u32;
 
     let final_end = loop {
-        match sched.next() {
+        match sched.next(0) {
             Pick::Done(end) => break end,
             Pick::Deadlock => panic!("deadlock"),
-            Pick::Run(pid) => {
+            Pick::Run(pid, _) => {
                 let mut live = procs.remove(&pid).unwrap();
                 let res = live.step_rv64(&mut |inst, m, f, args| match (m, f) {
                     ("wasi_ext", "fork") => {

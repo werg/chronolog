@@ -8121,5 +8121,838 @@
    "users": []
   },
   "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-5f693ae61e22541147e14cb22e478492db7054617b785154db2e51ebc38eb4a5\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"2a27003cce42e96ea81ce9d1380d7a758050bb4ce18226a9e80db141b159dfa1\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"33eb3394226e3a5ecf09954b96e3c782b31ca2f2fc3a1ca44c95f5fdd82d4cee\",\"outcome\":\"exit\",\"exitCode\":7,\"fuel\":{\"limit\":40000000,\"used\":6526}}"
+ },
+ {
+  "name": "threads-order",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "A"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "A"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"8b41a19d422b415d7629bf584a3898e3bace111ad6390ebde619dc59797e5d6d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3e0ff5b9b07237568051cee40f3bb7f49be5635f989c6f2821326074f5e08d59\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":1728}}"
+ },
+ {
+  "name": "threads-mutex-condition",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "B"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "B"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"82aa4ea415075fb021901c71bfb648f679c51bf9ad936dffa027788f68a70b71\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"312c0453436154284f79143080d8d3879f1d6b302642221480d2f2d489e54664\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":2257}}"
+ },
+ {
+  "name": "threads-time-limits",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "C"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "C"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"48604d9d99c67689003bb32962d3632434a99cbdae36e90bdc0ae4a454d0568c\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"b612d749b6d074239056257d85c6564202deaaa1b513ae2fee69fd9fb2d1c06a\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":3601250}}"
+ },
+ {
+  "name": "threads-deadlock",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "D"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "D"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"5fc67d25714ee90dbf3a5e48c9931a3a0b13881bca25c929ee0c7be9b2ee53d6\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"bfcdcc3830d7068fafd69259e236c17d1df765f269460a934219f813c6b6108a\",\"outcome\":\"deadlock\",\"exitCode\":null,\"fuel\":{\"limit\":200000000,\"used\":140}}"
+ },
+ {
+  "name": "threads-exit",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "E"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "E"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"c2e22c3ba9ff447ff2512266d8e1d71eb54f20e036b87fb470330497eae2b1d3\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"98333999c0b2c3c2e19e2c67bfaf1cff9014302edbbda93f565000972c036b93\",\"outcome\":\"exit\",\"exitCode\":7,\"fuel\":{\"limit\":200000000,\"used\":255}}"
+ },
+ {
+  "name": "threads-trap",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "F"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "F"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"5c53583c2645fbb6577e74b4df3543349e7dafe1c52b50379547452eef782f49\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":200000000,\"used\":159}}"
+ },
+ {
+  "name": "threads-memory-grows",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "G"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "G"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"b06b7068fde9d6aa70a0f809b0a492e8f844534dd735d011a528bb7cb4ffbb24\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"c543e5c176463a17105b9099208ac3c6330abd015984e3fddd3ca01b1a2d83d6\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":624}}"
+ },
+ {
+  "name": "threads-pipe",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "P"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "P"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"0ee4756e4cce158daba6cf4fc4f10e66de33d17faf8b296dbdac89c6b140a343\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"845c529a173c44dee939f89f8d5d4876d7ace98f2b8eec313e82e58170213c25\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":1758}}"
+ },
+ {
+  "name": "threads-fork",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "K"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "K"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"c37297986e98caf92cf9da2e9882dd61e86bdf4c286c6b4d0458e09d3f300d16\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"8aafeba46cbbb2800a4ca517e478aa46a53e7cb00066e6a64731efaa108e10d2\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":18383}}"
+ },
+ {
+  "name": "fork-after-yield",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "Y"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "Y"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"30187716966f994f2686671e49cb37373e25151b91a4ef50c3f5a5cfcb0ee02b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6a81bd6bffbe441fe42df20adb9f192df5469ba6dc5f08e8b76ee0795c2250e5\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":17112}}"
+ },
+ {
+  "name": "spawn-without-root",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "S"
+   ],
+   "packages": {
+    "threads": {
+     "module": "threads.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "S"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "threads": "cas:sha256-d3136f1124a9a497264d7175f8f48a036391deb3a37bc6cfcaff35dc671952b5"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-d3136f1124a9a497264d7175f8f48a036391deb3a37bc6cfcaff35dc671952b5",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"70ca752db314a1d34efcf5bc0e3296b7a604819f0989faf828403e853ef15d3f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"b8b2482fe72ac85579872ee089cd17c123bd380fc4a50843651f49bf32c5d392\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":1392}}"
+ },
+ {
+  "name": "poll-clocks",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "L"
+   ],
+   "stdin": "typed"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "L"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "dHlwZWQ=",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"e0be27a3ae207d46e68a2a0337ee2309c5d689264c4f0240b787df1423caf659\",\"input\":\"9e467e0654f1d1ca92bad4a3bb2176bec646f43910d6188c595c7788ece4b218\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fcdefb66853ba276b76d1155a45537a6adfeadec1b50485d5032353387f0fd44\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":7211870}}"
+ },
+ {
+  "name": "poll-pipes",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "M"
+   ],
+   "stdin": "typed"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "M"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "dHlwZWQ=",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"0be3fbdacaeb55298f8a5bf15a505be4f6da40fc4a1d973ad89e7b545609d39b\",\"input\":\"9e467e0654f1d1ca92bad4a3bb2176bec646f43910d6188c595c7788ece4b218\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"7cf77b14ce0fb79df45f37cb70f7ec480e4057c1bd13f62ddbb0a739fb96ce78\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":618914}}"
+ },
+ {
+  "name": "threads-sleep",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "N"
+   ],
+   "stdin": "typed"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "N"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "dHlwZWQ=",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"2f255a20d138ef19b7307229f14da6466bac9501032e031e17c4f38ade36cca6\",\"input\":\"9e467e0654f1d1ca92bad4a3bb2176bec646f43910d6188c595c7788ece4b218\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"2062e13ddfc5d4d0f4b4bb0e2049d561a4041f4cfd4db72402168b05a43724b7\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":3587}}"
+ },
+ {
+  "name": "poll-deadlock",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "O"
+   ],
+   "stdin": "typed"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "O"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "dHlwZWQ=",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"ec9050744b77136bfb574830f47fd1514f8beeea9a842e017e30f83ad39863be\",\"input\":\"9e467e0654f1d1ca92bad4a3bb2176bec646f43910d6188c595c7788ece4b218\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"bfcdcc3830d7068fafd69259e236c17d1df765f269460a934219f813c6b6108a\",\"outcome\":\"deadlock\",\"exitCode\":null,\"fuel\":{\"limit\":200000000,\"used\":281}}"
+ },
+ {
+  "name": "threads-leave",
+  "scenario": {
+   "module": "threads.wasm",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "args": [
+    "threads",
+    "Q"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "threads.wasm",
+   "args": [
+    "threads",
+    "Q"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+   "maxFuel": 200000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784",
+     "bin": "threads",
+     "module": "threads.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a74ca8495903b490a17fca3972f7d745ed28a4a0e0a51ca06ab7d134aea1e784\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"598f58498d2fd5ea2d5c6e01744c9ead7466d17aaa695dd1aec562748f9baca0\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"875b8ef35d611d43d4089542dd97f3d4c5eb1b7d72766a02db0ae450d09eea2d\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":200000000,\"used\":9919}}"
  }
 ]

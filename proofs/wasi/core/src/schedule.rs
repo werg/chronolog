@@ -1,6 +1,9 @@
 //! Which process of a job runs, and what each waits for: the rules of `process-schedule.ts`, call for call
-//! (docs/WASI_PROCESSES.md; `specs/tla/ProcessSchedule.tla`). The guest has no poll of pipes, and every
-//! program it runs in a job stops where it waits.
+//! (docs/WASI_PROCESSES.md; `specs/tla/ProcessSchedule.tla`). Every program the
+//! guest runs in a job stops where it waits.
+//!
+//! A process has one thread or several (docs/THREADS.md), and it is they that take turns and wait. What is said here of a
+//! process that runs or waits is said of the thread that does.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -25,23 +28,41 @@ pub enum End {
 }
 pub type PipeEnd = (u32, End);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Wait {
     Child(u32),
-    Pipe { at: PipeEnd, room: usize },
+    /// Until one of these can be read, or takes so many bytes.
+    Pipe { ends: Vec<PipeEnd>, room: usize },
+    Futex(u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
     Ready,
     Running,
     Waiting(Wait),
-    Ended(ProcessEnd),
+}
+
+/// The time limit of a wait: `due`, the work of the run at which it is over, and whether it has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timer {
+    pub due: u64,
+    pub elapsed: bool,
+}
+
+struct Thread {
+    of: u32,
+    state: State,
+    timer: Option<Timer>,
+    /// Another thread woke it, and it has not heard of it yet.
+    interrupted: bool,
 }
 
 struct Scheduled {
     parent: u32,
-    state: State,
+    end: Option<ProcessEnd>,
+    /// Those that live, by their IDs, of the same numbers as the PIDs. The first one's is the process's PID.
+    threads: BTreeSet<u32>,
     memory: u64,
     /// Of one that ended: which of the job's ends it was.
     ended_at: u64,
@@ -58,7 +79,8 @@ struct Pipe {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
-    Run(u32),
+    /// The process and its thread.
+    Run(u32, u32),
     Done(ProcessEnd),
     Deadlock,
 }
@@ -79,15 +101,18 @@ pub enum Blocked {
 pub struct ProcessSchedule {
     next_pid: u32,
     next_pipe: u32,
+    /// The thread.
     running: Option<u32>,
     memory: u64,
-    live: usize,
     ready: VecDeque<u32>,
+    /// The threads that wait, the one that has for longest first.
+    waiting: Vec<u32>,
+    threads: BTreeMap<u32, Thread>,
     procs: BTreeMap<u32, Scheduled>,
     pipes: BTreeMap<u32, Pipe>,
     limit_memory: u64,
     limit_processes: usize,
-    /// Whether another process was ready at some time since the running one's turn began.
+    /// Whether another thread was ready, or waited until a time, at some time since the running one's turn began.
     crowded: bool,
     /// How many processes have ended.
     ends: u64,
@@ -104,65 +129,106 @@ impl Default for ProcessSchedule {
 
 impl ProcessSchedule {
     pub fn new(limit_memory: u64, limit_processes: usize) -> Self {
-        let first = Scheduled { parent: 0, state: State::Ready, memory: 0, ended_at: 0, ends: BTreeMap::new() };
-        Self {
+        let mut first = Self {
             next_pid: 2,
             next_pipe: 1,
             running: None,
             memory: 0,
-            live: 1,
             ready: VecDeque::from([1]),
-            procs: BTreeMap::from([(1, first)]),
+            waiting: Vec::new(),
+            threads: BTreeMap::new(),
+            procs: BTreeMap::new(),
             pipes: BTreeMap::new(),
             limit_memory,
             limit_processes,
             crowded: false,
             ends: 0,
-        }
+        };
+        first.process(1, 0, 0);
+        first.thread_of(1, 1, State::Ready);
+        first
     }
 
-    pub fn others_ready(&self) -> bool {
-        !self.ready.is_empty()
+    fn process(&mut self, pid: u32, parent: u32, memory: u64) {
+        self.procs.insert(pid, Scheduled { parent, end: None, threads: BTreeSet::new(), memory, ended_at: 0, ends: BTreeMap::new() });
+    }
+    fn thread_of(&mut self, pid: u32, tid: u32, state: State) {
+        self.procs.get_mut(&pid).expect("process").threads.insert(tid);
+        self.threads.insert(tid, Thread { of: pid, state, timer: None, interrupted: false });
+    }
+
+    /// Whether another could run after a turn: one is ready, or waits until a time.
+    pub fn contended(&self) -> bool {
+        !self.ready.is_empty() || self.waiting.iter().any(|tid| self.threads[tid].timer.is_some())
     }
     pub fn crowded(&self) -> bool {
         self.crowded
     }
     pub fn live(&self, pid: u32) -> bool {
-        self.procs.get(&pid).is_some_and(|p| !matches!(p.state, State::Ended(_)))
+        self.procs.get(&pid).is_some_and(|p| p.end.is_none())
     }
 
-    /// Who runs now.
-    pub fn next(&mut self) -> Pick {
-        if let Some(pid) = self.running {
-            return Pick::Run(pid);
+    /// The thread of `pid` that runs.
+    fn runs(&self, pid: u32) -> u32 {
+        let tid = self.running.filter(|tid| self.threads[tid].of == pid);
+        tid.expect("PROCESS_SCHEDULE_NOT_RUNNING")
+    }
+    fn running(&mut self, pid: u32) -> &mut Thread {
+        let tid = self.runs(pid);
+        self.threads.get_mut(&tid).expect("thread")
+    }
+    /// The thread that runs.
+    pub fn thread(&self) -> Option<u32> {
+        self.running
+    }
+
+    /// Who runs now, when the run has used `used` fuel.
+    pub fn next(&mut self, used: u64) -> Pick {
+        if let Some(tid) = self.running {
+            return Pick::Run(self.threads[&tid].of, tid);
         }
-        if let Some(pid) = self.ready.pop_front() {
-            self.procs.get_mut(&pid).expect("process").state = State::Running;
-            self.running = Some(pid);
-            self.crowded = !self.ready.is_empty();
-            return Pick::Run(pid);
+        // Those whose time limit the run's work has reached go on; where nobody can, the one that is due first does
+        let mut sleepers: Vec<(u64, u32)> = self.waiting.iter().filter_map(|&tid| Some((self.threads[&tid].timer?.due, tid))).collect();
+        sleepers.sort_unstable();
+        for &(due, tid) in &sleepers {
+            if due <= used {
+                self.elapse(tid);
+            }
         }
-        match self.procs[&1].state {
-            State::Ended(end) => Pick::Done(end),
-            _ => Pick::Deadlock,
+        if let (true, Some(&(_, tid))) = (self.ready.is_empty(), sleepers.first()) {
+            self.elapse(tid);
         }
+        if let Some(tid) = self.ready.pop_front() {
+            let thread = self.threads.get_mut(&tid).expect("thread");
+            thread.state = State::Running;
+            let pid = thread.of;
+            self.running = Some(tid);
+            self.crowded = self.contended();
+            return Pick::Run(pid, tid);
+        }
+        self.procs[&1].end.map_or(Pick::Deadlock, Pick::Done)
+    }
+
+    fn elapse(&mut self, tid: u32) {
+        self.threads.get_mut(&tid).expect("thread").timer.as_mut().expect("a time limit").elapsed = true;
+        self.wake(tid);
     }
 
     /// The turn of the process that runs is over: it goes on after those that are ready.
     pub fn pass(&mut self, pid: u32) {
-        assert_eq!(self.running, Some(pid), "PROCESS_SCHEDULE_NOT_RUNNING");
-        self.procs.get_mut(&pid).expect("process").state = State::Ready;
+        let tid = self.runs(pid);
+        self.running(pid).state = State::Ready;
         self.running = None;
-        self.ready.push_back(pid);
+        self.ready.push_back(tid);
     }
 
     /// Starts a child of the process that runs: it runs now, and its parent next. A `fork` (`None`) has its
     /// parent's pipe ends and memory, another the `ends` given.
     pub fn start(&mut self, parent: u32, ends: Option<&[PipeEnd]>) -> Result<u32, Refused> {
-        assert_eq!(self.running, Some(parent), "PROCESS_SCHEDULE_NOT_RUNNING");
+        let by = self.runs(parent);
         let from = &self.procs[&parent];
         let memory = if ends.is_none() { from.memory } else { 0 };
-        if self.live >= self.limit_processes {
+        if self.threads.len() >= self.limit_processes {
             return Err(Refused::Again);
         }
         if self.memory + memory > self.limit_memory {
@@ -174,17 +240,74 @@ impl ProcessSchedule {
         };
         let pid = self.next_pid;
         self.next_pid += 1;
-        self.procs.insert(pid, Scheduled { parent, state: State::Running, memory, ended_at: 0, ends: BTreeMap::new() });
-        self.live += 1;
+        self.process(pid, parent, memory);
+        self.thread_of(pid, pid, State::Running);
         self.memory += memory;
         for (at, count) in held {
             self.hold(pid, at, count);
         }
-        self.procs.get_mut(&parent).expect("process").state = State::Ready;
-        self.ready.push_front(parent);
+        self.running(parent).state = State::Ready;
+        self.ready.push_front(by);
         self.running = Some(pid);
         self.crowded = true;
         Ok(pid)
+    }
+
+    /// Starts a thread of the process that runs. It runs after those that are ready, and the one that started it goes on.
+    pub fn start_thread(&mut self, pid: u32) -> Result<u32, Refused> {
+        self.runs(pid);
+        if self.threads.len() >= self.limit_processes {
+            return Err(Refused::Again);
+        }
+        let tid = self.next_pid;
+        self.next_pid += 1;
+        self.thread_of(pid, tid, State::Ready);
+        self.ready.push_back(tid);
+        self.crowded = true;
+        Ok(tid)
+    }
+
+    pub fn threads_of(&self, pid: u32) -> usize {
+        self.procs[&pid].threads.len()
+    }
+
+    /// Ends the wait that the thread `tid` of `pid` may be in. Whether there is such a thread.
+    pub fn interrupt_thread(&mut self, pid: u32, tid: u32) -> bool {
+        let Some(thread) = self.threads.get_mut(&tid).filter(|t| t.of == pid) else { return false };
+        if matches!(thread.state, State::Waiting(_)) {
+            thread.interrupted = true;
+            self.wake(tid);
+        }
+        true
+    }
+
+    /// The thread of `pid` that runs has ended, which is not the last.
+    pub fn end_thread(&mut self, pid: u32) {
+        let tid = self.runs(pid);
+        assert!(self.procs[&pid].threads.len() > 1, "PROCESS_SCHEDULE_LAST_THREAD");
+        self.running = None;
+        self.forget(tid);
+    }
+
+    /// Another program takes the place of the one in `pid`: the thread that runs is its first from here on, and the only one.
+    pub fn alone(&mut self, pid: u32) {
+        self.runs(pid);
+        self.forget_all(pid);
+        self.thread_of(pid, pid, State::Running);
+        self.running = Some(pid);
+    }
+
+    fn forget_all(&mut self, pid: u32) {
+        for tid in self.procs[&pid].threads.clone() {
+            self.forget(tid);
+        }
+    }
+    /// The thread `tid` is no more.
+    fn forget(&mut self, tid: u32) {
+        self.ready.retain(|&other| other != tid);
+        self.waiting.retain(|&other| other != tid);
+        let of = self.threads.remove(&tid).expect("thread").of;
+        self.procs.get_mut(&of).expect("process").threads.remove(&tid);
     }
 
     /// The memory of `pid` is `bytes` now. The process that has to end for the job to be within its limit, if
@@ -204,16 +327,15 @@ impl ProcessSchedule {
 
     /// `pid` ended: its pipe ends close, and its parent may go on.
     pub fn end(&mut self, pid: u32, end: ProcessEnd) {
-        if self.running == Some(pid) {
+        if self.running.is_some_and(|tid| self.threads[&tid].of == pid) {
             self.running = None;
         }
-        self.ready.retain(|&other| other != pid);
+        self.forget_all(pid);
         let p = self.procs.get_mut(&pid).expect("process");
-        p.state = State::Ended(end);
+        p.end = Some(end);
         self.ends += 1;
         p.ended_at = self.ends;
         self.memory -= p.memory;
-        self.live -= 1;
         let (parent, ends) = (p.parent, core::mem::take(&mut p.ends));
         for at in ends.into_keys() {
             self.drop_end(pid, at);
@@ -227,14 +349,10 @@ impl ProcessSchedule {
                 self.procs.remove(&child);
             }
         }
-        match self.procs.get(&parent).map(|p| p.state) {
-            None => {
-                if pid != 1 {
-                    self.procs.remove(&pid);
-                }
-            }
-            Some(State::Waiting(Wait::Child(child))) if child == pid || child == ANY_CHILD => self.wake(parent),
-            Some(_) => {}
+        if self.procs.contains_key(&parent) {
+            self.wake_all(|t| t.of == parent && matches!(t.state, State::Waiting(Wait::Child(child)) if child == pid || child == ANY_CHILD));
+        } else if pid != 1 {
+            self.procs.remove(&pid);
         }
     }
 
@@ -248,7 +366,7 @@ impl ProcessSchedule {
             return Some(None);
         }
         let c = self.procs.get(&child).filter(|c| c.parent == pid)?;
-        if let State::Ended(end) = c.state {
+        if let Some(end) = c.end {
             self.procs.remove(&child);
             return Some(Some(end));
         }
@@ -263,7 +381,7 @@ impl ProcessSchedule {
     pub fn first_ended(&self, pid: u32) -> Option<u32> {
         let children = || self.procs.iter().filter(|(_, c)| c.parent == pid);
         children()
-            .filter(|(_, c)| matches!(c.state, State::Ended(_)))
+            .filter(|(_, c)| c.end.is_some())
             .min_by_key(|(_, c)| c.ended_at)
             .map(|(&child, _)| child)
             .or_else(|| children().next().map(|_| ANY_CHILD))
@@ -317,6 +435,12 @@ impl ProcessSchedule {
         }
     }
 
+    /// What a pipe holds, how much more goes into it, and whether anyone holds its reading and its writing end.
+    pub fn state(&self, pipe: u32) -> (usize, usize, bool, bool) {
+        let Some(p) = self.pipes.get(&pipe) else { return (0, PROCESS_PIPE_CAPACITY, false, false) };
+        (p.bytes.len(), PROCESS_PIPE_CAPACITY.saturating_sub(p.bytes.len()), !p.readers.is_empty(), !p.writers.is_empty())
+    }
+
     /// The bytes a pipe holds.
     pub fn length(&self, pipe: u32) -> usize {
         self.pipes.get(&pipe).map_or(0, |p| p.bytes.len())
@@ -331,7 +455,7 @@ impl ProcessSchedule {
             return Ok(room.min(bytes));
         }
         if wait {
-            self.block(pid, Wait::Pipe { at: (pipe, End::Write), room: whole });
+            self.block(pid, Wait::Pipe { ends: Vec::from([(pipe, End::Write)]), room: whole });
         }
         Err(Blocked::Waits)
     }
@@ -351,7 +475,7 @@ impl ProcessSchedule {
         }
         if at.bytes.is_empty() {
             if wait {
-                self.block(pid, Wait::Pipe { at: (pipe, End::Read), room: 0 });
+                self.block(pid, Wait::Pipe { ends: Vec::from([(pipe, End::Read)]), room: 0 });
             }
             return None;
         }
@@ -360,36 +484,84 @@ impl ProcessSchedule {
         Some(out)
     }
 
-    fn block(&mut self, pid: u32, wait: Wait) {
-        assert_eq!(self.running, Some(pid), "PROCESS_SCHEDULE_NOT_RUNNING");
-        self.running = None;
-        self.procs.get_mut(&pid).expect("process").state = State::Waiting(wait);
+    /// The thread of `pid` that runs waits until one of `ends` can be read or written, or until the run has used `due` fuel.
+    pub fn wait_for(&mut self, pid: u32, ends: Vec<PipeEnd>, due: Option<u64>) {
+        self.until(pid, due);
+        self.block(pid, Wait::Pipe { ends, room: PROCESS_PIPE_ATOMIC });
     }
 
-    fn wake(&mut self, pid: u32) {
-        self.procs.get_mut(&pid).expect("process").state = State::Ready;
-        self.ready.push_back(pid);
+    /// The thread of `pid` that runs waits at the word `at` until one wakes it (`interrupted`), or until the run has used
+    /// `due` fuel.
+    pub fn wait_at(&mut self, pid: u32, at: u32, due: Option<u64>) {
+        self.until(pid, due);
+        self.block(pid, Wait::Futex(at));
+    }
+    fn until(&mut self, pid: u32, due: Option<u64>) {
+        if let Some(due) = due {
+            self.running(pid).timer = Some(Timer { due, elapsed: false });
+        }
+    }
+
+    /// Wakes up to `count` threads of `pid` that wait at the word `at`, those that have for longest, in that order. Answers how many.
+    pub fn wake_at(&mut self, pid: u32, at: u32, count: u32) -> u32 {
+        let there = |tid: &u32| {
+            let t = &self.threads[tid];
+            t.of == pid && t.state == State::Waiting(Wait::Futex(at))
+        };
+        let woken: Vec<u32> = self.waiting.iter().copied().filter(there).take(count as usize).collect();
+        for &tid in &woken {
+            self.threads.get_mut(&tid).expect("thread").interrupted = true;
+            self.wake(tid);
+        }
+        woken.len() as u32
+    }
+
+    /// Whether a thread ended the wait of the one of `pid` that runs, which is told once.
+    pub fn interrupted(&mut self, pid: u32) -> bool {
+        core::mem::take(&mut self.running(pid).interrupted)
+    }
+    /// The time limit of the wait it has been woken from and not left (`awake`).
+    pub fn timer(&mut self, pid: u32) -> Option<Timer> {
+        self.running(pid).timer
+    }
+    /// Its wait is over.
+    pub fn awake(&mut self, pid: u32) {
+        self.running(pid).timer = None;
+    }
+
+    fn block(&mut self, pid: u32, wait: Wait) {
+        let tid = self.runs(pid);
+        self.running(pid).state = State::Waiting(wait);
+        self.running = None;
+        self.waiting.push(tid);
+    }
+
+    fn wake(&mut self, tid: u32) {
+        self.threads.get_mut(&tid).expect("thread").state = State::Ready;
+        self.waiting.retain(|&other| other != tid);
+        self.ready.push_back(tid);
         self.crowded = true;
     }
 
-    /// Whoever waits at `pipe` and has got what it waits for goes on, by PID.
+    /// By their IDs.
+    fn wake_all(&mut self, which: impl Fn(&Thread) -> bool) {
+        let woken: Vec<u32> = self.threads.iter().filter(|(_, t)| which(t)).map(|(&tid, _)| tid).collect();
+        for tid in woken {
+            self.wake(tid);
+        }
+    }
+
+    /// Whoever waits at `pipe` and has got what it waits for goes on.
     fn changed(&mut self, pipe: u32) {
         let p = &self.pipes[&pipe];
         let (length, room) = (p.bytes.len(), PROCESS_PIPE_CAPACITY.saturating_sub(p.bytes.len()));
         let (readers, writers) = (!p.readers.is_empty(), !p.writers.is_empty());
-        let woken: Vec<u32> = self
-            .procs
-            .iter()
-            .filter(|(_, p)| match p.state {
-                State::Waiting(Wait::Pipe { at: (at, End::Read), .. }) => at == pipe && (length > 0 || !writers),
-                State::Waiting(Wait::Pipe { at: (at, End::Write), room: needed }) => at == pipe && (room >= needed || !readers),
-                _ => false,
-            })
-            .map(|(&pid, _)| pid)
-            .collect();
-        for pid in woken {
-            self.wake(pid);
-        }
+        self.wake_all(|t| match &t.state {
+            State::Waiting(Wait::Pipe { ends, room: needed }) => {
+                ends.iter().any(|&(at, end)| at == pipe && if end == End::Read { length > 0 || !writers } else { room >= *needed || !readers })
+            }
+            _ => false,
+        });
     }
 }
 
@@ -403,22 +575,22 @@ mod tests {
     #[test]
     fn runs_a_child_first_and_wakes_by_pid() {
         let mut s = ProcessSchedule::default();
-        assert_eq!(s.next(), Pick::Run(1));
+        assert_eq!(s.next(0), Pick::Run(1, 1));
         let pipe = s.pipe(1);
         assert_eq!(s.start(1, None), Ok(2));
-        assert_eq!(s.next(), Pick::Run(2));
+        assert_eq!(s.next(0), Pick::Run(2, 2));
         assert_eq!(s.read(2, pipe, 16, true), None);
-        assert_eq!(s.next(), Pick::Run(1));
+        assert_eq!(s.next(0), Pick::Run(1, 1));
         assert!(!s.crowded());
         assert_eq!(s.start(1, None), Ok(3));
         assert_eq!(s.read(3, pipe, 16, true), None);
-        assert_eq!(s.next(), Pick::Run(1));
+        assert_eq!(s.next(0), Pick::Run(1, 1));
         assert_eq!(s.may_write(1, pipe, 5, true), Ok(5));
         s.put(pipe, b"hello");
         assert_eq!(s.ready, [2, 3]);
         assert!(s.crowded());
         s.pass(1);
-        assert_eq!(s.next(), Pick::Run(2));
+        assert_eq!(s.next(0), Pick::Run(2, 2));
         assert_eq!(s.read(2, pipe, 16, true), Some(b"hello".to_vec()));
         assert_eq!(s.ready, [3, 1]);
     }
@@ -426,55 +598,55 @@ mod tests {
     #[test]
     fn goes_on_after_the_first_process_and_ends_with_its_code() {
         let mut s = ProcessSchedule::default();
-        s.next();
+        s.next(0);
         assert_eq!(s.start(1, None), Ok(2));
         s.pass(2);
-        assert_eq!(s.next(), Pick::Run(1));
+        assert_eq!(s.next(0), Pick::Run(1, 1));
         s.end(1, ProcessEnd { exit_code: 3, signal: None });
-        assert_eq!(s.next(), Pick::Run(2));
+        assert_eq!(s.next(0), Pick::Run(2, 2));
         s.end(2, EXIT);
-        assert_eq!(s.next(), Pick::Done(ProcessEnd { exit_code: 3, signal: None }));
+        assert_eq!(s.next(0), Pick::Done(ProcessEnd { exit_code: 3, signal: None }));
     }
 
     #[test]
     fn writes_up_to_4096_bytes_whole_or_not_at_all() {
         let mut s = ProcessSchedule::default();
-        s.next();
+        s.next(0);
         let pipe = s.pipe(1);
         assert_eq!(s.may_write(1, pipe, 100_000, true), Ok(65_536));
         s.put(pipe, &[0; 65_000]);
         assert_eq!(s.may_write(1, pipe, 536, true), Ok(536));
         assert_eq!(s.start(1, None), Ok(2));
         assert_eq!(s.may_write(2, pipe, 5000, true), Err(Blocked::Waits));
-        assert_eq!(s.next(), Pick::Run(1));
+        assert_eq!(s.next(0), Pick::Run(1, 1));
         assert_eq!(s.read(1, pipe, 3000, true).map(|b| b.len()), Some(3000));
-        assert!(!s.others_ready());
+        assert!(!s.contended());
         assert_eq!(s.read(1, pipe, 1000, true).map(|b| b.len()), Some(1000));
-        assert!(s.others_ready());
+        assert!(s.contended());
     }
 
     #[test]
     fn says_when_nobody_can_go_on_and_who_may_be_asked_for() {
         let mut s = ProcessSchedule::default();
-        s.next();
+        s.next(0);
         let pipe = s.pipe(1);
         assert_eq!(s.start(1, None), Ok(2));
         assert_eq!(s.start(2, None), Ok(3));
         s.end(3, EXIT);
-        assert_eq!(s.next(), Pick::Run(2));
+        assert_eq!(s.next(0), Pick::Run(2, 2));
         assert_eq!(s.reap(2, 3, true), Some(Some(EXIT)));
         assert_eq!(s.reap(2, 3, true), None);
         assert_eq!(s.read(2, pipe, 1, true), None);
-        assert_eq!(s.next(), Pick::Run(1));
+        assert_eq!(s.next(0), Pick::Run(1, 1));
         assert_eq!(s.reap(1, 2, false), Some(None));
         assert_eq!(s.reap(1, 2, true), Some(None));
-        assert_eq!(s.next(), Pick::Deadlock);
+        assert_eq!(s.next(0), Pick::Deadlock);
     }
 
     #[test]
     fn ends_the_youngest_when_there_is_too_much_memory() {
         let mut s = ProcessSchedule::new(100, 3);
-        s.next();
+        s.next(0);
         assert_eq!(s.holds(1, 40), None);
         assert_eq!(s.start(1, None), Ok(2));
         assert_eq!(s.start(2, None), Err(Refused::NoMemory));
@@ -484,5 +656,63 @@ mod tests {
         assert_eq!(s.holds(3, 21), Some(3));
         s.end(3, ProcessEnd { exit_code: 0, signal: Some(9) });
         assert_eq!(s.over(), None);
+    }
+
+    #[test]
+    fn has_threads_take_turns_wait_at_words_and_end() {
+        let mut s = ProcessSchedule::default();
+        s.next(0);
+        assert_eq!((s.start_thread(1), s.start_thread(1), s.start_thread(1)), (Ok(2), Ok(3), Ok(4)));
+        assert!(s.crowded());
+        s.pass(1);
+        // They wake in the order in which they began to wait, and only those of the word
+        for (tid, at) in [(2, 40), (3, 44), (4, 40)] {
+            assert_eq!(s.next(0), Pick::Run(1, tid));
+            s.wait_at(1, at, None);
+        }
+        assert_eq!(s.next(0), Pick::Run(1, 1));
+        assert_eq!((s.wake_at(1, 40, 1), s.wake_at(1, 40, 9), s.wake_at(1, 40, 9)), (1, 1, 0));
+        s.end_thread(1);
+        assert_eq!(s.next(0), Pick::Run(1, 2));
+        assert_eq!((s.interrupted(1), s.interrupted(1)), (true, false));
+        // A child of one is any one's to wait for, and has one thread
+        assert_eq!(s.start(1, None), Ok(5));
+        s.end(5, EXIT);
+        assert_eq!(s.next(0), Pick::Run(1, 2));
+        s.end_thread(1);
+        assert_eq!(s.next(0), Pick::Run(1, 4));
+        assert_eq!(s.reap(1, 5, true), Some(Some(EXIT)));
+        s.alone(1);
+        assert_eq!((s.next(0), s.contended()), (Pick::Run(1, 1), false));
+        s.wait_at(1, 40, None);
+        assert_eq!(s.next(0), Pick::Deadlock);
+    }
+
+    #[test]
+    fn ends_a_wait_by_the_work_or_when_nobody_can_go_on() {
+        let mut s = ProcessSchedule::default();
+        s.next(0);
+        s.start_thread(1).unwrap();
+        s.start_thread(1).unwrap();
+        s.wait_at(1, 40, Some(900));
+        assert_eq!(s.next(0), Pick::Run(1, 2));
+        s.wait_at(1, 40, Some(500));
+        assert_eq!(s.next(0), Pick::Run(1, 3));
+        assert!(s.crowded());
+        s.pass(1);
+        assert_eq!(s.next(499), Pick::Run(1, 3));
+        s.pass(1);
+        // One that is due goes behind those that are ready
+        assert_eq!(s.next(500), Pick::Run(1, 3));
+        s.wait_at(1, 44, None);
+        assert_eq!(s.next(500), Pick::Run(1, 2));
+        assert_eq!(s.timer(1), Some(Timer { due: 500, elapsed: true }));
+        s.awake(1);
+        s.end_thread(1);
+        assert_eq!(s.next(500), Pick::Run(1, 1));
+        assert_eq!((s.timer(1), s.interrupted(1)), (Some(Timer { due: 900, elapsed: true }), false));
+        s.awake(1);
+        s.wait_at(1, 40, None);
+        assert_eq!(s.next(5000), Pick::Deadlock);
     }
 }

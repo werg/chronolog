@@ -4,6 +4,7 @@ import { wat } from './wasi-proc-v3-test-fixture.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { CAS_BLOB_CHUNK_BYTES, casRef, computeBlobDagHash, putBlobDag, putPackageDag } from '@chronolog/records'
+import binaryen from 'binaryen'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -13,6 +14,7 @@ import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStor
 import { WASI_PROCESS_ZK_COMMAND_SHA256 } from './receipt-verifier-artifact.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
+import { lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
 import { WASM_RULES_VERSION } from './wasm-rules.js'
 import {
   adoptWasiProcessProof, checkProvedPrograms, parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
@@ -26,6 +28,15 @@ import {
  */
 const cases = JSON.parse(readFileSync(new URL('../../../proofs/wasi/fixtures/cases.json', import.meta.url), 'utf8')) as Case[]
 const scenario = (name: string): Scenario => cases.find(c => c.name === name)!.scenario
+
+function assembled(text: string): Uint8Array {
+  const module = binaryen.parseText(text)
+  try {
+    module.setFeatures(binaryen.Features.All)
+    expect(module.validate()).toBe(1)
+    return module.emitBinary()
+  } finally { module.dispose() }
+}
 
 describe('wasi-proc-v3 process proof statements', () => {
   it('covers every outcome and the drive, pipe, spawn and recorded-read profile', () => {
@@ -88,6 +99,27 @@ describe('wasi-proc-v3 process proof statements', () => {
     expect(child.input.executables.find(e => e.package === cxx)?.module).toBe(`base64:${bytesToBase64(lowered)}`)
     expect(child.statement.module).toBe(st.descriptor.program)
     expect(child.invocation.executables.filter(e => e.lowering !== undefined).map(e => e.package)).toEqual([cxx])
+  }, 60_000)
+
+  it('names a program with threads by its plain module too, and one that also throws by both lowerings', async () => {
+    const st = await scenarioStore(scenario('threads-order')), text = readFileSync(new URL('../../../proofs/wasi/fixtures/threads.wat', import.meta.url), 'utf8')
+    const threads = assembled(text), lowered = lowerWasmThreads(threads)
+    // What `WASM_THREADS_LOWERING` makes, to the byte: proofs name it
+    expect([WASM_THREADS_LOWERING, bytesToBase64(lowered)]).toEqual(['chronolog-wasm-threads-lowering/v1', readFileSync(new URL('../../../proofs/wasi/fixtures/threads.wasm', import.meta.url)).toString('base64')])
+    const run = async (bytes: Uint8Array) => {
+      const program = casRef((await putBlobDag(st.cas, bytes, 'public')).hash)
+      return runWasiProcessForProof({ cas: st.cas, descriptor: { ...st.descriptor, program }, inputs: st.inputs, context: st.context, partition: 'public' })
+    }
+    const plain = await runScenario(scenario('threads-order')), named = await run(threads)
+    // The same module does the same work, whatever the program is called by
+    const { outcome, module, rules } = plain.statement
+    expect(named.statement).toMatchObject({ outcome, module, rules })
+    expect(named.output).toEqual(plain.output)
+    expect(named.invocation.executables).toMatchObject([{ module: casRef(computeBlobDagHash(lowered)), lowering: WASM_THREADS_LOWERING }])
+    const throwing = assembled(text.replace('(func $done ', '(tag $thrown) (func $caught (try (do (throw $thrown)) (catch $thrown)))\n  (func $done (call $caught) '))
+    const both = await run(throwing)
+    expect(both.output).toMatchObject({ stdout: ';1 09 10 20 30 02 12 23 07 01 34 01 ', exitCode: 0 })
+    expect(both.invocation.executables).toMatchObject([{ lowering: `${WASM_EXCEPTION_LOWERING}+${WASM_THREADS_LOWERING}` }])
   }, 60_000)
 
   it('proves that a cut-off program is refused, with exceptions or without', async () => {

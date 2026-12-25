@@ -6,10 +6,11 @@
 \*   - A new thread goes to the end of the queue and the one that started it goes on. The copy that a `fork` makes has only the
 \*     thread that called, which is its first, and runs at once.
 \*   - A thread waits at a word while that is 0. A wake is for those that have waited for longest, and puts them at the end
-\*     of the queue in that order. A signal ends the wait of the one that has for longest.
+\*     of the queue in that order. A signal ends the wait of one of a process's threads: of the first, or the one that has for
+\*     longest, or the one that it is for (`thread_interrupt`).
 \*   - Whoever goes on from a wait makes its call again. It is `told` why the wait ended, or waits again. It does not look
 \*     at the word again, so whoever is not told would miss the wake: that has to last over a step's end (`Cut`, `Rouse`).
-\*   - The return of a thread ends the process if it was the last. An exit ends all, and another program in its place all but one.
+\*   - The return of a thread, or `thread_exit`, ends the process if it was the last. The first may go before others. An exit ends all, and another program in its place all but one.
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS MaxThreads
@@ -88,10 +89,10 @@ Woken(s) ==
 Wake(n) ==
   /\ Goes
   /\ LET s == SubSeq(Of(of[running]), 1, Min(n, Len(Of(of[running])))) IN Woken(s) /\ told' = told \cup Elements(s) /\ owed' = owed \cup Elements(s) /\ UNCHANGED over
-\* A signal that a process takes itself
-Interrupt == running # 0 /\ \E p \in T : Of(p) # <<>> /\ Woken(<<Head(Of(p))>>) /\ told' = told \cup {Head(Of(p))} /\ UNCHANGED <<over, owed>>
+\* A signal that a process takes itself, in whichever thread
+Interrupt == running # 0 /\ \E t \in Elements(waiting) : Woken(<<t>>) /\ told' = told \cup {t} /\ UNCHANGED <<over, owed>>
 \* Between two steps: a thread looks whether what has come is for it
-Rouse == running = 0 /\ \E p \in T : Of(p) # <<>> /\ Woken(<<Head(Of(p))>>) /\ UNCHANGED <<told, over, owed>>
+Rouse == running = 0 /\ \E t \in Elements(waiting) : Woken(<<t>>) /\ UNCHANGED <<told, over, owed>>
 Elapse == running = 0 /\ \E t \in Elements(waiting) : asks[t] = "timed" /\ Woken(<<t>>) /\ over' = over \cup {t} /\ UNCHANGED <<told, owed>>
 
 \* The threads `S` are no more, and `r` runs

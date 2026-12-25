@@ -1,7 +1,8 @@
 # Threads
 
 Status, 2026-12-25: one-shot runs and long-running jobs have it (`wasi-proc-v3-threads.test.ts`; `specs/tla/ThreadSchedule.tla` is the
-model). A program with `dlopen` can have none yet, and a run with threads has no proof. The steps at the end say what comes next.
+model), and proofs of one-shot runs cover it (`threads-*` in `proofs/wasi/fixtures/cases.json`). A program with `dlopen` can have none yet.
+The steps at the end say what comes next.
 
 A program that uses threads runs as its toolchain builds it for `wasm32-wasip1-threads`: C and C++ with pthreads, Rust with
 `std::thread`, CPython with `threading`. The threads of a process take turns in one memory, in an order that belongs to the
@@ -18,13 +19,13 @@ their own.
 ## What the program is
 
 The module is the standard one: it imports a shared memory and `wasi.thread-spawn`, exports `wasi_thread_start`, and uses atomic instructions.
-It is lowered before admission, as exceptions are, to a module that the rules know (`chronolog-wasm-threads-lowering/v1`). The engines and
+It is lowered before admission, as exceptions are and after them, to a module that the rules know (`chronolog-wasm-threads-lowering/v1`). The engines and
 the proof guests see only that, so none of them learns a new instruction.
 
 | In the source | Lowered |
 |---|---|
 | imported shared memory | its own memory, not shared, with the declared maximum, exported |
-| `i32.atomic.load`, `store`, `rmw`, `cmpxchg` and the others | the plain load, operation and store. An address that is not aligned works, where the instruction would trap |
+| `i32.atomic.load`, `store`, `rmw`, `cmpxchg` and the others | the plain load, operation and store, in place. An address that is not aligned works, where the instruction would trap |
 | `atomic.fence` | nothing |
 | `memory.atomic.wait32`, `wait64` | `wasi_ext.futex_wait`, after comparing the value |
 | `memory.atomic.notify` | `wasi_ext.futex_wake` |
@@ -50,9 +51,13 @@ a stop, an exchange of the globals and a resume in the same instance. Memory is 
 - **Start.** `thread_start(arg) -> tid` makes a thread whose globals are a copy of the caller's and whose entry is
   `wasi_thread_start(tid, arg)`; that sets its stack and thread-local storage. The new one goes to the end of the queue and the caller goes on.
   A negative number is the error: 4,096 threads and processes live in a job at a time.
-- **End.** A thread ends when its entry returns. `proc_exit` in any thread, and the return of `_start`, end the process.
+- **End.** A thread ends when its entry returns, or anywhere in its calls with `thread_exit()`, which the first one may call too: the process
+  ends with status 0 when its last thread has. `proc_exit` in any thread, and the return of `_start`, end the process.
+- **`thread_interrupt(tid)`** ends the wait another thread is in: its call answers `EAGAIN`, `futex_wait` 0. The C library makes `pthread_kill`
+  and `pthread_cancel` of it, with the flag that says why in memory.
 - **`fork`** copies the calling thread only, `proc_exec` ends the others, as POSIX has it.
-- **Signals** go to the process: a thread that waits takes one, the one that waits longest if there are several.
+- **Signals** go to the process: its first thread takes one if it waits, as Linux prefers it, else the one that waits longest. Masks are the
+  C library's: a thread that blocks the signal passes it on.
 
 ## The order
 
@@ -70,10 +75,12 @@ A turn's end is needed for programs that spin without waiting. The proof guest d
 
 ## Where it goes
 
-- **Lowering:** `wasm-threads-lowering.ts`, and its twin in the proof compiler.
+- **Lowering:** `wasm-threads-lowering.ts`. A proof names the plain module and the lowering, and whoever checks it makes that module again
+  ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)).
 - **One-shot and long-running jobs:** a process has a list of threads. A checkpoint has the globals and frames of each. A process with
   several threads stays off the workers at first.
-- **Proof core:** wasmi keeps a suspended call for each thread over the same store and exchanges the globals.
+- **Proof core:** the reference engine (wasmi) keeps a suspended call for each thread over the same store and exchanges the globals. The
+  compiled engines refuse `wasi_ext.thread_start` by name.
 - **C library:** wasi-sdk's `wasm32-wasip1-threads` libc with libchronolog-posix built for it. What waits there waits in the host.
 - **Libraries loaded with `dlopen`** are built without atomics as now: right under this order. Their thread-local variables are then one for all threads.
   *Open:* give each its own, which needs the loader to set them up for threads that are there already.
@@ -83,6 +90,6 @@ A turn's end is needed for programs that spin without waiting. The proof guest d
 
 1. *Done.* The lowering, with a corpus of C programs compared with what the engine's own atomics give for one thread.
 2. *Done.* Threads in one-shot runs and in long-running jobs. A checkpoint has the frames of each in a blob of its own.
-3. The proof core, with cases for start, join, mutex, condition variable, a deadlock and a fork.
+3. *Done.* The proof core, with cases for start, join, mutex, condition variable, time limits, sleep, a deadlock, a trap and a fork.
 4. The libc and `cc -pthread` in Chronolog OS; Rust's `std::thread`.
 5. CPython: its own tests `test_threading`, `test_queue`, `test_concurrent_futures`, `test_multiprocessing_fork`.

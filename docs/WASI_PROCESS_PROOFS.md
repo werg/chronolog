@@ -44,7 +44,9 @@ the runtime nor a guest runs exception instructions. The certificate says so in 
 `lowering`, `chronolog-wasm-exception-lowering/v1`. A checker makes the module from the program's own bytes
 with that lowering again and refuses one that differs (`WASI_PROCESS_EXECUTABLE_MISMATCH`), or a lowering
 it does not have (`WASI_PROCESS_LOWERING_UNKNOWN`). `verifyWasiProcessProof` alone checks no program: it
-says what module ran. Every other program is named by its own bytes.
+says what module ran. A program with threads is named likewise, by what `lowerWasmThreads` makes of it
+(`chronolog-wasm-threads-lowering/v1`), and one with both by the two names in the order in which they are
+applied, joined with `+`. Every other program is named by its own bytes.
 
 The pre-state names everything a run may depend on besides the drive:
 - `env`: the sorted `K=V` list the guest sees, `PWD` included, after the root package's tool
@@ -439,13 +441,15 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, `path_chmod` and
+  `inflate_raw`, sockets, `mmap`, `fd_stat` and `path_stat`, `path_chmod` and
   `fd_chmod`, spawning a program by CAS
   reference, and non-integer JSON numbers in topic answers. A program may import
   them: the guest refuses the run once one is called.
 - **Jobs whose order the guest does not know.** One in which a process uses 100,000,000 fuel in one turn while others are ready:
   the runtime lets them go on in between. And one in which a program starts another or waits that the runtime may be unable to stop
   there (`may_run_whole` in `admission.rs`): with passive segments, reference values, several tables or very large functions.
+- **Threads on the compiled engines.** Only the reference engine runs a program that calls `wasi_ext.thread_start`
+  ([THREADS.md](THREADS.md)).
 - **POSIX processes.** A run whose descriptor sets `processes`, and a drive entry with a modification
   time a program set (`drive_entry`).
 - **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may

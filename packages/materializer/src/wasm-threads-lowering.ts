@@ -4,10 +4,11 @@
  * one that the rules know (docs/WASM_RULES.md):
  *
  * - The shared memory is a memory of its own, exported as `memory`.
- * - Atomic loads and stores are plain ones, a fence is nothing, the others are calls of a function each that this pass adds.
- *   An address that is not aligned works, where the instruction would trap.
+ * - Atomic loads and stores are plain ones, a fence is nothing, and what reads and writes at once is a load and a store, with
+ *   locals of its own. An address that is not aligned works, where the instruction would trap.
  * - `memory.atomic.wait` compares and then asks the host to wait, `notify` tells it to wake: `wasi_ext.futex_wait(address,
- *   nanoseconds)` and `futex_wake(address, count)`. `wasi.thread-spawn` is `wasi_ext.thread_start`.
+ *   nanoseconds)` and `futex_wake(address, count)`, each in a function that this pass adds. `wasi.thread-spawn` is
+ *   `wasi_ext.thread_start`.
  * - The start function, which puts the data in its place, is what `_start` and `_initialize` call first.
  * - A data segment that was dropped is still there. What the linker writes never asks for it again. `memory.init` is a call of
  *   a function that does nothing else, so that a program that stops never stops in one with a segment (`wasm-pausing.ts`).
@@ -77,29 +78,35 @@ const NOTIFY = 0, WAIT32 = 1, WAIT64 = 2, FENCE = 3, LOAD = 0x10, STORE = 0x17, 
 /** From here on a number stands for `memory.init` of a segment. */
 const INIT = 0x100
 
-interface Helper { readonly params: readonly number[]; readonly result: number | null; readonly locals: readonly number[]; readonly code: readonly number[] }
+interface Helper { readonly params: readonly number[]; readonly result: number | null; readonly code: readonly number[] }
 /** The function for an instruction. Its last parameter is the instruction's offset, which begins as part of the address. */
 function helperOf(sub: number, hostWait: number, hostWake: number): Helper {
-  if (sub >= INIT) return { params: [I32, I32, I32], result: null, locals: [], code: [0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 8, ...encodeU32(sub - INIT), 0] }
+  if (sub >= INIT) return { params: [I32, I32, I32], result: null, code: [0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 8, ...encodeU32(sub - INIT), 0] }
   const at = (offset: number) => [0x20, 0, 0x20, offset, 0x6a, 0x22, 0]
-  if (sub === NOTIFY) return { params: [I32, I32, I32], result: I32, locals: [], code: [...at(2), 0x20, 1, 0x10, ...encodeU32(hostWake)] }
+  if (sub === NOTIFY) return { params: [I32, I32, I32], result: I32, code: [...at(2), 0x20, 1, 0x10, ...encodeU32(hostWake)] }
   if (sub === WAIT32 || sub === WAIT64) {
     const wide = sub === WAIT64
-    return { params: [I32, wide ? I64 : I32, I64, I32], result: I32, locals: [], code: [
+    return { params: [I32, wide ? I64 : I32, I64, I32], result: I32, code: [
       ...at(3), wide ? 0x29 : 0x28, wide ? 3 : 2, 0, 0x20, 1, wide ? 0x52 : 0x47, 0x04, 0x40, 0x41, 1, 0x0f, 0x0b, // 1: another value
       0x20, 0, 0x20, 2, 0x10, ...encodeU32(hostWait),
     ] }
   }
+  return reject('atomic_opcode')
+}
+
+/** What an instruction that reads and writes becomes. `local`: the number of the function's own `n`th local of a type for this. */
+function exchange(sub: number, offset: number, local: (type: number, n: number) => number): number[] {
   const { type, load, store, align } = WIDTHS[(sub - RMW) % 7]!, operation = Math.floor((sub - RMW) / 7), wide = type === I64
+  const get = (l: number) => [0x20, ...encodeU32(l)], set = (l: number) => [0x21, ...encodeU32(l)], tee = (l: number) => [0x22, ...encodeU32(l)]
+  const at = [align, ...encodeU32(offset)], address = local(I32, 0), old = local(type, 1), operand = local(type, 2)
   if (operation === CMPXCHG) {
     // Of what is expected, only as many bits count as are read
-    const bits = 8 << align, wrapped = bits === (wide ? 64 : 32) ? [] : [wide ? 0x42 : 0x41, ...encodeS64((1n << BigInt(bits)) - 1n), wide ? 0x83 : 0x71]
-    return { params: [I32, type, type, I32], result: type, locals: [type], code: [
-      ...at(3), load, align, 0, 0x22, 4, 0x20, 1, ...wrapped, wide ? 0x51 : 0x46, 0x04, 0x40, 0x20, 0, 0x20, 2, store, align, 0, 0x0b, 0x20, 4,
-    ] }
+    const expected = local(type, 3), bits = 8 << align, wrapped = bits === (wide ? 64 : 32) ? [] : [wide ? 0x42 : 0x41, ...encodeS64((1n << BigInt(bits)) - 1n), wide ? 0x83 : 0x71]
+    return [...set(operand), ...set(expected), ...tee(address), load, ...at, ...tee(old), ...get(expected), ...wrapped, wide ? 0x51 : 0x46,
+      0x04, 0x40, ...get(address), ...get(operand), store, ...at, 0x0b, ...get(old)]
   }
-  const next = operation === XCHG ? [0x20, 1] : [0x20, 3, 0x20, 1, OPERATIONS[operation]![wide ? 1 : 0]]
-  return { params: [I32, type, I32], result: type, locals: [type], code: [...at(2), load, align, 0, 0x21, 3, 0x20, 0, ...next, store, align, 0, 0x20, 3] }
+  return [...set(operand), ...tee(address), ...get(address), load, ...at, ...(operation === XCHG ? [...set(old), ...get(operand)] : [...tee(old), ...get(operand), OPERATIONS[operation]![wide ? 1 : 0]]),
+    store, ...at, ...get(old)]
 }
 
 /** A module of parts, each part a run of bytes. */
@@ -169,12 +176,22 @@ export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
   {
     const r = new WasmReader(body(10) ?? new Uint8Array([0]))
     if (r.u32() !== functions) reject('function_count')
+    const params = parameters(body(1)), typeOf = new WasmReader(body(3) ?? new Uint8Array([0]))
+    typeOf.u32()
     for (let n = functions; n > 0; n--) {
-      const size = r.u32(), end = r.pos + size, out = new Parts()
+      const size = r.u32(), end = r.pos + size, out = new Parts(), groups = r.u32(), declared = r.pos
+      let locals = params[typeOf.u32()] ?? reject('type_index')
+      for (let i = 0; i < groups; i++) { locals += r.u32(); r.byte() }
+      const instructions = r.pos, added = new Map<number, number>(), types: number[] = []
+      const local = (type: number, n: number): number => {
+        const key = n * 256 + type
+        let l = added.get(key)
+        if (l === undefined) { added.set(key, l = locals + types.length); types.push(type) }
+        return l
+      }
       let copied = r.pos
       /** What stands between `copied` and `from` stays; `by` takes the place of what was read since. */
       const replace = (from: number, by: readonly number[]): void => { out.push(cut(r, copied, from), by); copied = r.pos }
-      for (let groups = r.u32(); groups > 0; groups--) { r.u32(); r.byte() }
       while (r.pos < end) {
         const start = r.pos, op = r.byte()
         if (op === 0x10 || op === 0xd2) {
@@ -186,6 +203,7 @@ export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
           if (sub > LAST || (sub > FENCE && sub < LOAD)) reject('atomic_opcode')
           const align = r.u32(), offset = r.u32()
           if (sub >= LOAD && sub < RMW) replace(start, [sub < STORE ? WIDTHS[sub - LOAD]!.load : WIDTHS[sub - STORE]!.store, ...encodeU32(align), ...encodeU32(offset)])
+          else if (sub >= RMW) replace(start, exchange(sub, offset, local))
           else replace(start, [0x41, ...encodeS64(BigInt(offset | 0)), 0x10, ...encodeU32(helper(sub))])
         } else if (op === 0xfc && r.peek() === 8) {
           r.byte()
@@ -196,7 +214,7 @@ export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
       }
       if (r.pos !== end) reject('function_body')
       out.push(cut(r, copied, end))
-      code.sized(out)
+      code.sized(new Parts().push(encodeU32(groups + types.length), cut(r, declared, instructions), types.flatMap(t => [1, t]), out.bytes()))
     }
   }
 
@@ -226,7 +244,7 @@ export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
   const typeSection = new Parts().push(encodeU32(ownType + own.length), rest(body(1), 'type_index'),
     [0x60, 2, I32, I64, 1, I32], [0x60, 2, I32, I32, 1, I32], [0x60, 0, 0], ...own.map(h => [0x60, h.params.length, ...h.params, ...(h.result === null ? [0] : [1, h.result])]))
   imports.push(nameOf(EXT), nameOf('futex_wait'), [0, ...encodeU32(waitType)], nameOf(EXT), nameOf('futex_wake'), [0, ...encodeU32(wakeType)])
-  for (const h of own) code.sized(new Parts().push([h.locals.length, ...h.locals.flatMap(t => [1, t])], h.code, [0x0b]))
+  for (const h of own) code.sized(new Parts().push([0], h.code, [0x0b]))
   for (const { calls } of entries) code.sized(new Parts().push([0, 0x10, ...encodeU32(start!), 0x10, ...encodeU32(calls), 0x0b]))
 
   const made = new Map<number, Parts>([
@@ -259,6 +277,18 @@ function rest(bytes: Uint8Array | undefined, missing?: string): Uint8Array {
   const r = new WasmReader(bytes)
   r.u32()
   return bytes.subarray(r.pos)
+}
+
+/** How many parameters the functions of each type have. */
+function parameters(types: Uint8Array | undefined): number[] {
+  const r = new WasmReader(types ?? new Uint8Array([0]))
+  return Array.from({ length: r.u32() }, () => {
+    if (r.byte() !== 0x60) reject('type_form')
+    const n = r.u32()
+    r.skip(n)
+    r.skip(r.u32())
+    return n
+  })
 }
 
 /** Copies a constant expression with its functions `moved`. */

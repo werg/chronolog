@@ -88,7 +88,7 @@ pub(crate) fn is_ref(t: u8) -> bool {
 }
 
 pub(crate) struct Reader<'a> {
-    bytes: &'a [u8],
+    pub(crate) bytes: &'a [u8],
     pub(crate) pos: usize,
 }
 

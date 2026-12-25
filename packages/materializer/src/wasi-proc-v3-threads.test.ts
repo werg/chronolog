@@ -17,6 +17,8 @@ function program(body: string): Uint8Array {
   const module = binaryen.parseText(`(module
     (import "env" "memory" (memory 4 8 shared))
     (import "wasi" "thread-spawn" (func $start (param i32) (result i32)))
+    (import "wasi_ext" "thread_exit" (func $leave (result i32)))
+    (import "wasi_ext" "thread_interrupt" (func $interrupt (param i32) (result i32)))
     (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
     (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
     (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
@@ -68,7 +70,31 @@ async function run(body: string, maxFuel = 2_000_000_000) {
   return output as { readonly stdout?: string; readonly exitCode?: number; readonly rejected?: string }
 }
 
+/** Threads that end in the middle of their calls, the first one too, and one that another gets out of its wait. */
+const LEAVES = `
+  (func $deep (param $n i32) (if (local.get $n) (then (call $deep (i32.sub (local.get $n) (i32.const 1))) (unreachable))) (call $say (global.get $own)) (call $done) (drop (call $leave)))
+  (func $thread (param $id i32) (param $arg i32)
+    (if (i32.eq (local.get $arg) (i32.const 1)) (then (call $deep (i32.const 3)) (unreachable)))
+    (if (i32.eq (local.get $arg) (i32.const 2)) (then
+      ;; Nobody wakes the word. The first interrupt comes before the wait and is not for it
+      (call $say (memory.atomic.wait32 (i32.const 40) (i32.const 0) (i64.const -1))) (call $say (i32.const 20)) (call $done) (return)))
+    (call $join (i32.const 3)) (call $say (i32.const 30)) (drop (call $leave)) (unreachable))
+  (func $main (local $second i32)
+    (drop (call $start (i32.const 1)))
+    (call $say (call $interrupt (local.tee $second (call $start (i32.const 2)))))
+    (drop (call $start (i32.const 3)))
+    (drop (call $yield)) (call $say (i32.const 8))
+    (call $say (call $interrupt (local.get $second))) (call $say (call $interrupt (i32.const 77)))
+    (call $deep (i32.const 2)) (unreachable))`
+const LEFT = '00 02 08 00 71 01 00 20 30 '
+
 describe('threads of a program', () => {
+  it('end in the middle of their calls, the first before the others, and are got out of a wait', async () => {
+    expect(await run(LEAVES)).toMatchObject({ stdout: LEFT, exitCode: 0 })
+    // Without others it is the end of the program
+    expect(await run('(func $thread (param i32 i32)) (func $main (call $say (i32.const 4)) (drop (call $leave)) (unreachable))')).toMatchObject({ stdout: '04 ', exitCode: 0 })
+  })
+
   it('run after the one that starts them, each with its globals and frames, and wake in the order in which they wait', async () => {
     expect(await run(`
       (func $thread (param $id i32) (param $arg i32) (local $kept i32)
@@ -221,6 +247,16 @@ describe('threads of a long-running job', () => {
     expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0 })
     expect(written(warm)).toBe(stdout)
     for (const memory of ['cold', 'eager'] as const) expect(await threads.all(60, memory)).toEqual(warm)
+  })
+
+  it('end in the middle of their calls, the first before the others, and are got out of a wait', async () => {
+    const leaves = await job(LEAVES), whole = await leaves.all(100_000_000)
+    expect(whole.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: LEFT })
+    const warm = await leaves.all(40)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: LEFT })
+    for (const memory of ['cold', 'eager'] as const) expect(await leaves.all(40, memory)).toEqual(warm)
+    const alone = await job('(func $thread (param i32 i32)) (func $main (call $say (i32.const 4)) (drop (call $leave)) (unreachable))')
+    expect((await alone.all(100_000_000)).at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: '04 ' })
   })
 
   it('that only look at a word let the others go on after a turn, from the first thread that is started on', async () => {

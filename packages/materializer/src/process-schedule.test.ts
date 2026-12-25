@@ -292,8 +292,17 @@ describe('the schedule of a job', () => {
     expect(s.reap(1, pid, true)).toBeNull()
     expect(s.next()).toEqual(run(1))
     s.waitAt(1, 64)
-    // The one that has waited for longest hears of a signal
+    // The first hears of a signal, as on Linux, though others have waited for longer. The next is for one of those
     s.interrupt(1)
+    expect(s.next()).toEqual(run(pid))
+    s.pass(pid)
+    expect([s.next(), s.interrupted(1)]).toEqual([run(1), true])
+    s.pass(1)
+    expect(s.next()).toEqual(run(pid))
+    s.pass(pid)
+    expect(s.next()).toEqual(run(1))
+    s.waitAt(1, 64)
+    expect([s.interruptThread(1, reader), s.interruptThread(1, 99), s.interruptThread(pid, reader)]).toEqual([true, false, false])
     expect(s.next()).toEqual(run(pid))
     s.put(pipe, new Uint8Array(3))
     s.end(pid, exit(5))

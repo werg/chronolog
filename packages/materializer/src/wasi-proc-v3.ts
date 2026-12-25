@@ -2096,6 +2096,9 @@ class WasiExitSignal extends Error {
 /** A process whose program another takes the place of (`proc_exec`): what that is, is in its `ProcessTurn`. */
 class WasiReplaced extends Error {}
 
+/** The thread that runs ends in the middle of its calls (`thread_exit`). */
+class WasiThreadEnded extends Error {}
+
 /** A process that ends itself with a signal (`proc_kill`). */
 class WasiSignalled extends Error {
   constructor(readonly signal: number) { super(`WASI_SIGNAL:${signal}`) }
@@ -3568,6 +3571,10 @@ function* runJob(
           host.syncFuelFromWasm()
           throw new WasiReplaced()
         },
+        endThread() {
+          host.syncFuelFromWasm()
+          throw schedule.threadsOf(pid).length > 1 ? new WasiThreadEnded() : new WasiExitSignal(0)
+        },
         start(named, args, child, options, replaces) {
           const path = readable(() => shared.vfs.resolve(named, true))
           if (typeof path === 'number') return path
@@ -3603,7 +3610,6 @@ function* runJob(
       startThread(arg: number): number {
         // A constructor of a library has nobody else run before it is through
         if (turn.inside > 0 || typeof proc.live?.exports.wasi_thread_start !== 'function') return -ERRNO_AGAIN
-        unprovable('thread_start')
         const tid = schedule.startThread(pid)
         if (typeof tid === 'string') return -ERRNO_AGAIN
         proc.threads.set(tid, { entry: { name: 'wasi_thread_start', args: [tid, arg] }, frames: null, globals: readGlobals(own.mod.stoppable!.code, proc.live.exports) })
@@ -3907,6 +3913,13 @@ function* runJob(
     }
   }
 
+  /** The thread of `proc` that ran is no more, and others are. */
+  const threadEnded = (proc: JobProcess): void => {
+    schedule.endThread(proc.pid)
+    Object.assign(proc, { tid: 0, frames: null })
+    measure(proc)
+  }
+
   /** Runs `proc` until it stops, or ends by itself (its exit code). */
   const run = function* (proc: JobProcess): Generator<JobWait, number | null> {
     const { host, turn } = proc, { runtime } = host
@@ -3939,9 +3952,7 @@ function* runJob(
     if (!('frames' in ended)) {
       // The return of `_start` ends the process, as that of the last thread does
       if (proc.entry.name === '_start' || proc.threads.size === 0) return 0
-      schedule.endThread(proc.pid)
-      Object.assign(proc, { tid: 0, frames: null })
-      measure(proc)
+      threadEnded(proc)
       return null
     }
     // Its calls are off the host's stack
@@ -4013,6 +4024,7 @@ function* runJob(
       let exitCode: number | null
       try { exitCode = yield* run(proc) } catch (error) {
         if (error instanceof WasiReplaced) { replace(proc); return }
+        if (error instanceof WasiThreadEnded) { threadEnded(proc); return }
         if (!(error instanceof WasiExitSignal)) throw error
         exitCode = error.code
       }

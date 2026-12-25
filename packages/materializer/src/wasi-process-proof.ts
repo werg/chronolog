@@ -33,6 +33,7 @@ import { wasiProcUsers } from './wasi-proc-v3-users.js'
 import { getCommittedVfsChildren, INVALID_READ, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { WASI_PACKAGE_NAME_RE } from './wasi-ext.js'
 import { hasWasmExceptions, lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
+import { hasWasmThreads, lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { FuelExhaustedError, FuelMeter, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import { WASM_RULES_VERSION } from './wasm-rules.js'
@@ -74,18 +75,26 @@ export interface WasiProcessStatement {
   readonly fuel: { readonly limit: number; readonly used: number }
 }
 
+/** What a proof can name as the lowering of a program: of its exceptions, of its threads, or of the first and then the others. */
+const LOWERINGS: ReadonlySet<string> = new Set([WASM_EXCEPTION_LOWERING, WASM_THREADS_LOWERING, `${WASM_EXCEPTION_LOWERING}+${WASM_THREADS_LOWERING}`])
+
 /**
- * The module a proof names for a program: the program itself, unless it throws or catches. The guest
- * runs no exception instructions, and neither does the runtime: both run what the lowering named
- * `WASM_EXCEPTION_LOWERING` makes of it, plain Wasm, so a proof is about that module. Whoever checks
- * a proof makes it from the program's own bytes again. Throws for exceptions that cannot be lowered
- * (the runtime rejects them).
+ * The module a proof names for a program: the program itself, unless it throws or catches or has threads. The guest
+ * runs neither exception nor atomic instructions, and neither does the runtime: both run what the lowerings of these names
+ * make of it, plain Wasm, so a proof is about that module. Whoever checks a proof makes it from the program's own bytes
+ * again. Throws for exceptions and threads that cannot be lowered (the runtime rejects them).
  */
-export function wasiProcessProofModule(bytes: Uint8Array): { readonly bytes: Uint8Array; readonly lowering?: typeof WASM_EXCEPTION_LOWERING } {
-  let throwsOrCatches = false
-  try { throwsOrCatches = hasWasmExceptions(bytes) } catch { /* malformed: rejected as it is, by the guest too */ }
-  if (!throwsOrCatches) return { bytes }
-  try { return { bytes: lowerWasmExceptions(bytes), lowering: WASM_EXCEPTION_LOWERING } } catch (error) { throw new Error('WASI_PROCESS_NOT_PROVABLE:exceptions', { cause: error }) }
+export function wasiProcessProofModule(bytes: Uint8Array): { readonly bytes: Uint8Array; readonly lowering?: string } {
+  let throwsOrCatches = false, threads = false
+  try { throwsOrCatches = hasWasmExceptions(bytes); threads = hasWasmThreads(bytes) } catch { /* malformed: rejected as it is, by the guest too */ }
+  const lowerings: string[] = []
+  const by = (name: string, lower: (bytes: Uint8Array) => Uint8Array, what: string): void => {
+    try { bytes = lower(bytes) } catch (error) { throw new Error(`WASI_PROCESS_NOT_PROVABLE:${what}`, { cause: error }) }
+    lowerings.push(name)
+  }
+  if (throwsOrCatches) by(WASM_EXCEPTION_LOWERING, lowerWasmExceptions, 'exceptions')
+  if (threads) by(WASM_THREADS_LOWERING, lowerWasmThreads, 'threads')
+  return lowerings.length === 0 ? { bytes } : { bytes, lowering: lowerings.join('+') }
 }
 
 /** A package program a child may run: `resolveProgram(package, bin)`'s module and tool environment. */
@@ -93,7 +102,7 @@ export interface WasiProcessExecutable {
   readonly package: string
   readonly bin: string
   readonly module: string
-  /** The lowering that made `module` of the package's program, when that throws or catches (`wasiProcessProofModule`). */
+  /** The lowering that made `module` of the package's program, when that is not the program itself (`wasiProcessProofModule`). */
   readonly lowering?: string
   readonly env: Readonly<Record<string, string>>
   /** The package's `tool.limits`, when it sets any. */
@@ -131,7 +140,6 @@ export interface WasiProcessInvocation {
 
 /** Imports the `posix/v1` host refuses; any call makes a run unprovable. */
 const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
-  wasi_snapshot_preview1: new Set(['poll_oneoff']),
   chronolog_proc: new Set(['deflate_raw', 'inflate_raw', 'cas_get', 'cas_put', 'zk_verify']),
   wasi_ext: new Set(['path_chmod', 'fd_chmod', 'mmap', 'sock_open', 'sock_bind', 'sock_connect', 'sock_listen', 'sock_accept', 'sock_poll']),
 }
@@ -1317,7 +1325,7 @@ export async function adoptWasiProcessBatchProof(
     if (root === undefined) continue
     let ok = true
     for (const e of executables) {
-      if (e.lowering !== undefined && e.lowering !== WASM_EXCEPTION_LOWERING) { ok = false; break }
+      if (e.lowering !== undefined && !LOWERINGS.has(e.lowering)) { ok = false; break }
       try {
         const exec = resolveExecutableIdentity(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
         if ((e.lowering === undefined && casRef(exec.wasmHash) !== e.module) ||
@@ -2062,7 +2070,7 @@ export async function adoptWasiProcessProof(
   if (proof.outputRef === undefined || proof.readsRef === undefined) throw new Error('WASI_PROCESS_PROOF_INCOMPLETE')
   const executables = parseExecutables(proof.executables)
   for (const e of executables) {
-    if (e.lowering !== undefined && e.lowering !== WASM_EXCEPTION_LOWERING) throw new Error('WASI_PROCESS_LOWERING_UNKNOWN')
+    if (e.lowering !== undefined && !LOWERINGS.has(e.lowering)) throw new Error('WASI_PROCESS_LOWERING_UNKNOWN')
     const exec = resolveExecutableIdentity(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
     // The limits a proof ran each program with must be its package's own.
     if ((e.lowering === undefined && casRef(exec.wasmHash) !== e.module) || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env }) ||

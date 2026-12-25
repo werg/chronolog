@@ -132,9 +132,9 @@ export interface WasmContinuationQuantumOptions {
   /**
    * Internal: the program can have several threads (docs/THREADS.md), and this turn is of the one whose frames and globals the row
    * has, whatever the instance was left with. It begins where there are no frames. `ends`, asked when it returns: only it has
-   * ended, and the row then has no frames.
+   * ended, and the row then has no frames. `returned`: not by `thread_exit`.
    */
-  readonly thread?: { readonly ends: () => boolean }
+  readonly thread?: { readonly ends: (returned: boolean) => boolean }
   /** Internal: go on in the instance that `hold` gave, with the row of that result (its memory left out). */
   readonly held?: HeldContinuation
   /**
@@ -300,6 +300,9 @@ export class WasmContinuationExitSignal extends Error {
     this.signal = signal
   }
 }
+/** The thread that runs ends in the middle of its calls: if it is the last, the program does, with the status 0. */
+export class WasmThreadEnded extends Error {}
+
 interface QuantumObservations {
   readonly memory: Uint8Array
   /** Every mutable numeric global, in the compiler's fixed order, as exact little-endian bits. */
@@ -1808,7 +1811,7 @@ export async function runContinuationParts(
           // The program's depth is measured by its own functions. A library may have larger frames
           if (stopped.length > maxFrameBytes(program)) return fail('DEPTH_EXHAUSTED')
         }
-        else if (options.thread?.ends() === true) stopped = NO_FRAMES
+        else if (options.thread?.ends(true) === true) stopped = NO_FRAMES
         else value = result.value
         break
       }
@@ -1818,6 +1821,9 @@ export async function runContinuationParts(
       if (error instanceof WasmContinuationExitSignal) {
         value = error.code
         signal = error.signal
+      } else if (error instanceof WasmThreadEnded) {
+        if (options.thread?.ends(false) === true) stopped = NO_FRAMES
+        else value = 0
       } else {
         if ((globalExport(instance, WASM_GROW_REFUSED_GLOBAL_EXPORT).value as number) !== 0) {
           throw new HostFaultError('wasm continuation: host refused memory.grow below declared maximum')

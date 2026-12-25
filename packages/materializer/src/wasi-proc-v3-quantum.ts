@@ -78,6 +78,7 @@ import {
   WASM_CONTINUATION_CHECKPOINT,
   WASM_CONTINUATION_RESIDENT_TRANSFORM,
   WasmContinuationExitSignal,
+  WasmThreadEnded,
   WasmContinuationFailure,
   WasmContinuationPagesMissingError,
   WasmContinuationTrapReplayError,
@@ -2625,6 +2626,7 @@ function buildQuantumWasiHost(init: {
           }
           return tid
         },
+        endThread() { throw new WasmThreadEnded() },
         open: () => [...processes.values()].flatMap(p => [...p.ext.table.files.values()]),
         root: () => {
           extUsed = true
@@ -4572,7 +4574,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     const trapsAt = attempts.traps.get(pid), exact = trapsAt !== undefined || (attempts.traps.size > 1 && pid > 1)
     try {
       res = await runContinuationParts(program, {
-        entry, args, fuelPolicy, maxFuel, quantumFuel, borrowMemory: true, ...(hasThreads && host !== null ? { thread: { ends: () => entry !== '_start' && threads.size + host.begun().length > 0 } } : {}),
+        entry, args, fuelPolicy, maxFuel, quantumFuel, borrowMemory: true, ...(hasThreads && host !== null ? { thread: { ends: (returned: boolean) => (entry !== '_start' || !returned) && threads.size + host.begun().length > 0 } } : {}),
         ...(held !== undefined ? { held } : warmKey !== undefined && !exact ? { warmCheckpointKey: warmKey } : {}),
         ...(preferUnguardedWarm ? { preferUnguardedWarm: true } : {}),
         ...(exact ? { exactTrap: true } : {}), ...(trapsAt === turns ? { expectTrap: true } : {}),

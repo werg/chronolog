@@ -49,6 +49,13 @@ export function sharedTagCode(name: string): number {
 }
 
 const PLAIN: InstrumentationPolicy = { native: false }
+
+/** An instruction that this pass leaves as it is. `lowerWasmThreads` comes after it and lowers the atomic ones. */
+function skipPlain(r: WasmReader, op: number): void {
+  if (op !== 0xfe) skipImmediates(r, op, PLAIN)
+  else if (r.u32() === 3) r.byte()
+  else { r.u32(); r.u32() }
+}
 const EXNREF = 0x69
 const NOEXN = 0x74
 const I32 = 0x7f
@@ -486,7 +493,7 @@ function scanBody(body: Uint8Array): BodyScan {
     else if (op === 0x12 || op === 0x13) reject('tail_call')
     else if (op === 0xd0) r.byte()
     else if (op === 0x1c) { for (let n = r.u32(), i = 0; i < n; i++) readValtype(r) }
-    else if (op !== 0x05 && op !== 0x19) skipImmediates(r, op, PLAIN)
+    else if (op !== 0x05 && op !== 0x19) skipPlain(r, op)
   }
   return { throws, indirect, callees, tries }
 }
@@ -608,7 +615,7 @@ function lowerBody(body: Uint8Array, ctx: {
     const wasLocalGet = lastLocalGet
     lastLocalGet = -1
     if (REWRITTEN[op] === 0) {
-      skipImmediates(r, op, PLAIN)
+      skipPlain(r, op)
       if (run < 0) run = at
       continue
     }

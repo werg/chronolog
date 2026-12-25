@@ -21,15 +21,20 @@ import { dirname, relative, resolve } from 'node:path'
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
 import console from 'node:console'
+import binaryen from 'binaryen'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, type ChronologProgramLimits } from '@chronolog/records'
 import { FIXTURES, generateCases, runScenario, type Case, type Scenario } from '../packages/materializer/src/wasi-process-proof-fixture.js'
 import { putWasiProcessProof, runWasiProcessForProof, wasiProcessProofBundle, type WasiProcessJetBuild, type WasiProcessProofInput, type WasiProcessSp1Build } from '../packages/materializer/src/wasi-process-proof.js'
 import { createSp1ProverClient } from '../packages/materializer/src/sp1-prover-client.js'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Reads } from '../packages/materializer/src/wasi-proc-v3.js'
+import { lowerWasmThreads } from '../packages/materializer/src/wasm-threads-lowering.js'
 import type { JsonValue } from '@chronolog/protocol'
 
 if (process.argv[2] === 'fixtures') {
-  const path = resolve(FIXTURES, 'cases.json')
+  const path = resolve(FIXTURES, 'cases.json'), threads = binaryen.parseText(await readFile(resolve(FIXTURES, 'threads.wat'), 'utf8'))
+  threads.setFeatures(binaryen.Features.All)
+  if (threads.validate() !== 1) throw new Error('threads.wat')
+  await writeFile(resolve(FIXTURES, 'threads.wasm'), lowerWasmThreads(threads.emitBinary()))
   const cases = JSON.parse(await readFile(path, 'utf8')) as Case[]
   const next = await generateCases(cases)
   await writeFile(path, `${JSON.stringify(next, null, 1)}\n`)
