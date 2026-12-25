@@ -57,7 +57,7 @@ import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } fro
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, isProgramModule, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, leaveDirectories, namesDirectory, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, leaveDirectories, namesDirectory, normalizePosixPath, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
 import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
@@ -2153,8 +2153,13 @@ interface OpenFd {
   offset: number
   /** What standard input gives, or the answer of `/dev/chronolog`. */
   data: Uint8Array
-  /** A file's content. A drive file keeps what it was when it was opened. */
+  /**
+   * A file's content: one for all descriptions open at a path. A drive file is as it was when the first of
+   * them opened it, with what this run writes.
+   */
   readonly content?: PagedFile
+  /** Its file was removed or replaced: what is written now shows in no path. */
+  detached?: true
   packageDir?: NonNullable<ReturnType<DemandVfs['readdir']>>
   /** `/dev/chronolog`: the request written so far (its answer is `data`). */
   request?: Uint8Array
@@ -2164,6 +2169,11 @@ interface OpenFd {
 
 function fdSize(entry: OpenFd): number {
   return entry.content?.byteLength ?? entry.data.byteLength
+}
+
+/** The descriptions open of the file at `path`, in every process of the run. */
+function* openAt(shared: SharedProcState, path: string): Generator<OpenFd> {
+  for (const job of shared.opened) for (const entry of job()) if (entry.path === path && !entry.detached && entry.kind === 'file') yield entry
 }
 
 /** Observes a run without changing it (process proofs record their witness this way). */
@@ -2304,6 +2314,8 @@ interface SharedProcState {
   readonly exactTraps: boolean
   /** What each job that runs holds (`runJob`), outermost first. */
   readonly jobs: ((visit: HeldVisitor, file: (entry: OpenFd) => void) => void)[]
+  /** What the processes of each job have open. */
+  readonly opened: (() => Iterable<OpenFd>)[]
   /** The units of call depth of each process whose frames stay on the host's stack while others run. */
   readonly stacked: (() => number)[]
   /** Whose budget is used now, the fuel there was when that began, and what of it the process has to leave. */
@@ -2511,8 +2523,8 @@ function buildProcessHost(
    */
   const resolveRel = (dirFd: number, relPtr: number, relLen: number, follow = true,
     slashed: 'lookup' | 'entry' | ((full: string) => string | number) = 'lookup'): string | number => {
-    const base = fds.get(dirFd)
-    if (base === undefined || (base.kind !== 'preopen' && base.kind !== 'dir')) return ERRNO_INVAL
+    const base = baseDirectory(fds, dirFd)
+    if (base === undefined) return ERRNO_INVAL
     const rel = readStr(relPtr, relLen)
     if (rel === '') return ERRNO_NOENT
     const slash = namesDirectory(rel)
@@ -2594,7 +2606,12 @@ function buildProcessHost(
     chargeHost(whole ? Math.max(bytes, size) : bytes + file.reads(size))
     if (!shared.vfs.room(file.allocates(size, offset, length))) return ERRNO_NOSPC
     change(file)
-    return entry.control ? ERRNO_SUCCESS : shared.vfs.writeFile(entry.path, file)
+    return entry.control || entry.detached ? ERRNO_SUCCESS : shared.vfs.writeFile(entry.path, file)
+  }
+  /** What has the file at `path` open keeps it, apart from the tree: it is removed or replaced. */
+  const detach = (path: string): void => {
+    for (const entry of openAt(shared, path)) entry.detached = true
+    table.net.locks.drop(path)
   }
   /** Resize a file: what it gains costs what writing it would, though it takes no room. */
   const resize = (entry: OpenFd, size: number): number =>
@@ -2665,7 +2682,7 @@ function buildProcessHost(
     const entry = fds.get(fd)
     if (entry === undefined) return ERRNO_BADF
     if (entry.kind === 'file') {
-      const st = shared.vfs.stat(entry.path)
+      const st = entry.detached ? null : shared.vfs.stat(entry.path)
       if (extended) writePosixMode(dv(), outPtr, st ?? { kind: 'file', readOnly: !entry.writable })
       writeFilestat(outPtr, st ?? { kind: 'file', ino: 10, size: fdSize(entry), mode: 0o644, updatedAtMs: shared.timeMs, readOnly: !entry.writable })
       dv().setBigUint64((outPtr >>> 0) + 32, BigInt(fdSize(entry)), true)
@@ -2708,7 +2725,7 @@ function buildProcessHost(
       if (!posixProcesses) return ERRNO_NOSYS
       if ((mode >>> 0) > 0o777) return ERRNO_INVAL
       const entry = fds.get(fd)
-      return entry === undefined ? ERRNO_BADF : shared.vfs.chmod(entry.path, mode)
+      return entry === undefined ? ERRNO_BADF : entry.detached ? ERRNO_SUCCESS : shared.vfs.chmod(entry.path, mode)
     },
   }
   const flushControl = (entry: OpenFd | undefined): number => entry === undefined ? ERRNO_SUCCESS
@@ -2776,19 +2793,16 @@ function buildProcessHost(
     },
     fd_prestat_get: (fd: number, outPtr: number) => {
       chargeHost()
-      const entry = fds.get(fd)
-      if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
+      if (!isRoot(fds, fd)) return ERRNO_BADF
       const view = dv()
       view.setUint8(outPtr >>> 0, 0) // PREOPENTYPE_DIR
-      view.setUint32((outPtr >>> 0) + 4, utf8(entry.path).byteLength, true)
+      view.setUint32((outPtr >>> 0) + 4, 1, true)
       return ERRNO_SUCCESS
     },
     fd_prestat_dir_name: (fd: number, pathPtr: number, pathLen: number) => {
       chargeHost()
-      const entry = fds.get(fd)
-      if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
-      const b = utf8(entry.path)
-      u8().set(b.subarray(0, pathLen >>> 0), pathPtr >>> 0)
+      if (!isRoot(fds, fd)) return ERRNO_BADF
+      u8().set(utf8('/').subarray(0, pathLen >>> 0), pathPtr >>> 0)
       return ERRNO_SUCCESS
     },
     fd_fdstat_get: (fd: number, outPtr: number) => {
@@ -2803,7 +2817,7 @@ function buildProcessHost(
         : entry.kind === 'preopen' || entry.kind === 'dir' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE
       view.setUint8(p, ft)
       view.setUint16(p + 2, entry.append ? 1 : 0, true)
-      const rights = 0x1fff_ffffn
+      const rights = descriptorRights(entry)
       view.setBigUint64(p + 8, rights, true)
       view.setBigUint64(p + 16, rights, true)
       return ERRNO_SUCCESS
@@ -2992,11 +3006,13 @@ function buildProcessHost(
       if (cfs !== null && ChronologFs.split(full) !== null) {
         const opened = openChronologVirtualPath(cfs, full, oflags)
         if (!opened.ok) return opened.errno
-        if (opened.content instanceof Uint8Array && !shared.vfs.room(opened.content.byteLength)) return ERRNO_NOMEM
+        const held = opened.writable && opened.control === undefined ? openAt(shared, full).next().value?.content : undefined
+        if (held === undefined && opened.content instanceof Uint8Array && !shared.vfs.room(opened.content.byteLength)) return ERRNO_NOMEM
+        if ((oflags & 8) !== 0) held?.truncate(0)
         procState.nextFd = fd + 1
         fds.set(fd, {
-          kind: opened.kind, path: full, writable: opened.writable, append, offset: 0, data: new Uint8Array(0),
-          ...(opened.kind === 'file' ? { content: shared.vfs.file(opened.content) } : {}),
+          kind: opened.kind, path: full, writable: opened.writable && opensToWrite(rightsBase), append, offset: 0, data: new Uint8Array(0),
+          ...(opened.kind === 'file' ? { content: held ?? shared.vfs.file(opened.content) } : {}),
           ...(opened.control ? { control: opened.control } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
@@ -3036,13 +3052,15 @@ function buildProcessHost(
       const sealed = !st.readOnly && (st.mode & 0o200) === 0 && !shared.superuser
       if (sealed && (trunc || (rightsBase & 64n) !== 0n)) return ERRNO_ACCES
       if (!trunc && (rightsBase & 2n) !== 0n) shared.vfs.noteRead(full)
-      const content = trunc ? shared.vfs.file(new Uint8Array(0)) : shared.vfs.open(full)
+      // Those who have the file open see what is written through this descriptor, and it sees what they write
+      const content = openAt(shared, full).next().value?.content ?? (trunc ? shared.vfs.file(new Uint8Array(0)) : shared.vfs.open(full))
       if (trunc) {
+        content.truncate(0)
         const rc = shared.vfs.writeFile(full, content)
         if (rc !== ERRNO_SUCCESS) return rc
       }
       procState.nextFd = fd + 1
-      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly && !sealed, append, offset: 0, data: new Uint8Array(0), content })
+      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly && !sealed && opensToWrite(rightsBase), append, offset: 0, data: new Uint8Array(0), content })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return ERRNO_SUCCESS
     },
@@ -3062,7 +3080,7 @@ function buildProcessHost(
       const full = resolveRel(dirFd, pathPtr, pathLen, false, 'entry')
       if (typeof full === 'number') return full
       const rc = shared.vfs.unlink(full, false)
-      if (rc === ERRNO_SUCCESS) table.net.locks.drop(full)
+      if (rc === ERRNO_SUCCESS) detach(full)
       return rc
     },
     path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
@@ -3080,9 +3098,10 @@ function buildProcessHost(
       if (typeof from === 'number') return from
       if (typeof to === 'number') return to
       const rc = shared.vfs.rename(from, to)
-      if (rc === ERRNO_SUCCESS && from !== to) table.net.locks.drop(to)
-      // This invocation's descriptors of what moved go with it
-      if (rc === ERRNO_SUCCESS) for (const entry of fds.values()) entry.path = movedPath(entry.path, from, to) ?? entry.path
+      if (rc !== ERRNO_SUCCESS || from === to) return rc
+      detach(to)
+      // What is open of what moved goes with it
+      for (const job of shared.opened) for (const entry of job()) if (!entry.detached) entry.path = movedPath(entry.path, from, to) ?? entry.path
       return rc
     },
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
@@ -3120,7 +3139,7 @@ function buildProcessHost(
       if (!posixProcesses) return ERRNO_SUCCESS
       chargeHost()
       const entry = fds.get(fd)
-      return entry === undefined ? ERRNO_BADF : setTime(entry.path, mtim, flags)
+      return entry === undefined ? ERRNO_BADF : entry.detached ? ERRNO_SUCCESS : setTime(entry.path, mtim, flags)
     },
     // A run-to-completion process can observe no later event. When nothing is ready the earliest
     // timeout elapses at once; with no timeout the wait could never end (EDEADLK).
@@ -4001,6 +4020,9 @@ function* runJob(
     for (const { host } of procs.values()) host.ext.walkHeld(visit, file)
     for (const chunk of schedule.held()) visit.buffer(chunk)
   })
+  shared.opened.push(function* () {
+    for (const { host } of procs.values()) yield* [...host.ext.table.files.values(), ...host.ext.mappedFiles()]
+  })
   try {
     yield* go()
     const { exitCode, signal } = done!
@@ -4010,6 +4032,7 @@ function* runJob(
     }
   } finally {
     shared.jobs.pop()
+    shared.opened.pop()
     for (const { away } of procs.values()) away?.end()
     shared.syncFuel = syncFuel
     shared.charge = charge
@@ -4361,6 +4384,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           onMissing,
           builds,
           jobs: [],
+          opened: [],
           stacked: [],
           turn: { budget: RUN_BUDGET, from: maxFuel, floor: 0 },
           wrapImports: options.observer?.wrapImports,

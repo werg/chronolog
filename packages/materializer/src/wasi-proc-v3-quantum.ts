@@ -52,7 +52,7 @@ import {
 } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
 import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
-import { leaveDirectories, namesDirectory, chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, isRoot, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
@@ -176,6 +176,8 @@ interface StoredOpenFd {
   readonly dirty: boolean
   /** A file's content, which the checkpoint links. Without it the file is opened again where it is: a package's, or an unchanged Chronolog virtual one. */
   readonly content?: StoredContent
+  /** The number of an earlier open description of the same file, whose content is this one's too. */
+  readonly contentOf?: number
   /** A control file's target: it is not looked up again. */
   readonly control?: ControlFile
   readonly directory?: true
@@ -273,7 +275,8 @@ interface StoredWasiHostState {
 /** Whether every file `state` keeps has its content among the checkpoint's `links`, or is opened again where it is. */
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
   return [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
-    (state.openFds ?? []).every(fd => fd.content !== undefined ? isStoredContent(fd.content, links)
+    (state.openFds ?? []).every((fd, at, all) => fd.content !== undefined ? isStoredContent(fd.content, links)
+      : fd.contentOf !== undefined ? all.slice(0, at).some(earlier => earlier.fd === fd.contentOf && earlier.path === fd.path)
       : fd.builtin !== undefined || fd.directory === true || (!fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
 }
 
@@ -2246,6 +2249,8 @@ function buildQuantumWasiHost(init: {
     ({ kind, path: kind === 'preopen' ? '/' : `/dev/${kind}`, data: new Uint8Array(0), offset: 0, writable, append: kind === 'stdout' || kind === 'stderr', dirty: false })
   /** The open descriptions of the checkpoint, by its numbers for them. Processes that have one in common share its position. */
   const open = new Map<number, QuantumFd>(extUsed ? [] : [[0, builtin('stdin', false)], [1, builtin('stdout', true)], [2, builtin('stderr', true)], [3, builtin('preopen', true)]])
+  /** The contents of the checkpoint's open files that nothing compared with their paths or changed since. */
+  const fromBefore = new WeakSet<PagedFile>()
   if (init.state.openFds !== undefined) {
     for (const saved of init.state.openFds) {
       const pkg = saved.builtin ? null : pkgSub(saved.path)
@@ -2254,9 +2259,11 @@ function buildQuantumWasiHost(init: {
       const pkgNode = pkg === null || saved.directory ? null : init.packages.stat(pkg)
       const cfsNode = inChronolog && !saved.directory && saved.content === undefined ? chronologFs.stat(saved.path) : null
       if (saved.builtin || pkg !== null || inChronolog || tmpSub(saved.path) !== null || allowed(saved.path)) {
-        const place = saved.content !== undefined || saved.builtin || saved.directory ? undefined
+        const place = saved.content !== undefined || saved.contentOf !== undefined || saved.builtin || saved.directory ? undefined
           : pkgNode?.kind === 'file' ? pkgNode.reader : cfsNode?.kind === 'file' ? chronologFileContent(cfsNode) : undefined
-        const content = saved.content !== undefined ? keptFile(saved.content, pageStore) : place && PagedFile.over(place, pageStore)
+        const content = saved.contentOf !== undefined ? open.get(saved.contentOf)?.content
+          : saved.content !== undefined ? keptFile(saved.content, pageStore) : place && PagedFile.over(place, pageStore)
+        if (content !== undefined && !saved.dirty && tmpSub(saved.path) === null) fromBefore.add(content)
         if (content === undefined && !saved.builtin && !saved.directory) continue
         // What its process had yet to send when it was forked, that process sends
         const unsent = !(init.forked && saved.control !== undefined)
@@ -2409,6 +2416,19 @@ function buildQuantumWasiHost(init: {
     for (const { ext } of processes.values()) for (const fd of [...ext.table.files.values(), ...ext.mappedFiles()]) all.add(fd)
     return all
   }
+  /**
+   * The content of the file at `full` as those who have it open share it. A checkpoint has what was open then, and
+   * another file may have come to that path since: it is not theirs unless its content, `now`, is the same.
+   */
+  const openContent = (full: string, now?: () => PagedFile): PagedFile | undefined => {
+    for (const { path, kind, detached, control, content } of liveFds()) {
+      if (path !== full || kind !== 'file' || detached || control !== undefined || content === undefined) continue
+      if (now !== undefined && fromBefore.has(content) && !content.equals(now())) continue
+      fromBefore.delete(content)
+      return content
+    }
+    return undefined
+  }
   /** An open descriptor of a file removed or replaced keeps the bytes it has, apart from the tree. */
   const detachFds = (full: string): void => {
     for (const fd of liveFds()) if (fd.path === full) fd.detached = true
@@ -2438,8 +2458,8 @@ function buildQuantumWasiHost(init: {
    * (`new/`) names no file, and `slashed` answers in place of that.
    */
   const resolveRel = (dirFd: number, ptr: number, len: number, slashed?: (full: string) => string | number): string | number => {
-    const base = me.ext.table.files.get(dirFd)
-    if (base?.kind !== 'dir' && base?.kind !== 'preopen') return 28
+    const base = baseDirectory(me.ext.table.files, dirFd)
+    if (base === undefined) return 28
     chargeCall(len >>> 0)
     const rel = readStr(ptr, len)
     if (rel === '') return 44
@@ -2487,7 +2507,8 @@ function buildQuantumWasiHost(init: {
     }
     change(file)
     entry.dirty = true
-    delete entry.inPlace
+    fromBefore.delete(file)
+    for (const fd of liveFds()) if (fd.content === file) delete fd.inPlace
     if (entry.detached) return 0
     const sub = stripMnt(entry.path)
     if (inTmp !== null) tmpPut(inTmp, file)
@@ -2526,6 +2547,8 @@ function buildQuantumWasiHost(init: {
   const syncFd = (fd: number): number => {
     const entry = me.ext.table.files.get(fd)
     if (entry === undefined) return 8
+    // The file is what goes out, whichever descriptor wrote to it
+    if (entry.content !== undefined && !entry.detached) for (const other of liveFds()) if (other !== entry && other.content === entry.content && other.dirty) flush(other)
     return flush(entry)
   }
 
@@ -2806,17 +2829,14 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_prestat_get: (fd: number, outPtr: number) => {
-      const entry = me.ext.table.files.get(fd)
-      if (entry === undefined || entry.kind !== 'preopen') return 8
+      if (!isRoot(me.ext.table.files, fd)) return 8
       dv().setUint8(outPtr >>> 0, 0)
-      dv().setUint32((outPtr >>> 0) + 4, utf8(entry.path).byteLength, true)
+      dv().setUint32((outPtr >>> 0) + 4, 1, true)
       return 0
     },
     fd_prestat_dir_name: (fd: number, pathPtr: number, pathLen: number) => {
-      const entry = me.ext.table.files.get(fd)
-      if (entry === undefined || entry.kind !== 'preopen') return 8
-      const b = utf8(entry.path)
-      u8().set(b.subarray(0, pathLen >>> 0), pathPtr >>> 0)
+      if (!isRoot(me.ext.table.files, fd)) return 8
+      u8().set(utf8('/').subarray(0, pathLen >>> 0), pathPtr >>> 0)
       return 0
     },
     fd_fdstat_get: (fd: number, outPtr: number) => {
@@ -2836,8 +2856,9 @@ function buildQuantumWasiHost(init: {
       if (entry === undefined) return 8
       view.setUint8(p, entry.kind === 'file' ? 4 : entry.kind === 'chronolog' ? 2 : 3)
       view.setUint16(p + 2, entry.append ? 1 : 0, true)
-      view.setBigUint64(p + 8, 0x1fff_ffffn, true)
-      view.setBigUint64(p + 16, 0x1fff_ffffn, true)
+      const rights = descriptorRights(entry)
+      view.setBigUint64(p + 8, rights, true)
+      view.setBigUint64(p + 16, rights, true)
       return 0
     },
     fd_fdstat_set_flags: (fd: number, flags: number) => {
@@ -3082,10 +3103,14 @@ function buildQuantumWasiHost(init: {
         const fd = me.ext.table.openSlot(me.nextFd)
         if (fd < 0) return 33
         const kind = existing?.kind === 'dir' ? 'dir' : 'file'
-        const content = existing === null || trunc ? emptyFile() : tmp.files.get(inTmp)?.file.snapshot()
-        if (kind === 'file' && (existing === null || trunc)) tmpPut(inTmp, content!)
+        // Those who have the file open see what is written through this descriptor, and it sees what they write
+        const content = openContent(full) ?? (existing === null || trunc ? emptyFile() : tmp.files.get(inTmp)?.file.snapshot())
+        if (kind === 'file' && (existing === null || trunc)) {
+          content!.truncate(0)
+          tmpPut(inTmp, content!)
+        }
         me.nextFd = fd + 1
-        me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file', append, dirty: false })
+        me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && opensToWrite(rights), append, dirty: false })
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
       }
@@ -3095,10 +3120,13 @@ function buildQuantumWasiHost(init: {
         const fd = me.ext.table.openSlot(me.nextFd)
         if (fd < 0) return 33
         me.nextFd = fd + 1
+        const now = PagedFile.over(opened.content, pageStore)
+        const held = opened.writable && opened.control === undefined ? openContent(full, trunc ? undefined : () => now) : undefined
+        if (trunc) held?.truncate(0)
         me.ext.table.files.set(fd, {
-          kind: opened.kind, path: full, data: new Uint8Array(0), offset: 0, writable: opened.writable, append, dirty: false,
-          ...(opened.kind === 'file' ? { content: PagedFile.over(opened.content, pageStore) } : {}),
-          ...(opened.content instanceof Uint8Array ? {} : { inPlace: true }),
+          kind: opened.kind, path: full, data: new Uint8Array(0), offset: 0, writable: opened.writable && opensToWrite(rights), append, dirty: false,
+          ...(opened.kind === 'file' ? { content: held ?? now } : {}),
+          ...(held !== undefined || opened.content instanceof Uint8Array ? {} : { inPlace: true }),
           ...(opened.control ? { control: opened.control } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
@@ -3132,15 +3160,16 @@ function buildQuantumWasiHost(init: {
       // As in a one-shot run: a file without its owner's write bit is opened to read, but by a job of `UID=0`
       const sealed = kind === 'file' && existing?.mode !== undefined && (existing.mode & 0o200) === 0 && init.state.env.UID !== '0'
       if (sealed && (trunc || (rights & 64n) !== 0n)) return 2 // EACCES
-      const dirty = existing === null || trunc
-      const content = kind === 'dir' ? undefined : dirty ? emptyFile() : driveFile(sub, existing)
+      const dirty = existing === null || trunc, now = () => dirty ? emptyFile() : driveFile(sub, existing)
+      const content = kind === 'dir' ? undefined : openContent(full, trunc ? undefined : now) ?? now()
       if (dirty) {
+        content!.truncate(0)
         overlay.set(sub, content!)
         flushedPaths.delete(sub)
         deleted.delete(sub)
       }
       me.nextFd = fd + 1
-      me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && !sealed, append, dirty })
+      me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && !sealed && opensToWrite(rights), append, dirty })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     },
@@ -3806,16 +3835,18 @@ function buildQuantumWasiHost(init: {
       // One process without pipes has its descriptors' own numbers there
       const several = !alone || schedule.size > 1 || first === undefined || schedule.pipes > 0 || schedule.terminal !== 1 || schedule.placeOf(1)?.group !== 1 || first.started !== undefined || first.replaced
       if (several) extUsed = true
-      const openFds: StoredOpenFd[] = [], saved = new Map<QuantumFd, number>()
+      const openFds: StoredOpenFd[] = [], saved = new Map<QuantumFd, number>(), contents = new Map<PagedFile, number>()
       // A shared mapping holds an open description even after its last fd closes. It has a negative number.
       const save = (entry: QuantumFd, fd = several ? saved.size : -1 - saved.size): number => {
         const prior = saved.get(entry)
         if (prior !== undefined) return prior
         saved.set(entry, fd)
+        const first = entry.content && contents.get(entry.content)
+        if (entry.content !== undefined && first === undefined) contents.set(entry.content, fd)
         openFds.push({
           fd, path: entry.path, offset: entry.offset, writable: entry.writable, append: entry.append,
           dirty: entry.dirty,
-          ...(entry.content !== undefined && !entry.inPlace ? { content: saveContent(entry.content) } : {}),
+          ...(first !== undefined ? { contentOf: first } : entry.content !== undefined && !entry.inPlace ? { content: saveContent(entry.content) } : {}),
           ...(entry.control !== undefined ? { control: entry.control } : {}),
           ...(entry.data.byteLength > 0 ? { answerBase64: bytesToBase64(entry.data) } : {}),
           ...(entry.kind === 'dir' ? { directory: true } : entry.kind === 'file' ? {} : { builtin: entry.kind }),

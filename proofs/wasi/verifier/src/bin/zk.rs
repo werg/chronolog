@@ -24,7 +24,7 @@ const SP1_REFERENCE_VK_HEX: &str = "2147e274d871616c123d7247bf0c745c611d0b729780
 /// Pinned SP1 Hypercube v6.10.0 recursive batch & multi-quantum chain aggregator VK (`wasi-sp1-aggregator`).
 const SP1_AGGREGATOR_VK_HEX: &str = "2f9d1d17072d8e168fcd3e5a21b14d363653af149beca74cf28c16063f570e0a";
 /// Pinned SP1 Hypercube v6.10.0 proof-carrying Mode B compiler VK (`wasi-sp1-compiler`).
-const SP1_COMPILER_VK_HEX: &str = "3711d21dab4911622841fb7450307c2b6679ac0bc125d8225c7d802ff9edb86f";
+const SP1_COMPILER_VK_HEX: &str = "57871e52394e304e8d48810c60db647475c55c11d2227371ec7c2e5a0535491a";
 
 fn b64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);

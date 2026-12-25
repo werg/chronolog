@@ -3,13 +3,16 @@ import type { LogSessionOptions, VerificationPolicy, VerifySetting } from './log
 
 type Options = NonNullable<LogSessionOptions['modules']>['derive']
 type ProcessProofs = NonNullable<NonNullable<Options>['processProofs']>
-export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane'])
+type Sp1Prover = NonNullable<NonNullable<Options>['sp1Prover']>
+export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane', 'sp1Prover'])
 export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages', 'vkAttestations', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings'])
+export const SP1_PROVER_OPTIONS = optionKeys<Sp1Prover>()(['url', 'bearerToken', 'allowSp1HostImports', 'onProved', 'onError'])
 
 /** Refuses a key it does not know (`OPTION_UNKNOWN:<key>`), at each level. */
 export function assertDeriveOptions(options: Options, where: string): void {
   assertKnownOptions(options, DERIVE_OPTIONS, where)
   assertKnownOptions(options?.processProofs, PROCESS_PROOF_OPTIONS, `${where}.processProofs`)
+  assertKnownOptions(options?.sp1Prover, SP1_PROVER_OPTIONS, `${where}.sp1Prover`)
 }
 
 /** An entry names its author by id. A policy with a whole key in it would trust nobody, and nobody would hear why. */
@@ -25,12 +28,13 @@ function signersById(signers: Iterable<string>): ReadonlySet<string> {
  */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
-  const { policy, processProofs, verify, deferUnclaimedMs } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkAttestations = processProofs?.vkAttestations, compileProofs = processProofs?.compileProofs, trustedVkBindings = processProofs?.trustedVkBindings
+  const { policy, processProofs, verify, deferUnclaimedMs, sp1Prover } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkAttestations = processProofs?.vkAttestations, compileProofs = processProofs?.compileProofs, trustedVkBindings = processProofs?.trustedVkBindings
   if (deferUnclaimedMs !== undefined && !(typeof deferUnclaimedMs === 'number' && deferUnclaimedMs >= 0)) throw new Error('DERIVE_DEFER_INVALID')
   return {
     ...options,
     policy: policy.mode === 'execute' ? { ...policy } : { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' : signersById(policy.trustedSigners) },
     ...(verify === undefined ? {} : { verify: captureVerify(verify) }),
+    ...(sp1Prover === undefined ? {} : { sp1Prover: { ...sp1Prover } }),
     ...(processProofs === undefined ? {} : {
       processProofs: {
         ...processProofs,

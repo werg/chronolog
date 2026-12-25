@@ -12,15 +12,16 @@ extern crate alloc;
 #[path = "../../aggregator/src/poseidon2.rs"]
 mod poseidon2;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_ref, domain_hasher};
+use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, cas_ref, domain_hasher, hex};
 use chronolog_wasi_proof_core::host::{
     Executable, Instance, Launch, Limits, Process, Shared, Spawner, Stop, Turn, HOST_BYTES_PER_FUEL,
     HOST_CALL_FUEL, SIGXCPU,
 };
-use chronolog_wasi_proof_core::json::{js_cmp, Json};
+use chronolog_wasi_proof_core::json::{js_cmp, parse as parse_json, Json};
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity, IO_PROFILE};
@@ -62,6 +63,10 @@ const FD_PUBLIC_VALUES: u64 = 13;
 const ZK_VERIFY_FUEL: u64 = 20_000_000;
 /// Matches `MAX_COMPRESS_BYTES` in `packages/materializer/src/wasi-proc-v3.ts`.
 const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum single CAS chunk payload for `chronolog_proc.cas_put` inside `wasi-sp1-base`.
+const DEFAULT_CAS_MAX_CHUNK_BYTES: usize = 1024 * 1024;
+/// Optional `SP1X` witness trailer magic carrying admitted CAS nodes for `cas_get` / `cas_put`.
+const SP1X_MAGIC: &[u8; 4] = b"SP1X";
 /// Matches `MAX_RECEIPT_BYTES` in `proofs/wasi/sp1/verifier/src/lib.rs`.
 const MAX_SP1_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
 const RUN_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-run/v3\",";
@@ -264,11 +269,210 @@ fn validate_cgz1_container(receipt: &[u8]) -> bool {
         && adler32(&out) == expected_adler
 }
 
+/// Run-wide admitted CAS state populated from the optional `SP1X` witness trailer and extended
+/// deterministically by `chronolog_proc.cas_get` (transitive link admission) and `cas_put`.
+#[derive(Default)]
+struct Sp1CasState {
+    admitted_cas: BTreeMap<[u8; 32], (Vec<u8>, Vec<[u8; 32]>)>,
+    admitted_set: BTreeSet<[u8; 32]>,
+}
+
+/// Parse an exact 64-char lowercase ASCII hex digest (`HEX64_RE = /^[0-9a-f]{64}$/u`).
+fn parse_hex64(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let hex_nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(b[i * 2])?;
+        let lo = hex_nibble(b[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Parse either a 64-hex string or a `cas:sha256-<64-hex>` reference (`tryParseCasRef(raw) ?? raw`).
+fn parse_cas_ref_or_hex64(s: &str) -> Option<[u8; 32]> {
+    let body = s.strip_prefix("cas:sha256-").unwrap_or(s);
+    parse_hex64(body)
+}
+
+/// Compute the exact byte length of the leading `CWPI3` invocation framing so an optional `SP1X`
+/// trailer can be split cleanly before calling `Invocation::decode` (which rejects trailing bytes).
+fn cwpi3_prefix_len(bytes: &[u8]) -> Option<usize> {
+    struct Skip<'a> {
+        b: &'a [u8],
+        p: usize,
+    }
+    impl<'a> Skip<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let end = self.p.checked_add(n)?;
+            let out = self.b.get(self.p..end)?;
+            self.p = end;
+            Some(out)
+        }
+        fn u32(&mut self) -> Option<u32> {
+            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        fn flag(&mut self) -> Option<bool> {
+            match self.take(1)?[0] {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            }
+        }
+        fn skip_bytes(&mut self) -> Option<()> {
+            let n = self.u32()? as usize;
+            self.take(n)?;
+            Some(())
+        }
+        fn skip_strs(&mut self) -> Option<()> {
+            for _ in 0..self.u32()? {
+                self.skip_bytes()?;
+            }
+            Some(())
+        }
+        fn skip_pairs(&mut self) -> Option<()> {
+            for _ in 0..self.u32()? {
+                self.skip_bytes()?;
+                self.skip_bytes()?;
+            }
+            Some(())
+        }
+        fn skip_opt_int(&mut self) -> Option<()> {
+            if self.flag()? {
+                self.take(8)?;
+            }
+            Some(())
+        }
+        fn skip_opt_str(&mut self) -> Option<()> {
+            if self.flag()? {
+                self.skip_bytes()?;
+            }
+            Some(())
+        }
+        fn skip_limits(&mut self) -> Option<()> {
+            self.skip_opt_int()?;
+            self.skip_opt_int()?;
+            Some(())
+        }
+    }
+
+    let mut r = Skip { b: bytes, p: 0 };
+    if r.take(5)? != b"CWPI3" {
+        return None;
+    }
+    r.skip_bytes()?; // module
+    r.skip_strs()?; // args
+    r.skip_pairs()?; // env
+    r.skip_bytes()?; // cwd
+    r.skip_bytes()?; // stdin
+    r.take(8)?; // time_ms
+    r.skip_bytes()?; // intent_id
+    r.take(8)?; // max_fuel
+    r.take(8)?; // max_memory_bytes
+    r.take(32)?; // salt
+    r.flag()?; // package_inodes
+    r.flag()?; // queries_log
+    r.skip_pairs()?; // packages
+    for _ in 0..r.u32()? {
+        r.skip_bytes()?; // package
+        r.skip_bytes()?; // bin
+        r.skip_bytes()?; // module
+        r.skip_pairs()?; // env
+        r.skip_limits()?; // limits
+    }
+    r.skip_limits()?; // program_limits
+    r.skip_strs()?; // writes
+    r.flag()?; // drive.mounted
+    for _ in 0..r.u32()? {
+        r.skip_bytes()?; // path
+        if r.flag()? {
+            r.skip_bytes()?; // kind
+            for _ in 0..4 {
+                r.skip_opt_int()?; // ino, version, mode, size
+            }
+            r.skip_opt_str()?; // page_root
+            r.skip_opt_int()?; // page_size
+            r.skip_opt_str()?; // target
+            r.skip_opt_int()?; // updated_at_ms
+        }
+    }
+    for _ in 0..r.u32()? {
+        r.skip_bytes()?; // dir
+        r.skip_strs()?; // names
+    }
+    for _ in 0..r.u32()? {
+        r.skip_bytes()?; // node.bytes
+        let links = r.u32()? as usize;
+        r.take(links.checked_mul(32)?)?;
+    }
+    for _ in 0..r.u32()? {
+        r.skip_bytes()?; // key
+        r.skip_bytes()?; // answer json
+    }
+    for _ in 0..r.u32()? {
+        r.skip_bytes()?; // key
+        r.take(1)?; // kind
+        for _ in 0..r.u32()? {
+            r.skip_bytes()?; // user
+            r.take(8)?; // uid
+        }
+    }
+    Some(r.p)
+}
+
+/// Decode and cryptographically verify an `SP1X` witness trailer carrying admitted CAS nodes:
+/// `b"SP1X" || count: u32 LE || (hash: [u8; 32] || bytes_len: u32 LE || bytes || links_count: u32 LE || links: [[u8; 32]; links_count])*`.
+/// Halts immediately if the trailer is malformed or any node fails `cas_node_hash(&bytes, &links) == hash`.
+fn parse_sp1x_trailer(trailer: &[u8]) -> Sp1CasState {
+    assert!(trailer.len() >= 8 && &trailer[..4] == SP1X_MAGIC, "SP1X_BAD_MAGIC");
+    let mut pos = 4usize;
+    let take = |pos: &mut usize, n: usize| -> &[u8] {
+        let end = pos.checked_add(n).expect("SP1X_OVERFLOW");
+        assert!(end <= trailer.len(), "SP1X_TRUNCATED");
+        let slice = &trailer[*pos..end];
+        *pos = end;
+        slice
+    };
+    let count = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+    let mut state = Sp1CasState::default();
+    for _ in 0..count {
+        let hash: [u8; 32] = take(&mut pos, 32).try_into().unwrap();
+        let bytes_len = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+        let bytes = take(&mut pos, bytes_len).to_vec();
+        let links_count = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+        let mut links = Vec::with_capacity(links_count);
+        for _ in 0..links_count {
+            let link: [u8; 32] = take(&mut pos, 32).try_into().unwrap();
+            links.push(link);
+        }
+        assert_eq!(cas_node_hash(&bytes, &links), hash, "SP1X_CAS_NODE_HASH_MISMATCH");
+        state.admitted_set.insert(hash);
+        state.admitted_cas.insert(hash, (bytes, links));
+    }
+    assert_eq!(pos, trailer.len(), "SP1X_TRAILING_BYTES");
+    state
+}
+
 /// SP1-native host extensions layered cleanly over `chronolog_wasi_proof_core`:
 /// - `chronolog_proc.zk_verify`: recursive SP1 `CGZ1` receipt verification via `VERIFY_SP1_PROOF`
 ///   (`0x1B`) + KoalaBear Poseidon2 `COMMIT_DEFERRED` (`0x1A`), with bit-exact `wasi-proc-v3.ts`
 ///   fuel accounting (`chargeHost(rl + jl)` + `ZK_VERIFY_FUEL`).
 /// - `chronolog_proc.inflate_raw`: deterministic RFC 1951 raw inflate via `miniz_oxide`.
+/// - `chronolog_proc.cas_get` & `chronolog_proc.cas_put`: verified content-addressed CAS reads/writes
+///   backed by the optional `SP1X` witness trailer with bit-exact `wasi-proc-v3.ts` admission and fuel.
+/// - Note: `chronolog_proc.deflate_raw` is intentionally NOT implemented with `miniz_oxide` because
+///   JS `wasi-proc-v3.ts` uses `fflate`'s level-6 LZ77 encoder whose exact compressed bitstreams
+///   differ from `miniz_oxide::deflate`, so using `miniz_oxide` would break determinism vs JS.
 fn call_import_with_sp1_ext(
     sh: &mut Shared,
     proc: &mut Process,
@@ -298,7 +502,7 @@ fn call_import_with_sp1_ext(
                 }
                 let is_sp1 = rl >= 8 && &inst.memory()[rp..rp + 4] == b"CGZ1";
                 if !is_sp1 {
-                    return Err(Stop::Unsupported(alloc::string::String::from(
+                    return Err(Stop::Unsupported(String::from(
                         "chronolog_proc.zk_verify (non-SP1 receipt inside SP1 guest)",
                     )));
                 }
@@ -374,11 +578,105 @@ fn call_import_with_sp1_ext(
                 inst.rt.inflate_last_out = Some(plain);
                 return Ok(plain_len);
             }
+            "cas_get" => {
+                let hash_ptr = args.first().copied().unwrap_or(0) as u32 as usize;
+                let hash_len = args.get(1).copied().unwrap_or(0) as u32 as usize;
+                let out_ptr = args.get(2).copied().unwrap_or(0) as u32 as usize;
+                let out_cap = args.get(3).copied().unwrap_or(0) as u32 as usize;
+                let mem_len = inst.memory().len();
+                if hash_ptr.checked_add(hash_len).is_none_or(|e| e > mem_len) {
+                    return Ok((-2i32) as u32);
+                }
+                let Ok(raw_hash) = core::str::from_utf8(&inst.memory()[hash_ptr..hash_ptr + hash_len]) else {
+                    return Ok((-2i32) as u32);
+                };
+                let Some(hash) = parse_cas_ref_or_hex64(raw_hash) else {
+                    return Ok((-2i32) as u32);
+                };
+                let sp1_cas = unsafe { &mut *inst.rt.sp1_cas };
+                if !sp1_cas.admitted_set.contains(&hash) {
+                    return Ok((-3i32) as u32);
+                }
+                let Some((node_bytes, node_links)) = sp1_cas.admitted_cas.get(&hash).cloned() else {
+                    return Err(Stop::Unsupported(String::from("cas_get missing node")));
+                };
+                for link in node_links {
+                    sp1_cas.admitted_set.insert(link);
+                }
+                charge_host_units(sh, inst, host_bytes_units(node_bytes.len() as u64))?;
+                let copy_len = node_bytes.len().min(out_cap);
+                if out_ptr.checked_add(copy_len).is_none_or(|e| e > inst.memory().len()) {
+                    return Ok((-2i32) as u32);
+                }
+                if copy_len > 0 {
+                    inst.memory()[out_ptr..out_ptr + copy_len].copy_from_slice(&node_bytes[..copy_len]);
+                }
+                let total_len = node_bytes.len() as u32;
+                inst.rt.inflate_last_out = Some(node_bytes);
+                return Ok(total_len);
+            }
+            "cas_put" => {
+                let bytes_ptr = args.first().copied().unwrap_or(0) as u32 as usize;
+                let bytes_len = args.get(1).copied().unwrap_or(0) as u32 as usize;
+                let links_ptr = args.get(2).copied().unwrap_or(0) as u32 as usize;
+                let links_len = args.get(3).copied().unwrap_or(0) as u32 as usize;
+                let out_hash_ptr = args.get(4).copied().unwrap_or(0) as u32 as usize;
+                let mem_len = inst.memory().len();
+                if bytes_ptr.checked_add(bytes_len).is_none_or(|e| e > mem_len)
+                    || links_ptr.checked_add(links_len).is_none_or(|e| e > mem_len)
+                {
+                    return Ok((-2i32) as u32);
+                }
+                let mut links: Vec<[u8; 32]> = Vec::new();
+                if links_len > 0 {
+                    let Ok(links_str) = core::str::from_utf8(&inst.memory()[links_ptr..links_ptr + links_len]) else {
+                        return Ok((-2i32) as u32);
+                    };
+                    let Ok(Json::Array(items)) = parse_json(links_str) else {
+                        return Ok((-2i32) as u32);
+                    };
+                    links.reserve(items.len());
+                    for item in items {
+                        let Json::Str(s) = item else {
+                            return Ok((-2i32) as u32);
+                        };
+                        let Some(h) = parse_hex64(&s) else {
+                            return Ok((-2i32) as u32);
+                        };
+                        links.push(h);
+                    }
+                }
+                let sp1_cas = unsafe { &mut *inst.rt.sp1_cas };
+                for link in &links {
+                    if !sp1_cas.admitted_set.contains(link) {
+                        return Ok((-3i32) as u32);
+                    }
+                }
+                if bytes_len > DEFAULT_CAS_MAX_CHUNK_BYTES {
+                    return Ok((-2i32) as u32);
+                }
+                if out_hash_ptr.checked_add(64).is_none_or(|e| e > mem_len) {
+                    return Ok((-2i32) as u32);
+                }
+                let bytes = inst.memory()[bytes_ptr..bytes_ptr + bytes_len].to_vec();
+                charge_host_units(sh, inst, host_bytes_units(bytes_len as u64))?;
+                links.sort();
+                links.dedup();
+                let h = cas_node_hash(&bytes, &links);
+                let sp1_cas = unsafe { &mut *inst.rt.sp1_cas };
+                sp1_cas.admitted_cas.insert(h, (bytes, links));
+                sp1_cas.admitted_set.insert(h);
+                let hex_str = hex(&h);
+                inst.memory()[out_hash_ptr..out_hash_ptr + 64].copy_from_slice(hex_str.as_bytes());
+                return Ok(64);
+            }
+            // Note: `deflate_raw` is intentionally NOT implemented with `miniz_oxide` here.
+            // JS `wasi-proc-v3.ts` uses `fflate`'s level-6 LZ77 encoder whose exact compressed
+            // bitstreams differ from `miniz_oxide::deflate`, so using `miniz_oxide` would break
+            // determinism vs JS. Leaving it to fall through to `proc.call` refuses cleanly.
             "last_out_len" => {
                 if let Some(buf) = &inst.rt.inflate_last_out {
-                    let n = buf.len() as u32;
-                    charge_host_units(sh, inst, host_bytes_units(0))?;
-                    return Ok(n);
+                    return Ok(buf.len() as u32);
                 }
             }
             "read_last_out" => {
@@ -623,6 +921,7 @@ struct RuntimeState {
     meta: *const StampedModuleView<'static>,
     sh: *mut Shared,
     proc: *mut Process,
+    sp1_cas: *mut Sp1CasState,
     wasm_stack_base: u64,
     linear_mem: Vec<u8>,
     globals: Vec<[u8; 16]>,
@@ -658,6 +957,7 @@ impl Instance for NativeInstance<'_> {
 struct BundleSpawner {
     bundle_code_base: u64,
     bundle: *const BundleMetaView<'static>,
+    sp1_cas: *mut Sp1CasState,
 }
 
 fn find_module<'a>(bundle: &'a BundleMetaView<'static>, sh: &Shared, exe: usize) -> Result<&'a StampedModuleView<'static>, Stop> {
@@ -668,7 +968,7 @@ fn find_module<'a>(bundle: &'a BundleMetaView<'static>, sh: &Shared, exe: usize)
         .modules
         .iter()
         .find(|m| m.module_hash == hash && m.max_memory_bytes == max_mem)
-        .ok_or_else(|| Stop::Unsupported(alloc::string::String::from("child module not in Mode B bundle")))
+        .ok_or_else(|| Stop::Unsupported(String::from("child module not in Mode B bundle")))
 }
 
 impl Spawner for BundleSpawner {
@@ -676,7 +976,7 @@ impl Spawner for BundleSpawner {
         let bundle = unsafe { &*self.bundle };
         let meta = find_module(bundle, sh, exe)?;
         let schedule = core::mem::take(&mut sh.schedule);
-        let (result, mut owned) = run_native_job(self.bundle_code_base, bundle, core::mem::take(sh), meta, child, caller);
+        let (result, mut owned) = run_native_job(self.bundle_code_base, bundle, self.sp1_cas, core::mem::take(sh), meta, child, caller);
         owned.schedule = schedule;
         *sh = owned;
         result
@@ -710,7 +1010,7 @@ extern "C" fn abi_call_import(
     }
     let sh = unsafe { &mut *rt.sh };
     let proc = unsafe { &mut *rt.proc };
-    let mut sp = BundleSpawner { bundle_code_base: rt.bundle_code_base, bundle: rt.bundle };
+    let mut sp = BundleSpawner { bundle_code_base: rt.bundle_code_base, bundle: rt.bundle, sp1_cas: rt.sp1_cas };
     let mut inst = NativeInstance { ctx, rt };
     match call_import_with_sp1_ext(sh, proc, &mut sp, &mut inst, imp_mod, imp_name, &args) {
         Ok(v) => {
@@ -1008,6 +1308,7 @@ impl NativeLive {
     fn instantiate(
         bundle_code_base: u64,
         bundle: *const BundleMetaView<'static>,
+        sp1_cas: *mut Sp1CasState,
         meta: *const StampedModuleView<'static>,
     ) -> Result<Self, Stop> {
         let meta_ref = unsafe { &*meta };
@@ -1060,6 +1361,7 @@ impl NativeLive {
             meta,
             sh: core::ptr::null_mut(),
             proc: core::ptr::null_mut(),
+            sp1_cas,
             wasm_stack_base: wasm_base,
             linear_mem,
             globals,
@@ -1171,6 +1473,7 @@ impl NativeLive {
             meta: self.meta,
             sh: core::ptr::null_mut(),
             proc: core::ptr::null_mut(),
+            sp1_cas: self.rt.sp1_cas,
             wasm_stack_base: child_wasm_base,
             linear_mem,
             globals: self.rt.globals.clone(),
@@ -1228,7 +1531,7 @@ impl NativeLive {
                 let sig = &meta.types[meta.func_type_indices[start_fn as usize] as usize];
                 let args = vec![0u64; sig.params.len()];
                 let (imp_mod, imp_name, _) = &meta.imports[start_fn as usize];
-                let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle };
+                let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle, sp1_cas: self.rt.sp1_cas };
                 let mut inst = NativeInstance { ctx: &mut self.ctx, rt: &mut self.rt };
                 return match call_import_with_sp1_ext(sh, proc, &mut sp, &mut inst, imp_mod, imp_name, &args) {
                     Ok(_) => Err(End::Returned),
@@ -1259,7 +1562,7 @@ impl NativeLive {
                 Some(v) => v,
                 None => {
                     let (imp_mod, imp_name, _) = &meta.imports[pending.import_idx];
-                    let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle };
+                    let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle, sp1_cas: self.rt.sp1_cas };
                     let mut inst = NativeInstance { ctx: &mut self.ctx, rt: &mut self.rt };
                     match call_import_with_sp1_ext(sh, proc, &mut sp, &mut inst, imp_mod, imp_name, &pending.args) {
                         Ok(v) => v,
@@ -1319,6 +1622,7 @@ struct NativeJobProcess {
 struct NativeJob {
     bundle_code_base: u64,
     bundle: *const BundleMetaView<'static>,
+    sp1_cas: *mut Sp1CasState,
     sh: Shared,
     procs: BTreeMap<u32, NativeJobProcess>,
     caller: Option<usize>,
@@ -1327,6 +1631,7 @@ struct NativeJob {
 fn run_native_job(
     bundle_code_base: u64,
     bundle: *const BundleMetaView<'static>,
+    sp1_cas: *mut Sp1CasState,
     mut sh: Shared,
     root_meta: *const StampedModuleView<'static>,
     first: Process,
@@ -1337,6 +1642,7 @@ fn run_native_job(
     let mut job = NativeJob {
         bundle_code_base,
         bundle,
+        sp1_cas,
         sh,
         procs: BTreeMap::from([(1, first)]),
         caller,
@@ -1412,7 +1718,7 @@ impl NativeJob {
 
     fn run(&mut self, pid: u32, proc: &mut NativeJobProcess) -> Result<Option<i32>, Stop> {
         if proc.live.is_none() {
-            proc.live = Some(NativeLive::instantiate(self.bundle_code_base, self.bundle, proc.meta)?);
+            proc.live = Some(NativeLive::instantiate(self.bundle_code_base, self.bundle, self.sp1_cas, proc.meta)?);
         }
         let bytes = proc.live.as_ref().map_or(0, NativeLive::memory_bytes);
         if !self.measure(pid, bytes) {
@@ -1528,7 +1834,13 @@ pub extern "C" fn rust_main() -> ! {
 
     let (witness_words, witness_len) = read_witness_words();
     let input = unsafe { core::slice::from_raw_parts(witness_words.as_ptr() as *const u8, witness_len) };
-    let (inv, module) = Invocation::decode(input).expect("WASI_PROCESS_INPUT_INVALID");
+    let cwpi_len = cwpi3_prefix_len(input).expect("WASI_PROCESS_INPUT_INVALID");
+    let (inv, module) = Invocation::decode(&input[..cwpi_len]).expect("WASI_PROCESS_INPUT_INVALID");
+    let mut sp1_cas = if cwpi_len < input.len() {
+        parse_sp1x_trailer(&input[cwpi_len..])
+    } else {
+        Sp1CasState::default()
+    };
     assert!(module.is_empty(), "SP1 Mode B bundle carries its compiled module(s)");
     let root_meta = &bundle.modules[0];
     assert_eq!(inv.program_memory(), root_meta.max_memory_bytes, "SP1_BUNDLE_PROGRAM_MEMORY_MISMATCH");
@@ -1536,7 +1848,7 @@ pub extern "C" fn rust_main() -> ! {
     let (header, mut sh, launch, stdin) = mode_b_setup(inv, &bundle);
     let root = root_process(&mut sh, launch, stdin);
     let sink = root.sink;
-    let (result, mut sh) = run_native_job(code_vaddr, &bundle, sh, root_meta, root, None);
+    let (result, mut sh) = run_native_job(code_vaddr, &bundle, &mut sp1_cas, sh, root_meta, root, None);
     let res = result.and_then(|end| match end.signal {
         None => Ok(end.exit_code),
         Some(_) => Err(Stop::FuelLimit),

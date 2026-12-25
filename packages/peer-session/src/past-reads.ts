@@ -133,6 +133,7 @@ export class PastReads {
           ...(derive?.processProofs !== undefined ? { processProofs: derive.processProofs } : {}),
           proofs: hash => claims.proofs(hash, label),
           vkAttestations: () => claims.vkAttestations(label, c => this.#at.claimAllowed(c)),
+          compileProofs: () => claims.compileProofs(label),
           claims: hash => claims.claims(hash, label).filter(c => this.#at.claimAllowed(c)),
           fetchClaimNodes: (hashes, sealed) => this.#at.fetchClaimNodes(binding.domain, hashes, sealed),
           logId: this.#at.session.logId,

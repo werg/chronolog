@@ -80,7 +80,8 @@ it('opens a file without its owner\'s write bit to read, and to write only in a 
   for (const run of [(env: Record<string, string>) => oneShot(DRIVE, env, true), (env: Record<string, string>) => oneShot(DRIVE, env, false), (env: Record<string, string>) => resident(DRIVE, env)]) {
     // Read; a write through that descriptor is refused; EACCES to write, to cut and to open for a new one; another file is written
     for (const env of [{}, { UID: '1000' }]) expect(await run(env)).toBe('082220')
-    expect(await run({ UID: '0' })).toBe('000000')
+    // Also of UID=0, a descriptor opened to read doesn't write
+    expect(await run({ UID: '0' })).toBe('080000')
   }
 })
 

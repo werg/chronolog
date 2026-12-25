@@ -990,6 +990,20 @@ export interface LogSessionOptions {
        * before the abort takes effect.
        */
       readonly runLane?: NonNullable<DerivationTableOptions['runLane']>
+      /**
+       * Opt-in background SP1 prover worker (`wasi-sp1-prover serve`). When configured, every
+       * locally executed public-domain `wasi-proc-v3` derivation is proved asynchronously in a
+       * deduplicated concurrency-1 background queue and published on-log via
+       * `wasiProcessProofClaimNote` (plus `wasiSp1VkClaimNote` if this device can attest and has
+       * not attested the build yet).
+       */
+      readonly sp1Prover?: {
+        readonly url: string
+        readonly bearerToken?: string
+        readonly allowSp1HostImports?: boolean
+        readonly onProved?: (info: { readonly domain: string; readonly drvHash: string; readonly vkHash: string }) => void
+        readonly onError?: (error: unknown) => void
+      }
     }
   }
   /**

@@ -1,7 +1,7 @@
-//! Stamp Mode B RV64IM ELFs + witnesses (and universal `wasi-sp1-ref` witnesses) for GPU/CPU proving.
+//! Stamp Mode B RV64IM ELFs + witnesses (and universal `wasi-sp1-ref` / `wasi-sp1-compiler` / `wasi-sp1-quantum` witnesses) for GPU/CPU proving.
 //!
 //! Usage:
-//!   cargo run --release --example stamp_sp1 -- <base-elf> <ref-elf> <out-dir> [--case <name>]... [--ref-case <name>]... [--input <name> <input.json> <journal.json>]... [--heavy-sum-sort <bytes>]...
+//!   cargo run --release --example stamp_sp1 -- <base-elf> <ref-elf> <out-dir> [--case <name>]... [--all-stale] [--all-cases] [--ref-case <name>]... [--compile-case <name>]... [--input <name> <input.json> <journal.json>]... [--heavy-sum-sort <bytes>]... [--quantum-chain <name> <wasm-rel> <max-step-fuel> <max-steps>]...
 
 use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, cas_ref};
 use chronolog_wasi_proof_core::host::{base64_decode, Executable, Limits, UserAnswer};
@@ -244,6 +244,91 @@ fn stamp_mode_b(base_elf: &[u8], mut inv: Invocation, module: &[u8]) -> (Vec<u8>
     (elf, witness, t0.elapsed().as_secs_f64() * 1000.0)
 }
 
+/// Older Mode B fixture cases stamped in one shot by `--all-stale`.
+const STALE_MODE_B_CASES: &[&str] = &[
+    "filter-upper",
+    "drive-cat",
+    "fuel-limits",
+    "pipe",
+    "drive-mv-dir",
+];
+
+/// Full Mode B fixture case matrix stamped by `--all-cases`.
+const ALL_MODE_B_CASES: &[&str] = &[
+    "notes",
+    "filter-upper",
+    "drive-cat",
+    "pipeline",
+    "call-fork",
+    "fuel-limits",
+    "pipe",
+    "drive-mv-dir",
+];
+
+fn stamp_named_case(
+    cases: &[Value],
+    fixtures_dir: &Path,
+    base_elf: &[u8],
+    out_dir: &Path,
+    name: &str,
+) {
+    let entry = cases
+        .iter()
+        .find(|c| c["name"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("no case {name}"));
+    let (inv, module) = decode_invocation(&entry["input"], fixtures_dir);
+    let (elf, witness, ms) = stamp_mode_b(base_elf, inv, &module);
+    std::fs::write(out_dir.join(format!("{name}.elf")), &elf).unwrap();
+    std::fs::write(out_dir.join(format!("{name}.witness")), &witness).unwrap();
+    std::fs::write(out_dir.join(format!("{name}.journal")), entry["journal"].as_str().unwrap()).unwrap();
+    println!("[mode-b] {name}: elf={} B, witness={} B, stamp={ms:.2} ms", elf.len(), witness.len());
+}
+
+/// Encode a `CHCO` witness for `wasi-sp1-compiler` carrying the root module plus every unique
+/// compilable child executable (matching `stamp_mode_b` and `guest-compiler/src/main.rs`'s
+/// 1..=16 module loop so the proved `stampedElfSha256` matches `stamp_mode_b` bit-for-bit).
+fn encode_compile_witness(base_elf: &[u8], inv: &Invocation, root_module: &[u8]) -> (Vec<u8>, usize) {
+    let mut seen = BTreeSet::new();
+    let mut modules: Vec<(bool, u64, &[u8])> = Vec::new();
+
+    let root_mem = inv.program_memory();
+    let root_hash = blob_dag_hash(root_module);
+    seen.insert((root_hash, root_mem));
+    modules.push((false, root_mem, root_module));
+
+    for exe in &inv.executables {
+        let child_mem = exe
+            .limits
+            .max_memory_bytes
+            .map_or(inv.max_memory_bytes, |m| m.min(inv.max_memory_bytes));
+        let child_hash = blob_dag_hash(&exe.module);
+        if seen.insert((child_hash, child_mem))
+            && compile_module(&exe.module, child_mem, true, TargetArch::Rv64Im).is_ok()
+        {
+            modules.push((true, child_mem, exe.module.as_slice()));
+        }
+    }
+    assert!(
+        (1..=16).contains(&modules.len()),
+        "CHCO witness supports 1..=16 modules, got {}",
+        modules.len()
+    );
+
+    let mut witness = Vec::new();
+    witness.extend_from_slice(b"CHCO");
+    witness.extend_from_slice(&(base_elf.len() as u32).to_le_bytes());
+    witness.extend_from_slice(base_elf);
+    witness.extend_from_slice(&inv.max_memory_bytes.to_le_bytes());
+    witness.extend_from_slice(&(modules.len() as u32).to_le_bytes());
+    for &(is_child, mem_limit, wasm) in &modules {
+        witness.push(u8::from(is_child));
+        witness.extend_from_slice(&mem_limit.to_le_bytes());
+        witness.extend_from_slice(&(wasm.len() as u32).to_le_bytes());
+        witness.extend_from_slice(wasm);
+    }
+    (witness, modules.len())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let base_elf = std::fs::read(&args[0]).expect("read base elf");
@@ -260,14 +345,20 @@ fn main() {
         match args[i].as_str() {
             "--case" => {
                 let name = &args[i + 1];
-                let entry = cases.iter().find(|c| c["name"].as_str() == Some(name.as_str())).unwrap_or_else(|| panic!("no case {name}"));
-                let (inv, module) = decode_invocation(&entry["input"], &fixtures_dir);
-                let (elf, witness, ms) = stamp_mode_b(&base_elf, inv, &module);
-                std::fs::write(out_dir.join(format!("{name}.elf")), &elf).unwrap();
-                std::fs::write(out_dir.join(format!("{name}.witness")), &witness).unwrap();
-                std::fs::write(out_dir.join(format!("{name}.journal")), entry["journal"].as_str().unwrap()).unwrap();
-                println!("[mode-b] {name}: elf={} B, witness={} B, stamp={ms:.2} ms", elf.len(), witness.len());
+                stamp_named_case(cases, &fixtures_dir, &base_elf, &out_dir, name);
                 i += 2;
+            }
+            "--all-stale" => {
+                for &name in STALE_MODE_B_CASES {
+                    stamp_named_case(cases, &fixtures_dir, &base_elf, &out_dir, name);
+                }
+                i += 1;
+            }
+            "--all-cases" => {
+                for &name in ALL_MODE_B_CASES {
+                    stamp_named_case(cases, &fixtures_dir, &base_elf, &out_dir, name);
+                }
+                i += 1;
             }
             "--ref-case" => {
                 let name = &args[i + 1];
@@ -318,18 +409,9 @@ fn main() {
                 let name = &args[i + 1];
                 let entry = cases.iter().find(|c| c["name"].as_str() == Some(name.as_str())).unwrap_or_else(|| panic!("no case {name}"));
                 let (inv, module) = decode_invocation(&entry["input"], &fixtures_dir);
-                let mut witness = Vec::new();
-                witness.extend_from_slice(b"CHCO");
-                witness.extend_from_slice(&(base_elf.len() as u32).to_le_bytes());
-                witness.extend_from_slice(&base_elf);
-                witness.extend_from_slice(&inv.max_memory_bytes.to_le_bytes());
-                witness.extend_from_slice(&1u32.to_le_bytes());
-                witness.push(0u8); // is_child = false
-                witness.extend_from_slice(&inv.program_memory().to_le_bytes());
-                witness.extend_from_slice(&(module.len() as u32).to_le_bytes());
-                witness.extend_from_slice(&module);
+                let (witness, module_count) = encode_compile_witness(&base_elf, &inv, &module);
                 std::fs::write(out_dir.join(format!("compile-{name}.witness")), &witness).unwrap();
-                println!("[sp1-compiler] compile-{name}: witness={} B", witness.len());
+                println!("[sp1-compiler] compile-{name}: modules={module_count}, witness={} B", witness.len());
                 i += 2;
             }
             "--quantum-chain" => {

@@ -1,12 +1,15 @@
 /**
- * Live TypeScript HTTP client for a warm `wasi-sp1-prover serve [--gpu] [--aggregator <elf>] [--bearer-token <token>]` worker.
+ * Live TypeScript HTTP client for a warm `wasi-sp1-prover serve [--gpu] [--aggregator <elf>] [--compiler <elf>] [--quantum <elf>] [--max-queue-depth <N>] [--bearer-token <token>]` worker.
  *
  * Supports:
  * - `GET /health`
+ * - `GET /metrics` (open JSON telemetry)
  * - `POST /vk` (stamp + cached SP1 VK derivation)
  * - `POST /prove` (single or recursive `--deferred` `chronolog_proc.zk_verify` proving)
  * - `POST /prove-batch` (recursive N-to-1 `wasi-sp1-aggregator` batch folding)
  * - `POST /prove-chain` (recursive multi-quantum `wasi-sp1-aggregator` chain folding)
+ * - `POST /prove-compile` (proof-carrying Mode B compilation via `wasi-sp1-compiler`)
+ * - `POST /prove-quantum-step` (bounded Merkle-paged continuation quantum via `wasi-sp1-quantum`)
  */
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -14,6 +17,7 @@ import {
   parseWasiProcessBatchJournal,
   parseWasiProcessChainJournal,
   parseWasiProcessJournal,
+  parseWasiSp1CompileJournal,
   putWasiProcessBatchProof,
   putWasiProcessProof,
   type WasiProcessBatchProof,
@@ -27,6 +31,21 @@ export interface Sp1ProverHealth {
   readonly ok: boolean
   readonly baseHost: string
   readonly hasAggregator?: boolean
+  readonly hasCompiler?: boolean
+  readonly hasQuantum?: boolean
+  readonly maxQueueDepth?: number
+}
+
+export interface Sp1ProverMetrics {
+  readonly requestsTotal: number
+  readonly requestsInFlight: number
+  readonly requestsRejected503: number
+  readonly requestsCancelled: number
+  readonly proveCount: number
+  readonly proveMsTotal: number
+  readonly vkCacheEntries: number
+  readonly maxQueueDepth: number
+  readonly uptimeSecs: number
 }
 
 export interface Sp1ProverVkResponse {
@@ -49,7 +68,7 @@ export interface Sp1ProverProveResponse {
     readonly engine: 'aot'
     readonly image: string
     readonly compressed: boolean
-    readonly sp1: WasiProcessSp1Build
+    readonly sp1: WasiProcessSp1Build & { readonly stampedElfSha256?: string }
   }
   readonly vkHex: string
   readonly vkFullHex?: string
@@ -69,6 +88,35 @@ export interface Sp1ProverBatchResponse {
   readonly receipt: Uint8Array
 }
 
+export interface Sp1ProverCompileResponse {
+  readonly compilerVk: string
+  readonly journal: string
+  readonly receipt: Uint8Array
+  readonly stampedElfSha256: string
+  readonly vkHash: string
+}
+
+export interface Sp1QuantumStepRequest {
+  readonly maxMemoryBytes: number
+  readonly stepIndex: number
+  readonly maxStepFuel: number
+  readonly moduleBase64: string
+  readonly prevRamBase64?: string
+  readonly prevCheckpointBase64?: string
+  readonly stdinBase64?: string
+}
+
+export interface Sp1QuantumStepResponse {
+  readonly quantumVk: string
+  readonly vkFullHex: string
+  readonly journal: string
+  readonly receipt: Uint8Array
+  readonly nextRamBase64: string
+  readonly nextCheckpointBase64: string
+  readonly halted: boolean
+  readonly fuelUsed: number
+}
+
 export interface Sp1ProverClientOptions {
   /** Custom `fetch` implementation (defaults to global `fetch`). */
   readonly fetch?: typeof fetch
@@ -81,10 +129,13 @@ export interface Sp1ProverClientOptions {
 export interface Sp1ProverClient {
   readonly baseUrl: string
   health(): Promise<Sp1ProverHealth>
+  metrics(): Promise<Sp1ProverMetrics>
   vk(input: WasiProcessProofInput): Promise<Sp1ProverVkResponse>
   prove(input: WasiProcessProofInput, options?: { readonly deferred?: readonly Sp1DeferredProofInput[] }): Promise<Sp1ProverProveResponse>
   proveBatch(items: readonly Sp1BatchItemInput[]): Promise<Sp1ProverBatchResponse>
   proveChain(items: readonly Sp1BatchItemInput[]): Promise<Sp1ProverBatchResponse>
+  proveCompile(input: WasiProcessProofInput): Promise<Sp1ProverCompileResponse>
+  proveQuantumStep(req: Sp1QuantumStepRequest): Promise<Sp1QuantumStepResponse>
   /**
    * Prove a `runWasiProcessForProof` run against the warm worker, check that the proved journal
    * matches `run.journal` byte-for-byte, and store a ready-to-adopt `WasiProcessProof` in `cas`.
@@ -146,6 +197,9 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
 
   const health = (): Promise<Sp1ProverHealth> =>
     requestJson<Sp1ProverHealth>(fetchFn, `${cleanUrl}/health`, { method: 'GET' }, Math.min(timeoutMs, 15_000))
+
+  const metrics = (): Promise<Sp1ProverMetrics> =>
+    requestJson<Sp1ProverMetrics>(fetchFn, `${cleanUrl}/metrics`, { method: 'GET' }, Math.min(timeoutMs, 15_000))
 
   const vk = (input: WasiProcessProofInput): Promise<Sp1ProverVkResponse> =>
     requestJson<Sp1ProverVkResponse>(
@@ -224,6 +278,57 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
     }
   }
 
+  const proveCompile = async (input: WasiProcessProofInput): Promise<Sp1ProverCompileResponse> => {
+    const raw = await requestJson<{
+      readonly compilerVk: string
+      readonly journal: string
+      readonly receiptHex: string
+      readonly stampedElfSha256: string
+      readonly vkHash: string
+    }>(
+      fetchFn,
+      `${cleanUrl}/prove-compile`,
+      { method: 'POST', headers: postHeaders, body: JSON.stringify({ input }) },
+      timeoutMs,
+    )
+    parseWasiSp1CompileJournal(raw.journal)
+    return {
+      compilerVk: raw.compilerVk,
+      journal: raw.journal,
+      receipt: hexToBytes(raw.receiptHex),
+      stampedElfSha256: raw.stampedElfSha256,
+      vkHash: raw.vkHash,
+    }
+  }
+
+  const proveQuantumStep = async (req: Sp1QuantumStepRequest): Promise<Sp1QuantumStepResponse> => {
+    const raw = await requestJson<{
+      readonly quantumVk: string
+      readonly vkFullHex: string
+      readonly journal: string
+      readonly receiptHex: string
+      readonly nextRamBase64: string
+      readonly nextCheckpointBase64: string
+      readonly halted: boolean
+      readonly fuelUsed: number
+    }>(
+      fetchFn,
+      `${cleanUrl}/prove-quantum-step`,
+      { method: 'POST', headers: postHeaders, body: JSON.stringify(req) },
+      timeoutMs,
+    )
+    return {
+      quantumVk: raw.quantumVk,
+      vkFullHex: raw.vkFullHex,
+      journal: raw.journal,
+      receipt: hexToBytes(raw.receiptHex),
+      nextRamBase64: raw.nextRamBase64,
+      nextCheckpointBase64: raw.nextCheckpointBase64,
+      halted: raw.halted,
+      fuelUsed: raw.fuelUsed,
+    }
+  }
+
   const proveRun = async (
     cas: ContentAddressedStore,
     run: WasiProcessRun,
@@ -292,5 +397,17 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
     })
   }
 
-  return { baseUrl: cleanUrl, health, vk, prove, proveBatch, proveChain, proveRun, proveRunsBatch }
+  return {
+    baseUrl: cleanUrl,
+    health,
+    metrics,
+    vk,
+    prove,
+    proveBatch,
+    proveChain,
+    proveCompile,
+    proveQuantumStep,
+    proveRun,
+    proveRunsBatch,
+  }
 }

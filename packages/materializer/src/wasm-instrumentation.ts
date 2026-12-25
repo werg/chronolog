@@ -640,7 +640,7 @@ export interface WasmInstrumentationOptions {
   readonly memoryMaxBytes?: number
   /**
    * A dynamically linked process (docs/WASI_DYNAMIC_LINKING.md). A `main` may import the host's
-   * `env.dlopen`, `env.dlsym`, `env.dlclose` and `env.dlerror`. A `side` module imports its memory,
+   * `env.dlopen`, `env.dlsym`, `env.dlclose`, `env.dlerror` and `env.dl_param_counts`. A `side` module imports its memory,
    * table, globals and functions from the process, and its fuel, depth and grow-refused counters
    * from the main (`env.__chronolog_fuel` …) instead of defining its own.
    */
@@ -655,7 +655,7 @@ export interface WasmInstrumentationOptions {
   readonly maxCallDepth?: number
 }
 
-const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsym', 2], ['dlclose', 1], ['dlerror', 0]])
+const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsym', 2], ['dlclose', 1], ['dlerror', 0], ['dl_param_counts', 3]])
 
 export type InstrumentWasmOptions = WasmInstrumentationOptions
 

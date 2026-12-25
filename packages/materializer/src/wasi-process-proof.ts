@@ -2,10 +2,11 @@ import { isModuleRejection, WASM_TOO_COMPLEX_REJECTION } from './wasm-compile-bu
 import { startsWithFloat } from './wasm-call-types.js'
 import { isDynamicMain } from './wasm-dynamic-linking.js'
 import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, principalOf, setOwn, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
-import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
+import { claimNote } from '@chronolog/derivations'
+import { JetRegistry, ZERO_USAGE, type EntryStatement } from '@chronolog/kernel'
 import { canonicalJson, signClaim, verifyClaim, type JsonValue, type SignedClaim, type SigningPrivateKey } from '@chronolog/protocol'
 import {
-  CasContentInvalidError, casRef, computeBlobDagHash, deflateRawDeterministic, parseCasRef, putBlobDag, readBlobDag, readMerklePageGraph,
+  CasContentInvalidError, casRef, computeBlobDagHash, contentResourceHashes, deflateRawDeterministic, parseCasRef, putBlobDag, readBlobDag, readMerklePageGraph,
   type CasPartition, type ChronologProgramLimits, type ContentAddressedStore,
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
@@ -136,13 +137,14 @@ const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
 }
 
 /** Additional deterministic host imports supported natively inside `wasi-sp1-base` (`sp1-rv64-wasi/v1`). */
-const SP1_HOST_EXTENSION_IMPORTS: ReadonlySet<string> = new Set(['zk_verify', 'inflate_raw'])
+const SP1_HOST_EXTENSION_IMPORTS: ReadonlySet<string> = new Set(['zk_verify', 'inflate_raw', 'cas_get', 'cas_put'])
 
 interface ImportWatch {
   /** Host calls in progress: a child instance is created inside its parent's call. */
   active: number
   violations: string[]
   allowSp1HostImports?: boolean
+  usedCasImports?: boolean
 }
 
 /** Wrap an import object to track host-call nesting and record calls outside the provable profile. */
@@ -155,8 +157,10 @@ function guardImports(imports: WebAssembly.Imports, watch: ImportWatch): WebAsse
       const fn = value as (...args: unknown[]) => unknown
       const refused = UNPROVABLE_IMPORTS[module]?.has(field) === true &&
         !(watch.allowSp1HostImports === true && module === 'chronolog_proc' && SP1_HOST_EXTENSION_IMPORTS.has(field))
+      const isCasImport = module === 'chronolog_proc' && (field === 'cas_get' || field === 'cas_put')
       out[module][field] = (...args: unknown[]) => {
         if (refused) watch.violations.push(`${module}.${field}`)
+        if (isCasImport) watch.usedCasImports = true
         watch.active++
         try { return fn(...args) } finally { watch.active-- }
       }
@@ -180,12 +184,16 @@ export function stableJson(value: JsonValue): string {
   return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson((value as Record<string, JsonValue>)[k]!)}`).join(',')}}`
 }
 
-function domainHash(domain: string, ...parts: Uint8Array[]): string {
+function domainHashBytes(domain: string, ...parts: Uint8Array[]): Uint8Array {
   const name = utf8(domain)
   const prefix = new Uint8Array(4 + name.length + 1)
   new DataView(prefix.buffer).setUint32(0, name.length, false)
   prefix.set(name, 4)
-  return bytesToHex(sha256Sync(concatBytes(prefix, ...parts)))
+  return sha256Sync(concatBytes(prefix, ...parts))
+}
+
+function domainHash(domain: string, ...parts: Uint8Array[]): string {
+  return bytesToHex(domainHashBytes(domain, ...parts))
 }
 
 const PKG_NAME_RE = WASI_PACKAGE_NAME_RE
@@ -382,6 +390,8 @@ export interface WasiProcessProofInput {
   /** Recorded answers by `canonicalJson([topic, query])`, as their exact JSON text. */
   readonly answers: readonly { readonly key: string; readonly answerJson: string }[]
   readonly users: readonly { readonly key: string; readonly value: JsonValue }[]
+  /** Initial admitted CAS nodes (captured when `allowSp1HostImports: true` and `cas_get`/`cas_put` was used). */
+  readonly admittedCas?: readonly { readonly hash: string; readonly bytesBase64: string; readonly links: readonly string[] }[]
 }
 
 export interface WasiProcessRun {
@@ -447,7 +457,7 @@ export async function runWasiProcessForProof(
     readonly salt?: Uint8Array
     /** How the witness names a module (default `base64:`). */
     readonly moduleName?: (ref: string, bytes: Uint8Array) => string
-    /** Allow SP1-native host extensions (`chronolog_proc.zk_verify`, `chronolog_proc.inflate_raw`). */
+    /** Allow SP1-native host extensions (`chronolog_proc.zk_verify`, `chronolog_proc.inflate_raw`, `chronolog_proc.cas_get`, `chronolog_proc.cas_put`). */
     readonly allowSp1HostImports?: boolean
   },
 ): Promise<WasiProcessRun> {
@@ -456,7 +466,7 @@ export async function runWasiProcessForProof(
   if (descriptor.processes !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   const name = options.moduleName ?? ((_ref: string, bytes: Uint8Array) => `base64:${bytesToBase64(bytes)}`)
   const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined; fuelRemaining: number | undefined } & ImportWatch = {
-    bytes: undefined, fuel: undefined, fuelRemaining: undefined, active: 0, violations: [],
+    bytes: undefined, fuel: undefined, fuelRemaining: undefined, active: 0, violations: [], usedCasImports: false,
     ...(options.allowSp1HostImports === true ? { allowSp1HostImports: true } : {}),
   }
   const programs = new Map<string, {
@@ -480,7 +490,10 @@ export async function runWasiProcessForProof(
         // A root instance is created outside any host call. The runtime restarts the whole run
         // after fetching a missing node or topic answer; the last root's fuel global is the meter.
         const root = captured.active === 0
-        if (root) captured.violations.length = 0
+        if (root) {
+          captured.violations.length = 0
+          captured.usedCasImports = false
+        }
         const instance = instantiateWasm(proofModule(bytes, wasmHash), guardImports(imports, captured))
         if (root) {
           captured.bytes = bytes
@@ -498,13 +511,17 @@ export async function runWasiProcessForProof(
     captured.fuelRemaining = undefined
     captured.active = 0
     captured.violations.length = 0
+    captured.usedCasImports = false
     return executeWasiProcV3({
       ...options, ...(queryTopic === undefined ? {} : { queryTopic }), jetRegistry: registry,
       observer: {
         reads: reads => { observed = reads },
         program: p => { programs.set(`${p.ref}\0${p.bin}`, p) },
         wrapImports: (imports, isRoot) => {
-          if (isRoot) captured.violations.length = 0
+          if (isRoot) {
+            captured.violations.length = 0
+            captured.usedCasImports = false
+          }
           return guardImports(imports, captured)
         },
         fuelRemaining: rem => { captured.fuelRemaining = rem },
@@ -590,6 +607,31 @@ export async function runWasiProcessForProof(
   }
   const lookup = wasiProcUsers(context)
   const users = Object.keys(observed.users ?? {}).sort(jsCompare).map(key => ({ key, value: lookup(key) ?? null }))
+  const observedAnswers = [...answers].filter(([key]) => observed.log.some(l => canonicalJson([l.topic, l.query]) === key))
+  let admittedCas: { readonly hash: string; readonly bytesBase64: string; readonly links: readonly string[] }[] | undefined
+  if (options.allowSp1HostImports === true && captured.usedCasImports === true) {
+    const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
+    const admittedMap = new Map<string, { readonly hash: string; readonly bytesBase64: string; readonly links: readonly string[] }>()
+    const queue: string[] = [...contentResourceHashes([inputs, context, descriptor, ...observedAnswers.map(([, ans]) => ans)])]
+    const visited = new Set<string>()
+    let totalBytes = 0
+    const MAX_ADMITTED_NODES = 4096
+    const MAX_ADMITTED_BYTES = 32 * 1024 * 1024
+    while (queue.length > 0 && admittedMap.size < MAX_ADMITTED_NODES) {
+      const hash = queue.shift()!
+      if (visited.has(hash)) continue
+      visited.add(hash)
+      const node = await cas.get(hash, readPart)
+      if (node === null) continue
+      if (totalBytes + node.bytes.byteLength > MAX_ADMITTED_BYTES) continue
+      totalBytes += node.bytes.byteLength
+      admittedMap.set(hash, { hash, bytesBase64: bytesToBase64(node.bytes), links: [...node.links] })
+      for (const link of node.links) if (!visited.has(link)) queue.push(link)
+    }
+    if (admittedMap.size > 0) {
+      admittedCas = [...admittedMap.keys()].sort(jsCompare).map(h => admittedMap.get(h)!)
+    }
+  }
   const input: WasiProcessProofInput = {
     format: WASI_PROCESS_INPUT_FORMAT,
     module: name(moduleRef, rootModule?.bytes ?? new Uint8Array(0)),
@@ -603,8 +645,9 @@ export async function runWasiProcessForProof(
     ...(invocation.programLimits === undefined ? {} : { programLimits: invocation.programLimits }),
     writes: invocation.writes,
     drive: { mounted: treeRoot !== null, entries, dirs, nodes: [...nodes.keys()].sort().map(h => nodes.get(h)!) },
-    answers: [...answers].filter(([key]) => observed.log.some(l => canonicalJson([l.topic, l.query]) === key)).map(([key, answer]) => ({ key, answerJson: JSON.stringify(answer) })),
+    answers: observedAnswers.map(([key, answer]) => ({ key, answerJson: JSON.stringify(answer) })),
     users,
+    ...(admittedCas === undefined ? {} : { admittedCas }),
   }
   return { output: result.output, reads: result.reads, observed, statement: parseWasiProcessJournal(journal), journal, invocation, input }
 }
@@ -1428,6 +1471,28 @@ export function wasiProcessBatchProofClaimNote(
   }
 }
 
+/** Build a log entry `claim` note carrying a proof-carrying Mode B `WasiSp1CompileProof`. */
+export function wasiSp1CompileProofClaimNote(cert: WasiSp1CompileProof, derivationHash: string): EntryStatement {
+  return claimNote({
+    kind: 'build',
+    derivationHash,
+    outputRoot: cert.receiptRef,
+    runtime: WASI_SP1_COMPILE_PROOF_FORMAT,
+    context: { compileProof: cert as unknown as JsonValue },
+  })
+}
+
+/** Build a log entry `claim` note carrying a recursive multi-quantum `WasiProcessChainProof`. */
+export function wasiProcessChainProofClaimNote(cert: WasiProcessChainProof, derivationHash: string): EntryStatement {
+  return claimNote({
+    kind: 'execution',
+    derivationHash,
+    outputRoot: cert.receiptRef,
+    runtime: WASI_PROCESS_CHAIN_PROOF_FORMAT,
+    context: { chainProof: cert as unknown as JsonValue },
+  })
+}
+
 // --- Proof-carrying Mode B compilation (`chronolog-wasi-sp1-compile/v1`) ------------------
 
 export const WASI_SP1_COMPILE_JOURNAL_FORMAT = 'chronolog-wasi-sp1-compile/v1' as const
@@ -1514,12 +1579,32 @@ async function verifySp1BuildViaCompileProof(
   options: {
     readonly compileProofs?: readonly WasiSp1CompileProof[]
     readonly trustedVkBindings?: ReadonlyMap<string, string>
+    readonly vkAttestations?: readonly SignedClaim[]
+    readonly trustedVkSigners?: ReadonlySet<string> | '*'
+    readonly vkThreshold?: number
   },
   fuel: FuelMeter,
 ): Promise<boolean> {
   if (sp1.stampedElfSha256 === undefined || sp1.baseHost !== WASI_SP1_BASE_HOST_REF) return false
   if (options.compileProofs === undefined || options.compileProofs.length === 0) return false
-  if (options.trustedVkBindings?.get(sp1.stampedElfSha256) !== sp1.vkHash) return false
+  let hasVkBinding = options.trustedVkBindings?.get(sp1.stampedElfSha256) === sp1.vkHash
+  if (!hasVkBinding && options.vkAttestations !== undefined && options.vkAttestations.length > 0 && options.trustedVkSigners !== undefined) {
+    const threshold = options.vkThreshold ?? 1
+    if (Number.isSafeInteger(threshold) && threshold >= 1) {
+      const validSigners = new Set<string>()
+      for (const claim of options.vkAttestations) {
+        const verified = verifyWasiSp1VkAttestation(claim, options.trustedVkSigners, { expectedBaseHost: WASI_SP1_BASE_HOST_REF })
+        if (verified !== null && verified.sp1.stampedElfSha256 === sp1.stampedElfSha256 && verified.sp1.vkHash === sp1.vkHash) {
+          validSigners.add(verified.signerId)
+          if (validSigners.size >= threshold) {
+            hasVkBinding = true
+            break
+          }
+        }
+      }
+    }
+  }
+  if (!hasVkBinding) return false
   for (const cp of options.compileProofs) {
     if (cp.format !== WASI_SP1_COMPILE_PROOF_FORMAT || cp.profile !== 'sp1-rv64-wasi/v1' ||
       cp.verifierRef !== SP1_RECEIPT_VERIFIER_CAS_REF || cp.compilerVk !== WASI_SP1_COMPILER_VK) {
@@ -1698,6 +1783,161 @@ export async function wasiProcessChainProofBundle(
     blobs[ref] = bytesToBase64(await readProofBlob(cas, ref, 8 * 1024 * 1024 + 65536, new FuelMeter(1_000_000_000)))
   }
   return { certificate, blobs }
+}
+
+const QUANTUM_RAM_PAGE_BYTES = 4096
+const QUANTUM_PAGE_DOMAIN = 'chronolog-wasi-quantum-page/v1'
+const QUANTUM_NODE_DOMAIN = 'chronolog-wasi-quantum-node/v1'
+/** Precomputed `domainHash('chronolog-wasi-quantum-page/v1', new Uint8Array(4096))`. */
+const QUANTUM_EMPTY_PAGE_HASH = new Uint8Array([
+  0x17, 0xf9, 0xef, 0xf1, 0xb8, 0xc4, 0x9b, 0xb0, 0x54, 0xe9, 0x77, 0xa5, 0x3c, 0xdc, 0xe8, 0x47,
+  0x12, 0x54, 0x28, 0xe6, 0x8d, 0x82, 0x55, 0x05, 0x75, 0x4f, 0x4d, 0x5b, 0x8d, 0x2a, 0xda, 0x43,
+])
+
+function isAllZeroBytes(bytes: Uint8Array, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    if (bytes[i] !== 0) return false
+  }
+  return true
+}
+
+/**
+ * Deterministic sparse binary SHA-256 Merkle root over 4 KiB (`4096`-byte) linear memory pages,
+ * padded to the next power-of-two pages (minimum 1 page). Matches
+ * `chronolog_wasm_compiler::exec::quantum::merkle_ram_root` byte-for-byte.
+ */
+export function computeMerkleRamRoot4KiB(bytes: Uint8Array): string {
+  const rawPages = Math.max(1, Math.ceil(bytes.length / QUANTUM_RAM_PAGE_BYTES))
+  let treePages = 1
+  let height = 0
+  while (treePages < rawPages) {
+    treePages *= 2
+    height++
+  }
+  let level: [number, Uint8Array][] = []
+  for (let pageIdx = 0; pageIdx * QUANTUM_RAM_PAGE_BYTES < bytes.length; pageIdx++) {
+    const start = pageIdx * QUANTUM_RAM_PAGE_BYTES
+    const end = Math.min(start + QUANTUM_RAM_PAGE_BYTES, bytes.length)
+    if (isAllZeroBytes(bytes, start, end)) continue
+    let leaf: Uint8Array
+    if (end - start === QUANTUM_RAM_PAGE_BYTES) {
+      leaf = domainHashBytes(QUANTUM_PAGE_DOMAIN, bytes.subarray(start, end))
+    } else {
+      const padded = new Uint8Array(QUANTUM_RAM_PAGE_BYTES)
+      padded.set(bytes.subarray(start, end))
+      leaf = domainHashBytes(QUANTUM_PAGE_DOMAIN, padded)
+    }
+    level.push([pageIdx, leaf])
+  }
+  let empty: Uint8Array = QUANTUM_EMPTY_PAGE_HASH
+  for (let h = 0; h < height; h++) {
+    const next: [number, Uint8Array][] = []
+    let i = 0
+    while (i < level.length) {
+      const [idx, hash] = level[i]!
+      const parent = Math.floor(idx / 2)
+      if ((idx & 1) === 0) {
+        let right: Uint8Array
+        if (i + 1 < level.length && level[i + 1]![0] === idx + 1) {
+          right = level[i + 1]![1]
+          i += 2
+        } else {
+          right = empty
+          i += 1
+        }
+        next.push([parent, domainHashBytes(QUANTUM_NODE_DOMAIN, hash, right)])
+      } else {
+        i += 1
+        next.push([parent, domainHashBytes(QUANTUM_NODE_DOMAIN, empty, hash)])
+      }
+    }
+    level = next
+    empty = domainHashBytes(QUANTUM_NODE_DOMAIN, empty, empty)
+  }
+  return bytesToHex(level.length > 0 ? level[0]![1] : empty)
+}
+
+export interface QuantumStepProverInput {
+  readonly moduleBase64: string
+  readonly maxMemoryBytes: number
+  readonly stepIndex: number
+  readonly maxStepFuel: number
+  readonly prevRamBase64?: string
+  readonly prevCheckpointBase64?: string
+  readonly stdinBase64?: string
+}
+
+export interface QuantumStepProverResponse {
+  readonly receipt: Uint8Array
+  readonly vkFullHex: string
+  readonly journal: string
+  readonly nextRamBase64: string
+  readonly nextCheckpointBase64: string
+  readonly halted: boolean
+}
+
+export interface QuantumChainProverClient {
+  proveQuantumStep(input: QuantumStepProverInput): Promise<QuantumStepProverResponse>
+  proveChain(items: readonly {
+    readonly receiptHex: string
+    readonly vkFullHex: string
+    readonly journal: string
+  }[]): Promise<{
+    readonly aggregatorVk: string
+    readonly journal: string
+    readonly receipt: Uint8Array
+  }>
+}
+
+/**
+ * Drive multi-quantum proving (`proveQuantumStep` -> `proveChain` -> `putWasiProcessChainProof`)
+ * over a warm SP1 prover client, halting early once the module exits or after `maxSteps`.
+ */
+export async function proveQuantumChainViaClient(
+  client: QuantumChainProverClient,
+  cas: ContentAddressedStore,
+  input: {
+    readonly module: Uint8Array
+    readonly maxMemoryBytes: number
+    readonly maxStepFuel: number
+    readonly maxSteps: number
+    readonly stdinChunks?: readonly Uint8Array[]
+  },
+): Promise<{ readonly certificate: WasiProcessChainProof; readonly steps: number; readonly halted: boolean }> {
+  if (!Number.isSafeInteger(input.maxMemoryBytes) || input.maxMemoryBytes <= 0 ||
+    !Number.isSafeInteger(input.maxStepFuel) || input.maxStepFuel <= 0 ||
+    !Number.isSafeInteger(input.maxSteps) || input.maxSteps < 1 || input.maxSteps > 64) {
+    throw new Error('WASI_PROCESS_CHAIN_MISMATCH')
+  }
+  const moduleBase64 = bytesToBase64(input.module)
+  let prevRamBase64: string | undefined
+  let prevCheckpointBase64: string | undefined
+  let halted = false
+  const stepItems: { readonly receiptHex: string; readonly vkFullHex: string; readonly journal: string }[] = []
+  for (let stepIndex = 0; stepIndex < input.maxSteps; stepIndex++) {
+    const stdinChunk = input.stdinChunks?.[stepIndex]
+    const step = await client.proveQuantumStep({
+      moduleBase64,
+      maxMemoryBytes: input.maxMemoryBytes,
+      stepIndex,
+      maxStepFuel: input.maxStepFuel,
+      ...(prevRamBase64 === undefined ? {} : { prevRamBase64 }),
+      ...(prevCheckpointBase64 === undefined ? {} : { prevCheckpointBase64 }),
+      ...(stdinChunk === undefined || stdinChunk.length === 0 ? {} : { stdinBase64: bytesToBase64(stdinChunk) }),
+    })
+    stepItems.push({ receiptHex: bytesToHex(step.receipt), vkFullHex: step.vkFullHex, journal: step.journal })
+    prevRamBase64 = step.nextRamBase64
+    prevCheckpointBase64 = step.nextCheckpointBase64
+    halted = step.halted
+    if (halted) break
+  }
+  const chain = await client.proveChain(stepItems)
+  const certificate = await putWasiProcessChainProof(cas, {
+    receipt: chain.receipt,
+    chainJournal: chain.journal,
+    aggregatorVk: chain.aggregatorVk,
+  })
+  return { certificate, steps: stepItems.length, halted }
 }
 
 /**

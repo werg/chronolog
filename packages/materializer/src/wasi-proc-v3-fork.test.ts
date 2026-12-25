@@ -167,6 +167,41 @@ describe('a program that opens libraries', () => {
     expect(await start(program, FORKING)).toEqual(first)
   })
 
+  it('tells how many parameters the functions of its libraries take, in either form and after a fork', async () => {
+    const lib = `(module
+      (func (export "work") (param $x i32) (result i32) (local.get $x))
+      (func (export "none")) (func (export "two") (param i32 i64)) (func (export "three") (param i32 f64 i32) (result i32) (i32.const 0)))`
+    // Addresses: 0 none, 1 the place the library has in the table, 2 on what was asked for. 9 is written before each question
+    const ask = `
+      (memory.fill (i32.const 640) (i32.const 9) (i32.const 8))
+      (call $num (call $counts (i32.const 0) (i32.const 7) (i32.const 640)))
+      (local.set $i (i32.const 0))
+      (loop $next (call $num (i32.load8_u offset=640 (local.get $i)))
+        (br_if $next (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 8))))
+      ;; past the end, and with no room for the answer
+      (call $num (call $counts (i32.const 6) (i32.const 7) (i32.const 640)))
+      (call $num (call $counts (i32.const 0) (i32.const 7) (i32.const -1)))`
+    const program = (fork: boolean) => {
+      return wasm(`(module ${fork ? PRELUDE : NO_FORK}
+        (import "env" "dl_param_counts" (func $counts (param i32 i32 i32) (result i32)))
+        (import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))
+        (import "env" "dlsym" (func $dlsym (param i32 i32) (result i32)))
+        (table (export "__indirect_function_table") 1 funcref)
+        (data (i32.const 200) "/pkg/lib/lib.so") (data (i32.const 220) "work") (data (i32.const 230) "none") (data (i32.const 240) "two") (data (i32.const 250) "three")
+        (func (export "aligned_alloc") (param i32 i32) (result i32) (i32.const 70000))
+        (func (export "_start") (local $h i32) (local $i i32) (local $pid i32)
+          (local.set $h (call $dlopen (i32.const 200) (i32.const 2)))
+          (drop (call $dlsym (local.get $h) (i32.const 220))) (drop (call $dlsym (local.get $h) (i32.const 230)))
+          (drop (call $dlsym (local.get $h) (i32.const 240))) (drop (call $dlsym (local.get $h) (i32.const 250)))
+          ${fork ? '(local.set $pid (call $dofork)) (if (local.get $pid) (then (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))))' : ''}
+          ${ask}))`)
+    }
+    const none = 'I5' // 255, as `num` writes it
+    const said = `06 ${none} ${none} 01 00 02 03 09 09 00 00 `
+    expect(await start(program(false), lib)).toMatchObject({ exitCode: 0, stdout: said })
+    expect(await start(program(true), lib)).toMatchObject({ exitCode: 0, stdout: said + said })
+  })
+
   it('goes on with its libraries after its instance was given up', async () => {
     // Forty copies, all at a pipe that is closed once the last is there
     const program = opens(`
