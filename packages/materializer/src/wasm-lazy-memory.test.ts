@@ -590,4 +590,124 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     expect(viaWrapper.output).toEqual(cold2.output)
     clearWarmContinuationInstances()
   })
+
+  it('hydrates host-only pages in the background via fetchNodes and switches to unguarded execution (Part D)', async () => {
+    clearWarmContinuationInstances()
+    const compiled = await compileWasmContinuation(wasm(WAT), { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls: 'io', residency: true })
+    const descriptorBase = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000 }
+    const beforeHydrated = perfCounters()['wasm-continuation.background-hydrated'] ?? 0
+
+    // Host CAS produces checkpoint 1; cold reader gets only program + checkpoint metadata + stack + memory root (no memory pages).
+    const privHostCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const privProg = await putWasmContinuationProgram(privHostCas, compiled, 'private')
+    const privDesc = { ...descriptorBase, program: privProg }
+    const p1 = (await executeWasiProcV3({ cas: privHostCas, descriptor: privDesc, partition: 'private', context: {}, inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000 } } })).output as Record<string, JsonValue>
+    expect(p1).toMatchObject({ status: 'suspended' })
+
+    const pColdCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const copyPriv = async (hash: string) => {
+      const node = await privHostCas.get(hash, 'any')
+      if (node === null || await pColdCas.get(hash, 'private') !== null) return
+      for (const link of node.links) await copyPriv(link)
+      await pColdCas.put(node.bytes, node.links, 'private')
+    }
+    await copyPriv(privProg.slice('cas:sha256-'.length))
+    const p1Hash = (p1.checkpointRoot as string).slice('cas:sha256-'.length)
+    const p1Node = (await privHostCas.get(p1Hash, 'any'))!
+    const p1Payload = JSON.parse(new TextDecoder().decode(p1Node.bytes)) as { memoryRoot: string; stackRoot: string }
+    const p1MemRoot = p1Payload.memoryRoot.slice('cas:sha256-'.length)
+    const p1StackRoot = p1Payload.stackRoot.slice('cas:sha256-'.length)
+    await copyPriv(p1StackRoot)
+    const p1MemNode = (await privHostCas.get(p1MemRoot, 'any'))!
+    await pColdCas.put(p1MemNode.bytes, p1MemNode.links, 'private')
+    await pColdCas.put(p1Node.bytes, p1Node.links, 'private')
+
+    let remoteBatches = 0
+    let remoteNodes = 0
+    const fetchPrivNodes = async (hashes: readonly string[]) => {
+      remoteBatches++
+      for (const h of hashes) {
+        const node = await privHostCas.get(h, 'any')
+        if (node !== null) {
+          remoteNodes++
+          await pColdCas.put(node.bytes, node.links, 'private')
+        }
+      }
+    }
+
+    clearWarmContinuationInstances()
+    const p1Ckpt = p1.checkpointRoot as string
+    const coldStep2 = (await executeWasiProcV3({
+      cas: pColdCas, descriptor: privDesc, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, save: true, checkpointRoot: p1Ckpt, deliveries: [{ kind: 'stdin', data: 'xy' }] } },
+      fetchNodes: fetchPrivNodes,
+    })).output as Record<string, JsonValue>
+    expect(coldStep2).toMatchObject({ status: 'suspended' })
+    const nodesAfterStep2 = remoteNodes
+
+    // Wait for background hydration to fetch the remaining host-only pages and finish
+    const deadline = Date.now() + 5_000
+    while ((perfCounters()['wasm-continuation.background-hydrated'] ?? 0) === beforeHydrated && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    expect((perfCounters()['wasm-continuation.background-hydrated'] ?? 0) - beforeHydrated).toBe(1)
+    expect(remoteNodes).toBeGreaterThan(nodesAfterStep2)
+    expect(remoteBatches).toBeGreaterThan(1)
+
+    // Step 3 now runs on the hydrated warm instance and matches the host's output bit-for-bit
+    const coldStep3 = (await executeWasiProcV3({
+      cas: pColdCas, descriptor: privDesc, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, checkpointRoot: coldStep2.checkpointRoot as string, deliveries: [{ kind: 'stdin', data: 'z' }] } },
+      fetchNodes: fetchPrivNodes,
+    })).output as Record<string, JsonValue>
+    const hostStep2 = (await executeWasiProcV3({
+      cas: privHostCas, descriptor: privDesc, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, save: true, checkpointRoot: p1Ckpt, deliveries: [{ kind: 'stdin', data: 'xy' }] } },
+    })).output as Record<string, JsonValue>
+    const hostStep3 = (await executeWasiProcV3({
+      cas: privHostCas, descriptor: privDesc, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, checkpointRoot: hostStep2.checkpointRoot as string, deliveries: [{ kind: 'stdin', data: 'z' }] } },
+    })).output as Record<string, JsonValue>
+    expect(coldStep3).toEqual(hostStep3)
+    expect(coldStep3).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
+
+    // Offline host resilience: if background fetchNodes fails after parking, hydration stops cleanly without crashing
+    clearWarmContinuationInstances()
+    const offlineCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const copyOffline = async (hash: string) => {
+      const node = await privHostCas.get(hash, 'any')
+      if (node === null || await offlineCas.get(hash, 'private') !== null) return
+      for (const link of node.links) await copyOffline(link)
+      await offlineCas.put(node.bytes, node.links, 'private')
+    }
+    await copyOffline(privProg.slice('cas:sha256-'.length))
+    await copyOffline(p1StackRoot)
+    await offlineCas.put(p1MemNode.bytes, p1MemNode.links, 'private')
+    await offlineCas.put(p1Node.bytes, p1Node.links, 'private')
+    let allowFetch = true
+    const flakyFetch = async (hashes: readonly string[]) => {
+      if (!allowFetch) throw new Error('HOST_OFFLINE')
+      for (const h of hashes) {
+        const node = await privHostCas.get(h, 'any')
+        if (node !== null) await offlineCas.put(node.bytes, node.links, 'private')
+      }
+    }
+    const hydratedBeforeOffline = perfCounters()['wasm-continuation.background-hydrated'] ?? 0
+    const offStep2 = (await executeWasiProcV3({
+      cas: offlineCas, descriptor: privDesc, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, save: true, checkpointRoot: p1Ckpt, deliveries: [{ kind: 'stdin', data: 'xy' }] } },
+      fetchNodes: flakyFetch,
+    })).output as Record<string, JsonValue>
+    allowFetch = false
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect((perfCounters()['wasm-continuation.background-hydrated'] ?? 0) - hydratedBeforeOffline).toBe(0)
+    allowFetch = true
+    const offStep3 = (await executeWasiProcV3({
+      cas: offlineCas, descriptor: privDesc, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, checkpointRoot: offStep2.checkpointRoot as string, deliveries: [{ kind: 'stdin', data: 'z' }] } },
+      fetchNodes: flakyFetch,
+    })).output as Record<string, JsonValue>
+    expect(offStep3).toEqual(hostStep3)
+    clearWarmContinuationInstances()
+  })
 })
