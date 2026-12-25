@@ -7,7 +7,8 @@
     "./reducer": "./src/reducer.ts",
     "./tla": "./src/tla.ts",
     "./dst": "./src/dst.ts",
-    "./lean": "./src/lean.ts"
+    "./lean": "./src/lean.ts",
+    "./lean-program": "./src/lean-program.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
