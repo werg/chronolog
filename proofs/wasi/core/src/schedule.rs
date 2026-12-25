@@ -43,6 +43,8 @@ struct Scheduled {
     parent: u32,
     state: State,
     memory: u64,
+    /// Of one that ended: which of the job's ends it was.
+    ended_at: u64,
     /// How many descriptors it has for each pipe end.
     ends: BTreeMap<PipeEnd, u32>,
 }
@@ -87,7 +89,12 @@ pub struct ProcessSchedule {
     limit_processes: usize,
     /// Whether another process was ready at some time since the running one's turn began.
     crowded: bool,
+    /// How many processes have ended.
+    ends: u64,
 }
+
+/// The child of a wait for any one.
+pub const ANY_CHILD: u32 = u32::MAX;
 
 impl Default for ProcessSchedule {
     fn default() -> Self {
@@ -97,7 +104,7 @@ impl Default for ProcessSchedule {
 
 impl ProcessSchedule {
     pub fn new(limit_memory: u64, limit_processes: usize) -> Self {
-        let first = Scheduled { parent: 0, state: State::Ready, memory: 0, ends: BTreeMap::new() };
+        let first = Scheduled { parent: 0, state: State::Ready, memory: 0, ended_at: 0, ends: BTreeMap::new() };
         Self {
             next_pid: 2,
             next_pipe: 1,
@@ -110,6 +117,7 @@ impl ProcessSchedule {
             limit_memory,
             limit_processes,
             crowded: false,
+            ends: 0,
         }
     }
 
@@ -166,7 +174,7 @@ impl ProcessSchedule {
         };
         let pid = self.next_pid;
         self.next_pid += 1;
-        self.procs.insert(pid, Scheduled { parent, state: State::Running, memory, ends: BTreeMap::new() });
+        self.procs.insert(pid, Scheduled { parent, state: State::Running, memory, ended_at: 0, ends: BTreeMap::new() });
         self.live += 1;
         self.memory += memory;
         for (at, count) in held {
@@ -202,6 +210,8 @@ impl ProcessSchedule {
         self.ready.retain(|&other| other != pid);
         let p = self.procs.get_mut(&pid).expect("process");
         p.state = State::Ended(end);
+        self.ends += 1;
+        p.ended_at = self.ends;
         self.memory -= p.memory;
         self.live -= 1;
         let (parent, ends) = (p.parent, core::mem::take(&mut p.ends));
@@ -223,7 +233,7 @@ impl ProcessSchedule {
                     self.procs.remove(&pid);
                 }
             }
-            Some(State::Waiting(Wait::Child(child))) if child == pid => self.wake(parent),
+            Some(State::Waiting(Wait::Child(child))) if child == pid || child == ANY_CHILD => self.wake(parent),
             Some(_) => {}
         }
     }
@@ -231,6 +241,12 @@ impl ProcessSchedule {
     /// How child `child` ended, which can be asked once: `None` for no child of `pid`'s, `Some(None)` while it
     /// lives; `wait`: then the process waits for it.
     pub fn reap(&mut self, pid: u32, child: u32, wait: bool) -> Option<Option<ProcessEnd>> {
+        if child == ANY_CHILD {
+            if wait {
+                self.block(pid, Wait::Child(ANY_CHILD));
+            }
+            return Some(None);
+        }
         let c = self.procs.get(&child).filter(|c| c.parent == pid)?;
         if let State::Ended(end) = c.state {
             self.procs.remove(&child);
@@ -240,6 +256,17 @@ impl ProcessSchedule {
             self.block(pid, Wait::Child(child));
         }
         Some(None)
+    }
+
+    /// What `reap` of any child of `pid` is about: of those that have ended the one that did first, `ANY_CHILD`
+    /// while it has children and all live (which `reap` waits for), and `None` without any.
+    pub fn first_ended(&self, pid: u32) -> Option<u32> {
+        let children = || self.procs.iter().filter(|(_, c)| c.parent == pid);
+        children()
+            .filter(|(_, c)| matches!(c.state, State::Ended(_)))
+            .min_by_key(|(_, c)| c.ended_at)
+            .map(|(&child, _)| child)
+            .or_else(|| children().next().map(|_| ANY_CHILD))
     }
 
     /// A new pipe, both ends of which `pid` holds.

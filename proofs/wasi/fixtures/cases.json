@@ -7828,5 +7828,55 @@
    "users": []
   },
   "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a4984c4427afa2e94d37c6cbfdeb8b8f825bab8550cc21d5530789ecd4159069\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"3656faf9acdc97f95af87c42bdb593c8db18f9b610a09b98fd430b26fa2b9add\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"5cbd6915a9f6dca12ad3e1c04968566c5105df91d48cf14410436e4557a4abf0\",\"outcome\":\"exit\",\"exitCode\":7,\"fuel\":{\"limit\":40000000,\"used\":5564}}"
+ },
+ {
+  "name": "wait-any",
+  "scenario": {
+   "module": "wat/wait-any.wasm",
+   "args": [
+    "paths"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/wait-any.wasm",
+   "args": [
+    "paths"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-5f693ae61e22541147e14cb22e478492db7054617b785154db2e51ebc38eb4a5",
+     "bin": "paths",
+     "module": "wat/wait-any.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-5f693ae61e22541147e14cb22e478492db7054617b785154db2e51ebc38eb4a5\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"2a27003cce42e96ea81ce9d1380d7a758050bb4ce18226a9e80db141b159dfa1\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"33eb3394226e3a5ecf09954b96e3c782b31ca2f2fc3a1ca44c95f5fdd82d4cee\",\"outcome\":\"exit\",\"exitCode\":7,\"fuel\":{\"limit\":40000000,\"used\":6526}}"
  }
 ]

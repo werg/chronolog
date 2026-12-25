@@ -297,6 +297,42 @@ describe('signals between the processes of a job', () => {
     for (const memory of ['cold', 'eager'] as const) expect(await runAll(program, 300, memory)).toEqual(warm)
   })
 
+  it('waits for any child, and ends a wait for a signal that is taken, also one whose pipe has closed since', async () => {
+    const program = await job(`(module ${PRELUDE} ${SIGNALS}
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+      (func $any
+        (i64.store (i32.const 48) (i64.const 0))
+        (call $num (call $waitpid (i32.const -1) (i32.const 48) (i32.const 0)))
+        (call $num (i32.shr_u (i32.load (i32.const 48)) (i32.const 8)))
+        (call $num (i32.load (i32.const 52))))
+      (func (export "_start") (local $pid i32)
+        (if (i32.eqz (call $dofork)) (then (drop (call $yield)) (drop (call $yield)) (drop (call $yield)) (call $exit (i32.const 1))))
+        (if (i32.eqz (call $dofork)) (then (call $exit (i32.const 2))))
+        (call $any) (call $any) (call $any)
+        ;; A child that takes SIGTERM waits in a read; its parent signals it and closes the other end
+        (drop (call $pipe (i32.const 16)))
+        (drop (call $pipe (i32.const 24)))
+        (local.set $pid (call $dofork))
+        (if (i32.eqz (local.get $pid)) (then
+          (drop (call $catch (i32.const 16384) (i32.const 0)))
+          (drop (call $close (i32.load (i32.const 28))))
+          (call $ready)
+          (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
+          (call $num (call $read (i32.load (i32.const 24)) (i32.const 0) (i32.const 1) (i32.const 8)))
+          (drop (call $next (i32.const 44)))
+          (call $num (i32.load (i32.const 44)))
+          (call $exit (i32.const 5))))
+        (call $await)
+        (call $num (call $kill (local.get $pid) (i32.const 15)))
+        (drop (call $close (i32.load (i32.const 28))))
+        (call $reap (local.get $pid))))`)
+    const whole = (await runAll(program, 100_000_000)).at(-1)!
+    expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: '00 02 03 00 01 02 12 00 00 00 06 15 00 05 ' })
+    const warm = await runAll(program, 300)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', stdout: whole.stdout })
+    for (const memory of ['cold', 'eager'] as const) expect(await runAll(program, 300, memory)).toEqual(warm)
+  })
+
   it('ends the job\'s first process by a child\'s signal or its own', async () => {
     const byChild = await job(`(module ${PRELUDE} ${SIGNALS}
       (func (export "_start")

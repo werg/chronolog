@@ -81,7 +81,7 @@ End(s, p) ==
                               !.status = [q \in P |-> IF closed.parent[q] = p /\ @[q] = "ended" THEN "gone" ELSE @[q]]]
       by == alone.parent[p]
   IN IF by = 0 THEN [alone EXCEPT !.status[p] = IF p = 1 THEN "ended" ELSE "gone"]
-     ELSE IF alone.status[by] = "child" /\ child[by] = p THEN Wake(alone, {by}) ELSE alone
+     ELSE IF alone.status[by] = "child" /\ child[by] \in {0, p} THEN Wake(alone, {by}) ELSE alone
 
 RECURSIVE EndAll(_, _, _)
 EndAll(s, S, k) == IF k = 0 THEN s ELSE EndAll(IF k \in S THEN End(s, k) ELSE s, S, k - 1)
@@ -154,6 +154,16 @@ Waitpid(c) ==
      ELSE status' = [status EXCEPT ![running] = "child"] /\ child' = [child EXCEPT ![running] = c] /\ running' = 0
   /\ UNCHANGED <<nextPid, cut, ready, parent, room, above, left, fuel, buf, sent, got, readers, writers>>
 
+\* `waitpid(-1)`: one of the children that ended, in the code the first of them to; else it waits for any (`child` 0)
+WaitAny ==
+  /\ running # 0
+  /\ LET kids == {c \in P : c # running /\ parent[c] = running /\ status[c] # "gone"}
+         over == {c \in kids : status[c] = "ended"}
+     IN /\ kids # {}
+        /\ IF over # {} THEN (\E c \in over : status' = [status EXCEPT ![c] = "gone"]) /\ UNCHANGED <<running, child>>
+           ELSE status' = [status EXCEPT ![running] = "child"] /\ child' = [child EXCEPT ![running] = 0] /\ running' = 0
+  /\ UNCHANGED <<nextPid, cut, ready, parent, room, above, left, fuel, buf, sent, got, readers, writers>>
+
 Exit == running # 0 /\ Be(End(Now, running)) /\ UNCHANGED <<nextPid, cut, child, room, above, left, fuel, buf, sent, got>>
 
 \* The process that runs grew: the youngest but the first ends, which may be itself
@@ -213,7 +223,7 @@ Over == (Done \/ Deadlock \/ fuel = 0) /\ UNCHANGED vars
 Next ==
   \/ Pick \/ Work(TRUE) \/ Work(FALSE)
   \/ \E ends \in SUBSET {"read", "write"}, own, later \in BOOLEAN : Start(ends, own, later)
-  \/ CloseRead \/ CloseWrite \/ (\E n \in 1..TotalBytes : Write(n) \/ Read(n)) \/ (\E c \in P : Waitpid(c)) \/ Exit \/ Kill \/ Interrupt \/ OutOfMemory
+  \/ CloseRead \/ CloseWrite \/ (\E n \in 1..TotalBytes : Write(n) \/ Read(n)) \/ (\E c \in P : Waitpid(c)) \/ WaitAny \/ Exit \/ Kill \/ Interrupt \/ OutOfMemory
   \/ (Steps /\ ((\E poll \in BOOLEAN : WaitOutside(poll)) \/ Event \/ Cut))
   \/ (~Steps /\ ((\E doze \in BOOLEAN : Sleep(doze)) \/ Elapse))
   \/ Over
@@ -235,7 +245,8 @@ NoLostWakeup ==
   \A p \in P :
     /\ status[p] \in {"read", "poll", "doze"} => (p \in readers /\ buf = 0 /\ writers # {})
     /\ status[p] = "write" => (p \in writers /\ Cap - buf < room[p] /\ readers # {})
-    /\ status[p] = "child" => (parent[child[p]] = p /\ Live(child[p]))
+    /\ status[p] = "child" /\ child[p] # 0 => (parent[child[p]] = p /\ Live(child[p]))
+    /\ status[p] = "child" /\ child[p] = 0 => \E c \in P : parent[c] = p /\ Live(c) /\ \A d \in P : parent[d] = p => status[d] # "ended"
 
 \* A process that ended holds nothing, and is remembered only for a parent that may still ask
 EndedHoldsNothing ==

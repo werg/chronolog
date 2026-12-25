@@ -177,3 +177,17 @@ it('ends a waitpid and a sleep so, and no call of a process that takes no signal
     ${kill(PID, 15)} (call $wait ${PID})`)
   expect(out.stdout).toBe('00 06 15 00 05 ')
 })
+
+it('waits for any child, the one that ended first before the others', async () => {
+  // errno, exit code, PID. The second child sleeps less than the first; the parent sleeps longer than both
+  const any = (options: number) => `(i64.store (i32.const 48) (i64.const 0))
+    (call $num (call $waitpid (i32.const -1) (i32.const 48) (i32.const ${options})))
+    (call $num (i32.shr_u (i32.load (i32.const 48)) (i32.const 8))) (call $num (i32.load (i32.const 52)))`
+  const children = [20, 10].map((ms, i) => child(`(call $sleep (i32.const ${ms})) (call $exit (i32.const ${i + 1}))`)).join(' ')
+  for (const first of ['', '(call $sleep (i32.const 40))']) {
+    expect((await run(`${children} ${first} ${any(0)} ${any(0)} ${any(0)}`)).stdout).toBe('00 02 03 00 01 02 12 00 00 ')
+  }
+  // While all live: AGAIN, and there is no child to speak of without one
+  expect((await run(`${children} ${any(1)}`)).stdout).toBe('06 00 00 ')
+  expect((await run(any(1))).stdout).toBe('12 00 00 ')
+})

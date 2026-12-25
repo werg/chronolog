@@ -48,6 +48,8 @@ interface Scheduled {
   wait: Wait | null
   end: ProcessEnd | null
   memory: number
+  /** Of one that ended: which of the job's ends it was. */
+  endedAt?: number
   /** Its session and process group, each named by the process that began it. A child is in its parent's. */
   session: number
   group: number
@@ -88,6 +90,8 @@ export interface ProcessScheduleState {
     readonly wait: Wait | null
     readonly end: ProcessEnd | null
     readonly memory: number
+    /** Of one that ended: which of the job's ends it was, for a parent that waits for any child. */
+    readonly endedAt?: number
     /** A signal it takes itself ended its wait, and it has not heard of it yet. */
     readonly interrupted?: true
     /** Its process group and session, where they are not the first process's. */
@@ -112,6 +116,8 @@ export class ProcessSchedule {
   readonly #ready: number[] = [1]
   readonly #procs = new Map<number, Scheduled>([[1, { pid: 1, parent: 0, state: 'ready', wait: null, end: null, memory: 0, session: 1, group: 1, ends: new Map() }]])
   readonly #pipes = new Map<number, Pipe>()
+  /** How many processes have ended. */
+  #ends = 0
   /** Whose wait a signal ended: the call that waited answers `AGAIN`, whatever there is to deliver by then. */
   readonly #interrupted = new Set<number>()
   /**
@@ -132,10 +138,15 @@ export class ProcessSchedule {
       need(pipe > 0 && pipe < state.nextPipe && !s.#pipes.has(pipe))
       s.#pipes.set(pipe, { chunks: bytes.byteLength === 0 ? [] : [bytes], length: bytes.byteLength, read: new Set(), write: new Set() })
     }
-    for (const { pid, parent, wait, end, memory, interrupted, group = 1, session = 1, ends } of state.processes) {
+    for (const { pid, parent, wait, end, memory, endedAt, interrupted, group = 1, session = 1, ends } of state.processes) {
       if (interrupted === true) { need(wait === null && end === null); s.#interrupted.add(pid) }
       need(pid > 0 && pid < state.nextPid && !s.#procs.has(pid) && memory >= 0 && [wait !== null, end !== null, ready.has(pid)].filter(Boolean).length === 1)
       s.#procs.set(pid, { pid, parent, state: end !== null ? 'ended' : wait !== null ? 'waiting' : 'ready', wait, end, memory: end !== null ? 0 : memory, session, group, ends: new Map() })
+      if (endedAt !== undefined) {
+        need(end !== null && endedAt > 0)
+        s.#procs.get(pid)!.endedAt = endedAt
+        s.#ends = Math.max(s.#ends, endedAt)
+      }
       if (end !== null) { need(ends.length === 0); continue }
       s.#live++
       s.#memory += memory
@@ -158,8 +169,8 @@ export class ProcessSchedule {
     return {
       nextPid: this.#nextPid, nextPipe: this.#nextPipe, ready: [...this.#ready],
       ...(this.#terminal === 1 ? {} : { terminal: this.#terminal }), ...(this.#cut === null ? {} : { cut: this.#cut }),
-      processes: [...this.#procs.values()].sort((a, b) => a.pid - b.pid).map(({ pid, parent, wait, end, memory, group, session, ends }) => ({
-        pid, parent, wait, end, memory: end !== null ? 0 : memory, ...(this.#interrupted.has(pid) ? { interrupted: true as const } : {}), ...(group === 1 ? {} : { group }), ...(session === 1 ? {} : { session }),
+      processes: [...this.#procs.values()].sort((a, b) => a.pid - b.pid).map(({ pid, parent, wait, end, memory, endedAt, group, session, ends }) => ({
+        pid, parent, wait, end, memory: end !== null ? 0 : memory, ...(endedAt === undefined ? {} : { endedAt }), ...(this.#interrupted.has(pid) ? { interrupted: true as const } : {}), ...(group === 1 ? {} : { group }), ...(session === 1 ? {} : { session }),
         ends: [...ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1)).map(({ at, count }) => ({ at, count })),
       })),
       pipes: [...this.#pipes].sort(([a], [b]) => a - b).map(([pipe, { chunks, length }]) => {
@@ -322,6 +333,7 @@ export class ProcessSchedule {
     p.state = 'ended'
     p.wait = null
     p.end = end
+    p.endedAt = ++this.#ends
     this.#memory -= p.memory
     this.#live--
     for (const { at } of [...p.ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1))) this.#drop(pid, at)
@@ -334,7 +346,7 @@ export class ProcessSchedule {
     }
     const parent = this.#procs.get(p.parent)
     if (parent === undefined) { if (pid !== 1) this.#procs.delete(pid) }
-    else if (parent.wait?.kind === 'child' && parent.wait.pid === pid) this.#wake([parent])
+    else if (parent.wait?.kind === 'child' && (parent.wait.pid === pid || parent.wait.pid === -1)) this.#wake([parent])
   }
 
   /** `child` never ran, since its program is none: nobody hears of it. */
@@ -388,6 +400,10 @@ export class ProcessSchedule {
   /** How child `child` ended, which can be asked once. `null` while it lives; `wait`: then the process waits for it. */
   reap(pid: number, child: number, wait: boolean): ProcessEnd | 'ECHILD' | null {
     const p = this.#one(pid), c = this.#procs.get(child)
+    if (child === -1) {
+      if (wait) this.#block(p, { kind: 'child', pid: -1 })
+      return null
+    }
     if (c === undefined || c.parent !== pid) return 'ECHILD'
     if (c.end === null) {
       if (wait) this.#block(p, { kind: 'child', pid: child })
@@ -395,6 +411,20 @@ export class ProcessSchedule {
     }
     this.#procs.delete(child)
     return c.end
+  }
+
+  /**
+   * What `reap` of any child of `pid` is about: of those that have ended the one that did first, -1 while it has children and
+   * all live (which `reap` waits for), and `null` without any.
+   */
+  firstEnded(pid: number): number | null {
+    let first: Scheduled | undefined, any = false
+    for (const c of this.#procs.values()) {
+      if (c.parent !== pid) continue
+      any = true
+      if (c.endedAt !== undefined && (first === undefined || c.endedAt < first.endedAt!)) first = c
+    }
+    return first?.pid ?? (any ? -1 : null)
   }
 
   /** A new pipe, both ends of which `pid` holds. */

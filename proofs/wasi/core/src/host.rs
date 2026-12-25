@@ -1706,17 +1706,25 @@ impl Process {
                 if s(2) & !1 != 0 {
                     return Ok(ERRNO_INVAL);
                 }
-                if !valid(inst.memory(), s(1), 4) {
+                // Any child (-1) answers with its status and then its PID
+                let (me, any) = (self.table.pid as u32, s(0) == -1);
+                if !valid(inst.memory(), s(1), if any { 8 } else { 4 }) {
                     return Ok(ERRNO_FAULT);
                 }
                 let wait = s(2) & 1 == 0;
-                match sh.schedule.reap(self.table.pid as u32, s(0) as u32, wait) {
+                let Some(child) = (if any { sh.schedule.first_ended(me) } else { Some(s(0) as u32) }) else {
+                    return Ok(ERRNO_CHILD);
+                };
+                match sh.schedule.reap(me, child, wait) {
                     None => Ok(ERRNO_CHILD),
                     Some(None) if wait => turn(Turn::Again),
                     Some(None) => Ok(ERRNO_AGAIN),
                     Some(Some(end)) => {
                         let status = end.signal.map_or((end.exit_code & 255) << 8, |signal| signal & 0x7f);
                         set_u32(inst.memory(), u64::from(u(1)), status as u32)?;
+                        if any {
+                            set_u32(inst.memory(), u64::from(u(1)) + 4, child)?;
+                        }
                         Ok(ERRNO_SUCCESS)
                     }
                 }

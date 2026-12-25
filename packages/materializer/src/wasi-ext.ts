@@ -857,12 +857,18 @@ export class WasiExt<F extends FileDescription> {
     waitpid: (pid: number, out: number, options: number) => {
       this.host.charge()
       if (options & ~1) return INVAL
-      if (!this.valid(out, 4)) return FAULT
-      if (!(options & 1) && this.host.scheduler.schedule.interrupted(this.table.pid)) return AGAIN
-      const { scheduler } = this.host, wait = !(options & 1) && !this.signalled(), ended = scheduler.schedule.reap(this.table.pid, pid, wait)
+      // Any child (-1) answers with its status and then its PID
+      const any = pid === -1
+      if (!this.valid(out, any ? 8 : 4)) return FAULT
+      const { scheduler } = this.host, { schedule } = scheduler, me = this.table.pid
+      if (!(options & 1) && schedule.interrupted(me)) return AGAIN
+      const wait = !(options & 1) && !this.signalled(), child = any ? schedule.firstEnded(me) : pid
+      if (child === null) return CHILD
+      const ended = schedule.reap(me, child, wait)
       if (ended === 'ECHILD') return CHILD
       if (ended === null) return wait ? scheduler.stop('again') : AGAIN
       this.put(out, ended.signal !== null ? ended.signal & 0x7f : (ended.exitCode & 255) << 8)
+      if (any) this.put((out >>> 0) + 4, child)
       return 0
     },
     mmap: (_addr: number, len: number, prot: number, flags: number, fd: number, offset: bigint, out: number) =>
