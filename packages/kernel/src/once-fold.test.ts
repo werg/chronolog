@@ -73,8 +73,9 @@ describe('a request with an end', () => {
 
 it('a row that is taken counts for one entry, and two in one entry can\'t take the same', async () => {
   const shows = (...paths: string[]): ShownRows => ({ of: 'shop', root: new Uint8Array(32), word: null, rows: paths.map(p => ({ path: [p], taker: ['topic', 'a'] })), proof: new Uint8Array() })
-  expect(await said(engine(), [entry(1, { shown: [shows('1')] }), entry(2, { shown: [shows('2', '1')] }), entry(3, { shown: [shows('2')] }), entry(4, { shown: [shows('3', '3')] })]))
-    .toEqual(['accepted', 'shown:taken', 'accepted', 'shown:taken'])
+  expect(await said(engine(), [entry(1, { shown: [shows('1')] }), entry(2, { shown: [shows('2', '1')] }), entry(3, { shown: [shows('2')] }), entry(4, { shown: [shows('3'), shows('3')] }), entry(5, { shown: [shows('3', '3')] })]))
+    // In one part a row stands once: two of them are of no form at all
+    .toEqual(['accepted', 'shown:taken', 'accepted', 'shown:taken', 'ENTRY_VALUE_WRONG:shown/0'])
 })
 
 it('comes to the same whether entries fold side by side or one by one, and where marks are still in storage', async () => {
