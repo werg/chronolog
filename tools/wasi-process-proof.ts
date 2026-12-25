@@ -52,12 +52,14 @@ if (process.argv[2] === 'fixtures') {
   const run = await runWasiProcessForProof({
     cas, partition: 'public', context: {}, inputs, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref, ...limits },
   })
-  await writeFile(out, JSON.stringify(run.input))
+  // The prover takes modules as they run. What was lowered to one is for the certificate to say.
+  const lowerings = run.invocation.executables.map(e => (e.lowering === undefined ? {} : { lowering: e.lowering }))
+  await writeFile(out, JSON.stringify({ ...run.input, executables: run.input.executables.map((e, i) => ({ ...e, ...lowerings[i] })) }))
   console.log(JSON.stringify(run.output))
 } else if (process.argv[2] === 'certify' && process.argv[5] !== undefined) {
   const [inputPath, dir, out] = process.argv.slice(3) as [string, string, string]
   const input = JSON.parse(await readFile(inputPath, 'utf8')) as {
-    executables: { package: string; bin: string; module: string; env: Record<string, string>; limits?: ChronologProgramLimits }[]
+    executables: { package: string; bin: string; module: string; env: Record<string, string>; limits?: ChronologProgramLimits; lowering?: string }[]
   }
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const ref = async (m: string) => {
@@ -65,7 +67,7 @@ if (process.argv[2] === 'fixtures') {
     return casRef((await putBlobDag(cas, new Uint8Array(bytes), 'public')).hash)
   }
   const executables = await Promise.all(input.executables.map(async e => ({
-    package: e.package, bin: e.bin, module: await ref(e.module), env: e.env, ...(e.limits === undefined ? {} : { limits: e.limits }),
+    package: e.package, bin: e.bin, module: await ref(e.module), ...(e.lowering === undefined ? {} : { lowering: e.lowering }), env: e.env, ...(e.limits === undefined ? {} : { limits: e.limits }),
   })))
   const proof = JSON.parse(await readFile(resolve(dir, 'proof.json'), 'utf8')) as { engine: 'reference' | 'jet'; image: string; jet?: WasiProcessJetBuild }
   const certificate = await putWasiProcessProof(cas, {

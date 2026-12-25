@@ -6,8 +6,9 @@
  */
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { computePoolCap } from '@chronolog/kernel'
-import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
+import { createWorkerReducerHost, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { createWasiRunLane, type WasiRunLane } from '../../materializer/src/wasi-run-lane.js'
+import { browserReducerEndpoint } from './reducer-endpoints.js'
 
 /** Browser tabs share renderer RAM; cap default parallel reducer workers to avoid multi-GiB fanout on high-core hosts. */
 const BROWSER_DEFAULT_MAX_WORKERS = 4
@@ -34,19 +35,6 @@ export interface BrowserReducerHostOptions {
   readonly nestedWorkers?: number
   /** See `WorkerReducerHostOptions.agingMs`. */
   readonly agingMs?: number
-}
-
-/** Wrap a browser `Worker` as a reducer endpoint. */
-export function browserReducerEndpoint(worker: Worker): ReducerWorkerEndpoint {
-  return {
-    postMessage: (message, transfer) => { worker.postMessage(message, transfer === undefined ? [] : [...transfer]) },
-    onMessage: listener => { worker.addEventListener('message', event => { listener(event.data) }) },
-    onError: listener => {
-      worker.addEventListener('error', event => { listener(new Error(event.message || 'REDUCER_WORKER_ERROR')) })
-      worker.addEventListener('messageerror', () => { listener(new Error('REDUCER_WORKER_MESSAGE_ERROR')) })
-    },
-    terminate: () => { worker.terminate() },
-  }
 }
 
 const BROWSER_REDUCER_HOST_OPTIONS = optionKeys<BrowserReducerHostOptions>()(['url', 'sqliteWasmModule', 'deferStart', 'maxWorkers', 'nestedWorkers', 'agingMs'])

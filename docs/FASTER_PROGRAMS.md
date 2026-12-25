@@ -1,7 +1,7 @@
 # Faster programs: what to change in how Chronolog runs Wasm
 
 Status, 2026-12-25: A, B, C and D are in place, and so are the limits but one. **E is in place for one-shot runs** and their
-proofs. Nothing runs ahead yet. Two smaller changes came before these: programs stay ready for longer
+proofs, and for long-running jobs. In a one-shot run processes compute at the same time, in workers. Two smaller changes came before these: programs stay ready for longer
 ([WASI_PROCESSES.md](WASI_PROCESSES.md), "A program between its steps"), and a small step is noted instead of saved
 ([WASI_PROCESSES.md](WASI_PROCESSES.md), "What a step saves").
 
@@ -140,28 +140,39 @@ what the job has left when the turn begins.
 
 ### At the same time, with the same result
 
-On top of that a device may guess. While a child runs, its parent and siblings may go on in other workers, **as if** the
-child had already ended without touching what they see. Each process that runs ahead records what it read (paths in `/tmp` and on the drive, listings,
-pipe states, ends of children) and keeps what it writes to itself. When its turn in the schedule comes:
+Between two host calls a process works on its own memory and nothing else. No other process can see how far it is, and nothing another
+does can change what it computes. So it may compute in a worker while others run, and nothing has to be guessed: **the order belongs
+to the host calls, and the scheduler still answers all of them, one at a time, in the order of the schedule.**
 
-- nothing it read has changed: its writes are applied, and its fuel is charged, as if it had run now;
-- something has: it is thrown away and run in its place.
+A process that is **away** has its instance (memory, globals, frames) in a worker. Its descriptors, and the drive, pipes, `/tmp`, topics and
+fuel of the job, stay with the scheduler:
 
-The outcome is always that of the schedule. Things to get right:
+1. The worker ([process-workers.ts](../packages/materializer/src/process-workers.ts)) computes up to the next host call. It sends the call's name and arguments, the bytes the call reads, and the fuel used since the last.
+2. When it is the process's turn, the scheduler charges that fuel and answers the call, as it does for a process that is here: with the
+   same functions, on a memory that holds the bytes sent. What they write to that memory goes back with the result.
+3. Where the process's turn ends (after 100,000,000 fuel, counted from where its last one ended), the worker notes the fuel and the size of the memory and
+   goes on at once with the next turn. The scheduler takes the note when it gets there.
 
-- **Where to go back to.** Running ahead begins from a copy of the process: memory, globals, frames. A copy of 16 MB takes a few
-  milliseconds, so a parent runs ahead only if its memory is below 64 MB or its last children ran for longer than 50 ms.
-- **When it stops guessing.** At a `waitpid` for a child still running; at a blocking read of a pipe that a process ahead of
-  it may still write; at a write to a topic. It keeps its state and waits for its turn.
-- **Turns.** A process ahead counts its own fuel and marks where its turn would end. It must be cut there, so the turn's
-  length is counted from the fuel at which it was started.
-- **Fuel limits.** The job's budget is checked when the turn is applied. If it would have run out, the process is run in its place.
-- **Budget of the device.** As many workers as `ComputeEnvironment` allows less one, none on a phone, none while the page is
-  hidden. Memory of processes ahead counts as kept programs do and is freed first.
+A call can be answered only in its turn, so a process that is away waits at each. One that computes for several turns between
+two calls is that far ahead, and it does not matter which of them is slow. Nothing is thrown away, no reads are recorded and no memory is copied but once on the way out.
 
-`make -j8` is the case to aim for: compilers read headers, write one object each and end. Their reads never meet, so all guesses hold.
-`configure` is the other: hundreds of small processes one after the other, where the gain is that no process starts over and
-nothing nests, not that they run at once.
+- **Who goes away.** A process that has used up a whole turn while others were ready, as compilers do and `sh` and `make` do not. One that then makes many calls for
+  the fuel it uses comes back: a call costs a message each way.
+- **How a worker waits for an answer.** The engine suspends the program at the call (`WebAssembly.Suspending`, as for lacking content: Chrome 137, Firefox 153,
+  Safari 27, Node 24). Without that all processes stay here. No program needs another build for it.
+- **What goes back and forth.** A call takes the bytes along that it may read or write (`TOUCHED`; of one that is not listed there, the whole memory), and only those that
+  changed come back. The worker gets the compiled program, so nothing is compiled again.
+- **Fuel limits.** The scheduler charges in the order of the schedule, so the limit is reached at the same turn. The process ends there, and how far its worker got does not show.
+- **Traps and ends** are messages like calls, and count when the scheduler gets to them.
+- **`fork`** is a call at which the process comes home: its frames and memory do, and it makes the call again here.
+- **Budget of the device.** As many workers as `ComputeEnvironment` allows less one, at most three in a browser and none on a phone. The worker that has the run starts them, the
+  first when a process could go, and a process only goes to one that is up: no run waits for a worker to start. After 30 seconds with nothing to do a worker ends.
+- **A worker that dies** takes nothing with it: the run is made again without workers.
+- **Long-running jobs.** *Open.* A step ends within a turn, and the checkpoint has each process as it is there. A worker that is ahead is past that. So in a job a worker
+  may start a turn only if it is sure to end within the step: the fuel of all turns before it fits too. *Open:* what a process started in between does to that.
+
+`make -j8` is the case to aim for: each compiler computes for many turns, and all are ready. `configure` is the other: hundreds of small processes one after
+the other, where the gain is that no process starts over and nothing nests.
 
 ### Between a job and the log
 
@@ -200,7 +211,8 @@ A device without room for a job that is within its limit says so as a fault of t
   no random bytes. Its scheduler and model were the start of the ones that are there.
 - A resident runtime on the same scheduler (2026-12-24) lost what the present one can: a program that opens libraries did not start
   (Python), and a job was never kept between two steps, so each step read and wrote all of its memory. The one that is there began with these.
-- Running ahead, tried in the scheduler itself, was a second way through every call. It has to be one device's matter, beside the schedule.
+- Guessing (2026-12-24): processes ran on copies ahead of their turn, with their reads recorded and checked later. It needed a second way through every
+  call, and threw work away when two processes met. The above needs neither.
 
 ### Steps to it
 
@@ -213,15 +225,16 @@ Each lands by itself and leaves the tree working.
    the whole output of what it runs: it runs a job within the call.
 4. Long-running jobs through it: checkpoint of a job, `fork`, one row and one fact a step for the whole of it. *In place.*
 5. The reference guest. *In place.*
-6. Running ahead. *Open.*
+6. Processes in workers. *Done for one-shot runs.* Eight processes that compute take a third of the time on a machine with 16 threads.
+   Open: long-running jobs, whose steps end at exact positions.
 7. The shell: a pipeline and `&` in the OS's shell use `fork` or `posix_spawn` freely, bash from the image without patches. *Open.*
 
 ### Tests
 
 - The schedule: for random trees of small programs with pipes, files, `waitpid(-1)`, `WNOHANG`, `poll` and signals, the same output, fuel
   and checkpoint one-shot, in slices of any size, warm, cold, with content that comes late, and with 1, 2 and 8 workers.
-- Guesses that must fail: a child writes a file its parent has just read, lists or removes; a sibling fills the pipe; the budget
-  runs out in the child.
+- With workers: two processes that both compute and then write one file, a sibling that fills a pipe, a fuel limit that is reached while a worker is
+  ahead, a trap and a `fork` in a worker. Each as without workers, also when a worker is made slow.
 - Interrupted: the device goes away in the middle of a step; the next one goes on from the last checkpoint with the same result.
 - Real programs: bash scripts of the image, `configure && make -j8` of GNU hello and ed with the same bytes twice, the Python tests of
   `subprocess`.

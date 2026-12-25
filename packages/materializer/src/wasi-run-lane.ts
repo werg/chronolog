@@ -15,6 +15,7 @@
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
 import { fromWireError, parseCasStoreKey, toWireError, type ReducerWorkerEndpoint, type WireError } from './reducer-host.js'
+import type { ProcessWorkers } from './process-workers.js'
 import type { ReducerWorkerPort } from './reducer-worker.js'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor, WasiProcV3Reads } from './wasi-proc-v3.js'
 
@@ -91,9 +92,10 @@ class LaneStore implements BytesStore {
  * read cache identity, which a discarded batch renews) and it has deleted nothing (`sweepEpoch`);
  * otherwise, and after a run that failed, the next run starts on a new one. What a run wrote is
  * in the session's store before the next run starts (the session stores it, or ends this worker),
- * so a run reads exactly what it would read on the session's thread.
+ * so a run reads exactly what it would read on the session's thread. `workers`: where processes of
+ * a run may compute while others do (`process-workers.ts`).
  */
-export function serveWasiRunWorker(port: ReducerWorkerPort): void {
+export function serveWasiRunWorker(port: ReducerWorkerPort, workers?: ProcessWorkers): void {
   // Loads while the first run is on its way; one that did not load is asked for again by the next
   import('./wasi-proc-v3.js').catch(() => undefined)
   const pending = new Map<number, (message: ToRunWorker) => void>()
@@ -134,6 +136,7 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
         ...message.job,
         cas,
         ...(queryTopic !== undefined ? { queryTopic } : {}),
+        ...(workers !== undefined ? { workers } : {}),
       })
       await cas.flushBatch(batch)
       await cas.looseSettled

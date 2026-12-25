@@ -8,7 +8,7 @@ import {
   WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   clearPureWasiProcV3Memo, createWasiRunLane, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
-import { nodeReducerEndpoint } from './reducer-host-node.js'
+import { nodeReducerEndpoint } from './reducer-endpoints.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'

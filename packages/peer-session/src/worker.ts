@@ -12,7 +12,8 @@ export {
   type TabWorkerScope,
   type TabWorkerServices,
 } from './worker-tab-owner.js'
-export { createBrowserReducerHost, createBrowserWasiRunLane, browserReducerEndpoint, isReducerWorkerScope, REDUCER_WORKER_NAME_PREFIX, type BrowserReducerHostOptions } from './reducer-host-browser.js'
+export { browserReducerEndpoint } from './reducer-endpoints.js'
+export { createBrowserReducerHost, createBrowserWasiRunLane, isReducerWorkerScope, REDUCER_WORKER_NAME_PREFIX, type BrowserReducerHostOptions } from './reducer-host-browser.js'
 export { defaultReducerHost, setDefaultReducerHost } from './reducer-host-default.js'
 
 export * from './index.js'

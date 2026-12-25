@@ -2,6 +2,7 @@
  * Entry of a reducer worker thread (`@chronolog/peer-session/reducer-worker`): `worker_threads`
  * in Node (`createNodeReducerHostAt`), or a browser dedicated Worker started with this module.
  */
+import { nodeReducerEndpoint } from './reducer-endpoints.js'
 import { serveReducerWorkerPort, serveReducerWorkerScope, type ReducerWorkerScope } from './reducer-worker-serve.js'
 
 if (typeof (globalThis as { readonly WorkerGlobalScope?: unknown }).WorkerGlobalScope !== 'undefined') {
@@ -16,5 +17,7 @@ if (typeof (globalThis as { readonly WorkerGlobalScope?: unknown }).WorkerGlobal
   serveReducerWorkerPort({
     postMessage: (message, transfer) => { port.postMessage(message, transfer === undefined ? [] : [...transfer]) },
     onMessage: listener => { port.on('message', listener) },
-  }, typeof lane === 'string' ? lane : undefined)
+  }, typeof lane === 'string' ? lane : undefined,
+  // One that was started from source text has no file to start another from
+  !import.meta.url.startsWith('file:') ? undefined : lane => nodeReducerEndpoint(new threads.Worker(new URL(import.meta.url), { name: `chronolog-reducer:${lane}`, workerData: { lane } })))
 }

@@ -59,7 +59,9 @@ import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, Pendi
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
-import { outOfFrames } from './wasm-instrumentation.js'
+import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
+import { COPY_PAGE, copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
+import { AwayLostError, changedIn, comesHomeAt, type AwayMessage, type AwayProcess, type ProcessWorkers } from './process-workers.js'
 import { compileForkBuild, openForkBuild } from './wasm-fork-build.js'
 import { CALL_STOPS, openPausing, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
 import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals, StoppableProgram } from './wasm-stoppable-calls.js'
@@ -2044,7 +2046,7 @@ class WasiGuestTrap extends Error {}
 /** Whether `error` ends the run, or stops this device's attempt at it, whichever process it was thrown in. */
 const endsRun = (error: unknown): boolean => [
   PendingProcQueryError, MissingDependencyError, PendingWasmCompileError, FuelExhaustedError, TooManyQueriesError, WasmStackExhaustedError, WasmModuleRejectedError,
-  HostFaultError, WasiGuestTrap, WasiDeadlockError,
+  HostFaultError, WasiGuestTrap, WasiDeadlockError, AwayLostError,
 ].some(kind => error instanceof kind)
 
 class WasiDeadlockError extends Error {
@@ -2172,6 +2174,8 @@ export interface ExecuteWasiProcV3Options {
   readonly jetRegistry?: JetRegistry
   readonly auditMode?: boolean
   readonly drvHash?: string
+  /** Where processes that compute may do so while others run. It shows in no result. */
+  readonly workers?: ProcessWorkers
   /** Optional RAM memoization scope (`'public'` or a private key-group id) isolating pure derivation hits per group. */
   readonly memoScope?: string
   readonly observer?: WasiProcV3Observer
@@ -2236,6 +2240,8 @@ interface SharedProcState {
   /** What the run may hold, under `posix-processes-v1`. */
   held?: HeldMemory
   readonly compiling: RunPrograms
+  /** Where its processes may compute while others run. */
+  readonly workers: ProcessWorkers | undefined
   readonly instantiate: WasiProcV3Instantiate | undefined
   /** Of a run that is proved (`WasiProcV3Observer.wrapImports`): its programs then leave the exact fuel at a trap. */
   readonly wrapImports: WasiProcV3Observer['wrapImports']
@@ -2287,47 +2293,6 @@ interface SharedProcState {
  * main's own table and memory, and a fork its instance.
  */
 const ownEngine = (mod: CompiledV3Module): boolean => mod.dynamic || mod.stoppable !== undefined
-
-/**
- * `next(at, end)`: the first 64-byte block at or after `at` of an imported memory with a byte that is
- * not zero, or `end`. JavaScript takes several times as long to find that out.
- * (module (import "m" "memory" (memory 0))
- *   (func (export "next") (param $at i32) (param $end i32) (result i32)
- *     (loop $l (result i32)
- *       (if (i32.ge_u (local.get $at) (local.get $end)) (then (return (local.get $end))))
- *       (if (i64.ne (the i64.or of the eight i64.load at $at) (i64.const 0)) (then (return (local.get $at))))
- *       (local.set $at (i32.add (local.get $at) (i32.const 64)))
- *       (br $l))))
- */
-const SCAN_WASM = 'AGFzbQEAAAABBwFgAn9/AX8CDQEBbQZtZW1vcnkCAAADAgEABwgBBG5leHQAAApUAVIAA38gACABTwRAIAEPCyAAKQMAIAApAwiEIAApAxAgACkDGISEIAApAyAgACkDKIQgACkDMCAAKQM4hISEQgBSBEAgAA8LIABBwABqIQAMAAsL'
-let scanModule: WebAssembly.Module | undefined
-const COPY_PAGE = 4096
-
-/** The offsets of the 4 KiB pages of `memory` that hold anything but zeros. */
-function writtenPages(memory: WebAssembly.Memory, end: number): number[] {
-  scanModule ??= compileWasmSync(base64ToBytes(SCAN_WASM), 'wasi-proc-v3.scan')
-  const next = instantiateWasm(scanModule, { m: { memory } }).exports.next as (at: number, end: number) => number
-  const pages: number[] = []
-  for (let at = next(0, end) >>> 0; at < end; at = next(at, end) >>> 0) {
-    at -= at % COPY_PAGE
-    pages.push(at)
-    at += COPY_PAGE
-    if (at >= end) break
-  }
-  return pages
-}
-
-/**
- * Give `to`, the memory of an instance of `mod` that has not run, the bytes of `from`. Pages that are zero in both are left alone: most of a process's memory is stack it never
- * reached, and writing there would make the host find room for all of it at each fork.
- */
-function copyImage(mod: CompiledV3Module, from: ProcessImage, to: WebAssembly.Memory): void {
-  const target = new Uint8Array(to.buffer)
-  mod.imagePages ??= writtenPages(to, target.byteLength)
-  const written = new Set(from.pages)
-  for (const at of mod.imagePages) if (!written.has(at)) target.fill(0, at, at + COPY_PAGE)
-  from.pages.forEach((at, i) => { target.set(from.memory.subarray(from.packed ? i * COPY_PAGE : at, (from.packed ? i * COPY_PAGE : at) + COPY_PAGE), at) })
-}
 
 function deterministicRandomBytes(intentId: string, counter: number, len: number): Uint8Array {
   const out = new Uint8Array(len)
@@ -3349,17 +3314,6 @@ function buildProcessHost(
   }
 }
 
-/** A copy of a process's memory and globals: what a forked process starts from, or one whose instance was let go. */
-interface ProcessImage {
-  /** The memory's size, and where its pages that are not zero are (`writtenPages`). */
-  readonly size: number
-  readonly pages: readonly number[]
-  /** The memory itself, or (`packed`) those pages alone, in a row. */
-  readonly memory: Uint8Array
-  readonly packed: boolean
-  readonly globals: readonly (number | bigint | Uint8Array)[]
-}
-
 /** Why a run of a program that cannot stop has no proof, which `call` found out. */
 const notProvable = (call: string): Error => new Error(`WASI_PROCESS_NOT_PROVABLE:${call} of a program that cannot stop`)
 
@@ -3378,7 +3332,23 @@ interface JobProcess {
   frames: Uint8Array | null
   /** What its next instance starts from, if not from the program. */
   image: ProcessImage | null
+  /** While a worker has its instance (`process-workers.ts`), `live` has a memory and counters for its calls alone. */
+  away: AwayProcess | null
+  /** The call it waits at there, and what that has cost in turns that are over. */
+  asked: { readonly call: AwayMessage & { readonly t: 'call' }; readonly cost: bigint } | null
+  /** The calls it made there in this turn. */
+  callsAway: number
+  /** The turns it has to use up here before it may go, and how many that is when it next comes home. */
+  staysFor: number
+  staysNext: number
 }
+
+/** What a job yields: a program to compile, or what it waits for of a worker. */
+type JobWait = CompiledV3Module | Promise<void>
+
+/** A process that makes more calls than this in a turn is better off here: each costs a message there and one back. */
+const MOST_CALLS_AWAY = 512
+const newGlobal = (value: 'i32' | 'i64'): WebAssembly.Global => new WebAssembly.Global({ value, mutable: true }, value === 'i64' ? 0n : 0)
 
 interface JobEnd extends ProcessEnd { readonly stdout: Uint8Array; readonly stderr: Uint8Array; readonly overflow: boolean }
 
@@ -3402,7 +3372,7 @@ const WAITING_CALLS: Readonly<Record<string, readonly string[]>> = {
  */
 function* runJob(
   shared: SharedProcState, program: ResolvedProgram, launch: ProcessLaunch & { readonly stdin: Uint8Array }, level: number, caller: FuelBudget, maxFuel: number | undefined,
-): Generator<CompiledV3Module, JobEnd> {
+): Generator<JobWait, JobEnd> {
   const posixProcesses = shared.descriptor.processes === WASI_PROC_V3_PROCESSES_V1
   const schedule = new ProcessSchedule(), procs = new Map<number, JobProcess>()
   const output = new CapturedOutput(MAX_STDIO_BYTES)
@@ -3456,7 +3426,7 @@ function* runJob(
     }
     const host = buildProcessHost(shared, own, given, level, budget, state, turn)
     if (own.mod.stoppable === undefined) letOthersRun(host.imports, turn, () => { others(proc) })
-    const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, frames: null, image: null }
+    const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, frames: null, image: null, away: null, asked: null, callsAway: 0, staysFor: 0, staysNext: 4 }
     return proc
   }
 
@@ -3467,7 +3437,8 @@ function* runJob(
     proc.state.table.closeHandles()
     procs.delete(proc.pid)
     live.delete(proc)
-    proc.live = proc.frames = proc.image = null
+    proc.away?.end()
+    proc.live = proc.frames = proc.image = proc.away = proc.asked = null
   }
 
   /** A program may export no memory, or another thing by that name: it has none that a call could use. */
@@ -3486,17 +3457,20 @@ function* runJob(
     const stopped = [...live].filter(p => p.frames !== null && memoryBytes(p) > 0)
     const proc = stopped.find(p => schedule.waits(p.pid)) ?? procs.get(schedule.ready.findLast(pid => stopped.some(p => p.pid === pid)) ?? -1)
     if (proc === undefined) return
-    const { runtime } = proc.host, memory = runtime.memory!, from = new Uint8Array(memory.buffer), pages = writtenPages(memory, from.length)
-    const packed = new Uint8Array(pages.length * COPY_PAGE)
-    pages.forEach((at, i) => { packed.set(from.subarray(at, at + COPY_PAGE), i * COPY_PAGE) })
-    proc.image = { size: from.length, pages, memory: packed, packed: true, globals: readGlobals(proc.program.mod.stoppable!.code, proc.live!.exports) }
-    proc.live = null
-    live.delete(proc)
-    runtime.memory = runtime.calls = undefined
+    letGo(proc)
     perfCount('wasi-proc-v3.instance-given-up')
   }
 
-  const instantiate = function* (proc: JobProcess): Generator<CompiledV3Module, NonNullable<JobProcess['live']>> {
+  /** Leaves a process that has stopped without its instance. */
+  const letGo = (proc: JobProcess): ProcessImage => {
+    const { runtime } = proc.host, image = imageOf(runtime.memory!, readGlobals(proc.program.mod.stoppable!.code, proc.live!.exports))
+    proc.live = null
+    live.delete(proc)
+    runtime.memory = runtime.calls = undefined
+    return proc.image = image
+  }
+
+  const instantiate = function* (proc: JobProcess): Generator<JobWait, NonNullable<JobProcess['live']>> {
     const { host, image, program: { mod, memory: maxMemory }, launch: { cwd, env } } = proc
     if (!mod.segmentsFit) throw new WasiGuestTrap()
     makeRoom()
@@ -3543,7 +3517,7 @@ function* runJob(
       if (grow > 0) {
         try { memory.grow(grow) } catch (cause) { throw new HostFaultError('wasi: the host refused the memory of a process that goes on', { cause }) }
       }
-      copyImage(mod, image, memory)
+      copyImage(mod.imagePages ??= writtenPages(memory, memory.buffer.byteLength), image, memory)
       writeGlobals(mod.stoppable!.code, exports, image.globals)
       proc.image = null
     }
@@ -3573,9 +3547,107 @@ function* runJob(
     procs.set(pid, child)
   }
 
+  /** Gives `proc`, whose turn is over, to a worker, if there is one and it computes more than it calls. */
+  const sendAway = function* (proc: JobProcess): Generator<JobWait, void> {
+    const { program: { mod }, host, frames } = proc, { workers } = shared
+    if (workers === undefined || level > 0 || stack.length > 0 || mod.stoppable === undefined || frames === null || proc.live === null || shared.exactTraps || shared.wrapImports !== undefined) return
+    // One that cannot stop runs the others from inside a call, where it cannot wait for a worker
+    if ([...procs.values()].some(p => p.program.mod.stoppable === undefined)) return
+    if (proc.staysFor > 0) { proc.staysFor--; return }
+    if (!workers.free()) {
+      const heard = workers.heard()
+      if (heard !== null) yield heard
+      if (!workers.free()) return
+    }
+    host.syncFuelToWasm()
+    const fuel = host.runtime.fuelGlobal!.value as bigint, size = memoryBytes(proc), image = letGo(proc)
+    const away = workers.take({ key: mod.key, build: mod.bytes, module: mod.module!, frames, image, fuel })
+    if (away === null) throw new Error('WASI_PROCESS_WORKER_NONE')
+    const pages = size / 65_536, memory = new WebAssembly.Memory({ initial: pages, maximum: Math.max(pages, Math.floor(proc.program.memory / 65_536)) })
+    const exports = {
+      memory, [WASM_FUEL_GLOBAL_EXPORT]: newGlobal('i64'), [WASM_DEPTH_GLOBAL_EXPORT]: newGlobal('i32'), [PAUSE_SLICE]: newGlobal('i64'),
+      [WASM_GROW_REFUSED_GLOBAL_EXPORT]: newGlobal('i32'), [WASM_OUT_OF_FRAMES_EXPORT]: newGlobal('i32'),
+    }
+    host.bindInstance(exports)
+    Object.assign(proc, { away, live: { exports, instances: null }, image: null, frames: null, callsAway: 0 })
+  }
+
+  /** A turn of `proc` in its worker, as `run` has it here. `home`: it came back, and goes on with its turn here. */
+  const runAway = function* (proc: JobProcess, away: AwayProcess): Generator<JobWait, number | null | 'home'> {
+    const { host, turn } = proc, { runtime, imports } = host, exports = proc.live!.exports as Readonly<Record<string, WebAssembly.Global>>
+    const fuel = runtime.fuelGlobal!, memory = runtime.memory!
+    const heard = function* (): Generator<JobWait, AwayMessage> {
+      let said = away.next()
+      while (said === undefined) { yield away.arrival(); said = away.next() }
+      fuel.value = (fuel.value as bigint) - said.used
+      if (said.size > memory.buffer.byteLength) memory.grow((said.size - memory.buffer.byteLength) / 65_536)
+      return said
+    }
+    const over = (): null => {
+      host.syncFuelFromWasm()
+      if (schedule.live(proc.pid)) measure(proc)
+      return null
+    }
+    measure(proc)
+    if (!schedule.live(proc.pid)) throw new EndedProcessError()
+    host.syncFuelToWasm()
+    host.beginTurn()
+    for (;;) {
+      let { asked } = proc
+      if (asked === null) {
+        const said = yield* heard()
+        // It ran out within what it computed: there it would have ended
+        if ((fuel.value as bigint) < 0n) throw new WebAssembly.RuntimeError('fuel')
+        if (said.t === 'cut') {
+          // With less than a turn left there is no such place
+          const ends = turn.over >= 0n && turn.pass()
+          if (said.waits) away.answer(undefined, [], { before: 0n, turn: false, after: 0n })
+          proc.callsAway = 0
+          if (ends) return over()
+          if (turn.over >= 0n) host.beginTurn()
+          continue
+        }
+        if (said.t === 'returned') { host.syncFuelFromWasm(); return 0 }
+        if (said.t === 'trapped') {
+          exports[WASM_DEPTH_GLOBAL_EXPORT]!.value = said.depth
+          exports[WASM_GROW_REFUSED_GLOBAL_EXPORT]!.value = said.growRefused
+          exports[WASM_OUT_OF_FRAMES_EXPORT]!.value = said.outOfFrames ? 1 : 0
+          throw new WebAssembly.RuntimeError(said.message)
+        }
+        if (said.t === 'home') throw new AwayLostError('home')
+        if (comesHomeAt(said.name) && (said.name === 'fork' || ++proc.callsAway > MOST_CALLS_AWAY)) {
+          away.home()
+          const back = yield* heard()
+          if (back.t !== 'home') throw new AwayLostError(back.t)
+          host.syncFuelFromWasm()
+          Object.assign(proc, { away: null, live: null, frames: back.frames, image: back.image, staysFor: proc.staysNext, staysNext: proc.staysNext * 2 })
+          perfCount('wasi-proc-v3.process-home')
+          return 'home'
+        }
+        for (const [at, bytes] of said.memory) new Uint8Array(memory.buffer).set(bytes, at)
+        asked = { call: said, cost: 0n }
+      }
+      const { call: { module, name, args, memory: sent }, cost } = asked, waited = proc.asked !== null, before = fuel.value as bigint
+      turn.stop = null
+      proc.asked = null
+      const result = (imports[module]![name] as (...args: (number | bigint)[]) => number | bigint | undefined)(...args)
+      const charged = before - (fuel.value as bigint), how = turn.stop as ProcessTurn['stop']
+      if (how === 'again') { proc.asked = { call: asked.call, cost: cost + charged }; return over() }
+      away.answer(result, changedIn(sent, new Uint8Array(memory.buffer)), how === null ? { before: cost, turn: waited, after: charged } : { before: cost + charged, turn: true, after: 0n })
+      if (how !== null) return over()
+    }
+  }
+
   /** Runs `proc` until it stops, or ends by itself (its exit code). */
-  const run = function* (proc: JobProcess): Generator<CompiledV3Module, number | null> {
-    const { host, turn, frames } = proc, { runtime } = host
+  const run = function* (proc: JobProcess): Generator<JobWait, number | null> {
+    const { host, turn } = proc, { runtime } = host
+    let within = false
+    if (proc.away !== null) {
+      const left = yield* runAway(proc, proc.away)
+      if (left !== 'home') return left
+      within = true
+    }
+    const { frames } = proc
     const { exports, instances } = proc.live ?? (yield* instantiate(proc))
     measure(proc)
     if (!schedule.live(proc.pid)) throw new EndedProcessError()
@@ -3588,7 +3660,8 @@ function* runJob(
       host.syncFuelFromWasm()
       return 0
     }
-    host.beginTurn()
+    if (within) runtime.sliceGlobal!.value = turn.over
+    else host.beginTurn()
     turn.stop = null
     const from = frames === null ? { entry: start, args: [] } : instances.frames.unpackFrames(frames, '_start')?.bytes
     if (from === undefined) throw new Error('WASI_PROC_V3_FRAMES')
@@ -3645,7 +3718,7 @@ function* runJob(
   }
 
   /** One turn of `proc`. */
-  const turn = function* (proc: JobProcess): Generator<CompiledV3Module, void> {
+  const turn = function* (proc: JobProcess): Generator<JobWait, void> {
     runFor(shared, proc.budget)
     shared.syncFuel = proc.host.syncFuelToWasm
     shared.charge = proc.host.chargeHost
@@ -3664,7 +3737,7 @@ function* runJob(
   }
 
   /** Runs who is next until it is `until`'s turn or nobody is left. */
-  const go = function* (until?: JobProcess): Generator<CompiledV3Module, void> {
+  const go = function* (until?: JobProcess): Generator<JobWait, void> {
     while (done === null && (until === undefined || schedule.live(until.pid))) {
       const below = new Set(stack.filter(p => p !== until).map(p => p.pid))
       if (stack.length > 0 && stackFull(shared)) for (const p of procs.values()) if (p !== until && p.program.mod.stoppable === undefined) below.add(p.pid)
@@ -3674,6 +3747,7 @@ function* runJob(
       const proc = procs.get(next.pid)!
       if (proc === until) return
       yield* turn(proc)
+      if (proc.turn.stop === 'over' && proc.away === null && schedule.live(proc.pid)) yield* sendAway(proc)
     }
   }
 
@@ -3719,6 +3793,7 @@ function* runJob(
     }
   } finally {
     shared.jobs.pop()
+    for (const { away } of procs.values()) away?.end()
     shared.syncFuel = syncFuel
     shared.charge = charge
     runFor(shared, before)
@@ -3726,10 +3801,11 @@ function* runJob(
 }
 
 /** Runs a job without a wait: a program that is not compiled is compiled where it starts, or stops the run (`v3Module`). */
-function finishNow<T>(job: Generator<CompiledV3Module, T>): T {
+function finishNow<T>(job: Generator<JobWait, T>): T {
   for (;;) {
     const step = job.next()
     if (step.done === true) return step.value
+    if (step.value instanceof Promise) throw new AwayLostError('within a call')
   }
 }
 
@@ -3926,6 +4002,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // Resolve once per invocation, including synchronous restarts after a CAS/query fault.
     // The per-invocation cache does not confer any cross-log or cross-partition grants.
     const programs = new Map<string, ResolvedProgram | NotAProgramError>()
+    let { workers } = options
     const compiling: RunPrograms = { awaited: new Set(), inPlace: descriptor.processes === WASI_PROC_V3_PROCESSES_V1 }
     const onMissing = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
     const program = (ref: string, bin: string | undefined, use: ProgramUse): ResolvedProgram => {
@@ -4069,6 +4146,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           wrapImports: options.observer?.wrapImports,
           exactTraps: options.observer?.wrapImports !== undefined,
           compiling,
+          workers,
         }
         if (descriptor.processes === WASI_PROC_V3_PROCESSES_V1) {
           shared.held = new HeldMemory(descriptor.maxMemoryBytes + POSIX_HELD_MEMORY_BYTES, visit => { walkRun(shared, visit) }, bytes => { shared.charge(bytes) })
@@ -4104,7 +4182,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             // The root program and those the top of the job starts are compiled before they run, not by stopping the run
             const job = runJob(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, RUN_BUDGET, exec.maxFuel)
             let step = job.next()
-            for (; step.done !== true; step = job.next()) await compileV3Async(step.value)
+            for (; step.done !== true; step = job.next()) await (step.value instanceof Promise ? step.value : compileV3Async(step.value))
             res = step.value
           } catch (error) {
             if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError) && !(error instanceof PendingWasmCompileError)) {
@@ -4167,6 +4245,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           // Whatever became of an attempt that went on past a question, it is not the run's
           if (ahead.past) { await answer(); continue }
           if (err instanceof PendingContentError) { await err.fetch(); continue }
+          if (err instanceof AwayLostError) { workers = undefined; perfCount('wasi-proc-v3.workers-lost'); continue }
           if (err instanceof MissingDependencyError) {
             lost = { hash: err.hash, times: err.hash === lost.hash ? lost.times + 1 : 1 }
             if (lost.times > MAX_LOSSES || !await loadWasiFault(cas, err, readPart, hydrated, options.fetchMissing)) throw err
