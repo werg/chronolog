@@ -7,14 +7,21 @@ import { FuelMeter } from '../../packages/materializer/src/wasm-sandbox.js'
 
 /** The committed process receipts (`proofs/wasi/fixtures/proofs` + `proofs-sp1`) under the pinned checkers: the same answers and fuel in Node, Chromium and workerd. */
 export interface ProbeInput {
-  /** `image`: a jet's or SP1 VK's, 32 bytes. Without it the receipt is one of the RISC Zero reference image. */
-  proofs: { name: string; profile?: WasiProcessProofProfile; receipt: number[]; journal: number[]; image?: number[] }[]
+  /** `image`: a jet's or SP1 VK's, 32 bytes. Without it the receipt is one of the RISC Zero reference image. Byte fields accept base64 strings or byte arrays. */
+  proofs: { name: string; profile?: WasiProcessProofProfile; receipt: string | number[]; journal: string | number[]; image?: string | number[] }[]
 }
 
 export interface ProbeResult { fuel: Record<string, number>; refused: number; ms: number }
 
 function assert(value: unknown, message: string): asserts value { if (!value) throw new Error(message) }
 const changed = (bytes: Uint8Array, at: number) => bytes.map((b, i) => i === at ? b ^ 1 : b)
+function decodeBytes(raw: string | number[]): Uint8Array {
+  if (typeof raw !== 'string') return Uint8Array.from(raw)
+  const bin = globalThis.atob(raw)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
 
 export async function probe(
   input: ProbeInput,
@@ -37,7 +44,7 @@ export async function probe(
     name: p.name,
     profile: p.profile ?? 'risc0-wasi/v1',
     proof: {
-      receipt: Uint8Array.from(p.receipt), journal: Uint8Array.from(p.journal), ...(p.image === undefined ? {} : { image: Uint8Array.from(p.image) }),
+      receipt: decodeBytes(p.receipt), journal: decodeBytes(p.journal), ...(p.image === undefined ? {} : { image: decodeBytes(p.image) }),
     } satisfies ReceiptProof,
   }))
   for (const { name, profile, proof } of proofs) {

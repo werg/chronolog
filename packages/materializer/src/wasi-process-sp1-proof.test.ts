@@ -779,4 +779,52 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, { trustedJetImages: new Set([fx.vkHex]) })
     expect(String((adopted.output as { stdout?: string }).stdout)).toMatch(/^chronolog-sp1-cas-payload:[0-9a-f]{64}\n$/u)
   }, 120_000)
+
+  it('verifies provable exact fflate level-6 chronolog_proc.deflate_raw on SP1 Mode B', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const wasm = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/sp1-ext/deflate-smoke.wasm', import.meta.url)))
+    const fx = readSp1Fixture('deflate-smoke')
+    const payload = new TextEncoder().encode('Chronolog exact fflate level-6 deflate_raw inside SP1!\n'.repeat(32) + '{"a":1,"b":[1,2,3,4,5,6,7,8,9]}\n')
+    const expectedHex = `${bytesToHex(deflateRawDeterministic(payload, 6))}\n`
+    const program = casRef((await putBlobDag(cas, wasm, 'public')).hash)
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 50_000_000, maxMemoryBytes: 524_288 }
+    const inputs = { args: ['deflate-smoke'], stdinBase64: bytesToBase64(payload), cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) }
+    // Default posix/v1 still refuses deflate_raw
+    await expect(runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public' }))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.deflate_raw')
+    const run = await runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public', allowSp1HostImports: true })
+    expect(fx.journalText).toBe(run.journal)
+    const proof = await putWasiProcessProof(cas, {
+      profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex,
+      sp1: {
+        format: 'chronolog-wasi-sp1-build/v1', modules: [run.statement.module], maxMemoryBytes: run.statement.maxMemoryBytes,
+        compiler: PINNED_SP1_COMPILER, baseHost: PINNED_SP1_BASE_HOST, vkHash: fx.vkHex,
+      },
+      receipt: fx.receipt, journal: fx.journalText, executables: run.invocation.executables, output: run.output, reads: run.observed,
+    })
+    const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, { trustedJetImages: new Set([fx.vkHex]) })
+    expect(adopted.output).toMatchObject({ exitCode: 0, stdout: expectedHex })
+  }, 120_000)
+
+  it('verifies a Mode B AOT-compiled 3-step quantum chain (wasi-sp1-quantum-aot -> chain-aot-3 over mTLS)', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const fx = readSp1Fixture('chain-aot-3')
+    expect(fx.vkHex).toBe(WASI_SP1_AGGREGATOR_VK)
+    const aotStepVk = '0b0b520f5c7697458a408d0ad241f87331002503f6a5e16f9e84db612157657b'
+    const cert = await putWasiProcessChainProof(cas, {
+      receipt: fx.receipt, chainJournal: fx.journalText, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
+    })
+    const stmt = await verifyWasiProcessChainProof(cas, cert, {
+      trustedStepVks: new Set([aotStepVk]),
+      expect: {
+        fromStep: 0,
+        toStep: 2,
+        startRamRoot: '3f19ac396750eff4908460104264c3c0c8a50b962127c15b0bce4e3c2a1a4776',
+        endRamRoot: '0b300eac425090992de18ea60b3b40428aa8bcb557e3660e49706bef2fa326e2',
+      },
+    })
+    expect(stmt.stepsCount).toBe(3)
+    expect(stmt.totalFuelUsed).toBe(5026)
+    expect(stmt.stepVks).toEqual([aotStepVk, aotStepVk, aotStepVk])
+  }, 120_000)
 })

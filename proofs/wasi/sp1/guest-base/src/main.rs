@@ -11,6 +11,7 @@ extern crate alloc;
 
 #[path = "../../aggregator/src/poseidon2.rs"]
 mod poseidon2;
+mod fflate_deflate;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -459,12 +460,10 @@ fn parse_sp1x_trailer(trailer: &[u8]) -> Sp1CasState {
 /// - `chronolog_proc.zk_verify`: recursive SP1 `CGZ1` receipt verification via `VERIFY_SP1_PROOF`
 ///   (`0x1B`) + KoalaBear Poseidon2 `COMMIT_DEFERRED` (`0x1A`), with bit-exact `wasi-proc-v3.ts`
 ///   fuel accounting (`chargeHost(rl + jl)` + `ZK_VERIFY_FUEL`).
+/// - `chronolog_proc.deflate_raw`: bit-exact `fflate` level-6 raw DEFLATE (`fflate_deflate.rs`).
 /// - `chronolog_proc.inflate_raw`: deterministic RFC 1951 raw inflate via `miniz_oxide`.
 /// - `chronolog_proc.cas_get` & `chronolog_proc.cas_put`: verified content-addressed CAS reads/writes
 ///   backed by the optional `SP1X` witness trailer with bit-exact `wasi-proc-v3.ts` admission and fuel.
-/// - Note: `chronolog_proc.deflate_raw` is intentionally NOT implemented with `miniz_oxide` because
-///   JS `wasi-proc-v3.ts` uses `fflate`'s level-6 LZ77 encoder whose exact compressed bitstreams
-///   differ from `miniz_oxide::deflate`, so using `miniz_oxide` would break determinism vs JS.
 fn call_import_with_sp1_ext(
     sh: &mut Shared,
     proc: &mut Process,
@@ -662,10 +661,32 @@ fn call_import_with_sp1_ext(
                 inst.memory()[out_hash_ptr..out_hash_ptr + 64].copy_from_slice(hex_str.as_bytes());
                 return Ok(64);
             }
-            // Note: `deflate_raw` is intentionally NOT implemented with `miniz_oxide` here.
-            // JS `wasi-proc-v3.ts` uses `fflate`'s level-6 LZ77 encoder whose exact compressed
-            // bitstreams differ from `miniz_oxide::deflate`, so using `miniz_oxide` would break
-            // determinism vs JS. Leaving it to fall through to `proc.call` refuses cleanly.
+            "deflate_raw" => {
+                let ptr = args.first().copied().unwrap_or(0) as u32 as usize;
+                let len = args.get(1).copied().unwrap_or(0) as u32 as usize;
+                let out_ptr = args.get(2).copied().unwrap_or(0) as u32 as usize;
+                let out_cap = args.get(3).copied().unwrap_or(0) as u32 as usize;
+                let mem_len = inst.memory().len();
+                if ptr.checked_add(len).is_none_or(|e| e > mem_len) {
+                    return Ok((-2i32) as u32);
+                }
+                if len > MAX_COMPRESS_BYTES {
+                    return Ok((-1i32) as u32);
+                }
+                let data = inst.memory()[ptr..ptr + len].to_vec();
+                charge_host_units(sh, inst, host_bytes_units(len as u64))?;
+                let compressed = fflate_deflate::deflate_raw_level6(&data);
+                let copy_len = compressed.len().min(out_cap);
+                if out_ptr.checked_add(copy_len).is_none_or(|e| e > inst.memory().len()) {
+                    return Ok((-2i32) as u32);
+                }
+                if copy_len > 0 {
+                    inst.memory()[out_ptr..out_ptr + copy_len].copy_from_slice(&compressed[..copy_len]);
+                }
+                let compressed_len = compressed.len() as u32;
+                inst.rt.inflate_last_out = Some(compressed);
+                return Ok(compressed_len);
+            }
             "last_out_len" => {
                 if let Some(buf) = &inst.rt.inflate_last_out {
                     return Ok(buf.len() as u32);

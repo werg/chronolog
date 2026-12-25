@@ -21,10 +21,13 @@ chronolog-wasi-proof-core = { path = "../../core" }
 chronolog-wasm-compiler = { path = "../../compiler" }
 hex = "0.4.3"
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10.9"
 tokio = { version = "1", features = ["macros", "net", "io-util", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 sp1-core-executor = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33" }
 sp1-core-machine = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33" }

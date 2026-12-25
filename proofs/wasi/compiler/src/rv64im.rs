@@ -30,6 +30,20 @@ pub const SLOT_BYTES: i32 = 16;
 /// `[0]: return_pc_offset (u64)`, `[8]: saved_s11 (u64)`, `[16]: ret_dst_ptr (u64)`, `[24]: ret_count (u64)`.
 pub const CALL_FRAME_BYTES: i32 = 32;
 
+/// Size in bytes of one explicit call-frame record on `fp_stack` (`s10`) in AOT quantum mode
+/// (`emit_rv64im_quantum`):
+/// `[0]: return_pc_offset`, `[8]: saved_s11`, `[16]: ret_dst_ptr`, `[24]: ret_count`,
+/// `[32]: caller_func_idx`, `[40]: caller_call_site_id`, `[48]: caller_frame_slots`, `[56]: ret_base_slot`.
+pub const QUANTUM_CALL_FRAME_BYTES: i32 = 64;
+
+/// Size in bytes of one entry in the AOT quantum resume plan array pointed to by `ctx_off::RESUME_PLAN_PTR`:
+/// `[0]: func_pc_off`, `[8]: site_id`, `[16]: frame_slots`, `[24]: s11_base`,
+/// `[32]: ret_base_slot`, `[40]: ret_count`, `[48]: func_idx`.
+pub const RESUME_PLAN_ENTRY_BYTES: i32 = 56;
+
+/// Status returned by `enter()` when an AOT quantum yields cleanly at a `ChargeFuel`/`ChargeFuelBulk` boundary.
+pub const AOT_YIELD_FUEL: u64 = 4;
+
 /// Fixed byte offsets inside `InstanceCtx` (pointed to by `s1`).
 pub mod ctx_off {
     pub const MEM_BASE: i32 = 0;
@@ -40,10 +54,17 @@ pub mod ctx_off {
     pub const FP_STACK: i32 = 40;
     pub const RESUME_PC_OFF: i32 = 48;
     pub const CODE_BASE: i32 = 56;
-    pub const STATUS: i32 = 64; // 0=running, 1=returned, 2=yielded, 3=trapped
+    pub const STATUS: i32 = 64; // 0=running, 1=returned, 2=yielded, 3=trapped, 4=aot_yield_fuel
     pub const TRAP_KIND: i32 = 72;
     pub const BR_TABLES_BASE: i32 = 80;
     pub const GLOBALS_BASE: i32 = 88;
+    // Extended fields used exclusively by `emit_rv64im_quantum` (never touched by `emit_rv64im`).
+    pub const FUEL_INITIAL: i32 = 96;
+    pub const RESUME_DEPTH: i32 = 104;
+    pub const RESUME_PLAN_PTR: i32 = 112;
+    pub const YIELD_FUNC_IDX: i32 = 120;
+    pub const YIELD_SITE_ID: i32 = 128;
+    pub const YIELD_FRAME_SLOTS: i32 = 136;
 }
 
 /// Fixed byte offsets inside `HostAbi` jump table (pointed to by `s0`, 8 bytes per entry).
@@ -660,13 +681,23 @@ impl Asm {
 
 /// Emit a complete PIC RV64IM machine code image for `module`.
 pub fn emit_rv64im(module: &CompiledModule, cfg: Rv64Config) -> Rv64Image {
+    emit_rv64im_inner(module, cfg, false)
+}
+
+/// Emit a complete PIC RV64IM machine code image with deterministic AOT quantum fuel-yielding
+/// (`AOT_YIELD_FUEL`) and per-function resume dispatch prologues.
+pub fn emit_rv64im_quantum(module: &CompiledModule, cfg: Rv64Config) -> Rv64Image {
+    emit_rv64im_inner(module, cfg, true)
+}
+
+fn emit_rv64im_inner(module: &CompiledModule, cfg: Rv64Config, quantum_yield: bool) -> Rv64Image {
     let mut a = Asm::new();
 
     // -----------------------------------------------------------------------------------------
     // 1. Shared Entry Trampoline & Exit / Yield / Trap Epilogues (at byte offset 0)
     //
     // extern "C" fn enter(a0: *const HostAbi, a1: *mut InstanceCtx, a2: u64 target_pc_off) -> u64
-    //   Returns status code: 1 = Returned, 2 = Yielded, 3 = Trapped
+    //   Returns status code: 1 = Returned, 2 = Yielded, 3 = Trapped, 4 = AOT Quantum Fuel Yield
     // -----------------------------------------------------------------------------------------
     let entry_trampoline_off = a.pc_off();
     // Save callee-saved registers & `ra` on host stack `sp` (13 * 8 = 104 -> 112 bytes, 16-byte aligned).
@@ -704,7 +735,7 @@ pub fn emit_rv64im(module: &CompiledModule, cfg: Rv64Config) -> Rv64Image {
     a.add(T6, S6, A2);
     a.jalr(ZERO, T6, 0);
 
-    // --- Shared Epilogue: return status in `a0` (1=Returned, 2=Yielded, 3=Trapped) ---
+    // --- Shared Epilogue: return status in `a0` (1=Returned, 2=Yielded, 3=Trapped, 4=AOT Fuel Yield) ---
     let exit_epilogue_off = a.pc_off();
     a.sd(S2, S1, ctx_off::FUEL);
     a.sd(S3, S1, ctx_off::DEPTH);
@@ -738,6 +769,16 @@ pub fn emit_rv64im(module: &CompiledModule, cfg: Rv64Config) -> Rv64Image {
     a.addi(A0, ZERO, 1);
     a.jump_to_code_off(exit_epilogue_off);
 
+    // --- Shared AOT Quantum Fuel-Yield Epilogue (emitted ONLY when `quantum_yield == true`) ---
+    let yield_epilogue_off = if quantum_yield {
+        let off = a.pc_off();
+        a.addi(A0, ZERO, AOT_YIELD_FUEL as i32);
+        a.jump_to_code_off(exit_epilogue_off);
+        off
+    } else {
+        0
+    };
+
     // -----------------------------------------------------------------------------------------
     // 2. Emit every defined function in one linear pass (backpatching inter-function calls)
     // -----------------------------------------------------------------------------------------
@@ -751,11 +792,14 @@ pub fn emit_rv64im(module: &CompiledModule, cfg: Rv64Config) -> Rv64Image {
         emit_function(
             &mut a,
             module,
+            def_idx,
             func,
             num_imports,
             cfg,
+            quantum_yield,
             trap_epilogue_off,
             exit_epilogue_off,
+            yield_epilogue_off,
             &mut direct_call_patches,
             &mut br_table_offsets,
         );
@@ -871,11 +915,14 @@ pub fn eval_host_conv(op_id: u32, src: u64) -> Result<u64, TrapKind> {
 fn emit_function(
     a: &mut Asm,
     module: &CompiledModule,
+    def_idx: usize,
     func: &CompiledFunc,
     num_imports: u32,
     cfg: Rv64Config,
+    quantum_yield: bool,
     trap_epilogue_off: u32,
     exit_epilogue_off: u32,
+    yield_epilogue_off: u32,
     direct_call_patches: &mut Vec<(usize, usize)>,
     br_table_offsets: &mut Vec<u32>,
 ) {
@@ -976,7 +1023,12 @@ fn emit_function(
             cur_bb += 1;
         }
         match *op {
-            Op::ChargeFuelBulk(s) => lv.rw(s, cur_bb, ir_pc, true),
+            Op::ChargeFuelBulk(s) => {
+                if quantum_yield {
+                    cur_bb += 1;
+                }
+                lv.rw(s, cur_bb, ir_pc, true);
+            }
             Op::ConstI32(d, _) | Op::ConstI64(d, _) | Op::ConstF32(d, _) | Op::ConstF64(d, _)
             | Op::ConstRef(d, _, _) | Op::MemorySize(d) => lv.rw(d, cur_bb, ir_pc, false),
             Op::ConstV128(d, _) => lv.opaque(d, 1),
@@ -1067,7 +1119,12 @@ fn emit_function(
                 lv.opaque(mask, 1);
                 lv.opaque(dst, 1);
             }
-            Op::EnterDepth(_) | Op::ExitDepth(_) | Op::ChargeFuel(_) | Op::DataDrop(_) | Op::Trap(_) => {}
+            Op::ChargeFuel(cost) => {
+                if quantum_yield && cost > 0 {
+                    cur_bb += 1;
+                }
+            }
+            Op::EnterDepth(_) | Op::ExitDepth(_) | Op::DataDrop(_) | Op::Trap(_) => {}
         }
     }
     a.dead_after_pc = (0..n_slots)
@@ -1082,6 +1139,139 @@ fn emit_function(
     a.cur_pc = 0;
 
     let caller_frame_bytes = (func.frame_slots as i64) * i64::from(SLOT_BYTES);
+
+    // Reserve per-function resume dispatch table entries (`0..num_yield_sites` for fuel-yield
+    // sites, `num_yield_sites..total_sites` for call-return sites) and emit the deterministic
+    // resume dispatch prologue when `quantum_yield == true`.
+    let (resume_table_start, num_yield_sites, total_sites) = if quantum_yield {
+        let mut n_yield = 0usize;
+        let mut n_call = 0usize;
+        for op in &func.ops {
+            match *op {
+                Op::ChargeFuel(cost) if cost > 0 => n_yield += 1,
+                Op::ChargeFuelBulk(_) => n_yield += 1,
+                Op::CallDirect { func: target_fn, .. } if target_fn >= num_imports => n_call += 1,
+                Op::CallIndirect { .. } => n_call += 1,
+                _ => {}
+            }
+        }
+        let table_start = br_table_offsets.len();
+        let total = n_yield + n_call;
+        br_table_offsets.resize(table_start + total, 0);
+        let resume_table_byte_off = (table_start * 4) as i32;
+
+        a.cache_enabled = false;
+        // Fast path on normal calls: 2 instructions (branch taken when RESUME_DEPTH == 0).
+        a.ld(T0, S1, ctx_off::RESUME_DEPTH);
+        let normal_entry_br = a.words.len();
+        a.beq(T0, ZERO, 0);
+
+        // --- Resume dispatch slow path (`RESUME_DEPTH > 0`) ---
+        a.ld(T1, S1, ctx_off::RESUME_PLAN_PTR);
+
+        // Verify `plan.frame_slots == func.frame_slots`.
+        a.ld(T3, T1, 16);
+        a.li32(T4, func.frame_slots as i32);
+        let slots_ok = a.words.len();
+        a.beq(T3, T4, 0);
+        a.emit_trap(TrapKind::Unreachable, trap_epilogue_off);
+        let after_slots_ok = a.pc_off();
+        a.words[slots_ok] = enc_b(OP_BRANCH, 0, T3, T4, (after_slots_ok - (slots_ok as u32 * 4)) as i32);
+
+        // Verify `plan.func_idx == def_idx`.
+        a.ld(T3, T1, 48);
+        a.li32(T4, def_idx as i32);
+        let fidx_ok = a.words.len();
+        a.beq(T3, T4, 0);
+        a.emit_trap(TrapKind::Unreachable, trap_epilogue_off);
+        let after_fidx_ok = a.pc_off();
+        a.words[fidx_ok] = enc_b(OP_BRANCH, 0, T3, T4, (after_fidx_ok - (fidx_ok as u32 * 4)) as i32);
+
+        // Load `site_id` into `T2` and decrement `RESUME_DEPTH`.
+        a.ld(T2, T1, 8);
+        a.addi(T0, T0, -1);
+        a.sd(T0, S1, ctx_off::RESUME_DEPTH);
+        let is_caller_br = a.words.len();
+        a.bne(T0, ZERO, 0);
+
+        // Topmost frame (`RESUME_DEPTH == 0`): `site_id` must be `< num_yield_sites`.
+        a.li32(T3, n_yield as i32);
+        let top_ok = a.words.len();
+        a.bltu(T2, T3, 0);
+        a.emit_trap(TrapKind::Unreachable, trap_epilogue_off);
+        let after_top_ok = a.pc_off();
+        a.words[top_ok] = enc_b(OP_BRANCH, 6, T2, T3, (after_top_ok - (top_ok as u32 * 4)) as i32);
+        a.ld(T4, S1, ctx_off::BR_TABLES_BASE);
+        a.li32(T5, resume_table_byte_off);
+        a.add(T4, T4, T5);
+        a.slli(T5, T2, 2);
+        a.add(T4, T4, T5);
+        a.lwu(T6, T4, 0);
+        a.add(T6, S6, T6);
+        a.jalr(ZERO, T6, 0);
+
+        // Caller frame (`RESUME_DEPTH > 0`): `site_id` must be in `num_yield_sites..total_sites`.
+        let caller_pc = a.pc_off();
+        a.words[is_caller_br] = enc_b(OP_BRANCH, 1, T0, ZERO, (caller_pc - (is_caller_br as u32 * 4)) as i32);
+        a.li32(T3, n_yield as i32);
+        let ge_yield_ok = a.words.len();
+        a.bgeu(T2, T3, 0);
+        a.emit_trap(TrapKind::Unreachable, trap_epilogue_off);
+        let after_ge_yield = a.pc_off();
+        a.words[ge_yield_ok] = enc_b(OP_BRANCH, 7, T2, T3, (after_ge_yield - (ge_yield_ok as u32 * 4)) as i32);
+        a.li32(T3, total as i32);
+        let lt_total_ok = a.words.len();
+        a.bltu(T2, T3, 0);
+        a.emit_trap(TrapKind::Unreachable, trap_epilogue_off);
+        let after_lt_total = a.pc_off();
+        a.words[lt_total_ok] = enc_b(OP_BRANCH, 6, T2, T3, (after_lt_total - (lt_total_ok as u32 * 4)) as i32);
+
+        // Lookup `return_pc_off` into `T6`.
+        a.ld(T4, S1, ctx_off::BR_TABLES_BASE);
+        a.li32(T5, resume_table_byte_off);
+        a.add(T4, T4, T5);
+        a.slli(T5, T2, 2);
+        a.add(T4, T4, T5);
+        a.lwu(T6, T4, 0);
+
+        // Push 64-byte frame onto `S10`.
+        a.sd(T6, S10, 0);
+        a.sd(S11, S10, 8);
+        a.ld(T3, T1, 40); // ret_count
+        a.sd(T3, S10, 24);
+        a.ld(T4, T1, 32); // ret_base_slot
+        a.sd(T4, S10, 56);
+        a.addi(T5, ZERO, 0);
+        let no_ret_br = a.words.len();
+        a.beq(T3, ZERO, 0);
+        a.slli(T5, T4, 4);
+        a.add(T5, S11, T5);
+        let after_ret_dst = a.pc_off();
+        a.words[no_ret_br] = enc_b(OP_BRANCH, 0, T3, ZERO, (after_ret_dst - (no_ret_br as u32 * 4)) as i32);
+        a.sd(T5, S10, 16);
+        a.li32(T4, def_idx as i32);
+        a.sd(T4, S10, 32);
+        a.sd(T2, S10, 40);
+        a.li32(T4, func.frame_slots as i32);
+        a.sd(T4, S10, 48);
+        a.addi(S10, S10, QUANTUM_CALL_FRAME_BYTES);
+
+        // Advance `RESUME_PLAN_PTR` by 56 bytes, load next frame's `S11` and `func_pc_off`, and jump.
+        a.addi(T1, T1, RESUME_PLAN_ENTRY_BYTES);
+        a.sd(T1, S1, ctx_off::RESUME_PLAN_PTR);
+        a.ld(S11, T1, 24);
+        a.ld(T6, T1, 0);
+        a.add(T6, S6, T6);
+        a.jalr(ZERO, T6, 0);
+
+        let normal_entry_pc = a.pc_off();
+        a.words[normal_entry_br] = enc_b(OP_BRANCH, 0, T0, ZERO, (normal_entry_pc - (normal_entry_br as u32 * 4)) as i32);
+        (table_start, n_yield, total)
+    } else {
+        (0, 0, 0)
+    };
+    let mut next_yield_site = 0usize;
+    let mut next_call_site = num_yield_sites;
 
     // Initialize declared locals (`param_count..num_locals`) to their Wasm default values
     // (`0` for numbers/v128, `-1` for `funcref`/`externref`).
@@ -1139,28 +1329,110 @@ fn emit_function(
             }
             Op::ChargeFuel(cost) => {
                 if cost > 0 {
-                    if (-2048..=2047).contains(&(-cost)) {
-                        a.addi(S2, S2, (-cost) as i32);
+                    if quantum_yield {
+                        a.flush_and_clear();
+                        let yield_pc_off = a.pc_off();
+                        let site_id = next_yield_site;
+                        next_yield_site += 1;
+                        br_table_offsets[resume_table_start + site_id] = yield_pc_off;
+
+                        // 2-instruction fast path when S2 >= cost: subtract cost & branch if S2 >= 0.
+                        if (-2048..=2047).contains(&(-cost)) {
+                            a.addi(S2, S2, (-cost) as i32);
+                        } else {
+                            a.li64(T0, cost);
+                            a.sub(S2, S2, T0);
+                        }
+                        let skip = a.words.len();
+                        a.bge(S2, ZERO, 0);
+                        // Slow path: S2 < 0 (old_S2 < cost). Recompute T0 = old_S2 = S2 + cost.
+                        if (-2048..=2047).contains(&cost) {
+                            a.addi(T0, S2, cost as i32);
+                        } else {
+                            a.li64(T0, cost);
+                            a.add(T0, S2, T0);
+                        }
+                        a.ld(T1, S1, ctx_off::FUEL_INITIAL);
+                        // Avoid 0-progress livelock: if old_S2 >= FUEL_INITIAL (0 fuel spent), continue.
+                        let no_yield = a.words.len();
+                        a.bge(T0, T1, 0);
+                        // Fuel spent > 0: restore S2 = old_S2, record yield marker, and unwind cleanly.
+                        a.addi(S2, T0, 0);
+                        a.li32(T0, def_idx as i32);
+                        a.sd(T0, S1, ctx_off::YIELD_FUNC_IDX);
+                        a.li32(T0, site_id as i32);
+                        a.sd(T0, S1, ctx_off::YIELD_SITE_ID);
+                        a.li32(T0, func.frame_slots as i32);
+                        a.sd(T0, S1, ctx_off::YIELD_FRAME_SLOTS);
+                        a.li32(T0, yield_pc_off as i32);
+                        a.sd(T0, S1, ctx_off::RESUME_PC_OFF);
+                        a.jump_to_code_off(yield_epilogue_off);
+                        let after = a.pc_off();
+                        a.words[skip] = enc_b(OP_BRANCH, 5, S2, ZERO, (after - (skip as u32 * 4)) as i32);
+                        a.words[no_yield] = enc_b(OP_BRANCH, 5, T0, T1, (after - (no_yield as u32 * 4)) as i32);
                     } else {
-                        a.li64(T0, cost);
-                        a.sub(S2, S2, T0);
+                        if (-2048..=2047).contains(&(-cost)) {
+                            a.addi(S2, S2, (-cost) as i32);
+                        } else {
+                            a.li64(T0, cost);
+                            a.sub(S2, S2, T0);
+                        }
+                        let skip = a.words.len();
+                        a.bge(S2, ZERO, 0);
+                        a.emit_trap(TrapKind::FuelExhausted, trap_epilogue_off);
+                        let after = a.pc_off();
+                        a.words[skip] = enc_b(OP_BRANCH, 5, S2, ZERO, (after - (skip as u32 * 4)) as i32);
                     }
+                }
+            }
+            Op::ChargeFuelBulk(len_slot) => {
+                if quantum_yield {
+                    a.flush_and_clear();
+                    a.cache_enabled = false;
+                    let yield_pc_off = a.pc_off();
+                    let site_id = next_yield_site;
+                    next_yield_site += 1;
+                    br_table_offsets[resume_table_start + site_id] = yield_pc_off;
+
+                    a.load_slot_u32(T0, len_slot);
+                    a.srli(T0, T0, 6);
+                    // If S2 <= 0 -> slow check.
+                    let slow_br = a.words.len();
+                    a.bge(ZERO, S2, 0);
+                    // S2 > 0: if S2 >= cost -> charge_ok.
+                    let fast_ok = a.words.len();
+                    a.bge(S2, T0, 0);
+                    let slow_pc = a.pc_off();
+                    a.words[slow_br] = enc_b(OP_BRANCH, 5, ZERO, S2, (slow_pc - (slow_br as u32 * 4)) as i32);
+                    // Slow check: if S2 >= FUEL_INITIAL (0 fuel spent), do not yield.
+                    a.ld(T1, S1, ctx_off::FUEL_INITIAL);
+                    let zero_spent_ok = a.words.len();
+                    a.bge(S2, T1, 0);
+                    a.li32(T0, def_idx as i32);
+                    a.sd(T0, S1, ctx_off::YIELD_FUNC_IDX);
+                    a.li32(T0, site_id as i32);
+                    a.sd(T0, S1, ctx_off::YIELD_SITE_ID);
+                    a.li32(T0, func.frame_slots as i32);
+                    a.sd(T0, S1, ctx_off::YIELD_FRAME_SLOTS);
+                    a.li32(T0, yield_pc_off as i32);
+                    a.sd(T0, S1, ctx_off::RESUME_PC_OFF);
+                    a.jump_to_code_off(yield_epilogue_off);
+
+                    let charge_ok_pc = a.pc_off();
+                    a.words[fast_ok] = enc_b(OP_BRANCH, 5, S2, T0, (charge_ok_pc - (fast_ok as u32 * 4)) as i32);
+                    a.words[zero_spent_ok] = enc_b(OP_BRANCH, 5, S2, T1, (charge_ok_pc - (zero_spent_ok as u32 * 4)) as i32);
+                    a.sub(S2, S2, T0);
+                    a.cache_enabled = true;
+                } else {
+                    a.load_slot_u32(T0, len_slot);
+                    a.srli(T0, T0, 6);
+                    a.sub(S2, S2, T0);
                     let skip = a.words.len();
                     a.bge(S2, ZERO, 0);
                     a.emit_trap(TrapKind::FuelExhausted, trap_epilogue_off);
                     let after = a.pc_off();
                     a.words[skip] = enc_b(OP_BRANCH, 5, S2, ZERO, (after - (skip as u32 * 4)) as i32);
                 }
-            }
-            Op::ChargeFuelBulk(len_slot) => {
-                a.load_slot_u32(T0, len_slot);
-                a.srli(T0, T0, 6);
-                a.sub(S2, S2, T0);
-                let skip = a.words.len();
-                a.bge(S2, ZERO, 0);
-                a.emit_trap(TrapKind::FuelExhausted, trap_epilogue_off);
-                let after = a.pc_off();
-                a.words[skip] = enc_b(OP_BRANCH, 5, S2, ZERO, (after - (skip as u32 * 4)) as i32);
             }
             Op::ConstI32(dst, v) => {
                 let r = a.write_reg(dst, true, 0, 0);
@@ -1372,7 +1644,8 @@ fn emit_function(
                 a.flush_and_clear();
                 // Pop explicit call frame from `s10`:
                 // [0]: ret_pc_off, [8]: saved_s11, [16]: ret_dst_ptr, [24]: ret_count
-                a.addi(S10, S10, -CALL_FRAME_BYTES);
+                let frame_bytes = if quantum_yield { QUANTUM_CALL_FRAME_BYTES } else { CALL_FRAME_BYTES };
+                a.addi(S10, S10, -frame_bytes);
                 a.ld(T6, S10, 0);  // return_pc_offset
                 a.ld(T4, S10, 8);  // saved_s11
                 a.ld(T5, S10, 16); // ret_dst_ptr
@@ -1401,7 +1674,14 @@ fn emit_function(
                 if target_fn < num_imports {
                     emit_import_call(a, target_fn, arg_base, argc, ret_base, retc, exit_epilogue_off);
                 } else {
-                    emit_defined_call(
+                    let qmeta = if quantum_yield {
+                        let site_id = next_call_site;
+                        next_call_site += 1;
+                        Some((def_idx, site_id, func.frame_slots))
+                    } else {
+                        None
+                    };
+                    let ret_pc = emit_defined_call(
                         a,
                         (target_fn - num_imports) as usize,
                         caller_frame_bytes,
@@ -1409,8 +1689,12 @@ fn emit_function(
                         argc,
                         ret_base,
                         retc,
+                        qmeta,
                         direct_call_patches,
                     );
+                    if let Some((_, site_id, _)) = qmeta {
+                        br_table_offsets[resume_table_start + site_id] = ret_pc;
+                    }
                 }
             }
             Op::CallIndirect { type_idx, table, idx, arg_base, argc, ret_base, retc } => {
@@ -1443,7 +1727,17 @@ fn emit_function(
                 let def_pc = a.pc_off();
                 a.words[is_defined] = enc_b(OP_BRANCH, 5, A0, ZERO, (def_pc - (is_defined as u32 * 4)) as i32);
                 a.addi(T6, A0, 0); // target code offset in T6
-                emit_defined_call_target_in_t6(a, caller_frame_bytes, arg_base, argc, ret_base, retc);
+                let qmeta = if quantum_yield {
+                    let site_id = next_call_site;
+                    next_call_site += 1;
+                    Some((def_idx, site_id, func.frame_slots))
+                } else {
+                    None
+                };
+                let ret_pc = emit_defined_call_target_in_t6(a, caller_frame_bytes, arg_base, argc, ret_base, retc, qmeta);
+                if let Some((_, site_id, _)) = qmeta {
+                    br_table_offsets[resume_table_start + site_id] = ret_pc;
+                }
 
                 let after_call = a.pc_off();
                 a.patch_u32(done_import, T6, after_call);
@@ -1620,6 +1914,10 @@ fn emit_function(
     a.cache_enabled = false;
     a.dead_after_pc.clear();
     op_offsets[n_ops] = a.pc_off();
+    if quantum_yield {
+        debug_assert_eq!(next_yield_site, num_yield_sites);
+        debug_assert_eq!(next_call_site, total_sites);
+    }
 
     for (patch_idx, target_ir) in intra_patches {
         a.patch_u32(patch_idx, T6, op_offsets[target_ir]);
@@ -1715,11 +2013,12 @@ fn emit_defined_call(
     argc: u32,
     ret_base: Slot,
     retc: u32,
+    quantum_call_meta: Option<(usize, usize, u32)>,
     direct_call_patches: &mut Vec<(usize, usize)>,
-) {
+) -> u32 {
     let p = a.emit_patchable_u32(T6);
     direct_call_patches.push((p, target_def_idx));
-    emit_defined_call_target_in_t6(a, caller_frame_bytes, arg_base, argc, ret_base, retc);
+    emit_defined_call_target_in_t6(a, caller_frame_bytes, arg_base, argc, ret_base, retc, quantum_call_meta)
 }
 
 fn emit_defined_call_target_in_t6(
@@ -1729,7 +2028,8 @@ fn emit_defined_call_target_in_t6(
     argc: u32,
     ret_base: Slot,
     retc: u32,
-) {
+    quantum_call_meta: Option<(usize, usize, u32)>,
+) -> u32 {
     // 1. Compute `callee_base = s11 + caller_frame_bytes` into `T3`.
     if (-2048..=2047).contains(&caller_frame_bytes) {
         a.addi(T3, S11, caller_frame_bytes as i32);
@@ -1750,6 +2050,7 @@ fn emit_defined_call_target_in_t6(
     }
     // 3. Push explicit call-frame record onto `s10`:
     //    [0]: return_pc_off, [8]: saved_s11, [16]: ret_dst_ptr, [24]: retc
+    //    (and in AOT quantum mode: [32]: caller_func_idx, [40]: site_id, [48]: caller_frame_slots, [56]: ret_base)
     let ret_patch = a.emit_patchable_u32(T0);
     a.sd(T0, S10, 0);
     a.sd(S11, S10, 8);
@@ -1761,7 +2062,19 @@ fn emit_defined_call_target_in_t6(
     a.sd(T1, S10, 16);
     a.li32(T2, retc as i32);
     a.sd(T2, S10, 24);
-    a.addi(S10, S10, CALL_FRAME_BYTES);
+    if let Some((caller_func_idx, site_id, caller_frame_slots)) = quantum_call_meta {
+        a.li32(T0, caller_func_idx as i32);
+        a.sd(T0, S10, 32);
+        a.li32(T0, site_id as i32);
+        a.sd(T0, S10, 40);
+        a.li32(T0, caller_frame_slots as i32);
+        a.sd(T0, S10, 48);
+        a.li32(T0, ret_base as i32);
+        a.sd(T0, S10, 56);
+        a.addi(S10, S10, QUANTUM_CALL_FRAME_BYTES);
+    } else {
+        a.addi(S10, S10, CALL_FRAME_BYTES);
+    }
     // 4. Switch `s11 = callee_base` and jump to `CODE_BASE + T6`!
     a.addi(S11, T3, 0);
     a.add(T6, S6, T6);
@@ -1769,6 +2082,7 @@ fn emit_defined_call_target_in_t6(
     // 5. Return point:
     let ret_pc = a.pc_off();
     a.patch_u32(ret_patch, T0, ret_pc);
+    ret_pc
 }
 
 fn emit_bounds_check(a: &mut Asm, addr_slot: Slot, offset: u64, width: u64, trap_epilogue_off: u32) {

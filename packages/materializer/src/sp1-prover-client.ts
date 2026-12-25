@@ -1,7 +1,7 @@
 /**
- * Live TypeScript HTTP client for a warm `wasi-sp1-prover serve [--gpu] [--aggregator <elf>] [--compiler <elf>] [--quantum <elf>] [--max-queue-depth <N>] [--bearer-token <token>]` worker.
+ * Live TypeScript HTTP/HTTPS client for a warm `wasi-sp1-prover serve [--gpu] [--aggregator <elf>] [--compiler <elf>] [--quantum <elf>] [--max-queue-depth <N>] [--bearer-token <token>] [--tls-cert <cert.pem> --tls-key <key.pem> [--tls-client-ca <ca.pem>]]` worker.
  *
- * Supports:
+ * Supports both `http://` and `https://` (TLS and mTLS) worker endpoints:
  * - `GET /health`
  * - `GET /metrics` (open JSON telemetry)
  * - `POST /vk` (stamp + cached SP1 VK derivation)
@@ -34,6 +34,8 @@ export interface Sp1ProverHealth {
   readonly hasCompiler?: boolean
   readonly hasQuantum?: boolean
   readonly maxQueueDepth?: number
+  readonly tls?: boolean
+  readonly mtls?: boolean
 }
 
 export interface Sp1ProverMetrics {
@@ -118,7 +120,27 @@ export interface Sp1QuantumStepResponse {
 }
 
 export interface Sp1ProverClientOptions {
-  /** Custom `fetch` implementation (defaults to global `fetch`). */
+  /**
+   * Custom `fetch` implementation (defaults to global `fetch`).
+   *
+   * When connecting to an `https://` worker with a private/self-signed CA or mutual TLS (`--tls-client-ca`),
+   * Node.js callers can inject a `fetch` bound to a custom `undici` `Agent` dispatcher:
+   *
+   * ```ts
+   * import { Agent, fetch as undiciFetch } from 'undici'
+   *
+   * const dispatcher = new Agent({
+   *   connect: {
+   *     ca: caPem,       // private/self-signed server CA
+   *     cert: clientPem, // optional client certificate for mTLS
+   *     key: clientKey,  // optional client private key for mTLS
+   *   },
+   * })
+   * const client = createSp1ProverClient('https://prover.internal:7199', {
+   *   fetch: (input, init) => undiciFetch(input as any, { ...(init as any), dispatcher }) as unknown as Promise<Response>,
+   * })
+   * ```
+   */
   readonly fetch?: typeof fetch
   /** Request timeout in milliseconds (default `600_000` for GPU/CPU proving). */
   readonly timeoutMs?: number
@@ -183,8 +205,15 @@ async function requestJson<T>(
   }
 }
 
+/**
+ * Create an HTTP/HTTPS client for a warm `wasi-sp1-prover serve` worker.
+ *
+ * Accepts both `http://` and `https://` base URLs (trailing slashes are normalized).
+ * For self-signed server CAs or mTLS client certificates in Node.js, pass a custom `options.fetch`
+ * backed by an `undici` `Agent` dispatcher (see {@link Sp1ProverClientOptions.fetch}).
+ */
 export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientOptions = {}): Sp1ProverClient {
-  const cleanUrl = baseUrl.replace(/\/+$/u, '')
+  const cleanUrl = baseUrl.trim().replace(/\/+$/u, '')
   const fetchFn = options.fetch ?? globalThis.fetch
   const timeoutMs = options.timeoutMs ?? 600_000
   if (typeof fetchFn !== 'function') throw new Error('SP1_PROVER_FETCH_UNAVAILABLE')

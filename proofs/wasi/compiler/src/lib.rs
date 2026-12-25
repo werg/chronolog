@@ -12,6 +12,7 @@ pub mod abi;
 pub mod exec;
 pub mod frontend;
 pub mod ir;
+pub mod quantum_aot;
 pub mod rv64im;
 pub mod simd;
 pub mod softfloat;
@@ -20,5 +21,11 @@ pub mod sp1_elf;
 pub use abi::{CompileStats, HostHelperId, ImportFunc, SlotHeader, TargetArch, TrapKind};
 pub use frontend::compile_module;
 pub use ir::{CompiledFunc, CompiledModule, Op};
-pub use rv64im::{emit_rv64im, Rv64Config, Rv64Image};
+pub use quantum_aot::{
+    aot_checkpoint_root, decode_aot_checkpoint, decode_aot_quantum_witness, encode_aot_checkpoint,
+    encode_aot_quantum_witness, run_aot_quantum_step, run_aot_quantum_step_compiled,
+    run_aot_quantum_step_with_drive, AotCallFrame, AotQuantumSnapshot, AotQuantumStepResult,
+    AotQuantumWitness, AOT_QUANTUM_CKPT_MAGIC, AOT_QUANTUM_WITNESS_MAGIC,
+};
+pub use rv64im::{emit_rv64im, emit_rv64im_quantum, Rv64Config, Rv64Image, AOT_YIELD_FUEL};
 pub use sp1_elf::{stamp_sp1_elf, BundleMeta, StampedModuleMeta};

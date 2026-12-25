@@ -62,6 +62,7 @@ jobs:
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"
           node tools/build-receipt-verifier.mjs
           node tools/build-sp1-receipt-verifier.mjs
+          node tools/build-sp1-vk-setup.mjs
           git diff --exit-code -- packages/materializer/src/receipt-verifier-artifact.ts packages/materializer/src/sp1-receipt-verifier-artifact.ts packages/materializer/src/sp1-receipt-verifier-wasm.ts packages/materializer/assets
           cargo test --locked --release --manifest-path proofs/wasi/Cargo.toml -p chronolog-wasi-verifier
           pnpm exec vitest run packages/verify/src/receipt-verifier-pins.test.ts

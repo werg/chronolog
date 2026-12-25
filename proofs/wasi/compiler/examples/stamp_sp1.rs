@@ -11,10 +11,11 @@ use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
 use chronolog_wasm_compiler::abi::TargetArch;
 use chronolog_wasm_compiler::exec::quantum::{encode_quantum_witness, run_quantum_step};
 use chronolog_wasm_compiler::frontend::compile_module;
-use chronolog_wasm_compiler::rv64im::{emit_rv64im, Rv64Config};
+use chronolog_wasm_compiler::quantum_aot::{encode_aot_quantum_witness, run_aot_quantum_step};
+use chronolog_wasm_compiler::rv64im::{emit_rv64im, emit_rv64im_quantum, Rv64Config};
 use chronolog_wasm_compiler::sp1_elf::{stamp_sp1_elf, MODE_B_HASH_MAGIC};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -459,6 +460,61 @@ fn main() {
                     }
                 }
                 i += 5;
+            }
+            "--quantum-aot-chain" => {
+                let aot_base_elf = std::fs::read(&args[i + 1]).expect("read aot base elf");
+                let name = &args[i + 2];
+                let wasm_rel = &args[i + 3];
+                let max_step_fuel: u64 = args[i + 4].parse().expect("max_step_fuel");
+                let max_steps: u64 = args[i + 5].parse().expect("max_steps");
+                let module = std::fs::read(fixtures_dir.join(wasm_rel)).unwrap_or_else(|e| panic!("read {wasm_rel}: {e}"));
+                let max_memory_bytes: u64 = 16 * 1024 * 1024;
+                let t0 = Instant::now();
+                let compiled = compile_module(&module, max_memory_bytes, false, TargetArch::Rv64Im).expect("compile aot quantum");
+                let img = emit_rv64im_quantum(&compiled, Rv64Config { unaligned_memory: false });
+                let stamped_elf = stamp_sp1_elf(&aot_base_elf, &[(&compiled, &img)]).expect("stamp aot quantum elf");
+                let stamp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                std::fs::write(out_dir.join(format!("{name}.elf")), &stamped_elf).unwrap();
+                println!("[sp1-quantum-aot] {name}: elf={} B, stamp={stamp_ms:.2} ms", stamped_elf.len());
+                let empty_drive = BTreeMap::new();
+                let mut prev_ram: Vec<u8> = Vec::new();
+                let mut prev_ckpt: Option<Vec<u8>> = None;
+                for step_index in 0..max_steps {
+                    let witness = encode_aot_quantum_witness(
+                        max_memory_bytes,
+                        step_index,
+                        max_step_fuel,
+                        &prev_ram,
+                        prev_ckpt.as_deref(),
+                        &[],
+                        &empty_drive,
+                    );
+                    let res = run_aot_quantum_step(
+                        &module,
+                        max_memory_bytes,
+                        step_index,
+                        max_step_fuel,
+                        &prev_ram,
+                        prev_ckpt.as_deref(),
+                        &[],
+                    )
+                    .expect("run_aot_quantum_step");
+                    std::fs::write(out_dir.join(format!("{name}-step-{step_index}.witness")), &witness).unwrap();
+                    std::fs::write(out_dir.join(format!("{name}-step-{step_index}.journal")), &res.journal).unwrap();
+                    println!(
+                        "[sp1-quantum-aot] {name}-step-{step_index}: witness={} B, halted={}, fuel={}, journal={}",
+                        witness.len(),
+                        res.halted,
+                        res.fuel_used,
+                        String::from_utf8_lossy(&res.journal)
+                    );
+                    prev_ram = res.next_ram;
+                    prev_ckpt = Some(res.next_checkpoint);
+                    if res.halted {
+                        break;
+                    }
+                }
+                i += 6;
             }
             other => panic!("unknown arg {other}"),
         }

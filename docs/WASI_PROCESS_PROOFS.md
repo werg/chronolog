@@ -525,11 +525,22 @@ Chromium, and Cloudflare `workerd`).
 
 - **Warm worker (`wasi-sp1-prover serve`)**: Enforces 16 MiB body cap (`413`), 64 KiB header cap,
   30 s read timeout (`408`), bounded queue backpressure (`--max-queue-depth`, returning `503` +
-  `Retry-After: 5`), client-disconnect cancellation before burning GPU time, and optional
-  constant-time Bearer token auth (`--bearer-token` / `CHRONOLOG_SP1_PROVER_TOKEN`, returning `401`
-  on unauthorized `POST`s while keeping `GET /health` and `GET /metrics` open). Exposes `/health`,
-  `/metrics`, `/vk`, `/prove`, `/prove-batch`, `/prove-chain`, `/prove-compile`, and
-  `/prove-quantum-step`, mirrored by `createSp1ProverClient`.
+  `Retry-After: 5`), client-disconnect cancellation before burning GPU time, pure-Rust native TLS
+  and optional mutual TLS (`--tls-cert`, `--tls-key`, `--tls-client-ca`, `tokio-rustls` + `ring`),
+  and optional constant-time Bearer token auth (`--bearer-token` / `CHRONOLOG_SP1_PROVER_TOKEN`,
+  returning `401` on unauthorized `POST`s while keeping `GET /health` and `GET /metrics` open).
+  Exposes `/health`, `/metrics`, `/vk`, `/prove`, `/prove-batch`, `/prove-chain`, `/prove-compile`,
+  and `/prove-quantum-step`, mirrored by `createSp1ProverClient`.
+- **Trustless Wasm32 ELF-to-VK setup (`sp1-vk-setup.wasm`)**: Pure-Rust, import-free `160.5 KiB`
+  wasm32 module (`proofs/wasi/sp1/vk-setup`, `computeSp1ElfVk` / `deriveTrustedVkBindingFromElf`)
+  that reproduces `SP1LightNode::setup(elf).hash_koalabear()` bit-for-bit in ~10.9 MiB peak linear
+  memory, eliminating out-of-band `trustedVkBindings` in browsers, Workers, and Node.
+- **Mode B AOT quanta & `ContinuationChain` unification**: `emit_rv64im_quantum` +
+  `wasi-sp1-quantum-aot` (`251.7 KiB` base ELF, `0.32 ms` stamp time) compile resident Wasm quanta
+  to native RV64IM with per-function yield/resume dispatch (`AQCK` v1 / `CHQA`), folding directly
+  into `wasi-sp1-aggregator` (`chain-aot-3`: 542k–587k total insns/step vs 809k–873k in the IR
+  quantum guest, ~1.9x faster on `wat/float.wasm`). `ContinuationChain.advanceFromSp1Chain` advances
+  a `ContinuationChain` frontier directly from a verified `WasiProcessChainProof`.
 - **On-log plumbing & opt-in orchestration**: `DerivationClaimIndex` auto-ingests
   `chronolog-wasi-process-proof/v2`, `chronolog-wasi-process-batch-proof/v1`,
   `chronolog-wasi-sp1-vk/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
@@ -537,11 +548,13 @@ Chromium, and Cloudflare `workerd`).
   DAGs and drive Prolly nodes from cold CAS; `LogSession` and `PastReads` filter VK attestations
   through live `authorityView` + withdrawn-entry checks and support opt-in background proving via
   `modules.derive.sp1Prover`.
-- **Host extensions & quantum VFS**: `wasi-sp1-base` supports `chronolog_proc.inflate_raw`,
-  recursive `chronolog_proc.zk_verify` (with `CGZ1` + Adler-32 validation), and `chronolog_proc.cas_get`
-  / `cas_put` (via hash-verified `SP1X` `admittedCas` trailer without modifying `proofs/wasi/core/`).
-  `wasi-sp1-quantum` supports both `CHQW` v1 and `/mnt` read-only VFS `CHQ2` v2 + `chronolog_proc.sha256`
-  with persistent open file descriptors across `CQCK` v2 checkpoints.
+- **Host extensions & quantum VFS**: `wasi-sp1-base` supports `chronolog_proc.inflate_raw`, exact
+  bit-for-bit `fflate@0.8.3` level-6 `chronolog_proc.deflate_raw` (`deflate-smoke`, 311/311
+  differential fuzz parity), recursive `chronolog_proc.zk_verify` (with `CGZ1` + Adler-32
+  validation), and `chronolog_proc.cas_get` / `cas_put` (via hash-verified `SP1X` `admittedCas`
+  trailer without modifying `proofs/wasi/core/`). `wasi-sp1-quantum` supports both `CHQW` v1 and
+  `/mnt` read-only VFS `CHQ2` v2 + `chronolog_proc.sha256` with persistent open file descriptors
+  across `CQCK` v2 checkpoints.
 - **4-layer verification & CI**: Layer 1 `specs/tla/Sp1ProofTrust.tla`, Layer 3 `DstCluster`
   revocation/withdrawal/compile/chain replication (`wasi-process-sp1-replication.test.ts`), Layer 4
   Lean 4 `ChronologCore.lean` (`chain_telescope`, `chain_append_valid`, `revocation_monotone`,

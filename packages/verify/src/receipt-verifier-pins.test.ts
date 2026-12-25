@@ -22,6 +22,7 @@ import {
   WASI_SP1_COMPILER_ELF_SHA256,
   WASI_SP1_COMPILER_VK,
   WASI_SP1_GUEST_SOURCES_SHA256,
+  WASI_SP1_QUANTUM_AOT_BASE_ELF_SHA256,
   WASI_SP1_QUANTUM_ELF_SHA256,
   WASI_SP1_QUANTUM_VK,
   WASI_SP1_REFERENCE_ELF_SHA256,
@@ -77,6 +78,7 @@ it('all pinned SP1 guest ELF SHA-256 digests and verifying keys are valid distin
     WASI_SP1_REFERENCE_ELF_SHA256,
     WASI_SP1_COMPILER_ELF_SHA256,
     WASI_SP1_QUANTUM_ELF_SHA256,
+    WASI_SP1_QUANTUM_AOT_BASE_ELF_SHA256,
     WASI_SP1_AGGREGATOR_ELF_SHA256,
   ]
   const vks = [
@@ -85,7 +87,7 @@ it('all pinned SP1 guest ELF SHA-256 digests and verifying keys are valid distin
     WASI_SP1_QUANTUM_VK,
     WASI_SP1_AGGREGATOR_VK,
   ]
-  expect(elfDigests).toHaveLength(5)
+  expect(elfDigests).toHaveLength(6)
   expect(vks).toHaveLength(4)
   const allDigests = [...elfDigests, ...vks, WASI_SP1_GUEST_SOURCES_SHA256]
   for (const digest of allDigests) {

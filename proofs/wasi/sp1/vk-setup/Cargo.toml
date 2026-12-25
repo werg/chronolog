@@ -1,0 +1,30 @@
+[package]
+name = "chronolog-wasi-sp1-vk-setup"
+version = "0.1.0"
+edition = "2021"
+description = "Import-free wasm32 SP1 Hypercube v6.10.0 RV64IM ELF-to-VK setup computer"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+elf = "0.7.4"
+getrandom = { version = "0.2", features = ["custom"] }
+hashbrown = "0.14.5"
+rrs-lib = { version = "0.2.0", package = "rrs-succinct" }
+slop-algebra = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33" }
+slop-challenger = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33" }
+slop-symmetric = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33" }
+sp1-primitives = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33", default-features = false }
+
+[dev-dependencies]
+hex = "0.4.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -137,7 +137,7 @@ const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
 }
 
 /** Additional deterministic host imports supported natively inside `wasi-sp1-base` (`sp1-rv64-wasi/v1`). */
-const SP1_HOST_EXTENSION_IMPORTS: ReadonlySet<string> = new Set(['zk_verify', 'inflate_raw', 'cas_get', 'cas_put'])
+const SP1_HOST_EXTENSION_IMPORTS: ReadonlySet<string> = new Set(['zk_verify', 'deflate_raw', 'inflate_raw', 'cas_get', 'cas_put'])
 
 interface ImportWatch {
   /** Host calls in progress: a child instance is created inside its parent's call. */
@@ -457,7 +457,7 @@ export async function runWasiProcessForProof(
     readonly salt?: Uint8Array
     /** How the witness names a module (default `base64:`). */
     readonly moduleName?: (ref: string, bytes: Uint8Array) => string
-    /** Allow SP1-native host extensions (`chronolog_proc.zk_verify`, `chronolog_proc.inflate_raw`, `chronolog_proc.cas_get`, `chronolog_proc.cas_put`). */
+    /** Allow SP1-native host extensions (`chronolog_proc.zk_verify`, `chronolog_proc.deflate_raw`, `chronolog_proc.inflate_raw`, `chronolog_proc.cas_get`, `chronolog_proc.cas_put`). */
     readonly allowSp1HostImports?: boolean
   },
 ): Promise<WasiProcessRun> {

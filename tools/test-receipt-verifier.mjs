@@ -30,15 +30,16 @@ const risc0Proofs = await Promise.all((await readdir(fixtures)).sort().map(async
   const proof = JSON.parse(await readFile(`${fixtures}/${name}/proof.json`, 'utf8'))
   return {
     name, profile: /** @type {const} */ ('risc0-wasi/v1'),
-    receipt: [...await readFile(`${fixtures}/${name}/receipt.bin`)], journal: [...await readFile(`${fixtures}/${name}/journal.json`)],
-    ...(proof.engine === 'jet' ? { image: [...Buffer.from(proof.image, 'hex')] } : {}),
+    receipt: (await readFile(`${fixtures}/${name}/receipt.bin`)).toString('base64'),
+    journal: (await readFile(`${fixtures}/${name}/journal.json`)).toString('base64'),
+    ...(proof.engine === 'jet' ? { image: Buffer.from(proof.image, 'hex').toString('base64') } : {}),
   }
 }))
 const sp1Proofs = await Promise.all((await readdir(sp1Fixtures)).sort().map(async name => ({
   name: `sp1:${name}`, profile: /** @type {const} */ ('sp1-rv64-wasi/v1'),
-  receipt: [...await readFile(`${sp1Fixtures}/${name}/receipt.bin`)],
-  journal: [...await readFile(`${sp1Fixtures}/${name}/journal.json`)],
-  image: [...await readFile(`${sp1Fixtures}/${name}/vk.bin`)],
+  receipt: (await readFile(`${sp1Fixtures}/${name}/receipt.bin`)).toString('base64'),
+  journal: (await readFile(`${sp1Fixtures}/${name}/journal.json`)).toString('base64'),
+  image: (await readFile(`${sp1Fixtures}/${name}/vk.bin`)).toString('base64'),
 })))
 assert(risc0Proofs.some(p => p.image === undefined) && risc0Proofs.some(p => p.image !== undefined), 'a proof on the reference image and one on a jet')
 assert(sp1Proofs.length > 0, 'at least one SP1 Mode B receipt')

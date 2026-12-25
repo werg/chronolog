@@ -22,8 +22,8 @@
 //!     and computing the stamped ELF verifying key `vkHash`.
 //! - `prove-quantum-step <quantum-elf> <witness.bin> <out-dir> [--raw] [--gpu]`
 //!     Prove one bounded Wasm continuation quantum (`CHQW`) inside `wasi-sp1-quantum`.
-//! - `serve <base-elf> [--aggregator <agg-elf>] [--compiler <compiler-elf>] [--quantum <quantum-elf>] [--max-queue-depth <N>] [--addr 127.0.0.1:7199] [--bearer-token <token>] [--gpu]`
-//!     Warm persistent HTTP/1.1 JSON worker (`GET /health`, `GET /metrics`, `POST /vk`, `POST /prove`, `POST /prove-batch`, `POST /prove-chain`, `POST /prove-compile`, `POST /prove-quantum-step`)
+//! - `serve <base-elf> [--aggregator <agg-elf>] [--compiler <compiler-elf>] [--quantum <quantum-elf>] [--max-queue-depth <N>] [--addr 127.0.0.1:7199] [--bearer-token <token>] [--tls-cert <cert.pem> --tls-key <key.pem> [--tls-client-ca <ca.pem>]] [--gpu]`
+//!     Warm persistent HTTP/1.1 (or native rustls TLS/mTLS HTTPS) JSON worker (`GET /health`, `GET /metrics`, `POST /vk`, `POST /prove`, `POST /prove-batch`, `POST /prove-chain`, `POST /prove-compile`, `POST /prove-quantum-step`)
 //!     that initializes the prover once, enforces bounded queue backpressure, detects client disconnects, and caches verifying keys by ELF SHA-256.
 
 use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, cas_ref};
@@ -47,15 +47,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, MutexGuard, Semaphore};
+use tokio_rustls::TlsAcceptor;
 
 const COMPILER_ID: &str = "chronolog-wasm-compiler/0.1.0+rv64im-sp1-v6.10.0";
 const CGZ1_MAGIC: &[u8; 4] = b"CGZ1";
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const HTTP_READ_TIMEOUT_SECS: u64 = 30;
+const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 8;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1006,7 +1008,7 @@ enum ReadHttpResult {
     Timeout,
 }
 
-async fn read_http_request(sock: &mut TcpStream) -> ReadHttpResult {
+async fn read_http_request<S: AsyncRead + Unpin>(sock: &mut S) -> ReadHttpResult {
     let read_fut = async {
         let mut req_buf = Vec::new();
         let mut tmp = [0u8; 8192];
@@ -1094,8 +1096,8 @@ async fn read_http_request(sock: &mut TcpStream) -> ReadHttpResult {
     }
 }
 
-async fn write_http_json_with_headers(
-    sock: &mut TcpStream,
+async fn write_http_json_with_headers<S: AsyncWrite + Unpin>(
+    sock: &mut S,
     status: &str,
     extra_headers: &str,
     resp_json: &serde_json::Value,
@@ -1107,9 +1109,11 @@ async fn write_http_json_with_headers(
     );
     let _ = sock.write_all(header.as_bytes()).await;
     let _ = sock.write_all(&payload).await;
+    let _ = sock.flush().await;
+    let _ = sock.shutdown().await;
 }
 
-async fn write_http_json(sock: &mut TcpStream, status: &str, resp_json: &serde_json::Value) {
+async fn write_http_json<S: AsyncWrite + Unpin>(sock: &mut S, status: &str, resp_json: &serde_json::Value) {
     write_http_json_with_headers(sock, status, "", resp_json).await;
 }
 
@@ -1160,6 +1164,8 @@ struct ServerState {
     compiler_elf: Option<Arc<Vec<u8>>>,
     quantum_elf: Option<Arc<Vec<u8>>>,
     bearer_token: Option<Arc<String>>,
+    tls_enabled: bool,
+    mtls_enabled: bool,
     vk_cache: Mutex<BTreeMap<String, SP1VerifyingKey>>,
     queue_sem: Arc<Semaphore>,
     prove_lock: Mutex<()>,
@@ -1167,49 +1173,155 @@ struct ServerState {
     metrics: Arc<ServerMetrics>,
 }
 
-fn is_client_disconnected(sock: &TcpStream) -> bool {
-    let mut buf = [0u8; 1];
-    match sock.try_read(&mut buf) {
-        Ok(0) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-        Err(_) => true,
-        Ok(_) => false,
+fn build_tls_acceptor(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_path: Option<&Path>,
+) -> Result<TlsAcceptor, String> {
+    let cert_file = std::fs::File::open(cert_path)
+        .map_err(|e| format!("open --tls-cert {}: {e}", cert_path.display()))?;
+    let mut cert_reader = std::io::BufReader::new(cert_file);
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("parse --tls-cert {}: {e}", cert_path.display()))?;
+    if certs.is_empty() {
+        return Err(format!("--tls-cert {} contains no PEM certificates", cert_path.display()));
     }
+
+    let key_file = std::fs::File::open(key_path)
+        .map_err(|e| format!("open --tls-key {}: {e}", key_path.display()))?;
+    let mut key_reader = std::io::BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| format!("parse --tls-key {}: {e}", key_path.display()))?
+        .ok_or_else(|| format!("--tls-key {} contains no PEM private key", key_path.display()))?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("configure TLS protocol versions: {e}"))?;
+
+    let builder = if let Some(ca_path) = client_ca_path {
+        let ca_file = std::fs::File::open(ca_path)
+            .map_err(|e| format!("open --tls-client-ca {}: {e}", ca_path.display()))?;
+        let mut ca_reader = std::io::BufReader::new(ca_file);
+        let ca_certs: Vec<_> = rustls_pemfile::certs(&mut ca_reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("parse --tls-client-ca {}: {e}", ca_path.display()))?;
+        if ca_certs.is_empty() {
+            return Err(format!("--tls-client-ca {} contains no PEM certificates", ca_path.display()));
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in ca_certs {
+            roots
+                .add(cert)
+                .map_err(|e| format!("add client CA certificate from {}: {e}", ca_path.display()))?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider,
+        )
+        .build()
+        .map_err(|e| format!("build mTLS client verifier: {e}"))?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+
+    let mut server_config = builder
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("configure TLS server certificate/key: {e}"))?;
+    server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
-async fn wait_for_client_disconnect(sock: &TcpStream) {
-    let mut buf = [0u8; 16];
-    loop {
-        if sock.readable().await.is_err() {
-            return;
-        }
-        match sock.try_read(&mut buf) {
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(_) => return,
-        }
-    }
-}
-
-async fn acquire_prove_turn<'a>(prove_lock: &'a Mutex<()>, sock: &TcpStream) -> Option<MutexGuard<'a, ()>> {
-    if is_client_disconnected(sock) {
-        return None;
-    }
-    tokio::select! {
-        guard = prove_lock.lock() => {
-            if is_client_disconnected(sock) {
-                drop(guard);
-                None
-            } else {
-                Some(guard)
+async fn tcp_is_disconnected(tcp: &TcpStream) -> bool {
+    std::future::poll_fn(|cx| {
+        let mut buf = [0u8; 1];
+        let mut read_buf = ReadBuf::new(&mut buf);
+        match tcp.poll_peek(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(0) | Err(_)) => std::task::Poll::Ready(true),
+            std::task::Poll::Ready(Ok(_)) | std::task::Poll::Pending => {
+                std::task::Poll::Ready(false)
             }
         }
-        _ = wait_for_client_disconnect(sock) => None,
+    })
+    .await
+}
+
+trait DisconnectWatch {
+    fn is_disconnected(&mut self) -> impl std::future::Future<Output = bool> + Send;
+    fn wait_disconnect(&mut self) -> impl std::future::Future<Output = ()> + Send;
+}
+
+impl DisconnectWatch for TcpStream {
+    async fn is_disconnected(&mut self) -> bool {
+        tcp_is_disconnected(self).await
+    }
+
+    async fn wait_disconnect(&mut self) {
+        let mut buf = [0u8; 1];
+        loop {
+            match self.peek(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    let mut discard = [0u8; 64];
+                    match self.read(&mut discard).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
     }
 }
 
-async fn handle_connection(mut sock: TcpStream, state: Arc<ServerState>) {
+impl DisconnectWatch for tokio_rustls::server::TlsStream<TcpStream> {
+    async fn is_disconnected(&mut self) -> bool {
+        tcp_is_disconnected(self.get_ref().0).await
+    }
+
+    async fn wait_disconnect(&mut self) {
+        let mut buf = [0u8; 1];
+        loop {
+            match self.get_ref().0.peek(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    // Process incoming TLS record (e.g. close_notify alert or post-handshake message)
+                    // through TlsStream rather than consuming encrypted bytes from the raw TcpStream.
+                    let mut plain = [0u8; 64];
+                    match self.read(&mut plain).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn acquire_prove_turn<'a, S: DisconnectWatch>(
+    prove_lock: &'a Mutex<()>,
+    sock: &mut S,
+) -> Option<MutexGuard<'a, ()>> {
+    if sock.is_disconnected().await {
+        return None;
+    }
+    let guard = tokio::select! {
+        guard = prove_lock.lock() => guard,
+        _ = sock.wait_disconnect() => return None,
+    };
+    if sock.is_disconnected().await {
+        drop(guard);
+        None
+    } else {
+        Some(guard)
+    }
+}
+
+async fn handle_http_connection<S>(mut sock: S, state: Arc<ServerState>)
+where
+    S: AsyncRead + AsyncWrite + DisconnectWatch + Unpin + Send,
+{
     let (first_line, auth_header, body) = match read_http_request(&mut sock).await {
         ReadHttpResult::Ok { first_line, auth_header, body } => (first_line, auth_header, body),
         ReadHttpResult::Empty => return,
@@ -1248,6 +1360,8 @@ async fn handle_connection(mut sock: TcpStream, state: Arc<ServerState>) {
             "hasCompiler": state.compiler_elf.is_some(),
             "hasQuantum": state.quantum_elf.is_some(),
             "maxQueueDepth": state.max_queue_depth,
+            "tls": state.tls_enabled,
+            "mtls": state.mtls_enabled,
         });
         write_http_json(&mut sock, "200 OK", &resp).await;
         return;
@@ -1345,7 +1459,7 @@ async fn handle_connection(mut sock: TcpStream, state: Arc<ServerState>) {
                 return;
             }
         };
-        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &mut sock).await else {
             state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -1407,7 +1521,7 @@ async fn handle_connection(mut sock: TcpStream, state: Arc<ServerState>) {
                 return;
             }
         };
-        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &mut sock).await else {
             state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -1473,7 +1587,7 @@ async fn handle_connection(mut sock: TcpStream, state: Arc<ServerState>) {
                 return;
             }
         };
-        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &mut sock).await else {
             state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -1535,7 +1649,7 @@ async fn handle_connection(mut sock: TcpStream, state: Arc<ServerState>) {
                 return;
             }
         };
-        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &mut sock).await else {
             state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -1628,7 +1742,7 @@ async fn handle_connection(mut sock: TcpStream, state: Arc<ServerState>) {
                 return;
             }
         };
-        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &mut sock).await else {
             state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -1678,11 +1792,14 @@ async fn run_http_server(
     compiler_elf: Option<Arc<Vec<u8>>>,
     quantum_elf: Option<Arc<Vec<u8>>>,
     bearer_token: Option<Arc<String>>,
+    tls_acceptor: Option<TlsAcceptor>,
+    mtls_enabled: bool,
     max_queue_depth: usize,
     addr: &str,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr).await.map_err(|e| format!("bind {addr}: {e}"))?;
     let max_queue_depth = max_queue_depth.max(1);
+    let tls_enabled = tls_acceptor.is_some();
     let state = Arc::new(ServerState {
         node,
         base_elf,
@@ -1690,28 +1807,67 @@ async fn run_http_server(
         compiler_elf,
         quantum_elf,
         bearer_token,
+        tls_enabled,
+        mtls_enabled,
         vk_cache: Mutex::new(BTreeMap::new()),
         queue_sem: Arc::new(Semaphore::new(max_queue_depth)),
         prove_lock: Mutex::new(()),
         max_queue_depth,
         metrics: Arc::new(ServerMetrics::new()),
     });
+    let scheme = if tls_enabled { "https" } else { "http" };
     eprintln!(
-        "wasi-sp1-prover warm worker listening on http://{addr} (baseHost=sha256:{}, aggregator={}, compiler={}, quantum={}, maxQueueDepth={}, auth={})",
+        "wasi-sp1-prover warm worker listening on {scheme}://{addr} (baseHost=sha256:{}, aggregator={}, compiler={}, quantum={}, maxQueueDepth={}, auth={}, tls={}, mtls={})",
         sha256_hex(&state.base_elf),
         state.agg_elf.is_some(),
         state.compiler_elf.is_some(),
         state.quantum_elf.is_some(),
         state.max_queue_depth,
-        state.bearer_token.is_some()
+        state.bearer_token.is_some(),
+        state.tls_enabled,
+        state.mtls_enabled
     );
     loop {
         let (sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
         let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            handle_connection(sock, state).await;
-        });
+        if let Some(acceptor) = tls_acceptor.clone() {
+            tokio::spawn(async move {
+                match tokio::time::timeout(
+                    Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
+                    acceptor.accept(sock),
+                )
+                .await
+                {
+                    Ok(Ok(tls_stream)) => {
+                        handle_http_connection(tls_stream, state).await;
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("wasi-sp1-prover TLS handshake failed: {e}");
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "wasi-sp1-prover TLS handshake timed out after {TLS_HANDSHAKE_TIMEOUT_SECS}s"
+                        );
+                    }
+                }
+            });
+        } else {
+            tokio::spawn(async move {
+                handle_http_connection(sock, state).await;
+            });
+        }
     }
+}
+
+fn optional_cli_or_env(args: &[String], flag: &str, env_var: &str) -> Result<Option<String>, String> {
+    if let Some(idx) = args.iter().position(|a| a == flag) {
+        let val = args
+            .get(idx + 1)
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("{flag} requires a file path argument"))?;
+        return Ok(Some(val.clone()));
+    }
+    Ok(std::env::var(env_var).ok().filter(|v| !v.is_empty()))
 }
 
 fn usage() -> ! {
@@ -1724,7 +1880,7 @@ fn usage() -> ! {
     eprintln!("  prove-chain <aggregator-elf> <out-dir> <step-dir>... [--raw] [--gpu]");
     eprintln!("  prove-compile <base-elf> <compiler-elf> <input.json> <out-dir> [--raw] [--gpu]");
     eprintln!("  prove-quantum-step <quantum-elf> <witness.bin> <out-dir> [--raw] [--gpu]");
-    eprintln!("  serve <base-elf> [--aggregator <agg-elf>] [--compiler <compiler-elf>] [--quantum <quantum-elf>] [--max-queue-depth <N>] [--addr 127.0.0.1:7199] [--bearer-token <token>] [--gpu]");
+    eprintln!("  serve <base-elf> [--aggregator <agg-elf>] [--compiler <compiler-elf>] [--quantum <quantum-elf>] [--max-queue-depth <N>] [--addr 127.0.0.1:7199] [--bearer-token <token>] [--tls-cert <cert.pem> --tls-key <key.pem> [--tls-client-ca <ca.pem>]] [--gpu]");
     std::process::exit(1)
 }
 
@@ -2094,6 +2250,54 @@ async fn main() {
                 .or_else(|| std::env::var("CHRONOLOG_SP1_PROVER_TOKEN").ok())
                 .filter(|t| !t.is_empty())
                 .map(Arc::new);
+            let tls_cert = match optional_cli_or_env(&args, "--tls-cert", "CHRONOLOG_SP1_PROVER_TLS_CERT") {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let tls_key = match optional_cli_or_env(&args, "--tls-key", "CHRONOLOG_SP1_PROVER_TLS_KEY") {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let tls_client_ca =
+                match optional_cli_or_env(&args, "--tls-client-ca", "CHRONOLOG_SP1_PROVER_TLS_CLIENT_CA") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                };
+            let (tls_acceptor, mtls_enabled) = match (tls_cert.as_deref(), tls_key.as_deref()) {
+                (Some(cert), Some(key)) => {
+                    match build_tls_acceptor(Path::new(cert), Path::new(key), tls_client_ca.as_deref().map(Path::new)) {
+                        Ok(acceptor) => (Some(acceptor), tls_client_ca.is_some()),
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    eprintln!(
+                        "error: both --tls-cert (CHRONOLOG_SP1_PROVER_TLS_CERT) and --tls-key (CHRONOLOG_SP1_PROVER_TLS_KEY) must be provided together"
+                    );
+                    std::process::exit(1);
+                }
+                (None, None) => {
+                    if tls_client_ca.is_some() {
+                        eprintln!(
+                            "error: --tls-client-ca (CHRONOLOG_SP1_PROVER_TLS_CLIENT_CA) requires --tls-cert and --tls-key"
+                        );
+                        std::process::exit(1);
+                    }
+                    (None, false)
+                }
+            };
             if use_gpu {
                 #[cfg(feature = "gpu")]
                 {
@@ -2101,9 +2305,20 @@ async fn main() {
                     sp1_gpu_cudart::spawn(move |t| async move {
                         let wb = sp1_gpu_prover::cuda_worker_builder_with_machine(t.clone(), machine).await;
                         let node = Arc::new(SP1LocalNodeBuilder::from_worker_client_builder(wb).build().await.expect("GPU node"));
-                        run_http_server(node, base_elf, agg_elf, compiler_elf, quantum_elf, bearer_token, max_queue_depth, &addr)
-                            .await
-                            .expect("server failed");
+                        run_http_server(
+                            node,
+                            base_elf,
+                            agg_elf,
+                            compiler_elf,
+                            quantum_elf,
+                            bearer_token,
+                            tls_acceptor,
+                            mtls_enabled,
+                            max_queue_depth,
+                            &addr,
+                        )
+                        .await
+                        .expect("server failed");
                     })
                     .await
                     .unwrap();
@@ -2112,9 +2327,20 @@ async fn main() {
                 panic!("--gpu requires building wasi-sp1-prover with `--features gpu`");
             } else {
                 let node = Arc::new(build_cpu_node().await);
-                run_http_server(node, base_elf, agg_elf, compiler_elf, quantum_elf, bearer_token, max_queue_depth, &addr)
-                    .await
-                    .expect("server failed");
+                run_http_server(
+                    node,
+                    base_elf,
+                    agg_elf,
+                    compiler_elf,
+                    quantum_elf,
+                    bearer_token,
+                    tls_acceptor,
+                    mtls_enabled,
+                    max_queue_depth,
+                    &addr,
+                )
+                .await
+                .expect("server failed");
             }
         }
         _ => usage(),

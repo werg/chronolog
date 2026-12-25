@@ -1,12 +1,13 @@
-// Reproducibly build the five SP1 Hypercube v6.10.0 RV64IM guests:
-//   - wasi-sp1-base       (Mode B base host ELF for 1 ms Wasm->RV64IM stamping)
-//   - wasi-sp1-ref        (universal SP1 reference guest: runs any Wasm module under 1 pinned VK)
-//   - wasi-sp1-compiler   (proof-carrying Mode B compiler guest under 1 pinned VK)
-//   - wasi-sp1-quantum    (Merkle-paged Wasm continuation quantum guest under 1 pinned VK)
-//   - wasi-sp1-aggregator (recursive N-to-1 batch & multi-quantum chain guest under 1 pinned VK)
+// Reproducibly build the six SP1 Hypercube v6.10.0 RV64IM guests:
+//   - wasi-sp1-base        (Mode B base host ELF for 1 ms Wasm->RV64IM stamping)
+//   - wasi-sp1-ref         (universal SP1 reference guest: runs any Wasm module under 1 pinned VK)
+//   - wasi-sp1-compiler    (proof-carrying Mode B compiler guest under 1 pinned VK)
+//   - wasi-sp1-quantum     (Merkle-paged Wasm continuation quantum guest under 1 pinned VK)
+//   - wasi-sp1-quantum-aot (Mode B AOT quantum base host ELF for 1 ms AOT quantum stamping)
+//   - wasi-sp1-aggregator  (recursive N-to-1 batch & multi-quantum chain guest under 1 pinned VK)
 //
 // Usage:
-//   node tools/build-sp1-guests.mjs [--guest base|ref|compiler|quantum|aggregator|all] [--check]
+//   node tools/build-sp1-guests.mjs [--guest base|ref|compiler|quantum|quantum-aot|aggregator|all] [--check]
 import { Buffer } from 'node:buffer'
 import { spawnSync } from 'node:child_process'
 import console from 'node:console'
@@ -44,11 +45,12 @@ const GUESTS = [
   { id: 'ref', dir: 'guest-ref', bin: 'wasi-sp1-ref', pinConst: 'WASI_SP1_REFERENCE_ELF_SHA256' },
   { id: 'compiler', dir: 'guest-compiler', bin: 'wasi-sp1-compiler', pinConst: 'WASI_SP1_COMPILER_ELF_SHA256' },
   { id: 'quantum', dir: 'guest-quantum', bin: 'wasi-sp1-quantum', pinConst: 'WASI_SP1_QUANTUM_ELF_SHA256' },
+  { id: 'quantum-aot', dir: 'guest-quantum-aot', bin: 'wasi-sp1-quantum-aot', pinConst: 'WASI_SP1_QUANTUM_AOT_BASE_ELF_SHA256' },
   { id: 'aggregator', dir: 'aggregator', bin: 'wasi-sp1-aggregator', pinConst: 'WASI_SP1_AGGREGATOR_ELF_SHA256' },
 ]
 
 const selected = only === 'all' ? GUESTS : GUESTS.filter(g => g.id === only)
-if (selected.length === 0) throw new Error(`Unknown --guest ${only}; expected base|ref|compiler|quantum|aggregator|all`)
+if (selected.length === 0) throw new Error(`Unknown --guest ${only}; expected base|ref|compiler|quantum|quantum-aot|aggregator|all`)
 
 /**
  * Parse pinned `WASI_SP1_*` 64-hex constants directly from `packages/materializer/src/sp1-guest-artifacts.ts`.

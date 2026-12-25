@@ -1,14 +1,24 @@
 import { equalBytes, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, computeCasHash, contentResourceHashes, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
+import {
+  casRef, computeCasHash, contentResourceHashes, parseCasRef,
+  type CasPartition, type ContentAddressedStore,
+} from '@chronolog/records'
 import type { DeriveRequest } from './derive-bridge.js'
 import type { DerivationAnswer, DerivationTable } from './derivation-table.js'
 import { MissingDependencyError } from './sandbox-errors.js'
+import type { FuelMeter } from './wasm-sandbox.js'
+import {
+  verifyWasiProcessChainProof,
+  type WasiProcessChainProof,
+  type WasiProcessChainStatement,
+} from './wasi-process-proof.js'
 
 export const CONTINUATION_DEFINITION_FORMAT = 'chronolog-continuation-definition/v1'
 export const CONTINUATION_SEED_FORMAT = 'chronolog-continuation-seed/v1'
 export const CONTINUATION_OUTPUT_FORMAT = 'chronolog-continuation-output/v1'
 export const CONTINUATION_STEP_FORMAT = 'chronolog-continuation-step/v1'
+export const CONTINUATION_SP1_STATE_FORMAT = 'chronolog-continuation-sp1-state/v1'
 export const MAX_CONTINUATION_STEPS_PER_CALL = 256
 const MAX_METADATA_BYTES = 32_768
 const MAX_COUNTER = (1n << 128n) - 1n
@@ -73,6 +83,60 @@ export interface ContinuationView extends ContinuationFrontier {
   readonly pending: boolean
 }
 
+/** Canonical CAS state node binding a `ContinuationSeed`/`ContinuationStep` to SP1 quantum roots. */
+export interface ContinuationSp1State {
+  readonly format: typeof CONTINUATION_SP1_STATE_FORMAT
+  readonly module: string
+  readonly maxMemoryBytes: number
+  readonly stepIndex: number
+  readonly ramRoot: string
+  readonly checkpointRoot: string
+  readonly status: ContinuationStatus
+}
+
+export interface VerifyContinuationSp1ChainParams {
+  readonly definition: ContinuationDefinition
+  readonly fromStateRef: string
+  readonly toStateRef: string
+  readonly chainProof: WasiProcessChainProof
+  readonly partition?: CasPartition
+  readonly trustedStepVks?: ReadonlySet<string>
+  readonly trustedAggregatorVks?: ReadonlySet<string>
+  readonly expectedSteps?: number
+  readonly expectedFuelUsed?: number
+  readonly fuel?: FuelMeter
+}
+
+export interface VerifiedContinuationSp1Chain {
+  readonly statement: WasiProcessChainStatement
+  readonly fromState: ContinuationSp1State
+  readonly toState: ContinuationSp1State
+}
+
+export interface AdvanceContinuationFromSp1ChainParams {
+  readonly definition: ContinuationDefinition
+  readonly frontier: ContinuationFrontier
+  readonly chainProof: WasiProcessChainProof
+  readonly fromStateRef?: string
+  readonly toStatus?: ContinuationStatus
+  readonly intentionsRef?: string | null
+  readonly partition?: CasPartition
+  readonly trustedStepVks?: ReadonlySet<string>
+  readonly trustedAggregatorVks?: ReadonlySet<string>
+  readonly expectedSteps?: number
+  readonly expectedFuelUsed?: number
+  readonly fuel?: FuelMeter
+}
+
+export interface ContinuationSp1AdvanceResult extends ContinuationFrontier {
+  readonly definition: string
+  readonly stepsAdvanced: number
+  readonly fuelUsed: number
+  readonly state: ContinuationSp1State
+  readonly statement: WasiProcessChainStatement
+  readonly step: ContinuationStep
+}
+
 function invalid(code: string): never { throw new Error(`CONTINUATION_${code}`) }
 function record(value: unknown, fields: readonly string[]): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) invalid('SHAPE')
@@ -95,7 +159,7 @@ function counter(value: unknown): string {
   if (typeof value !== 'string' || value.length > 39 || !/^(?:0|[1-9][0-9]*)$/u.test(value) || BigInt(value) > MAX_COUNTER) invalid('COUNTER')
   return value
 }
-const json = (value: ContinuationDefinition | ContinuationSeed | ContinuationStep): JsonValue => value as unknown as JsonValue
+const json = (value: ContinuationDefinition | ContinuationSeed | ContinuationStep | ContinuationSp1State): JsonValue => value as unknown as JsonValue
 const links = (value: JsonValue): string[] => [...new Set(contentResourceHashes([value]))].sort()
 function encoded(value: JsonValue): Uint8Array {
   const bytes = utf8(canonicalJson(value))
@@ -334,6 +398,230 @@ export class ContinuationChain {
       return this.frontier
     } finally { this.#busy = false }
   }
+
+  /**
+   * Advance this chain's frontier directly from a verified SP1 recursive multi-quantum chain proof
+   * (`WasiProcessChainProof`) without re-executing a single Wasm instruction.
+   */
+  async advanceFromSp1Chain(options: {
+    readonly chainProof: WasiProcessChainProof
+    readonly toStatus?: ContinuationStatus
+    readonly intentionsRef?: string | null
+    readonly trustedStepVks?: ReadonlySet<string>
+    readonly trustedAggregatorVks?: ReadonlySet<string>
+    readonly expectedSteps?: number
+    readonly expectedFuelUsed?: number
+    readonly fuel?: FuelMeter
+  }): Promise<ContinuationSp1AdvanceResult> {
+    if (this.#busy) invalid('BUSY')
+    this.#busy = true
+    try {
+      const advanced = await advanceContinuationFromSp1Chain(this.#cas, {
+        definition: this.definition,
+        frontier: this.#frontier,
+        chainProof: options.chainProof,
+        ...(options.toStatus === undefined ? {} : { toStatus: options.toStatus }),
+        ...(options.intentionsRef === undefined ? {} : { intentionsRef: options.intentionsRef }),
+        ...(options.trustedStepVks === undefined ? {} : { trustedStepVks: options.trustedStepVks }),
+        ...(options.trustedAggregatorVks === undefined ? {} : { trustedAggregatorVks: options.trustedAggregatorVks }),
+        ...(options.expectedSteps === undefined ? {} : { expectedSteps: options.expectedSteps }),
+        ...(options.expectedFuelUsed === undefined ? {} : { expectedFuelUsed: options.expectedFuelUsed }),
+        ...(options.fuel === undefined ? {} : { fuel: options.fuel }),
+      })
+      this.#frontier = Object.freeze({
+        ref: advanced.ref,
+        sequence: advanced.sequence,
+        stateRef: advanced.stateRef,
+        status: advanced.status,
+      })
+      return advanced
+    } finally { this.#busy = false }
+  }
+}
+
+const SP1_STATE_FIELDS = ['format', 'module', 'maxMemoryBytes', 'stepIndex', 'ramRoot', 'checkpointRoot', 'status'] as const
+
+export function validateContinuationSp1State(value: unknown): ContinuationSp1State {
+  const v = record(value, SP1_STATE_FIELDS)
+  if (v.format !== CONTINUATION_SP1_STATE_FORMAT) invalid('SP1_STATE')
+  const maxMemoryBytes = v.maxMemoryBytes
+  if (typeof maxMemoryBytes !== 'number' || !Number.isSafeInteger(maxMemoryBytes) || maxMemoryBytes <= 0) invalid('SP1_STATE')
+  if (typeof v.ramRoot !== 'string' || !HEX.test(v.ramRoot) ||
+      typeof v.checkpointRoot !== 'string' || !HEX.test(v.checkpointRoot)) invalid('SP1_STATE')
+  const state: ContinuationSp1State = {
+    format: CONTINUATION_SP1_STATE_FORMAT,
+    module: ref(v.module),
+    maxMemoryBytes,
+    stepIndex: sequence(v.stepIndex),
+    ramRoot: v.ramRoot,
+    checkpointRoot: v.checkpointRoot,
+    status: status(v.status),
+  }
+  encoded(json(state))
+  return Object.freeze(state)
+}
+
+/** Store a canonical `chronolog-continuation-sp1-state/v1` state commitment node in CAS. */
+export async function putContinuationSp1State(
+  cas: ContentAddressedStore,
+  state: ContinuationSp1State,
+  partition: CasPartition = 'public',
+): Promise<string> {
+  const value = json(validateContinuationSp1State(state))
+  return casRef(await cas.put(encoded(value), links(value), partition))
+}
+
+/** Read and canonically validate a `chronolog-continuation-sp1-state/v1` state commitment from CAS. */
+export async function readContinuationSp1State(
+  cas: ContentAddressedStore,
+  reference: string,
+  partition: CasPartition = 'public',
+): Promise<ContinuationSp1State> {
+  const hash = parseCasRef(ref(reference))
+  const node = await cas.get(hash, partition)
+  if (node === null) throw new MissingDependencyError(hash, 'cas')
+  if (node.bytes.length > MAX_METADATA_BYTES || node.links.length > 4) invalid('METADATA_LIMIT')
+  let parsed: JsonValue
+  try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(node.bytes)) as JsonValue }
+  catch { return invalid('ENCODING') }
+  const state = validateContinuationSp1State(parsed)
+  if (!equalBytes(node.bytes, encoded(parsed)) || canonicalJson([...node.links].sort()) !== canonicalJson(links(parsed))) {
+    invalid('ENCODING')
+  }
+  return state
+}
+
+/**
+ * Verify a `WasiProcessChainProof` against exact `fromState` (`startRamRoot`, `startCheckpointRoot`,
+ * `fromStep`) and `toState` (`endRamRoot`, `endCheckpointRoot`, `toStep = toState.stepIndex - 1`),
+ * checking `module` and `maxMemoryBytes` parity across both states and the verified chain journal.
+ */
+export async function verifyContinuationSp1ChainProof(
+  cas: ContentAddressedStore,
+  params: VerifyContinuationSp1ChainParams,
+): Promise<VerifiedContinuationSp1Chain> {
+  validateContinuationDefinition(params.definition)
+  const partition = params.partition ?? 'public'
+  const fromState = await readContinuationSp1State(cas, params.fromStateRef, partition)
+  const toState = await readContinuationSp1State(cas, params.toStateRef, partition)
+  if (fromState.status !== 'runnable') invalid('NOT_RUNNABLE')
+  if (fromState.module !== toState.module || fromState.maxMemoryBytes !== toState.maxMemoryBytes) {
+    invalid('SP1_STATE_MISMATCH')
+  }
+  if (toState.stepIndex <= fromState.stepIndex) invalid('SP1_STEP_MISMATCH')
+  const steps = toState.stepIndex - fromState.stepIndex
+  if (params.expectedSteps !== undefined && steps !== params.expectedSteps) invalid('SP1_STEP_MISMATCH')
+
+  const statement = await verifyWasiProcessChainProof(cas, params.chainProof, {
+    ...(params.fuel === undefined ? {} : { fuel: params.fuel }),
+    ...(params.trustedStepVks === undefined ? {} : { trustedStepVks: params.trustedStepVks }),
+    ...(params.trustedAggregatorVks === undefined ? {} : { trustedAggregatorVks: params.trustedAggregatorVks }),
+    expect: {
+      module: fromState.module,
+      startRamRoot: fromState.ramRoot,
+      endRamRoot: toState.ramRoot,
+      startCheckpointRoot: fromState.checkpointRoot,
+      endCheckpointRoot: toState.checkpointRoot,
+      fromStep: fromState.stepIndex,
+      toStep: toState.stepIndex - 1,
+    },
+  })
+  if (statement.maxMemoryBytes !== fromState.maxMemoryBytes) invalid('SP1_STATE_MISMATCH')
+  if (statement.stepsCount !== steps) invalid('SP1_STEP_MISMATCH')
+  if (params.expectedFuelUsed !== undefined && statement.totalFuelUsed !== params.expectedFuelUsed) {
+    invalid('SP1_FUEL_MISMATCH')
+  }
+  return Object.freeze({ statement, fromState, toState })
+}
+
+/**
+ * Verify a `WasiProcessChainProof`, check that `fromState` matches the current frontier's
+ * `stateRef` and `sequence`, persist the verified `toState` and canonical `ContinuationStep`
+ * in CAS, and return the advanced `ContinuationFrontier` without re-executing a single Wasm instruction.
+ */
+export async function advanceContinuationFromSp1Chain(
+  cas: ContentAddressedStore,
+  params: AdvanceContinuationFromSp1ChainParams,
+): Promise<ContinuationSp1AdvanceResult> {
+  const definition = validateContinuationDefinition(params.definition)
+  const definitionRef = continuationDefinitionRef(definition)
+  const frontierRef = ref(params.frontier.ref)
+  const frontierStateRef = ref(params.frontier.stateRef)
+  const frontierSequence = sequence(params.frontier.sequence)
+  const frontierStatus = status(params.frontier.status)
+  if (frontierStatus !== 'runnable') invalid('NOT_RUNNABLE')
+  if (params.fromStateRef !== undefined && ref(params.fromStateRef) !== frontierStateRef) {
+    invalid('SP1_STATE_MISMATCH')
+  }
+  const partition = params.partition ?? 'public'
+  const fromState = await readContinuationSp1State(cas, frontierStateRef, partition)
+  if (fromState.status !== 'runnable') invalid('NOT_RUNNABLE')
+  if (fromState.stepIndex !== frontierSequence) invalid('SP1_STEP_MISMATCH')
+
+  const statement = await verifyWasiProcessChainProof(cas, params.chainProof, {
+    ...(params.fuel === undefined ? {} : { fuel: params.fuel }),
+    ...(params.trustedStepVks === undefined ? {} : { trustedStepVks: params.trustedStepVks }),
+    ...(params.trustedAggregatorVks === undefined ? {} : { trustedAggregatorVks: params.trustedAggregatorVks }),
+    expect: {
+      module: fromState.module,
+      startRamRoot: fromState.ramRoot,
+      startCheckpointRoot: fromState.checkpointRoot,
+      fromStep: fromState.stepIndex,
+    },
+  })
+  if (statement.maxMemoryBytes !== fromState.maxMemoryBytes) invalid('SP1_STATE_MISMATCH')
+  if (params.expectedSteps !== undefined && statement.stepsCount !== params.expectedSteps) {
+    invalid('SP1_STEP_MISMATCH')
+  }
+  if (params.expectedFuelUsed !== undefined && statement.totalFuelUsed !== params.expectedFuelUsed) {
+    invalid('SP1_FUEL_MISMATCH')
+  }
+
+  const nextSequence = sequence(statement.toStep + 1)
+  if (nextSequence !== fromState.stepIndex + statement.stepsCount) invalid('SP1_STEP_MISMATCH')
+  const toStatus = params.toStatus === undefined ? 'runnable' : status(params.toStatus)
+  const intentionsRef = params.intentionsRef === undefined || params.intentionsRef === null
+    ? null
+    : ref(params.intentionsRef)
+
+  const toState: ContinuationSp1State = Object.freeze({
+    format: CONTINUATION_SP1_STATE_FORMAT,
+    module: statement.module,
+    maxMemoryBytes: statement.maxMemoryBytes,
+    stepIndex: nextSequence,
+    ramRoot: statement.endRamRoot,
+    checkpointRoot: statement.endCheckpointRoot,
+    status: toStatus,
+  })
+  const toStateRef = await putContinuationSp1State(cas, toState, partition)
+
+  const step: ContinuationStep = Object.freeze({
+    format: CONTINUATION_STEP_FORMAT,
+    definition: definitionRef,
+    predecessor: frontierRef,
+    sequence: nextSequence,
+    stateRef: toStateRef,
+    status: toStatus,
+    intentionsRef,
+    derivationHash: parseCasRef(params.chainProof.chainJournalRef),
+    outputRef: params.chainProof.receiptRef,
+    readsRef: params.chainProof.chainJournalRef,
+  })
+  const stepValue = json(step)
+  const stepRef = casRef(await cas.put(encoded(stepValue), links(stepValue), partition))
+
+  return Object.freeze({
+    ref: stepRef,
+    sequence: nextSequence,
+    stateRef: toStateRef,
+    status: toStatus,
+    definition: definitionRef,
+    stepsAdvanced: statement.stepsCount,
+    fuelUsed: statement.totalFuelUsed,
+    state: toState,
+    statement,
+    step,
+  })
 }
 
 /** One fair, finite round over already discovered obligations. No log operation is authored. */
