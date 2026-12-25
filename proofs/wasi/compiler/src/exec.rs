@@ -1234,10 +1234,11 @@ pub fn run_with_counters(inv: Invocation, module: &[u8]) -> Result<(chronolog_wa
 // --- Merkle-Paged Resident Quantum Continuation Engine (`chronolog-wasi-quantum-step/v1`) ---
 
 pub use quantum::{
-    checkpoint_root, decode_checkpoint, decode_quantum_witness, encode_checkpoint,
-    encode_quantum_witness, merkle_ram_root, run_quantum_step, LiveSnapshot,
-    PendingImportSnapshot, QuantumOutcome, QuantumStepResult, QuantumWitness, EMPTY_PAGE_HASH,
-    QUANTUM_STEP_JOURNAL_FORMAT, QUANTUM_WITNESS_MAGIC, RAM_PAGE_BYTES,
+    checkpoint_root, decode_checkpoint, decode_quantum_witness, decode_quantum_witness_v2,
+    encode_checkpoint, encode_quantum_witness, encode_quantum_witness_v2, merkle_ram_root,
+    run_quantum_step, run_quantum_step_with_drive, LiveSnapshot, PendingImportSnapshot,
+    QuantumOutcome, QuantumStepResult, QuantumWitness, QuantumWitnessV2, EMPTY_PAGE_HASH,
+    QUANTUM_STEP_JOURNAL_FORMAT, QUANTUM_WITNESS_MAGIC, QUANTUM_WITNESS_V2_MAGIC, RAM_PAGE_BYTES,
 };
 
 /// `#![no_std]` continuation quantum executor + sparse 4 KiB Merkle linear memory.
@@ -1255,13 +1256,17 @@ pub mod quantum {
     pub const RAM_PAGE_BYTES: usize = 4096;
     pub const QUANTUM_STEP_JOURNAL_FORMAT: &str = "chronolog-wasi-quantum-step/v1";
     pub const QUANTUM_WITNESS_MAGIC: &[u8; 4] = b"CHQW";
+    pub const QUANTUM_WITNESS_V2_MAGIC: &[u8; 4] = b"CHQ2";
     pub const QUANTUM_CKPT_MAGIC: &[u8; 4] = b"CQCK";
     pub const QUANTUM_CKPT_VERSION: u32 = 1;
+    pub const QUANTUM_CKPT_VERSION_V2: u32 = 2;
 
     pub const QUANTUM_PAGE_DOMAIN: &str = "chronolog-wasi-quantum-page/v1";
     pub const QUANTUM_NODE_DOMAIN: &str = "chronolog-wasi-quantum-node/v1";
     pub const QUANTUM_CKPT_DOMAIN: &str = "chronolog-wasi-quantum-ckpt/v1";
     pub const QUANTUM_INPUT_DOMAIN: &str = "chronolog-wasi-quantum-input/v1";
+    pub const QUANTUM_INPUT_V2_DOMAIN: &str = "chronolog-wasi-quantum-input/v2";
+    pub const QUANTUM_DRIVE_DOMAIN: &str = "chronolog-wasi-quantum-drive/v1";
     pub const QUANTUM_OUT_DOMAIN: &str = "chronolog-wasi-quantum-out/v1";
     pub const QUANTUM_STREAM_DOMAIN: &str = "chronolog-wasi-quantum-stream/v1";
 
@@ -1274,8 +1279,179 @@ pub mod quantum {
     ];
 
     const WASI_ERRNO_SUCCESS: u32 = 0;
+    const WASI_ERRNO_ACCES: u32 = 2;
     const WASI_ERRNO_BADF: u32 = 8;
+    const WASI_ERRNO_EXIST: u32 = 20;
+    const WASI_ERRNO_INVAL: u32 = 28;
+    const WASI_ERRNO_ISDIR: u32 = 31;
+    const WASI_ERRNO_MFILE: u32 = 33;
+    const WASI_ERRNO_NOENT: u32 = 44;
+    const WASI_ERRNO_NOTDIR: u32 = 54;
+    const WASI_ERRNO_ROFS: u32 = 69;
     const WASI_FILETYPE_CHARACTER_DEVICE: u8 = 2;
+    const WASI_FILETYPE_DIRECTORY: u8 = 3;
+    const WASI_FILETYPE_REGULAR_FILE: u8 = 4;
+    const WASI_PREOPEN_MNT_FD: i32 = 3;
+    const MAX_QUANTUM_FDS: u32 = 1024;
+    const WASI_RO_FILE_RIGHTS: u64 = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 7) | (1 << 21);
+    const WASI_RO_DIR_RIGHTS: u64 = WASI_RO_FILE_RIGHTS | (1 << 13) | (1 << 14) | (1 << 18);
+
+    /// Pure `#![no_std]` FIPS 180-4 SHA-256 (avoids adding a new direct dependency to `compiler/Cargo.toml`).
+    fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+            h[5] = h[5].wrapping_add(f);
+            h[6] = h[6].wrapping_add(g);
+            h[7] = h[7].wrapping_add(hh);
+        };
+
+        let mut chunks = data.chunks_exact(64);
+        for chunk in chunks.by_ref() {
+            compress(&mut h, chunk.try_into().unwrap());
+        }
+        let rem = chunks.remainder();
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut last = [0u8; 64];
+        last[..rem.len()].copy_from_slice(rem);
+        last[rem.len()] = 0x80;
+        if rem.len() >= 56 {
+            compress(&mut h, &last);
+            last = [0u8; 64];
+        }
+        last[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress(&mut h, &last);
+
+        let mut out = [0u8; 32];
+        for i in 0..8 {
+            out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+        }
+        out
+    }
+
+    /// Normalize a caller-supplied `/mnt` drive key (e.g. `"foo/bar.txt"`, `"/foo/bar.txt"`,
+    /// `"/mnt/foo/bar.txt"`) into canonical `"/mnt/foo/bar.txt"`.
+    fn normalize_drive_key(raw: &str) -> Result<String, String> {
+        if raw.is_empty() || raw.contains('\0') {
+            return Err(String::from("QUANTUM_DRIVE_INVALID_PATH"));
+        }
+        let stripped = raw
+            .strip_prefix("/mnt/")
+            .or_else(|| raw.strip_prefix('/'))
+            .unwrap_or(raw);
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in stripped.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(String::from("QUANTUM_DRIVE_PATH_TRAVERSAL"));
+            }
+            parts.push(seg);
+        }
+        if parts.is_empty() {
+            return Err(String::from("QUANTUM_DRIVE_EMPTY_PATH"));
+        }
+        let mut out = String::from("/mnt");
+        for seg in parts {
+            out.push('/');
+            out.push_str(seg);
+        }
+        Ok(out)
+    }
+
+    /// Resolve a guest `path_open` path relative to `/mnt` (preopen `fd = 3`), enforcing read-only
+    /// containment under `/mnt`.
+    fn resolve_mnt_path(raw: &str) -> Result<String, u32> {
+        if raw.is_empty() || raw.contains('\0') {
+            return Err(WASI_ERRNO_INVAL);
+        }
+        let rel = if raw.starts_with('/') {
+            if raw == "/mnt" {
+                ""
+            } else if let Some(rest) = raw.strip_prefix("/mnt/") {
+                rest
+            } else {
+                return Err(WASI_ERRNO_NOENT);
+            }
+        } else {
+            raw
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in rel.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if parts.pop().is_none() {
+                    return Err(WASI_ERRNO_ACCES);
+                }
+            } else {
+                parts.push(seg);
+            }
+        }
+        let mut out = String::from("/mnt");
+        for seg in parts {
+            out.push('/');
+            out.push_str(seg);
+        }
+        Ok(out)
+    }
+
+    fn drive_files_root(drive_files: &BTreeMap<String, Vec<u8>>) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(4 + drive_files.len() * 64);
+        buf.extend_from_slice(&(drive_files.len() as u32).to_le_bytes());
+        for (path, data) in drive_files {
+            buf.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            buf.extend_from_slice(path.as_bytes());
+            buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            buf.extend_from_slice(data);
+        }
+        domain_hash(QUANTUM_DRIVE_DOMAIN, &buf)
+    }
 
     #[inline]
     fn is_all_zero(bytes: &[u8]) -> bool {
@@ -1376,6 +1552,8 @@ pub mod quantum {
         pub stdin_buf: Vec<u8>,
         pub stdout_hash: [u8; 32],
         pub stderr_hash: [u8; 32],
+        /// Open read-only `/mnt` file descriptors (`fd >= 4 -> (canonical_path, offset)`).
+        pub open_fds: BTreeMap<u32, (String, u64)>,
     }
 
     impl LiveSnapshot {
@@ -1394,6 +1572,26 @@ pub mod quantum {
             stdin_buf: Vec<u8>,
             stdout_hash: [u8; 32],
             stderr_hash: [u8; 32],
+        ) -> LiveSnapshot {
+            self.to_snapshot_with_fds(
+                halted,
+                exit_code,
+                stdin_buf,
+                stdout_hash,
+                stderr_hash,
+                BTreeMap::new(),
+            )
+        }
+
+        /// Capture all live VM state outside linear memory, including open `/mnt` file descriptors.
+        pub fn to_snapshot_with_fds(
+            &self,
+            halted: bool,
+            exit_code: Option<i32>,
+            stdin_buf: Vec<u8>,
+            stdout_hash: [u8; 32],
+            stderr_hash: [u8; 32],
+            open_fds: BTreeMap<u32, (String, u64)>,
         ) -> LiveSnapshot {
             LiveSnapshot {
                 memory_len: self.memory.len() as u64,
@@ -1416,6 +1614,7 @@ pub mod quantum {
                 stdin_buf,
                 stdout_hash,
                 stderr_hash,
+                open_fds,
             }
         }
 
@@ -1600,15 +1799,25 @@ pub mod quantum {
     }
 
     /// Deterministic canonical binary encoding of [`LiveSnapshot`].
+    ///
+    /// Emits `CQCK` v1 bytes identically when `open_fds` is empty (preserving exact backward
+    /// compatibility with existing `CHQW` chains), and `CQCK` v2 with canonical sorted
+    /// `(fd, path, offset)` entries whenever open `/mnt` descriptors exist.
     pub fn encode_checkpoint(snap: &LiveSnapshot) -> Vec<u8> {
+        let version = if snap.open_fds.is_empty() {
+            QUANTUM_CKPT_VERSION
+        } else {
+            QUANTUM_CKPT_VERSION_V2
+        };
         let mut out = Vec::with_capacity(
             128 + snap.globals.len() * 9
                 + snap.slots.len() * 9
                 + snap.frames.len() * 32
-                + snap.stdin_buf.len(),
+                + snap.stdin_buf.len()
+                + snap.open_fds.len() * 32,
         );
         out.extend_from_slice(QUANTUM_CKPT_MAGIC);
-        out.extend_from_slice(&QUANTUM_CKPT_VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&snap.memory_len.to_le_bytes());
         let flags = u8::from(snap.started)
             | (u8::from(snap.halted) << 1)
@@ -1672,6 +1881,15 @@ pub mod quantum {
         out.extend_from_slice(&snap.stdin_buf);
         out.extend_from_slice(&snap.stdout_hash);
         out.extend_from_slice(&snap.stderr_hash);
+        if !snap.open_fds.is_empty() {
+            out.extend_from_slice(&(snap.open_fds.len() as u32).to_le_bytes());
+            for (&fd, (path, offset)) in &snap.open_fds {
+                out.extend_from_slice(&fd.to_le_bytes());
+                out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+                out.extend_from_slice(path.as_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -1736,13 +1954,14 @@ pub mod quantum {
         }
     }
 
-    /// Decode a canonical checkpoint produced by [`encode_checkpoint`].
+    /// Decode a canonical checkpoint produced by [`encode_checkpoint`] (supports both v1 and v2).
     pub fn decode_checkpoint(bytes: &[u8]) -> Result<LiveSnapshot, String> {
         let mut r = BinReader::new(bytes);
         if r.take(4)? != QUANTUM_CKPT_MAGIC {
             return Err(String::from("QUANTUM_CKPT_BAD_MAGIC"));
         }
-        if r.u32()? != QUANTUM_CKPT_VERSION {
+        let version = r.u32()?;
+        if version != QUANTUM_CKPT_VERSION && version != QUANTUM_CKPT_VERSION_V2 {
             return Err(String::from("QUANTUM_CKPT_BAD_VERSION"));
         }
         let memory_len = r.u64()?;
@@ -1823,6 +2042,37 @@ pub mod quantum {
         let stdout_hash: [u8; 32] = r.take(32)?.try_into().unwrap();
         let stderr_hash: [u8; 32] = r.take(32)?.try_into().unwrap();
 
+        let mut open_fds = BTreeMap::new();
+        if version == QUANTUM_CKPT_VERSION_V2 {
+            let count = r.u32()? as usize;
+            if count == 0 || count > MAX_QUANTUM_FDS as usize {
+                return Err(String::from("QUANTUM_CKPT_BAD_FD_COUNT"));
+            }
+            let mut prev_fd: Option<u32> = None;
+            for _ in 0..count {
+                let fd = r.u32()?;
+                if !(4..MAX_QUANTUM_FDS).contains(&fd) {
+                    return Err(String::from("QUANTUM_CKPT_FD_OOB"));
+                }
+                if prev_fd.is_some_and(|p| fd <= p) {
+                    return Err(String::from("QUANTUM_CKPT_FD_ORDER"));
+                }
+                prev_fd = Some(fd);
+                let path_bytes = r.bytes_u32()?;
+                let path = core::str::from_utf8(path_bytes)
+                    .map_err(|_| String::from("QUANTUM_CKPT_FD_BAD_UTF8"))?;
+                let norm = normalize_drive_key(path)?;
+                if norm != path {
+                    return Err(String::from("QUANTUM_CKPT_FD_NONCANONICAL_PATH"));
+                }
+                let offset = r.u64()?;
+                if offset > i64::MAX as u64 {
+                    return Err(String::from("QUANTUM_CKPT_FD_OFFSET_OOB"));
+                }
+                open_fds.insert(fd, (norm, offset));
+            }
+        }
+
         if r.pos != bytes.len() {
             return Err(String::from("QUANTUM_CKPT_TRAILING_BYTES"));
         }
@@ -1843,6 +2093,7 @@ pub mod quantum {
             stdin_buf,
             stdout_hash,
             stderr_hash,
+            open_fds,
         })
     }
 
@@ -1880,12 +2131,21 @@ pub mod quantum {
         domain_hash(QUANTUM_OUT_DOMAIN, &buf)
     }
 
-    /// Minimal deterministic WASI host for bounded single-quantum execution.
+    /// Deterministic WASI + `chronolog_proc.sha256` host for bounded single-quantum execution,
+    /// including read-only `/mnt` preopen (`fd = 3`) with persistent open file descriptors.
     struct QuantumHost {
         stdin: Vec<u8>,
         stdin_pos: usize,
         stdout: Vec<u8>,
         stderr: Vec<u8>,
+        drive_files: BTreeMap<String, Vec<u8>>,
+        open_fds: BTreeMap<u32, (String, u64)>,
+    }
+
+    impl QuantumHost {
+        fn alloc_fd(&self) -> Option<u32> {
+            (4..MAX_QUANTUM_FDS).find(|fd| !self.open_fds.contains_key(fd))
+        }
     }
 
     fn mem_read_u32(mem: &[u8], ptr: u32) -> Result<u32, Stop> {
@@ -1922,6 +2182,26 @@ pub mod quantum {
             let arg_u32 = |i: usize| -> Result<u32, Stop> {
                 args.get(i).map(|&v| v as u32).ok_or(Stop::Trapped)
             };
+            if module == "chronolog_proc" {
+                return match field {
+                    "sha256" => {
+                        let ptr = arg_u32(0)? as usize;
+                        let len = arg_u32(1)? as usize;
+                        let out_hex_ptr = arg_u32(2)? as usize;
+                        let mem = inst.memory();
+                        let end = ptr.checked_add(len).ok_or(Stop::Trapped)?;
+                        let out_end = out_hex_ptr.checked_add(64).ok_or(Stop::Trapped)?;
+                        if end > mem.len() || out_end > mem.len() {
+                            return Err(Stop::Trapped);
+                        }
+                        let digest = sha256_bytes(&mem[ptr..end]);
+                        let hex_str = hex(&digest);
+                        mem[out_hex_ptr..out_end].copy_from_slice(hex_str.as_bytes());
+                        Ok(64)
+                    }
+                    _ => Err(Stop::Unsupported(alloc::format!("{module}.{field}"))),
+                };
+            }
             if module != "wasi_snapshot_preview1" {
                 return Err(Stop::Unsupported(alloc::format!("{module}.{field}")));
             }
@@ -1930,14 +2210,137 @@ pub mod quantum {
                     let code = arg_u32(0)? as i32;
                     Err(Stop::Exit(code))
                 }
+                "fd_prestat_get" => {
+                    let fd = arg_u32(0)? as i32;
+                    let buf_ptr = arg_u32(1)?;
+                    if fd != WASI_PREOPEN_MNT_FD {
+                        return Ok(WASI_ERRNO_BADF);
+                    }
+                    let start = buf_ptr as usize;
+                    let end = start.checked_add(8).ok_or(Stop::Trapped)?;
+                    let mem = inst.memory();
+                    let dst = mem.get_mut(start..end).ok_or(Stop::Trapped)?;
+                    dst.fill(0);
+                    dst[0] = 0; // __WASI_PREOPENTYPE_DIR
+                    dst[4..8].copy_from_slice(&(4u32).to_le_bytes()); // "/mnt".len()
+                    Ok(WASI_ERRNO_SUCCESS)
+                }
+                "fd_prestat_dir_name" => {
+                    let fd = arg_u32(0)? as i32;
+                    let path_ptr = arg_u32(1)? as usize;
+                    let path_len = arg_u32(2)? as usize;
+                    if fd != WASI_PREOPEN_MNT_FD {
+                        return Ok(WASI_ERRNO_BADF);
+                    }
+                    let name = b"/mnt";
+                    let n = path_len.min(name.len());
+                    let end = path_ptr.checked_add(n).ok_or(Stop::Trapped)?;
+                    let mem = inst.memory();
+                    let dst = mem.get_mut(path_ptr..end).ok_or(Stop::Trapped)?;
+                    dst.copy_from_slice(&name[..n]);
+                    Ok(WASI_ERRNO_SUCCESS)
+                }
+                "path_open" => {
+                    let dir_fd = arg_u32(0)? as i32;
+                    let _dirflags = arg_u32(1)?;
+                    let path_ptr = arg_u32(2)? as usize;
+                    let path_len = arg_u32(3)? as usize;
+                    let oflags = arg_u32(4)?;
+                    let _rights_base = args.get(5).copied().ok_or(Stop::Trapped)?;
+                    let _rights_inh = args.get(6).copied().ok_or(Stop::Trapped)?;
+                    let _fdflags = arg_u32(7)?;
+                    let out_fd_ptr = arg_u32(8)?;
+                    if dir_fd != WASI_PREOPEN_MNT_FD {
+                        if dir_fd >= 4 && self.open_fds.contains_key(&(dir_fd as u32)) {
+                            return Ok(WASI_ERRNO_NOTDIR);
+                        }
+                        return Ok(WASI_ERRNO_BADF);
+                    }
+                    let path_end = path_ptr.checked_add(path_len).ok_or(Stop::Trapped)?;
+                    let path_raw = {
+                        let mem = inst.memory();
+                        let slice = mem.get(path_ptr..path_end).ok_or(Stop::Trapped)?;
+                        match core::str::from_utf8(slice) {
+                            Ok(s) => String::from(s),
+                            Err(_) => return Ok(WASI_ERRNO_INVAL),
+                        }
+                    };
+                    let resolved = match resolve_mnt_path(&path_raw) {
+                        Ok(p) => p,
+                        Err(errno) => return Ok(errno),
+                    };
+                    let creat = (oflags & 1) != 0;
+                    let want_dir = (oflags & 2) != 0;
+                    let excl = (oflags & 4) != 0;
+                    let trunc = (oflags & 8) != 0;
+                    if resolved == "/mnt" {
+                        return Ok(if creat || trunc { WASI_ERRNO_ROFS } else { WASI_ERRNO_ISDIR });
+                    }
+                    let exists = self.drive_files.contains_key(&resolved);
+                    if exists && creat && excl {
+                        return Ok(WASI_ERRNO_EXIST);
+                    }
+                    if creat || trunc {
+                        return Ok(WASI_ERRNO_ROFS);
+                    }
+                    if !exists {
+                        return Ok(WASI_ERRNO_NOENT);
+                    }
+                    if want_dir {
+                        return Ok(WASI_ERRNO_NOTDIR);
+                    }
+                    let Some(new_fd) = self.alloc_fd() else {
+                        return Ok(WASI_ERRNO_MFILE);
+                    };
+                    mem_write_u32(inst.memory(), out_fd_ptr, new_fd)?;
+                    self.open_fds.insert(new_fd, (resolved, 0));
+                    Ok(WASI_ERRNO_SUCCESS)
+                }
                 "fd_read" => {
                     let fd = arg_u32(0)? as i32;
                     let iovs_ptr = arg_u32(1)?;
                     let iovs_len = arg_u32(2)?;
                     let nread_ptr = arg_u32(3)?;
-                    if fd != 0 {
+                    if fd == 0 {
+                        let mem = inst.memory();
+                        let mut total: u32 = 0;
+                        for i in 0..iovs_len {
+                            let entry = iovs_ptr
+                                .checked_add(i.checked_mul(8).ok_or(Stop::Trapped)?)
+                                .ok_or(Stop::Trapped)?;
+                            let buf_ptr = mem_read_u32(mem, entry)?;
+                            let buf_len =
+                                mem_read_u32(mem, entry.checked_add(4).ok_or(Stop::Trapped)?)?;
+                            let start = buf_ptr as usize;
+                            let end = start.checked_add(buf_len as usize).ok_or(Stop::Trapped)?;
+                            if end > mem.len() {
+                                return Err(Stop::Trapped);
+                            }
+                            let avail = self.stdin.len().saturating_sub(self.stdin_pos);
+                            let take = (buf_len as usize).min(avail);
+                            if take > 0 {
+                                mem[start..start + take].copy_from_slice(
+                                    &self.stdin[self.stdin_pos..self.stdin_pos + take],
+                                );
+                                self.stdin_pos += take;
+                                total = total.checked_add(take as u32).ok_or(Stop::Trapped)?;
+                            }
+                            if take < buf_len as usize {
+                                break;
+                            }
+                        }
+                        mem_write_u32(mem, nread_ptr, total)?;
+                        return Ok(WASI_ERRNO_SUCCESS);
+                    }
+                    if fd < 4 {
                         return Ok(WASI_ERRNO_BADF);
                     }
+                    let Some((path, offset)) = self.open_fds.get_mut(&(fd as u32)) else {
+                        return Ok(WASI_ERRNO_BADF);
+                    };
+                    let Some(file_bytes) = self.drive_files.get(path.as_str()) else {
+                        return Ok(WASI_ERRNO_BADF);
+                    };
                     let mem = inst.memory();
                     let mut total: u32 = 0;
                     for i in 0..iovs_len {
@@ -1945,18 +2348,19 @@ pub mod quantum {
                             .checked_add(i.checked_mul(8).ok_or(Stop::Trapped)?)
                             .ok_or(Stop::Trapped)?;
                         let buf_ptr = mem_read_u32(mem, entry)?;
-                        let buf_len = mem_read_u32(mem, entry.checked_add(4).ok_or(Stop::Trapped)?)?;
+                        let buf_len =
+                            mem_read_u32(mem, entry.checked_add(4).ok_or(Stop::Trapped)?)?;
                         let start = buf_ptr as usize;
                         let end = start.checked_add(buf_len as usize).ok_or(Stop::Trapped)?;
                         if end > mem.len() {
                             return Err(Stop::Trapped);
                         }
-                        let avail = self.stdin.len().saturating_sub(self.stdin_pos);
+                        let pos = (*offset).min(file_bytes.len() as u64) as usize;
+                        let avail = file_bytes.len().saturating_sub(pos);
                         let take = (buf_len as usize).min(avail);
                         if take > 0 {
-                            mem[start..start + take]
-                                .copy_from_slice(&self.stdin[self.stdin_pos..self.stdin_pos + take]);
-                            self.stdin_pos += take;
+                            mem[start..start + take].copy_from_slice(&file_bytes[pos..pos + take]);
+                            *offset = offset.saturating_add(take as u64);
                             total = total.checked_add(take as u32).ok_or(Stop::Trapped)?;
                         }
                         if take < buf_len as usize {
@@ -1964,6 +2368,93 @@ pub mod quantum {
                         }
                     }
                     mem_write_u32(mem, nread_ptr, total)?;
+                    Ok(WASI_ERRNO_SUCCESS)
+                }
+                "fd_pread" => {
+                    let fd = arg_u32(0)? as i32;
+                    let iovs_ptr = arg_u32(1)?;
+                    let iovs_len = arg_u32(2)?;
+                    let pread_off = args.get(3).copied().ok_or(Stop::Trapped)?;
+                    let nread_ptr = arg_u32(4)?;
+                    if fd < 4 {
+                        return Ok(WASI_ERRNO_BADF);
+                    }
+                    if pread_off > i64::MAX as u64 {
+                        return Ok(WASI_ERRNO_INVAL);
+                    }
+                    let Some((path, _)) = self.open_fds.get(&(fd as u32)) else {
+                        return Ok(WASI_ERRNO_BADF);
+                    };
+                    let Some(file_bytes) = self.drive_files.get(path.as_str()) else {
+                        return Ok(WASI_ERRNO_BADF);
+                    };
+                    let mem = inst.memory();
+                    let mut cur = pread_off;
+                    let mut total: u32 = 0;
+                    for i in 0..iovs_len {
+                        let entry = iovs_ptr
+                            .checked_add(i.checked_mul(8).ok_or(Stop::Trapped)?)
+                            .ok_or(Stop::Trapped)?;
+                        let buf_ptr = mem_read_u32(mem, entry)?;
+                        let buf_len =
+                            mem_read_u32(mem, entry.checked_add(4).ok_or(Stop::Trapped)?)?;
+                        let start = buf_ptr as usize;
+                        let end = start.checked_add(buf_len as usize).ok_or(Stop::Trapped)?;
+                        if end > mem.len() {
+                            return Err(Stop::Trapped);
+                        }
+                        let pos = cur.min(file_bytes.len() as u64) as usize;
+                        let avail = file_bytes.len().saturating_sub(pos);
+                        let take = (buf_len as usize).min(avail);
+                        if take > 0 {
+                            mem[start..start + take].copy_from_slice(&file_bytes[pos..pos + take]);
+                            cur = cur.saturating_add(take as u64);
+                            total = total.checked_add(take as u32).ok_or(Stop::Trapped)?;
+                        }
+                        if take < buf_len as usize {
+                            break;
+                        }
+                    }
+                    mem_write_u32(mem, nread_ptr, total)?;
+                    Ok(WASI_ERRNO_SUCCESS)
+                }
+                "fd_seek" => {
+                    let fd = arg_u32(0)? as i32;
+                    let delta = args.get(1).copied().ok_or(Stop::Trapped)? as i64;
+                    let whence = arg_u32(2)?;
+                    let newoffset_ptr = arg_u32(3)?;
+                    if fd < 4 {
+                        return Ok(WASI_ERRNO_BADF);
+                    }
+                    let Some((path, offset)) = self.open_fds.get_mut(&(fd as u32)) else {
+                        return Ok(WASI_ERRNO_BADF);
+                    };
+                    let Some(file_bytes) = self.drive_files.get(path.as_str()) else {
+                        return Ok(WASI_ERRNO_BADF);
+                    };
+                    let base = match whence {
+                        0 => Some(0i64),
+                        1 => Some(*offset as i64),
+                        2 => i64::try_from(file_bytes.len()).ok(),
+                        _ => None,
+                    };
+                    let Some(next) = base.and_then(|b| b.checked_add(delta)).filter(|&n| n >= 0) else {
+                        return Ok(WASI_ERRNO_INVAL);
+                    };
+                    *offset = next as u64;
+                    mem_write_u64(inst.memory(), newoffset_ptr, *offset)?;
+                    Ok(WASI_ERRNO_SUCCESS)
+                }
+                "fd_tell" => {
+                    let fd = arg_u32(0)? as i32;
+                    let offset_ptr = arg_u32(1)?;
+                    if fd < 4 {
+                        return Ok(WASI_ERRNO_BADF);
+                    }
+                    let Some((_, offset)) = self.open_fds.get(&(fd as u32)) else {
+                        return Ok(WASI_ERRNO_BADF);
+                    };
+                    mem_write_u64(inst.memory(), offset_ptr, *offset)?;
                     Ok(WASI_ERRNO_SUCCESS)
                 }
                 "fd_write" => {
@@ -1981,7 +2472,8 @@ pub mod quantum {
                             .checked_add(i.checked_mul(8).ok_or(Stop::Trapped)?)
                             .ok_or(Stop::Trapped)?;
                         let buf_ptr = mem_read_u32(mem, entry)?;
-                        let buf_len = mem_read_u32(mem, entry.checked_add(4).ok_or(Stop::Trapped)?)?;
+                        let buf_len =
+                            mem_read_u32(mem, entry.checked_add(4).ok_or(Stop::Trapped)?)?;
                         let start = buf_ptr as usize;
                         let end = start.checked_add(buf_len as usize).ok_or(Stop::Trapped)?;
                         let slice = mem.get(start..end).ok_or(Stop::Trapped)?;
@@ -2017,19 +2509,64 @@ pub mod quantum {
                 "fd_fdstat_get" => {
                     let fd = arg_u32(0)? as i32;
                     let buf_ptr = arg_u32(1)? as usize;
-                    if !(0..=2).contains(&fd) {
-                        return Ok(WASI_ERRNO_BADF);
-                    }
                     let end = buf_ptr.checked_add(24).ok_or(Stop::Trapped)?;
+                    if (0..=2).contains(&fd) {
+                        let mem = inst.memory();
+                        let dst = mem.get_mut(buf_ptr..end).ok_or(Stop::Trapped)?;
+                        dst.fill(0);
+                        dst[0] = WASI_FILETYPE_CHARACTER_DEVICE;
+                        Ok(WASI_ERRNO_SUCCESS)
+                    } else if fd == WASI_PREOPEN_MNT_FD {
+                        let mem = inst.memory();
+                        let dst = mem.get_mut(buf_ptr..end).ok_or(Stop::Trapped)?;
+                        dst.fill(0);
+                        dst[0] = WASI_FILETYPE_DIRECTORY;
+                        dst[8..16].copy_from_slice(&WASI_RO_DIR_RIGHTS.to_le_bytes());
+                        dst[16..24].copy_from_slice(&WASI_RO_FILE_RIGHTS.to_le_bytes());
+                        Ok(WASI_ERRNO_SUCCESS)
+                    } else if fd >= 4 && self.open_fds.contains_key(&(fd as u32)) {
+                        let mem = inst.memory();
+                        let dst = mem.get_mut(buf_ptr..end).ok_or(Stop::Trapped)?;
+                        dst.fill(0);
+                        dst[0] = WASI_FILETYPE_REGULAR_FILE;
+                        dst[8..16].copy_from_slice(&WASI_RO_FILE_RIGHTS.to_le_bytes());
+                        Ok(WASI_ERRNO_SUCCESS)
+                    } else {
+                        Ok(WASI_ERRNO_BADF)
+                    }
+                }
+                "fd_filestat_get" => {
+                    let fd = arg_u32(0)? as i32;
+                    let buf_ptr = arg_u32(1)? as usize;
+                    let end = buf_ptr.checked_add(64).ok_or(Stop::Trapped)?;
+                    let (ft, size) = if (0..=2).contains(&fd) {
+                        (WASI_FILETYPE_CHARACTER_DEVICE, 0u64)
+                    } else if fd == WASI_PREOPEN_MNT_FD {
+                        (WASI_FILETYPE_DIRECTORY, 0u64)
+                    } else if fd >= 4 {
+                        let Some((path, _)) = self.open_fds.get(&(fd as u32)) else {
+                            return Ok(WASI_ERRNO_BADF);
+                        };
+                        let Some(file_bytes) = self.drive_files.get(path.as_str()) else {
+                            return Ok(WASI_ERRNO_BADF);
+                        };
+                        (WASI_FILETYPE_REGULAR_FILE, file_bytes.len() as u64)
+                    } else {
+                        return Ok(WASI_ERRNO_BADF);
+                    };
                     let mem = inst.memory();
                     let dst = mem.get_mut(buf_ptr..end).ok_or(Stop::Trapped)?;
                     dst.fill(0);
-                    dst[0] = WASI_FILETYPE_CHARACTER_DEVICE;
+                    dst[16] = ft;
+                    dst[24..32].copy_from_slice(&1u64.to_le_bytes());
+                    dst[32..40].copy_from_slice(&size.to_le_bytes());
                     Ok(WASI_ERRNO_SUCCESS)
                 }
                 "fd_close" => {
                     let fd = arg_u32(0)? as i32;
-                    if (0..=2).contains(&fd) {
+                    if (0..=2).contains(&fd)
+                        || (fd >= 4 && self.open_fds.remove(&(fd as u32)).is_some())
+                    {
                         Ok(WASI_ERRNO_SUCCESS)
                     } else {
                         Ok(WASI_ERRNO_BADF)
@@ -2134,7 +2671,7 @@ pub mod quantum {
     }
 
     /// Execute one bounded Wasm continuation quantum (`max_step_fuel`) over sparse 4 KiB Merkle
-    /// linear memory and canonical VM checkpoints.
+    /// linear memory and canonical VM checkpoints (with an empty read-only `/mnt` drive).
     ///
     /// - On `step_index == 0`: instantiates a fresh [`LiveInstance`], computes `prev_ram_root`
     ///   and `prev_checkpoint_root` from the initial instantiated state (accepting either empty
@@ -2152,11 +2689,44 @@ pub mod quantum {
         prev_checkpoint: Option<&[u8]>,
         stdin_chunk: &[u8],
     ) -> Result<QuantumStepResult, String> {
+        run_quantum_step_with_drive(
+            module,
+            max_memory_bytes,
+            step_index,
+            max_step_fuel,
+            prev_ram,
+            prev_checkpoint,
+            stdin_chunk,
+            BTreeMap::new(),
+        )
+    }
+
+    /// Execute one bounded Wasm continuation quantum with an optional read-only `/mnt` drive
+    /// (`drive_files`: map of file paths under `/mnt` to bytes), persisting open file descriptors
+    /// across `CQCK` checkpoints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_quantum_step_with_drive(
+        module: &[u8],
+        max_memory_bytes: u64,
+        step_index: u64,
+        max_step_fuel: u64,
+        prev_ram: &[u8],
+        prev_checkpoint: Option<&[u8]>,
+        stdin_chunk: &[u8],
+        drive_files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<QuantumStepResult, String> {
         if max_memory_bytes == 0 {
             return Err(String::from("QUANTUM_MAX_MEMORY_ZERO"));
         }
         if max_step_fuel == 0 || max_step_fuel > i64::MAX as u64 {
             return Err(String::from("QUANTUM_MAX_STEP_FUEL_INVALID"));
+        }
+        let mut normalized_drive = BTreeMap::new();
+        for (raw_path, data) in drive_files {
+            let norm = normalize_drive_key(&raw_path)?;
+            if normalized_drive.insert(norm, data).is_some() {
+                return Err(String::from("QUANTUM_DRIVE_DUPLICATE_PATH"));
+            }
         }
         let module_ref = cas_ref(&blob_dag_hash(module));
         let compiled = Rc::new(
@@ -2164,49 +2734,63 @@ pub mod quantum {
                 .map_err(|stop| alloc::format!("QUANTUM_COMPILE_FAILED: {stop:?}"))?,
         );
 
-        let (mut live, prev_ram_root, prev_checkpoint_root, mut stdin_buf, stdout_hash, stderr_hash) =
-            if step_index == 0 {
-                if prev_checkpoint.is_some_and(|b| !b.is_empty()) {
-                    return Err(String::from("QUANTUM_STEP0_UNEXPECTED_CHECKPOINT"));
+        let (
+            mut live,
+            prev_ram_root,
+            prev_checkpoint_root,
+            mut stdin_buf,
+            stdout_hash,
+            stderr_hash,
+            open_fds,
+        ) = if step_index == 0 {
+            if prev_checkpoint.is_some_and(|b| !b.is_empty()) {
+                return Err(String::from("QUANTUM_STEP0_UNEXPECTED_CHECKPOINT"));
+            }
+            let live = LiveInstance::instantiate(compiled)
+                .map_err(|stop| alloc::format!("QUANTUM_INSTANTIATE_FAILED: {stop:?}"))?;
+            if !prev_ram.is_empty() && prev_ram != live.memory.as_slice() {
+                return Err(String::from("QUANTUM_STEP0_RAM_MISMATCH"));
+            }
+            let prev_ram_root = merkle_ram_root(&live.memory);
+            let init_snap =
+                live.to_snapshot(false, None, Vec::new(), [0u8; 32], [0u8; 32]);
+            let init_ckpt = encode_checkpoint(&init_snap);
+            let prev_checkpoint_root = checkpoint_root(&init_ckpt);
+            (
+                live,
+                prev_ram_root,
+                prev_checkpoint_root,
+                Vec::new(),
+                [0u8; 32],
+                [0u8; 32],
+                BTreeMap::new(),
+            )
+        } else {
+            let ckpt_bytes = prev_checkpoint
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| String::from("QUANTUM_MISSING_PREV_CHECKPOINT"))?;
+            let snap = decode_checkpoint(ckpt_bytes)?;
+            if snap.halted {
+                return Err(String::from("QUANTUM_ALREADY_HALTED"));
+            }
+            for (path, _) in snap.open_fds.values() {
+                if !normalized_drive.contains_key(path) {
+                    return Err(String::from("QUANTUM_SNAPSHOT_OPEN_FD_MISSING_FILE"));
                 }
-                let live = LiveInstance::instantiate(compiled)
-                    .map_err(|stop| alloc::format!("QUANTUM_INSTANTIATE_FAILED: {stop:?}"))?;
-                if !prev_ram.is_empty() && prev_ram != live.memory.as_slice() {
-                    return Err(String::from("QUANTUM_STEP0_RAM_MISMATCH"));
-                }
-                let prev_ram_root = merkle_ram_root(&live.memory);
-                let init_snap =
-                    live.to_snapshot(false, None, Vec::new(), [0u8; 32], [0u8; 32]);
-                let init_ckpt = encode_checkpoint(&init_snap);
-                let prev_checkpoint_root = checkpoint_root(&init_ckpt);
-                (
-                    live,
-                    prev_ram_root,
-                    prev_checkpoint_root,
-                    Vec::new(),
-                    [0u8; 32],
-                    [0u8; 32],
-                )
-            } else {
-                let ckpt_bytes = prev_checkpoint
-                    .filter(|b| !b.is_empty())
-                    .ok_or_else(|| String::from("QUANTUM_MISSING_PREV_CHECKPOINT"))?;
-                let snap = decode_checkpoint(ckpt_bytes)?;
-                if snap.halted {
-                    return Err(String::from("QUANTUM_ALREADY_HALTED"));
-                }
-                let prev_ram_root = merkle_ram_root(prev_ram);
-                let prev_checkpoint_root = checkpoint_root(ckpt_bytes);
-                let live = LiveInstance::from_snapshot(compiled, prev_ram.to_vec(), &snap)?;
-                (
-                    live,
-                    prev_ram_root,
-                    prev_checkpoint_root,
-                    snap.stdin_buf,
-                    snap.stdout_hash,
-                    snap.stderr_hash,
-                )
-            };
+            }
+            let prev_ram_root = merkle_ram_root(prev_ram);
+            let prev_checkpoint_root = checkpoint_root(ckpt_bytes);
+            let live = LiveInstance::from_snapshot(compiled, prev_ram.to_vec(), &snap)?;
+            (
+                live,
+                prev_ram_root,
+                prev_checkpoint_root,
+                snap.stdin_buf,
+                snap.stdout_hash,
+                snap.stderr_hash,
+                snap.open_fds,
+            )
+        };
 
         stdin_buf.extend_from_slice(stdin_chunk);
         let mut host = QuantumHost {
@@ -2214,6 +2798,8 @@ pub mod quantum {
             stdin_pos: 0,
             stdout: Vec::new(),
             stderr: Vec::new(),
+            drive_files: normalized_drive,
+            open_fds,
         };
         let mut counters = ExecCounters::default();
         let mut fuel_used = 0u64;
@@ -2247,18 +2833,28 @@ pub mod quantum {
         let unread_stdin = host.stdin[host.stdin_pos..].to_vec();
         let next_stdout_hash = chain_stream_hash(stdout_hash, &host.stdout);
         let next_stderr_hash = chain_stream_hash(stderr_hash, &host.stderr);
-        let next_snap = live.to_snapshot(
+        let next_snap = live.to_snapshot_with_fds(
             halted,
             exit_code,
             unread_stdin,
             next_stdout_hash,
             next_stderr_hash,
+            host.open_fds,
         );
         let next_checkpoint = encode_checkpoint(&next_snap);
         let next_checkpoint_root = checkpoint_root(&next_checkpoint);
         let next_ram = live.memory;
         let next_ram_root = merkle_ram_root(&next_ram);
-        let input_digest = domain_hash(QUANTUM_INPUT_DOMAIN, stdin_chunk);
+        let input_digest = if host.drive_files.is_empty() {
+            domain_hash(QUANTUM_INPUT_DOMAIN, stdin_chunk)
+        } else {
+            let drive_root = drive_files_root(&host.drive_files);
+            let mut buf = Vec::with_capacity(4 + stdin_chunk.len() + 32);
+            buf.extend_from_slice(&(stdin_chunk.len() as u32).to_le_bytes());
+            buf.extend_from_slice(stdin_chunk);
+            buf.extend_from_slice(&drive_root);
+            domain_hash(QUANTUM_INPUT_V2_DOMAIN, &buf)
+        };
         let outputs_digest = compute_outputs_digest(&outcome, &host.stdout, &host.stderr);
 
         let journal = build_quantum_journal(
@@ -2308,6 +2904,19 @@ pub mod quantum {
         pub stdin_chunk: &'a [u8],
     }
 
+    /// Decoded `CHQW` v1 or `CHQ2` v2 SP1 quantum witness (with optional read-only `/mnt` drive).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct QuantumWitnessV2<'a> {
+        pub max_memory_bytes: u64,
+        pub step_index: u64,
+        pub max_step_fuel: u64,
+        pub module: &'a [u8],
+        pub prev_ram: &'a [u8],
+        pub prev_checkpoint: Option<&'a [u8]>,
+        pub stdin_chunk: &'a [u8],
+        pub drive_files: BTreeMap<String, Vec<u8>>,
+    }
+
     /// Encode a `CHQW` binary witness for the `wasi-sp1-quantum` SP1 guest.
     pub fn encode_quantum_witness(
         max_memory_bytes: u64,
@@ -2337,6 +2946,48 @@ pub mod quantum {
         out
     }
 
+    /// Encode a `CHQ2` v2 binary witness with read-only `/mnt` drive files for `wasi-sp1-quantum`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_quantum_witness_v2(
+        max_memory_bytes: u64,
+        step_index: u64,
+        max_step_fuel: u64,
+        module: &[u8],
+        prev_ram: &[u8],
+        prev_checkpoint: Option<&[u8]>,
+        stdin_chunk: &[u8],
+        drive_files: &BTreeMap<String, Vec<u8>>,
+    ) -> Vec<u8> {
+        let ckpt = prev_checkpoint.unwrap_or(&[]);
+        let drive_bytes: usize = drive_files
+            .iter()
+            .map(|(p, d)| 8 + p.len() + d.len())
+            .sum();
+        let mut out = Vec::with_capacity(
+            4 + 24 + 16 + module.len() + prev_ram.len() + ckpt.len() + stdin_chunk.len() + 4 + drive_bytes,
+        );
+        out.extend_from_slice(QUANTUM_WITNESS_V2_MAGIC);
+        out.extend_from_slice(&max_memory_bytes.to_le_bytes());
+        out.extend_from_slice(&step_index.to_le_bytes());
+        out.extend_from_slice(&max_step_fuel.to_le_bytes());
+        out.extend_from_slice(&(module.len() as u32).to_le_bytes());
+        out.extend_from_slice(module);
+        out.extend_from_slice(&(prev_ram.len() as u32).to_le_bytes());
+        out.extend_from_slice(prev_ram);
+        out.extend_from_slice(&(ckpt.len() as u32).to_le_bytes());
+        out.extend_from_slice(ckpt);
+        out.extend_from_slice(&(stdin_chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(stdin_chunk);
+        out.extend_from_slice(&(drive_files.len() as u32).to_le_bytes());
+        for (path, data) in drive_files {
+            out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
     /// Decode a `CHQW` binary witness for the `wasi-sp1-quantum` SP1 guest.
     pub fn decode_quantum_witness(bytes: &[u8]) -> Result<QuantumWitness<'_>, String> {
         let mut r = BinReader::new(bytes);
@@ -2361,6 +3012,52 @@ pub mod quantum {
             prev_ram,
             prev_checkpoint: if ckpt.is_empty() { None } else { Some(ckpt) },
             stdin_chunk,
+        })
+    }
+
+    /// Decode either a `CHQW` v1 witness (empty drive) or a `CHQ2` v2 witness (with `/mnt` drive).
+    pub fn decode_quantum_witness_v2(bytes: &[u8]) -> Result<QuantumWitnessV2<'_>, String> {
+        let mut r = BinReader::new(bytes);
+        let magic = r.take(4)?;
+        let is_v2 = if magic == QUANTUM_WITNESS_MAGIC {
+            false
+        } else if magic == QUANTUM_WITNESS_V2_MAGIC {
+            true
+        } else {
+            return Err(String::from("QUANTUM_WITNESS_BAD_MAGIC"));
+        };
+        let max_memory_bytes = r.u64()?;
+        let step_index = r.u64()?;
+        let max_step_fuel = r.u64()?;
+        let module = r.bytes_u32()?;
+        let prev_ram = r.bytes_u32()?;
+        let ckpt = r.bytes_u32()?;
+        let stdin_chunk = r.bytes_u32()?;
+        let mut drive_files = BTreeMap::new();
+        if is_v2 {
+            let drive_count = r.u32()? as usize;
+            for _ in 0..drive_count {
+                let path_bytes = r.bytes_u32()?;
+                let path = core::str::from_utf8(path_bytes)
+                    .map_err(|_| String::from("QUANTUM_WITNESS_BAD_DRIVE_PATH_UTF8"))?;
+                let data = r.bytes_u32()?.to_vec();
+                if drive_files.insert(String::from(path), data).is_some() {
+                    return Err(String::from("QUANTUM_WITNESS_DUPLICATE_DRIVE_PATH"));
+                }
+            }
+        }
+        if r.pos != bytes.len() {
+            return Err(String::from("QUANTUM_WITNESS_TRAILING_BYTES"));
+        }
+        Ok(QuantumWitnessV2 {
+            max_memory_bytes,
+            step_index,
+            max_step_fuel,
+            module,
+            prev_ram,
+            prev_checkpoint: if ckpt.is_empty() { None } else { Some(ckpt) },
+            stdin_chunk,
+            drive_files,
         })
     }
 }

@@ -17,14 +17,20 @@
 //!     Recursively fold `N` SP1 proof directories via `wasi-sp1-aggregator` into ONE receipt.
 //! - `prove-chain <aggregator-elf> <out-dir> <step-dir>... [--raw] [--gpu]`
 //!     Recursively fold `N` `chronolog-wasi-quantum-step/v1` proof directories via `wasi-sp1-aggregator` (`CHCH`) into ONE chain receipt.
-//! - `serve <base-elf> [--aggregator <agg-elf>] [--addr 127.0.0.1:7199] [--bearer-token <token>] [--gpu]`
-//!     Warm persistent HTTP/1.1 JSON worker (`GET /health`, `POST /vk`, `POST /prove`, `POST /prove-batch`, `POST /prove-chain`) that
-//!     initializes the prover once and caches verifying keys by stamped ELF SHA-256.
+//! - `prove-compile <base-elf> <compiler-elf> <input.json> <out-dir> [--raw] [--gpu]`
+//!     Prove Mode B compilation (`CHCO`) inside `wasi-sp1-compiler`, committing `stampedElfSha256`
+//!     and computing the stamped ELF verifying key `vkHash`.
+//! - `prove-quantum-step <quantum-elf> <witness.bin> <out-dir> [--raw] [--gpu]`
+//!     Prove one bounded Wasm continuation quantum (`CHQW`) inside `wasi-sp1-quantum`.
+//! - `serve <base-elf> [--aggregator <agg-elf>] [--compiler <compiler-elf>] [--quantum <quantum-elf>] [--max-queue-depth <N>] [--addr 127.0.0.1:7199] [--bearer-token <token>] [--gpu]`
+//!     Warm persistent HTTP/1.1 JSON worker (`GET /health`, `GET /metrics`, `POST /vk`, `POST /prove`, `POST /prove-batch`, `POST /prove-chain`, `POST /prove-compile`, `POST /prove-quantum-step`)
+//!     that initializes the prover once, enforces bounded queue backpressure, detects client disconnects, and caches verifying keys by ELF SHA-256.
 
 use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, cas_ref};
 use chronolog_wasi_proof_core::host::{Executable, Limits, UserAnswer};
 use chronolog_wasi_proof_core::statement::Invocation;
 use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
+use chronolog_wasm_compiler::exec::quantum::{decode_quantum_witness, encode_quantum_witness, run_quantum_step};
 use chronolog_wasm_compiler::{compile_module, emit_rv64im, stamp_sp1_elf, Rv64Config, TargetArch};
 use sha2::{Digest, Sha256};
 use sp1_core_executor::SP1Context;
@@ -38,17 +44,19 @@ use sp1_verifier::compressed::SP1CompressedVerifierRaw;
 use sp1_verifier::SP1Proof;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard, Semaphore};
 
-const COMPILER_ID: &str = "chronolog-wasm-compiler/rv64im-v1";
+const COMPILER_ID: &str = "chronolog-wasm-compiler/0.1.0+rv64im-sp1-v6.10.0";
 const CGZ1_MAGIC: &[u8; 4] = b"CGZ1";
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const HTTP_READ_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_MAX_QUEUE_DEPTH: usize = 8;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -119,6 +127,74 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn append_sp1x_admitted_cas(witness: &mut Vec<u8>, doc: &serde_json::Value) -> Result<(), String> {
+    let Some(val) = doc.get("admittedCas") else {
+        return Ok(());
+    };
+    if val.is_null() {
+        return Ok(());
+    }
+    let arr = val.as_array().ok_or("admittedCas must be an array")?;
+    if arr.is_empty() {
+        return Ok(());
+    }
+    let count = u32::try_from(arr.len()).map_err(|_| "admittedCas count overflow")?;
+    let mut trailer = Vec::new();
+    trailer.extend_from_slice(b"SP1X");
+    trailer.extend_from_slice(&count.to_le_bytes());
+    for entry in arr {
+        let hash_hex = entry["hash"].as_str().ok_or("admittedCas.hash")?;
+        let hash_vec = hex::decode(hash_hex).map_err(|e| format!("admittedCas.hash: {e}"))?;
+        let hash: [u8; 32] = hash_vec.try_into().map_err(|_| "admittedCas.hash length")?;
+        let bytes = base64_decode(entry["bytesBase64"].as_str().ok_or("admittedCas.bytesBase64")?)?;
+        let bytes_len = u32::try_from(bytes.len()).map_err(|_| "admittedCas.bytes length overflow")?;
+        let links_slice: &[serde_json::Value] = match entry.get("links") {
+            None | Some(serde_json::Value::Null) => &[],
+            Some(v) => v.as_array().ok_or("admittedCas.links")?.as_slice(),
+        };
+        let links_len = u32::try_from(links_slice.len()).map_err(|_| "admittedCas.links count overflow")?;
+        let mut links = Vec::with_capacity(links_slice.len());
+        for l in links_slice {
+            let raw = hex::decode(l.as_str().ok_or("admittedCas.link")?).map_err(|e| format!("admittedCas.link: {e}"))?;
+            let link: [u8; 32] = raw.try_into().map_err(|_| "admittedCas.link length")?;
+            links.push(link);
+        }
+        trailer.extend_from_slice(&hash);
+        trailer.extend_from_slice(&bytes_len.to_le_bytes());
+        trailer.extend_from_slice(&bytes);
+        trailer.extend_from_slice(&links_len.to_le_bytes());
+        for link in &links {
+            trailer.extend_from_slice(link);
+        }
+    }
+    witness.extend_from_slice(&trailer);
+    Ok(())
 }
 
 fn module_bytes(name: &str, base: &Path) -> Result<Vec<u8>, String> {
@@ -315,7 +391,8 @@ fn stamp_request(base_elf: &[u8], input_doc: &serde_json::Value, base_dir: &Path
     let refs: Vec<(&_, &_)> = compiled_list.iter().map(|(c, i)| (c, i)).collect();
     let elf = stamp_sp1_elf(base_elf, &refs).map_err(|e| format!("{e:?}"))?;
     let max_memory_bytes = inv.max_memory_bytes;
-    let witness = inv.encode(&[]);
+    let mut witness = inv.encode(&[]);
+    append_sp1x_admitted_cas(&mut witness, input_doc)?;
     let mut modules: Vec<String> = stamped_hashes.iter().map(cas_ref).collect();
     modules.sort();
     Ok(StampedBundle {
@@ -328,13 +405,98 @@ fn stamp_request(base_elf: &[u8], input_doc: &serde_json::Value, base_dir: &Path
     })
 }
 
+/// Build the `CHCO` witness for `wasi-sp1-compiler` along with the matching host-stamped ELF.
+fn build_compile_witness(
+    base_elf: &[u8],
+    input_doc: &serde_json::Value,
+    base_dir: &Path,
+) -> Result<(Vec<u8>, StampedBundle), String> {
+    let (mut inv, module) = decode_request(input_doc, base_dir)?;
+    let t0 = Instant::now();
+    let cfg = Rv64Config { unaligned_memory: false };
+    let mut seen = BTreeSet::new();
+    let mut compiled_list = Vec::new();
+    let mut stamped_hashes = BTreeSet::new();
+    let mut chco_entries: Vec<(u8, u64, Vec<u8>)> = Vec::new();
+
+    let root_mem = inv.program_memory();
+    let root_hash = blob_dag_hash(&module);
+    seen.insert((root_hash, root_mem));
+    let root_compiled = compile_module(&module, root_mem, false, TargetArch::Rv64Im).map_err(|e| format!("{e:?}"))?;
+    let root_image = emit_rv64im(&root_compiled, cfg);
+    compiled_list.push((root_compiled, root_image));
+    stamped_hashes.insert(root_hash);
+    chco_entries.push((0u8, root_mem, module));
+
+    for exe in &mut inv.executables {
+        let child_mem = exe.limits.max_memory_bytes.map_or(inv.max_memory_bytes, |m| m.min(inv.max_memory_bytes));
+        let child_hash = blob_dag_hash(&exe.module);
+        if seen.insert((child_hash, child_mem)) {
+            if let Ok(c) = compile_module(&exe.module, child_mem, true, TargetArch::Rv64Im) {
+                let img = emit_rv64im(&c, cfg);
+                compiled_list.push((c, img));
+                stamped_hashes.insert(child_hash);
+                chco_entries.push((1u8, child_mem, exe.module.clone()));
+            }
+        }
+        if stamped_hashes.contains(&child_hash) {
+            let mut tag = Vec::with_capacity(36);
+            tag.extend_from_slice(chronolog_wasm_compiler::sp1_elf::MODE_B_HASH_MAGIC);
+            tag.extend_from_slice(&child_hash);
+            exe.module = tag;
+        }
+    }
+
+    if chco_entries.is_empty() || chco_entries.len() > 16 {
+        return Err(format!("prove-compile requires 1..=16 modules, got {}", chco_entries.len()));
+    }
+
+    let refs: Vec<(&_, &_)> = compiled_list.iter().map(|(c, i)| (c, i)).collect();
+    let elf = stamp_sp1_elf(base_elf, &refs).map_err(|e| format!("{e:?}"))?;
+    let max_memory_bytes = inv.max_memory_bytes;
+    let mut witness = inv.encode(&[]);
+    append_sp1x_admitted_cas(&mut witness, input_doc)?;
+    let mut modules: Vec<String> = stamped_hashes.iter().map(cas_ref).collect();
+    modules.sort();
+
+    let base_elf_len = u32::try_from(base_elf.len()).map_err(|_| "base_elf too large")?;
+    let total_wasm: usize = chco_entries.iter().map(|(_, _, w)| w.len()).sum();
+    let mut chco = Vec::with_capacity(20 + base_elf.len() + chco_entries.len() * 13 + total_wasm);
+    chco.extend_from_slice(b"CHCO");
+    chco.extend_from_slice(&base_elf_len.to_le_bytes());
+    chco.extend_from_slice(base_elf);
+    chco.extend_from_slice(&max_memory_bytes.to_le_bytes());
+    chco.extend_from_slice(&(chco_entries.len() as u32).to_le_bytes());
+    for (is_child, mem_limit, wasm) in &chco_entries {
+        let wasm_len = u32::try_from(wasm.len()).map_err(|_| "wasm module too large")?;
+        chco.push(*is_child);
+        chco.extend_from_slice(&mem_limit.to_le_bytes());
+        chco.extend_from_slice(&wasm_len.to_le_bytes());
+        chco.extend_from_slice(wasm);
+    }
+
+    Ok((
+        chco,
+        StampedBundle {
+            elf,
+            reference: false,
+            witness,
+            modules,
+            max_memory_bytes,
+            compile_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        },
+    ))
+}
+
 /// The universal reference guest with the run's modules in its witness.
 fn reference_request(ref_elf: &[u8], input_doc: &serde_json::Value, base_dir: &Path) -> Result<StampedBundle, String> {
     let (inv, module) = decode_request(input_doc, base_dir)?;
+    let mut witness = inv.encode(&module);
+    append_sp1x_admitted_cas(&mut witness, input_doc)?;
     Ok(StampedBundle {
         elf: ref_elf.to_vec(),
         reference: true,
-        witness: inv.encode(&module),
+        witness,
         modules: Vec::new(),
         max_memory_bytes: inv.max_memory_bytes,
         compile_ms: 0.0,
@@ -370,6 +532,28 @@ impl Proved {
     }
 }
 
+async fn setup_cached(
+    node: &SP1LocalNode,
+    elf: &[u8],
+    vk_cache: Option<&Mutex<BTreeMap<String, SP1VerifyingKey>>>,
+) -> Result<(String, SP1VerifyingKey), String> {
+    let elf_sha = sha256_hex(elf);
+    let vk = if let Some(cache) = vk_cache {
+        let existing = cache.lock().await.get(&elf_sha).cloned();
+        match existing {
+            Some(v) => v,
+            None => {
+                let v = node.setup(elf).await.map_err(|e| format!("setup failed: {e:?}"))?;
+                cache.lock().await.insert(elf_sha.clone(), v.clone());
+                v
+            }
+        }
+    } else {
+        node.setup(elf).await.map_err(|e| format!("setup failed: {e:?}"))?
+    };
+    Ok((elf_sha, vk))
+}
+
 async fn prove_with_node_items(
     node: &SP1LocalNode,
     base_elf: &[u8],
@@ -378,20 +562,7 @@ async fn prove_with_node_items(
     vk_cache: Option<&Mutex<BTreeMap<String, SP1VerifyingKey>>>,
     deferred_items: Vec<(SP1Proof, SP1VerifyingKey)>,
 ) -> Result<Proved, String> {
-    let elf_sha = sha256_hex(&stamped.elf);
-    let vk = if let Some(cache) = vk_cache {
-        let existing = cache.lock().await.get(&elf_sha).cloned();
-        match existing {
-            Some(v) => v,
-            None => {
-                let v = node.setup(&stamped.elf).await.map_err(|e| format!("setup failed: {e:?}"))?;
-                cache.lock().await.insert(elf_sha.clone(), v.clone());
-                v
-            }
-        }
-    } else {
-        node.setup(&stamped.elf).await.map_err(|e| format!("setup failed: {e:?}"))?
-    };
+    let (elf_sha, vk) = setup_cached(node, &stamped.elf, vk_cache).await?;
 
     let mut stdin = SP1Stdin::new();
     stdin.write_slice(&stamped.witness);
@@ -429,6 +600,7 @@ async fn prove_with_node_items(
             "compiler": COMPILER_ID,
             "baseHost": format!("sha256:{}", sha256_hex(base_elf)),
             "vkHash": vk_hex,
+            "stampedElfSha256": elf_sha,
         });
     }
     let vk_full = bincode::serialize(&vk).map_err(|e| e.to_string())?;
@@ -480,6 +652,7 @@ async fn prove_batch_items(
     agg_elf: &[u8],
     items: Vec<(SP1Proof, SP1VerifyingKey, Vec<u8>)>,
     raw_receipt: bool,
+    vk_cache: Option<&Mutex<BTreeMap<String, SP1VerifyingKey>>>,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
     if items.is_empty() || items.len() > 64 {
         return Err("prove-batch requires 1..=64 items".into());
@@ -506,7 +679,7 @@ async fn prove_batch_items(
         stdin.write_proof(inner, vk);
     }
 
-    let agg_vk = node.setup(agg_elf).await.map_err(|e| format!("aggregator setup failed: {e:?}"))?;
+    let (_, agg_vk) = setup_cached(node, agg_elf, vk_cache).await?;
     let res = node
         .prove_with_mode(agg_elf, stdin, SP1Context::default(), ProofMode::Compressed)
         .await
@@ -597,6 +770,7 @@ async fn prove_chain_items(
     agg_elf: &[u8],
     items: Vec<(SP1Proof, SP1VerifyingKey, Vec<u8>)>,
     raw_receipt: bool,
+    vk_cache: Option<&Mutex<BTreeMap<String, SP1VerifyingKey>>>,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
     if items.is_empty() || items.len() > 64 {
         return Err("prove-chain requires 1..=64 items".into());
@@ -630,7 +804,7 @@ async fn prove_chain_items(
         stdin.write_proof(inner, vk);
     }
 
-    let agg_vk = node.setup(agg_elf).await.map_err(|e| format!("aggregator setup failed: {e:?}"))?;
+    let (_, agg_vk) = setup_cached(node, agg_elf, vk_cache).await?;
     let res = node
         .prove_with_mode(agg_elf, stdin, SP1Context::default(), ProofMode::Compressed)
         .await
@@ -663,7 +837,7 @@ async fn run_prove_chain_with_node(
         let journal = std::fs::read(dir.join("journal.json")).map_err(|e| format!("{}/journal.json: {e}", dir.display()))?;
         items.push((sp1_proof, vk_full, journal));
     }
-    let (receipt, vk_bytes, journal) = prove_chain_items(node, agg_elf, items, raw_receipt).await?;
+    let (receipt, vk_bytes, journal) = prove_chain_items(node, agg_elf, items, raw_receipt, None).await?;
 
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     std::fs::write(out_dir.join("receipt.bin"), &receipt).map_err(|e| e.to_string())?;
@@ -677,6 +851,136 @@ async fn run_prove_chain_with_node(
         "receiptBytes": receipt.len(),
     });
     std::fs::write(out_dir.join("chain.json"), serde_json::to_string_pretty(&meta).unwrap()).map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string(&meta).unwrap());
+    Ok(())
+}
+
+struct ProvedCompile {
+    compiler_vk: Vec<u8>,
+    compiler_vk_full: Vec<u8>,
+    journal: Vec<u8>,
+    receipt: Vec<u8>,
+    stamped_elf_sha256: String,
+    vk_hash: String,
+}
+
+async fn prove_compile_with_node(
+    node: &SP1LocalNode,
+    compiler_elf: &[u8],
+    chco_witness: &[u8],
+    stamped_elf: &[u8],
+    raw_receipt: bool,
+    vk_cache: Option<&Mutex<BTreeMap<String, SP1VerifyingKey>>>,
+) -> Result<ProvedCompile, String> {
+    let (_, compiler_vk) = setup_cached(node, compiler_elf, vk_cache).await?;
+    let mut stdin = SP1Stdin::new();
+    stdin.write_slice(chco_witness);
+    let res = node
+        .prove_with_mode(compiler_elf, stdin, SP1Context::default(), ProofMode::Compressed)
+        .await
+        .map_err(|e| format!("compiler prove failed: {e:?}"))?;
+    node.verify(&compiler_vk, &res.proof).map_err(|e| format!("compiler verify failed: {e:?}"))?;
+
+    let raw_proof = bincode::serialize(&res.proof).map_err(|e| e.to_string())?;
+    let compiler_vk_bytes = bincode::serialize(&compiler_vk.hash_koalabear()).map_err(|e| e.to_string())?;
+    let compiler_vk_full = bincode::serialize(&compiler_vk).map_err(|e| e.to_string())?;
+    let journal = res.public_values.as_slice().to_vec();
+    SP1CompressedVerifierRaw::verify_with_public_values(&raw_proof, &journal, &compiler_vk_bytes)
+        .map_err(|e| format!("compiler raw verify failed: {e:?}"))?;
+
+    let (stamped_elf_sha256, stamped_vk) = setup_cached(node, stamped_elf, vk_cache).await?;
+    let vk_hash = hex::encode(bincode::serialize(&stamped_vk.hash_koalabear()).map_err(|e| e.to_string())?);
+    let receipt = if raw_receipt { raw_proof } else { cgz1_compress(&raw_proof) };
+    Ok(ProvedCompile {
+        compiler_vk: compiler_vk_bytes,
+        compiler_vk_full,
+        journal,
+        receipt,
+        stamped_elf_sha256,
+        vk_hash,
+    })
+}
+
+async fn run_prove_compile_with_node(
+    node: &SP1LocalNode,
+    compiler_elf: &[u8],
+    chco_witness: &[u8],
+    stamped_elf: &[u8],
+    out_dir: &Path,
+    raw_receipt: bool,
+) -> Result<(), String> {
+    let proved = prove_compile_with_node(node, compiler_elf, chco_witness, stamped_elf, raw_receipt, None).await?;
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("receipt.bin"), &proved.receipt).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("vk.bin"), &proved.compiler_vk).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("vk.full.bin"), &proved.compiler_vk_full).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("journal.json"), &proved.journal).map_err(|e| e.to_string())?;
+    let meta = serde_json::json!({
+        "format": "chronolog-wasi-sp1-compile-proof/v1",
+        "profile": "sp1-rv64-wasi/v1",
+        "compilerVk": hex::encode(&proved.compiler_vk),
+        "stampedElfSha256": proved.stamped_elf_sha256,
+        "vkHash": proved.vk_hash,
+        "compressed": !raw_receipt,
+        "receiptBytes": proved.receipt.len(),
+    });
+    std::fs::write(out_dir.join("compile.json"), serde_json::to_string_pretty(&meta).unwrap()).map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string(&meta).unwrap());
+    Ok(())
+}
+
+async fn prove_quantum_witness(
+    node: &SP1LocalNode,
+    quantum_elf: &[u8],
+    witness: &[u8],
+    raw_receipt: bool,
+    vk_cache: Option<&Mutex<BTreeMap<String, SP1VerifyingKey>>>,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    let (_, quantum_vk) = setup_cached(node, quantum_elf, vk_cache).await?;
+    let mut stdin = SP1Stdin::new();
+    stdin.write_slice(witness);
+    let res = node
+        .prove_with_mode(quantum_elf, stdin, SP1Context::default(), ProofMode::Compressed)
+        .await
+        .map_err(|e| format!("quantum prove failed: {e:?}"))?;
+    node.verify(&quantum_vk, &res.proof).map_err(|e| format!("quantum verify failed: {e:?}"))?;
+
+    let raw_proof = bincode::serialize(&res.proof).map_err(|e| e.to_string())?;
+    let vk_bytes = bincode::serialize(&quantum_vk.hash_koalabear()).map_err(|e| e.to_string())?;
+    let vk_full = bincode::serialize(&quantum_vk).map_err(|e| e.to_string())?;
+    let journal = res.public_values.as_slice().to_vec();
+    SP1CompressedVerifierRaw::verify_with_public_values(&raw_proof, &journal, &vk_bytes)
+        .map_err(|e| format!("quantum raw verify failed: {e:?}"))?;
+
+    let receipt = if raw_receipt { raw_proof } else { cgz1_compress(&raw_proof) };
+    Ok((receipt, vk_bytes, vk_full, journal))
+}
+
+async fn run_prove_quantum_step_with_node(
+    node: &SP1LocalNode,
+    quantum_elf: &[u8],
+    witness: &[u8],
+    out_dir: &Path,
+    raw_receipt: bool,
+) -> Result<(), String> {
+    let decoded = decode_quantum_witness(witness)?;
+    if decoded.module.is_empty() {
+        return Err("CHQW witness module must not be empty".into());
+    }
+    let (receipt, vk_bytes, vk_full, journal) = prove_quantum_witness(node, quantum_elf, witness, raw_receipt, None).await?;
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("receipt.bin"), &receipt).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("vk.bin"), &vk_bytes).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("vk.full.bin"), &vk_full).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join("journal.json"), &journal).map_err(|e| e.to_string())?;
+    let meta = serde_json::json!({
+        "format": "chronolog-wasi-quantum-step/v1",
+        "profile": "sp1-rv64-wasi/v1",
+        "quantumVk": hex::encode(&vk_bytes),
+        "compressed": !raw_receipt,
+        "receiptBytes": receipt.len(),
+    });
+    std::fs::write(out_dir.join("quantum.json"), serde_json::to_string_pretty(&meta).unwrap()).map_err(|e| e.to_string())?;
     println!("{}", serde_json::to_string(&meta).unwrap());
     Ok(())
 }
@@ -790,206 +1094,623 @@ async fn read_http_request(sock: &mut TcpStream) -> ReadHttpResult {
     }
 }
 
-async fn write_http_json(sock: &mut TcpStream, status: &str, resp_json: &serde_json::Value) {
+async fn write_http_json_with_headers(
+    sock: &mut TcpStream,
+    status: &str,
+    extra_headers: &str,
+    resp_json: &serde_json::Value,
+) {
     let payload = serde_json::to_vec(resp_json).unwrap();
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
         payload.len()
     );
     let _ = sock.write_all(header.as_bytes()).await;
     let _ = sock.write_all(&payload).await;
 }
 
+async fn write_http_json(sock: &mut TcpStream, status: &str, resp_json: &serde_json::Value) {
+    write_http_json_with_headers(sock, status, "", resp_json).await;
+}
+
+struct ServerMetrics {
+    requests_total: AtomicU64,
+    requests_in_flight: AtomicU64,
+    requests_rejected_503: AtomicU64,
+    requests_cancelled: AtomicU64,
+    prove_count: AtomicU64,
+    prove_ms_total: AtomicU64,
+    started_at: Instant,
+}
+
+impl ServerMetrics {
+    fn new() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            requests_in_flight: AtomicU64::new(0),
+            requests_rejected_503: AtomicU64::new(0),
+            requests_cancelled: AtomicU64::new(0),
+            prove_count: AtomicU64::new(0),
+            prove_ms_total: AtomicU64::new(0),
+            started_at: Instant::now(),
+        }
+    }
+}
+
+struct InFlightGuard(Arc<ServerMetrics>);
+
+impl InFlightGuard {
+    fn enter(metrics: &Arc<ServerMetrics>) -> Self {
+        metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        metrics.requests_in_flight.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(metrics))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ServerState {
+    node: Arc<SP1LocalNode>,
+    base_elf: Arc<Vec<u8>>,
+    agg_elf: Option<Arc<Vec<u8>>>,
+    compiler_elf: Option<Arc<Vec<u8>>>,
+    quantum_elf: Option<Arc<Vec<u8>>>,
+    bearer_token: Option<Arc<String>>,
+    vk_cache: Mutex<BTreeMap<String, SP1VerifyingKey>>,
+    queue_sem: Arc<Semaphore>,
+    prove_lock: Mutex<()>,
+    max_queue_depth: usize,
+    metrics: Arc<ServerMetrics>,
+}
+
+fn is_client_disconnected(sock: &TcpStream) -> bool {
+    let mut buf = [0u8; 1];
+    match sock.try_read(&mut buf) {
+        Ok(0) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(_) => true,
+        Ok(_) => false,
+    }
+}
+
+async fn wait_for_client_disconnect(sock: &TcpStream) {
+    let mut buf = [0u8; 16];
+    loop {
+        if sock.readable().await.is_err() {
+            return;
+        }
+        match sock.try_read(&mut buf) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+async fn acquire_prove_turn<'a>(prove_lock: &'a Mutex<()>, sock: &TcpStream) -> Option<MutexGuard<'a, ()>> {
+    if is_client_disconnected(sock) {
+        return None;
+    }
+    tokio::select! {
+        guard = prove_lock.lock() => {
+            if is_client_disconnected(sock) {
+                drop(guard);
+                None
+            } else {
+                Some(guard)
+            }
+        }
+        _ = wait_for_client_disconnect(sock) => None,
+    }
+}
+
+async fn handle_connection(mut sock: TcpStream, state: Arc<ServerState>) {
+    let (first_line, auth_header, body) = match read_http_request(&mut sock).await {
+        ReadHttpResult::Ok { first_line, auth_header, body } => (first_line, auth_header, body),
+        ReadHttpResult::Empty => return,
+        ReadHttpResult::BadRequest(msg) => {
+            let _in_flight = InFlightGuard::enter(&state.metrics);
+            write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": msg })).await;
+            return;
+        }
+        ReadHttpResult::PayloadTooLarge => {
+            let _in_flight = InFlightGuard::enter(&state.metrics);
+            write_http_json(&mut sock, "413 Payload Too Large", &serde_json::json!({ "error": "payload too large" })).await;
+            return;
+        }
+        ReadHttpResult::Timeout => {
+            let _in_flight = InFlightGuard::enter(&state.metrics);
+            write_http_json(&mut sock, "408 Request Timeout", &serde_json::json!({ "error": "request timeout" })).await;
+            return;
+        }
+    };
+
+    let _in_flight = InFlightGuard::enter(&state.metrics);
+
+    let is_authorized = match state.bearer_token.as_deref() {
+        None => true,
+        Some(expected) => auth_header
+            .as_deref()
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes())),
+    };
+
+    if first_line.starts_with("GET /health ") {
+        let resp = serde_json::json!({
+            "ok": true,
+            "baseHost": format!("sha256:{}", sha256_hex(&state.base_elf)),
+            "hasAggregator": state.agg_elf.is_some(),
+            "hasCompiler": state.compiler_elf.is_some(),
+            "hasQuantum": state.quantum_elf.is_some(),
+            "maxQueueDepth": state.max_queue_depth,
+        });
+        write_http_json(&mut sock, "200 OK", &resp).await;
+        return;
+    }
+
+    if first_line.starts_with("GET /metrics ") {
+        let vk_cache_entries = state.vk_cache.lock().await.len() as u64;
+        let resp = serde_json::json!({
+            "requestsTotal": state.metrics.requests_total.load(Ordering::Relaxed),
+            "requestsInFlight": state.metrics.requests_in_flight.load(Ordering::Relaxed),
+            "requestsRejected503": state.metrics.requests_rejected_503.load(Ordering::Relaxed),
+            "requestsCancelled": state.metrics.requests_cancelled.load(Ordering::Relaxed),
+            "proveCount": state.metrics.prove_count.load(Ordering::Relaxed),
+            "proveMsTotal": state.metrics.prove_ms_total.load(Ordering::Relaxed),
+            "vkCacheEntries": vk_cache_entries,
+            "maxQueueDepth": state.max_queue_depth as u64,
+            "uptimeSecs": state.metrics.started_at.elapsed().as_secs(),
+        });
+        write_http_json(&mut sock, "200 OK", &resp).await;
+        return;
+    }
+
+    if first_line.starts_with("POST ") && !is_authorized {
+        write_http_json(&mut sock, "401 Unauthorized", &serde_json::json!({ "error": "unauthorized" })).await;
+        return;
+    }
+
+    if first_line.starts_with("POST /vk ") {
+        let (status, resp_json) = match serde_json::from_slice::<serde_json::Value>(&body)
+            .map_err(|e| e.to_string())
+            .and_then(|doc| stamp_request(&state.base_elf, &doc, Path::new(".")))
+        {
+            Ok(stamped) => {
+                let t_setup = Instant::now();
+                match setup_cached(&state.node, &stamped.elf, Some(&state.vk_cache)).await {
+                    Ok((elf_sha, vk)) => {
+                        let vk_hex = hex::encode(bincode::serialize(&vk.hash_koalabear()).unwrap());
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "vkHash": vk_hex,
+                                "stampedElfSha256": elf_sha,
+                                "baseHost": format!("sha256:{}", sha256_hex(&state.base_elf)),
+                                "modules": stamped.modules,
+                                "compileMs": stamped.compile_ms,
+                                "setupMs": t_setup.elapsed().as_secs_f64() * 1000.0,
+                            }),
+                        )
+                    }
+                    Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
+                }
+            }
+            Err(e) => ("400 Bad Request", serde_json::json!({ "error": e })),
+        };
+        write_http_json(&mut sock, status, &resp_json).await;
+        return;
+    }
+
+    if first_line.starts_with("POST /prove ") {
+        let Ok(_permit) = state.queue_sem.clone().try_acquire_owned() else {
+            state.metrics.requests_rejected_503.fetch_add(1, Ordering::Relaxed);
+            write_http_json_with_headers(
+                &mut sock,
+                "503 Service Unavailable",
+                "Retry-After: 5\r\n",
+                &serde_json::json!({ "error": "server busy" }),
+            )
+            .await;
+            return;
+        };
+        let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
+            let (input_doc, def_arr, wrapper_admitted) = if doc.get("input").is_some() {
+                (&doc["input"], doc["deferred"].as_array(), doc.get("admittedCas").is_some() && doc["input"].get("admittedCas").is_none())
+            } else {
+                (&doc, None, false)
+            };
+            let mut stamped = stamp_request(&state.base_elf, input_doc, Path::new("."))?;
+            if wrapper_admitted {
+                append_sp1x_admitted_cas(&mut stamped.witness, &doc)?;
+            }
+            let mut deferred = Vec::new();
+            if let Some(arr) = def_arr {
+                for d in arr {
+                    let r = d["receiptHex"].as_str().ok_or("deferred.receiptHex")?;
+                    let v = d["vkFullHex"].as_str().ok_or("deferred.vkFullHex")?;
+                    deferred.push(decode_deferred_hex(r, v)?);
+                }
+            }
+            Ok((stamped, deferred))
+        });
+        let (stamped, deferred) = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": e })).await;
+                return;
+            }
+        };
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+            state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let t_prove = Instant::now();
+        let res = prove_with_node_items(&state.node, &state.base_elf, &stamped, false, Some(&state.vk_cache), deferred).await;
+        let elapsed_ms = t_prove.elapsed().as_millis() as u64;
+        state.metrics.prove_count.fetch_add(1, Ordering::Relaxed);
+        state.metrics.prove_ms_total.fetch_add(elapsed_ms, Ordering::Relaxed);
+        drop(_guard);
+        let (status, resp_json) = match res {
+            Ok(proved) => (
+                "200 OK",
+                serde_json::json!({
+                    "proof": proved.proof,
+                    "vkHex": hex::encode(&proved.vk),
+                    "vkFullHex": hex::encode(&proved.vk_full),
+                    "journal": String::from_utf8_lossy(&proved.journal),
+                    "receiptHex": hex::encode(&proved.receipt),
+                }),
+            ),
+            Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
+        };
+        write_http_json(&mut sock, status, &resp_json).await;
+        return;
+    }
+
+    if first_line.starts_with("POST /prove-batch ") {
+        let Some(agg) = state.agg_elf.as_ref() else {
+            write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": "server started without --aggregator <elf>" })).await;
+            return;
+        };
+        let Ok(_permit) = state.queue_sem.clone().try_acquire_owned() else {
+            state.metrics.requests_rejected_503.fetch_add(1, Ordering::Relaxed);
+            write_http_json_with_headers(
+                &mut sock,
+                "503 Service Unavailable",
+                "Retry-After: 5\r\n",
+                &serde_json::json!({ "error": "server busy" }),
+            )
+            .await;
+            return;
+        };
+        let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
+            let arr = doc["items"].as_array().ok_or("items array required")?;
+            let mut items = Vec::with_capacity(arr.len());
+            for it in arr {
+                let r = it["receiptHex"].as_str().ok_or("item.receiptHex")?;
+                let v = it["vkFullHex"].as_str().ok_or("item.vkFullHex")?;
+                let j = it["journal"].as_str().ok_or("item.journal")?;
+                let (inner, vk_full) = decode_deferred_hex(r, v)?;
+                items.push((inner, vk_full, j.as_bytes().to_vec()));
+            }
+            Ok(items)
+        });
+        let items = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": e })).await;
+                return;
+            }
+        };
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+            state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let t_prove = Instant::now();
+        let res = prove_batch_items(&state.node, agg, items, false, Some(&state.vk_cache)).await;
+        let elapsed_ms = t_prove.elapsed().as_millis() as u64;
+        state.metrics.prove_count.fetch_add(1, Ordering::Relaxed);
+        state.metrics.prove_ms_total.fetch_add(elapsed_ms, Ordering::Relaxed);
+        drop(_guard);
+        let (status, resp_json) = match res {
+            Ok((receipt, vk_bytes, journal)) => (
+                "200 OK",
+                serde_json::json!({
+                    "aggregatorVk": hex::encode(&vk_bytes),
+                    "journal": String::from_utf8_lossy(&journal),
+                    "receiptHex": hex::encode(&receipt),
+                }),
+            ),
+            Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
+        };
+        write_http_json(&mut sock, status, &resp_json).await;
+        return;
+    }
+
+    if first_line.starts_with("POST /prove-chain ") {
+        let Some(agg) = state.agg_elf.as_ref() else {
+            write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": "server started without --aggregator <elf>" })).await;
+            return;
+        };
+        let Ok(_permit) = state.queue_sem.clone().try_acquire_owned() else {
+            state.metrics.requests_rejected_503.fetch_add(1, Ordering::Relaxed);
+            write_http_json_with_headers(
+                &mut sock,
+                "503 Service Unavailable",
+                "Retry-After: 5\r\n",
+                &serde_json::json!({ "error": "server busy" }),
+            )
+            .await;
+            return;
+        };
+        let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
+            let arr = doc["items"].as_array().ok_or("items array required")?;
+            if arr.is_empty() || arr.len() > 64 {
+                return Err("prove-chain requires 1..=64 items".into());
+            }
+            let mut items = Vec::with_capacity(arr.len());
+            for it in arr {
+                let r = it["receiptHex"].as_str().ok_or("item.receiptHex")?;
+                let v = it["vkFullHex"].as_str().ok_or("item.vkFullHex")?;
+                let j = it["journal"].as_str().ok_or("item.journal")?;
+                if j.is_empty() {
+                    return Err("item.journal must not be empty".into());
+                }
+                let (sp1_proof, vk_full) = decode_deferred_hex(r, v)?;
+                items.push((sp1_proof, vk_full, j.as_bytes().to_vec()));
+            }
+            Ok(items)
+        });
+        let items = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": e })).await;
+                return;
+            }
+        };
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+            state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let t_prove = Instant::now();
+        let res = prove_chain_items(&state.node, agg, items, false, Some(&state.vk_cache)).await;
+        let elapsed_ms = t_prove.elapsed().as_millis() as u64;
+        state.metrics.prove_count.fetch_add(1, Ordering::Relaxed);
+        state.metrics.prove_ms_total.fetch_add(elapsed_ms, Ordering::Relaxed);
+        drop(_guard);
+        let (status, resp_json) = match res {
+            Ok((receipt, vk_bytes, journal)) => (
+                "200 OK",
+                serde_json::json!({
+                    "aggregatorVk": hex::encode(&vk_bytes),
+                    "journal": String::from_utf8_lossy(&journal),
+                    "receiptHex": hex::encode(&receipt),
+                }),
+            ),
+            Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
+        };
+        write_http_json(&mut sock, status, &resp_json).await;
+        return;
+    }
+
+    if first_line.starts_with("POST /prove-compile ") {
+        let Some(compiler_elf) = state.compiler_elf.as_ref() else {
+            write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": "server started without --compiler <elf>" })).await;
+            return;
+        };
+        let Ok(_permit) = state.queue_sem.clone().try_acquire_owned() else {
+            state.metrics.requests_rejected_503.fetch_add(1, Ordering::Relaxed);
+            write_http_json_with_headers(
+                &mut sock,
+                "503 Service Unavailable",
+                "Retry-After: 5\r\n",
+                &serde_json::json!({ "error": "server busy" }),
+            )
+            .await;
+            return;
+        };
+        let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
+            let (input_doc, expected_base_host) = if doc.get("input").is_some() {
+                (&doc["input"], doc.get("baseHost").and_then(|v| v.as_str()))
+            } else {
+                (&doc, doc.get("baseHost").and_then(|v| v.as_str()))
+            };
+            if let Some(bh) = expected_base_host {
+                let actual_bh = format!("sha256:{}", sha256_hex(&state.base_elf));
+                if bh != actual_bh {
+                    return Err(format!("baseHost mismatch: expected {bh}, server has {actual_bh}"));
+                }
+            }
+            build_compile_witness(&state.base_elf, input_doc, Path::new("."))
+        });
+        let (chco_witness, stamped) = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": e })).await;
+                return;
+            }
+        };
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+            state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let t_prove = Instant::now();
+        let res = prove_compile_with_node(&state.node, compiler_elf, &chco_witness, &stamped.elf, false, Some(&state.vk_cache)).await;
+        let elapsed_ms = t_prove.elapsed().as_millis() as u64;
+        state.metrics.prove_count.fetch_add(1, Ordering::Relaxed);
+        state.metrics.prove_ms_total.fetch_add(elapsed_ms, Ordering::Relaxed);
+        drop(_guard);
+        let (status, resp_json) = match res {
+            Ok(proved) => (
+                "200 OK",
+                serde_json::json!({
+                    "compilerVk": hex::encode(&proved.compiler_vk),
+                    "journal": String::from_utf8_lossy(&proved.journal),
+                    "receiptHex": hex::encode(&proved.receipt),
+                    "stampedElfSha256": proved.stamped_elf_sha256,
+                    "vkHash": proved.vk_hash,
+                }),
+            ),
+            Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
+        };
+        write_http_json(&mut sock, status, &resp_json).await;
+        return;
+    }
+
+    if first_line.starts_with("POST /prove-quantum-step ") {
+        let Some(quantum_elf) = state.quantum_elf.as_ref() else {
+            write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": "server started without --quantum <elf>" })).await;
+            return;
+        };
+        let Ok(_permit) = state.queue_sem.clone().try_acquire_owned() else {
+            state.metrics.requests_rejected_503.fetch_add(1, Ordering::Relaxed);
+            write_http_json_with_headers(
+                &mut sock,
+                "503 Service Unavailable",
+                "Retry-After: 5\r\n",
+                &serde_json::json!({ "error": "server busy" }),
+            )
+            .await;
+            return;
+        };
+        let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
+            let max_memory_bytes = doc["maxMemoryBytes"].as_u64().ok_or("maxMemoryBytes")?;
+            let step_index = doc["stepIndex"].as_u64().ok_or("stepIndex")?;
+            let max_step_fuel = doc["maxStepFuel"].as_u64().ok_or("maxStepFuel")?;
+            let module = base64_decode(doc["moduleBase64"].as_str().ok_or("moduleBase64")?)?;
+            if module.is_empty() {
+                return Err("moduleBase64 must not be empty".into());
+            }
+            let prev_ram = match doc.get("prevRamBase64") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(v) => base64_decode(v.as_str().ok_or("prevRamBase64")?)?,
+            };
+            let prev_checkpoint = match doc.get("prevCheckpointBase64") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => {
+                    let b = base64_decode(v.as_str().ok_or("prevCheckpointBase64")?)?;
+                    if b.is_empty() { None } else { Some(b) }
+                }
+            };
+            let stdin_chunk = match doc.get("stdinBase64") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(v) => base64_decode(v.as_str().ok_or("stdinBase64")?)?,
+            };
+            let step_res = run_quantum_step(
+                &module,
+                max_memory_bytes,
+                step_index,
+                max_step_fuel,
+                &prev_ram,
+                prev_checkpoint.as_deref(),
+                &stdin_chunk,
+            )?;
+            let witness = encode_quantum_witness(
+                max_memory_bytes,
+                step_index,
+                max_step_fuel,
+                &module,
+                &prev_ram,
+                prev_checkpoint.as_deref(),
+                &stdin_chunk,
+            );
+            Ok((witness, step_res))
+        });
+        let (witness, step_res) = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": e })).await;
+                return;
+            }
+        };
+        let Some(_guard) = acquire_prove_turn(&state.prove_lock, &sock).await else {
+            state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let t_prove = Instant::now();
+        let res = prove_quantum_witness(&state.node, quantum_elf, &witness, false, Some(&state.vk_cache)).await;
+        let elapsed_ms = t_prove.elapsed().as_millis() as u64;
+        state.metrics.prove_count.fetch_add(1, Ordering::Relaxed);
+        state.metrics.prove_ms_total.fetch_add(elapsed_ms, Ordering::Relaxed);
+        drop(_guard);
+        let (status, resp_json) = match res {
+            Ok((receipt, vk_bytes, vk_full, journal)) => {
+                if journal != step_res.journal {
+                    (
+                        "500 Internal Server Error",
+                        serde_json::json!({ "error": "quantum guest journal diverged from host run_quantum_step" }),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "quantumVk": hex::encode(&vk_bytes),
+                            "vkFullHex": hex::encode(&vk_full),
+                            "journal": String::from_utf8_lossy(&journal),
+                            "receiptHex": hex::encode(&receipt),
+                            "nextRamBase64": base64_encode(&step_res.next_ram),
+                            "nextCheckpointBase64": base64_encode(&step_res.next_checkpoint),
+                            "halted": step_res.halted,
+                            "fuelUsed": step_res.fuel_used,
+                        }),
+                    )
+                }
+            }
+            Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
+        };
+        write_http_json(&mut sock, status, &resp_json).await;
+        return;
+    }
+
+    write_http_json(&mut sock, "404 Not Found", &serde_json::json!({ "error": "not found" })).await;
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_http_server(
     node: Arc<SP1LocalNode>,
     base_elf: Arc<Vec<u8>>,
     agg_elf: Option<Arc<Vec<u8>>>,
+    compiler_elf: Option<Arc<Vec<u8>>>,
+    quantum_elf: Option<Arc<Vec<u8>>>,
     bearer_token: Option<Arc<String>>,
+    max_queue_depth: usize,
     addr: &str,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr).await.map_err(|e| format!("bind {addr}: {e}"))?;
-    let vk_cache = Arc::new(Mutex::new(BTreeMap::<String, SP1VerifyingKey>::new()));
+    let max_queue_depth = max_queue_depth.max(1);
+    let state = Arc::new(ServerState {
+        node,
+        base_elf,
+        agg_elf,
+        compiler_elf,
+        quantum_elf,
+        bearer_token,
+        vk_cache: Mutex::new(BTreeMap::new()),
+        queue_sem: Arc::new(Semaphore::new(max_queue_depth)),
+        prove_lock: Mutex::new(()),
+        max_queue_depth,
+        metrics: Arc::new(ServerMetrics::new()),
+    });
     eprintln!(
-        "wasi-sp1-prover warm worker listening on http://{addr} (baseHost=sha256:{}, aggregator={}, auth={})",
-        sha256_hex(&base_elf),
-        agg_elf.is_some(),
-        bearer_token.is_some()
+        "wasi-sp1-prover warm worker listening on http://{addr} (baseHost=sha256:{}, aggregator={}, compiler={}, quantum={}, maxQueueDepth={}, auth={})",
+        sha256_hex(&state.base_elf),
+        state.agg_elf.is_some(),
+        state.compiler_elf.is_some(),
+        state.quantum_elf.is_some(),
+        state.max_queue_depth,
+        state.bearer_token.is_some()
     );
     loop {
-        let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
-        let (first_line, auth_header, body) = match read_http_request(&mut sock).await {
-            ReadHttpResult::Ok { first_line, auth_header, body } => (first_line, auth_header, body),
-            ReadHttpResult::Empty => continue,
-            ReadHttpResult::BadRequest(msg) => {
-                write_http_json(&mut sock, "400 Bad Request", &serde_json::json!({ "error": msg })).await;
-                continue;
-            }
-            ReadHttpResult::PayloadTooLarge => {
-                write_http_json(&mut sock, "413 Payload Too Large", &serde_json::json!({ "error": "payload too large" })).await;
-                continue;
-            }
-            ReadHttpResult::Timeout => {
-                write_http_json(&mut sock, "408 Request Timeout", &serde_json::json!({ "error": "request timeout" })).await;
-                continue;
-            }
-        };
-
-        let is_authorized = match bearer_token.as_deref() {
-            None => true,
-            Some(expected) => auth_header
-                .as_deref()
-                .and_then(|h| h.strip_prefix("Bearer "))
-                .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes())),
-        };
-
-        let (status, resp_json) = if first_line.starts_with("GET /health ") {
-            ("200 OK", serde_json::json!({ "ok": true, "baseHost": format!("sha256:{}", sha256_hex(&base_elf)), "hasAggregator": agg_elf.is_some() }))
-        } else if first_line.starts_with("POST ") && !is_authorized {
-            ("401 Unauthorized", serde_json::json!({ "error": "unauthorized" }))
-        } else if first_line.starts_with("POST /vk ") {
-            match serde_json::from_slice::<serde_json::Value>(&body)
-                .map_err(|e| e.to_string())
-                .and_then(|doc| stamp_request(&base_elf, &doc, Path::new(".")))
-            {
-                Ok(stamped) => {
-                    let t_setup = Instant::now();
-                    let elf_sha = sha256_hex(&stamped.elf);
-                    let vk_res = {
-                        let existing = vk_cache.lock().await.get(&elf_sha).cloned();
-                        match existing {
-                            Some(v) => Ok(v),
-                            None => node.setup(&stamped.elf).await.map_err(|e| format!("{e:?}")),
-                        }
-                    };
-                    match vk_res {
-                        Ok(vk) => {
-                            vk_cache.lock().await.insert(elf_sha.clone(), vk.clone());
-                            let vk_hex = hex::encode(bincode::serialize(&vk.hash_koalabear()).unwrap());
-                            (
-                                "200 OK",
-                                serde_json::json!({
-                                    "vkHash": vk_hex,
-                                    "stampedElfSha256": elf_sha,
-                                    "baseHost": format!("sha256:{}", sha256_hex(&base_elf)),
-                                    "modules": stamped.modules,
-                                    "compileMs": stamped.compile_ms,
-                                    "setupMs": t_setup.elapsed().as_secs_f64() * 1000.0,
-                                }),
-                            )
-                        }
-                        Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
-                    }
-                }
-                Err(e) => ("400 Bad Request", serde_json::json!({ "error": e })),
-            }
-        } else if first_line.starts_with("POST /prove ") {
-            let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
-                let (input_doc, def_arr) = if doc.get("input").is_some() {
-                    (&doc["input"], doc["deferred"].as_array())
-                } else {
-                    (&doc, None)
-                };
-                let stamped = stamp_request(&base_elf, input_doc, Path::new("."))?;
-                let mut deferred = Vec::new();
-                if let Some(arr) = def_arr {
-                    for d in arr {
-                        let r = d["receiptHex"].as_str().ok_or("deferred.receiptHex")?;
-                        let v = d["vkFullHex"].as_str().ok_or("deferred.vkFullHex")?;
-                        deferred.push(decode_deferred_hex(r, v)?);
-                    }
-                }
-                Ok((stamped, deferred))
-            });
-            match parsed {
-                Ok((stamped, deferred)) => match prove_with_node_items(&node, &base_elf, &stamped, false, Some(&vk_cache), deferred).await {
-                    Ok(proved) => (
-                        "200 OK",
-                        serde_json::json!({
-                            "proof": proved.proof,
-                            "vkHex": hex::encode(&proved.vk),
-                            "vkFullHex": hex::encode(&proved.vk_full),
-                            "journal": String::from_utf8_lossy(&proved.journal),
-                            "receiptHex": hex::encode(&proved.receipt),
-                        }),
-                    ),
-                    Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
-                },
-                Err(e) => ("400 Bad Request", serde_json::json!({ "error": e })),
-            }
-        } else if first_line.starts_with("POST /prove-batch ") {
-            match agg_elf.as_ref() {
-                None => ("400 Bad Request", serde_json::json!({ "error": "server started without --aggregator <elf>" })),
-                Some(agg) => {
-                    let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
-                        let arr = doc["items"].as_array().ok_or("items array required")?;
-                        let mut items = Vec::with_capacity(arr.len());
-                        for it in arr {
-                            let r = it["receiptHex"].as_str().ok_or("item.receiptHex")?;
-                            let v = it["vkFullHex"].as_str().ok_or("item.vkFullHex")?;
-                            let j = it["journal"].as_str().ok_or("item.journal")?;
-                            let (inner, vk_full) = decode_deferred_hex(r, v)?;
-                            items.push((inner, vk_full, j.as_bytes().to_vec()));
-                        }
-                        Ok(items)
-                    });
-                    match parsed {
-                        Ok(items) => match prove_batch_items(&node, agg, items, false).await {
-                            Ok((receipt, vk_bytes, journal)) => (
-                                "200 OK",
-                                serde_json::json!({
-                                    "aggregatorVk": hex::encode(&vk_bytes),
-                                    "journal": String::from_utf8_lossy(&journal),
-                                    "receiptHex": hex::encode(&receipt),
-                                }),
-                            ),
-                            Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
-                        },
-                        Err(e) => ("400 Bad Request", serde_json::json!({ "error": e })),
-                    }
-                }
-            }
-        } else if first_line.starts_with("POST /prove-chain ") {
-            match agg_elf.as_ref() {
-                None => ("400 Bad Request", serde_json::json!({ "error": "server started without --aggregator <elf>" })),
-                Some(agg) => {
-                    let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
-                        let arr = doc["items"].as_array().ok_or("items array required")?;
-                        if arr.is_empty() || arr.len() > 64 {
-                            return Err("prove-chain requires 1..=64 items".into());
-                        }
-                        let mut items = Vec::with_capacity(arr.len());
-                        for it in arr {
-                            let r = it["receiptHex"].as_str().ok_or("item.receiptHex")?;
-                            let v = it["vkFullHex"].as_str().ok_or("item.vkFullHex")?;
-                            let j = it["journal"].as_str().ok_or("item.journal")?;
-                            if j.is_empty() {
-                                return Err("item.journal must not be empty".into());
-                            }
-                            let (sp1_proof, vk_full) = decode_deferred_hex(r, v)?;
-                            items.push((sp1_proof, vk_full, j.as_bytes().to_vec()));
-                        }
-                        Ok(items)
-                    });
-                    match parsed {
-                        Ok(items) => match prove_chain_items(&node, agg, items, false).await {
-                            Ok((receipt, vk_bytes, journal)) => (
-                                "200 OK",
-                                serde_json::json!({
-                                    "aggregatorVk": hex::encode(&vk_bytes),
-                                    "journal": String::from_utf8_lossy(&journal),
-                                    "receiptHex": hex::encode(&receipt),
-                                }),
-                            ),
-                            Err(e) => ("500 Internal Server Error", serde_json::json!({ "error": e })),
-                        },
-                        Err(e) => ("400 Bad Request", serde_json::json!({ "error": e })),
-                    }
-                }
-            }
-        } else {
-            ("404 Not Found", serde_json::json!({ "error": "not found" }))
-        };
-        write_http_json(&mut sock, status, &resp_json).await;
+        let (sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            handle_connection(sock, state).await;
+        });
     }
 }
 
@@ -1001,7 +1722,9 @@ fn usage() -> ! {
     eprintln!("  prove <base-elf> <input.json> <out-dir> [--reference] [--deferred <proof-dir>]... [--raw] [--gpu]");
     eprintln!("  prove-batch <aggregator-elf> <out-dir> <proof-dir>... [--raw] [--gpu]");
     eprintln!("  prove-chain <aggregator-elf> <out-dir> <step-dir>... [--raw] [--gpu]");
-    eprintln!("  serve <base-elf> [--aggregator <agg-elf>] [--addr 127.0.0.1:7199] [--bearer-token <token>] [--gpu]");
+    eprintln!("  prove-compile <base-elf> <compiler-elf> <input.json> <out-dir> [--raw] [--gpu]");
+    eprintln!("  prove-quantum-step <quantum-elf> <witness.bin> <out-dir> [--raw] [--gpu]");
+    eprintln!("  serve <base-elf> [--aggregator <agg-elf>] [--compiler <compiler-elf>] [--quantum <quantum-elf>] [--max-queue-depth <N>] [--addr 127.0.0.1:7199] [--bearer-token <token>] [--gpu]");
     std::process::exit(1)
 }
 
@@ -1279,6 +2002,65 @@ async fn main() {
                 run_prove_chain_with_node(&node, &agg_elf, &step_dirs, &out_dir, raw_receipt).await.expect("prove-chain failed");
             }
         }
+        "prove-compile" => {
+            if args.len() < 5 { usage() }
+            let base_elf = std::fs::read(&args[1]).expect("read base elf");
+            let compiler_elf = std::fs::read(&args[2]).expect("read compiler elf");
+            let input_path = Path::new(&args[3]);
+            let out_dir = PathBuf::from(&args[4]);
+            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(input_path).expect("read input")).expect("parse input");
+            let (chco_witness, stamped) = build_compile_witness(&base_elf, &doc, input_path.parent().unwrap_or(Path::new("."))).expect("build compile witness failed");
+            if use_gpu {
+                #[cfg(feature = "gpu")]
+                {
+                    let machine = RiscvAir::machine();
+                    sp1_gpu_cudart::spawn(move |t| async move {
+                        let wb = sp1_gpu_prover::cuda_worker_builder_with_machine(t.clone(), machine).await;
+                        let node = SP1LocalNodeBuilder::from_worker_client_builder(wb).build().await.expect("GPU node");
+                        run_prove_compile_with_node(&node, &compiler_elf, &chco_witness, &stamped.elf, &out_dir, raw_receipt)
+                            .await
+                            .expect("prove-compile failed");
+                    })
+                    .await
+                    .unwrap();
+                }
+                #[cfg(not(feature = "gpu"))]
+                panic!("--gpu requires building wasi-sp1-prover with `--features gpu`");
+            } else {
+                let node = build_cpu_node().await;
+                run_prove_compile_with_node(&node, &compiler_elf, &chco_witness, &stamped.elf, &out_dir, raw_receipt)
+                    .await
+                    .expect("prove-compile failed");
+            }
+        }
+        "prove-quantum-step" => {
+            if args.len() < 4 { usage() }
+            let quantum_elf = std::fs::read(&args[1]).expect("read quantum elf");
+            let witness = std::fs::read(&args[2]).expect("read quantum witness");
+            let out_dir = PathBuf::from(&args[3]);
+            if use_gpu {
+                #[cfg(feature = "gpu")]
+                {
+                    let machine = RiscvAir::machine();
+                    sp1_gpu_cudart::spawn(move |t| async move {
+                        let wb = sp1_gpu_prover::cuda_worker_builder_with_machine(t.clone(), machine).await;
+                        let node = SP1LocalNodeBuilder::from_worker_client_builder(wb).build().await.expect("GPU node");
+                        run_prove_quantum_step_with_node(&node, &quantum_elf, &witness, &out_dir, raw_receipt)
+                            .await
+                            .expect("prove-quantum-step failed");
+                    })
+                    .await
+                    .unwrap();
+                }
+                #[cfg(not(feature = "gpu"))]
+                panic!("--gpu requires building wasi-sp1-prover with `--features gpu`");
+            } else {
+                let node = build_cpu_node().await;
+                run_prove_quantum_step_with_node(&node, &quantum_elf, &witness, &out_dir, raw_receipt)
+                    .await
+                    .expect("prove-quantum-step failed");
+            }
+        }
         "serve" => {
             if args.len() < 2 { usage() }
             let base_elf = Arc::new(std::fs::read(&args[1]).expect("read base elf"));
@@ -1286,6 +2068,20 @@ async fn main() {
                 .windows(2)
                 .find(|w| w[0] == "--aggregator")
                 .map(|w| Arc::new(std::fs::read(&w[1]).expect("read aggregator elf")));
+            let compiler_elf = args
+                .windows(2)
+                .find(|w| w[0] == "--compiler")
+                .map(|w| Arc::new(std::fs::read(&w[1]).expect("read compiler elf")));
+            let quantum_elf = args
+                .windows(2)
+                .find(|w| w[0] == "--quantum")
+                .map(|w| Arc::new(std::fs::read(&w[1]).expect("read quantum elf")));
+            let max_queue_depth = args
+                .windows(2)
+                .find(|w| w[0] == "--max-queue-depth")
+                .map(|w| w[1].parse::<usize>().expect("--max-queue-depth must be a positive integer"))
+                .unwrap_or(DEFAULT_MAX_QUEUE_DEPTH);
+            assert!(max_queue_depth >= 1, "--max-queue-depth must be >= 1");
             let addr = args
                 .windows(2)
                 .find(|w| w[0] == "--addr")
@@ -1305,7 +2101,9 @@ async fn main() {
                     sp1_gpu_cudart::spawn(move |t| async move {
                         let wb = sp1_gpu_prover::cuda_worker_builder_with_machine(t.clone(), machine).await;
                         let node = Arc::new(SP1LocalNodeBuilder::from_worker_client_builder(wb).build().await.expect("GPU node"));
-                        run_http_server(node, base_elf, agg_elf, bearer_token, &addr).await.expect("server failed");
+                        run_http_server(node, base_elf, agg_elf, compiler_elf, quantum_elf, bearer_token, max_queue_depth, &addr)
+                            .await
+                            .expect("server failed");
                     })
                     .await
                     .unwrap();
@@ -1314,7 +2112,9 @@ async fn main() {
                 panic!("--gpu requires building wasi-sp1-prover with `--features gpu`");
             } else {
                 let node = Arc::new(build_cpu_node().await);
-                run_http_server(node, base_elf, agg_elf, bearer_token, &addr).await.expect("server failed");
+                run_http_server(node, base_elf, agg_elf, compiler_elf, quantum_elf, bearer_token, max_queue_depth, &addr)
+                    .await
+                    .expect("server failed");
             }
         }
         _ => usage(),

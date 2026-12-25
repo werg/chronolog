@@ -524,13 +524,29 @@ Chromium, and Cloudflare `workerd`).
 ### Prover Worker, On-Log Plumbing & In-OS `zk`
 
 - **Warm worker (`wasi-sp1-prover serve`)**: Enforces 16 MiB body cap (`413`), 64 KiB header cap,
-  30 s read timeout (`408`), and optional constant-time Bearer token auth (`--bearer-token` /
-  `CHRONOLOG_SP1_PROVER_TOKEN`, returning `401` on unauthorized `POST`s while keeping `GET /health`
-  open). Exposes `/health`, `/vk`, `/prove`, `/prove-batch`, and `/prove-chain`, mirrored by
-  `createSp1ProverClient`.
-- **Cold-CAS & authority gating**: `DerivationTable` prefetches missing proof blob DAGs and drive
-  Prolly nodes before adoption; `LogSession` and `PastReads` filter `DerivationClaimIndex.vkAttestations`
-  through live `authorityView` + withdrawn-entry checks on both the entry author and inner signed claim.
+  30 s read timeout (`408`), bounded queue backpressure (`--max-queue-depth`, returning `503` +
+  `Retry-After: 5`), client-disconnect cancellation before burning GPU time, and optional
+  constant-time Bearer token auth (`--bearer-token` / `CHRONOLOG_SP1_PROVER_TOKEN`, returning `401`
+  on unauthorized `POST`s while keeping `GET /health` and `GET /metrics` open). Exposes `/health`,
+  `/metrics`, `/vk`, `/prove`, `/prove-batch`, `/prove-chain`, `/prove-compile`, and
+  `/prove-quantum-step`, mirrored by `createSp1ProverClient`.
+- **On-log plumbing & opt-in orchestration**: `DerivationClaimIndex` auto-ingests
+  `chronolog-wasi-process-proof/v2`, `chronolog-wasi-process-batch-proof/v1`,
+  `chronolog-wasi-sp1-vk/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
+  `chronolog-wasi-process-chain-proof/v1`; `DerivationTable` prefetches missing proof/compile blob
+  DAGs and drive Prolly nodes from cold CAS; `LogSession` and `PastReads` filter VK attestations
+  through live `authorityView` + withdrawn-entry checks and support opt-in background proving via
+  `modules.derive.sp1Prover`.
+- **Host extensions & quantum VFS**: `wasi-sp1-base` supports `chronolog_proc.inflate_raw`,
+  recursive `chronolog_proc.zk_verify` (with `CGZ1` + Adler-32 validation), and `chronolog_proc.cas_get`
+  / `cas_put` (via hash-verified `SP1X` `admittedCas` trailer without modifying `proofs/wasi/core/`).
+  `wasi-sp1-quantum` supports both `CHQW` v1 and `/mnt` read-only VFS `CHQ2` v2 + `chronolog_proc.sha256`
+  with persistent open file descriptors across `CQCK` v2 checkpoints.
+- **4-layer verification & CI**: Layer 1 `specs/tla/Sp1ProofTrust.tla`, Layer 3 `DstCluster`
+  revocation/withdrawal/compile/chain replication (`wasi-process-sp1-replication.test.ts`), Layer 4
+  Lean 4 `ChronologCore.lean` (`chain_telescope`, `chain_append_valid`, `revocation_monotone`,
+  `compile_binding_authorizes`, verified by `nanoda-lean4.wasm`), and `.github/workflows/process-proof.yml`
+  (`sp1-guests` two-path ELF reproducibility matrix via `node tools/build-sp1-guests.mjs --guest all --check`).
 - **In-OS `zk verify`**: Verifies `chronolog-wasi-process-proof/v2` (`risc0-wasi/v1` + `sp1-rv64-wasi/v1`),
   `chronolog-wasi-process-batch-proof/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
   `chronolog-wasi-process-chain-proof/v1` (`--step-vk`, `--compiler-vk`, `--aggregator-vk`).

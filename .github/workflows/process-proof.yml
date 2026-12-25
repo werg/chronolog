@@ -78,3 +78,26 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/workerd" workerd@1.20261110.1
           export CHRONOLOG_WORKERD="$(node -p "require('$RUNNER_TEMP/workerd/node_modules/workerd').default")"
           node tools/test-receipt-verifier.mjs
+
+  sp1-guests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two paths of different length: all 5 SP1 RV64IM guest ELFs must be bit-for-bit path-independent
+        layout: [reference, independent-path]
+    defaults:
+      run:
+        working-directory: ${{ matrix.layout }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: ${{ matrix.layout }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install pinned nightly Rust toolchain for SP1 RV64IM guests
+        run: rustup toolchain install nightly-2026-11-25 --profile minimal --component rust-src
+      - name: Build and verify all 5 pinned SP1 RV64IM guest ELFs
+        run: CHRONOLOG_SP1_JOBS=2 node tools/build-sp1-guests.mjs --guest all --check

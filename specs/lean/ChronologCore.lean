@@ -1060,4 +1060,205 @@ theorem topic_window_preserves_ordered_fold {S F R P : Type} [DecidableEq R]
     rw [ih]
     by_cases h : read base f = read current f <;> simp [commitTopicTrial, h]
 
+/-! ## SP1 WASI Process Proof Laws (Quantum Chain Folding & Mode B Authority) -/
+
+structure QuantumStep where
+  stepIndex : Nat
+  prevRam : Nat
+  nextRam : Nat
+  prevCkpt : Nat
+  nextCkpt : Nat
+  fuelUsed : Nat
+  stepVk : Nat
+  deriving DecidableEq, Repr
+
+/-- A sequence of quantum continuation steps is valid iff every step uses a trusted VK
+    and every adjacent pair has consecutive `stepIndex` and unbroken `(ram, ckpt)` roots. -/
+def ChainValid (trusted : Nat → Prop) : List QuantumStep → Prop
+  | [] => True
+  | [s] => trusted s.stepVk
+  | s₁ :: s₂ :: rest =>
+      trusted s₁.stepVk ∧
+      s₁.stepIndex + 1 = s₂.stepIndex ∧
+      s₁.nextRam = s₂.prevRam ∧
+      s₁.nextCkpt = s₂.prevCkpt ∧
+      ChainValid trusted (s₂ :: rest)
+
+/-- Total metered Wasm fuel accumulated across a quantum chain. -/
+def totalFuel : List QuantumStep → Nat
+  | [] => 0
+  | s :: rest => s.fuelUsed + totalFuel rest
+
+/-- Telescoped end-to-end reachability relation for a non-empty quantum chain from
+    `(fromStep, startRam, startCkpt)` to `(toStep, endRam, endCkpt)`. -/
+def ChainReaches (trusted : Nat → Prop)
+    (fromStep startRam startCkpt toStep endRam endCkpt : Nat) : List QuantumStep → Prop
+  | [] => False
+  | [s] =>
+      trusted s.stepVk ∧
+      fromStep = s.stepIndex ∧
+      startRam = s.prevRam ∧
+      startCkpt = s.prevCkpt ∧
+      toStep = s.stepIndex ∧
+      endRam = s.nextRam ∧
+      endCkpt = s.nextCkpt
+  | s :: next :: rest =>
+      trusted s.stepVk ∧
+      fromStep = s.stepIndex ∧
+      startRam = s.prevRam ∧
+      startCkpt = s.prevCkpt ∧
+      ChainReaches trusted (s.stepIndex + 1) s.nextRam s.nextCkpt toStep endRam endCkpt (next :: rest)
+
+theorem totalFuel_append (c1 c2 : List QuantumStep) :
+    totalFuel (c1 ++ c2) = totalFuel c1 + totalFuel c2 := by
+  induction c1 with
+  | nil => simp [totalFuel]
+  | cons s rest ih =>
+    simp only [List.cons_append, totalFuel, ih, Nat.add_assoc]
+
+/-- Any valid non-empty quantum chain telescopes from `(head.prevRam, head.prevCkpt, head.stepIndex)`
+    to `(last.nextRam, last.nextCkpt, head.stepIndex + steps.length - 1)` with every step VK trusted. -/
+theorem chain_telescope (trusted : Nat → Prop) (steps : List QuantumStep)
+    (hne : steps ≠ []) (hvalid : ChainValid trusted steps) :
+    (steps.getLast hne).stepIndex = (steps.head hne).stepIndex + steps.length - 1 ∧
+    ChainReaches trusted
+      (steps.head hne).stepIndex
+      (steps.head hne).prevRam
+      (steps.head hne).prevCkpt
+      ((steps.head hne).stepIndex + steps.length - 1)
+      (steps.getLast hne).nextRam
+      (steps.getLast hne).nextCkpt
+      steps ∧
+    (∀ s ∈ steps, trusted s.stepVk) := by
+  induction steps with
+  | nil => exact False.elim (hne rfl)
+  | cons s rest ih =>
+    cases rest with
+    | nil =>
+      simp only [ChainValid] at hvalid
+      refine ⟨?_, ?_, ?_⟩
+      · simp
+      · simp only [List.head_cons, List.getLast_singleton, List.length_singleton,
+          Nat.add_sub_cancel]
+        exact ⟨hvalid, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      · intro x hx
+        cases hx with
+        | head => exact hvalid
+        | tail _ h => cases h
+    | cons s₂ tail =>
+      simp only [ChainValid] at hvalid
+      rcases hvalid with ⟨ht1, hidx, hram, hckpt, hrest⟩
+      have hne2 : s₂ :: tail ≠ [] := List.cons_ne_nil s₂ tail
+      obtain ⟨hlastIdx, hreach, hall⟩ := ih hne2 hrest
+      have hlenEq :
+          s₂.stepIndex + (s₂ :: tail).length - 1 = s.stepIndex + (s :: s₂ :: tail).length - 1 := by
+        simp only [List.length_cons, ← hidx]
+        omega
+      refine ⟨?_, ?_, ?_⟩
+      · rw [List.getLast_cons hne2, List.head_cons, ← hlenEq]
+        exact hlastIdx
+      · rw [List.head_cons, List.getLast_cons hne2]
+        refine ⟨ht1, rfl, rfl, rfl, ?_⟩
+        rw [hidx, hram, hckpt, ← hlenEq]
+        exact hreach
+      · intro x hx
+        cases hx with
+        | head => exact ht1
+        | tail _ hx' => exact hall x hx'
+
+/-- Composing two valid contiguous quantum chains yields a valid concatenated chain whose
+    total fuel is the exact sum of the component chains (formalizing `wasi-sp1-aggregator` CHCH). -/
+theorem chain_append_valid (trusted : Nat → Prop)
+    (c1 c2 : List QuantumStep) (h1ne : c1 ≠ []) (h2ne : c2 ≠ [])
+    (hv1 : ChainValid trusted c1) (hv2 : ChainValid trusted c2)
+    (hRam : (c1.getLast h1ne).nextRam = (c2.head h2ne).prevRam)
+    (hCkpt : (c1.getLast h1ne).nextCkpt = (c2.head h2ne).prevCkpt)
+    (hStep : (c1.getLast h1ne).stepIndex + 1 = (c2.head h2ne).stepIndex) :
+    ChainValid trusted (c1 ++ c2) ∧ totalFuel (c1 ++ c2) = totalFuel c1 + totalFuel c2 := by
+  refine ⟨?_, totalFuel_append c1 c2⟩
+  induction c1 with
+  | nil => exact False.elim (h1ne rfl)
+  | cons s rest ih =>
+    cases rest with
+    | nil =>
+      cases c2 with
+      | nil => exact False.elim (h2ne rfl)
+      | cons t ts =>
+        simp only [List.getLast_singleton] at hRam hCkpt hStep
+        simp only [List.head_cons] at hRam hCkpt hStep
+        simp only [ChainValid] at hv1
+        exact ⟨hv1, hStep, hRam, hCkpt, hv2⟩
+    | cons s₂ tail =>
+      simp only [ChainValid] at hv1
+      rcases hv1 with ⟨ht1, hidx, hram1, hckpt1, hrest⟩
+      have hne2 : s₂ :: tail ≠ [] := List.cons_ne_nil s₂ tail
+      simp only [List.getLast_cons hne2] at hRam hCkpt hStep
+      have htail := ih hne2 hrest hRam hCkpt hStep
+      exact ⟨ht1, hidx, hram1, hckpt1, htail⟩
+
+structure VkAttestation where
+  signer : Nat
+  vk : Nat
+  entryId : Nat
+  deriving DecidableEq, Repr
+
+structure CompileProof where
+  mods : Nat
+  baseHost : Nat
+  elf : Nat
+  deriving DecidableEq, Repr
+
+structure ElfVkBinding where
+  elf : Nat
+  vk : Nat
+  deriving DecidableEq, Repr
+
+/-- Mode B authorization for `(mods, baseHost, vk)`: either backed by an active decider's
+    non-withdrawn VK attestation, or by a verified compile proof paired with an ELF-to-VK binding. -/
+def ModeBAuthorized
+    (deciders : Nat → Prop)
+    (withdrawn : Nat → Prop)
+    (attestations : List VkAttestation)
+    (compileProofs : List CompileProof)
+    (bindings : List ElfVkBinding)
+    (mods baseHost vk : Nat) : Prop :=
+  (∃ a ∈ attestations, a.vk = vk ∧ deciders a.signer ∧ ¬ withdrawn a.entryId) ∨
+  (∃ cp ∈ compileProofs, ∃ b ∈ bindings,
+    cp.mods = mods ∧ cp.baseHost = baseHost ∧ cp.elf = b.elf ∧ b.vk = vk)
+
+/-- Revoking deciders (`deciders' ⊆ deciders`) or withdrawing attestation entries
+    (`withdrawn ⊆ withdrawn'`) never widens Mode B authorization. -/
+theorem revocation_monotone
+    (deciders deciders' withdrawn withdrawn' : Nat → Prop)
+    (attestations : List VkAttestation)
+    (compileProofs : List CompileProof)
+    (bindings : List ElfVkBinding)
+    (mods baseHost vk : Nat)
+    (hDec : ∀ s, deciders' s → deciders s)
+    (hWd : ∀ e, withdrawn e → withdrawn' e)
+    (hAuth : ModeBAuthorized deciders' withdrawn' attestations compileProofs bindings mods baseHost vk) :
+    ModeBAuthorized deciders withdrawn attestations compileProofs bindings mods baseHost vk := by
+  rcases hAuth with ⟨a, ha, hvk, hdec, hnwd⟩ | hcomp
+  · exact Or.inl ⟨a, ha, hvk, hDec a.signer hdec, fun h => hnwd (hWd a.entryId h)⟩
+  · exact Or.inr hcomp
+
+/-- A verified compile proof for `(mods, baseHost, elf)` combined with an ELF-to-VK binding
+    `elf -> vk` authorizes Mode B independently of any `deciders` set. -/
+theorem compile_binding_authorizes
+    (deciders withdrawn : Nat → Prop)
+    (attestations : List VkAttestation)
+    (compileProofs : List CompileProof)
+    (bindings : List ElfVkBinding)
+    (mods baseHost elf vk : Nat)
+    (cp : CompileProof) (b : ElfVkBinding)
+    (hcpMem : cp ∈ compileProofs)
+    (hbMem : b ∈ bindings)
+    (hcpMods : cp.mods = mods)
+    (hcpHost : cp.baseHost = baseHost)
+    (hcpElf : cp.elf = elf)
+    (hbElf : b.elf = elf)
+    (hbVk : b.vk = vk) :
+    ModeBAuthorized deciders withdrawn attestations compileProofs bindings mods baseHost vk := by
+  exact Or.inr ⟨cp, hcpMem, b, hbMem, hcpMods, hcpHost, hcpElf.trans hbElf.symm, hbVk⟩
+
 end Chronolog.Core
