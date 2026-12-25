@@ -239,6 +239,21 @@ export class PagedFile {
     return take
   }
 
+  /** Whether `other` has the same bytes. They are read where neither's store says so. */
+  equals(other: PagedFile): boolean {
+    if (this === other) return true
+    if (this.#size !== other.#size) return false
+    const [mine, its] = [this.#base, other.#base]
+    if (this.#unchanged(mine) && other.#unchanged(its) && mine.ref !== null && mine.ref === its.ref) return true
+    const a = new Uint8Array(Math.min(this.#size, PAGE)), b = new Uint8Array(a.byteLength)
+    for (let at = 0; at < this.#size; at += PAGE) {
+      const length = this.readInto(at, a)
+      other.readInto(at, b)
+      for (let i = 0; i < length; i++) if (a[i] !== b[i]) return false
+    }
+    return true
+  }
+
   /** All its bytes: only for a file the caller knows to be small enough. */
   bytes(): Uint8Array {
     const out = new Uint8Array(this.#size)

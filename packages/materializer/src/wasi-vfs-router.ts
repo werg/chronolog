@@ -186,6 +186,28 @@ export function chronologFileContent(node: ChronologFsStat): Uint8Array | Stored
   return node.reader ?? node.bytes ?? new Uint8Array(0)
 }
 
+/** The descriptor by which a program's libc reaches every absolute path. */
+const ROOT_FD = 3, ROOT = { path: '/' }
+interface Opened { readonly kind: string; readonly path: string }
+/**
+ * Whether `fd` is the root directory to a libc that looks for it: also where the program closed the number or put a file or a
+ * pipe there. It doesn't know that its libc holds one, and the next `open`, its own or a child's, would find no path at all.
+ */
+export const isRoot = (files: ReadonlyMap<number, Opened>, fd: number): boolean => {
+  const kind = files.get(fd)?.kind
+  return kind === 'preopen' || (fd === ROOT_FD && kind !== 'dir')
+}
+/** The directory that a path begins from in a call with `fd`. */
+export const baseDirectory = (files: ReadonlyMap<number, Opened>, fd: number): { readonly path: string } | undefined =>
+  isRoot(files, fd) ? ROOT : files.get(fd)?.kind === 'dir' ? files.get(fd) : undefined
+
+const ALL_RIGHTS = 0x1fff_ffffn, RIGHT_FD_WRITE = 0x40n
+/** Whether `path_open` with these rights opens to write. Without any, it is a caller that does not use rights. */
+export const opensToWrite = (rights: bigint): boolean => rights === 0n || (rights & RIGHT_FD_WRITE) !== 0n
+/** The rights `fd_fdstat_get` tells of: every one, but a file opened to read has not the one to write. */
+export const descriptorRights = (entry: { readonly kind: string; readonly writable: boolean }): bigint =>
+  entry.kind === 'file' && !entry.writable ? ALL_RIGHTS & ~RIGHT_FD_WRITE : ALL_RIGHTS
+
 /**
  * Shared `path_open` semantics for the unified Chronolog virtual mounts (`/src`, `/db`, `/www`,
  * `/proc`, `/sys`), enforcing identical `O_CREAT`, `O_EXCL`, `O_DIRECTORY`, `O_TRUNC`, and Plan 9

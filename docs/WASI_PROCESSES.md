@@ -613,6 +613,17 @@ the drive in pages is changed in place whatever its size; one stored as a blob c
 bytes as soon as it is changed. Files of `/src` and the control files are written whole, so there
 the size itself is held to `maxMemoryBytes`.
 
+**Descriptor 3 is the root directory for a libc**, which reaches every path by it. A program doesn't know that, so
+paths are found from 3 also after it closed the number or put a file or a pipe there, in the programs it starts too, and
+`fd_prestat_get` goes on naming it. Only a directory of the program's own at 3 is what paths from 3 begin in.
+
+**A file open more than once is one file**, as on Linux: what is written through one descriptor shows
+in all others at once, in every process of the run and after a checkpoint, and an `O_TRUNC` empties it for
+all. A rename takes it along. Once it is removed, or another file is renamed over it, those who have it
+open go on with it, and what they write shows in no path. A descriptor opened without the right to write
+(`O_RDONLY`) answers `EBADF` to a write, and `fcntl(F_GETFL)` says so. If somebody else puts another file at the
+path between two steps, a resident process keeps the one it has open, and an `open` from then on gets the new one.
+
 **What a run changes in `/src` lands as one commit when it ends.** A resident process keeps its changes
 in its checkpoint until then: each step sees what the earlier ones wrote, on any device, and the
 branch has none of it before the process has ended. The changes are those since the head the first of them

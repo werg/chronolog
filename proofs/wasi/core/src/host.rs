@@ -213,6 +213,11 @@ pub enum FdKind {
     Device,
 }
 
+/// The descriptor by which a program's libc reaches every absolute path.
+const ROOT_FD: i32 = 3;
+const ALL_RIGHTS: u64 = 0x1fff_ffff;
+const RIGHT_FD_WRITE: u64 = 0x40;
+
 /// An open file description (`OpenFd`), shared by every descriptor that refers to it.
 pub struct OpenFd {
     /// The descriptors of all processes that refer to it.
@@ -226,11 +231,19 @@ pub struct OpenFd {
     /// A drive file as the run found it, which no write has changed yet: `PagedFile`'s base.
     base: bool,
     package_dir: Option<Vec<vfs::DirItem>>,
+    /// Which file it is: descriptions with the same number share its content.
+    file: usize,
+    /// The file was removed or replaced: what is written now shows in no path.
+    detached: bool,
 }
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { refs: 1, kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), base: false, package_dir: None }
+        OpenFd { refs: 1, kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), base: false, package_dir: None, file: 0, detached: false }
+    }
+    /// Whether it has the file at `path` open.
+    fn opens(&self, path: &str) -> bool {
+        self.refs > 0 && self.kind == FdKind::File && !self.detached && self.path == path
     }
     fn size(&self) -> u64 {
         self.data.len() as u64
@@ -1058,6 +1071,15 @@ impl Process {
         self.table.files.get(&fd).map(|&i| &sh.descs[i])
     }
 
+    /// Whether `fd` is the root directory to a libc that looks for it (`isRoot`): also where the program
+    /// closed the number, or put something other than a directory there.
+    fn is_root(&self, sh: &Shared, fd: i32) -> bool {
+        match self.entry(sh, fd).map(|e| e.kind) {
+            Some(FdKind::Preopen) => true,
+            kind => fd == ROOT_FD && kind != Some(FdKind::Dir),
+        }
+    }
+
     fn write_out(&mut self, inst: &mut dyn Instance, bytes: Vec<u8>, out_ptr: u32, out_cap: u32) -> HostResult {
         let n = bytes.len();
         let copy = n.min(out_cap as usize);
@@ -1070,10 +1092,11 @@ impl Process {
 
     /// `resolveRel`: the path a call names and whether it is written as a directory's, or the errno.
     fn resolve_rel(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32) -> Result<Result<(String, bool), u32>, Stop> {
-        let Some(base) = self.entry(sh, dir_fd) else { return Ok(Err(ERRNO_INVAL)) };
-        if base.kind != FdKind::Preopen && base.kind != FdKind::Dir {
-            return Ok(Err(ERRNO_INVAL));
-        }
+        let base = match self.entry(sh, dir_fd) {
+            _ if self.is_root(sh, dir_fd) => "/",
+            Some(dir) if dir.kind == FdKind::Dir => &dir.path,
+            _ => return Ok(Err(ERRNO_INVAL)),
+        };
         let rel = read_str(mem, ptr, len)?;
         if rel.is_empty() {
             return Ok(Err(ERRNO_NOENT));
@@ -1081,10 +1104,10 @@ impl Process {
         let slash = vfs::names_directory(&rel);
         let combined = if rel.starts_with('/') {
             rel
-        } else if base.path == "/" {
+        } else if base == "/" {
             alloc::format!("/{rel}")
         } else {
-            alloc::format!("{}/{rel}", base.path)
+            alloc::format!("{base}/{rel}")
         };
         // `..` steps out of a directory that is there
         let mut parts: Vec<String> = combined.split('/').map(String::from).collect();
@@ -1123,12 +1146,32 @@ impl Process {
         self.next_fd = fd + 1;
     }
 
-    /// `prepareWrite(entry, end)` then the bytes, keeping the overlay copy unshared.
+    /// The other descriptions of the file that the one at `index` has open.
+    fn sharers(sh: &Shared, index: usize) -> Vec<usize> {
+        let file = sh.descs[index].file;
+        (0..sh.descs.len()).filter(|&i| i != index && sh.descs[i].file == file && sh.descs[i].kind == FdKind::File && sh.descs[i].refs > 0).collect()
+    }
+
+    /// What has the file at `path` open keeps it, apart from the tree: it is removed or replaced.
+    fn detach(&self, sh: &mut Shared, path: &str) {
+        for d in &mut sh.descs {
+            if d.opens(path) {
+                d.detached = true;
+            }
+        }
+        sh.unlock_path(self.table.net, path);
+    }
+
+    /// Change the content of the file and of all who have it open.
     fn mutate_file(sh: &mut Shared, index: usize, f: impl FnOnce(&mut Vec<u8>)) {
         let path = sh.descs[index].path.clone();
-        // The overlay holds this description's last written view; take it back so the write
-        // below does not copy the whole file.
-        if let Some((ns_tmp, sub)) = overlay_slot(&path) {
+        let sharers = Self::sharers(sh, index);
+        // The others and the overlay hold the same bytes. They let go of them, so that the change
+        // does not copy the whole file.
+        for &i in &sharers {
+            sh.descs[i].data = Rc::default();
+        }
+        if let (false, Some((ns_tmp, sub))) = (sh.descs[index].detached, overlay_slot(&path)) {
             let map = if ns_tmp { &mut sh.vfs.tmp_nodes } else { &mut sh.vfs.mnt_overlay };
             if let Some(node) = map.get_mut(&sub) {
                 if Rc::ptr_eq(&node.bytes, &sh.descs[index].data) {
@@ -1138,6 +1181,12 @@ impl Process {
         }
         let d = &mut sh.descs[index];
         f(Rc::make_mut(&mut d.data));
+        d.base = false;
+        let data = d.data.clone();
+        for i in sharers {
+            sh.descs[i].data = data.clone();
+            sh.descs[i].base = false;
+        }
     }
 
     /// The file `fd` when the program may change it, or the error for that.
@@ -1169,9 +1218,11 @@ impl Process {
         sh.charge_host(inst, bytes + stays)?;
         if changed {
             Self::mutate_file(sh, index, |data| change(inst.memory(), data));
-            sh.descs[index].base = false;
         }
-        let OpenFd { path, data, base, .. } = &sh.descs[index];
+        let OpenFd { path, data, base, detached, .. } = &sh.descs[index];
+        if *detached {
+            return Ok(ERRNO_SUCCESS);
+        }
         sh.vfs.write_file_shared(path, data.clone(), *base, 0o644)
     }
 
@@ -1249,25 +1300,21 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "fd_prestat_get") => {
                 sh.charge_host(inst, 0)?;
-                let Some(e) = self.entry(sh, s(0)) else { return Ok(ERRNO_BADF) };
-                if e.kind != FdKind::Preopen {
+                if !self.is_root(sh, s(0)) {
                     return Ok(ERRNO_BADF);
                 }
-                let len = e.path.len() as u32;
                 let mem = inst.memory();
                 set_u8(mem, u64::from(u(1)), 0)?;
-                set_u32(mem, u64::from(u(1)) + 4, len)?;
+                set_u32(mem, u64::from(u(1)) + 4, 1)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_prestat_dir_name") => {
                 sh.charge_host(inst, 0)?;
-                let Some(e) = self.entry(sh, s(0)) else { return Ok(ERRNO_BADF) };
-                if e.kind != FdKind::Preopen {
+                if !self.is_root(sh, s(0)) {
                     return Ok(ERRNO_BADF);
                 }
-                let path = e.path.as_bytes().to_vec();
-                let n = (u(2) as usize).min(path.len());
-                set_bytes(inst.memory(), &path[..n], u64::from(u(1)))?;
+                let n = (u(2) as usize).min(1);
+                set_bytes(inst.memory(), &b"/"[..n], u64::from(u(1)))?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_fdstat_get") => {
@@ -1282,12 +1329,13 @@ impl Process {
                     FdKind::File => FILETYPE_REGULAR_FILE,
                 };
                 let append = u16::from(e.append);
+                let rights = if e.kind == FdKind::File && !e.writable { ALL_RIGHTS & !RIGHT_FD_WRITE } else { ALL_RIGHTS };
                 let p = u64::from(u(1));
                 let mem = inst.memory();
                 set_u8(mem, p, ft)?;
                 set_u16(mem, p + 2, append)?;
-                set_u64(mem, p + 8, 0x1fff_ffff)?;
-                set_u64(mem, p + 16, 0x1fff_ffff)?;
+                set_u64(mem, p + 8, rights)?;
+                set_u64(mem, p + 16, rights)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_fdstat_set_flags") => {
@@ -1324,7 +1372,8 @@ impl Process {
                 let path = sh.descs[i].path.clone();
                 let p = u64::from(u(1));
                 if sh.descs[i].kind == FdKind::File {
-                    let st = sh.vfs.stat(&path)?.unwrap_or(Stat {
+                    let there = if sh.descs[i].detached { None } else { sh.vfs.stat(&path)? };
+                    let st = there.unwrap_or(Stat {
                         kind: NodeKind::File,
                         ino: 10,
                         size: sh.descs[i].size() as i64,
@@ -1477,7 +1526,7 @@ impl Process {
                     _ => {
                         let rc = sh.vfs.unlink(&full, false)?;
                         if rc == vfs::ERRNO_SUCCESS {
-                            sh.unlock_path(self.table.net, &full);
+                            self.detach(sh, &full);
                         }
                         Ok(rc)
                     }
@@ -1504,14 +1553,12 @@ impl Process {
                     (Err(errno), _) | (_, Err(errno)) => return Ok(errno),
                 };
                 let rc = sh.vfs.rename(&from, &to)?;
-                // This process's descriptions of what moved go with it
-                if rc == vfs::ERRNO_SUCCESS {
-                    if from != to {
-                        sh.unlock_path(self.table.net, &to);
-                    }
-                    for &i in self.table.files.values() {
-                        if let Some(next) = vfs::moved_path(&sh.descs[i].path, &from, &to) {
-                            sh.descs[i].path = next;
+                if rc == vfs::ERRNO_SUCCESS && from != to {
+                    self.detach(sh, &to);
+                    // What is open of what moved goes with it
+                    for d in sh.descs.iter_mut().filter(|d| d.refs > 0 && !d.detached) {
+                        if let Some(next) = vfs::moved_path(&d.path, &from, &to) {
+                            d.path = next;
                         }
                     }
                 }
@@ -2012,25 +2059,32 @@ impl Process {
         }
         // A file without its owner's write bit is opened to read. One made here is written through this descriptor
         let sealed = !st.read_only && st.mode & 0o200 == 0 && !sh.superuser;
-        if sealed && (trunc || rights & 64 != 0) {
+        if sealed && (trunc || rights & RIGHT_FD_WRITE != 0) {
             return Ok(ERRNO_ACCES);
         }
-        let (data, base) = if trunc {
-            Default::default()
-        } else {
-            match sh.vfs.open_committed(&full)? {
-                Some(bytes) => (bytes, true),
+        // Those who have the file open see what is written through this descriptor, and it sees what they write
+        let shared = sh.descs.iter().position(|d| d.opens(&full));
+        let (data, base) = match shared {
+            _ if trunc => Default::default(),
+            Some(i) => (sh.descs[i].data.clone(), sh.descs[i].base),
+            None => match sh.vfs.open_committed(&full)? {
+                Some(bytes) => (Rc::new(bytes), true),
                 None => sh.vfs.read_overlay(&full),
-            }
+            },
         };
         if trunc {
+            for d in sh.descs.iter_mut().filter(|d| d.opens(&full)) {
+                d.data = data.clone();
+                d.base = false;
+            }
             let rc = sh.vfs.write_file(&full, Vec::new(), 0o644)?;
             if rc != ERRNO_SUCCESS {
                 return Ok(rc);
             }
         }
-        let mut desc = OpenFd::new(FdKind::File, &full, !st.read_only && !sealed, append, data);
-        desc.base = base;
+        let writable = !st.read_only && !sealed && (rights == 0 || rights & RIGHT_FD_WRITE != 0);
+        let file = shared.map_or(sh.descs.len(), |i| sh.descs[i].file);
+        let desc = OpenFd { data, base, file, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
         self.install(sh, fd, desc);
         set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
         Ok(ERRNO_SUCCESS)
