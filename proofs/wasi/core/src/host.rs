@@ -412,6 +412,7 @@ impl Shared {
         Ok(())
     }
     /// `chargeOps`: instructions' worth of work within the running budget.
+    #[cfg(feature = "reference")]
     pub(crate) fn charge_work(&mut self, ops: u64) -> Result<(), Stop> {
         let left = self.left();
         self.charge_ops(if self.floor > 0 { ops.min(left) } else { ops })?;

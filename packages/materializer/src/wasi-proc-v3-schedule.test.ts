@@ -135,6 +135,20 @@ describe('processes side by side', () => {
     expect(output.stdout).toBe(`5 0 ${64 << 8} `)
   })
 
+  it.each(forms)('go on while their parent asks for them and sleeps in between (shell %s, writer %s, reader %s)', async (shell, writer, reader) => {
+    // Polls for a millisecond, and nothing else, after each time that `waitpid` with WNOHANG finds the reader alive (EAGAIN: 6)
+    const asks = (sleeps: boolean): string => `${PIPELINE.slice(0, PIPELINE.indexOf('(call $reap'))}
+      (i64.store (i32.const 1048) (i64.const 1000000))
+      (loop $ask (if (i32.eq (call $waitpid (local.get $other) (i32.const 144) (i32.const 1)) (i32.const 6)) (then
+        ${sleeps ? '(if (call $poll (i32.const 1024) (i32.const 1100) (i32.const 1) (i32.const 1200)) (then (unreachable)))' : ''}
+        (br $ask))))
+      (call $num (i32.load (i32.const 144))) (call $reap (local.get $pid))`
+    const packages = { a: as(writer, writes(20)), b: as(reader, COUNTS) }, limited = { descriptor: { maxFuel: 400_000_000 } }
+    expect((await run(as(shell, asks(true)), packages, limited)).stdout).toBe('1000000 0 0 ')
+    // One that cannot be stopped between two instructions lets them go on when it asks
+    if (shell === 'whole') expect((await run(as(shell, asks(false)), packages, limited)).stdout).toBe('1000000 0 0 ')
+  })
+
   it('hand a line to a dynamic program that waits for it, and get its answer', async () => {
     const main = new Uint8Array(readFileSync(new URL('./fixtures/dynamic-linking/main.wasm', import.meta.url)))
     const shell = `(drop (call $pipe (i32.const 16)))

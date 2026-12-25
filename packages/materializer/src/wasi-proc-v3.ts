@@ -3733,6 +3733,8 @@ function letOthersRun(imports: WebAssembly.Imports, turn: ProcessTurn, others: (
   for (const [module, names] of Object.entries(WAITING_CALLS)) for (const name of names) {
     const calls = imports[module] as Record<string, (...args: unknown[]) => unknown>, call = calls[name]!
     calls[name] = (...args) => {
+      // A loop that only asks for its child would never let it go on
+      if (name === 'waitpid' && ((args[2] as number) & 1) !== 0 && turn.pass()) others()
       for (;;) {
         const answer = call(...args), how = turn.stop
         if (how === null) return answer

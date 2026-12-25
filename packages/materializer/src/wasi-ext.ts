@@ -819,8 +819,8 @@ export class WasiExt<F extends FileDescription> {
    * the caller decides whether and how to wait. `elapse` lets that much time pass first.
    */
   /**
-   * A poll that found nothing waits for the first of its pipes that changes. One with a time limit lets the others go on as
-   * long as one of them can, since no time passes while they do not. Answers whether the process stops.
+   * A poll that found nothing waits for the first of its pipes that changes. One with a time limit, as every sleep is, lets the
+   * others go on as long as one of them can, since no time passes while they do not. Answers whether the process stops.
    */
   private waitForPipes(inPtr: number, count: number, limited: boolean): number | null {
     const { scheduler } = this.host, view = this.view(), ends: PipeEnd[] = []
@@ -831,7 +831,7 @@ export class WasiExt<F extends FileDescription> {
       const end = this.table.pipeEnd(view.getInt32(at + 16, true))
       if (end !== undefined) ends.push(end)
     }
-    if (ends.length === 0 || limited && scheduler.schedule.ready.length === 0) return null
+    if (limited ? scheduler.schedule.ready.length === 0 : ends.length === 0) return null
     if (limited) scheduler.schedule.pass(this.table.pid); else scheduler.schedule.waitFor(this.table.pid, ends)
     return scheduler.stop('again')
   }

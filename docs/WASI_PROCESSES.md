@@ -356,7 +356,8 @@ answer `ENOSYS`.
   does too, by PID if several do. The run goes on after its first process, until nobody can, and ends with that
   process's code. If the first process waits and nobody can go on, the run ends with `wasi:deadlock`.
 - **Waiting.** `waitpid`, a read of an empty pipe, a write to a full one and `poll_oneoff` on pipes stop the process
-  there; with `WNOHANG` or `O_NONBLOCK` they answer `EAGAIN`. A pipe holds 64 KiB. A write of up to 4,096 bytes goes in
+  there; with `WNOHANG` or `O_NONBLOCK` they answer `EAGAIN`. A `poll` with a time limit, as each
+  sleep is, elapses once no other process can go on. A pipe holds 64 KiB. A write of up to 4,096 bytes goes in
   whole or waits; a longer one goes in as room comes and answers with all of it, or with `O_NONBLOCK` with what fitted.
 - **Bounds.** Nothing counts the processes a run starts, nor how deep. Each start (`posix_spawn`, `spawn`, `fork`)
   charges 1,000,000 fuel (`WASI_PROC_V3_PROCESS_START_FUEL`) as `wasmOps`, so `maxFuel` ends a program that never stops
@@ -380,7 +381,7 @@ answer `ENOSYS`.
   Of a program that cannot stop it is the plain form.
 - **Programs that cannot stop.** One that opens libraries, changes its table or has passive segments runs whole. `fork` answers
   it `ENOSYS`. Where it waits, the others go on from inside its call; the child it starts runs after those that are ready,
-  and a pipe takes 64 MiB from it. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8
+  and a pipe takes 64 MiB from it. `waitpid` with `WNOHANG` lets the others go on first. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8
   besides its frames) a start is `EAGAIN`. A run in which one waits or starts another is not provable.
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
