@@ -100,6 +100,7 @@ function constant(r: WasmReader, globals: readonly (number | undefined)[]): numb
     else if (op === 0xd2) { r.u32(); stack.push(undefined) }
     else if (op === 0xd0) { r.skipSleb(5); stack.push(undefined) }
     else if (op === 0xfd && r.u32() === 12) { r.skip(16); stack.push(undefined) }
+    else if (op === 0x7c || op === 0x7d || op === 0x7e) { stack.pop(); stack.pop(); stack.push(undefined) }
     else if (op === 0x6a || op === 0x6b || op === 0x6c) {
       const b = stack.pop(), a = stack.pop()
       stack.push(a === undefined || b === undefined ? undefined : op === 0x6a ? (a + b) | 0 : op === 0x6b ? (a - b) | 0 : Math.imul(a, b))

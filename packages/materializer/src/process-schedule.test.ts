@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, ProcessSchedule, type ProcessScheduleState } from './process-schedule.js'
+import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, PROCESS_WORK_PER_SECOND, ProcessSchedule, RunTime, type ProcessScheduleState } from './process-schedule.js'
 
 const run = (pid: number, tid = pid) => ({ kind: 'run', pid, tid })
 const child = (s: ProcessSchedule, parent: number): number => {
@@ -334,6 +334,35 @@ describe('the schedule of a job', () => {
     s.awake(1)
     s.endThread(1)
     expect([s.next(), s.timer(1)?.elapsed]).toEqual([run(1), true])
+  })
+
+  it('has one time for its clocks and its waits: the work done, and what was slept through when nobody had any', () => {
+    let used = 0
+    const time = new RunTime(() => used), s = new ProcessSchedule()
+    s.next()
+    const other = child(s, 1)
+    s.sleep(other, [], time.after(1_000_000_000n))
+    expect(s.next(undefined, time)).toEqual(run(1))
+    // While one computes, a second is the work of a second
+    used = PROCESS_WORK_PER_SECOND - 1
+    s.pass(1)
+    expect([s.next(undefined, time), time.ns]).toEqual([run(1), 999_999_999n])
+    used++
+    s.pass(1)
+    expect([s.next(undefined, time), time.ns]).toEqual([run(1), 1_000_000_000n])
+    s.sleep(1, [], time.after(3_600_000_000_000n))
+    expect(s.next(undefined, time)).toEqual(run(other))
+    s.awake(other)
+    s.sleep(other, [], time.after(60_000_000_000n))
+    // Nobody has work: an hour goes by at once, a minute first
+    expect([s.next(undefined, time), time.ns, time.workNs]).toEqual([run(other), 61_000_000_000n, 1_000_000_000n])
+    s.end(other, exit(0))
+    expect([s.next(undefined, time), time.ns, time.workNs]).toEqual([run(1), 3_601_000_000_000n, 1_000_000_000n])
+    // A year is further than a run can count, and the clock stays where the runtime and the proof both can
+    time.reach(time.after(31_536_000_000_000_000n))
+    expect([time.now, time.after(10n ** 18n)]).toEqual([2 ** 52, Number.MAX_SAFE_INTEGER])
+    used += 5
+    expect(time.now).toBe(2 ** 52 + 5)
   })
 
   it('refuses a state that no schedule can be in', () => {

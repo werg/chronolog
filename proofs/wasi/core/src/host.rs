@@ -16,7 +16,7 @@
 //! not safe integers.
 
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
-use crate::schedule::{PROCESS_PIPE_ATOMIC, Blocked, End as PipeSide, PipeEnd, ProcessEnd, ProcessSchedule};
+use crate::schedule::{PROCESS_PIPE_ATOMIC, Blocked, End as PipeSide, Pick, PipeEnd, ProcessEnd, ProcessSchedule};
 use crate::vfs::{self, NodeKind, Stat, Vfs};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -345,6 +345,8 @@ impl Table {
 pub struct Shared {
     pub limit: u64,
     pub(crate) remaining: u64,
+    /// The time the run slept through, counted in work.
+    pub(crate) slept: u64,
     pub(crate) exhausted: bool,
     pub wasm_ops: u64,
     pub time_ms: i64,
@@ -383,12 +385,41 @@ impl Shared {
     pub fn used(&self) -> u64 {
         self.limit - self.remaining
     }
-    /// What a clock shows, in nanoseconds: 0 the time of the run, the others the fuel it has used.
+    /// The time of the run, counted in work (`RunTime`): what it has done and what it slept through.
+    pub fn now(&self) -> u64 {
+        self.used() + self.slept
+    }
+    /// Sleeps until `due`. Beyond some 34 days the clock no longer follows, as the runtime could not count on exactly.
+    fn reach(&mut self, due: u64) {
+        self.slept = self.slept.max(due.min(1 << 52).saturating_sub(self.used()));
+    }
+    /// The time in so many nanoseconds.
+    fn after(&self, nanoseconds: u128) -> u64 {
+        let due = u128::from(self.now()) + (nanoseconds * WORK_PER_SECOND).div_ceil(1_000_000_000);
+        due.min(crate::json::MAX_SAFE_INTEGER as u128) as u64
+    }
+    /// Whether it is `due`, as it is at once where nobody else can go on.
+    fn over(&mut self, due: u64) -> bool {
+        let alone = !self.schedule.contended();
+        if alone {
+            self.reach(due);
+        }
+        alone || self.now() >= due
+    }
+    /// Who runs now.
+    pub fn next(&mut self) -> Pick {
+        let mut now = self.now();
+        let pick = self.schedule.next(&mut now);
+        self.reach(now);
+        pick
+    }
+    /// What a clock shows, in nanoseconds: 0 the time, 1 the time since the run began, the others that of the work it has done.
     fn clock(&self, id: u32) -> u64 {
-        if id == 0 {
-            self.time_ms.wrapping_mul(1_000_000) as u64
-        } else {
-            self.used().wrapping_mul(1_000)
+        let nanoseconds = |work: u64| (u128::from(work) * 1_000_000_000 / WORK_PER_SECOND) as u64;
+        match id {
+            0 => (self.time_ms.wrapping_mul(1_000_000) as u64).wrapping_add(nanoseconds(self.now())),
+            1 => nanoseconds(self.now()),
+            _ => nanoseconds(self.used()),
         }
     }
     pub fn remaining(&self) -> u64 {
@@ -862,11 +893,8 @@ pub fn call_params(module: &str, field: &str) -> Option<&'static str> {
     calls.iter().find(|(name, _)| *name == field).map(|(_, params)| *params)
 }
 
-/// The work that stands for so much time (`PROCESS_WORK_PER_SECOND`).
-fn work_in(nanoseconds: u128) -> u64 {
-    let work = (nanoseconds * 1_500_000_000).div_ceil(1_000_000_000);
-    work.min(crate::json::MAX_SAFE_INTEGER as u128) as u64
-}
+/// The work that stands for a second (`PROCESS_WORK_PER_SECOND`).
+const WORK_PER_SECOND: u128 = 1_500_000_000;
 
 /// `listFuel`: what a list of `count` items costs beside its call, which covers the first 16.
 fn list_fuel(count: u64) -> u64 {
@@ -1860,8 +1888,8 @@ impl Process {
                     sh.schedule.awake(pid);
                     return Ok(0);
                 }
-                let due = (nanoseconds >= 0).then(|| timer.map_or_else(|| sh.used() + work_in(nanoseconds as u128), |t| t.due));
-                if due.is_some_and(|due| timer.is_some_and(|t| t.elapsed) || sh.used() >= due || !sh.schedule.contended()) {
+                let due = (nanoseconds >= 0).then(|| timer.map_or_else(|| sh.after(nanoseconds as u128), |t| t.due));
+                if due.is_some_and(|due| timer.is_some_and(|t| t.elapsed) || sh.over(due)) {
                     sh.schedule.awake(pid);
                     return Ok(2);
                 }
@@ -2278,9 +2306,9 @@ impl Process {
         if events.is_empty() {
             // Of a wait that has a time limit, that comes first: it lets the others go on, and is over once they have done the work
             let timer = sh.schedule.timer(pid);
-            let due = left.map(|left| timer.map_or_else(|| sh.used() + work_in(left), |t| t.due));
+            let due = left.map(|left| timer.map_or_else(|| sh.after(left), |t| t.due));
             let over = match due {
-                Some(due) => timer.is_some_and(|t| t.elapsed) || sh.used() >= due || !sh.schedule.contended(),
+                Some(due) => timer.is_some_and(|t| t.elapsed) || sh.over(due),
                 None => ends.is_empty(),
             };
             if over {

@@ -365,7 +365,7 @@ fn fork_clones_coroutine_directly_without_replay() {
     };
     let mut counters = exec::ExecCounters::default();
     let final_end = loop {
-        match host.sched.next(0) {
+        match host.sched.next(&mut 0) {
             Pick::Done(end) => break end,
             Pick::Deadlock => panic!("unexpected deadlock in fork-pipe"),
             Pick::Run(pid, _) => {

@@ -1045,7 +1045,7 @@ fn run_job(ctx: &Rc<CoreCtx>, mut sh: Shared, program: Rc<CompiledModule>, first
     let first = JobProcess::new(program, sh.budget, first);
     let mut job = Job { ctx: ctx.clone(), sh, procs: BTreeMap::from([(1, first)]), caller };
     let ended = loop {
-        match job.sh.schedule.next(job.sh.used()) {
+        match job.sh.next() {
             Pick::Done(end) => break Ok(end),
             Pick::Deadlock => break Err(Stop::Deadlock),
             Pick::Run(pid, _) => {

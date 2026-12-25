@@ -14,8 +14,34 @@
 /** The fuel of one turn, after which a process lets the others go on. */
 export const PROCESS_TURN_FUEL = 100_000_000
 export const PROCESS_PIPE_CAPACITY = 65_536
-/** The work that stands for a second of a wait with a time limit, while the processes of a one-shot run compute beside it. */
+/** The work that stands for a second, on the clocks and in a wait with a time limit. */
 export const PROCESS_WORK_PER_SECOND = 1_500_000_000
+/** So much work, in nanoseconds. */
+export const workNs = (work: number | bigint): bigint => BigInt(work) * 1_000_000_000n / BigInt(PROCESS_WORK_PER_SECOND)
+
+/** Up to here a run's clock moves on as its processes sleep, about 34 days: further it could not count on exactly. */
+const FURTHEST_SLEEP = 2 ** 52
+
+/**
+ * The time of a one-shot run, counted in work: what the run has done, and what it slept through. Where all its processes
+ * wait for a time nothing is left to do until the first is due, so the clock is set to that.
+ */
+export class RunTime {
+  #slept = 0
+  constructor(private readonly used: () => number) {}
+  get now(): number { return this.used() + this.#slept }
+  /** The time in so many nanoseconds. */
+  after(nanoseconds: bigint): number {
+    const due = BigInt(this.now) + (nanoseconds * BigInt(PROCESS_WORK_PER_SECOND) + 999_999_999n) / 1_000_000_000n
+    return Number(due < BigInt(Number.MAX_SAFE_INTEGER) ? due : BigInt(Number.MAX_SAFE_INTEGER))
+  }
+  /** Sleeps until `due`. */
+  reach(due: number): void { this.#slept = Math.max(this.#slept, Math.min(due, FURTHEST_SLEEP) - this.used()) }
+  /** The time that the work done takes: a CPU clock. */
+  get workNs(): bigint { return workNs(this.used()) }
+  /** The time since the run began. */
+  get ns(): bigint { return workNs(this.now) }
+}
 /** What it costs a process to start another. */
 export const PROCESS_START_FUEL = 1_000_000
 /** A write of no more than this goes into a pipe whole or not at all. */
@@ -143,7 +169,7 @@ export class ProcessSchedule {
   /** Whose wait a signal ended: the call that waited answers `AGAIN`, whatever there is to deliver by then. */
   readonly #interrupted = new Set<number>()
   /**
-   * Who has a wait with a time limit that is not over, in a one-shot run: `due`, the work of the run at which it is, and
+   * Who has a wait with a time limit that is not over, in a one-shot run: `due`, the time of the run (`RunTime`) at which it is, and
    * whether it has come. A checkpoint has none: a long-running job waits for the time outside (`OutsideWait.until`).
    */
   readonly #timers = new Map<number, { readonly due: number; elapsed: boolean }>()
@@ -268,16 +294,17 @@ export class ProcessSchedule {
    * Who runs now. `below`: threads that cannot go on yet, whatever they wait for, because the host runs the others from
    * inside a call of theirs. They keep their place.
    */
-  next(below: ReadonlySet<number> = NOBODY, used = 0): SchedulePick {
+  next(below: ReadonlySet<number> = NOBODY, time?: RunTime): SchedulePick {
     const run = (thread: Thread): SchedulePick => ({ kind: 'run', pid: thread.of.pid, tid: thread.tid })
     if (this.#running !== null) return run(this.#running)
     const may = (tid: number): boolean => !below.has(tid)
-    // Those whose time limit the run's work has reached go on; where nobody can, the one that is due first does
-    const sleepers = this.#sleepers()
-    for (const [tid, timer] of sleepers) if (timer.due <= used) this.#elapse(tid, timer)
+    // Those whose time has come go on; where nobody can, the clock is set to the one that is due first
+    const sleepers = this.#sleepers(), now = time?.now ?? 0
+    for (const [tid, timer] of sleepers) if (timer.due <= now) this.#elapse(tid, timer)
     let at = this.#ready.findIndex(may)
     const first = at < 0 ? sleepers.find(([tid, timer]) => !timer.elapsed && may(tid)) : undefined
     if (first !== undefined) {
+      time?.reach(first[1].due)
       this.#elapse(...first)
       at = this.#ready.findIndex(may)
     }
@@ -633,14 +660,14 @@ export class ProcessSchedule {
     this.#block(pid, { kind: 'pipe', ends, room: PROCESS_PIPE_ATOMIC, ...(outside === undefined ? {} : { outside }) })
   }
 
-  /** Waits as `waitFor` does, and until the run has used `due` fuel. */
+  /** Waits as `waitFor` does, and until `due`, a time of the run (`RunTime`). */
   sleep(pid: number, ends: readonly PipeEnd[], due: number): void {
     const { tid } = this.#runs(pid)
     this.waitFor(pid, ends)
     this.#timers.set(tid, { due, elapsed: false })
   }
 
-  /** The thread of `pid` that runs waits at the word `at` until one wakes it (`interrupted`), or until a time: by the work of a one-shot run, or `outside`. */
+  /** The thread of `pid` that runs waits at the word `at` until one wakes it (`interrupted`), or until a time: `due` in a one-shot run, or `outside`. */
   waitAt(pid: number, at: number, until: { readonly due?: number; readonly outside?: OutsideWait } = {}): void {
     const { tid } = this.#runs(pid)
     this.#block(pid, { kind: 'futex', at, ...(until.outside === undefined ? {} : { outside: until.outside }) })

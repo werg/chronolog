@@ -223,7 +223,7 @@ function skipConstExpr(r: WasmReader, policy: InstrumentationPolicy, onFunctionR
     else if (op === 0x23) r.u32()
     else if (op === 0xd2) { const index = r.u32(); onFunctionRef?.(index) }
     else if (op === 0xd0) r.byte()
-    else if ((policy.native || policy.forbidFloats) && (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e)) { /* extended constants */ }
+    else if (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e) { /* a sum or product of constants */ }
     else if (op === 0xfd && r.u32() === 12) r.skip(16)
     else throw new WasmModuleRejectedError(`const_expr_0x${op.toString(16)}`)
   }

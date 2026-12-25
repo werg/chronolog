@@ -42,7 +42,7 @@ import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
 } from './wasi-held.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, SIGNALS_NOT_ENDING, WasiExt, type ExtScheduler } from './wasi-ext.js'
-import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, type ProcessEnd } from './process-schedule.js'
+import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
@@ -93,7 +93,7 @@ import {
  * - Direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`,
  *   `source_push`, `topic_write`, `user_lookup`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`)
  *   eliminating the 9P/vsock/execd/CLI marshaling stack.
- * - `cposix/v1` deterministic semantics: logical `authorTimestampMs` clock, fuel monotonic clock,
+ * - `cposix/v1` deterministic semantics: clocks that go from `timeMs` with the work done and the time slept (`RunTime`),
  *   `intentId`-seeded SHA-256 CSPRNG, `noatime`, and `ENOSYS` on ambient sockets.
  * - `JetRegistry` local acceleration with `auditMode` / `shouldAudit` differential quarantine, and
  *   context-free global pure-derivation memoization when `reads.pure === true`.
@@ -1309,6 +1309,7 @@ export class DemandVfs {
   readonly #posix: boolean
   readonly #onMissing: (hash: string) => never
   readonly #timeMs: number
+  readonly #passed: () => bigint
   #chronologFs: ChronologFs | null = null
 
   /** Set under `posix-processes-v1`: what the run may hold. */
@@ -1328,7 +1329,8 @@ export class DemandVfs {
   readonly #moves: DriveMove[] = []
   #phase = 0
   /** Changes the run made to files (`posix-processes-v1`): each takes a nanosecond of its clock. */
-  #ticks = 0n
+  /** The latest time shown. */
+  #shown = 0n
   /** Drive files the run read. */
   readonly #read = new Set<string>()
   /**
@@ -1356,6 +1358,8 @@ export class DemandVfs {
     /** The run has the `posix-processes-v1` profile: `/bin` holds its commands, and files have modes. */
     readonly posix?: boolean
     readonly timeMs: number
+    /** The nanoseconds since the run began. */
+    readonly passed?: () => bigint
     readonly onMissing: (hash: string) => never
   }) {
     this.#posix = options.posix === true
@@ -1364,6 +1368,7 @@ export class DemandVfs {
     this.#treeRoot = options.treeRoot
     this.#pkg = new PackageMounts(options)
     this.#timeMs = options.timeMs
+    this.#passed = options.passed ?? (() => 0n)
     this.#onMissing = options.onMissing
     this.#store = { cas: options.cas, partition: options.partition, onMissingCas: options.onMissing }
     this.tmpNodes.set('/tmp', { kind: 'dir', ino: 2, mode: 0o777, updatedAtMs: options.timeMs })
@@ -1433,15 +1438,19 @@ export class DemandVfs {
     return this.file(content ?? new Uint8Array(0))
   }
 
-  /** The run's clock in nanoseconds: the operation's time, moved on by each change to a file. */
+  /** The run's clock in nanoseconds. It never goes back, and each change to a file has a later time than the one before. */
   nowNs(): bigint {
-    return BigInt(this.#timeMs) * 1_000_000n + this.#ticks
+    const now = BigInt(this.#timeMs) * 1_000_000n + this.#passed()
+    return this.#shown = now > this.#shown ? now : this.#shown
+  }
+  #changedNs(): bigint {
+    const before = this.#shown, now = this.nowNs()
+    return now > before ? now : this.#shown = before + 1n
   }
 
   #touched(ns: 'tmp' | 'mnt', sub: string): { readonly mtimeNs?: bigint } {
     if (!this.#posix) return {}
-    this.#ticks++
-    const mtimeNs = this.nowNs()
+    const mtimeNs = this.#changedNs()
     if (ns === 'mnt') {
       if (this.#read.has(sub)) this.#times.set(sub, mtimeNs)
       else this.#times.delete(sub)
@@ -1461,8 +1470,7 @@ export class DemandVfs {
     if (s === null) return ERRNO_INVAL
     if (this.stat(rawPath) === null) return ERRNO_NOENT
     if ((s.ns !== 'tmp' && s.ns !== 'mnt') || this.#isPlace(s.ns, s.sub)) return ERRNO_ROFS
-    if (mtimeNs === undefined) this.#ticks++
-    const time = mtimeNs ?? this.nowNs()
+    const time = mtimeNs ?? this.#changedNs()
     const node = (s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay).get(s.sub)
     if (node !== undefined) (s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay).set(s.sub, { ...node, mtimeNs: time })
     if (s.ns === 'mnt') this.#times.set(s.sub, time)
@@ -2359,6 +2367,7 @@ interface SharedProcState {
   readonly descriptor: WasiProcV3Descriptor
   readonly packages: Readonly<Record<string, string>>
   readonly timeMs: number
+  readonly time: RunTime
   readonly intentId: string
   spawnCount: number
   /** The blob roots of the files it started as programs: it has read each whole. */
@@ -2718,7 +2727,8 @@ function buildProcessHost(
   const setTime = (path: string, mtim: bigint, flags: number): number =>
     (flags & 3) === 3 || (flags & 12) === 12 ? ERRNO_INVAL : (flags & 12) === 0 ? ERRNO_SUCCESS : shared.vfs.setTime(path, flags & 4 ? mtim : undefined)
   // With modes and times, no file is newer than the clock says
-  const realtime = (): bigint => posixProcesses ? shared.vfs.nowNs() : BigInt(shared.timeMs) * 1_000_000n
+  const realtime = (): bigint => posixProcesses ? shared.vfs.nowNs() : BigInt(shared.timeMs) * 1_000_000n + shared.time.ns
+  const clock = (id: number): bigint => id === 0 ? realtime() : id === 1 ? shared.time.ns : shared.time.workNs
   const posixStat = {
     ...posixStatImports(u8, fdStat, pathStat),
     path_chmod: (dirFd: number, pathPtr: number, pathLen: number, mode: number) => {
@@ -2785,9 +2795,7 @@ function buildProcessHost(
     },
     clock_time_get: (id: number, _prec: bigint, outPtr: number) => {
       chargeHost()
-      // cposix/v1: CLOCK_REALTIME (0) = logical fact time; CLOCK_MONOTONIC (1) = deterministic fuel ticks
-      const ns = id === 0 ? realtime() : BigInt(shared.fuel.used) * 1_000n
-      dv().setBigUint64(outPtr >>> 0, ns, true)
+      dv().setBigUint64(outPtr >>> 0, clock(id), true)
       return ERRNO_SUCCESS
     },
     random_get: (bufPtr: number, bufLen: number) => {
@@ -3157,11 +3165,10 @@ function buildProcessHost(
         if (entry === undefined) return ERRNO_BADF
         return { nbytes: entry.kind === 'stdin' || entry.kind === 'file' ? Math.max(0, fdSize(entry) - entry.offset) : 0 }
       }
-      const now = (clock: number) => clock === 0 ? realtime() : BigInt(shared.fuel.used) * 1_000n
-      const first = ext.poll(inPtr, outPtr, count, neventsPtr, ready, now)
+      const first = ext.poll(inPtr, outPtr, count, neventsPtr, ready, clock)
       if (first.block === undefined) return first.rc
       if (first.block === null) return ERRNO_DEADLK
-      return ext.poll(inPtr, outPtr, count, neventsPtr, ready, now, first.block).rc
+      return ext.poll(inPtr, outPtr, count, neventsPtr, ready, clock, first.block).rc
     },
     sched_yield: () => {
       chargeHost()
@@ -3563,7 +3570,7 @@ function* runJob(
       stop: null, over: -1n, fork: null, inside: own.mod.stoppable === undefined ? 1 : 0,
       scheduler: {
         schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
-        used: () => shared.fuel.used,
+        time: shared.time,
         signalled: () => state.pending.length > 0,
         open: () => [...procs.values()].flatMap(p => [...p.state.table.files.values()]),
         root,
@@ -4041,7 +4048,7 @@ function* runJob(
       // Of a process that is in such a call, no thread can go on but the one that made it
       const below = new Set(stack.flatMap(({ proc, tid }) => schedule.threadsOf(proc.pid).filter(t => proc !== until || t !== tid)))
       if (stack.length > 0 && stackFull(shared)) for (const p of procs.values()) if (p !== until && p.program.mod.stoppable === undefined) below.add(p.pid)
-      const next = schedule.next(below, shared.fuel.used)
+      const next = schedule.next(below, shared.time)
       if (next.kind === 'deadlock' || next.kind === 'idle') throw new WasiDeadlockError()
       if (next.kind === 'done') { done = next; return }
       const proc = procs.get(next.pid)!
@@ -4408,6 +4415,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         const admittedCas = new Set<string>([
           ...contentResourceHashes([inputs, context, descriptor]),
         ])
+        const time = new RunTime(() => fuel.used)
         const vfs = new DemandVfs({
           cas,
           partition: readPart,
@@ -4416,9 +4424,11 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           pathInodes: inputs.packageInodes === 'path-v1',
           posix: descriptor.processes === WASI_PROC_V3_PROCESSES_V1,
           timeMs,
+          passed: () => time.ns,
           onMissing,
         })
         const shared: SharedProcState = {
+          time,
           instantiate,
           resolveProgram,
           vfs,

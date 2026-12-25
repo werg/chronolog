@@ -1,7 +1,7 @@
 import { base64ToBytes, bytesToBase64, decodeUtf8 } from '@chronolog/canonical'
 import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
-import { PROCESS_PIPE_ATOMIC, PROCESS_WORK_PER_SECOND, type OutsideWait, type PipeEnd, type ProcessSchedule } from './process-schedule.js'
+import { PROCESS_PIPE_ATOMIC, type OutsideWait, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, SRCH = 71
@@ -296,8 +296,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly kill?: (pid: number, signal: number) => number
   /** The signals that the process takes itself (bit n-1 for signal n): a `kill` queues them for `sig_next`. */
   readonly catches?: (signals: bigint) => void
-  /** The fuel the run has used, by which a time limit passes while others compute. Not of a host that waits `outside`. */
-  readonly used?: () => number
+  /** The run's time, by which a time limit passes. Not of a host that waits `outside`. */
+  readonly time?: RunTime
   /** Whether a signal that the process takes itself is queued for it: no call of its then waits, but answers `AGAIN`. */
   readonly signalled?: () => boolean
   /** In a long-running job: until when a call waits that has so many nanoseconds, counted from when it first asked. Undefined once they are over, and with `null` it asks no more. */
@@ -695,11 +695,11 @@ export class WasiExt<F extends FileDescription> {
    */
   /**
    * A poll that found nothing waits for the first of its pipes that changes. One with a time limit, as every sleep is, lets the
-   * others go on: it elapses once none of them can, or once they have done the work of that much time since it began
-   * (`PROCESS_WORK_PER_SECOND`). `limit`: what is left of it, in nanoseconds. Answers whether the process stops.
+   * others go on: it elapses once the run's time has come there, which it does at once where none of them can go on
+   * (`RunTime`). `limit`: what is left of it, in nanoseconds. Answers whether the process stops.
    */
   private waitForPipes(ends: readonly PipeEnd[], limit: bigint | null): number | null {
-    const { scheduler: { schedule, stop, used } } = this.host, { pid } = this.table
+    const { scheduler: { schedule, stop, time } } = this.host, { pid } = this.table
     const timer = schedule.timer(pid)
     // A time limit that is over is something to deliver, which comes before a signal
     if (limit !== null && timer?.elapsed === true) return null
@@ -711,17 +711,18 @@ export class WasiExt<F extends FileDescription> {
       if (ends.length === 0) return null
       schedule.waitFor(pid, ends)
     } else {
-      const due = timer?.due ?? this.dueIn(limit)
-      if (used!() >= due || !schedule.contended) return null
+      const due = timer?.due ?? time!.after(limit)
+      if (this.over(due)) return null
       schedule.sleep(pid, ends, due)
     }
     return stop('again')
   }
 
-  /** The fuel a run has used once so many nanoseconds are over (`PROCESS_WORK_PER_SECOND`). */
-  private dueIn(limit: bigint): number {
-    const work = (limit * BigInt(PROCESS_WORK_PER_SECOND) + 999_999_999n) / 1_000_000_000n
-    return this.host.scheduler.used!() + Number(work < BigInt(Number.MAX_SAFE_INTEGER) ? work : BigInt(Number.MAX_SAFE_INTEGER))
+  /** Whether it is `due`, as it is at once where nobody else can go on. */
+  private over(due: number): boolean {
+    const { schedule, time } = this.host.scheduler
+    if (!schedule.contended) time!.reach(due)
+    return !schedule.contended || time!.now >= due
   }
 
   private signalled(): boolean { return this.host.scheduler.signalled?.() === true }
@@ -910,7 +911,7 @@ export class WasiExt<F extends FileDescription> {
      */
     futex_wait: (at: number, nanoseconds: bigint) => {
       this.host.charge()
-      const { schedule, stop, used, until } = this.host.scheduler, { pid } = this.table, timer = schedule.timer(pid)
+      const { schedule, stop, time, until } = this.host.scheduler, { pid } = this.table, timer = schedule.timer(pid)
       if (schedule.interrupted(pid) || this.signalled()) { schedule.awake(pid); until?.(null); return 0 }
       if (nanoseconds < 0n) schedule.waitAt(pid, at)
       else if (until !== undefined) {
@@ -918,8 +919,8 @@ export class WasiExt<F extends FileDescription> {
         if (outside === undefined) return 2
         schedule.waitAt(pid, at, { outside })
       } else {
-        const due = timer?.due ?? this.dueIn(nanoseconds)
-        if (timer?.elapsed === true || used!() >= due || !schedule.contended) { schedule.awake(pid); return 2 }
+        const due = timer?.due ?? time!.after(nanoseconds)
+        if (timer?.elapsed === true || this.over(due)) { schedule.awake(pid); return 2 }
         schedule.waitAt(pid, at, { due })
       }
       return stop('again')

@@ -35,25 +35,50 @@ fn map_val_type(t: WpValType) -> Result<ValType, Stop> {
     }
 }
 
-fn eval_const_expr_ast(expr: WpConstExpr<'_>) -> Result<ConstExpr, Stop> {
+/// A constant expression with its sums and products worked out. `globals` are those before it.
+fn eval_const_expr_ast(expr: WpConstExpr<'_>, globals: &[GlobalDef]) -> Result<ConstExpr, Stop> {
+    let mut stack: Vec<ConstExpr> = Vec::new();
     let mut reader = expr.get_operators_reader();
-    let op = reader.read().map_err(|e| Stop::Fault(format!("CONST_EXPR: {e}")))?;
-    let val = match op {
-        Operator::I32Const { value } => ConstExpr::I32(value),
-        Operator::I64Const { value } => ConstExpr::I64(value),
-        Operator::F32Const { value } => ConstExpr::F32(value.bits()),
-        Operator::F64Const { value } => ConstExpr::F64(value.bits()),
-        Operator::V128Const { value } => ConstExpr::V128(*value.bytes()),
-        Operator::RefNull { hty } => match hty {
-            wasmparser::HeapType::Abstract { ty: wasmparser::AbstractHeapType::Func, .. } => ConstExpr::RefNull(ValType::FuncRef),
-            wasmparser::HeapType::Abstract { ty: wasmparser::AbstractHeapType::Extern, .. } => ConstExpr::RefNull(ValType::ExternRef),
-            other => return Err(Stop::Fault(format!("CONST_EXPR_REFNULL: {other:?}"))),
-        },
-        Operator::RefFunc { function_index } => ConstExpr::RefFunc(function_index),
-        Operator::GlobalGet { global_index } => ConstExpr::GlobalGet(global_index),
-        other => return Err(Stop::Fault(format!("CONST_EXPR_OP: {other:?}"))),
-    };
-    Ok(val)
+    loop {
+        let op = reader.read().map_err(|e| Stop::Fault(format!("CONST_EXPR: {e}")))?;
+        let value = match op {
+            Operator::End => break,
+            Operator::I32Const { value } => ConstExpr::I32(value),
+            Operator::I64Const { value } => ConstExpr::I64(value),
+            Operator::F32Const { value } => ConstExpr::F32(value.bits()),
+            Operator::F64Const { value } => ConstExpr::F64(value.bits()),
+            Operator::V128Const { value } => ConstExpr::V128(*value.bytes()),
+            Operator::RefNull { hty } => match hty {
+                wasmparser::HeapType::Abstract { ty: wasmparser::AbstractHeapType::Func, .. } => ConstExpr::RefNull(ValType::FuncRef),
+                wasmparser::HeapType::Abstract { ty: wasmparser::AbstractHeapType::Extern, .. } => ConstExpr::RefNull(ValType::ExternRef),
+                other => return Err(Stop::Fault(format!("CONST_EXPR_REFNULL: {other:?}"))),
+            },
+            Operator::RefFunc { function_index } => ConstExpr::RefFunc(function_index),
+            Operator::GlobalGet { global_index } => ConstExpr::GlobalGet(global_index),
+            other => {
+                let (b, a) = (operand(stack.pop(), globals), operand(stack.pop(), globals));
+                match (&other, a, b) {
+                    (Operator::I32Add, Some(ConstExpr::I32(a)), Some(ConstExpr::I32(b))) => ConstExpr::I32(a.wrapping_add(b)),
+                    (Operator::I32Sub, Some(ConstExpr::I32(a)), Some(ConstExpr::I32(b))) => ConstExpr::I32(a.wrapping_sub(b)),
+                    (Operator::I32Mul, Some(ConstExpr::I32(a)), Some(ConstExpr::I32(b))) => ConstExpr::I32(a.wrapping_mul(b)),
+                    (Operator::I64Add, Some(ConstExpr::I64(a)), Some(ConstExpr::I64(b))) => ConstExpr::I64(a.wrapping_add(b)),
+                    (Operator::I64Sub, Some(ConstExpr::I64(a)), Some(ConstExpr::I64(b))) => ConstExpr::I64(a.wrapping_sub(b)),
+                    (Operator::I64Mul, Some(ConstExpr::I64(a)), Some(ConstExpr::I64(b))) => ConstExpr::I64(a.wrapping_mul(b)),
+                    _ => return Err(Stop::Fault(format!("CONST_EXPR_OP: {other:?}"))),
+                }
+            }
+        };
+        stack.push(value);
+    }
+    stack.pop().ok_or_else(|| Stop::Fault("CONST_EXPR: empty".into()))
+}
+
+/// What a number in a sum is: itself, or what the global before it holds.
+fn operand(value: Option<ConstExpr>, globals: &[GlobalDef]) -> Option<ConstExpr> {
+    match value? {
+        ConstExpr::GlobalGet(index) => operand(Some(globals.get(index as usize)?.init.clone()), globals),
+        value => Some(value),
+    }
 }
 
 /// Compile a raw WebAssembly module into `CompiledModule` in a single pass.
@@ -151,7 +176,7 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
                     globals.push(GlobalDef {
                         ty: map_val_type(g.ty.content_type)?,
                         mutable: g.ty.mutable,
-                        init: eval_const_expr_ast(g.init_expr)?,
+                        init: eval_const_expr_ast(g.init_expr, &globals)?,
                     });
                 }
             }
@@ -170,7 +195,7 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
                     let elem = elem.map_err(|e| Stop::Fault(format!("ELEM_SEC: {e}")))?;
                     let (table_idx, offset) = match elem.kind {
                         ElementKind::Active { table_index, offset_expr } => {
-                            (Some(table_index.unwrap_or(0)), Some(eval_const_expr_ast(offset_expr)?))
+                            (Some(table_index.unwrap_or(0)), Some(eval_const_expr_ast(offset_expr, &globals)?))
                         }
                         ElementKind::Passive | ElementKind::Declared => (None, None),
                     };
@@ -183,7 +208,7 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
                         }
                         ElementItems::Expressions(_, r) => {
                             for expr in r {
-                                let c = eval_const_expr_ast(expr.map_err(|e| Stop::Fault(format!("ELEM_EXPR: {e}")))?)?;
+                                let c = eval_const_expr_ast(expr.map_err(|e| Stop::Fault(format!("ELEM_EXPR: {e}")))?, &globals)?;
                                 match c {
                                     ConstExpr::RefFunc(i) => items.push(Some(i)),
                                     ConstExpr::RefNull(_) => items.push(None),
@@ -209,7 +234,7 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
                 for d in reader {
                     let d = d.map_err(|e| Stop::Fault(format!("DATA_SEC: {e}")))?;
                     let offset = match d.kind {
-                        DataKind::Active { offset_expr, .. } => Some(eval_const_expr_ast(offset_expr)?),
+                        DataKind::Active { offset_expr, .. } => Some(eval_const_expr_ast(offset_expr, &globals)?),
                         DataKind::Passive => None,
                     };
                     data_segments.push(DataSegment { offset, bytes: d.data.to_vec() });

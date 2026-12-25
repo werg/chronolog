@@ -1669,7 +1669,7 @@ fn run_native_job(
         caller,
     };
     let ended = loop {
-        match job.sh.schedule.next(job.sh.used()) {
+        match job.sh.next() {
             Pick::Done(end) => break Ok(end),
             Pick::Deadlock => break Err(Stop::Deadlock),
             Pick::Run(pid, _) => {

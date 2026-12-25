@@ -486,17 +486,17 @@ it('mounts input packages read-only at /pkg in a resident process, outside its d
   expect((await run({}, {})).output).toEqual({ rejected: 'wasi:wasm_continuation_guest_trap' })
 })
 
-// CLOCK_REALTIME (0) is the operation's time, the CPU clock (2) the fuel used, one microsecond a
-// unit, and CLOCK_MONOTONIC (1) the later of this and every earlier operation time the clock was
+// CLOCK_REALTIME (0) is the operation's time, the CPU clock (2) the work done, 1,500 units of fuel a
+// microsecond, and CLOCK_MONOTONIC (1) the later of this and every earlier operation time the clock was
 // read at, plus the CPU clock.
 const clockSpin = `
   (local.set $r (call $now (i32.const 0)))
   (local.set $c (call $now (i32.const 2)))
   (local.set $m (call $now (i32.const 1)))
   (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (local.get $r)))
-  (call $is (i64.lt_u (i64.sub (i64.sub (local.get $m) (local.get $c)) (local.get $r)) (i64.const 1000000)))
-  ;; Wait 5 ms by spinning on the monotonic clock: it advances with the work done.
-  (local.set $end (i64.add (local.get $m) (i64.const 5000000)))
+  (call $is (i64.lt_u (i64.sub (i64.sub (local.get $m) (local.get $c)) (local.get $r)) (i64.const 1000)))
+  ;; Wait 5 us by spinning on the monotonic clock: it advances with the work done.
+  (local.set $end (i64.add (local.get $m) (i64.const 5000)))
   (loop $spin (br_if $spin (i64.lt_u (call $now (i32.const 1)) (local.get $end))))
   (call $print (i32.const 600) (i32.const 5))
   (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
@@ -518,8 +518,9 @@ it('advances the monotonic clock with fuel across steps and forks, identically o
   const T = 1_700_000_000_000
   const first = await step(T, {})
   expect(first).toMatchObject({ status: 'suspended', stdout: 'spun\n' })
-  // The spin's 5 ms are 5,000 units of fuel.
-  expect(Number(first.cumulativeFuelUsed)).toBeGreaterThan(5_000)
+  // The spin's 5 µs are 7,500 units of fuel.
+  expect(Number(first.cumulativeFuelUsed)).toBeGreaterThan(7_500)
+  expect(Number(first.cumulativeFuelUsed)).toBeLessThan(10_000)
   expect(await step(T, {})).toEqual(first)
   const resume = (timeMs: number) => step(timeMs, { checkpointRoot: first.checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
   // Forks of one checkpoint resumed by an earlier and a later operation both continue its clock.
@@ -530,7 +531,7 @@ it('advances the monotonic clock with fuel across steps and forks, identically o
     cut = await step(T, { quantumFuel: 1_000, checkpointRoot: cut.checkpointRoot })
   }
   expect(cut).toMatchObject({ status: 'suspended', stdout: 'spun\n', cumulativeFuelUsed: first.cumulativeFuelUsed })
-  // Nearest refusal: a 5 ms wait cannot fit in less fuel than it takes.
+  // Nearest refusal: a 5 µs wait cannot fit in less fuel than it takes.
   expect(await step(T, { maxFuel: 4_000, quantumFuel: 4_000 })).toEqual({ rejected: 'wasi:wasm_continuation_fuel_exhausted' })
 })
 

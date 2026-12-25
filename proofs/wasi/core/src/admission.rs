@@ -447,26 +447,46 @@ fn offset(r: &mut Reader, globals: &[Option<i32>]) -> Result<u32, Rejected> {
 
 /// The i32 a constant expression gives, or `None` for a value of another type.
 pub(crate) fn constant(r: &mut Reader, globals: &[Option<i32>]) -> Result<Option<i32>, Rejected> {
-    let mut value = None;
+    let mut stack: Vec<Option<i32>> = Vec::new();
     loop {
         match r.byte()? {
-            0x0b => return Ok(value),
-            0x41 => value = Some(r.sleb32()?),
-            0x42 => r.skip_sleb(10)?,
-            0x43 => r.skip(4)?,
-            0x44 => r.skip(8)?,
-            0x23 => value = globals.get(r.u32()? as usize).copied().flatten(),
+            0x0b => return Ok(stack.pop().flatten()),
+            0x41 => stack.push(Some(r.sleb32()?)),
+            0x42 => {
+                r.skip_sleb(10)?;
+                stack.push(None);
+            }
+            0x43 => {
+                r.skip(4)?;
+                stack.push(None);
+            }
+            0x44 => {
+                r.skip(8)?;
+                stack.push(None);
+            }
+            0x23 => stack.push(globals.get(r.u32()? as usize).copied().flatten()),
             0xd2 => {
                 r.u32()?;
+                stack.push(None);
             }
             0xd0 => {
                 r.byte()?;
+                stack.push(None);
             }
             0xfd => {
                 if r.u32()? != 12 {
                     return Err(Rejected("const_expr_0xfd".into()));
                 }
                 r.skip(16)?;
+                stack.push(None);
+            }
+            op @ (0x6a..=0x6c | 0x7c..=0x7e) => {
+                let (b, a) = (stack.pop().flatten(), stack.pop().flatten());
+                stack.push(a.zip(b).map(|(a, b)| match op {
+                    0x6a => a.wrapping_add(b),
+                    0x6b => a.wrapping_sub(b),
+                    _ => a.wrapping_mul(b),
+                }));
             }
             op => return Err(Rejected(format!("const_expr_0x{op:x}"))),
         }

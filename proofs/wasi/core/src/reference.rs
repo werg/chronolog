@@ -358,7 +358,7 @@ pub fn config() -> Config {
         .wasm_relaxed_simd(false)
         .wasm_multi_memory(false)
         .wasm_tail_call(false)
-        .wasm_extended_const(false)
+        .wasm_extended_const(true)
         .wasm_custom_page_sizes(false)
         .wasm_wide_arithmetic(false)
         .floats(true)
@@ -690,7 +690,7 @@ fn run_job(ctx: &Rc<Ctx>, mut sh: Shared, program: Rc<Program>, first: Process, 
     let first = JobProcess::new(program, sh.budget, first);
     let mut job = Job { ctx: ctx.clone(), sh, procs: BTreeMap::from([(1, first)]), caller };
     let ended = loop {
-        match job.sh.schedule.next(job.sh.used()) {
+        match job.sh.next() {
             Pick::Done(end) => break Ok(end),
             Pick::Deadlock => break Err(Stop::Deadlock),
             Pick::Run(pid, tid) => {

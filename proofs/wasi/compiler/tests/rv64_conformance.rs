@@ -933,7 +933,7 @@ fn run_rv64_job(
     let first = Rv64JobProcess { compiled, image, budget: sh.budget, process: first, live: None };
     let mut job = Rv64Job { ctx: ctx.clone(), sh, procs: BTreeMap::from([(1, first)]), caller };
     let ended = loop {
-        match job.sh.schedule.next(job.sh.used()) {
+        match job.sh.next() {
             Pick::Done(end) => break Ok(end),
             Pick::Deadlock => break Err(Stop::Deadlock),
             Pick::Run(pid, _) => {
@@ -1389,7 +1389,7 @@ fn rv64im_direct_fork_clone_without_replay() {
     let mut fork_calls = 0u32;
 
     let final_end = loop {
-        match sched.next(0) {
+        match sched.next(&mut 0) {
             Pick::Done(end) => break end,
             Pick::Deadlock => panic!("deadlock"),
             Pick::Run(pid, _) => {

@@ -6,7 +6,7 @@ import {
   posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SIGILL, SIGKILL, SIGSEGV, SIGNALS_NOT_ENDING, SIGXCPU, WasiExt, type StoredEndpoints, type StoredWasiExt,
 } from './wasi-ext.js'
 import {
-  DEFAULT_MAX_JOB_MEMORY_BYTES, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule,
+  DEFAULT_MAX_JOB_MEMORY_BYTES, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, workNs,
   type OutsideWait, type PipeEnd, type ProcessEnd, type ProcessScheduleState,
 } from './process-schedule.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
@@ -2579,19 +2579,19 @@ function buildQuantumWasiHost(init: {
   }
 
   // cposix/v1 clocks, as in a one-shot run: CLOCK_REALTIME (0) is the operation's time. The CPU
-  // clocks (2, 3) count the fuel the process has used, one microsecond a unit, across all its
+  // clocks (2, 3) count the work the process has done (`PROCESS_WORK_PER_SECOND`), across all its
   // steps. CLOCK_MONOTONIC (1) adds what its job has used to the operation time: a busy loop sees it advance with
   // the work it does, a wait sees it advance by the time between the operations that resume it,
   // and a fork continues from its parent's checkpoint. Each value is a function of the operation,
   // the checkpoint and the fuel used so far, so a replay reads the same.
   const clockMs = () => init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
   let clockRead = init.state.clockMs !== undefined
-  const cpuNs = (): bigint => (me.usedBefore + turnFuel()) * 1_000n
+  const cpuNs = (): bigint => workNs(me.usedBefore + turnFuel())
   const clockNs = (id: number): bigint => {
     if (id === 0) return BigInt(init.timeMs) * 1_000_000n
     if (id !== 1) return cpuNs()
     clockRead = true
-    return BigInt(clockMs()) * 1_000_000n + (init.fuel.used + stepFuel()) * 1_000n
+    return BigInt(clockMs()) * 1_000_000n + workNs(init.fuel.used + stepFuel())
   }
   function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
     table.schedule = schedule

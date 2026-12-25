@@ -278,6 +278,16 @@ The authority of a command's starting state is a separate application policy. Pa
 
 A program gets the files and process calls of WASI Preview 1 and the [local POSIX imports](#local-posix-imports-in-wasi-proc-v3). There are no Linux system calls and no threads. A batch `poll_oneoff` answers ready descriptors and lets a lone timeout elapse at once, since nothing else can happen while the process waits; waiting on descriptors that no one can make ready returns `DEADLK` (16).
 
+## The time of a run
+
+A run's clocks begin at `timeMs` (`CLOCK_REALTIME`) and 0 (`CLOCK_MONOTONIC`) and go on with the run (`RunTime`, `process-schedule.ts`): a second for
+each 1,500,000,000 fuel it uses (`PROCESS_WORK_PER_SECOND`), about what a computer does in one. Where all its processes wait for a time and nobody has work, the clocks are set to
+when the first is due, so `sleep 3600` costs nothing and an hour has gone by after it. The CPU clocks count the work alone. A change to a file is dated by the same clock, each later
+than the one before. Every replica and the proof count the same, so time limits, `time.monotonic()` and timestamps agree with each other and
+are the same in every run of it. After some 34 days of sleep (2^52 fuel) further sleep ends without moving the clocks.
+
+In a proc-tree quantum the rate is the same, and what a process waits for is the time between operations.
+
 ## Reusing a local process preview
 
 A session may reuse a completed `wasi-proc-v3` quantum from its own derivation table
@@ -352,7 +362,7 @@ The v3 process host and its WASI continuations provide `wasi_ext` by default. Ea
 - In a proc-tree quantum, `poll_oneoff` answers what is ready now; otherwise it answers `AGAIN` and suspends the process until input arrives or its earliest clock deadline (`waitReason` `input` with `waitTimeoutMs`, or `stdin` without a clock). Relative clocks restart on each call, so a libc that retries should convert them to absolute ones. Waiting only on descriptors that no delivery can make ready is `DEADLK`.
 - A proc-tree quantum also answers `fd_pread` on files (`SPIPE` on stdio, pipes and sockets) and `path_readlink` on drive links. It keeps no times a process can set: `fd_filestat_set_times` and `path_filestat_set_times` answer `NOTSUP`.
 - A proc-tree process mounts packages read-only at `/pkg/<name>`, through the same package view as a one-shot run: the descriptor's `packages` with the process's `spawn` `packages` over them. They are step inputs and part of the process's `stateRoot`, so a replay and a fork read the same bytes, and a narrowed `vfsAllow` does not hide them. Reading them records no drive read. A package file open across a suspension is reopened from the package on resume and never copied into the checkpoint. Creating or truncating under `/pkg` answers `ROFS`, writing to a package file `BADF`. Outside `/mnt` and `/pkg` only the root directory exists: a missing path there is `NOENT` (a program probing a search path such as `/usr/lib/python3.13` moves on), and creating one is `ROFS` (`INVAL` in a one-shot run, whose namespaces are its own).
-- In a proc-tree quantum `CLOCK_REALTIME` (0) is `tx.clockMs`, like a one-shot run's, but never earlier than at the process's last step, since two people's clocks may differ. A sleeping process wakes by that clock. The CPU clocks (2, 3) count the fuel the process has used across all its steps, one microsecond a unit. `CLOCK_MONOTONIC` (1) is the later of the operation's time and every earlier operation time the process read it at, plus the CPU clock: a loop polling it sees it advance with the work it does, a wait sees it advance by the time between the operations that resume it, and a fork continues from its parent's checkpoint. Replays read the same values.
+- In a proc-tree quantum `CLOCK_REALTIME` (0) is `tx.clockMs`, like a one-shot run's, but never earlier than at the process's last step, since two people's clocks may differ. A sleeping process wakes by that clock. The CPU clocks (2, 3) count the work the process has done across all its steps, at [the rate of a one-shot run](#the-time-of-a-run). `CLOCK_MONOTONIC` (1) is the later of the operation's time and every earlier operation time the process read it at, plus the CPU clock: a loop polling it sees it advance with the work it does, a wait sees it advance by the time between the operations that resume it, and a fork continues from its parent's checkpoint. Replays read the same values.
 - `mmap(hint, length, prot, flags, fd, offset, addrOut)` ignores the hint. Reserve space at the **top of existing linear memory**, outside the guest allocator. Regions descend in 4 KiB pages. Use Linux `MAP_PRIVATE | MAP_ANONYMOUS` (34), file `MAP_PRIVATE` (2) or `MAP_SHARED` (1) with a 4 KiB-aligned offset. `mprotect(addr, length, prot)` and `munmap(addr, length)` operate on whole mappings. Protection cannot intercept direct Wasm loads or stores. `msync(addr, length, flags)` requires `PROT_WRITE` (2) for shared writeback, does not extend files and never writes private pages. Sync before unmapping.
 - `sock_open(domain, type, fdOut)` accepts `AF_UNIX` (1) or `AF_INET` (2) and `SOCK_STREAM` (1) or `SOCK_DGRAM` (2). `sock_bind(fd, addr, len)` and `sock_connect(fd, addr, len)` use absolute Unix paths or literal `127.0.0.1:port` UTF-8 strings. Stream servers call `sock_listen(fd, backlog)` then `sock_accept(fd, fdOut)`. `sock_poll(fds, count, readyOut)` checks `{i32 fd, i16 events, i16 revents}` records without blocking; masks are `POLLIN` (1), `POLLOUT` (4), `POLLERR` (8), `POLLHUP` (16) and `POLLNVAL` (32).
 
@@ -387,12 +397,10 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   (`process-workers.ts`; [how](FASTER_PROGRAMS.md#at-the-same-time-with-the-same-result)). Its calls are answered in the order above, so nothing in the result shows it.
 - **Waiting.** `waitpid`, a read of an empty pipe, a write to a full one and `poll_oneoff` on pipes stop the process
   there; with `WNOHANG` or `O_NONBLOCK` they answer `EAGAIN`. A `poll` with a time limit, as each
-  sleep is, elapses once no other process can go on, or once the run has used, since the wait began, the work of that
-  much time: 1,500,000,000 fuel for a second (`PROCESS_WORK_PER_SECOND`), so `sleep 1; kill` gets its turn beside a
+  sleep is, ends when the run's [time](#the-time-of-a-run) comes there, so `sleep 1; kill` gets its turn beside a
   process that never stops. It is decided between turns, in their fixed order: limits that come at one boundary go by
   when they are due, then by PID. While one waits so, a process that computes gives up its turn as to one that is ready.
-  The clocks count as before (the monotonic one a microsecond for each unit of fuel), so a deadline given as a time on
-  them also passes when that clock reaches it. A pipe holds 64 KiB. A write of up to 4,096 bytes goes in
+  A pipe holds 64 KiB. A write of up to 4,096 bytes goes in
   whole or waits; a longer one goes in as room comes and answers with all of it, or with `O_NONBLOCK` with what fitted.
 - **Bounds.** Nothing counts the processes a run starts, nor how deep. Each start (`posix_spawn`, `spawn`, `fork`)
   charges 1,000,000 fuel (`WASI_PROC_V3_PROCESS_START_FUEL`) as `wasmOps`, so `maxFuel` ends a program that never stops
@@ -482,8 +490,8 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
 - **Modes and times.** `path_chmod(dirfd, path, len, mode)` and `fd_chmod(fd, mode)` set a mode, and
   `fd_filestat_set_times` and `path_filestat_set_times` a modification time (an access time reads as
   the modification time). A linked program (a module that exports `_start`) is executable until its
-  mode is set. The run's real-time clock is the operation's time, moved on one nanosecond by each
-  change to a file, so `make` sees which file of a run is newer. The drive records the operation's
+  mode is set. Each change to a file moves the run's [real-time clock](#the-time-of-a-run) on by a
+  nanosecond at least, so `make` sees which file of a run is newer. The drive records the operation's
   time for a run's files. It keeps another (`utimes`) for a time a program set, for a renamed entry,
   and for a file changed after the run read it: what the run built from it before stays older.
   Setting the mode of a directory the drive held before the run is `ENOSYS`.

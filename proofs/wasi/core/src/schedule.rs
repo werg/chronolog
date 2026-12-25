@@ -43,7 +43,7 @@ enum State {
     Waiting(Wait),
 }
 
-/// The time limit of a wait: `due`, the work of the run at which it is over, and whether it has come.
+/// The time limit of a wait: `due`, the time of the run (`Shared::now`) at which it is over, and whether it has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timer {
     pub due: u64,
@@ -182,20 +182,20 @@ impl ProcessSchedule {
         self.running
     }
 
-    /// Who runs now, when the run has used `used` fuel.
-    pub fn next(&mut self, used: u64) -> Pick {
+    /// Who runs `now`. That is set on to when the first is due, where nobody can go on before.
+    pub fn next(&mut self, now: &mut u64) -> Pick {
         if let Some(tid) = self.running {
             return Pick::Run(self.threads[&tid].of, tid);
         }
-        // Those whose time limit the run's work has reached go on; where nobody can, the one that is due first does
         let mut sleepers: Vec<(u64, u32)> = self.waiting.iter().filter_map(|&tid| Some((self.threads[&tid].timer?.due, tid))).collect();
         sleepers.sort_unstable();
         for &(due, tid) in &sleepers {
-            if due <= used {
+            if due <= *now {
                 self.elapse(tid);
             }
         }
-        if let (true, Some(&(_, tid))) = (self.ready.is_empty(), sleepers.first()) {
+        if let (true, Some(&(due, tid))) = (self.ready.is_empty(), sleepers.first()) {
+            *now = due;
             self.elapse(tid);
         }
         if let Some(tid) = self.ready.pop_front() {
@@ -484,7 +484,7 @@ impl ProcessSchedule {
         Some(out)
     }
 
-    /// The thread of `pid` that runs waits until one of `ends` can be read or written, or until the run has used `due` fuel.
+    /// The thread of `pid` that runs waits until one of `ends` can be read or written, or until `due`, a time of the run.
     pub fn wait_for(&mut self, pid: u32, ends: Vec<PipeEnd>, due: Option<u64>) {
         self.until(pid, due);
         self.block(pid, Wait::Pipe { ends, room: PROCESS_PIPE_ATOMIC });
@@ -575,22 +575,22 @@ mod tests {
     #[test]
     fn runs_a_child_first_and_wakes_by_pid() {
         let mut s = ProcessSchedule::default();
-        assert_eq!(s.next(0), Pick::Run(1, 1));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 1));
         let pipe = s.pipe(1);
         assert_eq!(s.start(1, None), Ok(2));
-        assert_eq!(s.next(0), Pick::Run(2, 2));
+        assert_eq!(s.next(&mut 0), Pick::Run(2, 2));
         assert_eq!(s.read(2, pipe, 16, true), None);
-        assert_eq!(s.next(0), Pick::Run(1, 1));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 1));
         assert!(!s.crowded());
         assert_eq!(s.start(1, None), Ok(3));
         assert_eq!(s.read(3, pipe, 16, true), None);
-        assert_eq!(s.next(0), Pick::Run(1, 1));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 1));
         assert_eq!(s.may_write(1, pipe, 5, true), Ok(5));
         s.put(pipe, b"hello");
         assert_eq!(s.ready, [2, 3]);
         assert!(s.crowded());
         s.pass(1);
-        assert_eq!(s.next(0), Pick::Run(2, 2));
+        assert_eq!(s.next(&mut 0), Pick::Run(2, 2));
         assert_eq!(s.read(2, pipe, 16, true), Some(b"hello".to_vec()));
         assert_eq!(s.ready, [3, 1]);
     }
@@ -598,27 +598,27 @@ mod tests {
     #[test]
     fn goes_on_after_the_first_process_and_ends_with_its_code() {
         let mut s = ProcessSchedule::default();
-        s.next(0);
+        s.next(&mut 0);
         assert_eq!(s.start(1, None), Ok(2));
         s.pass(2);
-        assert_eq!(s.next(0), Pick::Run(1, 1));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 1));
         s.end(1, ProcessEnd { exit_code: 3, signal: None });
-        assert_eq!(s.next(0), Pick::Run(2, 2));
+        assert_eq!(s.next(&mut 0), Pick::Run(2, 2));
         s.end(2, EXIT);
-        assert_eq!(s.next(0), Pick::Done(ProcessEnd { exit_code: 3, signal: None }));
+        assert_eq!(s.next(&mut 0), Pick::Done(ProcessEnd { exit_code: 3, signal: None }));
     }
 
     #[test]
     fn writes_up_to_4096_bytes_whole_or_not_at_all() {
         let mut s = ProcessSchedule::default();
-        s.next(0);
+        s.next(&mut 0);
         let pipe = s.pipe(1);
         assert_eq!(s.may_write(1, pipe, 100_000, true), Ok(65_536));
         s.put(pipe, &[0; 65_000]);
         assert_eq!(s.may_write(1, pipe, 536, true), Ok(536));
         assert_eq!(s.start(1, None), Ok(2));
         assert_eq!(s.may_write(2, pipe, 5000, true), Err(Blocked::Waits));
-        assert_eq!(s.next(0), Pick::Run(1, 1));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 1));
         assert_eq!(s.read(1, pipe, 3000, true).map(|b| b.len()), Some(3000));
         assert!(!s.contended());
         assert_eq!(s.read(1, pipe, 1000, true).map(|b| b.len()), Some(1000));
@@ -628,25 +628,25 @@ mod tests {
     #[test]
     fn says_when_nobody_can_go_on_and_who_may_be_asked_for() {
         let mut s = ProcessSchedule::default();
-        s.next(0);
+        s.next(&mut 0);
         let pipe = s.pipe(1);
         assert_eq!(s.start(1, None), Ok(2));
         assert_eq!(s.start(2, None), Ok(3));
         s.end(3, EXIT);
-        assert_eq!(s.next(0), Pick::Run(2, 2));
+        assert_eq!(s.next(&mut 0), Pick::Run(2, 2));
         assert_eq!(s.reap(2, 3, true), Some(Some(EXIT)));
         assert_eq!(s.reap(2, 3, true), None);
         assert_eq!(s.read(2, pipe, 1, true), None);
-        assert_eq!(s.next(0), Pick::Run(1, 1));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 1));
         assert_eq!(s.reap(1, 2, false), Some(None));
         assert_eq!(s.reap(1, 2, true), Some(None));
-        assert_eq!(s.next(0), Pick::Deadlock);
+        assert_eq!(s.next(&mut 0), Pick::Deadlock);
     }
 
     #[test]
     fn ends_the_youngest_when_there_is_too_much_memory() {
         let mut s = ProcessSchedule::new(100, 3);
-        s.next(0);
+        s.next(&mut 0);
         assert_eq!(s.holds(1, 40), None);
         assert_eq!(s.start(1, None), Ok(2));
         assert_eq!(s.start(2, None), Err(Refused::NoMemory));
@@ -661,58 +661,63 @@ mod tests {
     #[test]
     fn has_threads_take_turns_wait_at_words_and_end() {
         let mut s = ProcessSchedule::default();
-        s.next(0);
+        s.next(&mut 0);
         assert_eq!((s.start_thread(1), s.start_thread(1), s.start_thread(1)), (Ok(2), Ok(3), Ok(4)));
         assert!(s.crowded());
         s.pass(1);
         // They wake in the order in which they began to wait, and only those of the word
         for (tid, at) in [(2, 40), (3, 44), (4, 40)] {
-            assert_eq!(s.next(0), Pick::Run(1, tid));
+            assert_eq!(s.next(&mut 0), Pick::Run(1, tid));
             s.wait_at(1, at, None);
         }
-        assert_eq!(s.next(0), Pick::Run(1, 1));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 1));
         assert_eq!((s.wake_at(1, 40, 1), s.wake_at(1, 40, 9), s.wake_at(1, 40, 9)), (1, 1, 0));
         s.end_thread(1);
-        assert_eq!(s.next(0), Pick::Run(1, 2));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 2));
         assert_eq!((s.interrupted(1), s.interrupted(1)), (true, false));
         // A child of one is any one's to wait for, and has one thread
         assert_eq!(s.start(1, None), Ok(5));
         s.end(5, EXIT);
-        assert_eq!(s.next(0), Pick::Run(1, 2));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 2));
         s.end_thread(1);
-        assert_eq!(s.next(0), Pick::Run(1, 4));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 4));
         assert_eq!(s.reap(1, 5, true), Some(Some(EXIT)));
         s.alone(1);
-        assert_eq!((s.next(0), s.contended()), (Pick::Run(1, 1), false));
+        assert_eq!((s.next(&mut 0), s.contended()), (Pick::Run(1, 1), false));
         s.wait_at(1, 40, None);
-        assert_eq!(s.next(0), Pick::Deadlock);
+        assert_eq!(s.next(&mut 0), Pick::Deadlock);
     }
 
     #[test]
-    fn ends_a_wait_by_the_work_or_when_nobody_can_go_on() {
+    fn ends_a_wait_by_the_time_which_goes_on_when_nobody_can() {
         let mut s = ProcessSchedule::default();
-        s.next(0);
+        s.next(&mut 0);
         s.start_thread(1).unwrap();
         s.start_thread(1).unwrap();
         s.wait_at(1, 40, Some(900));
-        assert_eq!(s.next(0), Pick::Run(1, 2));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 2));
         s.wait_at(1, 40, Some(500));
-        assert_eq!(s.next(0), Pick::Run(1, 3));
+        assert_eq!(s.next(&mut 0), Pick::Run(1, 3));
         assert!(s.crowded());
         s.pass(1);
-        assert_eq!(s.next(499), Pick::Run(1, 3));
+        assert_eq!(s.next(&mut 499), Pick::Run(1, 3));
         s.pass(1);
         // One that is due goes behind those that are ready
-        assert_eq!(s.next(500), Pick::Run(1, 3));
+        assert_eq!(s.next(&mut 500), Pick::Run(1, 3));
         s.wait_at(1, 44, None);
-        assert_eq!(s.next(500), Pick::Run(1, 2));
+        assert_eq!(s.next(&mut 500), Pick::Run(1, 2));
         assert_eq!(s.timer(1), Some(Timer { due: 500, elapsed: true }));
         s.awake(1);
         s.end_thread(1);
-        assert_eq!(s.next(500), Pick::Run(1, 1));
+        assert_eq!(s.next(&mut 500), Pick::Run(1, 1));
         assert_eq!((s.timer(1), s.interrupted(1)), (Some(Timer { due: 900, elapsed: true }), false));
         s.awake(1);
+        // Nobody can go on before 6000, so it is 6000
+        s.wait_at(1, 40, Some(6000));
+        let mut now = 5000;
+        assert_eq!((s.next(&mut now), now), (Pick::Run(1, 1), 6000));
+        s.awake(1);
         s.wait_at(1, 40, None);
-        assert_eq!(s.next(5000), Pick::Deadlock);
+        assert_eq!(s.next(&mut 5000), Pick::Deadlock);
     }
 }

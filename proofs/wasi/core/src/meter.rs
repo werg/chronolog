@@ -250,6 +250,8 @@ fn skip_const_expr(r: &mut Reader) -> R<()> {
                 }
                 r.skip(16)?;
             }
+            // A sum or product of constants
+            0x6a..=0x6c | 0x7c..=0x7e => {}
             _ => return Err(Rejected(format!("const_expr_0x{op:x}"))),
         }
     }
@@ -1080,6 +1082,7 @@ pub fn validate(bytes: &[u8]) -> bool {
         | WasmFeatures::SIMD
         | WasmFeatures::RELAXED_SIMD
         | WasmFeatures::THREADS
+        | WasmFeatures::EXTENDED_CONST
         | WasmFeatures::GC_TYPES;
     Validator::new_with_features(features).validate_all(bytes).is_ok()
 }
