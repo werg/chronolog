@@ -1,0 +1,16 @@
+[package]
+name = "chronolog-wasi-sp1-stamp"
+version = "0.1.0"
+edition = "2021"
+description = "Stamp compiled RV64IM Wasm modules into wasi-sp1-base ELF and emit SP1 witness blobs"
+
+[workspace]
+
+[[bin]]
+name = "wasi-sp1-stamp"
+path = "src/main.rs"
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../../core" }
+chronolog-wasm-compiler = { path = "../../compiler" }
+serde_json = "1"

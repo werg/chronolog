@@ -9,9 +9,10 @@ import {
   type CasPartition, type ChronologProgramLimits, type ContentAddressedStore,
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
-import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY } from './wasi-process-verifier.js'
+import { wasiProcessReceiptVerifier, WASI_PROCESS_MAX_RECEIPT_BYTES, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessProofProfile } from './wasi-process-verifier.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
+import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
   executeWasiProcV3,
@@ -620,19 +621,46 @@ export interface WasiProcessJetBuild {
   readonly imageId: string
 }
 
+export interface WasiProcessSp1Build {
+  readonly format: 'chronolog-wasi-sp1-build/v1'
+  /** Every module stamped into the Mode B RV64IM ELF (root and children), as blob DAG roots, sorted. */
+  readonly modules: readonly string[]
+  readonly maxMemoryBytes: number
+  /** Identifier of the `#![no_std]` single-pass compiler (`chronolog-wasm-compiler/...`). */
+  readonly compiler: string
+  /** `sha256:` digest of the pinned `wasi-sp1-base` host ELF. */
+  readonly baseHost: string
+  /** 64-hex KoalaBear verifying key hash (`bincode::serialize(&vk.hash_koalabear())`). */
+  readonly vkHash: string
+}
+
+export type WasiProcessProofInner =
+  | {
+      readonly profile: 'risc0-wasi/v1'
+      readonly engine: 'reference' | 'jet'
+      /** The pinned verifier (a receiver uses its own copy; packets never carry it). */
+      readonly verifierRef: string
+      /** RISC Zero image id (hex digest). A claim: verifiers check it against what they trust. */
+      readonly image: string
+      readonly receiptRef: string
+      readonly journalRef: string
+      readonly jet?: WasiProcessJetBuild
+    }
+  | {
+      readonly profile: 'sp1-rv64-wasi/v1'
+      readonly engine: 'aot'
+      /** The pinned SP1 Hypercube v6.10.0 verifier. */
+      readonly verifierRef: string
+      /** 64-hex KoalaBear verifying key hash (`vk.hash_koalabear()`). */
+      readonly image: string
+      readonly receiptRef: string
+      readonly journalRef: string
+      readonly sp1: WasiProcessSp1Build
+    }
+
 export interface WasiProcessProof {
   readonly format: typeof WASI_PROCESS_PROOF_FORMAT
-  readonly proof: {
-    readonly profile: 'risc0-wasi/v1'
-    readonly engine: 'reference' | 'jet'
-    /** The pinned verifier (a receiver uses its own copy; packets never carry it). */
-    readonly verifierRef: string
-    /** RISC Zero image id (hex digest). A claim: verifiers check it against what they trust. */
-    readonly image: string
-    readonly receiptRef: string
-    readonly journalRef: string
-    readonly jet?: WasiProcessJetBuild
-  }
+  readonly proof: WasiProcessProofInner
   /** The package programs the pre-state commits (public: module roots and tool environments). */
   readonly executables: readonly WasiProcessExecutable[]
   /** The disclosed output (stable JSON text blob), whose digest is the journal's `outputs`. */
@@ -655,23 +683,41 @@ export async function wasiProcessProofBundle(cas: ContentAddressedStore, certifi
 }
 
 /** Put a proof's blobs and build its certificate. */
-export async function putWasiProcessProof(cas: ContentAddressedStore, input: {
-  readonly engine: 'reference' | 'jet'
+export async function putWasiProcessProof(cas: ContentAddressedStore, input: (
+  | {
+      readonly profile?: 'risc0-wasi/v1'
+      readonly engine: 'reference' | 'jet'
+      readonly jet?: WasiProcessJetBuild
+      readonly sp1?: undefined
+    }
+  | {
+      readonly profile: 'sp1-rv64-wasi/v1'
+      readonly engine: 'aot'
+      readonly sp1: WasiProcessSp1Build
+      readonly jet?: undefined
+    }
+) & {
   readonly image: string
   readonly receipt: Uint8Array
   readonly journal: string
   readonly executables: readonly WasiProcessExecutable[]
-  readonly jet?: WasiProcessJetBuild
   readonly output?: JsonValue
   readonly reads?: WasiProcV3Reads
 }): Promise<WasiProcessProof> {
   const blob = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
+  const receiptRef = await blob(input.receipt), journalRef = await blob(utf8(input.journal))
+  const inner: WasiProcessProofInner = input.profile === 'sp1-rv64-wasi/v1'
+    ? {
+        profile: 'sp1-rv64-wasi/v1', engine: 'aot', verifierRef: SP1_RECEIPT_VERIFIER_CAS_REF, image: input.image,
+        receiptRef, journalRef, sp1: input.sp1,
+      }
+    : {
+        profile: 'risc0-wasi/v1', engine: input.engine, verifierRef: RECEIPT_VERIFIER_CAS_REF, image: input.image,
+        receiptRef, journalRef, ...(input.jet === undefined ? {} : { jet: input.jet }),
+      }
   return {
     format: WASI_PROCESS_PROOF_FORMAT,
-    proof: {
-      profile: 'risc0-wasi/v1', engine: input.engine, verifierRef: RECEIPT_VERIFIER_CAS_REF, image: input.image,
-      receiptRef: await blob(input.receipt), journalRef: await blob(utf8(input.journal)), ...(input.jet === undefined ? {} : { jet: input.jet }),
-    },
+    proof: inner,
     executables: input.executables,
     ...(input.output === undefined ? {} : { outputRef: await blob(utf8(stableJson(input.output))) }),
     ...(input.reads === undefined ? {} : { readsRef: await blob(utf8(stableJson(readsJson(input.reads)))) }),
@@ -686,14 +732,15 @@ export interface WasiProcessExpectation {
 
 export interface VerifyWasiProcessReceiptOptions {
   readonly fuel?: FuelMeter
+  readonly profile?: WasiProcessProofProfile
 }
-export interface VerifyWasiProcessProofOptions extends VerifyWasiProcessReceiptOptions {
+export interface VerifyWasiProcessProofOptions extends Omit<VerifyWasiProcessReceiptOptions, 'profile'> {
   readonly trustedJetImages?: ReadonlySet<string>
   readonly expect?: WasiProcessExpectation
   /** The salt of the expected invocation, to check disclosed reads (zero when public). */
   readonly salt?: Uint8Array
 }
-const VERIFY_WASI_PROCESS_RECEIPT_OPTIONS = optionKeys<VerifyWasiProcessReceiptOptions>()(['fuel'])
+const VERIFY_WASI_PROCESS_RECEIPT_OPTIONS = optionKeys<VerifyWasiProcessReceiptOptions>()(['fuel', 'profile'])
 const VERIFY_WASI_PROCESS_PROOF_OPTIONS = optionKeys<VerifyWasiProcessProofOptions>()(['fuel', 'trustedJetImages', 'expect', 'salt'])
 const WASI_PROCESS_EXPECTATION = optionKeys<WasiProcessExpectation>()(['module', 'invocation', 'output'])
 
@@ -717,21 +764,39 @@ export async function verifyWasiProcessProof(
 ): Promise<WasiProcessVerdict> {
   assertKnownOptions(options, VERIFY_WASI_PROCESS_PROOF_OPTIONS, 'verifyWasiProcessProof')
   assertKnownOptions(options.expect, WASI_PROCESS_EXPECTATION, 'verifyWasiProcessProof expect')
-  if (proof.format !== WASI_PROCESS_PROOF_FORMAT || proof.proof?.profile !== 'risc0-wasi/v1' || proof.proof.verifierRef !== RECEIPT_VERIFIER_CAS_REF) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  if (proof.format !== WASI_PROCESS_PROOF_FORMAT || proof.proof === undefined) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  const profile: WasiProcessProofProfile = proof.proof.profile
+  if (profile === 'risc0-wasi/v1') {
+    if (proof.proof.verifierRef !== RECEIPT_VERIFIER_CAS_REF) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  } else if (profile === 'sp1-rv64-wasi/v1') {
+    if (proof.proof.verifierRef !== SP1_RECEIPT_VERIFIER_CAS_REF) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  } else throw new Error('WASI_PROCESS_PROOF_FORMAT')
   const fuel = options.fuel ?? new FuelMeter(8_000_000)
   const journalBytes = await readProofBlob(cas, proof.proof.journalRef, 32768, fuel)
-  const receipt = await readProofBlob(cas, proof.proof.receiptRef, 1048576, fuel)
+  const receipt = await readProofBlob(cas, proof.proof.receiptRef, WASI_PROCESS_MAX_RECEIPT_BYTES[profile], fuel)
   const statement = parseWasiProcessJournal(journalBytes)
   let image: Uint8Array | undefined
-  if (proof.proof.engine === 'reference') {
-    if (proof.proof.image !== WASI_PROCESS_REFERENCE_IMAGE_ID) throw new Error('WASI_PROCESS_IMAGE_MISMATCH')
-  } else if (proof.proof.engine === 'jet') {
-    const jet = proof.proof.jet
-    if (jet === undefined || options.trustedJetImages?.has(proof.proof.image) !== true) throw new Error('WASI_PROCESS_JET_UNTRUSTED')
-    if (jet.format !== 'chronolog-wasi-jet-build/v2' || jet.translator !== WASI_PROCESS_JET_TRANSLATOR || !jet.modules.includes(statement.module) ||
-      jet.maxMemoryBytes !== statement.maxMemoryBytes || jet.imageId !== proof.proof.image || !HEX64.test(jet.imageId)) throw new Error('WASI_PROCESS_JET_MISMATCH')
-    image = hexToBytes(jet.imageId)
-  } else throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  if (proof.proof.profile === 'risc0-wasi/v1') {
+    if (proof.proof.engine === 'reference') {
+      if (proof.proof.image !== WASI_PROCESS_REFERENCE_IMAGE_ID) throw new Error('WASI_PROCESS_IMAGE_MISMATCH')
+    } else if (proof.proof.engine === 'jet') {
+      const jet = proof.proof.jet
+      if (jet === undefined || options.trustedJetImages?.has(proof.proof.image) !== true) throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+      if (jet.format !== 'chronolog-wasi-jet-build/v2' || jet.translator !== WASI_PROCESS_JET_TRANSLATOR || !jet.modules.includes(statement.module) ||
+        jet.maxMemoryBytes !== statement.maxMemoryBytes || jet.imageId !== proof.proof.image || !HEX64.test(jet.imageId)) throw new Error('WASI_PROCESS_JET_MISMATCH')
+      image = hexToBytes(jet.imageId)
+    } else throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  } else {
+    if (proof.proof.engine !== 'aot') throw new Error('WASI_PROCESS_PROOF_FORMAT')
+    const sp1 = proof.proof.sp1
+    if (sp1 === undefined || options.trustedJetImages?.has(proof.proof.image) !== true) throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+    if (sp1.format !== 'chronolog-wasi-sp1-build/v1' || typeof sp1.compiler !== 'string' || sp1.compiler.length === 0 ||
+      typeof sp1.baseHost !== 'string' || !sp1.baseHost.startsWith('sha256:') || !sp1.modules.includes(statement.module) ||
+      sp1.maxMemoryBytes !== statement.maxMemoryBytes || sp1.vkHash !== proof.proof.image || !HEX64.test(sp1.vkHash)) {
+      throw new Error('WASI_PROCESS_JET_MISMATCH')
+    }
+    image = hexToBytes(sp1.vkHash)
+  }
   const expect = options.expect ?? {}
   if (expect.module !== undefined && expect.module !== statement.module) throw new Error('WASI_PROCESS_MODULE_MISMATCH')
   if (expect.invocation !== undefined) {
@@ -761,21 +826,27 @@ export async function verifyWasiProcessProof(
   }
   // Bindings first (cheap); the metered receipt check last.
   const { trustedJetImages: _jets, expect: _expect, salt: _salt, ...verifier } = options
-  await verifyWasiProcessReceipt({ receipt, journal: journalBytes, ...(image === undefined ? {} : { image }) }, { ...verifier, fuel })
+  await verifyWasiProcessReceipt({ receipt, journal: journalBytes, ...(image === undefined ? {} : { image }) }, { ...verifier, profile, fuel })
   return { statement, ...(output === undefined ? {} : { output }), ...(reads === undefined ? {} : { reads }) }
 }
 
 /**
- * Check a receipt with the pinned verifier, metered by `fuel`:
- * against the compiled-in reference image, or against an explicit (already trusted) jet image.
+ * Check a receipt with the pinned verifier for `options.profile` (default `'risc0-wasi/v1'`),
+ * metered by `fuel`: against the compiled-in reference image (RISC Zero), or against an explicit
+ * (already trusted) jet / SP1 Mode B verifying key image.
  */
 export async function verifyWasiProcessReceipt(
   input: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array },
   options: VerifyWasiProcessReceiptOptions = {},
 ): Promise<void> {
   assertKnownOptions(options, VERIFY_WASI_PROCESS_RECEIPT_OPTIONS, 'verifyWasiProcessReceipt')
-  const verifier = await wasiProcessReceiptVerifier()
-  verifier.verify(input, { ...(options.fuel === undefined ? {} : { fuel: options.fuel }), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
+  const profile = options.profile ?? 'risc0-wasi/v1'
+  const verifier = await wasiProcessReceiptVerifier(profile)
+  verifier.verify(input, {
+    ...(options.fuel === undefined ? {} : { fuel: options.fuel }),
+    maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY,
+    maxReceiptBytes: WASI_PROCESS_MAX_RECEIPT_BYTES[profile],
+  })
 }
 
 export interface WasiProcessProofOptions {

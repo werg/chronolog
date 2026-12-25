@@ -204,10 +204,10 @@ describe('wasi-proc-v3 process proof statements', () => {
     await reject({ ...proof, outputRef: other.outputRef! }, {}, 'WASI_PROCESS_OUTPUT_MISMATCH')
     await reject(proof, { salt: new Uint8Array(32).fill(1) }, 'WASI_PROCESS_READS_MISMATCH')
     await reject({ ...proof, proof: { ...proof.proof, image: '11'.repeat(32) } }, {}, 'WASI_PROCESS_IMAGE_MISMATCH')
-    await reject({ ...proof, proof: { ...proof.proof, engine: 'jet' } }, {}, 'WASI_PROCESS_JET_UNTRUSTED')
+    await reject({ ...proof, proof: { ...proof.proof, profile: 'risc0-wasi/v1', engine: 'jet' } }, {}, 'WASI_PROCESS_JET_UNTRUSTED')
     await reject({ ...proof, proof: { ...proof.proof, verifierRef: `cas:sha256-${'0'.repeat(64)}` } }, {}, 'WASI_PROCESS_PROOF_FORMAT')
     const jet = { format: 'chronolog-wasi-jet-build/v2', modules: [run.statement.module], maxMemoryBytes: run.statement.maxMemoryBytes, translator: 'sha256:other', imageId: '22'.repeat(32) } as const
-    await reject({ ...proof, proof: { ...proof.proof, engine: 'jet', image: jet.imageId, jet } }, { trustedJetImages: new Set([jet.imageId]) }, 'WASI_PROCESS_JET_MISMATCH')
+    await reject({ ...proof, proof: { ...proof.proof, profile: 'risc0-wasi/v1', engine: 'jet', image: jet.imageId, jet } }, { trustedJetImages: new Set([jet.imageId]) }, 'WASI_PROCESS_JET_MISMATCH')
   }, 60_000)
 })
 
@@ -340,7 +340,7 @@ describe('a proved drive, pipe and child-process run', () => {
       ...(JSON.parse(new TextDecoder().decode(read('../notes-jet/proof.json'))) as { jet: WasiProcessJetBuild }).jet,
       modules: [statement.module], maxMemoryBytes: statement.maxMemoryBytes, translator: WASI_PROCESS_JET_TRANSLATOR, imageId: image,
     }
-    const named: WasiProcessProof = { ...own, proof: { ...own.proof, engine: 'jet', jet } }
+    const named: WasiProcessProof = { ...own, proof: { ...own.proof, profile: 'risc0-wasi/v1', engine: 'jet', jet } }
     await expect(verifyWasiProcessProof(st.cas, named, { trustedJetImages: new Set([image]) })).resolves.toMatchObject({ statement })
     // A replica that is offered it runs the step itself
     const request = { fn: st.fn, inputs: st.inputs, context: st.context }

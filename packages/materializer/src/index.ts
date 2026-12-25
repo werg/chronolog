@@ -47,5 +47,6 @@ export * from './wasi-run-lane.js'
 
 
 export * from './receipt-verifier-artifact.js'
+export * from './sp1-receipt-verifier-artifact.js'
 export { readProofBlob as readSharingBlob } from './proof-blobs.js'
 export { decodeStateNode, encodeStateNode, type StateNode, type StatePart } from './state-node.js'

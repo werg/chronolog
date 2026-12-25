@@ -7,7 +7,7 @@ export interface ReceiptProof {
   /** An explicit image (32 bytes, RISC Zero digest order): a jet's. Default: the reference image. */
   readonly image?: Uint8Array
 }
-export interface ReceiptLimits { readonly fuel?: FuelMeter; readonly maxMemoryBytes?: number }
+export interface ReceiptLimits { readonly fuel?: FuelMeter; readonly maxMemoryBytes?: number; readonly maxReceiptBytes?: number }
 
 interface VerifierExports extends WebAssembly.Exports {
   readonly memory: WebAssembly.Memory
@@ -27,8 +27,10 @@ export function createReceiptVerifier(module: WebAssembly.Module): { verify(inpu
     verify(input, limits = {}) {
       if (!Number.isSafeInteger(limits.maxMemoryBytes ?? 16 * 1024 * 1024) || (limits.maxMemoryBytes ?? 16 * 1024 * 1024) < 16 * 1024 * 1024) throw new Error('WASI_PROCESS_PROOF_MEMORY_LIMIT')
       const fuel = limits.fuel ?? new FuelMeter(2_000_000)
+      const maxReceiptBytes = limits.maxReceiptBytes ?? 1024 * 1024
+      if (!Number.isSafeInteger(maxReceiptBytes) || maxReceiptBytes <= 0 || maxReceiptBytes > 2 * 1024 * 1024) throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
       const receiptInput = input.receipt, journalInput = input.journal
-      if (!(receiptInput instanceof Uint8Array) || receiptInput.length === 0 || receiptInput.length > 1024 * 1024 || !(journalInput instanceof Uint8Array) || journalInput.length > 32768) throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
+      if (!(receiptInput instanceof Uint8Array) || receiptInput.length === 0 || receiptInput.length > maxReceiptBytes || !(journalInput instanceof Uint8Array) || journalInput.length > 32768) throw new Error('WASI_PROCESS_PROOF_BYTES_INVALID')
       // Parse and verify the same owned bytes, even if a caller uses a shared
       // buffer that another worker can change during verification.
       const proof = { receipt: Uint8Array.from(receiptInput), journal: Uint8Array.from(journalInput) }

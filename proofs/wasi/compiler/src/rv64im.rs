@@ -1,0 +1,1635 @@
+//! Single-pass RV64IM Position-Independent Code (PIC) emitter for `chronolog-wasm-compiler`.
+//!
+//! Lowers `CompiledModule` (`ir::Op`) into flat, relocatable 32-bit RV64IM instruction words
+//! (`Vec<u32>`) adhering to the pinned register & explicit-stack ABI (`abi::regs`):
+//! - `s0` (`x8`):  `HostAbi*` jump table pointer
+//! - `s1` (`x9`):  `InstanceCtx*` pointer
+//! - `s2` (`x18`): signed 64-bit `__chronolog_fuel` counter (2-instruction stretch check!)
+//! - `s3` (`x19`): signed 64-bit `__chronolog_depth` counter (2-instruction entry check!)
+//! - `s4` (`x20`): cached linear memory base pointer
+//! - `s5` (`x21`): cached linear memory byte length
+//! - `s6` (`x22`): PIC code buffer base address (for relative intra-module calls/jumps)
+//! - `s7` (`x23`): `WASM_MAX_CALL_DEPTH` constant (`1024`)
+//! - `s10` (`x26`): explicit call-frame stack pointer (`fp_stack`, 32 B/frame, separate from host `sp`)
+//! - `s11` (`x27`): explicit Wasm operand/local slot frame base (`sp_wasm`, 16 B/slot)
+//!
+//! Because Wasm call frames and slots live exclusively on `s10`/`s11` in guest RAM (never on
+//! the Rust host stack `sp`), blocking host imports yield in O(1) and `fork()` clones live
+//! processes in O(state) with zero replay.
+
+use crate::abi::TrapKind;
+use crate::ir::*;
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Stride in bytes of one Wasm frame slot on `sp_wasm` (`s11`).
+/// 16-byte uniform stride natively aligns `i32`, `i64`, `f32`, `f64`, `v128`, and references.
+pub const SLOT_BYTES: i32 = 16;
+
+/// Size in bytes of one explicit call-frame record on `fp_stack` (`s10`):
+/// `[0]: return_pc_offset (u64)`, `[8]: saved_s11 (u64)`, `[16]: ret_dst_ptr (u64)`, `[24]: ret_count (u64)`.
+pub const CALL_FRAME_BYTES: i32 = 32;
+
+/// Fixed byte offsets inside `InstanceCtx` (pointed to by `s1`).
+pub mod ctx_off {
+    pub const MEM_BASE: i32 = 0;
+    pub const MEM_SIZE: i32 = 8;
+    pub const FUEL: i32 = 16;
+    pub const DEPTH: i32 = 24;
+    pub const SP_WASM: i32 = 32;
+    pub const FP_STACK: i32 = 40;
+    pub const RESUME_PC_OFF: i32 = 48;
+    pub const CODE_BASE: i32 = 56;
+    pub const STATUS: i32 = 64; // 0=running, 1=returned, 2=yielded, 3=trapped
+    pub const TRAP_KIND: i32 = 72;
+    pub const BR_TABLES_BASE: i32 = 80;
+}
+
+/// Fixed byte offsets inside `HostAbi` jump table (pointed to by `s0`, 8 bytes per entry).
+pub mod host_abi_off {
+    pub const CALL_IMPORT: i32 = 0;
+    pub const MEMORY_GROW: i32 = 8;
+    pub const MEMORY_COPY: i32 = 2 * 8;
+    pub const MEMORY_FILL: i32 = 3 * 8;
+    pub const MEMORY_INIT: i32 = 4 * 8;
+    pub const DATA_DROP: i32 = 5 * 8;
+    pub const TABLE_GET: i32 = 6 * 8;
+    pub const TABLE_SET: i32 = 7 * 8;
+    pub const GLOBAL_GET: i32 = 8 * 8;
+    pub const GLOBAL_SET: i32 = 9 * 8;
+    pub const CALL_INDIRECT: i32 = 10 * 8;
+    pub const FLOAT_UN: i32 = 11 * 8;
+    pub const FLOAT_BIN: i32 = 12 * 8;
+    pub const CONV: i32 = 13 * 8;
+    pub const SIMD_OP: i32 = 14 * 8;
+}
+
+/// Configuration for RV64IM code generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rv64Config {
+    /// If `true`, emit native `lh`/`lw`/`ld`/`sh`/`sw`/`sd` for Wasm memory accesses.
+    /// If `false`, emit byte-by-byte loads/stores for strict-alignment RV64IM targets.
+    pub unaligned_memory: bool,
+}
+
+impl Default for Rv64Config {
+    fn default() -> Self {
+        Self { unaligned_memory: true }
+    }
+}
+
+/// Compiled RV64IM PIC code artifact for one Wasm module.
+#[derive(Debug, Clone)]
+pub struct Rv64Image {
+    /// Little-endian 32-bit RV64IM instructions (starts at byte offset 0).
+    pub words: Vec<u32>,
+    /// Byte offset of the universal entry trampoline:
+    /// `extern "C" fn enter(host_abi: *const HostAbi, ctx: *mut InstanceCtx, target_pc_off: u64) -> u64`
+    pub entry_trampoline_off: u32,
+    /// Byte offset of the root-return sentinel (pushed as `return_pc_off` on the root `_start` frame).
+    pub root_return_off: u32,
+    /// Byte offset of each defined function `0..module.funcs.len()`.
+    pub func_offsets: Vec<u32>,
+    /// Read-only `u32` code-offset table for `Op::BrTable` (placed in `PF_R` data, never in `.text`,
+    /// because zkVMs like SP1 disassemble every 32-bit word of `PF_R|PF_X`).
+    pub br_table_offsets: Vec<u32>,
+    /// Total RV64IM instructions emitted.
+    pub instruction_count: usize,
+}
+
+impl Rv64Image {
+    /// Raw little-endian machine code bytes ready for `mprotect(PROT_READ | PROT_EXEC)` or ELF `.text`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.words.len() * 4);
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+// --- RV64IM register constants ---------------------------------------------------------------
+const ZERO: u32 = 0;
+const RA: u32 = 1;
+const SP: u32 = 2;
+const T0: u32 = 5;
+const T1: u32 = 6;
+const T2: u32 = 7;
+const S0: u32 = 8; // HOST_ABI
+const S1: u32 = 9; // INST_CTX
+const A0: u32 = 10;
+const A1: u32 = 11;
+const A2: u32 = 12;
+const A3: u32 = 13;
+const A4: u32 = 14;
+const A5: u32 = 15;
+const A6: u32 = 16;
+const A7: u32 = 17;
+const S2: u32 = 18; // FUEL
+const S3: u32 = 19; // DEPTH
+const S4: u32 = 20; // MEM_BASE
+const S5: u32 = 21; // MEM_SIZE
+const S6: u32 = 22; // CODE_BASE
+const S7: u32 = 23; // WASM_MAX_CALL_DEPTH (1024)
+const S10: u32 = 26; // FP_STACK
+const S11: u32 = 27; // SP_WASM (current frame base)
+const T3: u32 = 28;
+const T4: u32 = 29;
+const T5: u32 = 30;
+const T6: u32 = 31;
+
+// --- RV64IM instruction encoders -------------------------------------------------------------
+#[inline]
+fn enc_r(opcode: u32, rd: u32, funct3: u32, rs1: u32, rs2: u32, funct7: u32) -> u32 {
+    (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+}
+#[inline]
+fn enc_i(opcode: u32, rd: u32, funct3: u32, rs1: u32, imm: i32) -> u32 {
+    debug_assert!((-2048..=2047).contains(&imm), "I-type imm out of range: {imm}");
+    (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+}
+#[inline]
+fn enc_s(opcode: u32, funct3: u32, rs1: u32, rs2: u32, imm: i32) -> u32 {
+    debug_assert!((-2048..=2047).contains(&imm), "S-type imm out of range: {imm}");
+    let u = (imm as u32) & 0xfff;
+    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | ((u & 0x1f) << 7) | opcode
+}
+#[inline]
+fn enc_b(opcode: u32, funct3: u32, rs1: u32, rs2: u32, imm: i32) -> u32 {
+    debug_assert!((-4096..=4094).contains(&imm) && (imm & 1) == 0, "B-type imm out of range: {imm}");
+    let u = imm as u32;
+    let b12 = (u >> 12) & 1;
+    let b11 = (u >> 11) & 1;
+    let b10_5 = (u >> 5) & 0x3f;
+    let b4_1 = (u >> 1) & 0xf;
+    (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (b4_1 << 8) | (b11 << 7) | opcode
+}
+#[inline]
+fn enc_u(opcode: u32, rd: u32, imm20: u32) -> u32 {
+    (imm20 & 0xffff_f000) | (rd << 7) | opcode
+}
+#[inline]
+fn enc_j(opcode: u32, rd: u32, imm: i32) -> u32 {
+    debug_assert!((-1_048_576..=1_048_574).contains(&imm) && (imm & 1) == 0, "J-type imm out of range: {imm}");
+    let u = imm as u32;
+    let b20 = (u >> 20) & 1;
+    let b10_1 = (u >> 1) & 0x3ff;
+    let b11 = (u >> 11) & 1;
+    let b19_12 = (u >> 12) & 0xff;
+    (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (rd << 7) | opcode
+}
+
+const OP_REG: u32 = 0x33;
+const OP_REG32: u32 = 0x3b;
+const OP_IMM: u32 = 0x13;
+const OP_IMM32: u32 = 0x1b;
+const OP_LOAD: u32 = 0x03;
+const OP_STORE: u32 = 0x23;
+const OP_BRANCH: u32 = 0x63;
+const OP_JALR: u32 = 0x67;
+const OP_JAL: u32 = 0x6f;
+const OP_LUI: u32 = 0x37;
+const OP_AUIPC: u32 = 0x17;
+
+struct Asm {
+    words: Vec<u32>,
+}
+
+impl Asm {
+    fn new() -> Self {
+        Self { words: Vec::new() }
+    }
+    #[inline]
+    fn pc_off(&self) -> u32 {
+        (self.words.len() * 4) as u32
+    }
+    #[inline]
+    fn emit(&mut self, w: u32) {
+        self.words.push(w);
+    }
+
+    // ALU 64-bit
+    fn add(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 0, rs1, rs2, 0x00)); }
+    fn sub(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 0, rs1, rs2, 0x20)); }
+    fn sll(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 1, rs1, rs2, 0x00)); }
+    fn slt(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 2, rs1, rs2, 0x00)); }
+    fn sltu(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 3, rs1, rs2, 0x00)); }
+    fn xor(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 4, rs1, rs2, 0x00)); }
+    fn srl(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 5, rs1, rs2, 0x00)); }
+    fn sra(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 5, rs1, rs2, 0x20)); }
+    fn or(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 6, rs1, rs2, 0x00)); }
+    fn and(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 7, rs1, rs2, 0x00)); }
+    fn mul(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 0, rs1, rs2, 0x01)); }
+    fn div(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 4, rs1, rs2, 0x01)); }
+    fn divu(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 5, rs1, rs2, 0x01)); }
+    fn rem(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 6, rs1, rs2, 0x01)); }
+    fn remu(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG, rd, 7, rs1, rs2, 0x01)); }
+
+    // ALU 32-bit (sign-extended into 64-bit register)
+    fn addw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 0, rs1, rs2, 0x00)); }
+    fn subw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 0, rs1, rs2, 0x20)); }
+    fn sllw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 1, rs1, rs2, 0x00)); }
+    fn srlw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 5, rs1, rs2, 0x00)); }
+    fn sraw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 5, rs1, rs2, 0x20)); }
+    fn mulw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 0, rs1, rs2, 0x01)); }
+    fn divw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 4, rs1, rs2, 0x01)); }
+    fn divuw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 5, rs1, rs2, 0x01)); }
+    fn remw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 6, rs1, rs2, 0x01)); }
+    fn remuw(&mut self, rd: u32, rs1: u32, rs2: u32) { self.emit(enc_r(OP_REG32, rd, 7, rs1, rs2, 0x01)); }
+
+    // Immediate ALU
+    fn addi(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_IMM, rd, 0, rs1, imm)); }
+    fn addiw(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_IMM32, rd, 0, rs1, imm)); }
+    fn sltiu(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_IMM, rd, 3, rs1, imm)); }
+    fn xori(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_IMM, rd, 4, rs1, imm)); }
+    fn andi(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_IMM, rd, 7, rs1, imm)); }
+    fn slli(&mut self, rd: u32, rs1: u32, shamt: u32) { self.emit(enc_i(OP_IMM, rd, 1, rs1, (shamt & 63) as i32)); }
+    fn srli(&mut self, rd: u32, rs1: u32, shamt: u32) { self.emit(enc_i(OP_IMM, rd, 5, rs1, (shamt & 63) as i32)); }
+    fn srai(&mut self, rd: u32, rs1: u32, shamt: u32) { self.emit(enc_i(OP_IMM, rd, 5, rs1, (0x400 | (shamt & 63)) as i32)); }
+
+    // Loads & stores
+    fn lb(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_LOAD, rd, 0, rs1, imm)); }
+    fn lh(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_LOAD, rd, 1, rs1, imm)); }
+    fn lw(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_LOAD, rd, 2, rs1, imm)); }
+    fn ld(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_LOAD, rd, 3, rs1, imm)); }
+    fn lbu(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_LOAD, rd, 4, rs1, imm)); }
+    fn lhu(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_LOAD, rd, 5, rs1, imm)); }
+    fn lwu(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_LOAD, rd, 6, rs1, imm)); }
+    fn sb(&mut self, rs2: u32, rs1: u32, imm: i32) { self.emit(enc_s(OP_STORE, 0, rs1, rs2, imm)); }
+    fn sh(&mut self, rs2: u32, rs1: u32, imm: i32) { self.emit(enc_s(OP_STORE, 1, rs1, rs2, imm)); }
+    fn sw(&mut self, rs2: u32, rs1: u32, imm: i32) { self.emit(enc_s(OP_STORE, 2, rs1, rs2, imm)); }
+    fn sd(&mut self, rs2: u32, rs1: u32, imm: i32) { self.emit(enc_s(OP_STORE, 3, rs1, rs2, imm)); }
+
+    // Branches & jumps
+    fn beq(&mut self, rs1: u32, rs2: u32, imm: i32) { self.emit(enc_b(OP_BRANCH, 0, rs1, rs2, imm)); }
+    fn bne(&mut self, rs1: u32, rs2: u32, imm: i32) { self.emit(enc_b(OP_BRANCH, 1, rs1, rs2, imm)); }
+    fn blt(&mut self, rs1: u32, rs2: u32, imm: i32) { self.emit(enc_b(OP_BRANCH, 4, rs1, rs2, imm)); }
+    fn bge(&mut self, rs1: u32, rs2: u32, imm: i32) { self.emit(enc_b(OP_BRANCH, 5, rs1, rs2, imm)); }
+    fn bltu(&mut self, rs1: u32, rs2: u32, imm: i32) { self.emit(enc_b(OP_BRANCH, 6, rs1, rs2, imm)); }
+    fn bgeu(&mut self, rs1: u32, rs2: u32, imm: i32) { self.emit(enc_b(OP_BRANCH, 7, rs1, rs2, imm)); }
+    fn jal(&mut self, rd: u32, imm: i32) { self.emit(enc_j(OP_JAL, rd, imm)); }
+    fn jalr(&mut self, rd: u32, rs1: u32, imm: i32) { self.emit(enc_i(OP_JALR, rd, 0, rs1, imm)); }
+    fn lui(&mut self, rd: u32, imm20: u32) { self.emit(enc_u(OP_LUI, rd, imm20)); }
+    fn auipc(&mut self, rd: u32, imm20: u32) { self.emit(enc_u(OP_AUIPC, rd, imm20)); }
+
+    /// Materialize a 32-bit sign-extended constant into `rd`.
+    fn li32(&mut self, rd: u32, val: i32) {
+        if (-2048..=2047).contains(&val) {
+            self.addi(rd, ZERO, val);
+        } else {
+            let lo = (val << 20) >> 20;
+            let hi = (val.wrapping_sub(lo)) as u32;
+            self.lui(rd, hi);
+            if lo != 0 {
+                self.addiw(rd, rd, lo);
+            }
+        }
+    }
+
+    /// Materialize an arbitrary 64-bit constant into `rd` (using `rd` only, no extra scratch).
+    fn li64(&mut self, rd: u32, val: i64) {
+        if let Ok(v32) = i32::try_from(val) {
+            self.li32(rd, v32);
+            return;
+        }
+        // Split into 4 chunks (top 20 + 12 + 12 + 12 + 8 -> or exact 2-step hi32 << 32 + lo32).
+        let lo12 = ((val << 52) >> 52) as i32;
+        let v1 = val.wrapping_sub(i64::from(lo12)) >> 12;
+        let mid12 = ((v1 << 52) >> 52) as i32;
+        let v2 = v1.wrapping_sub(i64::from(mid12)) >> 12;
+        let mid2_12 = ((v2 << 52) >> 52) as i32;
+        let hi28 = (v2.wrapping_sub(i64::from(mid2_12)) >> 12) as i32;
+        self.li32(rd, hi28);
+        self.slli(rd, rd, 12);
+        if mid2_12 != 0 {
+            self.addi(rd, rd, mid2_12);
+        }
+        self.slli(rd, rd, 12);
+        if mid12 != 0 {
+            self.addi(rd, rd, mid12);
+        }
+        self.slli(rd, rd, 12);
+        if lo12 != 0 {
+            self.addi(rd, rd, lo12);
+        }
+    }
+
+    /// Materialize a fixed 2-instruction patchable 32-bit offset into `rd` (`lui + addi` = 8 bytes).
+    fn emit_patchable_u32(&mut self, rd: u32) -> usize {
+        let idx = self.words.len();
+        self.lui(rd, 0);
+        self.addi(rd, rd, 0);
+        idx
+    }
+
+    fn patch_u32(&mut self, idx: usize, rd: u32, val: u32) {
+        let v = val as i32;
+        let lo = (v << 20) >> 20;
+        let hi = (v.wrapping_sub(lo)) as u32;
+        self.words[idx] = enc_u(OP_LUI, rd, hi);
+        self.words[idx + 1] = enc_i(OP_IMM, rd, 0, rd, lo);
+    }
+
+    /// Compute address of slot `slot` on `s11` into `dst`.
+    fn slot_addr(&mut self, dst: u32, slot: Slot) {
+        let off = (slot as i64) * i64::from(SLOT_BYTES);
+        if let Ok(imm) = i32::try_from(off) {
+            if (-2048..=2047).contains(&imm) {
+                self.addi(dst, S11, imm);
+                return;
+            }
+        }
+        self.li64(dst, off);
+        self.add(dst, S11, dst);
+    }
+
+    fn load_slot_i32(&mut self, rd: u32, slot: Slot) {
+        let off = (slot as i64) * i64::from(SLOT_BYTES);
+        if (-2048..=2047).contains(&off) {
+            self.lw(rd, S11, off as i32);
+        } else {
+            self.slot_addr(T6, slot);
+            self.lw(rd, T6, 0);
+        }
+    }
+
+    fn load_slot_u32(&mut self, rd: u32, slot: Slot) {
+        let off = (slot as i64) * i64::from(SLOT_BYTES);
+        if (-2048..=2047).contains(&off) {
+            self.lwu(rd, S11, off as i32);
+        } else {
+            self.slot_addr(T6, slot);
+            self.lwu(rd, T6, 0);
+        }
+    }
+
+    fn load_slot_u64(&mut self, rd: u32, slot: Slot) {
+        let off = (slot as i64) * i64::from(SLOT_BYTES);
+        if (-2048..=2047).contains(&off) {
+            self.ld(rd, S11, off as i32);
+        } else {
+            self.slot_addr(T6, slot);
+            self.ld(rd, T6, 0);
+        }
+    }
+
+    fn store_slot_u64(&mut self, rs: u32, slot: Slot) {
+        let off = (slot as i64) * i64::from(SLOT_BYTES);
+        if (-2048..=2047).contains(&off) {
+            self.sd(rs, S11, off as i32);
+        } else {
+            self.slot_addr(T6, slot);
+            self.sd(rs, T6, 0);
+        }
+    }
+
+    fn copy_slot_16(&mut self, dst: Slot, src: Slot) {
+        if dst == src {
+            return;
+        }
+        self.slot_addr(T4, src);
+        self.slot_addr(T5, dst);
+        self.ld(T0, T4, 0);
+        self.ld(T1, T4, 8);
+        self.sd(T0, T5, 0);
+        self.sd(T1, T5, 8);
+    }
+
+    /// Emit an indirect jump to `CODE_BASE + offset_in_t6` via a patchable 32-bit offset.
+    fn emit_jump_to_code_off_patch(&mut self) -> usize {
+        let idx = self.emit_patchable_u32(T6);
+        self.add(T6, S6, T6);
+        self.jalr(ZERO, T6, 0);
+        idx
+    }
+
+    /// Jump unconditionally to known code byte offset `target_off`.
+    fn jump_to_code_off(&mut self, target_off: u32) {
+        let cur = self.pc_off();
+        let delta = (target_off as i64) - (cur as i64);
+        if (-1_048_576..=1_048_574).contains(&delta) {
+            self.jal(ZERO, delta as i32);
+        } else {
+            self.li32(T6, target_off as i32);
+            self.add(T6, S6, T6);
+            self.jalr(ZERO, T6, 0);
+        }
+    }
+
+    /// Invoke a `HostAbi` helper at `host_abi_off::*`.
+    fn call_host(&mut self, abi_off: i32) {
+        self.ld(T6, S0, abi_off);
+        self.jalr(RA, T6, 0);
+    }
+
+    /// Jump to the shared trap epilogue with `kind`.
+    fn emit_trap(&mut self, kind: TrapKind, trap_epilogue_off: u32) {
+        self.li32(A0, kind as u32 as i32);
+        self.jump_to_code_off(trap_epilogue_off);
+    }
+}
+
+/// Emit a complete PIC RV64IM machine code image for `module`.
+pub fn emit_rv64im(module: &CompiledModule, cfg: Rv64Config) -> Rv64Image {
+    let mut a = Asm::new();
+
+    // -----------------------------------------------------------------------------------------
+    // 1. Shared Entry Trampoline & Exit / Yield / Trap Epilogues (at byte offset 0)
+    //
+    // extern "C" fn enter(a0: *const HostAbi, a1: *mut InstanceCtx, a2: u64 target_pc_off) -> u64
+    //   Returns status code: 1 = Returned, 2 = Yielded, 3 = Trapped
+    // -----------------------------------------------------------------------------------------
+    let entry_trampoline_off = a.pc_off();
+    // Save callee-saved registers & `ra` on host stack `sp` (12 * 8 = 96 bytes, 16-byte aligned).
+    a.addi(SP, SP, -96);
+    a.sd(RA, SP, 0);
+    a.sd(S0, SP, 8);
+    a.sd(S1, SP, 16);
+    a.sd(S2, SP, 24);
+    a.sd(S3, SP, 32);
+    a.sd(S4, SP, 40);
+    a.sd(S5, SP, 48);
+    a.sd(S6, SP, 56);
+    a.sd(S7, SP, 64);
+    a.sd(S10, SP, 72);
+    a.sd(S11, SP, 80);
+
+    // Load pinned machine state from `a0` (`HostAbi*`) and `a1` (`InstanceCtx*`).
+    a.addi(S0, A0, 0);
+    a.addi(S1, A1, 0);
+    a.ld(S4, S1, ctx_off::MEM_BASE);
+    a.ld(S5, S1, ctx_off::MEM_SIZE);
+    a.ld(S2, S1, ctx_off::FUEL);
+    a.ld(S3, S1, ctx_off::DEPTH);
+    a.ld(S11, S1, ctx_off::SP_WASM);
+    a.ld(S10, S1, ctx_off::FP_STACK);
+    // Compute PIC `CODE_BASE` via `auipc` relative to offset 0!
+    let auipc_off = a.pc_off() as i32;
+    a.auipc(S6, 0);
+    a.addi(S6, S6, -auipc_off);
+    a.sd(S6, S1, ctx_off::CODE_BASE);
+    a.li32(S7, chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH as i32);
+
+    // Jump to `CODE_BASE + target_pc_off` (`a2`).
+    a.add(T6, S6, A2);
+    a.jalr(ZERO, T6, 0);
+
+    // --- Shared Epilogue: return status in `a0` (1=Returned, 2=Yielded, 3=Trapped) ---
+    let exit_epilogue_off = a.pc_off();
+    a.sd(S2, S1, ctx_off::FUEL);
+    a.sd(S3, S1, ctx_off::DEPTH);
+    a.sd(S11, S1, ctx_off::SP_WASM);
+    a.sd(S10, S1, ctx_off::FP_STACK);
+    a.sd(A0, S1, ctx_off::STATUS);
+    a.ld(RA, SP, 0);
+    a.ld(S0, SP, 8);
+    a.ld(S1, SP, 16);
+    a.ld(S2, SP, 24);
+    a.ld(S3, SP, 32);
+    a.ld(S4, SP, 40);
+    a.ld(S5, SP, 48);
+    a.ld(S6, SP, 56);
+    a.ld(S7, SP, 64);
+    a.ld(S10, SP, 72);
+    a.ld(S11, SP, 80);
+    a.addi(SP, SP, 96);
+    a.jalr(ZERO, RA, 0);
+
+    // --- Shared Trap Epilogue: trap kind in `a0` ---
+    let trap_epilogue_off = a.pc_off();
+    a.sd(A0, S1, ctx_off::TRAP_KIND);
+    a.addi(A0, ZERO, 3);
+    a.jump_to_code_off(exit_epilogue_off);
+
+    // --- Shared Root-Return Sentinel: when root `_start` frame returns ---
+    let root_return_off = a.pc_off();
+    a.addi(A0, ZERO, 1);
+    a.jump_to_code_off(exit_epilogue_off);
+
+    // -----------------------------------------------------------------------------------------
+    // 2. Emit every defined function in one linear pass (backpatching inter-function calls)
+    // -----------------------------------------------------------------------------------------
+    let num_imports = module.imports.len() as u32;
+    let mut func_offsets = vec![0u32; module.funcs.len()];
+    let mut br_table_offsets: Vec<u32> = Vec::new();
+    let mut direct_call_patches: Vec<(usize, usize)> = Vec::new(); // (patch_word_idx, defined_func_idx)
+
+    for (def_idx, func) in module.funcs.iter().enumerate() {
+        func_offsets[def_idx] = a.pc_off();
+        emit_function(
+            &mut a,
+            func,
+            num_imports,
+            cfg,
+            trap_epilogue_off,
+            exit_epilogue_off,
+            &mut direct_call_patches,
+            &mut br_table_offsets,
+        );
+    }
+
+    // Backpatch all direct call targets now that all `func_offsets` are known.
+    for (patch_idx, target_def_idx) in direct_call_patches {
+        a.patch_u32(patch_idx, T6, func_offsets[target_def_idx]);
+    }
+
+    let instruction_count = a.words.len();
+    Rv64Image {
+        words: a.words,
+        entry_trampoline_off,
+        root_return_off,
+        func_offsets,
+        br_table_offsets,
+        instruction_count,
+    }
+}
+
+/// Evaluate `HostAbi::float_un(op_id, src_bits) -> u64`.
+pub fn eval_host_float_un(op_id: u32, src: u64) -> u64 {
+    use crate::softfloat;
+    match op_id {
+        0 => u64::from(softfloat::f32_abs(src as u32)),
+        1 => u64::from(softfloat::f32_neg(src as u32)),
+        2 => u64::from(softfloat::f32_ceil(src as u32)),
+        3 => u64::from(softfloat::f32_floor(src as u32)),
+        4 => u64::from(softfloat::f32_trunc(src as u32)),
+        5 => u64::from(softfloat::f32_nearest(src as u32)),
+        6 => u64::from(softfloat::f32_sqrt(src as u32)),
+        7 => softfloat::f64_abs(src),
+        8 => softfloat::f64_neg(src),
+        9 => softfloat::f64_ceil(src),
+        10 => softfloat::f64_floor(src),
+        11 => softfloat::f64_trunc(src),
+        12 => softfloat::f64_nearest(src),
+        13 => softfloat::f64_sqrt(src),
+        _ => unreachable!("float_un_id {op_id}"),
+    }
+}
+
+/// Evaluate `HostAbi::float_bin(op_id, lhs_bits, rhs_bits) -> u64`.
+pub fn eval_host_float_bin(op_id: u32, lhs: u64, rhs: u64) -> u64 {
+    use crate::softfloat;
+    match op_id {
+        0 => u64::from(f32::from_bits(lhs as u32) == f32::from_bits(rhs as u32)),
+        1 => u64::from(f32::from_bits(lhs as u32) != f32::from_bits(rhs as u32)),
+        2 => u64::from(f32::from_bits(lhs as u32) < f32::from_bits(rhs as u32)),
+        3 => u64::from(f32::from_bits(lhs as u32) > f32::from_bits(rhs as u32)),
+        4 => u64::from(f32::from_bits(lhs as u32) <= f32::from_bits(rhs as u32)),
+        5 => u64::from(f32::from_bits(lhs as u32) >= f32::from_bits(rhs as u32)),
+        6 => u64::from(softfloat::f32_add(lhs as u32, rhs as u32)),
+        7 => u64::from(softfloat::f32_sub(lhs as u32, rhs as u32)),
+        8 => u64::from(softfloat::f32_mul(lhs as u32, rhs as u32)),
+        9 => u64::from(softfloat::f32_div(lhs as u32, rhs as u32)),
+        10 => u64::from(softfloat::f32_min(lhs as u32, rhs as u32)),
+        11 => u64::from(softfloat::f32_max(lhs as u32, rhs as u32)),
+        12 => u64::from(softfloat::f32_copysign(lhs as u32, rhs as u32)),
+        13 => u64::from(f64::from_bits(lhs) == f64::from_bits(rhs)),
+        14 => u64::from(f64::from_bits(lhs) != f64::from_bits(rhs)),
+        15 => u64::from(f64::from_bits(lhs) < f64::from_bits(rhs)),
+        16 => u64::from(f64::from_bits(lhs) > f64::from_bits(rhs)),
+        17 => u64::from(f64::from_bits(lhs) <= f64::from_bits(rhs)),
+        18 => u64::from(f64::from_bits(lhs) >= f64::from_bits(rhs)),
+        19 => softfloat::f64_add(lhs, rhs),
+        20 => softfloat::f64_sub(lhs, rhs),
+        21 => softfloat::f64_mul(lhs, rhs),
+        22 => softfloat::f64_div(lhs, rhs),
+        23 => softfloat::f64_min(lhs, rhs),
+        24 => softfloat::f64_max(lhs, rhs),
+        25 => softfloat::f64_copysign(lhs, rhs),
+        _ => unreachable!("float_bin_id {op_id}"),
+    }
+}
+
+/// Evaluate `HostAbi::conv(op_id, src_bits) -> Result<u64, TrapKind>`.
+pub fn eval_host_conv(op_id: u32, src: u64) -> Result<u64, TrapKind> {
+    use crate::softfloat;
+    Ok(match op_id {
+        0 => softfloat::i32_trunc_f32_s(src as u32)? as i64 as u64,
+        1 => u64::from(softfloat::i32_trunc_f32_u(src as u32)?),
+        2 => softfloat::i32_trunc_f64_s(src)? as i64 as u64,
+        3 => u64::from(softfloat::i32_trunc_f64_u(src)?),
+        4 => softfloat::i64_trunc_f32_s(src as u32)? as u64,
+        5 => softfloat::i64_trunc_f32_u(src as u32)?,
+        6 => softfloat::i64_trunc_f64_s(src)? as u64,
+        7 => softfloat::i64_trunc_f64_u(src)?,
+        8 => u64::from(((src as i32) as f32).to_bits()),
+        9 => u64::from(((src as u32) as f32).to_bits()),
+        10 => u64::from(((src as i64) as f32).to_bits()),
+        11 => u64::from((src as f32).to_bits()),
+        12 => u64::from(softfloat::f32_demote_f64(src)),
+        13 => ((src as i32) as f64).to_bits(),
+        14 => ((src as u32) as f64).to_bits(),
+        15 => ((src as i64) as f64).to_bits(),
+        16 => (src as f64).to_bits(),
+        17 => softfloat::f64_promote_f32(src as u32),
+        18 => softfloat::i32_trunc_sat_f32_s(src as u32) as i64 as u64,
+        19 => u64::from(softfloat::i32_trunc_sat_f32_u(src as u32)),
+        20 => softfloat::i32_trunc_sat_f64_s(src) as i64 as u64,
+        21 => u64::from(softfloat::i32_trunc_sat_f64_u(src)),
+        22 => softfloat::i64_trunc_sat_f32_s(src as u32) as u64,
+        23 => softfloat::i64_trunc_sat_f32_u(src as u32),
+        24 => softfloat::i64_trunc_sat_f64_s(src) as u64,
+        25 => softfloat::i64_trunc_sat_f64_u(src),
+        _ => unreachable!("conv_id {op_id}"),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_function(
+    a: &mut Asm,
+    func: &CompiledFunc,
+    num_imports: u32,
+    cfg: Rv64Config,
+    trap_epilogue_off: u32,
+    exit_epilogue_off: u32,
+    direct_call_patches: &mut Vec<(usize, usize)>,
+    br_table_offsets: &mut Vec<u32>,
+) {
+    let n_ops = func.ops.len();
+    let mut op_offsets = vec![0u32; n_ops + 1];
+    let mut intra_patches: Vec<(usize, usize)> = Vec::new(); // (patch_word_idx, target_ir_op_idx)
+    let mut br_table_patches: Vec<(usize, usize)> = Vec::new(); // (table_data_word_idx, target_ir_op_idx)
+
+    let caller_frame_bytes = (func.frame_slots as i64) * i64::from(SLOT_BYTES);
+
+    // Initialize declared locals (`param_count..num_locals`) to their Wasm default values
+    // (`0` for numbers/v128, `-1` for `funcref`/`externref`).
+    let mut ref_neg1_loaded = false;
+    for (i, &vt) in func.local_types.iter().enumerate() {
+        let slot = func.param_count + i as u32;
+        match vt {
+            ValType::FuncRef | ValType::ExternRef => {
+                if !ref_neg1_loaded {
+                    a.addi(T0, ZERO, -1);
+                    ref_neg1_loaded = true;
+                }
+                a.store_slot_u64(T0, slot);
+            }
+            ValType::V128 => {
+                a.slot_addr(T5, slot);
+                a.sd(ZERO, T5, 0);
+                a.sd(ZERO, T5, 8);
+            }
+            _ => a.store_slot_u64(ZERO, slot),
+        }
+    }
+
+    for (ir_pc, op) in func.ops.iter().enumerate() {
+        op_offsets[ir_pc] = a.pc_off();
+        match *op {
+            Op::EnterDepth(w) => {
+                if (-2048..=2047).contains(&w) {
+                    a.addi(S3, S3, w as i32);
+                } else {
+                    a.li64(T0, w);
+                    a.add(S3, S3, T0);
+                }
+                // If `S3 > S7` (depth > 1024), trap StackExhausted.
+                let skip = a.words.len();
+                a.bge(S7, S3, 0); // if 1024 >= depth -> ok
+                a.emit_trap(TrapKind::StackExhausted, trap_epilogue_off);
+                let after = a.pc_off();
+                a.words[skip] = enc_b(OP_BRANCH, 5, S7, S3, (after - (skip as u32 * 4)) as i32);
+            }
+            Op::ExitDepth(w) => {
+                if (-2048..=2047).contains(&(-w)) {
+                    a.addi(S3, S3, (-w) as i32);
+                } else {
+                    a.li64(T0, w);
+                    a.sub(S3, S3, T0);
+                }
+            }
+            Op::ChargeFuel(cost) => {
+                if cost > 0 {
+                    if (-2048..=2047).contains(&(-cost)) {
+                        a.addi(S2, S2, (-cost) as i32);
+                    } else {
+                        a.li64(T0, cost);
+                        a.sub(S2, S2, T0);
+                    }
+                    let skip = a.words.len();
+                    a.bge(S2, ZERO, 0);
+                    a.emit_trap(TrapKind::FuelExhausted, trap_epilogue_off);
+                    let after = a.pc_off();
+                    a.words[skip] = enc_b(OP_BRANCH, 5, S2, ZERO, (after - (skip as u32 * 4)) as i32);
+                }
+            }
+            Op::ChargeFuelBulk(len_slot) => {
+                a.load_slot_u32(T0, len_slot);
+                a.srli(T0, T0, 6);
+                a.sub(S2, S2, T0);
+                let skip = a.words.len();
+                a.bge(S2, ZERO, 0);
+                a.emit_trap(TrapKind::FuelExhausted, trap_epilogue_off);
+                let after = a.pc_off();
+                a.words[skip] = enc_b(OP_BRANCH, 5, S2, ZERO, (after - (skip as u32 * 4)) as i32);
+            }
+            Op::ConstI32(dst, v) => {
+                a.li32(T0, v);
+                a.store_slot_u64(T0, dst);
+            }
+            Op::ConstI64(dst, v) => {
+                a.li64(T0, v);
+                a.store_slot_u64(T0, dst);
+            }
+            Op::ConstF32(dst, b) => {
+                a.li64(T0, i64::from(b));
+                a.store_slot_u64(T0, dst);
+            }
+            Op::ConstF64(dst, b) => {
+                a.li64(T0, b as i64);
+                a.store_slot_u64(T0, dst);
+            }
+            Op::ConstV128(dst, bytes) => {
+                let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as i64;
+                let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as i64;
+                a.slot_addr(T5, dst);
+                a.li64(T0, lo);
+                a.sd(T0, T5, 0);
+                a.li64(T0, hi);
+                a.sd(T0, T5, 8);
+            }
+            Op::ConstRef(dst, _, r) => {
+                // Encode `Option<u32>` as `u64`: `None => u64::MAX`, `Some(i) => i as u64`.
+                let enc: i64 = match r {
+                    None => -1,
+                    Some(idx) => i64::from(idx),
+                };
+                a.li64(T0, enc);
+                a.store_slot_u64(T0, dst);
+            }
+            Op::Copy(dst, src) => a.copy_slot_16(dst, src),
+            Op::Select { dst, a: sa, b: sb, cond } => {
+                a.load_slot_i32(T2, cond);
+                a.slot_addr(T4, sa);
+                let skip = a.words.len();
+                a.bne(T2, ZERO, 0);
+                a.slot_addr(T4, sb);
+                let after = a.pc_off();
+                a.words[skip] = enc_b(OP_BRANCH, 1, T2, ZERO, (after - (skip as u32 * 4)) as i32);
+                a.slot_addr(T5, dst);
+                a.ld(T0, T4, 0);
+                a.ld(T1, T4, 8);
+                a.sd(T0, T5, 0);
+                a.sd(T1, T5, 8);
+            }
+            Op::RefIsNull { dst, src } => {
+                a.load_slot_u64(T0, src);
+                a.addi(T0, T0, 1); // -1 + 1 == 0 iff null!
+                a.sltiu(T0, T0, 1);
+                a.store_slot_u64(T0, dst);
+            }
+            Op::GlobalGet { dst, idx } => {
+                a.addi(A0, S1, 0);
+                a.li32(A1, idx as i32);
+                a.slot_addr(A2, dst);
+                a.call_host(host_abi_off::GLOBAL_GET);
+            }
+            Op::GlobalSet { idx, src } => {
+                a.addi(A0, S1, 0);
+                a.li32(A1, idx as i32);
+                a.slot_addr(A2, src);
+                a.call_host(host_abi_off::GLOBAL_SET);
+            }
+            Op::TableGet { dst, table, idx } => {
+                a.addi(A0, S1, 0);
+                a.li32(A1, table as i32);
+                a.load_slot_u32(A2, idx);
+                a.slot_addr(A3, dst);
+                a.call_host(host_abi_off::TABLE_GET);
+                emit_trap_if_nonzero(a, A0, TrapKind::UndefinedElement, trap_epilogue_off);
+            }
+            Op::TableSet { table, idx, val } => {
+                a.addi(A0, S1, 0);
+                a.li32(A1, table as i32);
+                a.load_slot_u32(A2, idx);
+                a.slot_addr(A3, val);
+                a.call_host(host_abi_off::TABLE_SET);
+                emit_trap_if_nonzero(a, A0, TrapKind::UndefinedElement, trap_epilogue_off);
+            }
+            Op::Br(target) => {
+                let p = a.emit_jump_to_code_off_patch();
+                intra_patches.push((p, target as usize));
+            }
+            Op::BrIf { cond, target } => {
+                a.load_slot_i32(T0, cond);
+                let skip = a.words.len();
+                a.beq(T0, ZERO, 0);
+                let p = a.emit_jump_to_code_off_patch();
+                intra_patches.push((p, target as usize));
+                let after = a.pc_off();
+                a.words[skip] = enc_b(OP_BRANCH, 0, T0, ZERO, (after - (skip as u32 * 4)) as i32);
+            }
+            Op::BrIfNot { cond, target } => {
+                a.load_slot_i32(T0, cond);
+                let skip = a.words.len();
+                a.bne(T0, ZERO, 0);
+                let p = a.emit_jump_to_code_off_patch();
+                intra_patches.push((p, target as usize));
+                let after = a.pc_off();
+                a.words[skip] = enc_b(OP_BRANCH, 1, T0, ZERO, (after - (skip as u32 * 4)) as i32);
+            }
+            Op::BrTable { idx, start, len, default } => {
+                a.load_slot_u32(T0, idx);
+                a.li32(T1, len as i32);
+                let in_range = a.words.len();
+                a.bltu(T0, T1, 0);
+                // Default target
+                let p_def = a.emit_jump_to_code_off_patch();
+                intra_patches.push((p_def, default as usize));
+                // In-range jump via out-of-band PF_R `br_table_offsets` (keeps `.text` 100% pure instructions!).
+                let table_dispatch_off = a.pc_off();
+                a.words[in_range] = enc_b(OP_BRANCH, 6, T0, T1, (table_dispatch_off - (in_range as u32 * 4)) as i32);
+                let table_byte_off = (br_table_offsets.len() * 4) as i32;
+                a.ld(T2, S1, ctx_off::BR_TABLES_BASE);
+                a.li32(T3, table_byte_off);
+                a.add(T2, T2, T3);
+                a.slli(T0, T0, 2);
+                a.add(T2, T2, T0);
+                a.lwu(T6, T2, 0);
+                a.add(T6, S6, T6);
+                a.jalr(ZERO, T6, 0);
+                for i in 0..len {
+                    let entry_idx = br_table_offsets.len();
+                    br_table_offsets.push(0);
+                    br_table_patches.push((entry_idx, func.br_tables[(start + i) as usize] as usize));
+                }
+            }
+            Op::Return { src_base, count } => {
+                // Pop explicit call frame from `s10`:
+                // [0]: ret_pc_off, [8]: saved_s11, [16]: ret_dst_ptr, [24]: ret_count
+                a.addi(S10, S10, -CALL_FRAME_BYTES);
+                a.ld(T6, S10, 0);  // return_pc_offset
+                a.ld(T4, S10, 8);  // saved_s11
+                a.ld(T5, S10, 16); // ret_dst_ptr
+                if count > 0 {
+                    // Copy `count` return slots (16 B each) to caller's `ret_dst_ptr`.
+                    let skip_copy = a.words.len();
+                    a.beq(T5, ZERO, 0); // root frame has ret_dst_ptr == 0
+                    a.slot_addr(T3, src_base);
+                    for i in 0..count {
+                        let off = (i as i32) * SLOT_BYTES;
+                        a.ld(T0, T3, off);
+                        a.ld(T1, T3, off + 8);
+                        a.sd(T0, T5, off);
+                        a.sd(T1, T5, off + 8);
+                    }
+                    let after = a.pc_off();
+                    a.words[skip_copy] = enc_b(OP_BRANCH, 0, T5, ZERO, (after - (skip_copy as u32 * 4)) as i32);
+                }
+                a.addi(S11, T4, 0);
+                a.add(T6, S6, T6);
+                a.jalr(ZERO, T6, 0);
+            }
+            Op::Trap(kind) => a.emit_trap(kind, trap_epilogue_off),
+            Op::CallDirect { func: target_fn, arg_base, argc, ret_base, retc } => {
+                if target_fn < num_imports {
+                    emit_import_call(a, target_fn, arg_base, argc, ret_base, retc, exit_epilogue_off);
+                } else {
+                    emit_defined_call(
+                        a,
+                        (target_fn - num_imports) as usize,
+                        caller_frame_bytes,
+                        arg_base,
+                        argc,
+                        ret_base,
+                        retc,
+                        direct_call_patches,
+                    );
+                }
+            }
+            Op::CallIndirect { type_idx, table, idx, arg_base, argc, ret_base, retc } => {
+                // Ask HostAbi to validate table bounds, non-null, and signature match.
+                // Returns: u64::MAX => trap; bit 63 == 1 => import index (low 32 bits); bit 63 == 0 => defined func code offset.
+                a.addi(A0, S1, 0);
+                a.li32(A1, table as i32);
+                a.load_slot_u32(A2, idx);
+                a.li32(A3, type_idx as i32);
+                a.call_host(host_abi_off::CALL_INDIRECT);
+                // If A0 == -1 -> trap
+                a.addi(T0, A0, 1);
+                let ok_idx = a.words.len();
+                a.bne(T0, ZERO, 0);
+                a.emit_trap(TrapKind::IndirectCallTypeMismatch, trap_epilogue_off);
+                let after_trap = a.pc_off();
+                a.words[ok_idx] = enc_b(OP_BRANCH, 1, T0, ZERO, (after_trap - (ok_idx as u32 * 4)) as i32);
+
+                // Branch on bit 63: negative => import, non-negative => defined code offset.
+                let is_defined = a.words.len();
+                a.bge(A0, ZERO, 0);
+                // Import path (low 32 bits of A0 = import_idx)
+                a.slli(A1, A0, 32);
+                a.srli(A1, A1, 32);
+                emit_import_call_dynamic(a, arg_base, argc, ret_base, retc, exit_epilogue_off);
+                let done_import = a.emit_jump_to_code_off_patch();
+
+                // Defined path (A0 = target code byte offset)
+                let def_pc = a.pc_off();
+                a.words[is_defined] = enc_b(OP_BRANCH, 5, A0, ZERO, (def_pc - (is_defined as u32 * 4)) as i32);
+                a.addi(T6, A0, 0); // target code offset in T6
+                emit_defined_call_target_in_t6(a, caller_frame_bytes, arg_base, argc, ret_base, retc);
+
+                let after_call = a.pc_off();
+                a.patch_u32(done_import, T6, after_call);
+            }
+            Op::Load { kind, dst, addr, offset } => {
+                emit_load(a, kind, dst, addr, offset, cfg, trap_epilogue_off);
+            }
+            Op::Store { kind, addr, val, offset } => {
+                emit_store(a, kind, addr, val, offset, cfg, trap_epilogue_off);
+            }
+            Op::MemorySize(dst) => {
+                a.srli(T0, S5, 16);
+                a.store_slot_u64(T0, dst);
+            }
+            Op::MemoryGrow { dst, delta } => {
+                a.addi(A0, S1, 0);
+                a.load_slot_u32(A1, delta);
+                a.call_host(host_abi_off::MEMORY_GROW);
+                // Reload cached `MEM_BASE` (`s4`) and `MEM_SIZE` (`s5`).
+                a.ld(S4, S1, ctx_off::MEM_BASE);
+                a.ld(S5, S1, ctx_off::MEM_SIZE);
+                a.store_slot_u64(A0, dst);
+            }
+            Op::MemoryCopy { dst, src, len } => {
+                a.addi(A0, S1, 0);
+                a.load_slot_u32(A1, dst);
+                a.load_slot_u32(A2, src);
+                a.load_slot_u32(A3, len);
+                a.call_host(host_abi_off::MEMORY_COPY);
+                emit_trap_if_nonzero(a, A0, TrapKind::MemoryOutOfBounds, trap_epilogue_off);
+            }
+            Op::MemoryFill { dst, val, len } => {
+                a.addi(A0, S1, 0);
+                a.load_slot_u32(A1, dst);
+                a.load_slot_u32(A2, val);
+                a.load_slot_u32(A3, len);
+                a.call_host(host_abi_off::MEMORY_FILL);
+                emit_trap_if_nonzero(a, A0, TrapKind::MemoryOutOfBounds, trap_epilogue_off);
+            }
+            Op::MemoryInit { seg, dst, src, len } => {
+                a.addi(A0, S1, 0);
+                a.li32(A1, seg as i32);
+                a.load_slot_u32(A2, dst);
+                a.load_slot_u32(A3, src);
+                a.load_slot_u32(A4, len);
+                a.call_host(host_abi_off::MEMORY_INIT);
+                emit_trap_if_nonzero(a, A0, TrapKind::MemoryOutOfBounds, trap_epilogue_off);
+            }
+            Op::DataDrop(seg) => {
+                a.addi(A0, S1, 0);
+                a.li32(A1, seg as i32);
+                a.call_host(host_abi_off::DATA_DROP);
+            }
+            Op::I32Un { op: uop, dst, src } => emit_i32_un(a, uop, dst, src),
+            Op::I32Bin { op: bop, dst, lhs, rhs } => emit_i32_bin(a, bop, dst, lhs, rhs, trap_epilogue_off),
+            Op::I64Un { op: uop, dst, src } => emit_i64_un(a, uop, dst, src),
+            Op::I64Bin { op: bop, dst, lhs, rhs } => emit_i64_bin(a, bop, dst, lhs, rhs, trap_epilogue_off),
+            Op::FloatUn { op: fop, dst, src } => {
+                a.li32(A0, float_un_id(fop) as i32);
+                a.load_slot_u64(A1, src);
+                a.call_host(host_abi_off::FLOAT_UN);
+                a.store_slot_u64(A0, dst);
+            }
+            Op::FloatBin { op: fop, dst, lhs, rhs } => {
+                a.li32(A0, float_bin_id(fop) as i32);
+                a.load_slot_u64(A1, lhs);
+                a.load_slot_u64(A2, rhs);
+                a.call_host(host_abi_off::FLOAT_BIN);
+                a.store_slot_u64(A0, dst);
+            }
+            Op::Conv { op: cop, dst, src } => emit_conv(a, cop, dst, src, trap_epilogue_off),
+
+            // --- SIMD ops delegated cleanly through `HostAbi::simd_op` ---
+            Op::SimdLoad { sub, dst, addr, offset } => {
+                emit_simd_call(a, 1, u32::from(sub), dst, Some(addr), None, offset, trap_epilogue_off);
+            }
+            Op::SimdLoadLane { sub, lane, dst, addr, vec, offset } => {
+                emit_simd_call(a, 2, u32::from(sub) | (u32::from(lane) << 8), dst, Some(addr), Some(vec), offset, trap_epilogue_off);
+            }
+            Op::SimdStore { addr, val, offset } => {
+                emit_simd_call(a, 3, 0x0b, addr, Some(val), None, offset, trap_epilogue_off);
+            }
+            Op::SimdStoreLane { sub, lane, addr, vec, offset } => {
+                emit_simd_call(a, 4, u32::from(sub) | (u32::from(lane) << 8), addr, Some(vec), None, offset, trap_epilogue_off);
+            }
+            Op::SimdShuffle { dst, a: sa, b: sb, lanes } => {
+                // Pack 16 lane bytes (each 0..31 -> 5 bits) or 2 u64s? Even cleaner: pack 2 u64s in a6/a7!
+                let lo = u64::from_le_bytes(lanes[0..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(lanes[8..16].try_into().unwrap());
+                a.addi(A0, S1, 0);
+                a.li32(A1, 5);
+                a.li32(A2, 0x0d);
+                a.slot_addr(A3, dst);
+                a.slot_addr(A4, sa);
+                a.slot_addr(A5, sb);
+                a.li64(A6, lo as i64);
+                a.li64(A7, hi as i64);
+                a.call_host(host_abi_off::SIMD_OP);
+            }
+            Op::SimdSplat { sub, dst, scalar } => {
+                emit_simd_call(a, 6, u32::from(sub), dst, Some(scalar), None, 0, trap_epilogue_off);
+            }
+            Op::SimdExtractLane { sub, lane, dst, vec } => {
+                emit_simd_call(a, 7, u32::from(sub) | (u32::from(lane) << 8), dst, Some(vec), None, 0, trap_epilogue_off);
+            }
+            Op::SimdReplaceLane { sub, lane, dst, vec, scalar } => {
+                emit_simd_call(a, 8, u32::from(sub) | (u32::from(lane) << 8), dst, Some(vec), Some(scalar), 0, trap_epilogue_off);
+            }
+            Op::SimdToI32 { sub, dst, vec } => {
+                emit_simd_call(a, 9, u32::from(sub), dst, Some(vec), None, 0, trap_epilogue_off);
+            }
+            Op::SimdShift { sub, dst, vec, shift } => {
+                emit_simd_call(a, 10, u32::from(sub), dst, Some(vec), Some(shift), 0, trap_epilogue_off);
+            }
+            Op::SimdUnary { sub, dst, src } => {
+                emit_simd_call(a, 11, u32::from(sub), dst, Some(src), None, 0, trap_epilogue_off);
+            }
+            Op::SimdBinary { sub, dst, lhs, rhs } => {
+                emit_simd_call(a, 12, u32::from(sub), dst, Some(lhs), Some(rhs), 0, trap_epilogue_off);
+            }
+            Op::SimdBitselect { dst, a: sa, b: sb, mask } => {
+                a.addi(A0, S1, 0);
+                a.li32(A1, 13);
+                a.li32(A2, 0x52);
+                a.slot_addr(A3, dst);
+                a.slot_addr(A4, sa);
+                a.slot_addr(A5, sb);
+                a.slot_addr(A6, mask);
+                a.call_host(host_abi_off::SIMD_OP);
+            }
+        }
+    }
+    op_offsets[n_ops] = a.pc_off();
+
+    for (patch_idx, target_ir) in intra_patches {
+        a.patch_u32(patch_idx, T6, op_offsets[target_ir]);
+    }
+    for (entry_idx, target_ir) in br_table_patches {
+        br_table_offsets[entry_idx] = op_offsets[target_ir];
+    }
+}
+
+fn emit_trap_if_nonzero(a: &mut Asm, reg: u32, kind: TrapKind, trap_epilogue_off: u32) {
+    let skip = a.words.len();
+    a.beq(reg, ZERO, 0);
+    a.emit_trap(kind, trap_epilogue_off);
+    let after = a.pc_off();
+    a.words[skip] = enc_b(OP_BRANCH, 0, reg, ZERO, (after - (skip as u32 * 4)) as i32);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_simd_call(
+    a: &mut Asm,
+    kind: i32,
+    sub_and_lane: u32,
+    dst: Slot,
+    a_slot: Option<Slot>,
+    b_slot: Option<Slot>,
+    offset: u64,
+    trap_epilogue_off: u32,
+) {
+    a.addi(A0, S1, 0);
+    a.li32(A1, kind);
+    a.li32(A2, sub_and_lane as i32);
+    a.slot_addr(A3, dst);
+    if let Some(s) = a_slot { a.slot_addr(A4, s); } else { a.addi(A4, ZERO, 0); }
+    if let Some(s) = b_slot { a.slot_addr(A5, s); } else { a.addi(A5, ZERO, 0); }
+    a.li64(A6, offset as i64);
+    a.call_host(host_abi_off::SIMD_OP);
+    if kind <= 4 {
+        emit_trap_if_nonzero(a, A0, TrapKind::MemoryOutOfBounds, trap_epilogue_off);
+    }
+}
+
+fn emit_import_call(
+    a: &mut Asm,
+    import_idx: u32,
+    arg_base: Slot,
+    argc: u32,
+    ret_base: Slot,
+    retc: u32,
+    exit_epilogue_off: u32,
+) {
+    a.li32(A1, import_idx as i32);
+    emit_import_call_dynamic(a, arg_base, argc, ret_base, retc, exit_epilogue_off);
+}
+
+/// Expects `import_idx` already in `A1`.
+fn emit_import_call_dynamic(
+    a: &mut Asm,
+    arg_base: Slot,
+    argc: u32,
+    ret_base: Slot,
+    retc: u32,
+    exit_epilogue_off: u32,
+) {
+    // Flush `FUEL` and `DEPTH` to `InstanceCtx` before host call (host reads/modifies fuel!).
+    a.sd(S2, S1, ctx_off::FUEL);
+    a.sd(S3, S1, ctx_off::DEPTH);
+    a.addi(A0, S1, 0);
+    a.slot_addr(A2, arg_base);
+    a.li32(A3, argc as i32);
+    a.slot_addr(A4, ret_base);
+    a.li32(A5, retc as i32);
+    let resume_patch = a.emit_patchable_u32(A6);
+    a.call_host(host_abi_off::CALL_IMPORT);
+    // Reload `FUEL`, `MEM_BASE`, `MEM_SIZE`.
+    a.ld(S2, S1, ctx_off::FUEL);
+    a.ld(S4, S1, ctx_off::MEM_BASE);
+    a.ld(S5, S1, ctx_off::MEM_SIZE);
+    // If host returned non-zero (yielded/exited/stopped), exit cleanly to Rust!
+    let cont = a.words.len();
+    a.beq(A0, ZERO, 0);
+    a.jump_to_code_off(exit_epilogue_off);
+    let resume_pc = a.pc_off();
+    a.words[cont] = enc_b(OP_BRANCH, 0, A0, ZERO, (resume_pc - (cont as u32 * 4)) as i32);
+    a.patch_u32(resume_patch, A6, resume_pc);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_defined_call(
+    a: &mut Asm,
+    target_def_idx: usize,
+    caller_frame_bytes: i64,
+    arg_base: Slot,
+    argc: u32,
+    ret_base: Slot,
+    retc: u32,
+    direct_call_patches: &mut Vec<(usize, usize)>,
+) {
+    let p = a.emit_patchable_u32(T6);
+    direct_call_patches.push((p, target_def_idx));
+    emit_defined_call_target_in_t6(a, caller_frame_bytes, arg_base, argc, ret_base, retc);
+}
+
+fn emit_defined_call_target_in_t6(
+    a: &mut Asm,
+    caller_frame_bytes: i64,
+    arg_base: Slot,
+    argc: u32,
+    ret_base: Slot,
+    retc: u32,
+) {
+    // 1. Compute `callee_base = s11 + caller_frame_bytes` into `T3`.
+    if (-2048..=2047).contains(&caller_frame_bytes) {
+        a.addi(T3, S11, caller_frame_bytes as i32);
+    } else {
+        a.li64(T3, caller_frame_bytes);
+        a.add(T3, S11, T3);
+    }
+    // 2. Copy `argc` argument slots (16 B each) to `callee_base`.
+    if argc > 0 {
+        a.slot_addr(T4, arg_base);
+        for i in 0..argc {
+            let off = (i as i32) * SLOT_BYTES;
+            a.ld(T0, T4, off);
+            a.ld(T1, T4, off + 8);
+            a.sd(T0, T3, off);
+            a.sd(T1, T3, off + 8);
+        }
+    }
+    // 3. Push explicit call-frame record onto `s10`:
+    //    [0]: return_pc_off, [8]: saved_s11, [16]: ret_dst_ptr, [24]: retc
+    let ret_patch = a.emit_patchable_u32(T0);
+    a.sd(T0, S10, 0);
+    a.sd(S11, S10, 8);
+    if retc > 0 {
+        a.slot_addr(T1, ret_base);
+    } else {
+        a.addi(T1, ZERO, 0);
+    }
+    a.sd(T1, S10, 16);
+    a.li32(T2, retc as i32);
+    a.sd(T2, S10, 24);
+    a.addi(S10, S10, CALL_FRAME_BYTES);
+    // 4. Switch `s11 = callee_base` and jump to `CODE_BASE + T6`!
+    a.addi(S11, T3, 0);
+    a.add(T6, S6, T6);
+    a.jalr(ZERO, T6, 0);
+    // 5. Return point:
+    let ret_pc = a.pc_off();
+    a.patch_u32(ret_patch, T0, ret_pc);
+}
+
+fn emit_bounds_check(a: &mut Asm, addr_slot: Slot, offset: u64, width: u64, trap_epilogue_off: u32) {
+    // T0 = u64(addr_u32) + offset (cannot overflow u64 since addr <= u32::MAX and offset <= u32::MAX in wasm32)
+    a.load_slot_u32(T0, addr_slot);
+    if offset != 0 {
+        if let Ok(imm) = i32::try_from(offset) {
+            if (-2048..=2047).contains(&imm) {
+                a.addi(T0, T0, imm);
+            } else {
+                a.li64(T1, offset as i64);
+                a.add(T0, T0, T1);
+            }
+        } else {
+            a.li64(T1, offset as i64);
+            a.add(T0, T0, T1);
+        }
+    }
+    a.addi(T1, T0, width as i32);
+    // Check `end <= mem_size` (and `end >= start` to guard u64 wrap if offset was huge).
+    let oob_check = a.words.len();
+    a.bgeu(S5, T1, 0); // if mem_size >= end -> ok
+    a.emit_trap(TrapKind::MemoryOutOfBounds, trap_epilogue_off);
+    let ok = a.pc_off();
+    a.words[oob_check] = enc_b(OP_BRANCH, 7, S5, T1, (ok - (oob_check as u32 * 4)) as i32);
+    // Compute effective host pointer `T0 = MEM_BASE + effective_addr`.
+    a.add(T0, S4, T0);
+}
+
+fn emit_load(a: &mut Asm, kind: LoadKind, dst: Slot, addr: Slot, offset: u64, cfg: Rv64Config, trap_epilogue_off: u32) {
+    let width: u64 = match kind {
+        LoadKind::I32Load8S | LoadKind::I32Load8U | LoadKind::I64Load8S | LoadKind::I64Load8U => 1,
+        LoadKind::I32Load16S | LoadKind::I32Load16U | LoadKind::I64Load16S | LoadKind::I64Load16U => 2,
+        LoadKind::I32 | LoadKind::F32 | LoadKind::I64Load32S | LoadKind::I64Load32U => 4,
+        LoadKind::I64 | LoadKind::F64 => 8,
+    };
+    emit_bounds_check(a, addr, offset, width, trap_epilogue_off);
+    if cfg.unaligned_memory || width == 1 {
+        match kind {
+            LoadKind::I32 | LoadKind::I64Load32S => a.lw(T1, T0, 0),
+            LoadKind::F32 | LoadKind::I64Load32U => a.lwu(T1, T0, 0),
+            LoadKind::I64 | LoadKind::F64 => a.ld(T1, T0, 0),
+            LoadKind::I32Load8S | LoadKind::I64Load8S => a.lb(T1, T0, 0),
+            LoadKind::I32Load8U | LoadKind::I64Load8U => a.lbu(T1, T0, 0),
+            LoadKind::I32Load16S | LoadKind::I64Load16S => a.lh(T1, T0, 0),
+            LoadKind::I32Load16U | LoadKind::I64Load16U => a.lhu(T1, T0, 0),
+        }
+    } else {
+        // Strict-alignment byte-wise little-endian assembly.
+        a.lbu(T1, T0, 0);
+        for b in 1..width as i32 {
+            a.lbu(T2, T0, b);
+            a.slli(T2, T2, (b * 8) as u32);
+            a.or(T1, T1, T2);
+        }
+        match kind {
+            LoadKind::I32Load16S | LoadKind::I64Load16S => {
+                a.slli(T1, T1, 48);
+                a.srai(T1, T1, 48);
+            }
+            LoadKind::I32 | LoadKind::I64Load32S => {
+                a.addiw(T1, T1, 0);
+            }
+            _ => {}
+        }
+    }
+    a.store_slot_u64(T1, dst);
+}
+
+fn emit_store(a: &mut Asm, kind: StoreKind, addr: Slot, val: Slot, offset: u64, cfg: Rv64Config, trap_epilogue_off: u32) {
+    let width: u64 = match kind {
+        StoreKind::I32Store8 | StoreKind::I64Store8 => 1,
+        StoreKind::I32Store16 | StoreKind::I64Store16 => 2,
+        StoreKind::I32 | StoreKind::F32 | StoreKind::I64Store32 => 4,
+        StoreKind::I64 | StoreKind::F64 => 8,
+    };
+    emit_bounds_check(a, addr, offset, width, trap_epilogue_off);
+    a.load_slot_u64(T1, val);
+    if cfg.unaligned_memory || width == 1 {
+        match kind {
+            StoreKind::I32Store8 | StoreKind::I64Store8 => a.sb(T1, T0, 0),
+            StoreKind::I32Store16 | StoreKind::I64Store16 => a.sh(T1, T0, 0),
+            StoreKind::I32 | StoreKind::F32 | StoreKind::I64Store32 => a.sw(T1, T0, 0),
+            StoreKind::I64 | StoreKind::F64 => a.sd(T1, T0, 0),
+        }
+    } else {
+        for b in 0..width as i32 {
+            if b > 0 {
+                a.srli(T2, T1, (b * 8) as u32);
+                a.sb(T2, T0, b);
+            } else {
+                a.sb(T1, T0, 0);
+            }
+        }
+    }
+}
+
+fn emit_i32_un(a: &mut Asm, op: I32UnOp, dst: Slot, src: Slot) {
+    a.load_slot_u32(T0, src);
+    match op {
+        I32UnOp::Eqz => a.sltiu(T0, T0, 1),
+        I32UnOp::Extend8S => {
+            a.slli(T0, T0, 56);
+            a.srai(T0, T0, 56);
+        }
+        I32UnOp::Extend16S => {
+            a.slli(T0, T0, 48);
+            a.srai(T0, T0, 48);
+        }
+        I32UnOp::Clz => emit_clz_loop(a, T0, T1, 32),
+        I32UnOp::Ctz => emit_ctz_loop(a, T0, T1, 32),
+        I32UnOp::Popcnt => emit_popcnt_loop(a, T0, T1),
+    }
+    a.store_slot_u64(T0, dst);
+}
+
+fn emit_i64_un(a: &mut Asm, op: I64UnOp, dst: Slot, src: Slot) {
+    a.load_slot_u64(T0, src);
+    match op {
+        I64UnOp::Eqz => a.sltiu(T0, T0, 1),
+        I64UnOp::Extend8S => {
+            a.slli(T0, T0, 56);
+            a.srai(T0, T0, 56);
+        }
+        I64UnOp::Extend16S => {
+            a.slli(T0, T0, 48);
+            a.srai(T0, T0, 48);
+        }
+        I64UnOp::Extend32S => a.addiw(T0, T0, 0),
+        I64UnOp::Clz => emit_clz_loop(a, T0, T1, 64),
+        I64UnOp::Ctz => emit_ctz_loop(a, T0, T1, 64),
+        I64UnOp::Popcnt => emit_popcnt_loop(a, T0, T1),
+    }
+    a.store_slot_u64(T0, dst);
+}
+
+fn emit_clz_loop(a: &mut Asm, val: u32, cnt: u32, bits: i32) {
+    a.li32(cnt, bits);
+    let done = a.words.len();
+    a.beq(val, ZERO, 0);
+    if bits == 32 {
+        a.slli(val, val, 32);
+    }
+    a.addi(cnt, ZERO, 0);
+    let loop_pc = a.pc_off();
+    let exit_loop = a.words.len();
+    a.blt(val, ZERO, 0); // MSB set => done
+    a.slli(val, val, 1);
+    a.addi(cnt, cnt, 1);
+    a.jump_to_code_off(loop_pc);
+    let end = a.pc_off();
+    a.words[done] = enc_b(OP_BRANCH, 0, val, ZERO, (end - (done as u32 * 4)) as i32);
+    a.words[exit_loop] = enc_b(OP_BRANCH, 4, val, ZERO, (end - (exit_loop as u32 * 4)) as i32);
+    a.addi(val, cnt, 0);
+}
+
+fn emit_ctz_loop(a: &mut Asm, val: u32, cnt: u32, bits: i32) {
+    a.li32(cnt, bits);
+    let done = a.words.len();
+    a.beq(val, ZERO, 0);
+    a.addi(cnt, ZERO, 0);
+    let loop_pc = a.pc_off();
+    a.andi(T2, val, 1);
+    let exit_loop = a.words.len();
+    a.bne(T2, ZERO, 0);
+    a.srli(val, val, 1);
+    a.addi(cnt, cnt, 1);
+    a.jump_to_code_off(loop_pc);
+    let end = a.pc_off();
+    a.words[done] = enc_b(OP_BRANCH, 0, val, ZERO, (end - (done as u32 * 4)) as i32);
+    a.words[exit_loop] = enc_b(OP_BRANCH, 1, T2, ZERO, (end - (exit_loop as u32 * 4)) as i32);
+    a.addi(val, cnt, 0);
+}
+
+fn emit_popcnt_loop(a: &mut Asm, val: u32, cnt: u32) {
+    a.addi(cnt, ZERO, 0);
+    let loop_pc = a.pc_off();
+    let done = a.words.len();
+    a.beq(val, ZERO, 0);
+    a.addi(T2, val, -1);
+    a.and(val, val, T2);
+    a.addi(cnt, cnt, 1);
+    a.jump_to_code_off(loop_pc);
+    let end = a.pc_off();
+    a.words[done] = enc_b(OP_BRANCH, 0, val, ZERO, (end - (done as u32 * 4)) as i32);
+    a.addi(val, cnt, 0);
+}
+
+fn emit_i32_bin(a: &mut Asm, op: I32BinOp, dst: Slot, lhs: Slot, rhs: Slot, trap_epilogue_off: u32) {
+    let unsigned = matches!(op, I32BinOp::LtU | I32BinOp::GtU | I32BinOp::LeU | I32BinOp::GeU | I32BinOp::DivU | I32BinOp::RemU | I32BinOp::Rotl | I32BinOp::Rotr);
+    if unsigned {
+        a.load_slot_u32(T0, lhs);
+        a.load_slot_u32(T1, rhs);
+    } else {
+        a.load_slot_i32(T0, lhs);
+        a.load_slot_i32(T1, rhs);
+    }
+    match op {
+        I32BinOp::Eq => { a.xor(T0, T0, T1); a.sltiu(T0, T0, 1); }
+        I32BinOp::Ne => { a.xor(T0, T0, T1); a.sltu(T0, ZERO, T0); }
+        I32BinOp::LtS => a.slt(T0, T0, T1),
+        I32BinOp::LtU => a.sltu(T0, T0, T1),
+        I32BinOp::GtS => a.slt(T0, T1, T0),
+        I32BinOp::GtU => a.sltu(T0, T1, T0),
+        I32BinOp::LeS => { a.slt(T0, T1, T0); a.xori(T0, T0, 1); }
+        I32BinOp::LeU => { a.sltu(T0, T1, T0); a.xori(T0, T0, 1); }
+        I32BinOp::GeS => { a.slt(T0, T0, T1); a.xori(T0, T0, 1); }
+        I32BinOp::GeU => { a.sltu(T0, T0, T1); a.xori(T0, T0, 1); }
+        I32BinOp::Add => a.addw(T0, T0, T1),
+        I32BinOp::Sub => a.subw(T0, T0, T1),
+        I32BinOp::Mul => a.mulw(T0, T0, T1),
+        I32BinOp::DivS => {
+            let nz = a.words.len();
+            a.bne(T1, ZERO, 0);
+            a.emit_trap(TrapKind::IntegerDivideByZero, trap_epilogue_off);
+            let after_z = a.pc_off();
+            a.words[nz] = enc_b(OP_BRANCH, 1, T1, ZERO, (after_z - (nz as u32 * 4)) as i32);
+            // Check INT32_MIN / -1
+            a.li32(T2, i32::MIN);
+            let ok1 = a.words.len();
+            a.bne(T0, T2, 0);
+            a.addi(T2, ZERO, -1);
+            let ok2 = a.words.len();
+            a.bne(T1, T2, 0);
+            a.emit_trap(TrapKind::IntegerOverflow, trap_epilogue_off);
+            let ok = a.pc_off();
+            a.words[ok1] = enc_b(OP_BRANCH, 1, T0, T2, (ok - (ok1 as u32 * 4)) as i32);
+            // Patch ok1 used T2=INT_MIN before T2 was overwritten; ok2 used T2=-1:
+            a.words[ok2] = enc_b(OP_BRANCH, 1, T1, T2, (ok - (ok2 as u32 * 4)) as i32);
+            a.divw(T0, T0, T1);
+        }
+        I32BinOp::DivU => {
+            let nz = a.words.len();
+            a.bne(T1, ZERO, 0);
+            a.emit_trap(TrapKind::IntegerDivideByZero, trap_epilogue_off);
+            let after_z = a.pc_off();
+            a.words[nz] = enc_b(OP_BRANCH, 1, T1, ZERO, (after_z - (nz as u32 * 4)) as i32);
+            a.divuw(T0, T0, T1);
+        }
+        I32BinOp::RemS => {
+            let nz = a.words.len();
+            a.bne(T1, ZERO, 0);
+            a.emit_trap(TrapKind::IntegerDivideByZero, trap_epilogue_off);
+            let after_z = a.pc_off();
+            a.words[nz] = enc_b(OP_BRANCH, 1, T1, ZERO, (after_z - (nz as u32 * 4)) as i32);
+            // RV64IM `remw` defines INT32_MIN % -1 == 0 — exact match with Wasm!
+            a.remw(T0, T0, T1);
+        }
+        I32BinOp::RemU => {
+            let nz = a.words.len();
+            a.bne(T1, ZERO, 0);
+            a.emit_trap(TrapKind::IntegerDivideByZero, trap_epilogue_off);
+            let after_z = a.pc_off();
+            a.words[nz] = enc_b(OP_BRANCH, 1, T1, ZERO, (after_z - (nz as u32 * 4)) as i32);
+            a.remuw(T0, T0, T1);
+        }
+        I32BinOp::And => { a.and(T0, T0, T1); a.addiw(T0, T0, 0); }
+        I32BinOp::Or => { a.or(T0, T0, T1); a.addiw(T0, T0, 0); }
+        I32BinOp::Xor => { a.xor(T0, T0, T1); a.addiw(T0, T0, 0); }
+        I32BinOp::Shl => a.sllw(T0, T0, T1),
+        I32BinOp::ShrS => a.sraw(T0, T0, T1),
+        I32BinOp::ShrU => a.srlw(T0, T0, T1),
+        I32BinOp::Rotl => {
+            a.andi(T1, T1, 31);
+            a.sllw(T2, T0, T1);
+            a.sub(T3, ZERO, T1);
+            a.srlw(T0, T0, T3);
+            a.or(T0, T2, T0);
+        }
+        I32BinOp::Rotr => {
+            a.andi(T1, T1, 31);
+            a.srlw(T2, T0, T1);
+            a.sub(T3, ZERO, T1);
+            a.sllw(T0, T0, T3);
+            a.or(T0, T2, T0);
+        }
+    }
+    a.store_slot_u64(T0, dst);
+}
+
+fn emit_i64_bin(a: &mut Asm, op: I64BinOp, dst: Slot, lhs: Slot, rhs: Slot, trap_epilogue_off: u32) {
+    a.load_slot_u64(T0, lhs);
+    a.load_slot_u64(T1, rhs);
+    match op {
+        I64BinOp::Eq => { a.xor(T0, T0, T1); a.sltiu(T0, T0, 1); }
+        I64BinOp::Ne => { a.xor(T0, T0, T1); a.sltu(T0, ZERO, T0); }
+        I64BinOp::LtS => a.slt(T0, T0, T1),
+        I64BinOp::LtU => a.sltu(T0, T0, T1),
+        I64BinOp::GtS => a.slt(T0, T1, T0),
+        I64BinOp::GtU => a.sltu(T0, T1, T0),
+        I64BinOp::LeS => { a.slt(T0, T1, T0); a.xori(T0, T0, 1); }
+        I64BinOp::LeU => { a.sltu(T0, T1, T0); a.xori(T0, T0, 1); }
+        I64BinOp::GeS => { a.slt(T0, T0, T1); a.xori(T0, T0, 1); }
+        I64BinOp::GeU => { a.sltu(T0, T0, T1); a.xori(T0, T0, 1); }
+        I64BinOp::Add => a.add(T0, T0, T1),
+        I64BinOp::Sub => a.sub(T0, T0, T1),
+        I64BinOp::Mul => a.mul(T0, T0, T1),
+        I64BinOp::DivS => {
+            let nz = a.words.len();
+            a.bne(T1, ZERO, 0);
+            a.emit_trap(TrapKind::IntegerDivideByZero, trap_epilogue_off);
+            let after_z = a.pc_off();
+            a.words[nz] = enc_b(OP_BRANCH, 1, T1, ZERO, (after_z - (nz as u32 * 4)) as i32);
+            a.li64(T2, i64::MIN);
+            let ok1 = a.words.len();
+            a.bne(T0, T2, 0);
+            a.addi(T2, ZERO, -1);
+            let ok2 = a.words.len();
+            a.bne(T1, T2, 0);
+            a.emit_trap(TrapKind::IntegerOverflow, trap_epilogue_off);
+            let ok = a.pc_off();
+            a.words[ok1] = enc_b(OP_BRANCH, 1, T0, T2, (ok - (ok1 as u32 * 4)) as i32);
+            a.words[ok2] = enc_b(OP_BRANCH, 1, T1, T2, (ok - (ok2 as u32 * 4)) as i32);
+            a.div(T0, T0, T1);
+        }
+        I64BinOp::DivU => {
+            let nz = a.words.len();
+            a.bne(T1, ZERO, 0);
+            a.emit_trap(TrapKind::IntegerDivideByZero, trap_epilogue_off);
+            let after_z = a.pc_off();
+            a.words[nz] = enc_b(OP_BRANCH, 1, T1, ZERO, (after_z - (nz as u32 * 4)) as i32);
+            a.divu(T0, T0, T1);
+        }
+        I64BinOp::RemS => {
+            let nz = a.words.len();
+            a.bne(T1, ZERO, 0);
+            a.emit_trap(TrapKind::IntegerDivideByZero, trap_epilogue_off);
+            let after_z = a.pc_off();
+            a.words[nz] = enc_b(OP_BRANCH, 1, T1, ZERO, (after_z - (nz as u32 * 4)) as i32);
+            a.rem(T0, T0, T1);
+        }
+        I64BinOp::RemU => {
+            let nz = a.words.len();
+            a.bne(T1, ZERO, 0);
+            a.emit_trap(TrapKind::IntegerDivideByZero, trap_epilogue_off);
+            let after_z = a.pc_off();
+            a.words[nz] = enc_b(OP_BRANCH, 1, T1, ZERO, (after_z - (nz as u32 * 4)) as i32);
+            a.remu(T0, T0, T1);
+        }
+        I64BinOp::And => a.and(T0, T0, T1),
+        I64BinOp::Or => a.or(T0, T0, T1),
+        I64BinOp::Xor => a.xor(T0, T0, T1),
+        I64BinOp::Shl => a.sll(T0, T0, T1),
+        I64BinOp::ShrS => a.sra(T0, T0, T1),
+        I64BinOp::ShrU => a.srl(T0, T0, T1),
+        I64BinOp::Rotl => {
+            a.andi(T1, T1, 63);
+            a.sll(T2, T0, T1);
+            a.sub(T3, ZERO, T1);
+            a.srl(T0, T0, T3);
+            a.or(T0, T2, T0);
+        }
+        I64BinOp::Rotr => {
+            a.andi(T1, T1, 63);
+            a.srl(T2, T0, T1);
+            a.sub(T3, ZERO, T1);
+            a.sll(T0, T0, T3);
+            a.or(T0, T2, T0);
+        }
+    }
+    a.store_slot_u64(T0, dst);
+}
+
+fn emit_conv(a: &mut Asm, op: ConvOp, dst: Slot, src: Slot, trap_epilogue_off: u32) {
+    match op {
+        ConvOp::I32WrapI64 | ConvOp::I64ExtendI32S => {
+            a.load_slot_i32(T0, src);
+            a.store_slot_u64(T0, dst);
+        }
+        ConvOp::I64ExtendI32U | ConvOp::I32ReinterpretF32 | ConvOp::F32ReinterpretI32 => {
+            a.load_slot_u32(T0, src);
+            a.store_slot_u64(T0, dst);
+        }
+        ConvOp::I64ReinterpretF64 | ConvOp::F64ReinterpretI64 => {
+            a.load_slot_u64(T0, src);
+            a.store_slot_u64(T0, dst);
+        }
+        _ => {
+            a.li32(A0, conv_id(op) as i32);
+            a.load_slot_u64(A1, src);
+            a.slot_addr(A2, dst);
+            a.call_host(host_abi_off::CONV);
+            emit_trap_if_nonzero(a, A0, TrapKind::InvalidConversionToInteger, trap_epilogue_off);
+        }
+    }
+}
+
+/// Stable opcode IDs shared with `HostAbi::float_un` / `float_bin` / `conv`.
+pub fn float_un_id(op: FloatUnOp) -> u32 {
+    match op {
+        FloatUnOp::F32Abs => 0, FloatUnOp::F32Neg => 1, FloatUnOp::F32Ceil => 2,
+        FloatUnOp::F32Floor => 3, FloatUnOp::F32Trunc => 4, FloatUnOp::F32Nearest => 5, FloatUnOp::F32Sqrt => 6,
+        FloatUnOp::F64Abs => 7, FloatUnOp::F64Neg => 8, FloatUnOp::F64Ceil => 9,
+        FloatUnOp::F64Floor => 10, FloatUnOp::F64Trunc => 11, FloatUnOp::F64Nearest => 12, FloatUnOp::F64Sqrt => 13,
+    }
+}
+
+pub fn float_bin_id(op: FloatBinOp) -> u32 {
+    match op {
+        FloatBinOp::F32Eq => 0, FloatBinOp::F32Ne => 1, FloatBinOp::F32Lt => 2,
+        FloatBinOp::F32Gt => 3, FloatBinOp::F32Le => 4, FloatBinOp::F32Ge => 5,
+        FloatBinOp::F32Add => 6, FloatBinOp::F32Sub => 7, FloatBinOp::F32Mul => 8,
+        FloatBinOp::F32Div => 9, FloatBinOp::F32Min => 10, FloatBinOp::F32Max => 11, FloatBinOp::F32Copysign => 12,
+        FloatBinOp::F64Eq => 13, FloatBinOp::F64Ne => 14, FloatBinOp::F64Lt => 15,
+        FloatBinOp::F64Gt => 16, FloatBinOp::F64Le => 17, FloatBinOp::F64Ge => 18,
+        FloatBinOp::F64Add => 19, FloatBinOp::F64Sub => 20, FloatBinOp::F64Mul => 21,
+        FloatBinOp::F64Div => 22, FloatBinOp::F64Min => 23, FloatBinOp::F64Max => 24, FloatBinOp::F64Copysign => 25,
+    }
+}
+
+pub fn conv_id(op: ConvOp) -> u32 {
+    match op {
+        ConvOp::I32TruncF32S => 0, ConvOp::I32TruncF32U => 1, ConvOp::I32TruncF64S => 2, ConvOp::I32TruncF64U => 3,
+        ConvOp::I64TruncF32S => 4, ConvOp::I64TruncF32U => 5, ConvOp::I64TruncF64S => 6, ConvOp::I64TruncF64U => 7,
+        ConvOp::F32ConvertI32S => 8, ConvOp::F32ConvertI32U => 9, ConvOp::F32ConvertI64S => 10, ConvOp::F32ConvertI64U => 11,
+        ConvOp::F32DemoteF64 => 12,
+        ConvOp::F64ConvertI32S => 13, ConvOp::F64ConvertI32U => 14, ConvOp::F64ConvertI64S => 15, ConvOp::F64ConvertI64U => 16,
+        ConvOp::F64PromoteF32 => 17,
+        ConvOp::I32TruncSatF32S => 18, ConvOp::I32TruncSatF32U => 19, ConvOp::I32TruncSatF64S => 20, ConvOp::I32TruncSatF64U => 21,
+        ConvOp::I64TruncSatF32S => 22, ConvOp::I64TruncSatF32U => 23, ConvOp::I64TruncSatF64S => 24, ConvOp::I64TruncSatF64U => 25,
+        _ => unreachable!("inline conv"),
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "chronolog-wasm-compiler"
+version = "0.1.0"
+edition = "2021"
+description = "Single-pass #![no_std] Wasm compiler frontend and explicit-stack register IR for proof-carrying jets"
+
+[workspace]
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../core" }
+wasmparser = { version = "0.228.0", default-features = false, features = ["validate", "features", "simd"] }
+libm = { version = "0.2.16", default-features = false }
+
+[dev-dependencies]
+serde_json = "1"

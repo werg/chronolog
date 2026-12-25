@@ -279,8 +279,8 @@ pub struct Table {
     /// The pipe ends that answer `EAGAIN` instead of waiting (`O_NONBLOCK`).
     nonblock: BTreeSet<i32>,
     net: usize,
-    pub(crate) pid: i32,
-    pub(crate) ppid: i32,
+    pub pid: i32,
+    pub ppid: i32,
 }
 
 impl Table {
@@ -412,8 +412,7 @@ impl Shared {
         Ok(())
     }
     /// `chargeOps`: instructions' worth of work within the running budget.
-    #[cfg(feature = "reference")]
-    pub(crate) fn charge_work(&mut self, ops: u64) -> Result<(), Stop> {
+    pub fn charge_work(&mut self, ops: u64) -> Result<(), Stop> {
         let left = self.left();
         self.charge_ops(if self.floor > 0 { ops.min(left) } else { ops })?;
         if ops > left { Err(self.exhausted()) } else { Ok(()) }
@@ -569,12 +568,11 @@ impl Shared {
         ERRNO_SUCCESS
     }
 
-    #[cfg(feature = "reference")]
-    pub(crate) fn pipe_ends(&self, table: &Table) -> Vec<PipeEnd> {
+    pub fn pipe_ends(&self, table: &Table) -> Vec<PipeEnd> {
         table.handles.values().map(|id| self.nets[table.net].endpoints[id].at).collect()
     }
 
-    pub(crate) fn close_handles(&mut self, table: &mut Table) {
+    pub fn close_handles(&mut self, table: &mut Table) {
         for fd in table.handles.keys().copied().collect::<Vec<i32>>() {
             self.close(table, fd);
         }
@@ -951,7 +949,7 @@ pub struct Process {
 }
 
 impl Process {
-    pub(crate) fn build(launch: Launch, table: Table, sink: usize, depth: u32) -> Process {
+    pub fn build(launch: Launch, table: Table, sink: usize, depth: u32) -> Process {
         Process {
             args: launch.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
             env_bytes: env_list(&launch.cwd, &launch.env).into_iter().map(String::into_bytes).collect(),
@@ -967,8 +965,7 @@ impl Process {
         }
     }
 
-    #[cfg(feature = "reference")]
-    pub(crate) fn fork_clone(&self, sh: &mut Shared, child_pid: i32) -> Process {
+    pub fn fork_clone(&self, sh: &mut Shared, child_pid: i32) -> Process {
         let mut table = sh.inherit(&self.table, child_pid);
         table.nonblock = self.table.nonblock.clone();
         Process {
@@ -986,13 +983,11 @@ impl Process {
         }
     }
 
-    #[cfg(feature = "reference")]
-    pub(crate) fn depth(&self) -> u32 {
+    pub fn depth(&self) -> u32 {
         self.depth
     }
 
-    #[cfg(feature = "reference")]
-    pub(crate) fn table_mut(&mut self) -> &mut Table {
+    pub fn table_mut(&mut self) -> &mut Table {
         &mut self.table
     }
 

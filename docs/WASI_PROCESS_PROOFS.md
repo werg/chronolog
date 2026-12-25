@@ -304,6 +304,26 @@ join. Peak memory was 4.8 GB at po2 19 and 9.6 GB at po2 20, and every receipt i
 receipts are `proofs/wasi/fixtures/proofs/notes-jet` and `drive-mv-dir-jet` (jets) and
 `proofs/wasi/fixtures/proofs/pipeline` (reference), each verified in `wasi-process-proof.test.ts`.
 
+**SP1 Hypercube `v6.10.0` RV64IM Mode B (`sp1-rv64-wasi/v1`)** — single-pass `#![no_std]` Wasm →
+RV64IM compiler (`proofs/wasi/compiler`), stamped directly into the prebuilt `wasi-sp1-base` ELF
+(`proofs/wasi/sp1/guest-base`, with hardware `SHA_EXTEND`/`SHA_COMPRESS` precompile patch in
+`proofs/wasi/sp1/sha2-sp1` and zero-touch monotonic bump allocation) with zero LLVM per module,
+proved on `dgx` NVIDIA GB10 (`sm_121`, CUDA 13, contending with a 60 GiB background GPU job):
+
+| Run | Fuel used | Compile + stamp | RV64IM insns (SHA syscalls) | SP1 gas | Setup | Compressed GPU prove | Receipt size | Metered verify fuel (Node / Chromium / workerd) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `notes` (1.4 KB module) | 1,104 | 1.04 ms | 345,052 (408) | 454,236 | 618 ms | 18.34 s | 1,272,546 B | 222,159 |
+| `filter-upper` (11.7 KB module) | 2,520 | 1.27 ms | 242,537 (430) | 391,603 | 157 ms | 14.76 s | 1,272,546 B | 222,159 |
+| `drive-cat` (121 KB Rust `tool`) | 18,159 | 6.23 ms | 1,814,735 (4,438) | 3,384,472 | 336 ms | 30.23 s | 1,272,546 B | 222,159 |
+| `pipeline` (drive read, pipe, `/pkg` child, `waitpid`, drive write) | 1,474 | 1.21 ms | 468,950 (562) | 621,108 | 299 ms | 9.89 s | 1,272,546 B | 222,159 |
+| `call-fork` (O(state) `fork()` + `waitpid`, zero replay) | 71 | 0.79 ms | 595,189 (66) | 833,416 | 127 ms | 17.17 s | 1,272,546 B | 222,159 |
+| `fuel-limits` (3-module bundle, `SIGXCPU` budget) | 1,750 | 1.93 ms | 1,062,582 (130) | 988,295 | 117 ms | 26.20 s | 1,272,546 B | 222,159 |
+
+The committed SP1 receipts live in `proofs/wasi/fixtures/proofs-sp1/{notes,filter-upper,drive-cat,pipeline,call-fork,fuel-limits}`
+and are verified by the pinned import-free `wasm32` checker `sp1-receipt-verifier-metered.wasm`
+(`574 KB` raw, `823 KB` metered, built by `tools/build-sp1-receipt-verifier.mjs`) in
+`wasi-process-sp1-proof.test.ts` and `tools/test-receipt-verifier.mjs`.
+
 The reference pays a fixed cost per module in the guest (hashing, metering, validating and
 compiling every executable with wasmi), which dominates small runs: about 1 M cycles for the
 1.4 KB `notes` and 40 M for the 121 KB `tool`. The jet's fixed cost is about 0.27 M cycles in

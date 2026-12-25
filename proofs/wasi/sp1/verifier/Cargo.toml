@@ -1,0 +1,23 @@
+[package]
+name = "chronolog-wasi-sp1-verifier"
+version = "0.1.0"
+edition = "2021"
+description = "Import-free wasm32 STARK verifier for SP1 Hypercube v6.10.0 RV64IM wasi-proc-v3 receipts"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bincode = "=1.3.3"
+getrandom = { version = "0.2", features = ["custom"] }
+sp1-verifier = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33", default-features = false, features = ["full"] }
+sp1-primitives = { git = "https://github.com/succinctlabs/sp1.git", rev = "d83ed91f96701209613720708f36ffce0e98ed33", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -23,16 +23,26 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const output = `${root}artifacts/receipt-verifier`
 const assets = `${root}packages/materializer/assets`
 const fixtures = `${root}proofs/wasi/fixtures/proofs`
+const sp1Fixtures = `${root}proofs/wasi/fixtures/proofs-sp1`
 await mkdir(output, { recursive: true })
 
-const proofs = await Promise.all((await readdir(fixtures)).sort().map(async name => {
+const risc0Proofs = await Promise.all((await readdir(fixtures)).sort().map(async name => {
   const proof = JSON.parse(await readFile(`${fixtures}/${name}/proof.json`, 'utf8'))
   return {
-    name, receipt: [...await readFile(`${fixtures}/${name}/receipt.bin`)], journal: [...await readFile(`${fixtures}/${name}/journal.json`)],
+    name, profile: /** @type {const} */ ('risc0-wasi/v1'),
+    receipt: [...await readFile(`${fixtures}/${name}/receipt.bin`)], journal: [...await readFile(`${fixtures}/${name}/journal.json`)],
     ...(proof.engine === 'jet' ? { image: [...Buffer.from(proof.image, 'hex')] } : {}),
   }
 }))
-assert(proofs.some(p => p.image === undefined) && proofs.some(p => p.image !== undefined), 'a proof on the reference image and one on a jet')
+const sp1Proofs = await Promise.all((await readdir(sp1Fixtures)).sort().map(async name => ({
+  name: `sp1:${name}`, profile: /** @type {const} */ ('sp1-rv64-wasi/v1'),
+  receipt: [...await readFile(`${sp1Fixtures}/${name}/receipt.bin`)],
+  journal: [...await readFile(`${sp1Fixtures}/${name}/journal.json`)],
+  image: [...await readFile(`${sp1Fixtures}/${name}/vk.bin`)],
+})))
+assert(risc0Proofs.some(p => p.image === undefined) && risc0Proofs.some(p => p.image !== undefined), 'a proof on the reference image and one on a jet')
+assert(sp1Proofs.length > 0, 'at least one SP1 Mode B receipt')
+const proofs = [...risc0Proofs, ...sp1Proofs]
 const input = { proofs }
 
 const entry = `${root}test/receipt-verifier/probe.ts`
@@ -43,7 +53,11 @@ for (const platform of /** @type {const} */ (['node', 'browser'])) {
 const report = {}
 const { probe } = await import(pathToFileURL(`${output}/node.mjs`).href)
 report.node = await probe(input)
-report.metered = await probe(input, await globalThis.WebAssembly.compile(await readFile(`${assets}/receipt-verifier-metered.wasm`)))
+report.metered = await probe(
+  input,
+  await globalThis.WebAssembly.compile(await readFile(`${assets}/receipt-verifier-metered.wasm`)),
+  await globalThis.WebAssembly.compile(await readFile(`${assets}/sp1-receipt-verifier-metered.wasm`)),
+)
 
 const js = await readFile(`${output}/browser.mjs`)
 const server = createServer((req, res) => {
@@ -62,13 +76,15 @@ try {
   }, input)
 } finally { await browser?.close(); await new Promise(resolve => server.close(resolve)) }
 
-await build({ entryPoints: [`${root}test/receipt-verifier/worker.ts`], bundle: true, platform: 'browser', format: 'esm', target: 'es2022', external: ['./verifier.wasm'], outfile: `${output}/worker.mjs` })
+await build({ entryPoints: [`${root}test/receipt-verifier/worker.ts`], bundle: true, platform: 'browser', format: 'esm', target: 'es2022', external: ['./verifier.wasm', './sp1-verifier.wasm'], outfile: `${output}/worker.mjs` })
 await copyFile(`${assets}/receipt-verifier-metered.wasm`, `${output}/verifier.wasm`)
+await copyFile(`${assets}/sp1-receipt-verifier-metered.wasm`, `${output}/sp1-verifier.wasm`)
 await writeFile(`${output}/workerd.capnp`, `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
  services = [(name = "proof", worker = (compatibilityDate = "2026-11-10", modules = [
   (name = "worker.mjs", esModule = embed "worker.mjs"),
-  (name = "verifier.wasm", wasm = embed "verifier.wasm")
+  (name = "verifier.wasm", wasm = embed "verifier.wasm"),
+  (name = "sp1-verifier.wasm", wasm = embed "sp1-verifier.wasm")
  ]))],
  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "proof")]
 );

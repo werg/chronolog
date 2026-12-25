@@ -3,7 +3,7 @@ import { parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { type FuelMeter, hostBytesFuel } from './wasm-sandbox.js'
 
-function proofBlobTree(bytes: Uint8Array, links: readonly string[]) {
+function proofBlobTree(bytes: Uint8Array, links: readonly string[], maxBytes: number) {
   if (links.length === 0) return null
   if (links.length > 64) throw new Error('PROOF_DAG_INVALID')
   const value = assertCanonicalCbor(bytes, {
@@ -12,7 +12,7 @@ function proofBlobTree(bytes: Uint8Array, links: readonly string[]) {
   })
   if (!(value instanceof Map) || value.size !== 3 || value.get('format') !== 'chronolog-blob/v1') throw new Error('PROOF_DAG_INVALID')
   const size: unknown = value.get('bytes'), children: unknown = value.get('children')
-  if (typeof size !== 'bigint' || size < 0n || size > 1048576n || !Array.isArray(children) || children.length === 0 || children.length > 64) throw new Error('PROOF_DAG_INVALID')
+  if (typeof size !== 'bigint' || size < 0n || size > BigInt(maxBytes) || !Array.isArray(children) || children.length === 0 || children.length > 64) throw new Error('PROOF_DAG_INVALID')
   const rows = children.map(child => {
     if (!Array.isArray(child) || child.length !== 2 || typeof child[0] !== 'string' || !/^[0-9a-f]{64}$/.test(child[0]) ||
         typeof child[1] !== 'bigint' || child[1] < 0n || child[1] > size) throw new Error('PROOF_DAG_INVALID')
@@ -29,7 +29,7 @@ export async function readProofBlob(cas: ContentAddressedStore, ref: string, max
   if (first === null) throw new MissingDependencyError(root, 'cas')
   if (first.bytes.length > maxBytes) throw new Error('PROOF_BYTES_INVALID')
   fuel.charge(hostBytesFuel(first.bytes.length))
-  const firstTree = proofBlobTree(first.bytes, first.links)
+  const firstTree = proofBlobTree(first.bytes, first.links, maxBytes)
   const size = firstTree?.bytes ?? first.bytes.length
   if (size > maxBytes) throw new Error('PROOF_BYTES_INVALID')
   const out = new Uint8Array(size), stack = [{ hash: root, bytes: size }]
@@ -41,7 +41,7 @@ export async function readProofBlob(cas: ContentAddressedStore, ref: string, max
     if (node === null) throw new MissingDependencyError(hash, 'cas')
     if (node.bytes.length > maxBytes) throw new Error('PROOF_BYTES_INVALID')
     if (hash !== root) fuel.charge(hostBytesFuel(node.bytes.length))
-    const tree = hash === root ? firstTree : proofBlobTree(node.bytes, node.links)
+    const tree = hash === root ? firstTree : proofBlobTree(node.bytes, node.links, maxBytes)
     // Every edge commits its child's byte length, not only the root total.
     if ((tree?.bytes ?? node.bytes.length) !== bytes) throw new Error('PROOF_DAG_SIZE')
     if (tree !== null) {

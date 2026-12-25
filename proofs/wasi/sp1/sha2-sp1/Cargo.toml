@@ -1,0 +1,11 @@
+[package]
+name = "sha2"
+version = "0.10.9"
+edition = "2021"
+description = "SP1 Hypercube v6.10.0 SHA-256 precompile drop-in patch for chronolog-wasi-sp1-guest-base"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+digest = { version = "0.10.7", default-features = false }

@@ -1,38 +1,75 @@
-import { bytesToHex, compileWasm, sha256Sync, unpackAhead } from '@chronolog/canonical'
+import { bytesToHex, compileWasm, sha256Sync, unpackAhead, type PackedBytes } from '@chronolog/canonical'
 import { createReceiptVerifier } from './receipt-runtime.js'
 import { RECEIPT_VERIFIER_METERED_SHA256 } from './receipt-verifier-artifact.js'
+import { SP1_RECEIPT_VERIFIER_METERED_SHA256 } from './sp1-receipt-verifier-artifact.js'
 import { HostFaultError, PendingWasmCompileError } from './sandbox-errors.js'
 
 /**
- * The pinned receipt verifier for process proofs: Chronolog's one checker (tools/build-receipt-verifier.mjs), with the WASI reference image compiled in. A run
- * may ask for it (`chronolog_proc.zk_verify`), so every device has to have it: it is a part of this package, which loads with the first call that needs it, and
- * no option.
+ * The pinned receipt verifiers for process proofs:
+ * - `'risc0-wasi/v1'`: RISC Zero RV32IM STARK verifier (`tools/build-receipt-verifier.mjs`), with the WASI reference image compiled in.
+ * - `'sp1-rv64-wasi/v1'`: SP1 Hypercube v6.10.0 RV64IM compressed STARK verifier (`tools/build-sp1-receipt-verifier.mjs`).
+ *
+ * Each verifier loads lazily on the first call that needs its profile.
  */
+export type WasiProcessProofProfile = 'risc0-wasi/v1' | 'sp1-rv64-wasi/v1'
 export type WasiProcessReceiptVerifier = ReturnType<typeof createReceiptVerifier>
 
-let ready: WasiProcessReceiptVerifier | undefined, loading: Promise<WasiProcessReceiptVerifier> | undefined
+export const WASI_PROCESS_MAX_RECEIPT_BYTES: Readonly<Record<WasiProcessProofProfile, number>> = {
+  'risc0-wasi/v1': 1024 * 1024,
+  'sp1-rv64-wasi/v1': 2 * 1024 * 1024,
+}
 
-/** For a runtime that compiles no WebAssembly by itself (workerd): the package's `receipt-verifier-metered.wasm`, imported there as a module. */
-export function installReceiptVerifierModule(module: WebAssembly.Module): void { ready = createReceiptVerifier(module) }
+const ready: Partial<Record<WasiProcessProofProfile, WasiProcessReceiptVerifier>> = {}
+const loading: Partial<Record<WasiProcessProofProfile, Promise<WasiProcessReceiptVerifier>>> = {}
 
-/** The verifier, loaded and compiled once for each thread. What failed is tried again by the next who asks. */
-export function wasiProcessReceiptVerifier(): Promise<WasiProcessReceiptVerifier> {
-  if (ready !== undefined) return Promise.resolve(ready)
-  if (loading !== undefined) return loading
+/**
+ * For a runtime that compiles no WebAssembly by itself (workerd): pass the statically imported
+ * metered verifier module (`receipt-verifier-metered.wasm` or `sp1-receipt-verifier-metered.wasm`).
+ */
+export function installReceiptVerifierModule(module: WebAssembly.Module, profile: WasiProcessProofProfile = 'risc0-wasi/v1'): void {
+  ready[profile] = createReceiptVerifier(module)
+}
+
+/** The verifier for `profile`, loaded and compiled once per thread. What failed is tried again by the next caller. */
+export function wasiProcessReceiptVerifier(profile: WasiProcessProofProfile = 'risc0-wasi/v1'): Promise<WasiProcessReceiptVerifier> {
+  const existing = ready[profile]
+  if (existing !== undefined) return Promise.resolve(existing)
+  const inflight = loading[profile]
+  if (inflight !== undefined) return inflight
   const load = async (): Promise<WasiProcessReceiptVerifier> => {
     try {
-      const { RECEIPT_VERIFIER_WASM } = await import(/*! @chronolog-lazy */ './receipt-verifier-wasm.js'), bytes = await unpackAhead(RECEIPT_VERIFIER_WASM)
-      if (bytesToHex(sha256Sync(bytes)) !== RECEIPT_VERIFIER_METERED_SHA256) throw new Error('its bytes are not the pinned ones')
-      return ready ??= createReceiptVerifier(await compileWasm(bytes, 'receipt-verifier'))
-    } catch (cause) { throw new HostFaultError('the verifier of process proofs did not load', { cause }) } finally { loading = undefined }
+      let packed: PackedBytes, expectedSha256: string, label: string
+      if (profile === 'risc0-wasi/v1') {
+        const mod = await import(/*! @chronolog-lazy */ './receipt-verifier-wasm.js')
+        packed = mod.RECEIPT_VERIFIER_WASM
+        expectedSha256 = RECEIPT_VERIFIER_METERED_SHA256
+        label = 'receipt-verifier'
+      } else {
+        const mod = await import(/*! @chronolog-lazy */ './sp1-receipt-verifier-wasm.js')
+        packed = mod.SP1_RECEIPT_VERIFIER_WASM
+        expectedSha256 = SP1_RECEIPT_VERIFIER_METERED_SHA256
+        label = 'sp1-receipt-verifier'
+      }
+      const bytes = await unpackAhead(packed)
+      if (bytesToHex(sha256Sync(bytes)) !== expectedSha256) throw new Error('its bytes are not the pinned ones')
+      return ready[profile] ??= createReceiptVerifier(await compileWasm(bytes, label))
+    } catch (cause) {
+      throw new HostFaultError('the verifier of process proofs did not load', { cause })
+    } finally {
+      delete loading[profile]
+    }
   }
-  return loading = load()
+  return loading[profile] = load()
 }
 
 /** The same in the middle of a run. Not loaded yet, the run stops, and starts again once it is. */
-export function loadedReceiptVerifier(): WasiProcessReceiptVerifier {
-  if (ready !== undefined) return ready
-  throw new PendingWasmCompileError(async () => { await wasiProcessReceiptVerifier() }, () => { throw new HostFaultError('the verifier of process proofs is not loaded') })
+export function loadedReceiptVerifier(profile: WasiProcessProofProfile = 'risc0-wasi/v1'): WasiProcessReceiptVerifier {
+  const existing = ready[profile]
+  if (existing !== undefined) return existing
+  throw new PendingWasmCompileError(
+    async () => { await wasiProcessReceiptVerifier(profile) },
+    () => { throw new HostFaultError('the verifier of process proofs is not loaded') },
+  )
 }
 
 /** Verifier memory: the pinned build's maximum (16 MiB) with headroom. */

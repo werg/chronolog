@@ -177,7 +177,7 @@ const inputs = [...new Set([
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
   'packages/protocol/wasm/mldsa65.wasm', 'packages/state-tree/wasm/tree.wasm', 'packages/materializer/wasm/engine.wasm', 'protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml',
-  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/receipt-verifier-metered.wasm',
+  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/receipt-verifier-metered.wasm', 'packages/materializer/assets/sp1-receipt-verifier-metered.wasm',
   'tools/package-peer-session.mjs', 'tools/lib/session-entries.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'tools/lib/cargo-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
@@ -204,8 +204,9 @@ files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
 // ML-DSA-65 as a module for runtimes that refuse to compile wasm at run time (workerd):
 // import it statically and pass it to `installMLDSA65Module` before the first signature.
 files.set('wasm/mldsa65.wasm', await readFile(join(root, 'packages/protocol/wasm/mldsa65.wasm')));
-// The verifier of process proofs likewise (`installReceiptVerifierModule`, `./proofs`)
+// The verifiers of process proofs likewise (`installReceiptVerifierModule`, `./proofs`)
 files.set('wasm/receipt-verifier-metered.wasm', await readFile(join(root, 'packages/materializer/assets/receipt-verifier-metered.wasm')));
+files.set('wasm/sp1-receipt-verifier-metered.wasm', await readFile(join(root, 'packages/materializer/assets/sp1-receipt-verifier-metered.wasm')));
 // The state tree likewise (`installStateTree`)
 files.set('wasm/state-tree.wasm', await readFile(join(root, 'packages/state-tree/wasm/tree.wasm')));
 files.set('wasm/manifest.json', sqliteManifestBytes);
@@ -224,6 +225,7 @@ const exportsMap = {
   ])),
   './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
   './receipt-verifier-metered.wasm': './wasm/receipt-verifier-metered.wasm',
+  './sp1-receipt-verifier-metered.wasm': './wasm/sp1-receipt-verifier-metered.wasm',
   './mldsa65.wasm': './wasm/mldsa65.wasm',
   './state-tree.wasm': './wasm/state-tree.wasm',
   './engine.wasm': './wasm/engine.wasm',

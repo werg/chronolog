@@ -1,0 +1,1137 @@
+//! SP1 Hypercube `v6.10.0` RV64IM Mode B base host guest (`#![no_std] + alloc`).
+//!
+//! Compiled ONCE to a bare-metal RV64IM ELF (`wasi-sp1-base`). `chronolog_wasm_compiler::stamp_sp1_elf`
+//! stamps any compiled Wasm module (or multi-module bundle) directly into the end of `.text`
+//! (`PF_R|PF_X`) and appends `BundleMeta` in a disjoint `PF_R` segment in ~1 ms with zero LLVM.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
+use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
+use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
+use chronolog_wasi_proof_core::{classify, conclude, root_process, setup, End};
+use chronolog_wasm_compiler::ir::{ConstExpr, ValType};
+use chronolog_wasm_compiler::rv64im::{
+    eval_host_conv, eval_host_float_bin, eval_host_float_un, CALL_FRAME_BYTES, SLOT_BYTES,
+};
+use chronolog_wasm_compiler::simd;
+use chronolog_wasm_compiler::sp1_elf::{
+    BundleMeta, StampedModuleMeta, SENTINEL_BUNDLE_CODE_VADDR, SENTINEL_BUNDLE_META_LEN,
+    SENTINEL_BUNDLE_META_VADDR,
+};
+use core::alloc::{GlobalAlloc, Layout};
+use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
+use core::panic::PanicInfo;
+use sha2::{Digest, Sha256};
+
+const PAGE_SIZE: usize = 65_536;
+const COPY_PAGE: usize = 4096;
+const ERRNO_AGAIN: u32 = 6;
+const ERRNO_NOMEM: u32 = 48;
+const SIGKILL: i32 = 9;
+const WASM_STACK_BYTES: usize = 2 * 1024 * 1024;
+const FP_STACK_BYTES: usize = 128 * 1024;
+/// Upper bound of live active frame slots copied on `fork()` past `sp_wasm` (4096 slots = 64 KiB).
+const FORK_FRAME_SLACK_BYTES: usize = 64 * 1024;
+
+// --- SP1 v6.10.0 syscalls --------------------------------------------------------------------
+const SYS_HALT: u64 = 0x0000_0000;
+const SYS_WRITE: u64 = 0x0000_0002;
+const SYS_COMMIT: u64 = 0x0000_0010;
+const SYS_COMMIT_DEFERRED: u64 = 0x0000_001A;
+const SYS_HINT_LEN: u64 = 0x0000_00F0;
+const SYS_HINT_READ: u64 = 0x0000_00F1;
+const FD_PUBLIC_VALUES: u64 = 13;
+
+/// Stamped by `chronolog_wasm_compiler::stamp_sp1_elf` (read via `read_volatile`).
+#[used]
+#[no_mangle]
+#[link_section = ".rodata.chronolog_bundle"]
+static BUNDLE_HEADER: [u64; 3] = [
+    SENTINEL_BUNDLE_CODE_VADDR,
+    SENTINEL_BUNDLE_META_VADDR,
+    SENTINEL_BUNDLE_META_LEN,
+];
+
+// --- Bare-metal RV64IM entry point (`sp = 0x7800_0000`, zero `.bss`, call `rust_main`) -------
+global_asm!(
+    r#"
+    .section .text.entry, "ax"
+    .globl _start
+_start:
+    li sp, 0x78000000
+    la t0, __bss_start
+    la t1, __bss_end
+1:
+    bgeu t0, t1, 2f
+    sd zero, 0(t0)
+    addi t0, t0, 8
+    j 1b
+2:
+    call rust_main
+    li t0, 0
+    li a0, 1
+    ecall
+"#
+);
+
+// --- Simple 16-byte-aligned bump allocator in `[0x8000_0000, 0xF000_0000)` ---------------------
+struct BumpAlloc(UnsafeCell<usize>);
+unsafe impl Sync for BumpAlloc {}
+
+const HEAP_START: usize = 0x8000_0000;
+const HEAP_END: usize = 0xF000_0000;
+
+#[global_allocator]
+static ALLOCATOR: BumpAlloc = BumpAlloc(UnsafeCell::new(HEAP_START));
+
+unsafe impl GlobalAlloc for BumpAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let align = layout.align().max(16);
+        let size = layout.size();
+        let cur = *self.0.get();
+        let aligned = (cur + align - 1) & !(align - 1);
+        let next = aligned.saturating_add(size);
+        if next > HEAP_END {
+            return core::ptr::null_mut();
+        }
+        *self.0.get() = next;
+        aligned as *mut u8
+    }
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    syscall_halt(1)
+}
+
+#[inline(never)]
+fn syscall_halt(code: u64) -> ! {
+    unsafe {
+        asm!("ecall", in("t0") SYS_HALT, in("a0") code, options(noreturn));
+    }
+}
+
+fn syscall_hint_len() -> usize {
+    let len: usize;
+    unsafe {
+        asm!("ecall", in("t0") SYS_HINT_LEN, lateout("t0") len);
+    }
+    len
+}
+
+fn syscall_hint_read(ptr: *mut u8, len: usize) {
+    unsafe {
+        asm!("ecall", in("t0") SYS_HINT_READ, in("a0") ptr, in("a1") len);
+    }
+}
+
+fn syscall_write(fd: u64, ptr: *const u8, len: usize) {
+    unsafe {
+        asm!("ecall", in("t0") SYS_WRITE, in("a0") fd, in("a1") ptr, in("a2") len);
+    }
+}
+
+fn commit_journal_and_halt(journal: &[u8]) -> ! {
+    syscall_write(FD_PUBLIC_VALUES, journal.as_ptr(), journal.len());
+    let digest = Sha256::digest(journal);
+    for i in 0..8usize {
+        let word = u32::from_le_bytes(digest[i * 4..i * 4 + 4].try_into().unwrap()) as u64;
+        unsafe {
+            asm!("ecall", in("t0") SYS_COMMIT, in("a0") i as u64, in("a1") word);
+        }
+    }
+    for i in 0..8usize {
+        unsafe {
+            asm!("ecall", in("t0") SYS_COMMIT_DEFERRED, in("a0") i as u64, in("a1") 0u64);
+        }
+    }
+    syscall_halt(0)
+}
+
+/// Allocate `len` bytes from the monotonically-increasing bump heap without touching them.
+/// SP1's `MemoryGlobalInit` AIR guarantees every never-written address reads as 0.
+fn alloc_fresh_zeroed(len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut v = Vec::with_capacity(len);
+    unsafe { v.set_len(len) };
+    v
+}
+
+/// Allocate `len` zeroed `u64` words from the monotonic bump heap without touching them.
+fn alloc_fresh_zeroed_u64(len: usize) -> Vec<u64> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut v = Vec::with_capacity(len);
+    unsafe { v.set_len(len) };
+    v
+}
+
+/// Read the `chronolog-wasi-proof-input/v2` witness blob from SP1's hint stream.
+/// SP1 requires `HINT_READ` destination to be 8-byte aligned and padded to 4-byte multiple.
+fn read_witness_input() -> Vec<u8> {
+    let len = syscall_hint_len();
+    let cap = (len + 7) & !7;
+    let mut words = alloc_fresh_zeroed_u64(cap / 8);
+    if len > 0 {
+        syscall_hint_read(words.as_mut_ptr() as *mut u8, len);
+    }
+    let mut bytes = Vec::with_capacity(len);
+    let raw = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, len) };
+    bytes.extend_from_slice(raw);
+    bytes
+}
+
+// --- Runtime InstanceCtx & HostAbi matching `chronolog_wasm_compiler::rv64im` ----------------
+
+/// Exact C layout expected by `rv64im::ctx_off::*` (pointed to by `s1`).
+#[repr(C, align(16))]
+struct NativeCtx {
+    mem_base: u64,      // 0
+    mem_size: u64,      // 8
+    fuel: i64,          // 16
+    depth: i64,         // 24
+    sp_wasm: u64,       // 32
+    fp_stack: u64,      // 40
+    resume_pc_off: u64, // 48
+    code_base: u64,     // 56
+    status: u64,          // 64
+    trap_kind: u64,       // 72
+    br_tables_base: u64,  // 80
+    // Rust runtime pointers (accessed only by HostAbi helpers, never by emitted RV64IM)
+    rt: *mut RuntimeState,
+}
+
+/// Exact C layout expected by `rv64im::host_abi_off::*` (pointed to by `s0`).
+#[repr(C)]
+struct HostAbiTable {
+    call_import: extern "C" fn(*mut NativeCtx, u64, *const u8, u64, *mut u8, u64, u64) -> u64,
+    memory_grow: extern "C" fn(*mut NativeCtx, u64) -> u64,
+    memory_copy: extern "C" fn(*mut NativeCtx, u64, u64, u64) -> u64,
+    memory_fill: extern "C" fn(*mut NativeCtx, u64, u64, u64) -> u64,
+    memory_init: extern "C" fn(*mut NativeCtx, u64, u64, u64, u64) -> u64,
+    data_drop: extern "C" fn(*mut NativeCtx, u64) -> u64,
+    table_get: extern "C" fn(*mut NativeCtx, u64, u64, *mut u8) -> u64,
+    table_set: extern "C" fn(*mut NativeCtx, u64, u64, *const u8) -> u64,
+    global_get: extern "C" fn(*mut NativeCtx, u64, *mut u8) -> u64,
+    global_set: extern "C" fn(*mut NativeCtx, u64, *const u8) -> u64,
+    call_indirect: extern "C" fn(*mut NativeCtx, u64, u64, u64) -> u64,
+    float_un: extern "C" fn(u64, u64) -> u64,
+    float_bin: extern "C" fn(u64, u64, u64) -> u64,
+    conv: extern "C" fn(u64, u64, *mut u8) -> u64,
+    simd_op: extern "C" fn(*mut NativeCtx, u64, u64, *mut u8, *const u8, *const u8, u64, u64) -> u64,
+}
+
+static HOST_ABI: HostAbiTable = HostAbiTable {
+    call_import: abi_call_import,
+    memory_grow: abi_memory_grow,
+    memory_copy: abi_memory_copy,
+    memory_fill: abi_memory_fill,
+    memory_init: abi_memory_init,
+    data_drop: abi_data_drop,
+    table_get: abi_table_get,
+    table_set: abi_table_set,
+    global_get: abi_global_get,
+    global_set: abi_global_set,
+    call_indirect: abi_call_indirect,
+    float_un: abi_float_un,
+    float_bin: abi_float_bin,
+    conv: abi_conv,
+    simd_op: abi_simd_op,
+};
+
+#[derive(Clone)]
+struct PendingImport {
+    import_idx: usize,
+    args: Vec<u64>,
+    /// Byte offset from `wasm_stack` base to the return slot (`retc > 0`).
+    ret_off: usize,
+    retc: u64,
+    /// `u64::MAX` when `_start` itself is an imported function.
+    resume_pc_off: u64,
+    /// `None` => call must be re-invoked (`Turn::Again`); `Some(v)` => resume with `v`.
+    answer: Option<u32>,
+}
+
+struct RuntimeState {
+    bundle_code_base: u64,
+    bundle: *const BundleMeta,
+    meta: *const StampedModuleMeta,
+    sh: *mut Shared,
+    proc: *mut Process,
+    wasm_stack_base: u64,
+    linear_mem: Vec<u8>,
+    globals: Vec<[u8; 16]>,
+    tables: Vec<Vec<Option<u32>>>,
+    dropped_data: Vec<bool>,
+    last_stop: Option<Stop>,
+    pending_import: Option<PendingImport>,
+}
+
+struct NativeInstance<'a> {
+    ctx: &'a mut NativeCtx,
+    rt: &'a mut RuntimeState,
+}
+
+impl Instance for NativeInstance<'_> {
+    fn memory(&mut self) -> &mut [u8] {
+        let meta = unsafe { &*self.rt.meta };
+        if meta.has_memory_export {
+            &mut self.rt.linear_mem
+        } else {
+            &mut []
+        }
+    }
+    fn fuel(&mut self) -> i64 {
+        self.ctx.fuel
+    }
+    fn set_fuel(&mut self, value: i64) {
+        self.ctx.fuel = value;
+    }
+}
+
+struct BundleSpawner {
+    bundle_code_base: u64,
+    bundle: *const BundleMeta,
+}
+
+fn find_module<'a>(bundle: &'a BundleMeta, sh: &Shared, exe: usize) -> Result<&'a StampedModuleMeta, Stop> {
+    let of = &sh.executables[exe];
+    let hash = chronolog_wasi_proof_core::cas::blob_dag_hash(&of.module);
+    let max_mem = sh.program_memory(&of.limits);
+    bundle
+        .modules
+        .iter()
+        .find(|m| m.module_hash == hash && m.max_memory_bytes == max_mem)
+        .ok_or_else(|| Stop::Unsupported(alloc::string::String::from("child module not in Mode B bundle")))
+}
+
+impl Spawner for BundleSpawner {
+    fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process, caller: Option<usize>) -> Result<ProcessEnd, Stop> {
+        let bundle = unsafe { &*self.bundle };
+        let meta = find_module(bundle, sh, exe)?;
+        let schedule = core::mem::take(&mut sh.schedule);
+        let (result, mut owned) = run_native_job(self.bundle_code_base, bundle, core::mem::take(sh), meta, child, caller);
+        owned.schedule = schedule;
+        *sh = owned;
+        result
+    }
+}
+
+extern "C" fn abi_call_import(
+    ctx_ptr: *mut NativeCtx,
+    import_idx: u64,
+    arg_ptr: *const u8,
+    argc: u64,
+    ret_ptr: *mut u8,
+    retc: u64,
+    resume_pc_off: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let rt = unsafe { &mut *ctx.rt };
+    let meta = unsafe { &*rt.meta };
+    let (imp_mod, imp_name, type_idx) = &meta.imports[import_idx as usize];
+    let sig = &meta.types[*type_idx as usize];
+    let mut args = Vec::with_capacity(argc as usize);
+    for i in 0..argc as usize {
+        let p = unsafe { arg_ptr.add(i * SLOT_BYTES as usize) as *const u64 };
+        let raw = unsafe { *p };
+        let v = match sig.params[i] {
+            ValType::I32 => u64::from(raw as u32),
+            ValType::I64 => raw,
+            _ => 0,
+        };
+        args.push(v);
+    }
+    let sh = unsafe { &mut *rt.sh };
+    let proc = unsafe { &mut *rt.proc };
+    let mut sp = BundleSpawner { bundle_code_base: rt.bundle_code_base, bundle: rt.bundle };
+    let mut inst = NativeInstance { ctx, rt };
+    match proc.call(sh, &mut sp, &mut inst, imp_mod, imp_name, &args) {
+        Ok(v) => {
+            if retc > 0 {
+                unsafe { *(ret_ptr as *mut i64) = i64::from(v as i32) };
+            }
+            0
+        }
+        Err(Stop::Turn(how)) => {
+            let answer = (*how == Turn::After).then_some(0);
+            let ret_off = if retc > 0 {
+                (ret_ptr as u64).wrapping_sub(inst.rt.wasm_stack_base) as usize
+            } else {
+                0
+            };
+            inst.ctx.resume_pc_off = resume_pc_off;
+            inst.rt.pending_import = Some(PendingImport {
+                import_idx: import_idx as usize,
+                args,
+                ret_off,
+                retc,
+                resume_pc_off,
+                answer,
+            });
+            inst.rt.last_stop = Some(Stop::Turn(how));
+            2
+        }
+        Err(stop) => {
+            inst.ctx.resume_pc_off = resume_pc_off;
+            inst.rt.last_stop = Some(stop);
+            2
+        }
+    }
+}
+
+extern "C" fn abi_memory_grow(ctx_ptr: *mut NativeCtx, delta: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let rt = unsafe { &mut *ctx.rt };
+    let meta = unsafe { &*rt.meta };
+    let d = u64::from(delta as u32);
+    let cur = (rt.linear_mem.len() / PAGE_SIZE) as u64;
+    let max_pages = meta.memory.as_ref().map_or(0, |m| u64::from(m.max_pages));
+    if cur.checked_add(d).is_none_or(|next| next > max_pages) {
+        (-1i64) as u64
+    } else {
+        let new_len = (cur + d) as usize * PAGE_SIZE;
+        let mut next = alloc_fresh_zeroed(new_len);
+        next[..rt.linear_mem.len()].copy_from_slice(&rt.linear_mem);
+        rt.linear_mem = next;
+        ctx.mem_base = rt.linear_mem.as_mut_ptr() as u64;
+        ctx.mem_size = rt.linear_mem.len() as u64;
+        cur
+    }
+}
+
+extern "C" fn abi_memory_copy(ctx_ptr: *mut NativeCtx, dst: u64, src: u64, len: u64) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    let (d, s, n) = (dst as u32 as usize, src as u32 as usize, len as u32 as usize);
+    if d.checked_add(n).is_none_or(|e| e > rt.linear_mem.len())
+        || s.checked_add(n).is_none_or(|e| e > rt.linear_mem.len())
+    {
+        1
+    } else {
+        rt.linear_mem.copy_within(s..s + n, d);
+        0
+    }
+}
+
+extern "C" fn abi_memory_fill(ctx_ptr: *mut NativeCtx, dst: u64, val: u64, len: u64) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    let (d, v, n) = (dst as u32 as usize, val as u8, len as u32 as usize);
+    if d.checked_add(n).is_none_or(|e| e > rt.linear_mem.len()) {
+        1
+    } else {
+        rt.linear_mem[d..d + n].fill(v);
+        0
+    }
+}
+
+extern "C" fn abi_memory_init(ctx_ptr: *mut NativeCtx, seg: u64, dst: u64, src: u64, len: u64) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    let meta = unsafe { &*rt.meta };
+    let (seg, d, s, n) = (seg as usize, dst as u32 as usize, src as u32 as usize, len as u32 as usize);
+    let data: &[u8] = if rt.dropped_data[seg] { &[] } else { &meta.data_segments[seg].bytes };
+    if d.checked_add(n).is_none_or(|e| e > rt.linear_mem.len())
+        || s.checked_add(n).is_none_or(|e| e > data.len())
+    {
+        1
+    } else {
+        rt.linear_mem[d..d + n].copy_from_slice(&data[s..s + n]);
+        0
+    }
+}
+
+extern "C" fn abi_data_drop(ctx_ptr: *mut NativeCtx, seg: u64) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    rt.dropped_data[seg as usize] = true;
+    0
+}
+
+extern "C" fn abi_table_get(ctx_ptr: *mut NativeCtx, table: u64, idx: u64, dst_ptr: *mut u8) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    let Some(&val) = rt.tables[table as usize].get(idx as u32 as usize) else { return 1 };
+    unsafe { *(dst_ptr as *mut i64) = val.map_or(-1i64, i64::from) };
+    0
+}
+
+extern "C" fn abi_table_set(ctx_ptr: *mut NativeCtx, table: u64, idx: u64, val_ptr: *const u8) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    let raw = unsafe { *(val_ptr as *const i64) };
+    let Some(slot) = rt.tables[table as usize].get_mut(idx as u32 as usize) else { return 1 };
+    *slot = if raw < 0 { None } else { Some(raw as u32) };
+    0
+}
+
+extern "C" fn abi_global_get(ctx_ptr: *mut NativeCtx, idx: u64, dst_ptr: *mut u8) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    unsafe { core::ptr::copy_nonoverlapping(rt.globals[idx as usize].as_ptr(), dst_ptr, 16) };
+    0
+}
+
+extern "C" fn abi_global_set(ctx_ptr: *mut NativeCtx, idx: u64, src_ptr: *const u8) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    unsafe { core::ptr::copy_nonoverlapping(src_ptr, rt.globals[idx as usize].as_mut_ptr(), 16) };
+    0
+}
+
+extern "C" fn abi_call_indirect(ctx_ptr: *mut NativeCtx, table: u64, idx: u64, type_idx: u64) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    let meta = unsafe { &*rt.meta };
+    let Some(&Some(target_fn)) = rt.tables[table as usize].get(idx as u32 as usize) else { return u64::MAX };
+    if meta.types[meta.func_type_indices[target_fn as usize] as usize] != meta.types[type_idx as usize] {
+        return u64::MAX;
+    }
+    let num_imports = meta.imports.len() as u32;
+    if target_fn < num_imports {
+        (1u64 << 63) | u64::from(target_fn)
+    } else {
+        u64::from(meta.func_offsets[(target_fn - num_imports) as usize])
+    }
+}
+
+extern "C" fn abi_float_un(op_id: u64, src: u64) -> u64 {
+    eval_host_float_un(op_id as u32, src)
+}
+
+extern "C" fn abi_float_bin(op_id: u64, lhs: u64, rhs: u64) -> u64 {
+    eval_host_float_bin(op_id as u32, lhs, rhs)
+}
+
+extern "C" fn abi_conv(op_id: u64, src: u64, out_ptr: *mut u8) -> u64 {
+    match eval_host_conv(op_id as u32, src) {
+        Ok(v) => {
+            unsafe { *(out_ptr as *mut u64) = v };
+            0
+        }
+        Err(_) => 1,
+    }
+}
+
+extern "C" fn abi_simd_op(
+    ctx_ptr: *mut NativeCtx,
+    kind: u64,
+    sub_and_lane: u64,
+    dst_ptr: *mut u8,
+    a_ptr: *const u8,
+    b_ptr: *const u8,
+    c_or_off: u64,
+    extra: u64,
+) -> u64 {
+    let rt = unsafe { &mut *(*ctx_ptr).rt };
+    let sub = (sub_and_lane & 0xff) as u8;
+    let lane = ((sub_and_lane >> 8) & 0xff) as u8;
+    let read_v128 = |p: *const u8| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        unsafe { core::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), 16) };
+        out
+    };
+    let read_u64 = |p: *const u8| -> u64 { unsafe { *(p as *const u64) } };
+    let write_v128 = |p: *mut u8, v: &[u8; 16]| unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), p, 16) };
+    match kind as u32 {
+        1 => {
+            let addr = read_u64(a_ptr) as u32;
+            let len = simd::simd_mem_bytes(sub);
+            let Some(start) = u64::from(addr).checked_add(c_or_off) else { return 1 };
+            let Some(end) = start.checked_add(len as u64) else { return 1 };
+            if end > rt.linear_mem.len() as u64 { return 1; }
+            write_v128(dst_ptr, &simd::eval_simd_load(sub, &rt.linear_mem[start as usize..end as usize]));
+            0
+        }
+        2 => {
+            let addr = read_u64(a_ptr) as u32;
+            let vec = read_v128(b_ptr);
+            let len = simd::simd_mem_bytes(sub);
+            let Some(start) = u64::from(addr).checked_add(c_or_off) else { return 1 };
+            let Some(end) = start.checked_add(len as u64) else { return 1 };
+            if end > rt.linear_mem.len() as u64 { return 1; }
+            write_v128(dst_ptr, &simd::eval_simd_load_lane(sub, lane, vec, &rt.linear_mem[start as usize..end as usize]));
+            0
+        }
+        3 => {
+            let addr = read_u64(dst_ptr as *const u8) as u32;
+            let val = read_v128(a_ptr);
+            let Some(start) = u64::from(addr).checked_add(c_or_off) else { return 1 };
+            let Some(end) = start.checked_add(16) else { return 1 };
+            if end > rt.linear_mem.len() as u64 { return 1; }
+            rt.linear_mem[start as usize..end as usize].copy_from_slice(&val);
+            0
+        }
+        4 => {
+            let addr = read_u64(dst_ptr as *const u8) as u32;
+            let vec = read_v128(a_ptr);
+            let slice = simd::eval_simd_store_lane_slice(sub, lane, &vec);
+            let Some(start) = u64::from(addr).checked_add(c_or_off) else { return 1 };
+            let Some(end) = start.checked_add(slice.len() as u64) else { return 1 };
+            if end > rt.linear_mem.len() as u64 { return 1; }
+            rt.linear_mem[start as usize..end as usize].copy_from_slice(slice);
+            0
+        }
+        5 => {
+            let mut lanes = [0u8; 16];
+            lanes[0..8].copy_from_slice(&c_or_off.to_le_bytes());
+            lanes[8..16].copy_from_slice(&extra.to_le_bytes());
+            write_v128(dst_ptr, &simd::eval_shuffle(read_v128(a_ptr), read_v128(b_ptr), lanes));
+            0
+        }
+        6 => { write_v128(dst_ptr, &simd::eval_splat(sub, read_u64(a_ptr))); 0 }
+        7 => {
+            let v = read_v128(a_ptr);
+            let out: u64 = match sub {
+                0x1d => simd::eval_extract_i64(lane, v) as u64,
+                0x1f => u64::from(simd::eval_extract_f32(lane, v)),
+                0x21 => simd::eval_extract_f64(lane, v),
+                _ => i64::from(simd::eval_extract_i32(sub, lane, v)) as u64,
+            };
+            unsafe { *(dst_ptr as *mut u64) = out };
+            0
+        }
+        8 => { write_v128(dst_ptr, &simd::eval_replace_lane(sub, lane, read_v128(a_ptr), read_u64(b_ptr))); 0 }
+        9 => { unsafe { *(dst_ptr as *mut i64) = i64::from(simd::eval_to_i32(sub, read_v128(a_ptr))) }; 0 }
+        10 => { write_v128(dst_ptr, &simd::eval_shift(sub, read_v128(a_ptr), read_u64(b_ptr) as u32)); 0 }
+        11 => { write_v128(dst_ptr, &simd::eval_unary(sub, read_v128(a_ptr))); 0 }
+        12 => { write_v128(dst_ptr, &simd::eval_binary(sub, read_v128(a_ptr), read_v128(b_ptr))); 0 }
+        13 => { write_v128(dst_ptr, &simd::eval_bitselect(read_v128(a_ptr), read_v128(b_ptr), read_v128(c_or_off as *const u8))); 0 }
+        _ => 1,
+    }
+}
+
+fn eval_const_bytes(c: &ConstExpr, globals: &[[u8; 16]]) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    match c {
+        ConstExpr::I32(v) => b[0..8].copy_from_slice(&i64::from(*v).to_le_bytes()),
+        ConstExpr::I64(v) => b[0..8].copy_from_slice(&v.to_le_bytes()),
+        ConstExpr::F32(bits) => b[0..8].copy_from_slice(&u64::from(*bits).to_le_bytes()),
+        ConstExpr::F64(bits) => b[0..8].copy_from_slice(&bits.to_le_bytes()),
+        ConstExpr::V128(v) => b = *v,
+        ConstExpr::RefNull(_) => b[0..8].copy_from_slice(&(-1i64).to_le_bytes()),
+        ConstExpr::RefFunc(i) => b[0..8].copy_from_slice(&u64::from(*i).to_le_bytes()),
+        ConstExpr::GlobalGet(i) => b = globals[*i as usize],
+    }
+    b
+}
+
+/// Complete live state of one native RV64IM coroutine process.
+struct NativeLive {
+    bundle_code_base: u64,
+    bundle: *const BundleMeta,
+    meta: *const StampedModuleMeta,
+    wasm_stack: Vec<u64>,
+    fp_stack: Vec<u64>,
+    rt: RuntimeState,
+    ctx: NativeCtx,
+    started: bool,
+}
+
+impl NativeLive {
+    fn instantiate(
+        bundle_code_base: u64,
+        bundle: *const BundleMeta,
+        meta: *const StampedModuleMeta,
+    ) -> Result<Self, Stop> {
+        let meta_ref = unsafe { &*meta };
+        if !meta_ref.segments_fit {
+            return Err(Stop::Trapped);
+        }
+        let mut globals = Vec::with_capacity(meta_ref.globals.len());
+        for g in &meta_ref.globals {
+            globals.push(eval_const_bytes(&g.init, &globals));
+        }
+        let mut tables: Vec<Vec<Option<u32>>> =
+            meta_ref.tables.iter().map(|t| vec![None; t.initial as usize]).collect();
+        for elem in &meta_ref.elements {
+            if let (Some(ti), Some(off_expr)) = (elem.table_idx, &elem.offset) {
+                let off = u64::from_le_bytes(eval_const_bytes(off_expr, &globals)[0..8].try_into().unwrap()) as u32 as usize;
+                let table = &mut tables[ti as usize];
+                if off.checked_add(elem.items.len()).is_none_or(|end| end > table.len()) {
+                    return Err(Stop::Trapped);
+                }
+                table[off..off + elem.items.len()].copy_from_slice(&elem.items);
+            }
+        }
+        let mut linear_mem = match &meta_ref.memory {
+            Some(m) => alloc_fresh_zeroed(m.initial_pages as usize * PAGE_SIZE),
+            None => Vec::new(),
+        };
+        let mut dropped_data = vec![false; meta_ref.data_segments.len()];
+        for (i, seg) in meta_ref.data_segments.iter().enumerate() {
+            if let Some(off_expr) = &seg.offset {
+                let off = u64::from_le_bytes(eval_const_bytes(off_expr, &globals)[0..8].try_into().unwrap()) as u32 as usize;
+                if off.checked_add(seg.bytes.len()).is_none_or(|end| end > linear_mem.len()) {
+                    return Err(Stop::Trapped);
+                }
+                linear_mem[off..off + seg.bytes.len()].copy_from_slice(&seg.bytes);
+                dropped_data[i] = true;
+            }
+        }
+
+        let mut wasm_stack = alloc_fresh_zeroed_u64(WASM_STACK_BYTES / 8);
+        let mut fp_stack = alloc_fresh_zeroed_u64(FP_STACK_BYTES / 8);
+        let wasm_base = wasm_stack.as_mut_ptr() as u64;
+        let fp_base = fp_stack.as_mut_ptr() as u64;
+
+        let mem_base = linear_mem.as_mut_ptr() as u64;
+        let mem_size = linear_mem.len() as u64;
+
+        let rt = RuntimeState {
+            bundle_code_base,
+            bundle,
+            meta,
+            sh: core::ptr::null_mut(),
+            proc: core::ptr::null_mut(),
+            wasm_stack_base: wasm_base,
+            linear_mem,
+            globals,
+            tables,
+            dropped_data,
+            last_stop: None,
+            pending_import: None,
+        };
+        let ctx = NativeCtx {
+            mem_base,
+            mem_size,
+            fuel: 0,
+            depth: 0,
+            sp_wasm: wasm_base,
+            fp_stack: fp_base,
+            resume_pc_off: 0,
+            code_base: bundle_code_base + u64::from(meta_ref.code_rel_off),
+            status: 0,
+            trap_kind: 0,
+            br_tables_base: meta_ref.br_table_offsets.as_ptr() as u64,
+            rt: core::ptr::null_mut(),
+        };
+        Ok(Self {
+            bundle_code_base,
+            bundle,
+            meta,
+            wasm_stack,
+            fp_stack,
+            rt,
+            ctx,
+            started: false,
+        })
+    }
+
+    fn memory_bytes(&self) -> u64 {
+        let meta = unsafe { &*self.meta };
+        if meta.has_memory_export {
+            self.rt.linear_mem.len() as u64
+        } else {
+            0
+        }
+    }
+
+    fn answer_pending(&mut self, value: u32, writes: &[(usize, &[u8])]) {
+        for (from, bytes) in writes {
+            self.rt.linear_mem[*from..*from + bytes.len()].copy_from_slice(bytes);
+        }
+        if let Some(p) = &mut self.rt.pending_import {
+            p.answer = Some(value);
+        }
+    }
+
+    /// True O(state) `fork()`: clones linear memory + live prefix of `wasm_stack`/`fp_stack`
+    /// with pointer relocation and ZERO replay of prior host calls.
+    fn fork_clone(&self) -> Self {
+        let mut linear_mem = alloc_fresh_zeroed(self.rt.linear_mem.len());
+        linear_mem.copy_from_slice(&self.rt.linear_mem);
+
+        let parent_wasm_base = self.wasm_stack.as_ptr() as u64;
+        let parent_fp_base = self.fp_stack.as_ptr() as u64;
+
+        let used_wasm_bytes = (self.ctx.sp_wasm.wrapping_sub(parent_wasm_base) as usize)
+            .saturating_add(FORK_FRAME_SLACK_BYTES)
+            .min(WASM_STACK_BYTES);
+        let used_wasm_words = (used_wasm_bytes + 7) / 8;
+        let mut wasm_stack = alloc_fresh_zeroed_u64(WASM_STACK_BYTES / 8);
+        wasm_stack[..used_wasm_words].copy_from_slice(&self.wasm_stack[..used_wasm_words]);
+
+        let used_fp_bytes = (self.ctx.fp_stack.wrapping_sub(parent_fp_base) as usize).min(FP_STACK_BYTES);
+        let used_fp_words = (used_fp_bytes + 7) / 8;
+        let mut fp_stack = alloc_fresh_zeroed_u64(FP_STACK_BYTES / 8);
+        fp_stack[..used_fp_words].copy_from_slice(&self.fp_stack[..used_fp_words]);
+
+        let child_wasm_base = wasm_stack.as_mut_ptr() as u64;
+        let child_fp_base = fp_stack.as_mut_ptr() as u64;
+        let wasm_delta = child_wasm_base.wrapping_sub(parent_wasm_base);
+        let fp_delta = child_fp_base.wrapping_sub(parent_fp_base);
+
+        // Relocate `saved_s11` (word 1) and `ret_dst_ptr` (word 2 when `ret_count > 0`) on `fp_stack`.
+        let num_frames = used_fp_bytes / (CALL_FRAME_BYTES as usize);
+        for f in 0..num_frames {
+            fp_stack[f * 4 + 1] = fp_stack[f * 4 + 1].wrapping_add(wasm_delta);
+            if fp_stack[f * 4 + 3] != 0 {
+                fp_stack[f * 4 + 2] = fp_stack[f * 4 + 2].wrapping_add(wasm_delta);
+            }
+        }
+
+        let mem_base = linear_mem.as_mut_ptr() as u64;
+        let mem_size = linear_mem.len() as u64;
+        let rt = RuntimeState {
+            bundle_code_base: self.bundle_code_base,
+            bundle: self.bundle,
+            meta: self.meta,
+            sh: core::ptr::null_mut(),
+            proc: core::ptr::null_mut(),
+            wasm_stack_base: child_wasm_base,
+            linear_mem,
+            globals: self.rt.globals.clone(),
+            tables: self.rt.tables.clone(),
+            dropped_data: self.rt.dropped_data.clone(),
+            last_stop: None,
+            pending_import: self.rt.pending_import.clone(),
+        };
+        let ctx = NativeCtx {
+            mem_base,
+            mem_size,
+            fuel: self.ctx.fuel,
+            depth: self.ctx.depth,
+            sp_wasm: self.ctx.sp_wasm.wrapping_add(wasm_delta),
+            fp_stack: self.ctx.fp_stack.wrapping_add(fp_delta),
+            resume_pc_off: self.ctx.resume_pc_off,
+            code_base: self.ctx.code_base,
+            status: 0,
+            trap_kind: 0,
+            br_tables_base: self.ctx.br_tables_base,
+            rt: core::ptr::null_mut(),
+        };
+        Self {
+            bundle_code_base: self.bundle_code_base,
+            bundle: self.bundle,
+            meta: self.meta,
+            wasm_stack,
+            fp_stack,
+            rt,
+            ctx,
+            started: self.started,
+        }
+    }
+
+    fn step(&mut self, sh: &mut Shared, proc: &mut Process) -> Result<Option<Turn>, End> {
+        let meta = unsafe { &*self.meta };
+        self.rt.sh = sh as *mut Shared;
+        self.rt.proc = proc as *mut Process;
+        self.rt.wasm_stack_base = self.wasm_stack.as_ptr() as u64;
+        self.ctx.mem_base = self.rt.linear_mem.as_mut_ptr() as u64;
+        self.ctx.mem_size = self.rt.linear_mem.len() as u64;
+        self.ctx.br_tables_base = meta.br_table_offsets.as_ptr() as u64;
+        self.ctx.rt = &mut self.rt as *mut RuntimeState;
+
+        let resume_off = if !self.started {
+            self.started = true;
+            let Some(start_fn) = meta.start_func else {
+                return Err(End::Rejected);
+            };
+            let num_imports = meta.imports.len() as u32;
+            if start_fn < num_imports {
+                let sig = &meta.types[meta.func_type_indices[start_fn as usize] as usize];
+                let args = vec![0u64; sig.params.len()];
+                let (imp_mod, imp_name, _) = &meta.imports[start_fn as usize];
+                let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle };
+                let mut inst = NativeInstance { ctx: &mut self.ctx, rt: &mut self.rt };
+                return match proc.call(sh, &mut sp, &mut inst, imp_mod, imp_name, &args) {
+                    Ok(_) => Err(End::Returned),
+                    Err(Stop::Turn(how)) => {
+                        let answer = (*how == Turn::After).then_some(0);
+                        self.rt.pending_import = Some(PendingImport {
+                            import_idx: start_fn as usize,
+                            args,
+                            ret_off: 0,
+                            retc: 0,
+                            resume_pc_off: u64::MAX,
+                            answer,
+                        });
+                        Ok(Some(*how))
+                    }
+                    Err(stop) => Err(End::Stopped(stop)),
+                };
+            }
+            // Push root frame onto `fp_stack`.
+            self.fp_stack[0] = u64::from(meta.root_return_off);
+            self.fp_stack[1] = self.wasm_stack.as_mut_ptr() as u64;
+            self.fp_stack[2] = 0;
+            self.fp_stack[3] = 0;
+            self.ctx.fp_stack = (self.fp_stack.as_mut_ptr() as u64) + CALL_FRAME_BYTES as u64;
+            u64::from(meta.func_offsets[(start_fn - num_imports) as usize])
+        } else if let Some(pending) = self.rt.pending_import.take() {
+            let value = match pending.answer {
+                Some(v) => v,
+                None => {
+                    let (imp_mod, imp_name, _) = &meta.imports[pending.import_idx];
+                    let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle };
+                    let mut inst = NativeInstance { ctx: &mut self.ctx, rt: &mut self.rt };
+                    match proc.call(sh, &mut sp, &mut inst, imp_mod, imp_name, &pending.args) {
+                        Ok(v) => v,
+                        Err(Stop::Turn(how)) => {
+                            let answer = (*how == Turn::After).then_some(0);
+                            self.rt.pending_import = Some(PendingImport { answer, ..pending });
+                            return Ok(Some(*how));
+                        }
+                        Err(stop) => return Err(End::Stopped(stop)),
+                    }
+                }
+            };
+            if pending.retc > 0 {
+                let dst = (self.rt.wasm_stack_base + pending.ret_off as u64) as *mut i64;
+                unsafe { *dst = i64::from(value as i32) };
+            }
+            if pending.resume_pc_off == u64::MAX {
+                return Err(End::Returned);
+            }
+            pending.resume_pc_off
+        } else {
+            return Err(End::Returned);
+        };
+
+        let mod_code_base = self.bundle_code_base + u64::from(meta.code_rel_off);
+        let enter_addr = mod_code_base + u64::from(meta.entry_trampoline_off);
+        let enter: extern "C" fn(*const HostAbiTable, *mut NativeCtx, u64) -> u64 =
+            unsafe { core::mem::transmute(enter_addr as usize) };
+        let status = enter(&HOST_ABI, &mut self.ctx, resume_off);
+        match status {
+            1 => Err(End::Returned),
+            2 => match self.rt.last_stop.take() {
+                Some(Stop::Turn(how)) => Ok(Some(*how)),
+                Some(stop) => Err(End::Stopped(stop)),
+                None => Err(End::Returned),
+            },
+            3 => Err(End::Trap { depth: self.ctx.depth, grow_refused: false }),
+            _ => Err(End::Trap { depth: self.ctx.depth, grow_refused: false }),
+        }
+    }
+}
+
+fn errno(refused: Refused) -> u32 {
+    match refused {
+        Refused::Again => ERRNO_AGAIN,
+        Refused::NoMemory => ERRNO_NOMEM,
+    }
+}
+
+struct NativeJobProcess {
+    meta: *const StampedModuleMeta,
+    budget: Option<usize>,
+    process: Process,
+    live: Option<NativeLive>,
+}
+
+struct NativeJob {
+    bundle_code_base: u64,
+    bundle: *const BundleMeta,
+    sh: Shared,
+    procs: BTreeMap<u32, NativeJobProcess>,
+    caller: Option<usize>,
+}
+
+fn run_native_job(
+    bundle_code_base: u64,
+    bundle: *const BundleMeta,
+    mut sh: Shared,
+    root_meta: *const StampedModuleMeta,
+    first: Process,
+    caller: Option<usize>,
+) -> (Result<ProcessEnd, Stop>, Shared) {
+    sh.schedule = ProcessSchedule::default();
+    let first = NativeJobProcess { meta: root_meta, budget: sh.budget, process: first, live: None };
+    let mut job = NativeJob {
+        bundle_code_base,
+        bundle,
+        sh,
+        procs: BTreeMap::from([(1, first)]),
+        caller,
+    };
+    let ended = loop {
+        match job.sh.schedule.next() {
+            Pick::Done(end) => break Ok(end),
+            Pick::Deadlock => break Err(Stop::Deadlock),
+            Pick::Run(pid) => {
+                if let Err(stop) = job.turn(pid) {
+                    break Err(stop);
+                }
+            }
+        }
+    };
+    (ended, job.sh)
+}
+
+impl NativeJob {
+    fn finish(&mut self, pid: u32, proc: Option<NativeJobProcess>, end: ProcessEnd) {
+        self.sh.schedule.end(pid, end);
+        if let Some(mut jp) = proc {
+            self.sh.close_handles(jp.process.table_mut());
+        }
+    }
+
+    fn measure(&mut self, pid: u32, bytes: u64) -> bool {
+        let mut youngest = self.sh.schedule.holds(pid, bytes);
+        while let Some(victim) = youngest {
+            let proc = self.procs.remove(&victim);
+            self.finish(victim, proc, ProcessEnd { exit_code: 0, signal: Some(SIGKILL) });
+            youngest = self.sh.schedule.over();
+        }
+        self.sh.schedule.live(pid)
+    }
+
+    fn turn(&mut self, pid: u32) -> Result<(), Stop> {
+        let mut proc = self.procs.remove(&pid).expect("a process that runs");
+        self.sh.run_for(proc.budget);
+        let from = self.sh.remaining();
+        let result = self.run(pid, &mut proc);
+        if self.sh.schedule.crowded() && from - self.sh.remaining() >= PROCESS_TURN_FUEL {
+            return Err(Stop::Unsupported(alloc::string::String::from("a long turn of a process that others wait for")));
+        }
+        let ended = match result {
+            Ok(None) => {
+                if self.sh.schedule.live(pid) {
+                    self.procs.insert(pid, proc);
+                } else {
+                    self.sh.close_handles(proc.process.table_mut());
+                }
+                return Ok(());
+            }
+            Ok(Some(code)) => ProcessEnd { exit_code: code, signal: None },
+            Err(Stop::FuelLimit) => return self.spent(pid, proc),
+            Err(stop) => return Err(stop),
+        };
+        self.finish(pid, Some(proc), ended);
+        Ok(())
+    }
+
+    fn spent(&mut self, pid: u32, proc: NativeJobProcess) -> Result<(), Stop> {
+        self.sh.run_for(proc.budget);
+        let out = self.sh.used_up(proc.budget).filter(|&out| !self.sh.budgets(self.caller).any(|b| b == out)).ok_or(Stop::FuelLimit)?;
+        self.procs.insert(pid, proc);
+        let users: Vec<u32> = self.procs.iter().filter(|(_, p)| self.sh.budgets(p.budget).any(|b| b == out)).map(|(&pid, _)| pid).collect();
+        for pid in users.into_iter().rev() {
+            let proc = self.procs.remove(&pid);
+            self.finish(pid, proc, ProcessEnd { exit_code: 0, signal: Some(SIGXCPU) });
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, pid: u32, proc: &mut NativeJobProcess) -> Result<Option<i32>, Stop> {
+        if proc.live.is_none() {
+            proc.live = Some(NativeLive::instantiate(self.bundle_code_base, self.bundle, proc.meta)?);
+        }
+        let bytes = proc.live.as_ref().map_or(0, NativeLive::memory_bytes);
+        if !self.measure(pid, bytes) {
+            return Ok(None);
+        }
+        let live = proc.live.as_mut().expect("live");
+        {
+            let mut inst = NativeInstance { ctx: &mut live.ctx, rt: &mut live.rt };
+            self.sh.sync_to(&mut inst);
+        }
+        let ran = live.step(&mut self.sh, &mut proc.process);
+        let how = match ran {
+            Ok(Some(how)) => how,
+            Ok(None) => return Ok(None),
+            Err(end) => {
+                let mut inst = NativeInstance { ctx: &mut live.ctx, rt: &mut live.rt };
+                return classify(&mut self.sh, &mut inst, end).map(Some);
+            }
+        };
+        let meta = unsafe { &*proc.meta };
+        if meta.whole {
+            let call = match how {
+                Turn::Again | Turn::After => "wait",
+                Turn::Start { .. } => "posix_spawn",
+                Turn::Fork { .. } => "fork",
+            };
+            return Err(Stop::Unsupported(alloc::format!("{call} of a program that cannot stop")));
+        }
+        match how {
+            Turn::Again | Turn::After => {
+                self.measure(pid, live.memory_bytes());
+            }
+            Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
+                let bundle = unsafe { &*self.bundle };
+                let child_meta = find_module(bundle, &self.sh, exe)? as *const StampedModuleMeta;
+                let ends = self.sh.pipe_ends(&table);
+                match self.sh.schedule.start(pid, Some(&ends)) {
+                    Err(refused) => {
+                        self.sh.close_handles(&mut table);
+                        live.answer_pending(errno(refused), &[]);
+                    }
+                    Ok(child) => {
+                        table.pid = child as i32;
+                        let limits = self.sh.executables[exe].limits.max_fuel;
+                        let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
+                        let (sink, depth) = (proc.process.sink, proc.process.depth());
+                        self.procs.insert(child, NativeJobProcess {
+                            meta: child_meta,
+                            budget,
+                            process: Process::build(launch, table, sink, depth),
+                            live: None,
+                        });
+                        live.answer_pending(0, &[(pid_out as usize, &child.to_le_bytes())]);
+                    }
+                }
+                self.measure(pid, live.memory_bytes());
+            }
+            Turn::Fork { pid_out } => {
+                if self.measure(pid, live.memory_bytes()) {
+                    let memory = live.memory_bytes();
+                    let pages = live.rt.linear_mem.chunks(COPY_PAGE).filter(|page| page.iter().any(|&b| b != 0)).count();
+                    self.sh.charge_work((pages * COPY_PAGE) as u64 + memory / 64)?;
+                    match self.sh.schedule.start(pid, None) {
+                        Err(refused) => {
+                            live.answer_pending(errno(refused), &[]);
+                        }
+                        Ok(child) => {
+                            let mut child_live = live.fork_clone();
+                            child_live.answer_pending(0, &[(pid_out as usize, &[0u8; 4])]);
+                            let child_process = proc.process.fork_clone(&mut self.sh, child as i32);
+                            self.procs.insert(child, NativeJobProcess {
+                                meta: proc.meta,
+                                budget: proc.budget,
+                                process: child_process,
+                                live: Some(child_live),
+                            });
+                            live.answer_pending(0, &[(pid_out as usize, &child.to_le_bytes())]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rust_main() -> ! {
+    let code_vaddr = unsafe { core::ptr::read_volatile(&BUNDLE_HEADER[0]) };
+    let meta_vaddr = unsafe { core::ptr::read_volatile(&BUNDLE_HEADER[1]) };
+    let meta_len = unsafe { core::ptr::read_volatile(&BUNDLE_HEADER[2]) } as usize;
+    assert!((0x7800_0000..0x8000_0000).contains(&code_vaddr), "UNSTAMPED_BASE_ELF");
+    let meta_slice = unsafe { core::slice::from_raw_parts(meta_vaddr as *const u8, meta_len) };
+    let bundle = BundleMeta::decode(meta_slice).expect("BUNDLE_META_INVALID");
+
+    let input = read_witness_input();
+    let (inv, module) = Invocation::decode(&input).expect("WASI_PROCESS_INPUT_INVALID");
+    assert!(module.is_empty(), "SP1 Mode B bundle carries its compiled module(s)");
+    let root_meta = &bundle.modules[0];
+    assert_eq!(inv.program_memory(), root_meta.max_memory_bytes, "SP1_BUNDLE_PROGRAM_MEMORY_MISMATCH");
+
+    let (header, mut sh, launch, stdin) = setup(inv);
+    let root = root_process(&mut sh, launch, stdin);
+    let sink = root.sink;
+    let (result, mut sh) = run_native_job(code_vaddr, &bundle, sh, root_meta, root, None);
+    let res = result.and_then(|end| match end.signal {
+        None => Ok(end.exit_code),
+        Some(_) => Err(Stop::FuelLimit),
+    });
+    let id = ModuleIdentity { module: root_meta.module_hash };
+    let finished = conclude(&header, &id, &mut sh, Some(sink), res).unwrap_or_else(|_| syscall_halt(2));
+    commit_journal_and_halt(&finished.journal)
+}
