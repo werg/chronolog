@@ -82,7 +82,7 @@ const TOUCHED: Readonly<Record<string, Readonly<Record<string, Touched>>>> = {
   // Made at home
   env: Object.fromEntries(Object.keys(DYNAMIC_LINK_FUNCTIONS).map(name => [name, none])),
   wasi_ext: {
-    fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), fd_chmod: none, pipe: at(0, 8), dup2: none, waitpid: at(1, 4), proc_ids: at(0, 8),
+    fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), fd_chmod: none, pipe: at(0, 8), dup2: none, waitpid: at(1, 4), proc_ids: at(0, 8), proc_kill: none, sig_catch: none, sig_next: at(0, 4),
   },
 }
 

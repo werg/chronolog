@@ -41,7 +41,7 @@ import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-u
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
 } from './wasi-held.js'
-import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
+import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, SIGNALS_NOT_ENDING, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
@@ -156,6 +156,8 @@ export interface WasiProcV3Reads {
 
 export interface WasiProcV3Output {
   readonly exitCode: number
+  /** The signal the first process ended itself or was ended by (`proc_kill`): `exitCode` is 128 more. */
+  readonly signal?: number
   readonly stdout: string
   readonly stderr: string
   /** A stream too large to fit the output inline: its bytes as a blob (`stdout`/`stderr` is then empty). */
@@ -224,6 +226,7 @@ const MAX_PURE_MEMO_BYTES = 16 * 1024 * 1024
 const MAX_COMPILED_CACHE = 256
 
 const ERRNO_SUCCESS = 0
+const ERRNO_SRCH = 71
 const ERRNO_ACCES = 2
 const ERRNO_AGAIN = 6
 const ERRNO_BADF = 8
@@ -2067,6 +2070,11 @@ class WasiExitSignal extends Error {
   }
 }
 
+/** A process that ends itself with a signal (`proc_kill`). */
+class WasiSignalled extends Error {
+  constructor(readonly signal: number) { super(`WASI_SIGNAL:${signal}`) }
+}
+
 class WasiGuestTrap extends Error {}
 
 /** Whether `error` ends the run, or stops this device's attempt at it, whichever process it was thrown in. */
@@ -2391,6 +2399,9 @@ interface ProcessState {
   nextFd: number
   rngCounter: number
   lastOut: Uint8Array
+  /** The signals it takes itself (`sig_catch`), and those queued for its `sig_next`, the oldest first. */
+  caught: bigint
+  readonly pending: number[]
 }
 
 /** Where a process has to let others go on. */
@@ -2616,6 +2627,7 @@ function buildProcessHost(
   const ext = new WasiExt(table, {
     memory: u8, dataView: dv, charge: chargeHost,
     scheduler: turn.scheduler, ...(posixProcesses ? { spawnLimits: POSIX_SPAWN_LIMITS } : {}),
+    nextSignal: () => procState.pending.shift() ?? 0,
     write(file, offset, bytes) {
       return changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
     },
@@ -3461,7 +3473,11 @@ function* runJob(
   const make = (pid: number, resolved: ResolvedProgram, given: ProcessLaunch, budget: FuelBudget, table: ExtDescriptors<OpenFd>, from?: JobProcess): JobProcess => {
     const exact = shared.exactTraps && resolved.mod.stoppable !== undefined
     const own = exact ? { ...resolved, mod: exactForm(resolved.mod) } : resolved
-    const state: ProcessState = { table, output, nextFd: from?.state.nextFd ?? 4, rngCounter: 0, lastOut: from?.state.lastOut ?? new Uint8Array(0) }
+    const state: ProcessState = {
+      table, output, nextFd: from?.state.nextFd ?? 4, rngCounter: 0, lastOut: from?.state.lastOut ?? new Uint8Array(0),
+      // A copy has its parent's dispositions, which are in its memory, and no signal that was queued
+      caught: from?.state.caught ?? 0n, pending: [],
+    }
     const stop = (how: NonNullable<ProcessTurn['stop']>): number => {
       turn.stop = how
       if (turn.inside === 0 && host.runtime.calls !== undefined) host.runtime.calls.stopping = true
@@ -3497,6 +3513,27 @@ function* runJob(
         return true
       },
     }
+    if (posixProcesses) Object.assign(turn.scheduler, {
+      catches: (signals: bigint) => { state.caught = signals },
+      kill: (target: number, signal: number): number => {
+        if (signal < 0 || signal > 64) return ERRNO_INVAL
+        if (target <= 0 || !schedule.has(target)) return ERRNO_SRCH
+        const other = procs.get(target)
+        // One that has ended takes no signal
+        if (signal === 0 || other === undefined) return 0
+        const { caught, pending } = other.state
+        if ((caught >> BigInt(signal - 1) & 1n) !== 0n) {
+          if (!pending.includes(signal)) pending.push(signal)
+        } else if (!SIGNALS_NOT_ENDING.has(signal)) {
+          if (other !== proc) finish(other, { exitCode: 0, signal })
+          else {
+            host.syncFuelFromWasm()
+            throw new WasiSignalled(signal)
+          }
+        }
+        return 0
+      },
+    })
     const host = buildProcessHost(shared, own, given, level, budget, state, turn)
     if (own.mod.stoppable === undefined || own.mod.dynamic) letOthersRun(host.imports, turn, () => { others(proc) })
     const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, libraries: from?.libraries ?? new Map<string, OpenLibrary>(), frames: null, image: null, away: null, asked: null, callsAway: 0, staysFor: 0, staysNext: 4 }
@@ -3791,6 +3828,7 @@ function* runJob(
   /** How `proc` ended by `error`; null when that is settled. What ends the run, or this device's part in it, passes on. */
   const ending = (proc: JobProcess, error: unknown): ProcessEnd | null => {
     if (error instanceof EndedProcessError) return null
+    if (error instanceof WasiSignalled) return { exitCode: 0, signal: error.signal }
     if (error instanceof ProgramFuelLimitError) { spent(proc, error); return null }
     if (endsRun(error) || proc.live === null) throw error
     const { host } = proc, { exports } = proc.live
@@ -4300,7 +4338,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (ahead.past) { await answer(); continue }
           options.observer?.fuelRemaining?.(shared.fuel.remaining)
           // The program used the budget its package sets: the run ends as when the run's fuel is out.
-          if (res.signal !== null) {
+          if (res.signal === SIGXCPU) {
             const reads = readsSoFar(vfs, shared)
             options.observer?.reads?.(reads)
             return { output: { rejected: 'wasi:fuel_exhausted' }, reads }
@@ -4315,7 +4353,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const rawCwd = cwdFile !== undefined && cwdFile.byteLength <= 4096 ? (recordedText(cwdFile.bytes()) ?? '').trim() : ''
           const finalCwd = rawCwd.startsWith('/') ? (normPath(rawCwd) ?? undefined) : undefined
           let output: WasiProcV3Output = {
-            exitCode: res.exitCode,
+            ...(res.signal === null ? { exitCode: res.exitCode } : { exitCode: 128 + res.signal, signal: res.signal }),
             stdout: recordedText(res.stdout) ?? '',
             stderr: recordedText(res.stderr) ?? '',
             ...(finalCwd !== undefined ? { cwd: finalCwd } : {}),

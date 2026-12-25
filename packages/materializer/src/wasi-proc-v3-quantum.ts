@@ -3,7 +3,7 @@ import { pushAll } from './push-all.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { moduleRejection } from './wasm-compile-budget.js'
 import {
-  posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WasiExt, type StoredEndpoints, type StoredWasiExt,
+  posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SIGILL, SIGKILL, SIGSEGV, SIGNALS_NOT_ENDING, SIGXCPU, WasiExt, type StoredEndpoints, type StoredWasiExt,
 } from './wasi-ext.js'
 import {
   DEFAULT_MAX_JOB_MEMORY_BYTES, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule,
@@ -133,8 +133,6 @@ const MAX_STDIO_BYTES = 4 * 1024 * 1024
 const KEPT_STDIO_BYTES = 65_536
 /** The longest part of a text that an output too large for its limits keeps (`fitStepOutput`), in UTF-16 units. */
 const STEP_TEXT_TAIL = 32_768
-/** Signals whose default action does not end a process: SIGCHLD, SIGCONT, the stops, SIGURG, SIGWINCH. */
-const SIGNALS_NOT_ENDING: ReadonlySet<number> = new Set([17, 18, 19, 20, 21, 22, 23, 28])
 
 interface StoredContinuationManifest {
   readonly format: typeof WASM_CONTINUATION_CAS_FORMAT

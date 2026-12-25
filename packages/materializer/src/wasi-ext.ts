@@ -6,7 +6,7 @@ import { PROCESS_PIPE_ATOMIC, type PipeEnd, type ProcessSchedule } from './proce
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
-const NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PERM = 63, PIPE = 64
+const NOMEM = 48, NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PERM = 63, PIPE = 64
 const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, MAX_DATAGRAMS = 256
 /** The pipe ends and sockets of a job. */
 const MAX_JOB_ENDPOINTS = 8192
@@ -241,12 +241,20 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly started?: () => number | { readonly pid: number } | undefined
   /** The process may wait for what is outside the job, so its host says how a poll waits. */
   readonly outside?: true
+  /** `kill` of a process of the job: an errno. A process that ends itself does not return. */
+  readonly kill?: (pid: number, signal: number) => number
+  /** The signals that the process takes itself (bit n-1 for signal n): a `kill` queues them for `sig_next`. */
+  readonly catches?: (signals: bigint) => void
 }
 
 /** The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux. */
 export const SIGXCPU = 24
 /** The signals that end a process whose program trapped, and one whose call stack ran out. */
 export const SIGILL = 4, SIGSEGV = 11, SIGKILL = 9
+/** The signals that end nothing by default: SIGCHLD, SIGCONT, SIGURG, SIGWINCH and the stop signals. */
+export const SIGNALS_NOT_ENDING: ReadonlySet<number> = new Set([17, 18, 19, 20, 21, 22, 23, 28])
+/** SIGKILL and SIGSTOP, which no process takes itself. */
+export const SIGNALS_NOT_CAUGHT = 1n << 8n | 1n << 18n
 
 interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
@@ -816,6 +824,18 @@ export class WasiExt<F extends FileDescription> {
       this.host.charge()
       if (!this.valid(out, 4)) return FAULT
       this.put(out, this.host.nextSignal?.() ?? 0)
+      return 0
+    },
+    proc_kill: (pid: number, signal: number) => {
+      this.host.charge()
+      return this.host.scheduler.kill?.(pid, signal) ?? NOSYS
+    },
+    /** The mask's halves: signals 1-32 and 33-64. */
+    sig_catch: (low: number, high: number) => {
+      this.host.charge()
+      const { catches } = this.host.scheduler
+      if (catches === undefined) return NOSYS
+      catches((BigInt(low >>> 0) | BigInt(high >>> 0) << 32n) & ~SIGNALS_NOT_CAUGHT)
       return 0
     },
     /** This process's PID and its parent's (0 for the namespace's first process). */

@@ -10,7 +10,7 @@
 \*   - A process that ends closes its pipe ends, the read end first, and then wakes the parent that waits for it. The job
 \*     goes on after its first process, until nobody is ready.
 \*   - A process may have fuel of its own within its parent's. Where it is used up, all that use it end, the last first.
-\*     Where the memory is, the youngest ends.
+\*     Where the memory is, the youngest ends. `kill` ends any process, in the one-shot runs that have it.
 \*   - In a long-running job a process may wait for something outside: input, a time, an answer. It comes between two steps.
 \*     With `poll` it waits for that or for bytes in the pipe. The job is idle while one waits so, and not at a deadlock.
 \*   - A step may end within a turn. The process is the next then, so no other runs that would not have run (`CutChangesNothing`).
@@ -158,6 +158,12 @@ OutOfMemory ==
   /\ \E y \in P \ {1} : Live(y) /\ (\A q \in P : Live(q) => q <= y) /\ Be(End(Now, y))
   /\ UNCHANGED <<nextPid, cut, child, room, above, left, fuel, buf, sent, got>>
 
+\* The process that runs sends a signal that ends another, or itself: one that waits or is ready, wherever it is
+Kill ==
+  /\ running # 0
+  /\ \E y \in P : Live(y) /\ Be(End(Now, y))
+  /\ UNCHANGED <<nextPid, cut, child, room, above, left, fuel, buf, sent, got>>
+
 \* It waits for something outside the job, and with `poll` for bytes in the pipe as well
 WaitOutside(poll) ==
   /\ running # 0 /\ (poll => (running \in readers /\ buf = 0 /\ writers # {}))
@@ -185,7 +191,7 @@ Over == (Done \/ Deadlock \/ fuel = 0) /\ UNCHANGED vars
 Next ==
   \/ Pick \/ Work(TRUE) \/ Work(FALSE)
   \/ \E ends \in SUBSET {"read", "write"}, own, later \in BOOLEAN : Start(ends, own, later)
-  \/ CloseRead \/ CloseWrite \/ (\E n \in 1..TotalBytes : Write(n) \/ Read(n)) \/ (\E c \in P : Waitpid(c)) \/ Exit \/ OutOfMemory
+  \/ CloseRead \/ CloseWrite \/ (\E n \in 1..TotalBytes : Write(n) \/ Read(n)) \/ (\E c \in P : Waitpid(c)) \/ Exit \/ Kill \/ OutOfMemory
   \/ (Steps /\ ((\E poll \in BOOLEAN : WaitOutside(poll)) \/ Event \/ Cut))
   \/ Over
 

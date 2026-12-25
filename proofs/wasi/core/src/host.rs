@@ -759,6 +759,7 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
         ("sock_connect", "iii"), ("sock_poll", "iii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
         ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
+        ("proc_kill", "ii"), ("sig_catch", "ii"),
     ]),
 ];
 
@@ -1660,6 +1661,11 @@ impl Process {
                     return Ok(ERRNO_INVAL);
                 }
                 turn(Turn::Fork { pid_out: u(1) })
+            }
+            // Signals between processes are `posix-processes-v1`'s, which no proof covers.
+            ("wasi_ext", "proc_kill") | ("wasi_ext", "sig_catch") => {
+                sh.charge_host(inst, 0)?;
+                Ok(ERRNO_NOSYS)
             }
             ("wasi_ext", "setsid") => {
                 sh.charge_host(inst, 0)?;

@@ -168,6 +168,8 @@ export class ProcessSchedule {
   /** How many processes there is a record of. */
   get size(): number { return this.#procs.size }
 
+  /** Whether there is a process `pid`: one that lives, or whose end nobody has asked about. */
+  has(pid: number): boolean { return this.#procs.has(pid) }
   live(pid: number): boolean { return (this.#procs.get(pid)?.state ?? 'ended') !== 'ended' }
   waits(pid: number): boolean { return this.#procs.get(pid)?.state === 'waiting' }
 
