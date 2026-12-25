@@ -83,8 +83,11 @@ A turn's end is needed for programs that spin without waiting. The proof guest d
   compiled engines refuse `wasi_ext.thread_start` by name.
 - **C library:** wasi-sdk's `wasm32-wasip1-threads` libc with libchronolog-posix built for it. What waits there waits in the host.
 - **Libraries loaded with `dlopen`** are built from the same objects as programs and linked without a shared memory. Their atomic instructions
-  are lowered like the program's; one that waits or wakes by itself, not through the C library, is refused. Thread-local variables of a library are one for all threads.
-  *Open:* give each its own, which needs the loader to set them up for threads that are there already.
+  are lowered like the program's; one that waits or wakes by itself, not through the C library, is refused. Each thread has its own
+  thread-local variables of a library. The linker cannot do it: without a shared memory, wasm-ld (LLVM 23) takes their address as a fixed one, and a
+  write goes to the first bytes of memory. So Chronolog OS's toolchain ends a library's link with a step of its own
+  (`packages/nix-autoport/clang/library.c` there): each place that takes `__tls_base` calls a function that finds the calling thread's block, or makes
+  it on its first use, by a pthread key. The runtime has no part in it. Another toolchain needs the same, or a library without such variables.
 - **CPython** is built with threads. The adapters for asyncio, `multiprocessing.Queue` and `run_in_executor` go.
 
 ## Steps
@@ -92,5 +95,5 @@ A turn's end is needed for programs that spin without waiting. The proof guest d
 1. *Done.* The lowering, with a corpus of C programs compared with what the engine's own atomics give for one thread.
 2. *Done.* Threads in one-shot runs and in long-running jobs. A checkpoint has the frames of each in a blob of its own.
 3. *Done.* The proof core, with cases for start, join, mutex, condition variable, time limits, sleep, a deadlock, a trap and a fork.
-4. *Under way.* The libc and `cc` in Chronolog OS; Rust's `std::thread`.
-5. CPython: its own tests `test_threading`, `test_queue`, `test_concurrent_futures`, `test_multiprocessing_fork`.
+4. *Done.* The libc and `cc` in Chronolog OS, C++'s and Rust's `std::thread`, and libraries.
+5. *Under way.* CPython: its own tests `test_threading`, `test_queue`, `test_concurrent_futures`, `test_multiprocessing_fork`.
