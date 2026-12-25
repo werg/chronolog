@@ -25,6 +25,7 @@ const REPOS = [
 const NPM_PACKAGES = [
   '@chronolog/peer-session',
   '@chronolog/pack',
+  '@chronolog/ledger',
   '@chronolog/wasm-os',
   '@chronolog/wasm-os-tools',
   '@chronolog/wasm-os-apps',

@@ -191,6 +191,7 @@ import { encodeLogWire } from './log-wire.js'
 import type { NamedContent } from './named-content.js'
 import type { BlobAsked, ProcessPrefetch } from './process-prefetch.js'
 import { publicNames, type PublicName } from './public-name.js'
+import type * as LogContentProbe from './log-content-probe.js'
 import type { ContentToSend, walkContent as WalkContentFn } from './log-content-probe.js'
 import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
@@ -227,7 +228,9 @@ import type { EarlyAccess, RemovalStands } from './early-word.js'
 import type { BranchBase, PastReads } from './past-reads.js'
 import type { SaidWithRows, SignedAuthority } from './seats-between-logs.js'
 import { type BlobReference, contentRootOf } from './content-bytes.js'
+import type * as LogSessionCheckpoints from './log-session-checkpoints.js'
 import type { LogSessionCheckpointsAccess } from './log-session-checkpoints.js'
+import type * as LogSessionAuthoring from './log-session-authoring.js'
 import type {
   LogSessionAuthoringAccess,
   AuthoredWrite,
@@ -610,12 +613,21 @@ const trials = () => import('./log-session-trials.js')
 const namesNothing = (err: unknown): boolean => /^CONTENT_(?:MISSING|NOT_PUBLIC|UNAVAILABLE|INVALID)\b/u.test(errorMessage(err))
 /** What goes between logs: loaded with the first. */
 const family = () => import('./log-session-family.js')
-/** Authoring and publishing entries: loaded with the first write or seal. */
-const authoring = () => import('./log-session-authoring.js')
+/** Authoring and publishing entries: loaded with the first write or seal, then called synchronously. */
+let authoringModule: typeof LogSessionAuthoring | null = null
+let authoringLoading: Promise<typeof LogSessionAuthoring> | null = null
+const authoring = (): Promise<typeof LogSessionAuthoring> =>
+  authoringModule !== null ? Promise.resolve(authoringModule) : (authoringLoading ??= import('./log-session-authoring.js').then(m => (authoringModule = m)))
 /** Content publication probing: loaded with the first upload or inline check. */
-const contentProbe = () => import('./log-content-probe.js')
+let contentProbeModule: typeof LogContentProbe | null = null
+let contentProbeLoading: Promise<typeof LogContentProbe> | null = null
+const contentProbe = (): Promise<typeof LogContentProbe> =>
+  contentProbeModule !== null ? Promise.resolve(contentProbeModule) : (contentProbeLoading ??= import('./log-content-probe.js').then(m => (contentProbeModule = m)))
 /** Checkpoint export and installation: loaded with the first checkpoint operation. */
-const checkpoints = () => import('./log-session-checkpoints.js')
+let checkpointsModule: typeof LogSessionCheckpoints | null = null
+let checkpointsLoading: Promise<typeof LogSessionCheckpoints> | null = null
+const checkpoints = (): Promise<typeof LogSessionCheckpoints> =>
+  checkpointsModule !== null ? Promise.resolve(checkpointsModule) : (checkpointsLoading ??= import('./log-session-checkpoints.js').then(m => (checkpointsModule = m)))
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
 /** What every entry point of a closed `LogSession` throws (`LogSession.close`). */
 const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { code: 'SESSION_CLOSED' })
@@ -6503,7 +6515,12 @@ export class LogSession {
    * and queued for the next sync.
    */
   authorCommand(params: Parameters<typeof AuthorCommandFn>[1]): Promise<AuthoredWrite> {
-    const write = async (content = params.content) => (await authoring()).authorCommand(this.#authoringAccess, { ...params, ...(content !== undefined ? { content } : {}) })
+    const write = (content = params.content): Promise<AuthoredWrite> => {
+      const args = { ...params, ...(content !== undefined ? { content } : {}) }
+      return authoringModule !== null
+        ? authoringModule.authorCommand(this.#authoringAccess, args)
+        : authoring().then(m => m.authorCommand(this.#authoringAccess, args))
+    }
     const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? [], programs = this.#modulePrograms
     // In a private domain the sealed copies go out of what this device keeps as private, and to a batch program of all that may not lie open
     const sealed = names.length > 0 && programs !== null && this.#states.epochs(params.domain) !== null
@@ -6790,7 +6807,9 @@ export class LogSession {
    * (`CONTENT_UNAVAILABLE`). Content this device lacks, or may not put, is left for the service to judge.
    */
   #publishDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<void> {
-    return authoring().then(m => m.publishDeclaredContent(this.#authoringAccess, domain, entries))
+    return authoringModule !== null
+      ? authoringModule.publishDeclaredContent(this.#authoringAccess, domain, entries)
+      : authoring().then(m => m.publishDeclaredContent(this.#authoringAccess, domain, entries))
   }
 
   /** This device's entries by the request they carry (`ownEntryFor`, `revisedWrite`): several where one was written again. */
@@ -13222,7 +13241,9 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       logId: this.logId,
-      commitAuthored: (domain, draft, options) => authoring().then(m => m.commitAuthored(this.#authoringAccess, domain, draft, options)),
+      commitAuthored: (domain, draft, options) => authoringModule !== null
+        ? authoringModule.commitAuthored(this.#authoringAccess, domain, draft, options)
+        : authoring().then(m => m.commitAuthored(this.#authoringAccess, domain, draft, options)),
       derivationTables: this.#derivationTables,
       overturnedDomains: this.#overturnedDomains,
       foldAnew: domain => this.#foldAnew(domain),
@@ -13266,7 +13287,9 @@ export class LogSession {
       store: this.#store,
       getGroupKey: (...args) => this.getGroupKey(...args),
       keyOf: this.keyOf,
-      sealForNow: items => authoring().then(m => m.sealForNow(this.#authoringAccess, items)),
+      sealForNow: items => authoringModule !== null
+        ? authoringModule.sealForNow(this.#authoringAccess, items)
+        : authoring().then(m => m.sealForNow(this.#authoringAccess, items)),
       publishDeclaredContent: (...args) => this.#publishDeclaredContent(...args),
       prepareInlineDeclaredContent: (domain, entries) => this.#prepareInlineDeclaredContent(domain, entries),
       publishResults: (domain, entries) => { this.#publishResults(domain, entries) },
