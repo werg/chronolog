@@ -416,16 +416,17 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
 - <a id="signals-between-processes"></a>**Signals.** `proc_kill(pid, signal)` of a process of the run, 0 to 64: 0 only
   asks whether it is there; `ESRCH` for a PID that is none (one that ended and is not waited for is still there, and takes
   nothing). `pid` is one process: a libc resolves its own group itself. A signal that the target takes itself is queued
-  for its `sig_next`, once however often it is sent; it does not interrupt a wait, so the target sees it when it next
-  asks. Any other ends the target at once, and `waitpid` reads the signal, except SIGCHLD, SIGCONT, SIGURG, SIGWINCH and
+  for its `sig_next`, once however often it is sent, and ends a wait of the target: its `fd_read`, `fd_write`,
+  `waitpid` or `poll` answers `EAGAIN`, whatever came in since, so that a libc runs the handler and then asks again or
+  answers `EINTR` (a write that had put something in says how much instead). While one is queued none of these waits:
+  what there is to give is given, else it is `EAGAIN`. Any other ends the target at once, and `waitpid` reads the signal, except SIGCHLD, SIGCONT, SIGURG, SIGWINCH and
   the stop signals, which change nothing. A process that ends itself this way does not return from the call; the run's
   first process then ends the run with exit code `128 + n` and `signal: n` in its output. A signal takes effect at the
   sender's call, which has its place in the order of turns, also when the target computes in a worker.
   The host does not see a libc's handlers: `sig_catch(low, high)` names, as a mask of 64 bits (bit `n - 1` for signal
   `n`), the signals that the process handles, ignores or blocks. It replaces the mask; SIGKILL and SIGSTOP are never in
   it. A `fork` keeps it, a `posix_spawn` starts with none. In a long-running job the calls are the same, without the
-  field: the checkpoint keeps each process's mask and the signals queued for it, and a signal the target takes itself
-  ends its wait, as one from the terminal does. What the job's inbox delivers (`ISIG`, proc-tree `signal`) goes by its
+  field: the checkpoint keeps each process's mask and the signals queued for it, and a signal ends a wait in the same way. What the job's inbox delivers (`ISIG`, proc-tree `signal`) goes by its
   own [rules](#a-long-running-job), not by the mask.
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.

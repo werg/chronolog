@@ -296,6 +296,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly catches?: (signals: bigint) => void
   /** The fuel the run has used, by which a time limit passes while others compute. Not of a host that waits `outside`. */
   readonly used?: () => number
+  /** Whether a signal that the process takes itself is queued for it: no call of its then waits, but answers `AGAIN`. */
+  readonly signalled?: () => boolean
   /** Every description that a live process of the job has a descriptor of. */
   readonly open: () => Iterable<F>
 }
@@ -684,12 +686,17 @@ export class WasiExt<F extends FileDescription> {
    */
   private waitForPipes(ends: readonly PipeEnd[], limit: bigint | null): number | null {
     const { scheduler: { schedule, stop, used } } = this.host, { pid } = this.table
+    const timer = schedule.timer(pid)
+    // A time limit that is over is something to deliver, which comes before a signal
+    if (limit !== null && timer?.elapsed === true) return null
+    if (this.signalled()) {
+      schedule.awake(pid)
+      return AGAIN
+    }
     if (limit === null) {
       if (ends.length === 0) return null
       schedule.waitFor(pid, ends)
     } else {
-      const timer = schedule.timer(pid)
-      if (timer?.elapsed === true) return null
       const now = used!(), work = (limit * BigInt(PROCESS_WORK_PER_SECOND) + 999_999_999n) / 1_000_000_000n
       const due = timer?.due ?? now + Number(work < BigInt(Number.MAX_SAFE_INTEGER) ? work : BigInt(Number.MAX_SAFE_INTEGER))
       if (now >= due || !schedule.contended) return null
@@ -697,6 +704,8 @@ export class WasiExt<F extends FileDescription> {
     }
     return stop('again')
   }
+
+  private signalled(): boolean { return this.host.scheduler.signalled?.() === true }
 
   /** The pipe ends that a poll asks about. */
   private polledPipes(inPtr: number, count: number): PipeEnd[] {
@@ -708,13 +717,25 @@ export class WasiExt<F extends FileDescription> {
   private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean): number {
     const { schedule, capacity, stop } = this.host.scheduler, { pid } = this.table
     let size = 0
+    if (wait && schedule.interrupted(pid)) {
+      // A write that had put something in answers with that; anything else only says that there is a signal
+      if (!write || this.table.sent === 0) return AGAIN
+      size = this.table.sent
+      this.table.sent = 0
+      this.host.charge(size + vectors.length * 8)
+      this.put(out, size)
+      return 0
+    }
+    // What can be delivered is; a signal that is queued only takes the place of the wait
+    const waits = wait && !this.signalled()
     if (write) {
       // A write that waits goes in as room comes, and answers with all of it, as on Linux
       for (size = this.table.sent; ;) {
-        const room = schedule.mayWrite(pid, pipe, total - size, wait, capacity)
+        const room = schedule.mayWrite(pid, pipe, total - size, waits, capacity)
         if (room === 'EPIPE') { if (size === 0) return PIPE; else break }
         if (room < Math.min(total - size, 1)) {
-          if (!wait) return AGAIN
+          // One that a signal ends has written what has gone in
+          if (!waits) { if (size === 0) { this.table.sent = 0; return AGAIN } break }
           this.table.sent = size
           return stop('again')
         }
@@ -724,8 +745,8 @@ export class WasiExt<F extends FileDescription> {
       }
       this.table.sent = 0
     } else {
-      const bytes = schedule.read(pid, pipe, total, wait)
-      if (bytes === null) return wait ? stop('again') : AGAIN
+      const bytes = schedule.read(pid, pipe, total, waits)
+      if (bytes === null) return waits ? stop('again') : AGAIN
       for (const vector of vectors) {
         const part = bytes.subarray(size, size + vector.length)
         vector.set(part)
@@ -744,6 +765,10 @@ export class WasiExt<F extends FileDescription> {
     if (count <= 0 || count > MAX_FDS) return { rc: INVAL }
     if (!this.valid(inPtr, count * 48) || !this.valid(outPtr, count * 32) || !this.valid(neventsPtr, 4)) return { rc: FAULT }
     this.host.charge(count * 48, count)
+    if (this.host.scheduler.schedule.interrupted(this.table.pid)) {
+      this.host.scheduler.schedule.awake(this.table.pid)
+      return { rc: AGAIN }
+    }
     const view = this.view()
     const events: { userdata: bigint; error: number; type: number; nbytes: bigint; hangup: boolean }[] = []
     let deadline: bigint | null = null
@@ -833,7 +858,8 @@ export class WasiExt<F extends FileDescription> {
       this.host.charge()
       if (options & ~1) return INVAL
       if (!this.valid(out, 4)) return FAULT
-      const { scheduler } = this.host, wait = !(options & 1), ended = scheduler.schedule.reap(this.table.pid, pid, wait)
+      if (!(options & 1) && this.host.scheduler.schedule.interrupted(this.table.pid)) return AGAIN
+      const { scheduler } = this.host, wait = !(options & 1) && !this.signalled(), ended = scheduler.schedule.reap(this.table.pid, pid, wait)
       if (ended === 'ECHILD') return CHILD
       if (ended === null) return wait ? scheduler.stop('again') : AGAIN
       this.put(out, ended.signal !== null ? ended.signal & 0x7f : (ended.exitCode & 255) << 8)

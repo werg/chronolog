@@ -2050,7 +2050,7 @@ function buildQuantumWasiHost(init: {
     if (signal === 0 || other === undefined) return 0
     if ((other.caught >> BigInt(signal - 1) & 1n) !== 0n) {
       if (!other.pending.includes(signal)) other.pending.push(signal)
-      if (schedule.waits(target)) schedule.wake(target)
+      schedule.interrupt(target)
     } else if (!SIGNALS_NOT_ENDING.has(signal)) {
       if (other === me) throw new WasmContinuationExitSignal(128 + signal, signal)
       const self = me
@@ -2061,6 +2061,7 @@ function buildQuantumWasiHost(init: {
     return 0
   }
   const nextSignal = (): number => {
+    schedule.interrupted(me.pid)
     let signo = me.pending.shift()
     if (signo === undefined) {
       const i = inbox.findIndex(d => signalOf(d) !== 0)
@@ -2558,6 +2559,7 @@ function buildQuantumWasiHost(init: {
       scheduler: {
         schedule, capacity: PROCESS_PIPE_CAPACITY, stop, outside: true,
         catches: (signals: bigint) => { me.caught = signals },
+        signalled: () => me.asksSignals && signalled(),
         kill,
         open: () => [...processes.values()].flatMap(p => [...p.ext.table.files.values()]),
         started() {

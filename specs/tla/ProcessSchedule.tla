@@ -168,6 +168,12 @@ Kill ==
   /\ \E y \in P : Live(y) /\ Be(End(Now, y))
   /\ UNCHANGED <<nextPid, cut, child, room, above, left, fuel, buf, sent, got>>
 
+\* It sends a signal that another takes itself: a wait that one is in ends, whatever it is for
+Interrupt ==
+  /\ running # 0
+  /\ \E y \in P : status[y] \in {"read", "write", "child", "outside", "poll", "sleep", "doze"} /\ Be(Wake(Now, {y}))
+  /\ UNCHANGED <<nextPid, cut, child, room, above, left, fuel, buf, sent, got>>
+
 \* It waits for something outside the job, and with `poll` for bytes in the pipe as well
 WaitOutside(poll) ==
   /\ running # 0 /\ (poll => (running \in readers /\ buf = 0 /\ writers # {}))
@@ -207,7 +213,7 @@ Over == (Done \/ Deadlock \/ fuel = 0) /\ UNCHANGED vars
 Next ==
   \/ Pick \/ Work(TRUE) \/ Work(FALSE)
   \/ \E ends \in SUBSET {"read", "write"}, own, later \in BOOLEAN : Start(ends, own, later)
-  \/ CloseRead \/ CloseWrite \/ (\E n \in 1..TotalBytes : Write(n) \/ Read(n)) \/ (\E c \in P : Waitpid(c)) \/ Exit \/ Kill \/ OutOfMemory
+  \/ CloseRead \/ CloseWrite \/ (\E n \in 1..TotalBytes : Write(n) \/ Read(n)) \/ (\E c \in P : Waitpid(c)) \/ Exit \/ Kill \/ Interrupt \/ OutOfMemory
   \/ (Steps /\ ((\E poll \in BOOLEAN : WaitOutside(poll)) \/ Event \/ Cut))
   \/ (~Steps /\ ((\E doze \in BOOLEAN : Sleep(doze)) \/ Elapse))
   \/ Over

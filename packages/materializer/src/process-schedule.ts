@@ -88,6 +88,8 @@ export interface ProcessScheduleState {
     readonly wait: Wait | null
     readonly end: ProcessEnd | null
     readonly memory: number
+    /** A signal it takes itself ended its wait, and it has not heard of it yet. */
+    readonly interrupted?: true
     /** Its process group and session, where they are not the first process's. */
     readonly group?: number
     readonly session?: number
@@ -110,6 +112,8 @@ export class ProcessSchedule {
   readonly #ready: number[] = [1]
   readonly #procs = new Map<number, Scheduled>([[1, { pid: 1, parent: 0, state: 'ready', wait: null, end: null, memory: 0, session: 1, group: 1, ends: new Map() }]])
   readonly #pipes = new Map<number, Pipe>()
+  /** Whose wait a signal ended: the call that waited answers `AGAIN`, whatever there is to deliver by then. */
+  readonly #interrupted = new Set<number>()
   /**
    * Who has a wait with a time limit that is not over, in a one-shot run: `due`, the work of the run at which it is, and
    * whether it has come. A checkpoint has none: a long-running job waits for the time outside (`OutsideWait.until`).
@@ -128,7 +132,8 @@ export class ProcessSchedule {
       need(pipe > 0 && pipe < state.nextPipe && !s.#pipes.has(pipe))
       s.#pipes.set(pipe, { chunks: bytes.byteLength === 0 ? [] : [bytes], length: bytes.byteLength, read: new Set(), write: new Set() })
     }
-    for (const { pid, parent, wait, end, memory, group = 1, session = 1, ends } of state.processes) {
+    for (const { pid, parent, wait, end, memory, interrupted, group = 1, session = 1, ends } of state.processes) {
+      if (interrupted === true) { need(wait === null && end === null); s.#interrupted.add(pid) }
       need(pid > 0 && pid < state.nextPid && !s.#procs.has(pid) && memory >= 0 && [wait !== null, end !== null, ready.has(pid)].filter(Boolean).length === 1)
       s.#procs.set(pid, { pid, parent, state: end !== null ? 'ended' : wait !== null ? 'waiting' : 'ready', wait, end, memory: end !== null ? 0 : memory, session, group, ends: new Map() })
       if (end !== null) { need(ends.length === 0); continue }
@@ -154,7 +159,7 @@ export class ProcessSchedule {
       nextPid: this.#nextPid, nextPipe: this.#nextPipe, ready: [...this.#ready],
       ...(this.#terminal === 1 ? {} : { terminal: this.#terminal }), ...(this.#cut === null ? {} : { cut: this.#cut }),
       processes: [...this.#procs.values()].sort((a, b) => a.pid - b.pid).map(({ pid, parent, wait, end, memory, group, session, ends }) => ({
-        pid, parent, wait, end, memory: end !== null ? 0 : memory, ...(group === 1 ? {} : { group }), ...(session === 1 ? {} : { session }),
+        pid, parent, wait, end, memory: end !== null ? 0 : memory, ...(this.#interrupted.has(pid) ? { interrupted: true as const } : {}), ...(group === 1 ? {} : { group }), ...(session === 1 ? {} : { session }),
         ends: [...ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1)).map(({ at, count }) => ({ at, count })),
       })),
       pipes: [...this.#pipes].sort(([a], [b]) => a - b).map(([pipe, { chunks, length }]) => {
@@ -222,6 +227,16 @@ export class ProcessSchedule {
 
   /** Something happened outside the job: `pid` looks whether it is what it waits for. */
   wake(pid: number): void { if (this.waits(pid)) this.#wake([this.#procs.get(pid)!]) }
+
+  /** A signal that `pid` takes itself is there: a wait it is in ends. */
+  interrupt(pid: number): void {
+    if (!this.waits(pid)) return
+    this.#interrupted.add(pid)
+    this.wake(pid)
+  }
+
+  /** Whether a signal ended the wait of `pid`, which is told once. */
+  interrupted(pid: number): boolean { return this.#interrupted.delete(pid) }
 
   /** The process that has just begun to wait does not after all. */
   unblock(pid: number): void {
@@ -303,6 +318,7 @@ export class ProcessSchedule {
     const at = this.#ready.indexOf(pid)
     if (at >= 0) this.#ready.splice(at, 1)
     this.#timers.delete(pid)
+    this.#interrupted.delete(pid)
     p.state = 'ended'
     p.wait = null
     p.end = end

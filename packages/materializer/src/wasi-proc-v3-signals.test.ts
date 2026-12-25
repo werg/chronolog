@@ -17,6 +17,7 @@ function program(body: string): Uint8Array {
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
     (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
     (memory (export "memory") 1)
@@ -137,4 +138,42 @@ it('lets a time limit run out at once where all that are beside it wait', async 
   const out = await run(`${child('(call $stuck)')} (call $sleep (i32.const 10000)) ${kill(PID, 9)} (call $wait ${PID})`)
   expect(out.stdout).toBe('00 00 09 ')
   expect(out.usage.wasmOps).toBeLessThan(10_000_000)
+})
+
+/** The child takes SIGTERM itself and says so through the pipe at 16, then `does`. */
+const handles = (does: string) => `(drop (call $pipe (i32.const 16))) (drop (call $pipe (i32.const 24)))
+  ${child(`(drop (call $catch (i32.const 16384) (i32.const 0)))
+    (drop (call $close (i32.load (i32.const 28))))
+    (i32.store (i32.const 0) (i32.const 512)) (i32.store (i32.const 4) (i32.const 1))
+    (drop (call $write (i32.load (i32.const 20)) (i32.const 0) (i32.const 1) (i32.const 8)))
+    ${does}`)}
+  (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
+  (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8)))`
+/** A read of the pipe at 24, which prints its errno and how much came. */
+const READ = `(i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 8)) (i32.store (i32.const 8) (i32.const 0))
+  (call $num (call $read (i32.load (i32.const 24)) (i32.const 0) (i32.const 1) (i32.const 8)))`
+const TAKE = '(drop (call $next (i32.const 44))) (call $num (i32.load (i32.const 44)))'
+
+it('ends the wait of a process for a signal it takes itself, which runs its handler before the call answers', async () => {
+  // The parent signals and closes the pipe the child reads: the read answers AGAIN and the signal is there to take
+  const out = await run(`${handles(`${READ} ${TAKE} (call $exit (i32.const 5))`)} ${kill(PID, 15)} (drop (call $close (i32.load (i32.const 28)))) (call $wait ${PID})`)
+  expect(out.stdout).toBe('00 06 15 00 05 ')
+  // Left open, it is no deadlock either
+  expect((await run(`${handles(`${READ} ${TAKE} (call $exit (i32.const 5))`)} ${kill(PID, 15)} (call $wait ${PID})`)).stdout).toBe('00 06 15 00 05 ')
+})
+
+it('gives the data to a program that goes on waiting after its handler', async () => {
+  const out = await run(`${handles(`${READ} ${TAKE} ${READ} (call $num (i32.load (i32.const 8))) (call $exit (i32.const 5))`)}
+    ${kill(PID, 15)} (i32.store (i32.const 0) (i32.const 512)) (i32.store (i32.const 4) (i32.const 3))
+    (drop (call $write (i32.load (i32.const 28)) (i32.const 0) (i32.const 1) (i32.const 8))) (call $wait ${PID})`)
+  expect(out.stdout).toBe('00 06 15 00 03 00 05 ')
+})
+
+it('ends a waitpid and a sleep so, and no call of a process that takes no signal', async () => {
+  // The child waits for its own child, which computes; then sleeps with a signal queued
+  const out = await run(`${handles(`(if (i32.eqz (call $dofork)) (then (call $stuck)))
+      (call $num (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
+      (call $sleep (i32.const 1000)) ${TAKE} (drop (call $kill (i32.load (i32.const 32)) (i32.const 9))) (call $exit (i32.const 5))`)}
+    ${kill(PID, 15)} (call $wait ${PID})`)
+  expect(out.stdout).toBe('00 06 15 00 05 ')
 })

@@ -3505,6 +3505,7 @@ function* runJob(
       scheduler: {
         schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
         used: () => shared.fuel.used,
+        signalled: () => state.pending.length > 0,
         open: () => [...procs.values()].flatMap(p => [...p.state.table.files.values()]),
         leave() {
           host.syncFuelFromWasm()
@@ -3552,6 +3553,8 @@ function* runJob(
         const { caught, pending } = other.state
         if ((caught >> BigInt(signal - 1) & 1n) !== 0n) {
           if (!pending.includes(signal)) pending.push(signal)
+          // Its wait ends: the call is made again, and answers `AGAIN` if it has nothing to deliver
+          schedule.interrupt(target)
         } else if (!SIGNALS_NOT_ENDING.has(signal)) {
           if (other !== proc) finish(other, { exitCode: 0, signal })
           else {
