@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.5.0] - 2026-12-25
+
+### Outer shell
+
 - **Security: whose rows a domain's programs get is said in the log's authority.** `setSource(name, …, { for: domain })` was an entry of that domain, and the fold
   asked only whether its author may `bind`. So where a quorum gates `bind`, one administrator could still put another log behind a name, and a program that pays by
   what that log says paid by theirs. Now it is the assertion `source` with a `domain`: the quorum, its notice, approvals and seals hold for it as for a program.
