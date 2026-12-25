@@ -4,6 +4,8 @@
  *   node --import tsx tools/wasi-process-proof.ts fixtures          regenerate proofs/wasi/fixtures/cases.json
  *   node --import tsx tools/wasi-process-proof.ts run <scenario.json> print the journal, output and witness
  *   node --import tsx tools/wasi-process-proof.ts input <case> <out.json>  write a case's witness (absolute module paths)
+ *   node --import tsx tools/wasi-process-proof.ts witness <program.wasm> <run.json> <out.json>
+ *       the witness of a program's run (`{ inputs, maxFuel, maxMemoryBytes }`), of the module this runtime makes of it
  *   node --import tsx tools/wasi-process-proof.ts certify <input.json> <prove-dir> <bundle.json>
  *       certificate and `zk verify` bundle from `chronolog-wasi-prover prove` output
  *   node --import tsx tools/wasi-process-proof.ts jet-differential <prover> <work-dir> [case...]
@@ -21,8 +23,8 @@ import process from 'node:process'
 import console from 'node:console'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, type ChronologProgramLimits } from '@chronolog/records'
 import { FIXTURES, generateCases, runScenario, type Case, type Scenario } from '../packages/materializer/src/wasi-process-proof-fixture.js'
-import { putWasiProcessProof, wasiProcessProofBundle, type WasiProcessJetBuild } from '../packages/materializer/src/wasi-process-proof.js'
-import type { WasiProcV3Reads } from '../packages/materializer/src/wasi-proc-v3.js'
+import { putWasiProcessProof, runWasiProcessForProof, wasiProcessProofBundle, type WasiProcessJetBuild } from '../packages/materializer/src/wasi-process-proof.js'
+import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Reads } from '../packages/materializer/src/wasi-proc-v3.js'
 import type { JsonValue } from '@chronolog/protocol'
 
 if (process.argv[2] === 'fixtures') {
@@ -42,6 +44,16 @@ if (process.argv[2] === 'fixtures') {
   input.module = abs(input.module)
   for (const e of input.executables) e.module = abs(e.module)
   await writeFile(process.argv[4], JSON.stringify(input))
+} else if (process.argv[2] === 'witness' && process.argv[5] !== undefined) {
+  const [program, request, out] = process.argv.slice(3) as [string, string, string]
+  const { inputs, ...limits } = JSON.parse(await readFile(request, 'utf8')) as { inputs: Record<string, JsonValue>; maxFuel: number; maxMemoryBytes: number }
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const ref = casRef((await putBlobDag(cas, new Uint8Array(await readFile(program)), 'public')).hash)
+  const run = await runWasiProcessForProof({
+    cas, partition: 'public', context: {}, inputs, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref, ...limits },
+  })
+  await writeFile(out, JSON.stringify(run.input))
+  console.log(JSON.stringify(run.output))
 } else if (process.argv[2] === 'certify' && process.argv[5] !== undefined) {
   const [inputPath, dir, out] = process.argv.slice(3) as [string, string, string]
   const input = JSON.parse(await readFile(inputPath, 'utf8')) as {
