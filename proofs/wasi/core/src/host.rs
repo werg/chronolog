@@ -49,6 +49,7 @@ const ERRNO_NOENT: u32 = 44;
 const ERRNO_NOSPC: u32 = 51;
 const ERRNO_NOSYS: u32 = 52;
 const ERRNO_NOTDIR: u32 = 54;
+const ERRNO_PERM: u32 = 63;
 const ERRNO_NOTTY: u32 = 59;
 const ERRNO_PIPE: u32 = 64;
 const ERRNO_ROFS: u32 = 69;
@@ -1384,12 +1385,13 @@ impl Process {
                 turn(Turn::After)
             }
             ("wasi_snapshot_preview1", "path_symlink")
-            | ("wasi_snapshot_preview1", "path_link")
             | ("wasi_snapshot_preview1", "sock_accept")
             | ("wasi_snapshot_preview1", "sock_recv")
             | ("wasi_snapshot_preview1", "sock_send")
             | ("wasi_snapshot_preview1", "sock_shutdown")
             | ("wasi_snapshot_preview1", "proc_raise") => Ok(ERRNO_NOSYS),
+            // A drive holds no two names of one file
+            ("wasi_snapshot_preview1", "path_link") => Ok(ERRNO_PERM),
             ("wasi_snapshot_preview1", "path_open") => self.path_open(sh, inst, s(0), u(2), u(3), s(4), s(7), u(8)),
             ("wasi_snapshot_preview1", "path_filestat_get") => {
                 sh.charge_host(inst, u64::from(u(3)))?;

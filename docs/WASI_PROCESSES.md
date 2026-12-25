@@ -438,9 +438,9 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   pipes included, as a shell's `<(command)` needs.
 - **Descriptor numbers.** A new descriptor gets the lowest number that is free, as POSIX has it. 3 stays the
   root directory's, also when a program closed it. In the other runs `path_open` counts upwards.
-- **Hard links.** `path_link` is `ENOTSUP`. A drive keeps a file under its path, so a second name
-  would be a second file, and a write to one would not show in the other. Git then renames, and an
-  archiver has to copy. (Without the field it is `ENOSYS`.)
+- **Hard links.** There are none, on the drive or in `/tmp`, in any run: `path_link` is `EPERM`, as on a file system
+  without them. A drive keeps a file under its path, so a second name would be a second file, and a write to one would
+  not show in the other. A program falls back on a rename or a copy.
 - **Modes and times.** `path_chmod(dirfd, path, len, mode)` and `fd_chmod(fd, mode)` set a mode, and
   `fd_filestat_set_times` and `path_filestat_set_times` a modification time (an access time reads as
   the modification time). A linked program (a module that exports `_start`) is executable until its

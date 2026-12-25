@@ -12,7 +12,7 @@ import { device } from './wasi-proc-v3-test-fixture.js'
 
 type Entry = { path: string; kind: 'file' | 'dir' | 'symlink'; target?: string; text?: string }
 /** One call of the program: what it prints is its errno, and for `cat` and `readlink` the text after it. */
-type Step = readonly ['mkdir' | 'rmdir' | 'unlink' | 'make' | 'create' | 'cat' | 'open' | 'readlink' | 'stat' | 'lstat' | 'spawn' | 'number' | 'close' | 'sync' | 'datasync', string] | readonly ['symlink' | 'rename', string, string]
+type Step = readonly ['mkdir' | 'rmdir' | 'unlink' | 'make' | 'create' | 'cat' | 'open' | 'readlink' | 'stat' | 'lstat' | 'spawn' | 'number' | 'close' | 'sync' | 'datasync', string] | readonly ['link', string, string] | readonly ['symlink' | 'rename', string, string]
 
 /** A program that makes these calls in order. A file it makes holds "x". */
 function program(steps: readonly Step[]): Uint8Array {
@@ -36,6 +36,7 @@ function program(steps: readonly Step[]): Uint8Array {
       case 'create': return `(call $num ${open(path, 1, 5)})`
       case 'number': return `(drop ${open(path, 1, 1)}) (call $num (i32.load (i32.const 32)))`
       case 'close': return `(call $num (call $close (i32.const ${path})))`
+      case 'link': return `(call $num (call $link (i32.const 3) (i32.const 0) ${text(path)} (i32.const 3) ${text(to)}))`
       case 'sync': return `(call $num (call $sync (i32.const ${path})))`
       case 'datasync': return `(call $num (call $datasync (i32.const ${path})))`
       case 'spawn': return `(call $num (call $spawn ${text(path)} (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 36)))`
@@ -51,6 +52,7 @@ function program(steps: readonly Step[]): Uint8Array {
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_link" (func $link (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_sync" (func $sync (param i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_datasync" (func $datasync (param i32) (result i32)))
     (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -217,4 +219,12 @@ it('answers for /proc where the process table is a topic nothing was written to'
   }
   expect(await look('proc/self/exe', undefined)).toBe('44 ')
   expect(await look('proc/7/cmdline', { procs: { '7': { command: 'x' } } })).toBe('00 ')
+})
+
+it('makes no second name of a file, and says so as a file system without hard links does', async () => {
+  for (const posix of [true, false]) {
+    // EPERM, and the name is not there: a program renames or copies instead
+    expect((await run([['make', 'tmp/f'], ['link', 'tmp/f', 'tmp/g'], ['open', 'tmp/g'], ['make', 'mnt/f'], ['link', 'mnt/f', 'mnt/g'], ['open', 'mnt/g']], { posix, entries: [{ path: '/', kind: 'dir' }] })).stdout)
+      .toBe('00 63 44 00 63 44 ')
+  }
 })

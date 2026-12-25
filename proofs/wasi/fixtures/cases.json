@@ -7408,7 +7408,7 @@
    "packages": {},
    "executables": [
     {
-     "package": "cas:sha256-e7078008f16dd45df46dedec19a813fc0b13368dab034e61ec09cbabc36fc2c0",
+     "package": "cas:sha256-c5243d1f2b4f2703679a253705e92908004f324958f5368c55915441e1834657",
      "bin": "paths",
      "module": "wat/paths.wasm",
      "env": {}
@@ -7483,6 +7483,6 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-e7078008f16dd45df46dedec19a813fc0b13368dab034e61ec09cbabc36fc2c0\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"76df9e6600219ccceff94fd86691f621197d6a7c9d5c7306dfd092c91d115dca\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"05217bbf6c08e5f99b5dc87132cafbf85472856904927b0978c2ad4ccaa455d4\",\"postState\":\"345a1602c9640dc8337b7546b7235e7daa5ff28eb97e42bee34da4b97f4a17e8\",\"outputs\":\"32d1a72a400a6278fda016a6fc4346c51f82dbd59ebf9e4771b34f11db268876\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":1012}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-c5243d1f2b4f2703679a253705e92908004f324958f5368c55915441e1834657\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"81fddddb92d252aa2c4106f9be7c33e618bd9a848909b6238aa990a0254c6384\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"05217bbf6c08e5f99b5dc87132cafbf85472856904927b0978c2ad4ccaa455d4\",\"postState\":\"345a1602c9640dc8337b7546b7235e7daa5ff28eb97e42bee34da4b97f4a17e8\",\"outputs\":\"fe5212dceafb1cc518efb5755139842d99510766aad8efbfdd25aa80c2667cdf\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":1053}}"
  }
 ]

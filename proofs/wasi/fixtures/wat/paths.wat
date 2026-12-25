@@ -1,5 +1,5 @@
 ;; Names written as directories ("new/", "a.txt/.."), ways up out of what is not there, the empty
-;; name, and syncing what is not open: each call's errno, two digits and a space.
+;; name, a hard link and syncing what is not open: each call's errno, two digits and a space.
 (module
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -7,6 +7,7 @@
   (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_link" (func $link (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_sync" (func $sync (param i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_datasync" (func $datasync (param i32) (result i32)))
   (memory (export "memory") 1 1)
@@ -29,6 +30,7 @@
   (data (i32.const 1227) "mnt/notes")
   (data (i32.const 1237) "mnt/kept/")
   (data (i32.const 1247) "mnt/made/")
+  (data (i32.const 1257) "mnt/second")
   (func $num (param $n i32)
     (i32.store8 (i32.const 512) (i32.add (i32.const 48) (i32.div_u (local.get $n) (i32.const 10))))
     (i32.store8 (i32.const 513) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
@@ -56,6 +58,7 @@
     (call $num (call $rename (i32.const 3) (i32.const 1202) (i32.const 13) (i32.const 3) (i32.const 1216) (i32.const 10)))
     (call $num (call $rename (i32.const 3) (i32.const 1227) (i32.const 9) (i32.const 3) (i32.const 1237) (i32.const 9)))
     (call $num (call $mkdir (i32.const 3) (i32.const 1247) (i32.const 9)))
+    (call $num (call $link (i32.const 3) (i32.const 0) (i32.const 1202) (i32.const 13) (i32.const 3) (i32.const 1257) (i32.const 10)))
     (call $num (call $sync (i32.const 1)))
     (call $num (call $sync (i32.const 999)))
     (call $num (call $datasync (i32.const 4)))

@@ -11,6 +11,7 @@ Programs are compiled and charged differently, so this goes out as 0.5.0 and not
 ### Outer shell
 
 - **Paths that end in `/`, `..` out of what is not there and the empty path are refused as Linux refuses them**: `open('new/', 'w')` made a file, `stat('file/')` found it and `missing/..` existed. Wasm processes and their proofs; new guests are needed.
+- **`link` answers `EPERM`** (it was `ENOTSUP` or `ENOSYS`): a drive cannot hold two names of one file, and programs that make hard links fall back on `EPERM`.
 - **`fsync` of a descriptor that is not open is `EBADF`**; it answered success.
 - **Processes of a `posix-processes-v1` run signal each other**: `wasi_ext.proc_kill` ends one that waits or computes (or the caller), and `sig_catch` names the signals a process takes itself. A libc has to call them; a first process that ends by a signal now says so (`signal`, exit code 128 + n) where the run was refused as out of fuel.
 - **Looking into `/proc` no longer ends a run** where the process table's topic holds nothing yet: a topic without state answers `null`.
