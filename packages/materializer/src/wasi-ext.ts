@@ -36,9 +36,45 @@ export const POSIX_SPAWN_LIMITS: ExtSpawnLimits = { argBytes: 2 * 1024 * 1024, a
 const PID_MAX = 4_194_304
 interface FileDescription {
   readonly kind: string
+  /** Where it is open. */
+  readonly path: string
   readonly writable: boolean
   /** A file's content. */
   readonly content?: { readonly byteLength: number; readInto(offset: number, out: Uint8Array): unknown }
+}
+
+/** `fd_lock`'s operations, with `flock`'s numbers; `LOCK_TEST` added to a lock only asks whether it could be taken. */
+export const LOCK_SH = 1, LOCK_EX = 2, LOCK_UN = 8, LOCK_TEST = 16
+
+/**
+ * The advisory locks of one job's processes (`fd_lock`): of whole files, held by open descriptions, which
+ * `fork` and `dup` share. A lock goes when no process has a descriptor of its holder any more.
+ */
+export class FileLocks {
+  /** By holder: whether its lock is exclusive. */
+  readonly held = new Map<{ readonly path: string }, boolean>()
+
+  /** `open`: every description a process of the job has a descriptor of. An errno. */
+  take(file: { readonly path: string }, op: number, open: () => Iterable<unknown>): number {
+    if (op === LOCK_UN) {
+      this.held.delete(file)
+      return 0
+    }
+    const exclusive = (op & LOCK_EX) !== 0
+    let live: Set<unknown> | undefined
+    for (const [holder, holds] of this.held) {
+      if (holder === file || holder.path !== file.path || !(exclusive || holds)) continue
+      if ((live ??= new Set(open())).has(holder)) return AGAIN
+      this.held.delete(holder)
+    }
+    if ((op & LOCK_TEST) === 0) this.held.set(file, exclusive)
+    return 0
+  }
+
+  /** The file at `path` was removed or replaced: what comes there is another, which nothing holds. */
+  drop(path: string): void {
+    for (const holder of this.held.keys()) if (holder.path === path) this.held.delete(holder)
+  }
 }
 
 interface Endpoint {
@@ -85,6 +121,7 @@ export interface StoredWasiExt {
 
 // One local namespace for a synchronous process tree. Only numeric references cross a checkpoint.
 export class LocalNetwork {
+  readonly locks = new FileLocks()
   readonly endpoints = new Map<number, Endpoint>()
   nextId = 1
 
@@ -245,6 +282,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly kill?: (pid: number, signal: number) => number
   /** The signals that the process takes itself (bit n-1 for signal n): a `kill` queues them for `sig_next`. */
   readonly catches?: (signals: bigint) => void
+  /** Every description that a live process of the job has a descriptor of. */
+  readonly open: () => Iterable<F>
 }
 
 /** The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux. */
@@ -831,6 +870,14 @@ export class WasiExt<F extends FileDescription> {
       return this.host.scheduler.kill?.(pid, signal) ?? NOSYS
     },
     /** The mask's halves: signals 1-32 and 33-64. */
+    fd_lock: (fd: number, op: number) => {
+      this.host.charge()
+      const file = this.table.files.get(fd)
+      if (file === undefined) return this.table.handles.has(fd) ? INVAL : BADF
+      // Only what has a name in a file system is locked
+      if ((file.kind !== 'file' && file.kind !== 'dir') || ![LOCK_SH, LOCK_EX, LOCK_UN, LOCK_TEST | LOCK_SH, LOCK_TEST | LOCK_EX].includes(op)) return INVAL
+      return this.table.net.locks.take(file, op, this.host.scheduler.open)
+    },
     sig_catch: (low: number, high: number) => {
       this.host.charge()
       const { catches } = this.host.scheduler

@@ -3036,7 +3036,10 @@ function buildProcessHost(
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
       const full = resolveRel(dirFd, pathPtr, pathLen, false, 'entry')
-      return typeof full === 'number' ? full : shared.vfs.unlink(full, false)
+      if (typeof full === 'number') return full
+      const rc = shared.vfs.unlink(full, false)
+      if (rc === ERRNO_SUCCESS) table.net.locks.drop(full)
+      return rc
     },
     path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
       chargeHost((oldLen >>> 0) + (newLen >>> 0))
@@ -3053,6 +3056,7 @@ function buildProcessHost(
       if (typeof from === 'number') return from
       if (typeof to === 'number') return to
       const rc = shared.vfs.rename(from, to)
+      if (rc === ERRNO_SUCCESS && from !== to) table.net.locks.drop(to)
       // This invocation's descriptors of what moved go with it
       if (rc === ERRNO_SUCCESS) for (const entry of fds.values()) entry.path = movedPath(entry.path, from, to) ?? entry.path
       return rc
@@ -3492,6 +3496,7 @@ function* runJob(
       stop: null, over: -1n, fork: null, inside: own.mod.stoppable === undefined ? 1 : 0,
       scheduler: {
         schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
+        open: () => [...procs.values()].flatMap(p => [...p.state.table.files.values()]),
         start(named, args, child, options) {
           const path = readable(() => shared.vfs.resolve(named, true))
           if (typeof path === 'number') return path

@@ -54,7 +54,7 @@ const wasiExtParams = new Map<string, number>([
   ['sock_listen', 2], ['sock_accept', 2], ['sock_connect', 3], ['sock_poll', 3],
   ['fd_stat', 2], ['path_stat', 5],
   ['tty_get', 2], ['tty_set', 3], ['sig_next', 1], ['proc_ids', 1], ['fork', 2], ['setsid', 1],
-  ['path_chmod', 4], ['fd_chmod', 2], ['proc_kill', 2], ['sig_catch', 2],
+  ['path_chmod', 4], ['fd_chmod', 2], ['proc_kill', 2], ['sig_catch', 2], ['fd_lock', 2],
 ])
 export const PROC_IMPORT_MODULE = 'chronolog_proc'
 export const ALLOWED_PROC_IMPORTS = new Set([

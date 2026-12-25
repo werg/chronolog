@@ -213,6 +213,8 @@ pub enum FdKind {
 
 /// An open file description (`OpenFd`), shared by every descriptor that refers to it.
 pub struct OpenFd {
+    /// The descriptors of all processes that refer to it.
+    refs: u32,
     kind: FdKind,
     path: String,
     writable: bool,
@@ -226,7 +228,7 @@ pub struct OpenFd {
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), base: false, package_dir: None }
+        OpenFd { refs: 1, kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), base: false, package_dir: None }
     }
     fn size(&self) -> u64 {
         self.data.len() as u64
@@ -243,11 +245,13 @@ struct Endpoint {
 pub struct Net {
     endpoints: BTreeMap<u32, Endpoint>,
     next_id: u32,
+    /// `FileLocks`: the descriptions that hold a lock, by index, and whether it is exclusive.
+    locks: BTreeMap<usize, bool>,
 }
 
 impl Net {
     fn new() -> Net {
-        Net { endpoints: BTreeMap::new(), next_id: 1 }
+        Net { endpoints: BTreeMap::new(), next_id: 1, locks: BTreeMap::new() }
     }
     fn create(&mut self, at: PipeEnd) -> u32 {
         let id = self.next_id;
@@ -522,6 +526,30 @@ impl Shared {
         Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), net: self.nets.len() - 1, pid: 1, ppid: 0 }
     }
 
+    /// `FileLocks.take`: flock's operations on the description `desc`; with 16, whether it could be taken.
+    fn lock(&mut self, net: usize, desc: usize, op: i32) -> u32 {
+        let locks = &mut self.nets[net].locks;
+        if op == 8 {
+            locks.remove(&desc);
+            return ERRNO_SUCCESS;
+        }
+        let exclusive = op & 2 != 0;
+        let path = &self.descs[desc].path;
+        if locks.iter().any(|(&holder, &holds)| holder != desc && (exclusive || holds) && &self.descs[holder].path == path) {
+            return ERRNO_AGAIN;
+        }
+        if op & 16 == 0 {
+            locks.insert(desc, exclusive);
+        }
+        ERRNO_SUCCESS
+    }
+
+    /// The file at `path` was removed or replaced: what comes there is another, which nothing holds.
+    fn unlock_path(&mut self, net: usize, path: &str) {
+        let descs = &self.descs;
+        self.nets[net].locks.retain(|&desc, _| descs[desc].path != path);
+    }
+
     fn endpoint(&self, table: &Table, fd: i32) -> Option<&Endpoint> {
         self.nets[table.net].endpoints.get(table.handles.get(&fd)?)
     }
@@ -536,7 +564,12 @@ impl Shared {
                 ERRNO_SUCCESS
             }
             None => {
-                if table.files.remove(&fd).is_some() {
+                if let Some(desc) = table.files.remove(&fd) {
+                    self.descs[desc].refs -= 1;
+                    // With its last descriptor a description gives up its lock
+                    if self.descs[desc].refs == 0 {
+                        self.nets[table.net].locks.remove(&desc);
+                    }
                     ERRNO_SUCCESS
                 } else {
                     ERRNO_BADF
@@ -557,6 +590,7 @@ impl Shared {
         self.close(table, to);
         match (file, id) {
             (Some(f), _) => {
+                self.descs[f].refs += 1;
                 table.files.insert(to, f);
             }
             (None, Some(id)) => {
@@ -576,7 +610,8 @@ impl Shared {
     }
 
     pub fn close_handles(&mut self, table: &mut Table) {
-        for fd in table.handles.keys().copied().collect::<Vec<i32>>() {
+        let held = table.handles.keys().chain(table.files.keys()).copied().collect::<Vec<i32>>();
+        for fd in held {
             self.close(table, fd);
         }
     }
@@ -585,6 +620,9 @@ impl Shared {
     fn inherit(&mut self, table: &Table, pid: i32) -> Table {
         for id in table.handles.values() {
             self.nets[table.net].endpoints.get_mut(id).expect("endpoint").refs += 1;
+        }
+        for &desc in table.files.values() {
+            self.descs[desc].refs += 1;
         }
         Table { files: table.files.clone(), handles: table.handles.clone(), nonblock: BTreeSet::new(), net: table.net, pid, ppid: table.pid }
     }
@@ -762,7 +800,7 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
         ("sock_connect", "iii"), ("sock_poll", "iii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
         ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
-        ("proc_kill", "ii"), ("sig_catch", "ii"),
+        ("proc_kill", "ii"), ("sig_catch", "ii"), ("fd_lock", "ii"),
     ]),
 ];
 
@@ -1422,7 +1460,13 @@ impl Process {
                 match field {
                     "path_create_directory" => sh.vfs.mkdir(&full, 0o755),
                     "path_remove_directory" => sh.vfs.unlink(&full, true),
-                    _ => sh.vfs.unlink(&full, false),
+                    _ => {
+                        let rc = sh.vfs.unlink(&full, false)?;
+                        if rc == vfs::ERRNO_SUCCESS {
+                            sh.unlock_path(self.table.net, &full);
+                        }
+                        Ok(rc)
+                    }
                 }
             }
             ("wasi_snapshot_preview1", "path_rename") => {
@@ -1448,6 +1492,9 @@ impl Process {
                 let rc = sh.vfs.rename(&from, &to)?;
                 // This process's descriptions of what moved go with it
                 if rc == vfs::ERRNO_SUCCESS {
+                    if from != to {
+                        sh.unlock_path(self.table.net, &to);
+                    }
                     for &i in self.table.files.values() {
                         if let Some(next) = vfs::moved_path(&sh.descs[i].path, &from, &to) {
                             sh.descs[i].path = next;
@@ -1670,6 +1717,17 @@ impl Process {
             ("wasi_ext", "proc_kill") | ("wasi_ext", "sig_catch") => {
                 sh.charge_host(inst, 0)?;
                 Ok(ERRNO_NOSYS)
+            }
+            ("wasi_ext", "fd_lock") => {
+                sh.charge_host(inst, 0)?;
+                let op = s(1);
+                let Some(&desc) = self.table.files.get(&s(0)) else {
+                    return Ok(if self.table.handles.contains_key(&s(0)) { ERRNO_INVAL } else { ERRNO_BADF });
+                };
+                if !matches!(sh.descs[desc].kind, FdKind::File | FdKind::Dir) || !matches!(op, 1 | 2 | 8 | 17 | 18) {
+                    return Ok(ERRNO_INVAL);
+                }
+                Ok(sh.lock(self.table.net, desc, op))
             }
             ("wasi_ext", "setsid") => {
                 sh.charge_host(inst, 0)?;
@@ -1918,6 +1976,7 @@ impl Process {
                 None => self.install(sh, fd, OpenFd::new(FdKind::Device, &full, true, false, Vec::new())),
                 Some(t) => {
                     let Some(&desc) = self.table.files.get(&t) else { return Ok(ERRNO_BADF) };
+                    sh.descs[desc].refs += 1;
                     self.table.files.insert(fd, desc);
                     self.next_fd = fd + 1;
                 }

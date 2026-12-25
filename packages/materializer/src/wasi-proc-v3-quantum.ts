@@ -257,6 +257,8 @@ interface StoredWasiHostState {
   readonly clockMs?: number
   /** The sockets of its processes. */
   readonly endpoints?: StoredEndpoints
+  /** The file locks held (`fd_lock`): the number of the holder in `openFds`, and whether the lock is exclusive. */
+  readonly locks?: readonly (readonly [fd: number, exclusive: boolean])[]
   /** The PID the next child gets, once there was one. */
   readonly nextPid?: number
   /** Since when the only process waits in a `poll`. */
@@ -2367,6 +2369,7 @@ function buildQuantumWasiHost(init: {
   /** An open descriptor of a file removed or replaced keeps the bytes it has, apart from the tree. */
   const detachFds = (full: string): void => {
     for (const fd of liveFds()) if (fd.path === full) fd.detached = true
+    net.locks.drop(full)
   }
   /** Descriptors open at `from` or below it follow it to `to`. */
   const moveFds = (from: string, to: string): void => {
@@ -2512,6 +2515,7 @@ function buildQuantumWasiHost(init: {
       },
       scheduler: {
         schedule, capacity: PROCESS_PIPE_CAPACITY, stop, outside: true,
+        open: () => [...processes.values()].flatMap(p => [...p.ext.table.files.values()]),
         started() {
           const { started } = me
           me.started = undefined
@@ -2586,6 +2590,10 @@ function buildQuantumWasiHost(init: {
   }
   const net = new LocalNetwork()
   if (init.state.endpoints !== undefined) net.restore(init.state.endpoints)
+  for (const [fd, exclusive] of init.state.locks ?? []) {
+    const holder = open.get(fd)
+    if (holder !== undefined) net.locks.held.set(holder, exclusive)
+  }
   const restored: readonly StoredJobProcess[] = init.job?.processes ?? [{
     pid: 1, name: init.state.args[0] ?? '', fds: [...[...open.keys()].filter(fd => fd >= 0).map(fd => [fd, fd] as const), ...init.state.aliases ?? []], nextFd: init.state.nextFd ?? 4,
     ...(init.state.ext === undefined ? {} : { ext: init.state.ext }), rng: init.state.rngCounter,
@@ -3750,6 +3758,10 @@ function buildQuantumWasiHost(init: {
           ...(p.asksSignals ? { asksSignals: true as const } : {}),
         }
       })
+      const locks = [...net.locks.held].flatMap(([holder, exclusive]) => {
+        const fd = saved.get(holder as QuantumFd)
+        return fd === undefined ? [] : [[fd, exclusive] as const]
+      }).sort(([a], [b]) => a - b)
       const [one] = parts, aliases = several ? [] : one!.fds.filter(([fd, id]) => fd !== id), { pollSince: since, result } = one!
       const [keptOut, keptErr] = [stdout.kept(), stderr.kept()]
       const state: StoredWasiHostState = {
@@ -3773,6 +3785,7 @@ function buildQuantumWasiHost(init: {
         ...(several ? { openFds } : openFds.length > 0 || extUsed ? { openFds, nextFd: one!.nextFd } : {}),
         ...(extUsed && !several ? { ext: one!.ext ?? { handles: [], mappings: [] }, aliases } : {}),
         ...(net.endpoints.size > 0 ? { endpoints: net.snapshot() } : {}),
+        ...(locks.length > 0 ? { locks } : {}),
         ...(!several && nextPid > 2 ? { nextPid } : {}),
         ...(!several && since !== undefined ? { pollSince: since } : {}),
         ...(tty !== undefined ? { tty } : {}),
