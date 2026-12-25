@@ -240,3 +240,32 @@ it('in a private domain a topic lies sealed, with places from several epochs, an
   await expect(tree(1, left, keys.slice(0, 1)).proveTopics(saved.ref, ['account/1'])).rejects.toThrow('DOMAIN_STATE_INVALID')
   await expect(left.read([saved.nodes[0]!.hash], read)).rejects.toThrow('no key 2')
 })
+
+it('saves a hydrated or replaced plain topic after opening a checkpoint whose prior topic page was not resident', async () => {
+  const { parts, tree: make } = device()
+  const initial = rowsOf({ 'agent/message': { seq: 1, text: 'hi' }, other: { keep: true } })
+  const first = make().save(initial)
+  parts.put(first.nodes)
+
+  // Reopen as a reader: plain topics start as non-resident TopicPages.
+  const reader = make()
+  const opened = (await reader.open(first.ref)).rows
+  const page = opened.states.raw('agent/message') as TopicPage<unknown>
+  expect(page.resident).toBe(false)
+
+  // Update the topic on a snapshot without mutating the opened point's unloaded TopicPage, then save.
+  const updated = withTopic(opened, 'agent/message', { seq: 2, text: 'hello' })
+  const saved = reader.save(updated)
+  parts.put(saved.nodes)
+
+  // Reopening the saved checkpoint must preserve both the updated topic and untouched non-resident topics,
+  // and match the state root of a fresh full save from scratch.
+  const fresh = make().save(rowsOf({ 'agent/message': { seq: 2, text: 'hello' }, other: { keep: true } }))
+  expect(saved.ref.root).toBe(fresh.ref.root)
+  const reopened = (await make().open(saved.ref)).rows
+  const msgPage = reopened.states.raw('agent/message') as TopicPage<unknown>
+  const otherPage = reopened.states.raw('other') as TopicPage<unknown>
+  await Promise.all([msgPage.hydrate(), otherPage.hydrate()])
+  expect(msgPage.read()).toEqual({ seq: 2, text: 'hello' })
+  expect(otherPage.read()).toEqual({ keep: true })
+})

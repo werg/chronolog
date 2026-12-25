@@ -75,10 +75,11 @@ const resultRows = ({ first, kept }: TopicResults): Map<number, unknown> => new 
 function topicEdits(topic: string, before: TopicState, after: TopicState, isPrivate: boolean, out: Edit[]): void {
   const was = before.has(topic) ? before.raw(topic) : undefined, now = after.has(topic) ? after.raw(topic) : undefined
   const wasTree = was instanceof TopicTree ? was : null, nowTree = now instanceof TopicTree ? now : null, wasPlain = before.has(topic) && wasTree === null
+  const wasLoaded = wasPlain && (!(was instanceof TopicPage) || was.resident)
   const at = (member: 'topic' | 'tree' | 'waiting'): Path => [member, topic]
   if (after.has(topic) && nowTree === null) {
     const value = residentValue(now) ?? null
-    if (wasPlain) for (const edit of changes(residentValue(was) ?? null, value, at('topic'))) out.push(edit)
+    if (wasLoaded) for (const edit of changes(residentValue(was) ?? null, value, at('topic'))) out.push(edit)
     else out.push({ path: at('topic'), value })
   } else if (wasPlain) out.push({ path: at('topic'), gone: true })
   const from = wasTree?.state?.root, to = nowTree?.state?.root
@@ -139,7 +140,7 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
     const now = after.results.get(topic), was = before.results.get(topic)
     if (now === undefined) { out.push({ path: ['results', topic], gone: true }); continue }
     const rows = resultRows(residentValue(now))
-    if (was === undefined) { out.push({ path: ['results', topic], value: rows }); continue }
+    if (was === undefined || (was instanceof TopicPage && !was.resident)) { out.push({ path: ['results', topic], value: rows }); continue }
     const { first, kept } = residentValue(was), held = new Map(kept.map((r, i) => [first + i, r]))
     residentValue(now).kept.forEach((r, i) => {
       const n = residentValue(now).first + i
