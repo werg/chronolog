@@ -121,6 +121,8 @@ export interface StopSite {
   readonly operands: readonly NumericType[]
   /** Locals (parameters among them) that are read again after it, ascending. */
   live: readonly number[]
+  /** Those of them that may hold a NaN that is not canonical, with its kind: a frame needs it canonical. */
+  unclean: readonly (readonly [local: number, kind: NanKind])[]
 }
 
 /** The body of a block, loop or arm of an `if`, and the function's own. */
@@ -153,8 +155,6 @@ export interface BodyWalk {
   readonly canonical: Uint8Array
   /** Non-zero (`NanKind`) where a `local.get`/`local.tee` of an arithmetic-only local is read as bits and must be canonicalized. */
   readonly cleanLocalGet: Uint8Array
-  /** Per local: `NanKind` (1..4) if every write to this local is arithmetic-only of that kind (must be cleaned on frame save), else 0. */
-  readonly localNanKind: Uint8Array
   /** Height of the stack below the results of an instruction, and which of these have to be in their slots. */
   readonly base: Uint32Array
   readonly kept: ReadonlyMap<number, readonly boolean[]>
@@ -267,9 +267,8 @@ class FloatValues {
     this.count = count
     this.#apart = count * size <= MOST_FLOAT_VALUES
     this.held = new Int32Array(count)
-    // A parameter holds bits of the caller's, any other local a zero; then the values that stops keep, one for each local
+    // A parameter holds bits of the caller's, any other local a zero
     locals.forEach((_, l) => { if (this.has(l)) this.held[this.#place[l]!] = this.#value(l < params ? -1 : 0) })
-    if (this.#apart) for (let i = 0; i < count; i++) this.#value(0)
     this.#labels = [{ id: this.#blocks++, loop: false, join: null, before: null }]
   }
 
@@ -278,8 +277,7 @@ class FloatValues {
   use(value: number): void { this.#used[value] = true }
   read(local: number): number { const value = this.held[this.#place[local]!]!; this.use(value); return value }
   write(local: number): number { return this.#apart ? this.held[this.#place[local]!] = this.#value(0) : this.held[this.#place[local]!]! }
-  /** What frames keep of the local at any stop. */
-  saved(local: number): number { return this.#apart ? this.count + this.#place[local]! : this.#place[local]! }
+  of(local: number, held: Int32Array): number { return held[this.#place[local]!]! }
 
   open(op: number): void {
     if (this.count === 0 || !this.#apart) return
@@ -331,12 +329,7 @@ class FloatValues {
   /** Makes the sets: a value that is read, or lives at a stop, is one with those it is joined from. */
   join(stops: readonly { readonly held: Int32Array; readonly live: readonly number[] }[]): void {
     if (!this.#apart) return
-    for (const { held, live } of stops) for (const local of live) {
-      if (!this.has(local)) continue
-      const value = held[this.#place[local]!]!
-      this.use(value)
-      this.#unite(this.saved(local), value)
-    }
+    for (const { held, live } of stops) for (const local of live) if (this.has(local)) this.use(this.of(local, held))
     const open: number[] = []
     this.#used.forEach((used, value) => { if (used) open.push(value) })
     while (open.length > 0) {
@@ -452,7 +445,7 @@ export function walkBody(
   let nextSite = 1
   const addSite = (number: number, at: number, results: readonly NumericType[], height: number): void => {
     keep(height)
-    const site: StopSite = { number, at, results, operands: types.slice(0, height), live: [] }
+    const site: StopSite = { number, at, results, operands: types.slice(0, height), live: [], unclean: [] }
     sites.push(site)
     if (floats.count > 0) siteValues.push({ site, held: floats.held.slice() })
     frames.forEach((frame, i) => {
@@ -711,9 +704,8 @@ export function walkBody(
     return false
   }
 
-  const localNanKind = new Uint8Array(locals.length)
   const walk: BodyWalk = {
-    params: type.params.length, locals, count: i, ops, subs, start, immediate, dead, charge, entryCharge, canonical, cleanLocalGet, localNanKind, base, kept,
+    params: type.params.length, locals, count: i, ops, subs, start, immediate, dead, charge, entryCharge, canonical, cleanLocalGet, base, kept,
     results: resultsOf, regions, sites, elseOf, pages: known,
   }
   if (sites.length > 0) findLive(walk, body)
@@ -750,7 +742,10 @@ export function walkBody(
     const kind = kinds[floats.root(valueAt[at]!)]!
     if (kind > 0 && (forceBits || !takesAnyNanKind(consumerOp, consumerSub, kind as NanKind))) cleanLocalGet[at] = kind
   }
-  locals.forEach((_, l) => { if (floats.has(l)) localNanKind[l] = Math.max(0, kinds[floats.root(floats.saved(l))]!) })
+  for (const { site, held } of siteValues) site.unclean = site.live.flatMap(local => {
+    const kind = floats.has(local) ? kinds[floats.root(floats.of(local, held))]! : 0
+    return kind > 0 ? [[local, kind as NanKind] as const] : []
+  })
   return walk
 }
 

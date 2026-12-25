@@ -3,14 +3,16 @@
  * (docs/WASI_PROCESSES.md, "Who runs"). It goes on from its frames, and in a copy's instance as well as in its own. The build
  * is the module with the source for the functions' resumed forms in a section of its own, which engines pass over.
  */
-import { compilePausing, openPausing } from './wasm-pausing.js'
+import { compilePausing, openPausing, type PausingOptions } from './wasm-pausing.js'
 import { StoppableProgram } from './wasm-stoppable-calls.js'
 
 const SECTION = new TextEncoder().encode('chronolog.fork/v1')
 
-/** Build `lowered` (`lowerWasmExceptions`). Throws `WasmModuleRejectedError` for one with state that a copy would lack: tables or segments that change while it runs. */
-export function compileForkBuild(lowered: Uint8Array, memoryMaxBytes: number): Uint8Array<ArrayBuffer> {
-  const { bytes, source } = compilePausing(lowered, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes, forks: true })
+/** Build `lowered` (`lowerWasmExceptions`). `linking`: of a program that opens libraries, and of a library. Throws `WasmModuleRejectedError` for one with state that a copy would lack: tables or segments that change while it runs. */
+export function compileForkBuild(lowered: Uint8Array, memoryMaxBytes: number, linking?: PausingOptions['linking']): Uint8Array<ArrayBuffer> {
+  const { bytes, source } = compilePausing(lowered, {
+    ...(linking === 'side' ? {} : { allowWasiImports: true, allowProcImports: true }), memoryMaxBytes, forks: true, ...(linking === undefined ? {} : { linking }),
+  })
   // An id, a size of five bytes, the name with its length, the source, and where that begins
   const from = bytes.length + 7 + SECTION.length, out = new Uint8Array(from + source.length + 4), size = out.length - bytes.length - 6
   out.set(bytes)

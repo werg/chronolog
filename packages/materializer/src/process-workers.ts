@@ -14,9 +14,11 @@ import type { ReducerWorkerEndpoint } from './reducer-host.js'
 import type { ReducerWorkerPort } from './reducer-worker.js'
 import { outOfFrames, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { openForkBuild } from './wasm-fork-build.js'
+import { librariesAway, librariesOf, type OpenLibrary } from './process-libraries.js'
+import { DYNAMIC_LINK_FUNCTIONS } from './wasm-dynamic-linking.js'
 import { canPause, pausable } from './wasm-paused-reads.js'
 import { CALL_STOPS, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
-import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals, type StoppableProgram } from './wasm-stoppable-calls.js'
+import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals } from './wasm-stoppable-calls.js'
 
 /** Bytes of a program's memory, and where they lie. */
 type Placed = readonly [at: number, bytes: Uint8Array]
@@ -35,7 +37,8 @@ export type AwayMessage = { readonly used: bigint; readonly size: number } & (
 type FromWorker = AwayMessage | { readonly t: 'ready' } | { readonly t: 'free' } | { readonly t: 'failed'; readonly message: string }
 
 type ToWorker =
-  | { readonly t: 'start'; readonly key: string; readonly program: { readonly build: Uint8Array; readonly module: WebAssembly.Module } | null; readonly frames: Uint8Array; readonly image: ProcessImage; readonly fuel: bigint }
+  /** `programs`: its own and then its libraries, each `opened` unless the worker has it. */
+  | { readonly t: 'start'; readonly programs: readonly { readonly key: string; readonly opened: { readonly build: Uint8Array; readonly module: WebAssembly.Module } | null }[]; readonly frames: Uint8Array; readonly image: ProcessImage; readonly fuel: bigint }
   | { readonly t: 'answer'; readonly result: Arg | undefined; readonly memory: readonly Placed[]; readonly charged: AwayCharge }
   | { readonly t: 'home' }
   | { readonly t: 'end' }
@@ -76,6 +79,8 @@ const TOUCHED: Readonly<Record<string, Readonly<Record<string, Touched>>>> = {
     path_remove_directory: path(1), path_unlink_file: path(1), path_rename: path(1, 4), path_symlink: path(0, 3), path_readlink: all(path(1, 3), at(5, 4)),
     poll_oneoff: args => [[args[0]!, (args[2]! >>> 0) * 48], [args[1]!, (args[2]! >>> 0) * 32], [args[3]!, 4]],
   },
+  // Made at home
+  env: Object.fromEntries(Object.keys(DYNAMIC_LINK_FUNCTIONS).map(name => [name, none])),
   wasi_ext: {
     fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), fd_chmod: none, pipe: at(0, 8), dup2: none, waitpid: at(1, 4), proc_ids: at(0, 8),
   },
@@ -115,8 +120,10 @@ export function changedIn(sent: readonly Placed[], memory: Uint8Array): Placed[]
 
 // ---- the scheduler's side
 
+/** The calls that need the process's instance itself. */
+export const madeAtHome = (name: string): boolean => name === 'fork' || Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)
 /** The calls at which a process can come home: where any program may stop and then makes its call again. */
-export const comesHomeAt = (name: string): boolean => ['fd_read', 'fd_write', 'poll_oneoff', 'waitpid', 'fork'].includes(name)
+export const comesHomeAt = (name: string): boolean => ['fd_read', 'fd_write', 'poll_oneoff', 'waitpid'].includes(name) || madeAtHome(name)
 
 /** The device lost a worker or a process in it. The run is made again without workers: they never decide what it gives. */
 export class AwayLostError extends Error {
@@ -132,6 +139,8 @@ export interface AwayStart {
   readonly build: Uint8Array
   /** The build, compiled: an engine gives a worker the code it has. */
   readonly module: WebAssembly.Module
+  /** The libraries it has loaded, in that order. */
+  readonly libraries: readonly OpenLibrary[]
   readonly frames: Uint8Array
   /** The worker has it from then on. */
   readonly image: ProcessImage
@@ -229,7 +238,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       return false
     },
     heard: () => starting === 0 ? null : nextTurn(),
-    take({ key, build, module, frames, image, fuel }) {
+    take({ key, build, module, libraries, frames, image, fuel }) {
       const worker = idle.pop()
       if (worker === undefined) return null
       clearTimeout(worker.idle)
@@ -249,8 +258,12 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
         said.push(message)
         told()
       }
-      post({ t: 'start', key, program: worker.builds.has(key) ? null : { build, module }, frames, image, fuel }, [image.memory.buffer as ArrayBuffer])
-      worker.builds.add(key)
+      const sent = [{ key, build, module }, ...libraries].map(b => {
+        const known = worker.builds.has(b.key)
+        worker.builds.add(b.key)
+        return { key: b.key, opened: known ? null : { build: b.build, module: b.module } }
+      })
+      post({ t: 'start', programs: sent, frames, image, fuel }, [image.memory.buffer as ArrayBuffer])
       perfCount('wasi-proc-v3.process-away')
       return {
         next() {
@@ -281,17 +294,20 @@ class EndedError extends Error {}
 
 /** Runs the processes it is given, one at a time. */
 export function serveProcessWorker(port: ReducerWorkerPort): void {
-  const programs = new Map<string, { readonly program: StoppableProgram; readonly module: WebAssembly.Module; imagePages?: readonly number[] }>()
+  const programs = new Map<string, OpenLibrary & { imagePages?: readonly number[] }>()
   let hear: ((message: ToWorker) => void) | null = null
   const post = (message: FromWorker, transfer?: readonly ArrayBuffer[]): void => { port.postMessage(message, transfer) }
 
-  const run = async ({ key, program, frames, image, fuel }: Extract<ToWorker, { t: 'start' }>): Promise<void> => {
-    let entry = programs.get(key)
-    if (entry === undefined) {
-      const opened = program === null ? null : openForkBuild(program.build)
-      if (opened === null) throw new Error('WASI_PROCESS_WORKER_BUILD')
-      programs.set(key, entry = { program: opened.program, module: program!.module })
-    }
+  const run = async ({ programs: sent, frames, image, fuel }: Extract<ToWorker, { t: 'start' }>): Promise<void> => {
+    const [entry, ...libraries] = sent.map(({ key, opened }) => {
+      let found = programs.get(key)
+      if (found === undefined) {
+        const form = opened === null ? null : openForkBuild(opened.build)
+        if (form === null) throw new Error('WASI_PROCESS_WORKER_BUILD')
+        programs.set(key, found = { key, ...opened!, program: form.program })
+      }
+      return found
+    }) as [OpenLibrary & { imagePages?: readonly number[] }, ...OpenLibrary[]]
     const { module } = entry
     const global = (name: string): WebAssembly.Global => exports[name] as WebAssembly.Global
     const size = (): number => memory.buffer.byteLength
@@ -344,7 +360,9 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
     if (grow > 0) memory.grow(grow)
     copyImage(entry.imagePages ??= writtenPages(memory, size()), image, memory)
     writeGlobals(entry.program.code, exports, image.globals)
-    const instances = new StoppableInstances(entry.program, exports, imports, false), calls = new StoppableCalls(instances)
+    const instances = new StoppableInstances(entry.program, exports, imports, image.libraries !== undefined), calls = new StoppableCalls(instances)
+    const known = new Map(image.libraries?.state.modules.map(({ hash }, i) => [hash, libraries[i]!]))
+    const linker = image.libraries === undefined ? null : librariesAway(instances, exports, known, image.libraries, imports.env ?? {})
     global(WASM_FUEL_GLOBAL_EXPORT).value = fuel
     global(WASM_DEPTH_GLOBAL_EXPORT).value = 0
     beginTurn()
@@ -354,7 +372,7 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
       const ended = await calls.run(from, pausable)
       if (!('frames' in ended)) post({ t: 'returned', used: used(), size: size() })
       else if (home) {
-        const taken = imageOf(memory, readGlobals(entry.program.code, exports))
+        const taken = imageOf(memory, { globals: readGlobals(entry.program.code, exports), ...(linker === null ? {} : { libraries: librariesOf(linker, known) }) })
         post({ t: 'home', frames: ended.frames, image: taken, used: used(), size: size() }, [taken.memory.buffer as ArrayBuffer])
       } else throw new Error('WASI_PROCESS_WORKER_STOPPED')
     } catch (error) {

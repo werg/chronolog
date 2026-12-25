@@ -4,7 +4,7 @@ import { Worker } from 'node:worker_threads'
 import binaryen from 'binaryen'
 import { afterEach, describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { changedIn, createProcessWorkers, serveProcessWorker, touchedBy, type ProcessWorkers } from './process-workers.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
@@ -19,7 +19,8 @@ function assemble(text: string): Uint8Array {
  * `main` forks `children` times. Each process then computes for `rounds` rounds, longer the later it was started, and in each writes its
  * letter and what it has computed to the file /tmp/log and to stdout. The first waits for them all, then prints the file. `ends`: what a child does last.
  */
-const program = ({ children = 3, rounds = 4, work = 12_000_000, ends = '' } = {}): Uint8Array => assemble(`(module
+const program = (options?: Parameters<typeof programText>[0]): Uint8Array => assemble(programText(options))
+const programText = ({ children = 3, rounds = 4, work = 12_000_000, ends = '' } = {}): string => `(module
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -78,7 +79,35 @@ const program = ({ children = 3, rounds = 4, work = 12_000_000, ends = '' } = {}
     (i32.store (i32.const 8) (i32.const 80000)) (i32.store (i32.const 12) (i32.const 8192))
     (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)))
     (i32.store (i32.const 12) (i32.load (i32.const 16)))
-    (call $ok (call $write (i32.const 2) (i32.const 8) (i32.const 1) (i32.const 16)))))`)
+    (call $ok (call $write (i32.const 2) (i32.const 8) (i32.const 1) (i32.const 16)))))`
+
+/** `program`, with what it computes in `/pkg/lib/x.so`: it asks for the function's address in each round. */
+const LIBRARY = assemble(`(module
+  (import "env" "memory" (memory 1)) (import "env" "__indirect_function_table" (table 0 funcref))
+  (import "env" "__memory_base" (global $m i32)) (import "env" "__table_base" (global $t i32)) (import "env" "mixed" (func $mixed (param i32) (result i32)))
+  (global $x (mut i32) (i32.const 1))
+  (func (export "compute") (param $n i32) (result i32)
+    (loop $l
+      (global.set $x (call $mixed (global.get $x)))
+      (i32.store (i32.add (i32.const 4096) (i32.and (global.get $x) (i32.const 0xfffc))) (global.get $x))
+      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (i32.store (global.get $m) (i32.add (i32.load (global.get $m)) (global.get $x)))
+    (i32.load (global.get $m))))`)
+const about = [8, ...new TextEncoder().encode('dylink.0'), 1, 4, 16, 2, 0, 0]
+const library = new Uint8Array([...LIBRARY.subarray(0, 8), 0, about.length, ...about, ...LIBRARY.subarray(8)])
+function withLibrary(options: Parameters<typeof programText>[0]): Uint8Array {
+  const text = programText(options), from = text.indexOf('(func $compute'), to = text.indexOf('(func $hex')
+  return assemble(`${text.slice(0, from)}
+  (table (export "__indirect_function_table") 1 funcref) (type $f (func (param i32) (result i32)))
+  (data (i32.const 120) "/pkg/lib/x.so") (data (i32.const 140) "compute")
+  (func (export "aligned_alloc") (param i32 i32) (result i32) (i32.const 100000))
+  (func (export "mixed") (param $x i32) (result i32) (i32.add (i32.mul (local.get $x) (i32.const 1103515245)) (i32.const 12345)))
+  (func $compute (param $n i32)
+    (global.set $x (call_indirect (type $f) (local.get $n) (call $dlsym (call $dlopen (i32.const 120) (i32.const 2)) (i32.const 140)))))
+  ${text.slice(to)}`.replace('(memory (export', `(import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))
+  (import "env" "dlsym" (func $dlsym (param i32 i32) (result i32)))
+  (memory (export`))
+}
 
 /** Workers on this thread. `late`: how much longer than what came before each thing they say takes. */
 function workersHere(most = 4, late = () => 0): ProcessWorkers {
@@ -112,10 +141,10 @@ function threads(): ProcessWorkers {
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 async function run(bytes: Uint8Array, workers?: ProcessWorkers, maxFuel = 100_000_000_000) {
   resetPerfCounters()
-  const program = casRef(await cas.put(bytes, [], 'public'))
+  const program = casRef(await cas.put(bytes, [], 'public')), lib = (await putTreeDag(cas, { 'x.so': library }, 'public')).ref
   const result = await executeWasiProcV3({
     cas, partition: 'public', context: {}, inputs: { args: ['p'], cwd: '/tmp' }, ...(workers === undefined ? {} : { workers }),
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: {}, processes: WASI_PROC_V3_PROCESSES_V1, maxMemoryBytes: 1 << 20, maxFuel },
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: { lib }, processes: WASI_PROC_V3_PROCESSES_V1, maxMemoryBytes: 1 << 20, maxFuel },
   })
   const counts = perfCounters()
   return { result, away: counts['wasi-proc-v3.process-away'] ?? 0, home: counts['wasi-proc-v3.process-home'] ?? 0, lost: counts['wasi-proc-v3.workers-lost'] ?? 0 }
@@ -125,6 +154,19 @@ describe('processes in workers', () => {
   const open: ProcessWorkers[] = []
   const workers = (...args: Parameters<typeof workersHere>): ProcessWorkers => { const w = workersHere(...args); open.push(w); return w }
   afterEach(() => { for (const w of open.splice(0)) w.close() })
+
+  it('processes that compute in a library do too, and come home to load one', async () => {
+    const bytes = withLibrary({ rounds: 3, work: 9_000_000 }), here = await run(bytes)
+    expect(here.result.output).toMatchObject({ exitCode: 0 })
+    expect((here.result.output as { stderr: string }).stderr.split('\n')).toHaveLength(13)
+    for (const pool of [workers(4), workers(4, () => (Math.random() < 0.2 ? 4 : 0))]) {
+      const there = await run(bytes, pool)
+      expect(there.result).toEqual(here.result)
+      expect(there.away).toBeGreaterThan(1)
+      expect(there.home).toBeGreaterThan(0)
+      expect(there.lost).toBe(0)
+    }
+  })
 
   it('processes that compute and write one file give the same output, file, order and fuel, however late a worker is', async () => {
     const bytes = program(), here = await run(bytes)

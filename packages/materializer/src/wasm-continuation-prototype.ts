@@ -38,7 +38,7 @@ export const WASM_CONTINUATION_CHECKPOINT = 'chronolog-wasm-continuation/v3' as 
 export const WASM_CONTINUATION_RESIDENT_PAGE = 4096
 
 /** The compiler a program's profile names; a process builds side modules only with this one. */
-export const WASM_CONTINUATION_COMPILER = 'chronolog-pausing-compiler/v1'
+export const WASM_CONTINUATION_COMPILER = 'chronolog-pausing-compiler/v2'
 
 export type ContinuationNumericType = 'i32' | 'i64' | 'f32' | 'f64' | 'v128'
 /** How a program was compiled (`compileWasmContinuation`), so its side modules build the same way. */
@@ -1397,13 +1397,14 @@ export async function runContinuationParts(
   let midStepPromotePending = false
   const poll = (): number => {
     if (nested > 0) return 0
-    if (midStepPromotePending) {
-      calls.stopping = true
-      return 1
-    }
     const remaining = fuelGlobal.value as bigint
-    if (remaining > threshold && options.shouldYield?.() !== true) return 0
-    boundary()
+    if (remaining > threshold && options.shouldYield?.() !== true) {
+      if (!midStepPromotePending) return 0
+    } else {
+      // The step ends here, as it would in the one form alone
+      midStepPromotePending = false
+      boundary()
+    }
     calls.stopping = true
     return 1
   }

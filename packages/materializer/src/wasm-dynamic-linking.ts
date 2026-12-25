@@ -578,6 +578,8 @@ export interface DynamicLinkHost {
     /** The library with the content hash `hash` is instantiated: none of it has run. */
     readonly loaded: (hash: string, instance: WebAssembly.Instance, imports: WebAssembly.Imports) => void
   }
+  /** The loader that a library calls which loads others, if not this linker itself. */
+  readonly loader?: WebAssembly.ModuleImports
   /** Run guest code from inside a host call: allocation, relocations, constructors. */
   readonly callGuest: <T>(call: () => T) => T
   /**
@@ -918,7 +920,7 @@ export class DynamicLinker {
         const provider = bindings.get(key)
         // dlopen resolved every import before it changed anything; a restore replays those bindings.
         if (provider === undefined) throw new Error('WASM_DYNAMIC_LINK_BINDING')
-        env[imp.name] = provider === HOST_PROVIDER ? this.imports()[imp.name]
+        env[imp.name] = provider === HOST_PROVIDER ? (this.#host.loader ?? this.imports())[imp.name]
           : (provider === -1 ? this.#main : this.#instances[provider]!.exports)[imp.kind === 'function' ? this.#shared(imp.name) : imp.name]
       } else if (imp.module === 'GOT.mem' || imp.module === 'GOT.func') {
         const value = got === undefined ? bindings.get(key) ?? 0 : 0

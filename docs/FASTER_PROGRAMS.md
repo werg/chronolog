@@ -164,7 +164,7 @@ two calls is that far ahead, and it does not matter which of them is slow. Nothi
   changed come back. The worker gets the compiled program, so nothing is compiled again.
 - **Fuel limits.** The scheduler charges in the order of the schedule, so the limit is reached at the same turn. The process ends there, and how far its worker got does not show.
 - **Traps and ends** are messages like calls, and count when the scheduler gets to them.
-- **`fork`** is a call at which the process comes home: its frames and memory do, and it makes the call again here.
+- **`fork`** is a call at which the process comes home: its frames and memory do, and it makes the call again here. So are `dlopen` and `dlsym`. The libraries a process has loaded go along with it, there and back.
 - **Budget of the device.** As many workers as `ComputeEnvironment` allows less one, at most three in a browser and none on a phone. The worker that has the run starts them, the
   first when a process could go, and a process only goes to one that is up: no run waits for a worker to start. After 30 seconds with nothing to do a worker ends.
 - **A worker that dies** takes nothing with it: the run is made again without workers.

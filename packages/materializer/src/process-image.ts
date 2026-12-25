@@ -1,4 +1,5 @@
 /** A process's memory as a copy: for a `fork`, for one whose instance is let go, and on the way to a worker and back. */
+import type { DynamicLinkState } from './wasm-dynamic-linking.js'
 import { base64ToBytes, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 
 /**
@@ -39,13 +40,15 @@ export interface ProcessImage {
   readonly memory: Uint8Array
   readonly packed: boolean
   readonly globals: readonly (number | bigint | Uint8Array)[]
+  /** The libraries it has loaded, and the globals of each. */
+  readonly libraries?: { readonly state: DynamicLinkState; readonly globals: readonly (readonly (number | bigint | Uint8Array)[])[] }
 }
 
 /** The image of a process with this memory and these globals: its pages in a row. */
-export function imageOf(memory: WebAssembly.Memory, globals: ProcessImage['globals']): ProcessImage {
+export function imageOf(memory: WebAssembly.Memory, { globals, libraries }: Pick<ProcessImage, 'globals' | 'libraries'>): ProcessImage {
   const from = new Uint8Array(memory.buffer), pages = writtenPages(memory, from.length), packed = new Uint8Array(pages.length * COPY_PAGE)
   pages.forEach((at, i) => { packed.set(from.subarray(at, at + COPY_PAGE), i * COPY_PAGE) })
-  return { size: from.length, pages, memory: packed, packed: true, globals }
+  return { size: from.length, pages, memory: packed, packed: true, globals, ...(libraries === undefined ? {} : { libraries }) }
 }
 
 /**

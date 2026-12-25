@@ -274,7 +274,7 @@ describe('chronolog-wasm-rules/v1: fixed-width 128-bit SIMD and inter-local NaN 
     const addIdx = walk64.ops.indexOf(0xa0)
     expect(addIdx).toBeGreaterThan(0)
     expect(walk64.canonical[addIdx]).toBe(0)
-    expect(walk64.localNanKind[1]).toBe(NAN_F64)
+    expect(walk64.sites.find(s => walk64.ops[s.at] === 0x03)!.unclean).toEqual([[1, NAN_F64]])
     // Only the final local.get 1 before f64.store has cleanLocalGet === NAN_F64!
     const cleaned64 = Array.from(walk64.cleanLocalGet).filter(v => v !== 0)
     expect(cleaned64).toEqual([NAN_F64])
@@ -296,7 +296,7 @@ describe('chronolog-wasm-rules/v1: fixed-width 128-bit SIMD and inter-local NaN 
     ])
     const walkVec = walkBody({ types: [{ params: [], results: [] }], functions: [0], globals: [] }, { params: [], results: [] }, f32x4Body, () => false, { entry: true, loops: true }, null)
     expect(Array.from(walkVec.canonical).every(v => v === 0)).toBe(true)
-    expect(walkVec.localNanKind[1]).toBe(NAN_F32X4)
+    expect(walkVec.sites.find(s => walkVec.ops[s.at] === 0x03)!.unclean).toEqual([[1, NAN_F32X4]])
     expect(Array.from(walkVec.cleanLocalGet).filter(v => v !== 0)).toEqual([NAN_F32X4])
 
     // Run the f32x4 loop with custom NaN inputs, stopping at every loop iteration to verify saveFrame canonicalization!

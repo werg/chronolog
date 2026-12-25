@@ -264,8 +264,8 @@ const WAITS: ReadonlyMap<string, Wait> = new Map([
   ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'waits'], ['chronolog_proc.await_input', 'zero'],
   ['wasi_ext.fork', 'stops'], ['wasi_ext.posix_spawn', 'stops'],
 ])
-/** Of a one-shot program (`forks`): the child it starts is there when the call returns. */
-const FORKS: ReadonlyMap<string, Wait> = new Map([...WAITS, ['wasi_ext.posix_spawn', 'always']])
+/** Of a one-shot program (`forks`): the child it starts is there when the call returns. It comes home from a worker to load a library. */
+const FORKS: ReadonlyMap<string, Wait> = new Map([...WAITS, ['wasi_ext.posix_spawn', 'always'], ...Object.keys(DYNAMIC_LINK_FUNCTIONS).map((name): [string, Wait] => [`env.${name}`, 'stops'])])
 const EINTR = 27
 const RAISE = 'raise'
 
@@ -577,7 +577,7 @@ const emitStore = (w: ByteWriter, t: NumericType, memarg: () => void): void => {
 /** Emits one function: its ordinary form, or the one that begins at a frame. */
 function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resumed: boolean, exactTrap = false): { readonly type: number; readonly locals: number; readonly code: ByteWriter } {
   const { walk, body, type, slices } = plan
-  const { ops, subs, start, immediate, dead, charge, canonical, cleanLocalGet, localNanKind, kept, regions, elseOf } = walk, imported = source.imports.length
+  const { ops, subs, start, immediate, dead, charge, canonical, cleanLocalGet, kept, regions, elseOf } = walk, imported = source.imports.length
   const w = new ByteWriter(body.length * 2 + 64)
 
   // Locals: the source's keep their order, with the depth after the parameters
@@ -611,7 +611,13 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   /** Whether the local is ahead of the global here. A stretch of code is entered only at its top, so this is known. */
   let ahead = false
   const settle = (): void => { if (ahead) { w.get(fuel).setGlobal(names.fuel); ahead = false } }
-  const reload = (): void => { w.global(names.fuel).set(fuel); ahead = false }
+  /**
+   * Where a loop asks whether to stop: at this much fuel. The slice's mark, read where it may have changed, so that a loop reads
+   * no global; after a question that the host answered with no, less than the fuel there was (`outside`).
+   */
+  const mark = walk.sites.some(s => ops[s.at] === 0x03) ? addLocal(I64) : -1
+  const readMark = (): void => { if (mark >= 0) w.global(names.slice).set(mark) }
+  const reload = (): void => { w.global(names.fuel).set(fuel); ahead = false; readMark() }
   const spend = (cost: number): void => {
     if (cost === 0) return
     w.get(fuel).i64(cost).op(0x7d).set(fuel)
@@ -619,12 +625,29 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   }
   /** Ends a program whose fuel has run out, before anything outside it can tell. */
   const outOfFuel = (): void => { w.get(fuel).i64(0).op(0x53, 0x04, 0x40, 0x00, 0x0b) }
-  const stopHere = (number: number): void => {
+  const stopHere = (at: StopSite): void => {
     w.get(fuel).global(names.slice).op(0x57, 0x04, 0x40)
-    askToStop(number, 1)
+    askToStop(at, 1)
     w.end()
   }
-  const askToStop = (number: number, blocks = 0): void => { w.get(fuel).call(names.stop).tee(fuel).i64(0).op(0x53, 0x04, 0x40).i32(number).op(0x0c).u32(open - SAVE + 1 + blocks).end() }
+  /**
+   * The loops whose question lies outside them, innermost last: `(block $on (loop $again (block $ask (loop … (br_if $ask) …)
+   * (br $on)) ask (br $again)))`. An engine keeps the values of a loop in registers if no call is in it.
+   */
+  const outside: ({ readonly site: StopSite; readonly cost: number } | null)[] = []
+  const askOutside = (): void => {
+    const { site: at, cost } = outside.pop()!
+    w.op(0x0c).u32(2).end()
+    open--
+    askToStop(at)
+    // The loop charges again and compares again, which this time lets it pass. Later the fuel is less, and the comparison that with the mark
+    w.get(fuel).i64(1).op(0x7d).tee(mark).global(names.slice).get(mark).global(names.slice).op(0x53, 0x1b).set(mark)
+    w.get(fuel).i64(cost).op(0x7c).set(fuel).op(0x0c).u32(0).end().op(0x00).end()
+    open -= 2
+  }
+  /** On the way to the frame: a NaN in it is canonical. */
+  const clean = ({ unclean }: StopSite): void => { for (const [l, kind] of unclean) { w.get(local(l)); emitCanonicalize(kind); w.set(local(l)) } }
+  const askToStop = (at: StopSite, blocks = 0): void => { w.get(fuel).call(names.stop).tee(fuel).i64(0).op(0x53, 0x04, 0x40); clean(at); w.i32(at.number).op(0x0c).u32(open - SAVE + 1 + blocks).end() }
 
   // ---- pages
   /** Checks the page of access `i`, whose operands are on the stack, and leaves them there. */
@@ -639,7 +662,10 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
     if (kind !== how[i]) { const width = ops[i] === 0xfd ? simdOpInfo(subs[i]!)!.memBytes : ACCESS[ops[i]!]!; w.i32(width).call(names.stale); return }
     w.i32(12).op(0x76, 0x2d, 0x40).u32(names.absent).op(0, 0x04, 0x40)
     address()
-    w.call(names.miss).end()
+    w.call(names.miss)
+    // The host may want the program to stop at the next place, which a loop would not see before its end
+    if (loops.includes(true)) readMark()
+    w.end()
   }
   /** The same for `memory.copy` and `memory.fill`, whose size is in a local and the other two on the stack. */
   const checkRange = (i: number, size: number): void => {
@@ -648,6 +674,7 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
     const check = how[i] === PAGE_RANGE ? names.range : names.stale, second = scratchGrow()
     w.set(second).tee(scratchAddress()).get(size).call(check)
     if (subs[i] === 10) w.get(second).get(size).call(check)
+    if (check === names.range && loops.includes(true)) readMark()
     w.get(scratchAddress()).get(second)
   }
 
@@ -657,6 +684,8 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   /** How many blocks are open in what is emitted, and that number inside each block of the source. */
   let open = 0
   const labels: number[] = []
+  /** Of each block of the source that is open: whether it is a loop. */
+  const loops: boolean[] = []
   const branch = (label: number): number => open - labels[labels.length - 1 - label]!
 
   // ---- the resumed form's ways into the middle
@@ -743,7 +772,6 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
     w.global(names.framesEnd).set(frame())
     for (const v of values) {
       w.get(frame()).get(placeOf(v))
-      if (v.local >= 0 && localNanKind[v.local]! > 0) emitCanonicalize(localNanKind[v.local]!)
       emitStore(w, v.type, () => memarg(v.at))
     }
     w.get(frame()).get(site()).op(0x36); memarg(size - 8)
@@ -813,7 +841,8 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
     const begin = (): void => {
       w.global(names.fuel).i64(walk.entryCharge).op(0x7d).set(fuel)
       ahead = true
-      if (slices.entry) stopHere(0)
+      if (slices.entry) stopHere(siteAt.get(-1)!)
+      readMark()
     }
     if (slices.entry) {
       w.get(depth).global(names.limit).op(0x4b, 0x04, 0x40)
@@ -852,6 +881,10 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
         params.forEach((t, j) => { w.get(slot(base + j, t)) })
         if (op === 0x04) w.get(condition())
       }
+      const asks = op === 0x03 ? siteAt.get(i) : undefined
+      if (op === 0x03) outside.push(asks !== undefined && region.params.length === 0 ? { site: asks, cost: charge[i]! } : null)
+      loops.push(op === 0x03)
+      if (op === 0x03 && outside.at(-1) !== null) { w.op(0x02).bytes(body, from + 1, to).op(0x03, 0x40, 0x02, 0x40); open += 3 }
       w.bytes(body, from, to)
       open++
       labels.push(open)
@@ -860,7 +893,11 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
         keepResults(i)
         spend(charge[i]!)
         const s = siteAt.get(i)
-        if (s !== undefined) { stopHere(s.number); if (resumed) arriveAt(s) } else if (charge[i]! > 0) outOfFuel()
+        if (s !== undefined) {
+          if (outside.at(-1) === null) { stopHere(s); readMark() }
+          else w.get(fuel).get(mark).op(0x57, 0x0d).u32(open - labels.at(-1)! + 1)
+          if (resumed) arriveAt(s)
+        } else if (charge[i]! > 0) outOfFuel()
       }
       continue
     }
@@ -868,7 +905,11 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
       leaveRegion()
       w.op(op)
       if (op === 0x05) enterRegion(regions.get(i)!)
-      else { open--; labels.pop() }
+      else {
+        open--
+        labels.pop()
+        if (loops.pop() === true) { if (outside.at(-1) === null) outside.pop(); else askOutside() }
+      }
       keepResults(i)
       spend(charge[i]!)
       continue
@@ -895,7 +936,8 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
       settle()
       const s = siteAt.get(i)
       if (op === 0x10 && index === source.stop) {
-        askToStop(s!.number)
+        askToStop(s!)
+        readMark()
         if (resumed) arriveAt(s!)
         continue
       }
@@ -904,7 +946,9 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
         if (s === undefined) { call(); return }
         w.op(0x06, ...encodeS64(BigInt(names.deep(type))))
         call()
-        w.op(0x07).u32(names.tag).i32(s.number).op(0x0c).u32(open - SAVE + 1).end()
+        w.op(0x07).u32(names.tag)
+        clean(s)
+        w.i32(s.number).op(0x0c).u32(open - SAVE + 1).end()
       }
       if (op === 0x10 && (index < imported && !source.imports[index]!.guest || index === source.signal)) {
         outOfFuel()

@@ -101,6 +101,113 @@ const run = async (cas: ContentAddressedStore, descriptor: WasiProcV3Descriptor)
   (await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'] }, context: { drive: null }, partition: 'public' }))
     .output as { stdout?: string; exitCode?: number; rejected?: string; usage?: { wasmOps: number } }
 
+/** A side module of `wat`: 16 bytes of memory and one table slot. */
+function library(wat: string): Uint8Array {
+  const body = wasm(wat.replace('(module', `(module
+    (import "env" "memory" (memory 1))
+    (import "env" "__indirect_function_table" (table 0 funcref))
+    (import "env" "__memory_base" (global $m i32))
+    (import "env" "__table_base" (global $t i32))`))
+  const content = [8, ...new TextEncoder().encode('dylink.0'), 1, 4, 16, 2, 1, 0]
+  return new Uint8Array([...body.subarray(0, 8), 0, content.length, ...content, ...body.subarray(8)])
+}
+/** A program that opens `/pkg/lib/lib.so`, calls its `work` with 3 and does `then`. Its functions of `PRELUDE` are the library's to call. */
+const opens = (then: string): Uint8Array => wasm(`(module ${PRELUDE}
+  (import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "env" "dlsym" (func $dlsym (param i32 i32) (result i32)))
+  (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (type $work (func (param i32) (result i32)))
+  (table (export "__indirect_function_table") 1 funcref)
+  (global $free (mut i32) (i32.const 70000))
+  (data (i32.const 200) "/pkg/lib/lib.so") (data (i32.const 220) "work") (data (i32.const 230) "later") (data (i32.const 240) "/pkg/child")
+  (export "dofork" (func $dofork)) (export "num" (func $num)) (export "exit" (func $exit)) (export "waitpid" (func $waitpid)) (export "spawn" (func $spawn))
+  (func (export "aligned_alloc") (param i32 i32) (result i32) (local $at i32)
+    (local.set $at (global.get $free)) (global.set $free (i32.add (local.get $at) (i32.add (local.get 1) (i32.const 64)))) (local.get $at))
+  (func $calls (param $name i32) (param $with i32) (result i32)
+    (call_indirect (type $work) (local.get $with) (call $dlsym (call $dlopen (i32.const 200) (i32.const 2)) (local.get $name))))
+  (func (export "_start") (local $pid i32) (local $i i32)
+    (local.set $pid (call $calls (i32.const 220) (i32.const 3)))
+    ${then}))`)
+
+describe('a program that opens libraries', () => {
+  const start = async (program: Uint8Array, lib: string, packages: Record<string, Uint8Array> = {}) => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const refs = Object.fromEntries(await Promise.all(Object.entries(packages).map(async ([name, bytes]) => [name, casRef((await putBlobDag(cas, bytes, 'public')).hash)] as const)))
+    const descriptor = await descriptorOf(cas, program, { packages: { ...refs, lib: (await putTreeDag(cas, { 'lib.so': library(lib) }, 'public')).ref } })
+    return run(cas, descriptor)
+  }
+  /** Adds what it is given to a number of its own, and forks below that. `later` gives the number, one higher each time. */
+  const FORKING = `(module
+    (import "env" "dofork" (func $dofork (result i32)))
+    (import "env" "num" (func $num (param i32)))
+    (global $own (mut i32) (i32.const 5)) (global $wide (mut f64) (f64.const 0.5))
+    (func (export "work") (param $x i32) (result i32) (local $pid i32) (local $kept i32)
+      (global.set $own (i32.add (global.get $own) (local.get $x)))
+      (global.set $wide (f64.const 1.25))
+      (local.set $kept (i32.const 40))
+      (i32.store (global.get $m) (i32.const 50))
+      (local.set $pid (call $dofork))
+      (call $num (i32.add (local.get $kept) (local.get $x)))
+      (if (f64.ne (global.get $wide) (f64.const 1.25)) (then (unreachable)))
+      (if (i32.eqz (local.get $pid)) (then (global.set $own (i32.const 20)) (i32.store (global.get $m) (i32.const 60))))
+      (local.get $pid))
+    (func (export "later") (param $x i32) (result i32)
+      (global.set $own (i32.add (global.get $own) (i32.const 1)))
+      (call $num (i32.load (global.get $m)))
+      (i32.add (global.get $own) (local.get $x))))`
+
+  it('forks below a call of a library: the copy has its library, whose state neither sees the other change', async () => {
+    const program = opens(`
+      (if (local.get $pid) (then (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0))) (call $num (i32.load (i32.const 36)))))
+      ;; A function whose address nobody had asked for before the fork
+      (call $num (call $calls (i32.const 230) (i32.const 10)))`)
+    const first = await start(program, FORKING)
+    expect(first).toMatchObject({ exitCode: 0, stdout: '43 60 31 43 00 50 19 ' })
+    expect(await start(program, FORKING)).toEqual(first)
+  })
+
+  it('goes on with its libraries after its instance was given up', async () => {
+    // Forty copies, all at a pipe that is closed once the last is there
+    const program = opens(`
+      (drop (call $pipe (i32.const 16)))
+      (loop $more
+        (if (i32.eqz (call $dofork)) (then
+          (drop (call $close (i32.load (i32.const 20))))
+          (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 32))
+          (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8)))
+          (call $exit (i32.ne (call $calls (i32.const 230) (local.get $i)) (i32.add (i32.const 9) (local.get $i))))))
+        (br_if $more (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 40))))
+      (drop (call $close (i32.load (i32.const 20))))
+      (loop $reap
+        (if (call $waitpid (i32.add (local.get $i) (i32.const 1)) (i32.const 36) (i32.const 0)) (then (call $exit (i32.const 8))))
+        (if (i32.load (i32.const 36)) (then (call $exit (i32.const 9))))
+        (br_if $reap (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+      (call $num (call $calls (i32.const 230) (i32.const 0)))`)
+    const lib = FORKING.replace('(local.set $pid (call $dofork))', '(local.set $pid (i32.const 1))')
+    const before = perfCounters()['wasi-proc-v3.instance-given-up'] ?? 0
+    const { exitCode, stdout } = await start(program, lib)
+    expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: `43 ${'50 '.repeat(41)}09 ` })
+    expect(perfCounters()['wasi-proc-v3.instance-given-up'] ?? 0).toBeGreaterThan(before)
+  })
+
+  it('in a constructor starts a program and waits for it there, and cannot fork', async () => {
+    const lib = `(module
+      (import "env" "dofork" (func $dofork (result i32)))
+      (import "env" "num" (func $num (param i32)))
+      (import "env" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
+      (import "env" "spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+      (func (export "__wasm_call_ctors")
+        (call $num (i32.add (i32.const 11) (call $dofork)))
+        (call $num (call $spawn (i32.const 240) (i32.const 10) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+        (call $num (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
+        (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8))))
+      (func (export "work") (param i32) (result i32) (call $num (local.get 0)) (i32.const 0)))`
+    const child = wasm(`(module ${PRELUDE} (func (export "_start") (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (call $exit (i32.const 7))))`)
+    expect(await start(opens('(call $num (i32.const 1))'), lib, { child })).toMatchObject({ exitCode: 0, stdout: '10 00 child 00 07 03 01 ' })
+  })
+})
+
 describe('fork', () => {
   it('copies the frames, globals, memory and descriptors; the child ends first, and neither sees the other\'s later changes', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

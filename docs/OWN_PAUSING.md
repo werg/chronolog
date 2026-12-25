@@ -114,6 +114,12 @@ program goes on for a short stretch with less than nothing. It cannot be told: a
 end has run out, whatever else has happened to it since, and its instance is dropped. So of a program that has run out,
 the amount below zero is not the canonical one; `fuel.used` is the limit in both.
 
+**A loop asks outside itself.** An engine keeps the values of a loop in registers only if no call is in it. So the question
+whether to stop lies around the loop: at its head it compares the fuel with a mark and leaves when it is there. Outside, the host is asked, and if the program
+goes on, the loop is entered again with its charge taken back and the mark set below the fuel there was. The mark is a local, read from the slice's global
+where that may have changed: at the entry, after a call, and after a page that was missing. A NaN is made canonical on the way to the frame, for the locals of that stop only,
+and no longer in the loop. With both, OpenBLAS's `dgemm` takes 6.4 ms, against 5.8 ms as it is and 40 ms before (n2-standard-16, Node 24).
+
 ### 2. Depth as a parameter
 
 Each function of the program gets one more `i32` parameter, the depth its caller has reached. It compares
@@ -214,8 +220,8 @@ as large as those of a full stack can be, which is known from the module.
 
 ### 8. A fork is a stop that goes on twice
 
-In a one-shot run (docs/WASI_PROCESSES.md, "Who runs") a program that others started, or that can start or wait for others, is compiled
-with `forks`. It stops where it waits, when the host answers `CALL_STOPS`, and after it started a child or gave way. `EAGAIN` is an
+In a one-shot run (docs/WASI_PROCESSES.md, "Who runs") a program that others started, that can start or wait for others, or that opens libraries is compiled
+with `forks`, and so are its libraries. It stops where it waits, when the host answers `CALL_STOPS`, and after it started a child or gave way. `EAGAIN` is an
 answer like any other there, so a call that does not wait is made once. The host keeps the frames, runs who is next, and goes on
 with the first one where it stopped. It makes the call again then, as often as the host says to stop. For a `fork` the host keeps memory
 and globals too and runs the copy from them in an instance of its own; each asks `fork` once more and gets its own answer.

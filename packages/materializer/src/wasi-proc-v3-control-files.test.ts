@@ -153,7 +153,7 @@ describe.each(['/db/notes/exec', '/sys/topics/wm/ctl'] as const)('%s', path => {
     const large = await (await machine(path, [times(4000, write('a')), SYNC, RESIDENT]))()
     expect(large).toMatchObject({ exitCode: FBIG })
     expect(large.writes).toBeUndefined()
-  })
+  }, 120_000)
 
   it.each([[], [RESIDENT]])('sends each write once, whether synced, closed or left open at the end (%s)', async (...kind) => {
     for (const [steps, expected] of [

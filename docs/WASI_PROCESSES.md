@@ -381,7 +381,7 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   wait for another, runs in the form that stops ([OWN_PAUSING.md](OWN_PAUSING.md)), kept like other builds (`lowering: 'stopping'`).
   A package that pins that build (`tool.builds`) needs no `static` one: it serves a first program and a resident step too.
   Of a program that cannot stop it is the plain form.
-- **Programs that cannot stop.** One that opens libraries, changes its table or has passive segments runs whole. `fork` answers
+- **Programs that cannot stop.** One that changes its table or has passive segments runs whole. (One that opens libraries stops like any other, except [in a constructor](WASI_DYNAMIC_LINKING.md#process-state).) `fork` answers
   it `ENOSYS`. Where it waits, the others go on from inside its call; the child it starts runs after those that are ready,
   and a pipe takes 64 MiB from it. `waitpid` with `WNOHANG` lets the others go on first. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8
   besides its frames) a start is `EAGAIN`. A run in which one waits or starts another is not provable.

@@ -128,6 +128,33 @@ describe('a resident program goes over to the form without page checks', () => {
     expect(seenMemories[1]).toBe(seenMemories[0])
   })
 
+  it('ends a step where the checked form alone does, also at the place where it would go over', async () => {
+    const program = await compileWasmContinuation(LOOP_PROGRAM, { maxMemoryBytes: 4 * PAGE, allowWasi: false, polls: 'io+fuel', residency: true })
+    const step = (over: Partial<Parameters<typeof runContinuationParts>[1]>, row?: Parameters<typeof runContinuationParts>[2]) =>
+      runContinuationParts(program, { entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel: 1500, borrowMemory: true, ...over }, row)
+    const begun = await step({ preferUnguardedWarm: true })
+    if (begun.status !== 'suspended') return expect.unreachable()
+    const image = begun.memory.slice(), row = begun.row.slice()
+    row[9] = new Uint8Array(0)
+    await new Promise(r => setTimeout(r, 40))
+    const lazyMemory = { byteLength: image.byteLength, read: (page: number, out: Uint8Array): boolean => { out.set(image.subarray(page * 4096, (page + 1) * 4096)); return true } }
+    resetPerfCounters()
+    let promoted = 0
+    // A round of the loop is less than 30 fuel, and all pages are there after 32 of them
+    for (let quantumFuel = 20; quantumFuel < 1500; quantumFuel += 20) {
+      const used: number[] = []
+      for (const preferUnguardedWarm of [false, true]) {
+        clearWarmContinuationInstances()
+        const ended = await step({ quantumFuel, preferUnguardedWarm, lazyMemory }, row)
+        expect(ended.status).toBe('suspended')
+        used.push(ended.quantumFuelUsed)
+      }
+      expect([quantumFuel, used[1]]).toEqual([quantumFuel, used[0]])
+      promoted = perfCounters()['wasm-continuation.mid-step-promote'] ?? 0
+    }
+    expect(promoted).toBeGreaterThan(0)
+  })
+
   it('promotes mid-step on the exact same WebAssembly.Memory when all pages become resident during a long step', async () => {
     const program = await compileWasmContinuation(LOOP_PROGRAM, { maxMemoryBytes: 4 * PAGE, allowWasi: false, polls: 'io+fuel', residency: true })
     // Prime unguarded compilation first
