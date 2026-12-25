@@ -2094,11 +2094,14 @@ export class ContentAddressedStore {
       return held !== undefined && held.partitions.has('public') ? copyBytes(held.encoded) : null
     }
     if (!isCompressedCasBody(stored)) return this.#storedRaw(hash, 'public', stored)
-    const plain = this.#readBody(stored, 'public', hash)!
+    const epoch = this.#sweepEpoch, plain = (await this.#readBodyAsync(stored, 'public', hash))!
     if (hashAgainstExpected(hash, plain) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
-    const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-    parts.add('public')
-    this.#known.set(hash, parts)
+    // The bytes are the node's whatever a sweep removed meanwhile; whether the store holds it is known only without one
+    if (epoch === this.#sweepEpoch) {
+      const parts = this.#known.get(hash) ?? new Set<CasPartition>()
+      parts.add('public')
+      this.#known.set(hash, parts)
+    }
     return { plain, body: copyBytes(stored) }
   }
 

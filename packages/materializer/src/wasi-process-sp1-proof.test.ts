@@ -253,7 +253,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     const run = await runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public' })
     expect(journal).toBe(run.journal)
 
-    const proof = await putWasiProcessProof(cas, {
+    const certificate = (bytes: Uint8Array) => putWasiProcessProof(cas, {
       profile: 'sp1-rv64-wasi/v1',
       engine: 'aot',
       image: vkHex,
@@ -265,14 +265,18 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
         baseHost: PINNED_SP1_BASE_HOST,
         vkHash: vkHex,
       },
-      receipt,
+      receipt: bytes,
       journal: run.journal,
       executables: run.invocation.executables,
       output: run.output,
       reads: run.observed,
     })
-    const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, { trustedJetImages: new Set([vkHex]) })
+    const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, await certificate(receipt), { trustedJetImages: new Set([vkHex]) })
     expect(adopted.output).toMatchObject({ exitCode: 0, stdout: 'start\ncleanup:.\ncaught:.\nint ok\n' })
+    expect(adopted.output).toEqual(run.output)
+    const changed = receipt.slice()
+    changed[changed.length - 1]! ^= 1
+    await expect(adoptWasiProcessProof(cas, 'public', descriptor, inputs, await certificate(changed), { trustedJetImages: new Set([vkHex]) })).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
   }, 120_000)
 
   it('verifies a recursive SP1 batch proof (3 runs folded into 1 receipt) in a single verifier call', async () => {
@@ -690,7 +694,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     expect(adopted.output).toMatchObject({ exitCode: 0, stdout: '100\n' })
   }, 120_000)
 
-  it('verifies heavy multi-shard Rust sorting workload (heavy-sum-sort 32 KiB, 11.18M Wasm fuel, 34.39M RV64IM insns)', async () => {
+  it('verifies heavy multi-shard Rust sorting workload (heavy-sum-sort 32 KiB, 10.6M Wasm fuel)', async () => {
     const fx = readSp1Fixture('heavy-sum-sort')
     const fuel1 = new FuelMeter(ZK_VERIFY_BUDGET)
     const fuel2 = new FuelMeter(ZK_VERIFY_BUDGET)
@@ -701,7 +705,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     const stmt = parseWasiProcessJournal(fx.journalText)
     expect(stmt.outcome).toBe('exit')
     expect(stmt.exitCode).toBe(0)
-    expect(stmt.fuel.used).toBe(11_177_919)
+    expect(stmt.fuel.used).toBe(10_599_979)
   }, 120_000)
 
   it('createSp1ProverClient sends Bearer token on POST routes and supports proveChain', async () => {

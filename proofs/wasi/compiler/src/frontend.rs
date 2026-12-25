@@ -1,4 +1,4 @@
-//! Single-pass O(n) Wasm → Register/Slot IR frontend conforming to `chronolog-wasm-rules/v1`.
+//! Single-pass O(n) Wasm → Register/Slot IR frontend conforming to `chronolog-wasm-rules/v2`.
 //!
 //! Admissions and limits delegate directly to `chronolog_wasi_proof_core::admission::admit`,
 //! guaranteeing identical acceptance/rejection with the TypeScript runtime and `wasmi` reference.
@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use chronolog_wasi_proof_core::admission;
 use chronolog_wasi_proof_core::cas::blob_dag_hash;
 use chronolog_wasi_proof_core::host::Stop;
-use chronolog_wasi_proof_core::meter::WASM_LOCALS_PER_DEPTH_UNIT;
+use chronolog_wasi_proof_core::meter::{WASM_LOCALS_PER_DEPTH_UNIT, WASM_STRETCH_OVERRUN};
 use wasmparser::{
     BlockType, CompositeInnerType, ConstExpr as WpConstExpr, DataKind, ElementItems, ElementKind,
     ExternalKind, Operator, Parser, Payload, TypeRef, ValType as WpValType,
@@ -308,7 +308,12 @@ struct FuncCompiler<'a> {
     ctrl: Vec<CtrlFrame>,
     /// Index of the current stretch's `Op::ChargeFuel(0)` placeholder to backpatch on stretch close.
     stretch_charge_idx: usize,
+    /// What the pieces of the stretch read so far charge, and those but the first of them (`meter.rs`: a stretch is one
+    /// piece, or several with a `br_if` or an `if` between them). `piece_*` is the piece being read.
     stretch_cost: i64,
+    stretch_overrun: i64,
+    piece_charge_idx: usize,
+    piece_cost: i64,
     stats: &'a mut CompileStats,
 }
 
@@ -341,16 +346,36 @@ impl<'a> FuncCompiler<'a> {
 
     fn start_stretch(&mut self) {
         self.stretch_charge_idx = self.ops.len();
-        self.ops.push(Op::ChargeFuel(0));
-        self.stretch_cost = 0;
+        self.stretch_overrun = -1;
         self.stats.fuel_stretches += 1;
+        self.start_piece();
+    }
+
+    fn start_piece(&mut self) {
+        self.piece_charge_idx = self.ops.len();
+        self.ops.push(Op::ChargeFuel(0));
+        self.piece_cost = 0;
+    }
+
+    /// The piece read last goes to the stretch, or begins one of its own. A placeholder of a piece that joined charges nothing.
+    fn close_piece(&mut self) {
+        if self.stretch_overrun >= 0 && self.stretch_overrun + self.piece_cost <= WASM_STRETCH_OVERRUN {
+            self.stretch_cost += self.piece_cost;
+            self.stretch_overrun += self.piece_cost;
+            return;
+        }
+        if self.stretch_overrun >= 0 {
+            self.ops[self.stretch_charge_idx] = Op::ChargeFuel(self.stretch_cost);
+            self.stats.fuel_stretches += 1;
+        }
+        self.stretch_charge_idx = self.piece_charge_idx;
+        self.stretch_cost = self.piece_cost;
+        self.stretch_overrun = 0;
     }
 
     fn close_stretch(&mut self) {
-        if self.stretch_cost > 0 {
-            self.ops[self.stretch_charge_idx] = Op::ChargeFuel(self.stretch_cost);
-        }
-        self.stretch_cost = 0;
+        self.close_piece();
+        self.ops[self.stretch_charge_idx] = Op::ChargeFuel(self.stretch_cost);
     }
 
     fn block_arity(&self, bt: BlockType) -> (u32, u32) {
@@ -756,6 +781,9 @@ fn compile_function(
         }],
         stretch_charge_idx: 0,
         stretch_cost: 0,
+        stretch_overrun: -1,
+        piece_charge_idx: 0,
+        piece_cost: 0,
         stats,
     };
 
@@ -767,7 +795,7 @@ fn compile_function(
         let op = ops_reader.read().map_err(|e| Stop::Fault(format!("OP: {e}")))?;
         let simd_sub = simd_sub_opcode(&op);
         let op_weight = simd_sub.map_or(1, simd_fuel_weight);
-        fc.stretch_cost += op_weight;
+        fc.piece_cost += op_weight;
 
         // Control structure opcodes must always update control nesting and fuel stretches,
         // even inside unreachable code, to match `meter.rs` syntactically.
@@ -832,6 +860,8 @@ fn compile_function(
                     unreachable: unreach,
                     outer_unreachable: unreach,
                 });
+                fc.close_piece();
+                fc.start_piece();
                 continue;
             }
             Operator::Else => {
@@ -882,6 +912,10 @@ fn compile_function(
         }
 
         if fc.is_unreachable() {
+            if matches!(op, Operator::BrIf { .. }) {
+                fc.close_piece();
+                fc.start_piece();
+            }
             continue;
         }
 
@@ -894,7 +928,11 @@ fn compile_function(
             }
             Nop => {}
             Br { relative_depth } => fc.emit_br_unconditional(relative_depth),
-            BrIf { relative_depth } => fc.emit_br_if(relative_depth),
+            BrIf { relative_depth } => {
+                fc.emit_br_if(relative_depth);
+                fc.close_piece();
+                fc.start_piece();
+            }
             BrTable { targets } => fc.emit_br_table(targets)?,
             Return => {
                 let count = fc.result_count;

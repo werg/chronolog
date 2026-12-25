@@ -1,5 +1,5 @@
 {
-  "rules": "chronolog-wasm-rules/v1",
+  "rules": "chronolog-wasm-rules/v2",
   "cases": [
     {
       "name": "scalar-loop-and-bulk-memory",
@@ -155,6 +155,90 @@
         "exitCode": null,
         "stdout": "",
         "fuelUsed": 50
+      }
+    },
+    {
+      "name": "stretch-br-if-taken-past-17",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACChwBGgACQEEBDQABAQEBAQEBAQEBAQEBAQEBAQsL",
+      "maxFuel": 100000,
+      "maxMemoryBytes": 262144,
+      "expected": {
+        "outcome": "exit",
+        "exitCode": 0,
+        "stdout": "",
+        "fuelUsed": 4
+      }
+    },
+    {
+      "name": "stretch-br-if-taken-past-15",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACChoBGAACQEEBDQABAQEBAQEBAQEBAQEBAQELCw==",
+      "maxFuel": 100000,
+      "maxMemoryBytes": 262144,
+      "expected": {
+        "outcome": "exit",
+        "exitCode": 0,
+        "stdout": "",
+        "fuelUsed": 20
+      }
+    },
+    {
+      "name": "stretch-br-if-not-taken",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACChwBGgACQEEADQABAQEBAQEBAQEBAQEBAQEBAQsL",
+      "maxFuel": 100000,
+      "maxMemoryBytes": 262144,
+      "expected": {
+        "outcome": "exit",
+        "exitCode": 0,
+        "stdout": "",
+        "fuelUsed": 22
+      }
+    },
+    {
+      "name": "stretch-if-skipped",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCicBJQBBAARAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBCws=",
+      "maxFuel": 100000,
+      "maxMemoryBytes": 262144,
+      "expected": {
+        "outcome": "exit",
+        "exitCode": 0,
+        "stdout": "",
+        "fuelUsed": 3
+      }
+    },
+    {
+      "name": "stretch-if-entered",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCicBJQBBAQRAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBCws=",
+      "maxFuel": 100000,
+      "maxMemoryBytes": 262144,
+      "expected": {
+        "outcome": "exit",
+        "exitCode": 0,
+        "stdout": "",
+        "fuelUsed": 34
+      }
+    },
+    {
+      "name": "stretch-several-br-if",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCicBJQACQEEBDQABAQEBAQEBAQEBQQANAAEBAQEBAQEBAQFBAA0ACws=",
+      "maxFuel": 100000,
+      "maxMemoryBytes": 262144,
+      "expected": {
+        "outcome": "exit",
+        "exitCode": 0,
+        "stdout": "",
+        "fuelUsed": 16
+      }
+    },
+    {
+      "name": "stretch-br-if-in-dead-code",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCiEBHwACQAwAQQENAAEBAQEBAQEBAQEBAQEBAQEBAQEBCws=",
+      "maxFuel": 100000,
+      "maxMemoryBytes": 262144,
+      "expected": {
+        "outcome": "exit",
+        "exitCode": 0,
+        "stdout": "",
+        "fuelUsed": 5
       }
     },
     {

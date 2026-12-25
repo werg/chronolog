@@ -1,5 +1,5 @@
 /**
- * Normative execution rules `chronolog-wasm-rules/v1` (docs/WASM_RULES.md, docs/FASTER_PROGRAMS.md Parts A & C).
+ * Normative execution rules `chronolog-wasm-rules/v2` (docs/WASM_RULES.md, docs/FASTER_PROGRAMS.md Parts A & C).
  *
  * Single source of truth for:
  * - Fixed-width 128-bit SIMD (`v128` / `0xfd` 0x00..=0xff) decoding, operand/result typing,
@@ -8,7 +8,13 @@
  * - Scalar and vector NaN canonical bit patterns.
  */
 
-export const WASM_RULES_VERSION = 'chronolog-wasm-rules/v1' as const
+export const WASM_RULES_VERSION = 'chronolog-wasm-rules/v2' as const
+
+/**
+ * What a stretch may charge at most for code behind the first `br_if` or `if` in it, which may not run.
+ * Where it would be more, the stretch ends at one of them and the next begins there (docs/WASM_RULES.md, section 2).
+ */
+export const WASM_STRETCH_OVERRUN = 16
 
 export const VAL_I32 = 0x7f as const
 export const VAL_I64 = 0x7e as const
@@ -34,7 +40,7 @@ export interface SimdOpInfo {
   readonly isFloat: boolean
   /** Lane format if this instruction can produce a non-deterministic NaN payload. */
   readonly nan: SimdNanKind
-  /** Fuel weight under `chronolog-wasm-rules/v1` (1 for native single-op, 2-3 for multi-instruction emulated ops). */
+  /** Fuel weight under `chronolog-wasm-rules/v2` (1 for native single-op, 2-3 for multi-instruction emulated ops). */
   readonly fuel: number
 }
 

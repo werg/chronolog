@@ -12,8 +12,8 @@ import { readFileSync } from 'node:fs'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { claimNote } from '@chronolog/derivations'
 import {
-  clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, instrumentWasmModule, lowerWasmExceptions, putWasiProcV3Descriptor,
-  QuickJsSandbox, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3BuildKey,
+  clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, putWasiProcV3Descriptor,
+  QuickJsSandbox, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build, wasiProcV3BuildKey,
 } from '@chronolog/materializer'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it, type TestContext } from 'vitest'
@@ -24,8 +24,7 @@ import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, t
 const program = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/cxx-exceptions/main.wasm', import.meta.url)))
 const MEMORY = 4 * 1024 * 1024
 const KEY = wasiProcV3BuildKey(computeBlobDagHash(program), { maxMemoryBytes: MEMORY, lowering: 'static' })
-const meter = (bytes: Uint8Array, maxMemoryBytes: number) =>
-  instrumentWasmModule(bytes, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: maxMemoryBytes }).bytes
+const built = (maxMemoryBytes: number) => wasiProcV3Build(program, { maxMemoryBytes, lowering: 'static' })
 
 const REDUCER = `import { derive } from 'chronolog:derive';
 export default {
@@ -120,7 +119,7 @@ describe('one-shot program builds', () => {
     await a.session.syncWithHost()
     const mallory = await writer()
     // Mallory claims a build that is another program (metered for another memory cap)
-    const wrong = await claim(mallory, meter(lowerWasmExceptions(program), 2 * MEMORY))
+    const wrong = await claim(mallory, built(2 * MEMORY))
     // B executes: it takes neither the owner's build nor Mallory's, builds its own and keeps it
     const b = await device(await writer(), { policy: { mode: 'execute' } })
     expect(await run(b.session, 'ab')).toEqual({ out, taken: 0 })
@@ -129,7 +128,7 @@ describe('one-shot program builds', () => {
     const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 }, verify: 'always' })
     expect(await run(c.session, 'ab')).toEqual({ out, taken: 0 })
     expect(await c.kept()).toEqual([KEY])
-    const right = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), meter(lowerWasmExceptions(program), MEMORY), 'public')).hash)
+    const right = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), built(MEMORY), 'public')).hash)
     expect(c.session.derivationEvidence).toEqual([{
       kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.id],
     }])
@@ -140,7 +139,7 @@ describe('one-shot program builds', () => {
     const { out } = await run(a.session, 'ab')
     await a.session.syncWithHost()
     const mallory = await writer()
-    await claim(mallory, meter(lowerWasmExceptions(program), 2 * MEMORY))
+    await claim(mallory, built(2 * MEMORY))
     // C trusts Mallory and does not verify: it takes Mallory's build
     const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 } })
     expect((await run(c.session, 'ab')).taken).toBe(1)
@@ -153,7 +152,7 @@ describe('one-shot program builds', () => {
   }, 120_000)
 
   it('takes the build its package pins, fetched when taken; a device that verifies builds it and reports a pin that is not the build', async context => {
-    const right = meter(lowerWasmExceptions(program), MEMORY)
+    const right = built(MEMORY)
     const { a, device, writer, run } = await page(context, right)
     // The binding device made nothing: it took the pinned build
     const first = await run(a.session, 'ab')
@@ -166,7 +165,7 @@ describe('one-shot program builds', () => {
     expect(b.session.derivationEvidence).toEqual([])
     // A pin that lies (the build for another memory cap): a device that verifies builds its own,
     // with the right outcome, and reports the pin
-    const wrong = meter(lowerWasmExceptions(program), 2 * MEMORY)
+    const wrong = built(2 * MEMORY)
     const liar = await page(context, wrong)
     const c = await liar.device(await liar.writer(), { policy: { mode: 'execute' }, verify: 'always' })
     expect(await liar.run(c.session, 'ab')).toEqual({ out: first.out, taken: 0 })
@@ -185,7 +184,7 @@ describe('one-shot program builds', () => {
       const { topicStates } = await branch.apply([{ topic: 'proc', command: 'run', input: { stdin, run: stdin } }])
       return { out: (topicStates.proc as string[]).at(-1), taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
     }
-    const pinned = await page(context, meter(lowerWasmExceptions(program), MEMORY))
+    const pinned = await page(context, built(MEMORY))
     const b = await pinned.device(await pinned.writer(), { policy: { mode: 'execute' } })
     const first = await apply(await b.session.openBranch('d', { isolateCas: true }), 'ab')
     expect(first).toEqual({ out: expect.stringMatching(/cleanup:/u), taken: 1 })

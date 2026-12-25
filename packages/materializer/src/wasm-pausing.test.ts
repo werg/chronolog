@@ -372,3 +372,69 @@ describe('the pausing pass', () => {
     }
   }, 60_000)
 })
+
+describe('a loop whose rounds are known on entry', () => {
+  const COMPARE = ['ne', 'lt_s', 'lt_u', 'gt_s', 'gt_u', 'le_s', 'le_u', 'ge_s', 'ge_u'], STEPS = [1, 4, 16, -1, -8]
+  const VALUES = [[0, 64], [64, 0], [0, 0], [5, 64], [-32, 32], [2147483632, -2147483600], [-16, 16], [16, -16], [2147483600, 2147483647], [-2147483600, -2147483648]] as const
+  /** `mark` is in the loop alone, so it is in the code as often as the loop's own code is. */
+  const mark = 77_777_777, often = (code: Uint8Array): number => Buffer.from(code).toString('hex').split('41f1968b25').length - 1
+  const program = (step: number, on: string, extra = ''): Uint8Array => assemble(`(module (memory (export "memory") 1 1)
+    (func (export "run") (param $i i32) (param $to i32) (result i32) (local $n i32) (local $s i32)
+      (loop $l ${extra}
+        (local.set $s (i32.add (i32.mul (local.get $s) (i32.const ${mark})) (local.get $i)))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (local.set $i (i32.add (local.get $i) (i32.const ${step})))
+        (br_if $l ${on}))
+      (i32.store (i32.const 0) (local.get $s)) (local.get $n)))`)
+  /** Runs both to the end, out of fuel and at the last unit of it. */
+  const agree = (bytes: Uint8Array, args: readonly number[], label: string): void => {
+    const paused = compilePausing(bytes, OPTIONS), most = 2000n, used = reference(bytes, 'run', args, most).fuel ?? most
+    for (const fuel of [most, used, used - 1n, used / 2n]) {
+      const host = new Host()
+      expect(ofRun(new PausingRunner(paused, host.imports).start('run', args, fuel), fuel, host), `${label}, fuel ${fuel}`).toEqual(reference(bytes, 'run', args, fuel))
+    }
+  }
+
+  it('ends as the canonical one does, whatever is compared, also when it comes round zero', async () => {
+    let atOnce = 0
+    for (const op of COMPARE) for (const step of STEPS) {
+      await breathe()
+      for (const on of [`(i32.${op} (local.get $i) (local.get $to))`, `(i32.${op} (local.get $to) (local.get $i))`]) {
+        const bytes = program(step, on)
+        if (often(compilePausing(bytes, OPTIONS).bytes) === 2) atOnce++
+        for (const args of VALUES) agree(bytes, args, `${step} ${on} ${args.join()}`)
+      }
+      for (const to of [0, 48, -1, 2147483647, -2147483648]) agree(program(step, `(i32.${op} (local.get $i) (i32.const ${to}))`), [16, 0], `${step} ${op} constant ${to}`)
+    }
+    // `!=` for each step and either way round; of the eight others half fit a step up, half a step down
+    expect(atOnce).toBe(5 * 2 + 8 * 5)
+  }, 120_000)
+
+  it('counts down to zero', () => {
+    const bytes = program(-4, '(local.get $i)')
+    expect(often(compilePausing(bytes, OPTIONS).bytes)).toBe(2)
+    for (const from of [64, 4, 0, 6, -4]) agree(bytes, [from, 0], `from ${from}`)
+  })
+
+  it('is asked as before when it may stop, and traps with the fuel it has used', () => {
+    const load = program(4, '(i32.ne (local.get $i) (local.get $to))', '(drop (i32.load (local.get $i)))')
+    expect(often(compilePausing(load, OPTIONS).bytes)).toBe(2)
+    expect(compareCall(load, 'run', [0, 400], 5000n)).toBe('returned')
+    // Where pages may be missing, each round may ask the host, so none is paid for ahead
+    expect(often(compilePausing(load, { ...OPTIONS, pages: 'checked' }).bytes)).toBe(1)
+    expect(often(compilePausing(load, { ...OPTIONS, exactTrap: true }).bytes)).toBe(1)
+  })
+
+  it('is no such loop when a round changes what it is compared with, or by how much it counts', () => {
+    const on = '(i32.ne (local.get $i) (local.get $to))'
+    for (const extra of [
+      '(local.set $to (i32.sub (local.get $to) (i32.const 1)))', '(local.set $i (i32.shl (local.get $i) (i32.const 1)))',
+      '(if (local.get $s) (then (local.set $i (i32.add (local.get $i) (i32.const 4)))))', '(br_if $l (i32.eq (local.get $n) (i32.const 3)))',
+    ]) {
+      const bytes = program(4, on, extra)
+      expect(often(compilePausing(bytes, OPTIONS).bytes), extra).toBe(1)
+      agree(bytes, [0, 64], extra)
+    }
+    expect(often(compilePausing(program(12, on), OPTIONS).bytes)).toBe(1)
+  })
+})

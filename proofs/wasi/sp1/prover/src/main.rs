@@ -8,9 +8,11 @@
 //!     from `(base-elf, input.json)` locally on CPU (`SP1LightNode::setup`, zero GPU).
 //! - `execute <base-elf> <input.json>`
 //!     Stamp and execute in SP1 RV64IM, reporting exact journal, instructions, syscalls, and gas.
-//! - `prove <base-elf> <input.json> <out-dir> [--raw] [--gpu]`
+//! - `prove <base-elf> <input.json> <out-dir> [--reference] [--raw] [--gpu]`
 //!     Stamp, prove compressed STARK, frame in `CGZ1` (~803 KiB, unless `--raw`), verify locally,
 //!     and write `receipt.bin`, `vk.bin`, `vk.full.bin` (for `prove-batch`), `journal.json`, and `proof.json`.
+//!     With `--reference` the ELF is the universal guest `wasi-sp1-ref`, which runs any module under
+//!     its one pinned key and so is given the module instead of being stamped with it (`execute` too).
 //! - `prove-batch <aggregator-elf> <out-dir> <proof-dir>... [--raw] [--gpu]`
 //!     Recursively fold `N` SP1 proof directories via `wasi-sp1-aggregator` into ONE receipt.
 //! - `prove-chain <aggregator-elf> <out-dir> <step-dir>... [--raw] [--gpu]`
@@ -268,6 +270,8 @@ fn decode_request(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec
 
 struct StampedBundle {
     elf: Vec<u8>,
+    /// The ELF is the universal reference guest: nothing was stamped into it, and `modules` is empty.
+    reference: bool,
     witness: Vec<u8>,
     modules: Vec<String>,
     max_memory_bytes: u64,
@@ -316,10 +320,24 @@ fn stamp_request(base_elf: &[u8], input_doc: &serde_json::Value, base_dir: &Path
     modules.sort();
     Ok(StampedBundle {
         elf,
+        reference: false,
         witness,
         modules,
         max_memory_bytes,
         compile_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// The universal reference guest with the run's modules in its witness.
+fn reference_request(ref_elf: &[u8], input_doc: &serde_json::Value, base_dir: &Path) -> Result<StampedBundle, String> {
+    let (inv, module) = decode_request(input_doc, base_dir)?;
+    Ok(StampedBundle {
+        elf: ref_elf.to_vec(),
+        reference: true,
+        witness: inv.encode(&module),
+        modules: Vec::new(),
+        max_memory_bytes: inv.max_memory_bytes,
+        compile_ms: 0.0,
     })
 }
 
@@ -397,20 +415,22 @@ async fn prove_with_node_items(
 
     let receipt = if raw_receipt { raw_proof } else { cgz1_compress(&raw_proof) };
     let vk_hex = hex::encode(&vk_bytes);
-    let proof_json = serde_json::json!({
+    let mut proof_json = serde_json::json!({
         "profile": "sp1-rv64-wasi/v1",
-        "engine": "aot",
+        "engine": if stamped.reference { "reference" } else { "aot" },
         "image": vk_hex,
         "compressed": !raw_receipt,
-        "sp1": {
+    });
+    if !stamped.reference {
+        proof_json["sp1"] = serde_json::json!({
             "format": "chronolog-wasi-sp1-build/v1",
             "modules": stamped.modules,
             "maxMemoryBytes": stamped.max_memory_bytes,
             "compiler": COMPILER_ID,
             "baseHost": format!("sha256:{}", sha256_hex(base_elf)),
             "vkHash": vk_hex,
-        }
-    });
+        });
+    }
     let vk_full = bincode::serialize(&vk).map_err(|e| e.to_string())?;
     Ok(Proved { receipt, vk: vk_bytes, vk_full, journal, proof: proof_json })
 }
@@ -977,8 +997,8 @@ fn usage() -> ! {
     eprintln!("usage: wasi-sp1-prover <command> ...");
     eprintln!("  stamp <base-elf> <input.json> <out.elf> <out.witness>");
     eprintln!("  vk <base-elf> <input.json> [vk.full.bin]");
-    eprintln!("  execute <base-elf> <input.json>");
-    eprintln!("  prove <base-elf> <input.json> <out-dir> [--deferred <proof-dir>]... [--raw] [--gpu]");
+    eprintln!("  execute <base-elf> <input.json> [--reference]");
+    eprintln!("  prove <base-elf> <input.json> <out-dir> [--reference] [--deferred <proof-dir>]... [--raw] [--gpu]");
     eprintln!("  prove-batch <aggregator-elf> <out-dir> <proof-dir>... [--raw] [--gpu]");
     eprintln!("  prove-chain <aggregator-elf> <out-dir> <step-dir>... [--raw] [--gpu]");
     eprintln!("  serve <base-elf> [--aggregator <agg-elf>] [--addr 127.0.0.1:7199] [--bearer-token <token>] [--gpu]");
@@ -991,6 +1011,7 @@ async fn main() {
     let Some(cmd) = args.first().map(String::as_str) else { usage() };
     let use_gpu = args.iter().any(|a| a == "--gpu");
     let raw_receipt = args.iter().any(|a| a == "--raw");
+    let request = if args.iter().any(|a| a == "--reference") { reference_request } else { stamp_request };
 
     match cmd {
         "stamp" => {
@@ -1155,7 +1176,7 @@ async fn main() {
             let base_elf = std::fs::read(&args[1]).expect("read base elf");
             let input_path = Path::new(&args[2]);
             let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(input_path).expect("read input")).expect("parse input");
-            let stamped = stamp_request(&base_elf, &doc, input_path.parent().unwrap_or(Path::new("."))).expect("stamp failed");
+            let stamped = request(&base_elf, &doc, input_path.parent().unwrap_or(Path::new("."))).expect("stamp failed");
             let light = SP1LightNode::new().await;
             let mut stdin = SP1Stdin::new();
             stdin.write_slice(&stamped.witness);
@@ -1183,7 +1204,7 @@ async fn main() {
                 .map(|w| PathBuf::from(&w[1]))
                 .collect();
             let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(input_path).expect("read input")).expect("parse input");
-            let stamped = stamp_request(&base_elf, &doc, input_path.parent().unwrap_or(Path::new("."))).expect("stamp failed");
+            let stamped = request(&base_elf, &doc, input_path.parent().unwrap_or(Path::new("."))).expect("stamp failed");
             let write_out = move |proved: Proved| {
                 proved.write(&out_dir).expect("write proof");
                 println!("{}", serde_json::to_string(&proved.proof).unwrap());

@@ -114,9 +114,9 @@ function runPausing(bytes: Uint8Array, entry: string, args: readonly (number | b
   return { status: out.status, value: out.status === 'returned' ? out.value : undefined, mem, fuelUsed, stops, misses: runner.misses }
 }
 
-describe('chronolog-wasm-rules/v1: fixed-width 128-bit SIMD and inter-local NaN elision', () => {
+describe('chronolog-wasm-rules/v2: fixed-width 128-bit SIMD and inter-local NaN elision', () => {
   it('exposes the rules version and covers all 236 fixed-width SIMD opcodes', () => {
-    expect(WASM_RULES_VERSION).toBe('chronolog-wasm-rules/v1')
+    expect(WASM_RULES_VERSION).toBe('chronolog-wasm-rules/v2')
     expect(SIMD_OPS.filter(x => x !== undefined).length).toBe(236)
   })
 

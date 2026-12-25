@@ -114,14 +114,11 @@ describe('Part B: deferred trap-fuel settlement with exact-trap replay', () => {
   }
 
   it('omits fuel global write before loads/stores when exactTrap is false and emits it when true', () => {
+    // No loop: a counted one is there twice in the fast form (wasm-counted-loops.ts), which is larger for that
     const bytes = assemble(`(module (memory (export "memory") 1 1)
       (func (export "run") (param $n i32) (result i32)
-        (local $i i32) (local $s i32)
-        (loop $l
-          (local.set $s (i32.add (local.get $s) (i32.load (i32.and (local.get $i) (i32.const 4092)))))
-          (local.set $i (i32.add (local.get $i) (i32.const 4)))
-          (br_if $l (i32.lt_u (local.get $i) (local.get $n))))
-        (local.get $s)))`)
+        (i32.store (i32.const 8) (local.get $n))
+        (i32.add (i32.load (local.get $n)) (i32.load (i32.const 8)))))`)
     const fast = compilePausing(bytes, { memoryMaxBytes: PAGE })
     const exact = compilePausing(bytes, { memoryMaxBytes: PAGE, exactTrap: true })
     expect(fast.bytes.length).toBeLessThan(exact.bytes.length)

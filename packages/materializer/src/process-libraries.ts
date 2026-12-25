@@ -3,7 +3,7 @@
  * process into another instance.
  */
 import { DynamicLinker, type DynamicLinkHost } from './wasm-dynamic-linking.js'
-import { PAUSE_MODULE, pauseDeep } from './wasm-pausing.js'
+import { PAUSE_EXPORTED, PAUSE_MODULE, pauseDeep, type PausingCode } from './wasm-pausing.js'
 import type { ProcessImage } from './process-image.js'
 import { readGlobals, writeGlobals, type StoppableInstances, type StoppableProgram } from './wasm-stoppable-calls.js'
 
@@ -23,6 +23,20 @@ export function linkStoppable(instances: StoppableInstances, known: Libraries): 
   }
 }
 
+/** What a program exports to its libraries, by name and by `pauseDeep` of it: from the module's own exports, or from the table that holds the rest. */
+export function exportsToLibraries({ exported }: PausingCode, exports: WebAssembly.Exports): Readonly<Record<string, unknown>> {
+  const constants = new Map<string, WebAssembly.Global>(), table = exports[PAUSE_EXPORTED] as WebAssembly.Table, deep = pauseDeep('')
+  const find = (name: string): unknown => {
+    const found = exported.get(name)
+    if (found === undefined) return undefined
+    if ('slot' in found) return table.get(found.slot)
+    let constant = constants.get(name)
+    if (constant === undefined) constants.set(name, constant = new WebAssembly.Global({ value: 'i32', mutable: false }, found.constant))
+    return constant
+  }
+  return new Proxy(exports, { get: (own, name) => typeof name !== 'string' ? undefined : own[name] ?? find(name.startsWith(deep) ? name.slice(deep.length) : name) })
+}
+
 /** The libraries as they are now, for another instance. */
 export function librariesOf({ state, instances }: DynamicLinker, known: Libraries): NonNullable<ProcessImage['libraries']> {
   return { state: structuredClone(state), globals: instances.map(({ exports }, i) => readGlobals(known.get(state.modules[i]!.hash)!.program.code, exports)) }
@@ -37,7 +51,7 @@ export function restoreLibraries(linker: DynamicLinker, known: Libraries, { glob
 /** The libraries of a process in a worker, which loads none there: `loader` has what it calls for that. */
 export function librariesAway(instances: StoppableInstances, exports: WebAssembly.Exports, known: Libraries, had: NonNullable<ProcessImage['libraries']>, loader: WebAssembly.ModuleImports): DynamicLinker {
   const none = (): never => { throw new Error('WASI_PROCESS_WORKER_LOADS') }
-  const linker = new DynamicLinker({ readFile: none, cwd: none, libraryPath: none, charge: none, compile: none, callGuest: none, loader, ...linkStoppable(instances, known) }, { exports }, had.state)
+  const linker = new DynamicLinker({ readFile: none, cwd: none, libraryPath: none, charge: none, compile: none, callGuest: none, loader, ...linkStoppable(instances, known) }, { exports: exportsToLibraries(instances.main.code, exports) }, had.state)
   restoreLibraries(linker, known, had)
   return linker
 }

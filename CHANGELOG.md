@@ -6,7 +6,19 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+Programs are compiled and charged differently, so this goes out as 0.5.0 and not as a patch: compiled builds and checkpoints of 0.4 don't fit (`execution-agreement.test.ts`).
+
 ### Outer shell
+
+- **Fuel is counted by new rules, `chronolog-wasm-rules/v2`.** Code behind a `br_if` or an `if` is paid for when it is reached, unless it is short (docs/WASM_RULES.md §2). A loop that leaves early no longer pays
+  for what it skips, and an engine checks less often. Counts of fuel differ from before, so limits and expected counts in tests may need new numbers. Proofs name the rules: receipts for `v1` are refused.
+- **Programs run faster.** The fuel stays in a register from function to function, and a loop whose rounds are known on entry pays for them at once: recursive calls take a quarter less time, a simple loop a third less.
+- **A program with libraries starts sooner.** The form that runs exports only what the host calls, not each of an interpreter's thousands of names, for which an engine made an object at every start. For CPython that was 10 to 15 ms of about 85.
+- **A process that calls `sched_yield` may compute in a worker at once**, not after a turn of 100,000,000 fuel. A program that gives work to several processes has them compute at the same time from the start (docs/FASTER_PROGRAMS.md).
+- **`mmap` maps files of any size** that the program's memory has room for, up to 4,096 of them. It refused more than 16 MiB at a time and more than 128.
+- **In Node, large compressed bodies inflate on the thread pool**, several at a time, when a store sends or takes content.
+- **A run that starts many processes starts each one sooner.** A program is read and hashed once per run, not at each start, until something changes its file. Three starts take 8 ms instead of 11, and with a file of 8 MB 12 ms instead of 18.
+- **Content that has come but isn't stored yet is not asked for again.** Two readers of one node share one request until the node lies in the store, not only until the answer is there.
 
 ### On-log modules
 
@@ -186,7 +198,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A small step of a resident program takes a quarter of the time.** Each step copied the whole program and compared it with the copy, 40 MB for CPython: `x = 1` typed into it took 24 ms in Node, of which it ran for half a millisecond, and takes 6 ms now.
 - **Programs stay ready for longer.** Between two steps a program is kept as long as the page is seen and for 15 minutes, before for 90 seconds, or 30 when another worker than the first had run it. What is kept follows the device's memory (`keptProgramBytes`: 160 MB to 1 GB for all workers together, before two programs in each). The next step goes to the worker that keeps the program. A hidden page lets go of them after 30 seconds, on a phone at once.
 - **Programs may use SIMD.** The 128-bit instructions of fixed width run in every sandbox and in the reference proof program. The relaxed ones, whose results differ between machines, are refused as before (`relaxed_simd`), and so is a `v128` in the type of an export or a host import. A jet does not take such a module.
-- **What a program means is written down**, as `chronolog-wasm-rules/v1` (docs/WASM_RULES.md): what is refused, fuel, call depth, NaN bits, outcomes. A receipt (`chronolog-wasi-process-run/v3`) names these `rules` in place of the hash of the metered module, `metered`. Certificates of before are not accepted.
+- **What a program means is written down**, as `chronolog-wasm-rules/v2` (docs/WASM_RULES.md): what is refused, fuel, call depth, NaN bits, outcomes. A receipt (`chronolog-wasi-process-run/v3`) names these `rules` in place of the hash of the metered module, `metered`. Certificates of before are not accepted.
 - **Loops of loads and stores take 15 % less time, and sums of products a third.** Fuel is no longer written back before each access: a crashed step is run once more to count it. A NaN is made canonical where its bits are read, not after each operation.
 - **Resident programs lose their page checks in public domains too**, without a copy of their memory. A small step of CPython there takes half as long. A program above 128 MiB no longer has a second copy of its memory kept to find what changed.
 - **Compiled programs and the answers of pure runs are kept by their size**, before 64 and 256 of them.

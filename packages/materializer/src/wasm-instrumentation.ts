@@ -2,7 +2,7 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { HostFaultError } from './sandbox-errors.js'
 import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
-import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, simdOpInfo, VAL_V128 } from './wasm-rules.js'
+import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, simdOpInfo, VAL_V128, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
 
 export * from './wasm-reader.js'
 export { WASM_RULES_VERSION } from './wasm-rules.js'
@@ -521,15 +521,30 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
   bodyOut.push(...depthEnterSequence(depthGlobal, weight), ...reload)
   bodyOut.push(0x02, ...metering.resultBlockType)
 
+  // A stretch is one piece, or several with a `br_if` or an `if` between them: `segment` and `cost` are of the piece being read,
+  // `stretch` and `charged` of those before it, `overrun` of those but the first (WASM_STRETCH_OVERRUN)
   let segment: number[] = []
   let cost = 0
-  const closeSegment = (): void => {
-    stats.maxFuelDebit = Math.max(stats.maxFuelDebit, cost)
-    if (cost > 0) stats.sites++
-    for (const b of loops ? localChargeSequence(fuelGlobal, fuelLocal, cost) : chargeSequence(fuelGlobal, cost, policy.poll)) bodyOut.push(b)
-    for (const b of segment) bodyOut.push(b)
+  let stretch: number[] = []
+  let charged = 0
+  let overrun = -1
+  const emitStretch = (): void => {
+    stats.maxFuelDebit = Math.max(stats.maxFuelDebit, charged)
+    if (charged > 0) stats.sites++
+    for (const b of loops ? localChargeSequence(fuelGlobal, fuelLocal, charged) : chargeSequence(fuelGlobal, charged, policy.poll)) bodyOut.push(b)
+    for (const b of stretch) bodyOut.push(b)
+  }
+  const closePiece = (): void => {
+    if (overrun < 0) { stretch = segment; charged = cost; overrun = 0 }
+    else if (overrun + cost <= WASM_STRETCH_OVERRUN) { for (const b of segment) stretch.push(b); charged += cost; overrun += cost }
+    else { emitStretch(); stretch = segment; charged = cost; overrun = 0 }
     segment = []
     cost = 0
+  }
+  const closeSegment = (): void => {
+    closePiece()
+    emitStretch()
+    overrun = -1
   }
   let depth = 1
   let finished = false
@@ -562,6 +577,7 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
       usesV128Scratch = true
       segment.push(...(simd.nan === 'f32x4' ? canonicalizeF32x4(scratchV128) : canonicalizeF64x2(scratchV128)))
     }
+    if (op === 0x0d || op === 0x04) closePiece()
     if (op === 0x02 || op === 0x04) depth++
     else if (op === 0x03) {
       depth++

@@ -50,7 +50,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"7ffa06c562314775cbedbe73894a4f14817b52015a760d96d03ad118f080b46b\",\"input\":\"5444fa25a87d6f25dc782c797b24515e88cb9e309c4c7d90d2a0b391e39f232c\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3711b443ab1650bcf9fca77c6e69c3f9e743899e8913d06448bb5ba84b5ae1f4\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":5910}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"7ffa06c562314775cbedbe73894a4f14817b52015a760d96d03ad118f080b46b\",\"input\":\"5444fa25a87d6f25dc782c797b24515e88cb9e309c4c7d90d2a0b391e39f232c\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"11a0ea31057c1b27ad0ae3d6a7f9c21c44ba4fbf50e85990f8f3dd3e598f7b79\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":5567}}"
  },
  {
   "name": "filter-upper",
@@ -108,7 +108,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"32e163172e12073daddff4c01fb61390f8d7e49856b34738538e08f083bf9e44\",\"input\":\"517e00ccaf3f631ad84b3993df0531b4b8f023a25519224bbdd71a8c86e7c705\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"d30c8c4e9432bbfa411adb0924a993edad9110c4efe517bc52bc62ea70e36f6f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":2730}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"32e163172e12073daddff4c01fb61390f8d7e49856b34738538e08f083bf9e44\",\"input\":\"517e00ccaf3f631ad84b3993df0531b4b8f023a25519224bbdd71a8c86e7c705\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"81ac078bc28959a7883a0b63e97d55a956ef3f0711d06c57822f893f13ee140b\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":2427}}"
  },
  {
   "name": "filter-help",
@@ -160,7 +160,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"a5cd72e91f91b58ee687cdb8fa90c48828fa859b31763c4161d1fbb7098f3d33\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fdc58dfda92449ed6aaecce59c0e525193ad9a82e6261c6934a98504929fa9b2\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":1662}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"a5cd72e91f91b58ee687cdb8fa90c48828fa859b31763c4161d1fbb7098f3d33\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0c1efe65f6c02ccdd765246db9d16876a04063f9c04a51c7fef1369b256265cd\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":1359}}"
  },
  {
   "name": "filter-fuel",
@@ -213,7 +213,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"650145bfa7563644f7006c5587a3ff4d4cecf8eab155427087b1b1b633688f3d\",\"input\":\"57717dbc3d77e4f0a58c4d3fe55f08597ed6674eabfa424b256d56e0c65465a6\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":3000,\"used\":3000}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"650145bfa7563644f7006c5587a3ff4d4cecf8eab155427087b1b1b633688f3d\",\"input\":\"57717dbc3d77e4f0a58c4d3fe55f08597ed6674eabfa424b256d56e0c65465a6\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":3000,\"used\":3000}}"
  },
  {
   "name": "sum-sort",
@@ -273,7 +273,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1886302f9a115ec457a7e8b279781062476bc0eb01bc31ba26acfceb442a674e\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"cb746d7bedd126042af6ccaefe7d10459d2d5147fc9f54b184164b2bd69f8409\",\"input\":\"6621b1733bffdfc3ffae8ec7a68345a8711faf265e8ff206960c84bd7ec63ff0\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"b093aed8112b51c430b0cb118e81f1b83518ae55ff2e18412805c0cb2441cf96\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":41352}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1886302f9a115ec457a7e8b279781062476bc0eb01bc31ba26acfceb442a674e\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"cb746d7bedd126042af6ccaefe7d10459d2d5147fc9f54b184164b2bd69f8409\",\"input\":\"6621b1733bffdfc3ffae8ec7a68345a8711faf265e8ff206960c84bd7ec63ff0\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"1d7f31318e50c5580f5f74231c5243e313645f115a0e435fdbe340310c4979ee\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":36349}}"
  },
  {
   "name": "sum-fail",
@@ -329,7 +329,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1886302f9a115ec457a7e8b279781062476bc0eb01bc31ba26acfceb442a674e\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"437fd381df9bf6bfc9b7664efea67bae8e56c8250d9a79b740af3a302ff0c407\",\"input\":\"d9b4af09dc27770d51aa5d67c198cb733df5b837797bf30a205e3881ae2b50a7\",\"reads\":\"1940ff0977aab7719e5010f85138035faa4ad70e6d763f898f7aa5b29c42c260\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f40ab151d8e2e2bc71c43fac27dfc620211485abada57b2285717f2e124f1b9c\",\"outcome\":\"exit\",\"exitCode\":7,\"fuel\":{\"limit\":20000000,\"used\":93548}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1886302f9a115ec457a7e8b279781062476bc0eb01bc31ba26acfceb442a674e\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"437fd381df9bf6bfc9b7664efea67bae8e56c8250d9a79b740af3a302ff0c407\",\"input\":\"d9b4af09dc27770d51aa5d67c198cb733df5b837797bf30a205e3881ae2b50a7\",\"reads\":\"1940ff0977aab7719e5010f85138035faa4ad70e6d763f898f7aa5b29c42c260\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f9f8372c13762866634b424c3c680e2724a3c9989a593bb9c1f223e9df9cf332\",\"outcome\":\"exit\",\"exitCode\":7,\"fuel\":{\"limit\":20000000,\"used\":83999}}"
  },
  {
   "name": "sum-fuel",
@@ -380,7 +380,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1886302f9a115ec457a7e8b279781062476bc0eb01bc31ba26acfceb442a674e\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"78c2c4b4f4b3a26b13ecfca86daeec0ac72b687a1572ff7ae901fd1d66c70be6\",\"input\":\"51895f6f762c16c54d9b4a20b66a07fa05333bba42b29dd66fbbc32b7727426a\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":40000,\"used\":40000}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1886302f9a115ec457a7e8b279781062476bc0eb01bc31ba26acfceb442a674e\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"78c2c4b4f4b3a26b13ecfca86daeec0ac72b687a1572ff7ae901fd1d66c70be6\",\"input\":\"51895f6f762c16c54d9b4a20b66a07fa05333bba42b29dd66fbbc32b7727426a\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":40000,\"used\":40000}}"
  },
  {
   "name": "loop",
@@ -430,7 +430,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-543bb8e3b8daf34cb910f9e64c40beb350f92a28a8f2ecde2acde490423552ba\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"c71a9ffe87958d0e7b1cfd9d87f74290b11095cb501963793ef1f603eba00b4e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":100000,\"used\":100000}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-543bb8e3b8daf34cb910f9e64c40beb350f92a28a8f2ecde2acde490423552ba\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"c71a9ffe87958d0e7b1cfd9d87f74290b11095cb501963793ef1f603eba00b4e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":100000,\"used\":100000}}"
  },
  {
   "name": "recurse",
@@ -480,7 +480,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-7156801d5f6cc17b457d0b3c3f1459b04b25b228a1187cf70423960cbf305cce\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"400f88e142599c784aaa863bdb209ab4bfbc84317fd4402d90800b6cd674a536\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f103310d0f615add265df882be83c15780b33bc0e649bf11eb4042295c7d4af7\",\"outcome\":\"stack_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":5119}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-7156801d5f6cc17b457d0b3c3f1459b04b25b228a1187cf70423960cbf305cce\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"400f88e142599c784aaa863bdb209ab4bfbc84317fd4402d90800b6cd674a536\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f103310d0f615add265df882be83c15780b33bc0e649bf11eb4042295c7d4af7\",\"outcome\":\"stack_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":5119}}"
  },
  {
   "name": "trap",
@@ -530,7 +530,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-7bc08fbb9ebf0d4910ed0f908e8d7a9d35bd9819b67ccdf6597ea6caf3f51479\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"c43b1d4f8858f73bfa7137137d169f9770e6252926de31261f0559b8ff1dc7e1\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":19}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-7bc08fbb9ebf0d4910ed0f908e8d7a9d35bd9819b67ccdf6597ea6caf3f51479\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"c43b1d4f8858f73bfa7137137d169f9770e6252926de31261f0559b8ff1dc7e1\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":19}}"
  },
  {
   "name": "exit",
@@ -580,7 +580,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-bf7b91734b30c5f8d8bbf72497678a97ec55f76dbdd1fb940177e274795f37df\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"20af7d807b96f07571e60887200b1b7a58943b81ff8d30cfd83994353fbdadf5\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"84b064c9117d51519ae3fc2a653419c0fa09fca5164936df68789b0060e02c47\",\"outcome\":\"exit\",\"exitCode\":3,\"fuel\":{\"limit\":20000000,\"used\":34}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-bf7b91734b30c5f8d8bbf72497678a97ec55f76dbdd1fb940177e274795f37df\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"20af7d807b96f07571e60887200b1b7a58943b81ff8d30cfd83994353fbdadf5\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"84b064c9117d51519ae3fc2a653419c0fa09fca5164936df68789b0060e02c47\",\"outcome\":\"exit\",\"exitCode\":3,\"fuel\":{\"limit\":20000000,\"used\":34}}"
  },
  {
   "name": "float",
@@ -630,7 +630,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-92f5d6054820ff18e30c44da62b08bd1b055dbf10ddfc76726daab8fff83fc9b\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"b571a59d18273f11b7df82aae31dc0468ef7e6d6f1d3219741cece67725d31a1\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"4b6e733804ab33ab05db60b16418cb7739063394d8e1b1f5ef62f75fd605fcb6\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":5028}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-92f5d6054820ff18e30c44da62b08bd1b055dbf10ddfc76726daab8fff83fc9b\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"b571a59d18273f11b7df82aae31dc0468ef7e6d6f1d3219741cece67725d31a1\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"4b6e733804ab33ab05db60b16418cb7739063394d8e1b1f5ef62f75fd605fcb6\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":5028}}"
  },
  {
   "name": "grow",
@@ -680,7 +680,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-46b0ffd8a73095440fa31536ade79337d4bda059baf75944e64c7d89e1660b7e\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"0d45f19fe048251b5005eb9f7f23af1a592e10bf93b5d3cf34de13000db08598\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"65a9c3327cdf84e38fa652c65fee942ac39ee7afdd2360ecdcafd3d60f679f43\",\"outcome\":\"exit\",\"exitCode\":4,\"fuel\":{\"limit\":20000000,\"used\":20}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-46b0ffd8a73095440fa31536ade79337d4bda059baf75944e64c7d89e1660b7e\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"0d45f19fe048251b5005eb9f7f23af1a592e10bf93b5d3cf34de13000db08598\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"65a9c3327cdf84e38fa652c65fee942ac39ee7afdd2360ecdcafd3d60f679f43\",\"outcome\":\"exit\",\"exitCode\":4,\"fuel\":{\"limit\":20000000,\"used\":20}}"
  },
  {
   "name": "rejected",
@@ -730,7 +730,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-dfefaef7d38bbf179adc616e7d531524c02129f15c9059c8d2f07dd636631dba\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"d8f0ceeb283e8011ddea1a3e0cb148b24f391683d2d54e029402b80dcad1cdde\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-dfefaef7d38bbf179adc616e7d531524c02129f15c9059c8d2f07dd636631dba\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"d8f0ceeb283e8011ddea1a3e0cb148b24f391683d2d54e029402b80dcad1cdde\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
  },
  {
   "name": "unsupported",
@@ -866,7 +866,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"f7029ab63a79455c66299d39b95c3833dec91fcd3f298aec333519560a34bf09\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"eacbd05076a35245db30e4ee44cf53f59e8d481ec64cd2076197f0eea3282829\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"d2e18c6de9aea143d773bebb99e9334d73a979e3d213951b7202cae57add4a53\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":18159}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"f7029ab63a79455c66299d39b95c3833dec91fcd3f298aec333519560a34bf09\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"eacbd05076a35245db30e4ee44cf53f59e8d481ec64cd2076197f0eea3282829\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"2b44b34e146b8e304f03f5efb6624a64ece0087e6ef4195afe24c1db479aa103\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":14032}}"
  },
  {
   "name": "drive-ls-stat",
@@ -1032,7 +1032,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"bd007eaa56dfe6d8fffe389ef9b3d0798fb7e5d036b3dd5bf2b478700b71624d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"1ba2ab64a0f734bfc864cc8f84b55cc277ef772c75bdb7df68f8187ff3335989\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"7ef9e11663afb5dae3957555126af5f0a725f50ee3dd0e27bfa8505d24fb4c3d\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":75035}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"bd007eaa56dfe6d8fffe389ef9b3d0798fb7e5d036b3dd5bf2b478700b71624d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"1ba2ab64a0f734bfc864cc8f84b55cc277ef772c75bdb7df68f8187ff3335989\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"5b5a4253ec539ffcd99d5fb9766c203b942fd6e106365e830449036fe2451f9d\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":59312}}"
  },
  {
   "name": "drive-write",
@@ -1231,7 +1231,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"fd34c071664c66806924a593f303e1bff8d9147ddd130257575872433e1eeb7b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"0ebd2feb0604beb721072e24d2079f4fbcda1bc6bcee006dfcd38cad5334b383\",\"postState\":\"fa334ba6a9823ad312615657c05db4651589ec5f67d1c80d54247bada0004f1b\",\"outputs\":\"e0d77a6959a78dd6e988534de1c31023dc80497b03efcfd26fe095a587dfabde\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":103393}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"fd34c071664c66806924a593f303e1bff8d9147ddd130257575872433e1eeb7b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"0ebd2feb0604beb721072e24d2079f4fbcda1bc6bcee006dfcd38cad5334b383\",\"postState\":\"fa334ba6a9823ad312615657c05db4651589ec5f67d1c80d54247bada0004f1b\",\"outputs\":\"1c804451ab4d52d928d3bf40f8ead42cb52eaca640146ab48d765ca0a9f93cb8\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":82099}}"
  },
  {
   "name": "drive-tmp-cwd",
@@ -1309,7 +1309,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"59bf28e473597ab41333982ae9515d643df9112494c0ff9503e7d2e37ef205df\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6bc5d40fbe309b76f316b0abd7a6a3e4567e0da27130d61716563bf5b9fa3540\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":26480}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"59bf28e473597ab41333982ae9515d643df9112494c0ff9503e7d2e37ef205df\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"dc385f0aef437097788d51db7bb36fab4fb396b7fc53880a6819c1104df468e8\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":20670}}"
  },
  {
   "name": "drive-unmounted",
@@ -1383,7 +1383,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"7372a012ece4d8b338b6aa981467ac84213b22aa7e058ff5219d1c90101e8f56\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"d9b4118a3738c6cbd292f48e9d24fc6f17b12140de4f3b2e0e31d980c45b5097\",\"postState\":\"3127277d553b2685575ebdb6f93c0e72893cb348cd93a65446f79dfaaf90296b\",\"outputs\":\"2503fc3587be2460c65c2e37f247b7bf855d82287139d2e4f7601b1048024f5c\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":40852}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"7372a012ece4d8b338b6aa981467ac84213b22aa7e058ff5219d1c90101e8f56\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"d9b4118a3738c6cbd292f48e9d24fc6f17b12140de4f3b2e0e31d980c45b5097\",\"postState\":\"3127277d553b2685575ebdb6f93c0e72893cb348cd93a65446f79dfaaf90296b\",\"outputs\":\"40e930e0562041be3e06f06dc9f0130f2d53aa2ad955d5c5b715b9c749eb6a23\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":31791}}"
  },
  {
   "name": "drive-missing",
@@ -1470,7 +1470,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"365d84e37709d9c56a051870a5d111a1f8e5190ed638a812f025e05bd3759c7e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"7a05b106edabfc080bd5d6742c0c49f59ca6249a047a3f8cd629c349ed18cf01\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"b951e3a64bf85a4ca26abff2117ca99004ce6e8f804d1edea3035ad4337b50e3\",\"outcome\":\"exit\",\"exitCode\":1,\"fuel\":{\"limit\":40000000,\"used\":21207}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"365d84e37709d9c56a051870a5d111a1f8e5190ed638a812f025e05bd3759c7e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"7a05b106edabfc080bd5d6742c0c49f59ca6249a047a3f8cd629c349ed18cf01\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f37767d8843d9ad70f83bebb72bf91dc0935c58ff41af1e9194108c13e53ea3e\",\"outcome\":\"exit\",\"exitCode\":1,\"fuel\":{\"limit\":40000000,\"used\":16566}}"
  },
  {
   "name": "pipe",
@@ -1537,7 +1537,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"5b67b6c3e7f42c7183eceb1bb683a7af9dffa796d297928737dd29a08402f0fc\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"e7a8695f16cf80a4b6fe29ff82289b8569c39dd5869c43c4f23287334767c707\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":47161}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"5b67b6c3e7f42c7183eceb1bb683a7af9dffa796d297928737dd29a08402f0fc\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0107662e0b0c5a8435fe2a02ff4869c731f473e9020dc97bced7a555c01b6d52\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":35440}}"
  },
  {
   "name": "pipe-child-fails",
@@ -1614,7 +1614,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"ef62f976e6e89351af25c2aeabfecad5af06e93212d3d8d52a27736837c5221b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"cf8132505ffe7eb1f6cce45b918134e9dbc9d54ddc099a5cd16d5576f0eb1a65\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":42219}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"ef62f976e6e89351af25c2aeabfecad5af06e93212d3d8d52a27736837c5221b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"d153efae41d66580e5e497c3a4d1afe34451c37710c2815ab18a154548c53607\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":31508}}"
  },
  {
   "name": "pipe-no-package",
@@ -1674,7 +1674,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"6cdc0bcb512d7b67f8197d5c5b63839e06ee68eb946f400c868622ec8c4b8c1a\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"4bb00c8503fc864407b4a31e4577cfadc1685f611d6c66099ee3ef1fce97be6e\",\"outcome\":\"exit\",\"exitCode\":1,\"fuel\":{\"limit\":40000000,\"used\":17308}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"6cdc0bcb512d7b67f8197d5c5b63839e06ee68eb946f400c868622ec8c4b8c1a\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"11df3c853e016d55ed7664069188c710acb3bcd7b91574c440b2ef92ce187efc\",\"outcome\":\"exit\",\"exitCode\":1,\"fuel\":{\"limit\":40000000,\"used\":12849}}"
  },
  {
   "name": "spawn-json",
@@ -1809,7 +1809,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"edce7b6779bc14f7e7e07984e650451af7582ac14f835c8b7a19ccc18e506982\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"0f1293eaa9b479b1859053a4209bbce7db241b476d7203d32e829edbf74babbc\",\"postState\":\"1f0d7ad7249f6db9f3c71bd6b7c67d9959b551f35c841742d3f722775d0d5485\",\"outputs\":\"c202db1d54ad3b6b00d890e0602ca977691abe17068900d48651d880b8427fdf\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":105147}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"edce7b6779bc14f7e7e07984e650451af7582ac14f835c8b7a19ccc18e506982\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"0f1293eaa9b479b1859053a4209bbce7db241b476d7203d32e829edbf74babbc\",\"postState\":\"1f0d7ad7249f6db9f3c71bd6b7c67d9959b551f35c841742d3f722775d0d5485\",\"outputs\":\"89953910d6695e2c7fddbe7f0da6cc892730364d149eb5b80329dd3c4ddf8b00\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":82080}}"
  },
  {
   "name": "spawn-env",
@@ -1896,7 +1896,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"5f1913eed3a0221f48a999f202882f6c6c7f165288e04b1d4d41ee878f1307ab\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"1d6cccb3239a245d2f2d69b84b6c97a8c8a8412655773f09e352b667fa8f9611\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":42144}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"5f1913eed3a0221f48a999f202882f6c6c7f165288e04b1d4d41ee878f1307ab\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"01b4e1673646c9c98440f0cefc04d54593b8a0db8b59f84ab5dc2350d16254b0\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":32964}}"
  },
  {
   "name": "spawn-nested-pipe",
@@ -1969,7 +1969,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"9bd0fe18f19d35b65ca58b4240048c0f83899bdd763f9683cd76e6618ecb1de0\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3cb880a0816d4e7135d8199dca63a114c1c641fd27587488bdb93d030fe80199\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":65379}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"9bd0fe18f19d35b65ca58b4240048c0f83899bdd763f9683cd76e6618ecb1de0\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"67976a941f524cec2b8ecbe4f18128a17973070a28433566aae27bf3118d2d31\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":50318}}"
  },
  {
   "name": "reads-log-sql-user",
@@ -2155,7 +2155,7 @@
     }
    ]
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"e4f1e0db3409c0796649cb4993b011bda0c696efe9325041f6f421283605c4e2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"b0b81db04c67c68507b349e938bf249ed89c46306de596cacb3e62d193776ac3\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"df53562a42e56efb9620ee96a8b2fa01662286cd8a2b7e15a39bf2293215b264\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":67786}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"e4f1e0db3409c0796649cb4993b011bda0c696efe9325041f6f421283605c4e2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"b0b81db04c67c68507b349e938bf249ed89c46306de596cacb3e62d193776ac3\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"735bf5d90a2875c1bd2be823a8be50df3418d99fd71a05a4dbdfe8416edd0164\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":54119}}"
  },
  {
   "name": "reads-log-disabled",
@@ -2211,7 +2211,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"885c94e5f4d64283d6a55c8b6a9942ae6f6aafddca322b1f550f4e700e4ad33d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"52efb09f7ad51ff27a1f6343a065d1ce2b6fa6b6f740bc08932fd5100b99d674\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":12637}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"885c94e5f4d64283d6a55c8b6a9942ae6f6aafddca322b1f550f4e700e4ad33d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"8fdc563fc5da2a400922d78c6cdd0d7bb563cbd200a0efcfc88021c2b76000aa\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":9861}}"
  },
  {
   "name": "stage-writes",
@@ -2305,7 +2305,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"e5d26d7cbf3d09bddf1c369c53856b0bf2d512df824ef1de40d1871b43a214f2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"3891022301b55e1507536dc35471978ddab5d991bfb191a07ddf60f5480e6677\",\"postState\":\"812a6d6c402ee94eaf2bddc85c36292f575b8d424c1a988e441cc9ca1c2aeca6\",\"outputs\":\"ed5d066a094c4ba575207b9dd2d25e054bbccac2b96f8ca37d978dee3afc6a6e\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":25583}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"e5d26d7cbf3d09bddf1c369c53856b0bf2d512df824ef1de40d1871b43a214f2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"3891022301b55e1507536dc35471978ddab5d991bfb191a07ddf60f5480e6677\",\"postState\":\"812a6d6c402ee94eaf2bddc85c36292f575b8d424c1a988e441cc9ca1c2aeca6\",\"outputs\":\"54c001391a2c42c8251db59c635b48a109751b696ebc5cc4693e90e2fa7a3750\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":20055}}"
  },
  {
   "name": "salted-drive",
@@ -2390,7 +2390,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"bfaf7820f460ef98a92d1222079b1d9ff11f083d59eba40393b881d9e9f78b1b\",\"input\":\"12244dfdad381db138a6db75cf3918bdc2caf1e4f75a0ca3e7eed7a5090ca2b7\",\"reads\":\"21c9be64066d7d03bea2a170bdbf25196bf1f6be42e643618e8fcce57a0ce84d\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"c3fdf9d21b2bd532ba3dd304f40254d38c0e085c0f3315c113e0b2fc8f77a9e5\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":12804}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"bfaf7820f460ef98a92d1222079b1d9ff11f083d59eba40393b881d9e9f78b1b\",\"input\":\"12244dfdad381db138a6db75cf3918bdc2caf1e4f75a0ca3e7eed7a5090ca2b7\",\"reads\":\"21c9be64066d7d03bea2a170bdbf25196bf1f6be42e643618e8fcce57a0ce84d\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6d0b81c2256c7a6565042e8a9d50e4ec7c6caf0be15558c325ed2782bd06d971\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":9775}}"
  },
  {
   "name": "drive-fuel",
@@ -2519,7 +2519,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"33a936a131626675a5276ff4f0f0fb82235accae2647238fa4a16eaa0ff429a8\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"74ecceca8caff539cfd5709d1bba9c1c3725e1bf8c066bb8d3702d59a2d4972e\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":20000,\"used\":20000}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"33a936a131626675a5276ff4f0f0fb82235accae2647238fa4a16eaa0ff429a8\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"74ecceca8caff539cfd5709d1bba9c1c3725e1bf8c066bb8d3702d59a2d4972e\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":20000,\"used\":20000}}"
  },
  {
   "name": "drive-mv-dir",
@@ -2626,7 +2626,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"c0a8c91bce3e266e024b97e4ec13aa2c3d85f1933adcb75fad8b75750eb0c46f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"3adb640ac3cac3a0c55664759233736552bc284a1311605fdd8cf013ff596186\",\"postState\":\"9788e9384620e0ca6f2fe74b61ccd387090665b368c835230abd575337467671\",\"outputs\":\"c7547ecaa5630358407f165132fe86a2f5167362f6bb321443f9ec7326ac2868\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":21714}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"c0a8c91bce3e266e024b97e4ec13aa2c3d85f1933adcb75fad8b75750eb0c46f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"3adb640ac3cac3a0c55664759233736552bc284a1311605fdd8cf013ff596186\",\"postState\":\"9788e9384620e0ca6f2fe74b61ccd387090665b368c835230abd575337467671\",\"outputs\":\"4a7b67373918b9809f9f23eba91c69bbed93ed7db287f7c48b5d81f7706bc442\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":16744}}"
  },
  {
   "name": "pipeline",
@@ -2728,7 +2728,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3bfa0970e81f903003853fc6c572be34cf518cdc390c6bdd1e366c461add665b\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":1048576,\"preState\":\"dc7a67282cb5f6dbe4b06da22aa0bcfe4c9335f9f27c6a938f344950312885ce\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"b8d2981d0ff90ea80ef7e35d5d7401b712e523831de8f4c7cbaabb685b39f8ac\",\"postState\":\"d38fbf00300c0d43a859182055b6d5efad4b772107cc9ab50e830a3b332d3996\",\"outputs\":\"f9b9b78098cc19201600e4c44bc21ada6c29f52fb0c245f6ce2290bc12a4fb33\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":1000000,\"used\":1474}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3bfa0970e81f903003853fc6c572be34cf518cdc390c6bdd1e366c461add665b\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"dc7a67282cb5f6dbe4b06da22aa0bcfe4c9335f9f27c6a938f344950312885ce\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"b8d2981d0ff90ea80ef7e35d5d7401b712e523831de8f4c7cbaabb685b39f8ac\",\"postState\":\"d38fbf00300c0d43a859182055b6d5efad4b772107cc9ab50e830a3b332d3996\",\"outputs\":\"334f999a0bf47c3b93aae282492044e57b9da7377a65711c5a25478ac44bbc9a\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":1000000,\"used\":1449}}"
  },
  {
   "name": "pipeline-missing-input",
@@ -2796,7 +2796,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3bfa0970e81f903003853fc6c572be34cf518cdc390c6bdd1e366c461add665b\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":1048576,\"preState\":\"0c83dd36f6972e14337a8bd808115bcf972920e4003eb50bfcc03742a79706a0\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"ad538d3358792e4c2a0a668676dc28e377959ab22cabfb777ca1b51d7660aca1\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9cadbd7060babfccf0b8766282f60ba38231152614d34d9cb5dfda78792a5e9d\",\"outcome\":\"exit\",\"exitCode\":1,\"fuel\":{\"limit\":1000000,\"used\":278}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3bfa0970e81f903003853fc6c572be34cf518cdc390c6bdd1e366c461add665b\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"0c83dd36f6972e14337a8bd808115bcf972920e4003eb50bfcc03742a79706a0\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"ad538d3358792e4c2a0a668676dc28e377959ab22cabfb777ca1b51d7660aca1\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"1b3f516fe2f22301fbb6fc9812cea02e8d2a5b59e78b3048c94d469a6388bbca\",\"outcome\":\"exit\",\"exitCode\":1,\"fuel\":{\"limit\":1000000,\"used\":256}}"
  },
  {
   "name": "pipeline-fuel",
@@ -2890,7 +2890,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3bfa0970e81f903003853fc6c572be34cf518cdc390c6bdd1e366c461add665b\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":1048576,\"preState\":\"b89e6585ebd3fe7542facdff174bb5dc74fa434576c8982e18ab232bd8797c87\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"9e33baa94660072128e401897c57390d22a198fc6e9fe4a7ca7b9089c916cfab\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":600,\"used\":600}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3bfa0970e81f903003853fc6c572be34cf518cdc390c6bdd1e366c461add665b\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"b89e6585ebd3fe7542facdff174bb5dc74fa434576c8982e18ab232bd8797c87\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"9e33baa94660072128e401897c57390d22a198fc6e9fe4a7ca7b9089c916cfab\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":600,\"used\":600}}"
  },
  {
   "name": "notes",
@@ -2981,7 +2981,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-960476dea565f984da378af6ee59476c47ec25604fbf2a9b89fa2320251b78fc\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":1048576,\"preState\":\"fab3e0142cf41560b4aee8af398d683b6d45f90fb831edeca21af5d2e6110166\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"2db3790444a05c81bd7fb12fafab937aa7ee2c92681127567f1b266bc85326dd\",\"postState\":\"35d0a4f9d825dd64561fd8ff4b51fc6068477d670606937f2992e59a5813895e\",\"outputs\":\"cb0337ec79f886cd3cd947e696ba666be842221690ca624e30a255e876fc4465\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":1000000,\"used\":1104}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-960476dea565f984da378af6ee59476c47ec25604fbf2a9b89fa2320251b78fc\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":1048576,\"preState\":\"fab3e0142cf41560b4aee8af398d683b6d45f90fb831edeca21af5d2e6110166\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"2db3790444a05c81bd7fb12fafab937aa7ee2c92681127567f1b266bc85326dd\",\"postState\":\"35d0a4f9d825dd64561fd8ff4b51fc6068477d670606937f2992e59a5813895e\",\"outputs\":\"04b716f29c0dfbfbb87aef73e79625f6a7d797a1ef8c333e46148fc0faae27fe\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":1000000,\"used\":1079}}"
  },
  {
   "name": "limits-child-budget",
@@ -3068,7 +3068,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"5d94e31b1e0276126275b3cc59dac490719571afdafa24f2d8686a9f40c0b266\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"7fcff41f0297da61efb6ca356ad609f3f0a03ea6b20a707ceb61a737a9252021\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":638135}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"5d94e31b1e0276126275b3cc59dac490719571afdafa24f2d8686a9f40c0b266\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"8a62d2e6e7f4e032c6351b02611e36f101fedfa87091099d4377246203c18b04\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":629434}}"
  },
  {
   "name": "limits-child-memory",
@@ -3143,7 +3143,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"e3a650e6b621e0c5bc175916fccd6640211a4d5083b117fac2de5b436f2cd4c6\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":12877}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"e3a650e6b621e0c5bc175916fccd6640211a4d5083b117fac2de5b436f2cd4c6\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":9638}}"
  },
  {
   "name": "limits-child-memory-pipe",
@@ -3216,7 +3216,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"d70ef5bf88b0093ffa280383d60a2a60dd2132fee29577240f6e131b68b9ccd9\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":10067}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"d70ef5bf88b0093ffa280383d60a2a60dd2132fee29577240f6e131b68b9ccd9\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":7199}}"
  },
  {
   "name": "limits-child-memory-unlimited",
@@ -3285,7 +3285,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"bc242d9de2f34abc9c625b1369e31e9cb5698436b1f70767b031f85ae7aa1d85\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f0ac9111496d01b4841ce4033c045ce123c6862d07609c2525e7830a9e898704\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":19198}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"bc242d9de2f34abc9c625b1369e31e9cb5698436b1f70767b031f85ae7aa1d85\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3709a51a08e97132ccffbee4f45ac5c81e5ead2d0dc72f707d165c419b0f79ce\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":14971}}"
  },
  {
   "name": "limits-root-budget",
@@ -3348,7 +3348,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"858cee4dc496e83fe4846d94ca5c3bdfb7590f74daf83b56a0a9a2cf648d4f6d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"a311387d5f25c9539f73edbd3e95bbccce43e6411f5039f51447e4da46cff2cf\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":8825}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"858cee4dc496e83fe4846d94ca5c3bdfb7590f74daf83b56a0a9a2cf648d4f6d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"feaf39ec8989aa458c1edd0700d7ee871d65ad71c7787e96199e68eb96bb57ca\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":6557}}"
  },
  {
   "name": "limits-root-exhausted",
@@ -3407,7 +3407,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-543bb8e3b8daf34cb910f9e64c40beb350f92a28a8f2ecde2acde490423552ba\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"cff2822515c3bd44ca66da9c33499c2c12fe4e1675d676786c27b1f69456b762\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":1000000,\"used\":1000000}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-543bb8e3b8daf34cb910f9e64c40beb350f92a28a8f2ecde2acde490423552ba\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"cff2822515c3bd44ca66da9c33499c2c12fe4e1675d676786c27b1f69456b762\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":1000000,\"used\":1000000}}"
  },
  {
   "name": "limits-root-shared",
@@ -3485,7 +3485,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"c56d24bcc832657c0f459db4f9dd048b26280963cc4dd81449ec381ba043a56d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":40000000}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"c56d24bcc832657c0f459db4f9dd048b26280963cc4dd81449ec381ba043a56d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":40000000}}"
  },
  {
   "name": "wrong-calls",
@@ -3550,7 +3550,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-aff65d306eac3c11c7f6a7f1456a00d8b14caa364259c6ac7f75946ae709e275\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"288dab0260f4db856733f0a85ae68683b8bf039f5ad89717435de41d013c3072\",\"input\":\"0fa5c172b05cb50d4ff9fa6f7a61c89575985fa88cf004e2818446739518ffc9\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"999107d2ed385bbd85ef403c39fe7961e7fcb9d0c6a7b9c46ce0d49a406141ef\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":339}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-aff65d306eac3c11c7f6a7f1456a00d8b14caa364259c6ac7f75946ae709e275\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"288dab0260f4db856733f0a85ae68683b8bf039f5ad89717435de41d013c3072\",\"input\":\"0fa5c172b05cb50d4ff9fa6f7a61c89575985fa88cf004e2818446739518ffc9\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"999107d2ed385bbd85ef403c39fe7961e7fcb9d0c6a7b9c46ce0d49a406141ef\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":339}}"
  },
  {
   "name": "file-sizes",
@@ -3600,7 +3600,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-e8f3d984247c81dd183e12d3af78864a5f34a09b07f85eb75594cd7b822e8ab9\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"21dea57dbc0b48e1137fb2d4646c6e12ddbe2a3d868705833f9ba2a339acece9\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"63044ca255e77e1b570cb861f2e40ff59154d6c098416be5187c14d31e647f27\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":354}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-e8f3d984247c81dd183e12d3af78864a5f34a09b07f85eb75594cd7b822e8ab9\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"21dea57dbc0b48e1137fb2d4646c6e12ddbe2a3d868705833f9ba2a339acece9\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"63044ca255e77e1b570cb861f2e40ff59154d6c098416be5187c14d31e647f27\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":354}}"
  },
  {
   "name": "large-file",
@@ -3650,7 +3650,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-35cbf1c588f8c25e18957506eaea0d1ae299b8fb1e34090ac6cf85ee5be2ea09\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"f8caba7427fb4a8b3537adf8688986833fd0c768d326ba728929461235624731\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9bd5a8a391149db90795598c47927ab615031c853528f6bceb0a96a92bdd1620\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":100000000,\"used\":661}}",
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-35cbf1c588f8c25e18957506eaea0d1ae299b8fb1e34090ac6cf85ee5be2ea09\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"f8caba7427fb4a8b3537adf8688986833fd0c768d326ba728929461235624731\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9bd5a8a391149db90795598c47927ab615031c853528f6bceb0a96a92bdd1620\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":100000000,\"used\":661}}",
   "refused": "large_file"
  },
  {
@@ -3705,7 +3705,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"4a73962185690ab943566caabe66d6b48d58583a0bd63e8a2fd97f2c3d4707a8\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6b2a910c08f28d03f29841d4770021d4bb14bfcb4e5226fcd9819263f3558c92\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":12142}}",
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"4a73962185690ab943566caabe66d6b48d58583a0bd63e8a2fd97f2c3d4707a8\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6b87de0f04f2afbe6e9004c9d2c851e00ff37eeed1a11baee89a4062248eac0f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":9198}}",
   "refused": "/dev/chronolog"
  },
  {
@@ -3760,7 +3760,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"7ba2017ad87f78c14f6980f458e8cf706e666c0e0372695d2a3e06a314093672\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"16f61b6443898339eb9767af3fd19275f63bdecbb32bca1c1f953263dfcd6a42\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":72207}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"7ba2017ad87f78c14f6980f458e8cf706e666c0e0372695d2a3e06a314093672\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"94216fe17403c3341a66c807d253383af1dc94f2165aaa233eefae6706ad5606\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":57078}}"
  },
  {
   "name": "log-as-files",
@@ -3824,7 +3824,7 @@
    ],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"87f1de91e3b6d0f986be3ca81df8eaef15880f867a321ad70c33cfc3c323b999\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"f9e64a7316dd53fb3470e4c946a19b299c0e03d5e3616682587b484a9d0c1366\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"ab7e79218acdf1fd3d6b597f40478aa52064e5b8e5da14b27c68b2a49e4c4e08\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":14944}}",
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"87f1de91e3b6d0f986be3ca81df8eaef15880f867a321ad70c33cfc3c323b999\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"f9e64a7316dd53fb3470e4c946a19b299c0e03d5e3616682587b484a9d0c1366\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f8bae9abfc8c799f7046fe2cc22c241b76bd6913c083bf249e6c906eed4c4dd7\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":11496}}",
   "refused": "the log as files (/src)"
  },
  {
@@ -3893,7 +3893,7 @@
    ],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"c97939eb706267d6a7aec5e44a09b3379edeca0cff0d5179ca135e9a7bc9101f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"4ca8f255d9b180c491181ac2fbacb2f538dbfa1f3ea1ed8be82cd702dac72668\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"441640d7a439a9e35a564329511cc84ca8023598b687569d28167767eef19dea\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":90123}}",
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"c97939eb706267d6a7aec5e44a09b3379edeca0cff0d5179ca135e9a7bc9101f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"4ca8f255d9b180c491181ac2fbacb2f538dbfa1f3ea1ed8be82cd702dac72668\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fcf33f4128e680902595fa935c2124a4efb7f91f6300133311ff4cedc4e89ee5\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":71746}}",
   "refused": "the log as files (/)"
  },
  {
@@ -3980,7 +3980,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-829d97e2c659f837689dd68fc4012192933d91f503650674eaf964e7aeddc2e7\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"4d3b96753dd416c49b5ebac27a62c3ff8fb97710359981ea021ba266e3809ca7\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-829d97e2c659f837689dd68fc4012192933d91f503650674eaf964e7aeddc2e7\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"4d3b96753dd416c49b5ebac27a62c3ff8fb97710359981ea021ba266e3809ca7\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
  },
  {
   "name": "call-type",
@@ -4030,7 +4030,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-d4a8c7b263de1edabfba7c833c6c63f18e1c3ef9230e84e908984aa20482d91d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"ecdd129e4eaaba511415c0bde6a9e11f7ccd6a819b36d7f5dab31c065d08170f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-d4a8c7b263de1edabfba7c833c6c63f18e1c3ef9230e84e908984aa20482d91d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"ecdd129e4eaaba511415c0bde6a9e11f7ccd6a819b36d7f5dab31c065d08170f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
  },
  {
   "name": "call-pages",
@@ -4080,7 +4080,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-4d9469496ae22488752f49437799d304ddc415f03c57c7f75aa245edfa02c805\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"e5b6975f4b6603b6fffc466ab84b47c74b94c2f3c698f3d5b0bdb684c898769e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-4d9469496ae22488752f49437799d304ddc415f03c57c7f75aa245edfa02c805\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"e5b6975f4b6603b6fffc466ab84b47c74b94c2f3c698f3d5b0bdb684c898769e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
  },
  {
   "name": "call-dynamic",
@@ -4145,7 +4145,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-71232ea63858437111de082b01408aea5c4241ffb0a028e6a229320519e9022e\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"a2528d322765f5502c2d3b8f052ce52f48e19df7d3dfe6cb203dd72dcb5beb35\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"607f3e3abdb0df2ccabcf1a0d6a0f52bd6c0562f998ed73b981abfb946220a16\",\"outcome\":\"exit\",\"exitCode\":5,\"fuel\":{\"limit\":20000000,\"used\":5}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-71232ea63858437111de082b01408aea5c4241ffb0a028e6a229320519e9022e\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"a2528d322765f5502c2d3b8f052ce52f48e19df7d3dfe6cb203dd72dcb5beb35\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"607f3e3abdb0df2ccabcf1a0d6a0f52bd6c0562f998ed73b981abfb946220a16\",\"outcome\":\"exit\",\"exitCode\":5,\"fuel\":{\"limit\":20000000,\"used\":5}}"
  },
  {
   "name": "call-fork",
@@ -4195,7 +4195,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9283981cff391606eb40c87e07bf88b847f096f5b365eebc2d88c0083f1751e3\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"8b2a0a28a8fc5f392e7a035ab4e6e04387a6432ae4a51d930d605384ec920e5d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"a4d5881da95c15df0e8f586cfd7e0c858e4a3adbf9d14720f3db072a1d0b0f75\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":1030}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9283981cff391606eb40c87e07bf88b847f096f5b365eebc2d88c0083f1751e3\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"8b2a0a28a8fc5f392e7a035ab4e6e04387a6432ae4a51d930d605384ec920e5d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"a4d5881da95c15df0e8f586cfd7e0c858e4a3adbf9d14720f3db072a1d0b0f75\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":1030}}"
  },
  {
   "name": "start-type",
@@ -4245,7 +4245,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1598c29eda582c01f950afacbf78a94a4f4bfa4b38d8100ccf9ae240e67de46e\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"d1e9d0ccef52c9f1a3212643805d55b5183ddc77087a6e1a115ac5e6e7041e3c\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1598c29eda582c01f950afacbf78a94a4f4bfa4b38d8100ccf9ae240e67de46e\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"d1e9d0ccef52c9f1a3212643805d55b5183ddc77087a6e1a115ac5e6e7041e3c\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
  },
  {
   "name": "start-floats",
@@ -4310,7 +4310,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-910c8da9457953848e0d58c1b0a7d62177ac957abdeb471508cfacb4af8c7e98\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"4052d605e6a59fe70b5d95974d8b13a7049879b51839254cb7fa40464e519f86\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"c22e243f48ed99df8c237616a6b5941524f09809acf7cd73ce0a6419d5e4fcd8\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":10}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-910c8da9457953848e0d58c1b0a7d62177ac957abdeb471508cfacb4af8c7e98\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"4052d605e6a59fe70b5d95974d8b13a7049879b51839254cb7fa40464e519f86\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"c22e243f48ed99df8c237616a6b5941524f09809acf7cd73ce0a6419d5e4fcd8\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":10}}"
  },
  {
   "name": "start-import",
@@ -4360,7 +4360,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-5291f7b9bba521ecfbbd80eadf685ecda3cfcb737c79cad92f2272a5d080d3e0\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"e514a4dc95a5b5b57e4082d3911be26ce96645edae9ad9dc9509eb02a0fa4af1\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0d804c9e7493edb7b46ea692af88578659ae300b3ef49c310bfddf00617c0a21\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-5291f7b9bba521ecfbbd80eadf685ecda3cfcb737c79cad92f2272a5d080d3e0\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"e514a4dc95a5b5b57e4082d3911be26ce96645edae9ad9dc9509eb02a0fa4af1\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0d804c9e7493edb7b46ea692af88578659ae300b3ef49c310bfddf00617c0a21\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":0}}"
  },
  {
   "name": "start-global",
@@ -4410,7 +4410,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-7c34eb67c3d0909917e579758d28d61ec2b5d40174ff826dd1d72dfb387491ce\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"1642a6c1aa4e9fa9f4a1ff5555873e1fb261da6e0eb804a3f93e74dd45b51846\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-7c34eb67c3d0909917e579758d28d61ec2b5d40174ff826dd1d72dfb387491ce\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"1642a6c1aa4e9fa9f4a1ff5555873e1fb261da6e0eb804a3f93e74dd45b51846\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
  },
  {
   "name": "memory-global",
@@ -4460,7 +4460,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2f3247c041e787b2ef4e4aa47e99faad98e6fffa219265676753b19eef714dbf\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"ac161e6f4f8d9cd5852faad8aae5ebaebaaf84f9ee067d04350aa4ee92a3a47b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"d56e533e8260cf8843d06690fe851c0df3dbafce1abefccfdca18059eedd5ade\",\"outcome\":\"exit\",\"exitCode\":6,\"fuel\":{\"limit\":20000000,\"used\":3}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2f3247c041e787b2ef4e4aa47e99faad98e6fffa219265676753b19eef714dbf\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"ac161e6f4f8d9cd5852faad8aae5ebaebaaf84f9ee067d04350aa4ee92a3a47b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"d56e533e8260cf8843d06690fe851c0df3dbafce1abefccfdca18059eedd5ade\",\"outcome\":\"exit\",\"exitCode\":6,\"fuel\":{\"limit\":20000000,\"used\":3}}"
  },
  {
   "name": "memory-missing",
@@ -4510,7 +4510,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2eb571bfe89e1a12290475f6ef68594b053d908d32c8bdcf874f3416506b9170\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"a242cdfd5f7b2fa08792c28d03ef0b15fab885a47ebae6fd89b9435fc8dd93d4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}",
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2eb571bfe89e1a12290475f6ef68594b053d908d32c8bdcf874f3416506b9170\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"a242cdfd5f7b2fa08792c28d03ef0b15fab885a47ebae6fd89b9435fc8dd93d4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}",
   "refused": "WASI_PROCESS_NOT_PROVABLE:a call of a program without memory"
  },
  {
@@ -4561,7 +4561,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-45baf0b51ef19ff167047fed16b983ec3e3839441cb378726b13954182e1a5f3\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"4817dd777f475c0a4f03d3ce9d80d1b7ea7ab2e8d9d5cc555b9f47c4428cb7aa\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"47c7453b58ae4995c6fb1fb1619e1521bbc6dcae38f0f2eccf48262838f2fa5f\",\"outcome\":\"exit\",\"exitCode\":53,\"fuel\":{\"limit\":20000000,\"used\":29}}",
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-45baf0b51ef19ff167047fed16b983ec3e3839441cb378726b13954182e1a5f3\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"4817dd777f475c0a4f03d3ce9d80d1b7ea7ab2e8d9d5cc555b9f47c4428cb7aa\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"47c7453b58ae4995c6fb1fb1619e1521bbc6dcae38f0f2eccf48262838f2fa5f\",\"outcome\":\"exit\",\"exitCode\":53,\"fuel\":{\"limit\":20000000,\"used\":29}}",
   "refused": "WASI_PROCESS_NOT_PROVABLE:a call of a program without memory"
  },
  {
@@ -4612,7 +4612,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-f8790478cc8d1c60d2c3fea4a4572d4cae31f537b2091e19f18df34842c60253\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"720c77d87e6524c1d78f2da3b1b0a5662a5dad33efb3149af4d5bd477d41b4c4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fd366f24373d4ab41e675ab3eaa7b6813a33514704cd3acf735464b741f104e5\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":100000000,\"used\":3038865}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-f8790478cc8d1c60d2c3fea4a4572d4cae31f537b2091e19f18df34842c60253\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"720c77d87e6524c1d78f2da3b1b0a5662a5dad33efb3149af4d5bd477d41b4c4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fd366f24373d4ab41e675ab3eaa7b6813a33514704cd3acf735464b741f104e5\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":100000000,\"used\":3038865}}"
  },
  {
   "name": "trap-div-overflow",
@@ -4662,7 +4662,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"1b1113ca912b8fdc95988fdc80d2b5a55c3ddeda3a81da7b1e6844b040c58098\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":18}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"1b1113ca912b8fdc95988fdc80d2b5a55c3ddeda3a81da7b1e6844b040c58098\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":18}}"
  },
  {
   "name": "trap-rem-zero",
@@ -4714,7 +4714,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"db25638ef78394d47364cb9a5beda5e294fc95ebebb1eeacc45661c7b19d432e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":31}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"db25638ef78394d47364cb9a5beda5e294fc95ebebb1eeacc45661c7b19d432e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":31}}"
  },
  {
   "name": "trap-div64-zero",
@@ -4768,7 +4768,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"3224c513600e30fe6a897cabe43ec7021645a97ed47a4fc1047d03b3461df802\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":44}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"3224c513600e30fe6a897cabe43ec7021645a97ed47a4fc1047d03b3461df802\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":44}}"
  },
  {
   "name": "trap-div64-overflow",
@@ -4824,7 +4824,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"0ee9308bae4d48e3c86a42e9f508c26589e201dc8326889efaee856ac39cfcba\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":57}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"0ee9308bae4d48e3c86a42e9f508c26589e201dc8326889efaee856ac39cfcba\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":57}}"
  },
  {
   "name": "trap-trunc-nan",
@@ -4882,7 +4882,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"76e95a39e662820cd3870740ccc577f52ef83a2bf34df3c281b4bfd09afae26e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":69}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"76e95a39e662820cd3870740ccc577f52ef83a2bf34df3c281b4bfd09afae26e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":69}}"
  },
  {
   "name": "trap-trunc-large",
@@ -4942,7 +4942,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"6563c25d58712815e151f51494a2272194ef252a0c06b8f4bdc836700c0953d2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":81}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"6563c25d58712815e151f51494a2272194ef252a0c06b8f4bdc836700c0953d2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":81}}"
  },
  {
   "name": "trap-trunc-negative",
@@ -5004,7 +5004,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"0d778d778371d2fe991fb177c97ad8687950cf9114df7d5918d826e49eca76d2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":93}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"0d778d778371d2fe991fb177c97ad8687950cf9114df7d5918d826e49eca76d2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":93}}"
  },
  {
   "name": "trap-load-end",
@@ -5068,7 +5068,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"933575f4a8fe16863d4ee14faef70048fc4428fc2efc6abe6b8661e965f4e972\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":105}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"933575f4a8fe16863d4ee14faef70048fc4428fc2efc6abe6b8661e965f4e972\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":105}}"
  },
  {
   "name": "trap-load-offset",
@@ -5134,7 +5134,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"9c33d37e89f71aa9412077b73b263e94f03dd615d1b52920b0312872eb124e68\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":117}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"9c33d37e89f71aa9412077b73b263e94f03dd615d1b52920b0312872eb124e68\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":117}}"
  },
  {
   "name": "trap-store-end",
@@ -5202,7 +5202,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"ef748b29fea92c57a2e8c2fc21ffae1686aec0b2ae1fa970b548e3b17727fae4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":129}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"ef748b29fea92c57a2e8c2fc21ffae1686aec0b2ae1fa970b548e3b17727fae4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":129}}"
  },
  {
   "name": "trap-call-null",
@@ -5272,7 +5272,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"8a2772a60fcca3021d639594dd42e9a46ebbfbd39e278ff38fd900bd7f486e82\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":140}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"8a2772a60fcca3021d639594dd42e9a46ebbfbd39e278ff38fd900bd7f486e82\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":140}}"
  },
  {
   "name": "trap-call-outside",
@@ -5344,7 +5344,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"582d5fd2414accce2284a7f32d05fa2de362e6667532380d20ec8584cf4ffeb0\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":151}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"582d5fd2414accce2284a7f32d05fa2de362e6667532380d20ec8584cf4ffeb0\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":151}}"
  },
  {
   "name": "trap-call-type",
@@ -5418,7 +5418,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"3babb77f7bdb4d1c8c5d58a6c1122e55043779279566e94e7f6c4cafa643edf9\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":162}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"3babb77f7bdb4d1c8c5d58a6c1122e55043779279566e94e7f6c4cafa643edf9\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":162}}"
  },
  {
   "name": "trap-unreachable",
@@ -5494,7 +5494,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"3adb52653de14323293b5a58e960aee2d1c09d45714a1ca22ea665bfb08316ff\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":172}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"3adb52653de14323293b5a58e960aee2d1c09d45714a1ca22ea665bfb08316ff\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":172}}"
  },
  {
   "name": "trap-fill-end",
@@ -5572,7 +5572,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"4a90a1b57ab51bb95680e2c02c7db2e92437db2ac0fdc48f12dd79d548217e2e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":185}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"4a90a1b57ab51bb95680e2c02c7db2e92437db2ac0fdc48f12dd79d548217e2e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":185}}"
  },
  {
   "name": "trap-copy-end",
@@ -5652,7 +5652,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"3eff038c20406cef5c45b06e74314e609bc1c2b78d02fbca3de11ee8ab377663\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":198}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"3eff038c20406cef5c45b06e74314e609bc1c2b78d02fbca3de11ee8ab377663\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":198}}"
  },
  {
   "name": "trap-init-dropped",
@@ -5734,7 +5734,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"871b2b0aa48242e74e0583ae199978c94ae351a89b9f928ac45faae58edddd93\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":212}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"871b2b0aa48242e74e0583ae199978c94ae351a89b9f928ac45faae58edddd93\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":212}}"
  },
  {
   "name": "trap-table-get",
@@ -5818,7 +5818,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"fa90e3e6cd810241ee5d4404dd2aeb0fc6766d6aea34b1bede0f738962c33518\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":224}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"fa90e3e6cd810241ee5d4404dd2aeb0fc6766d6aea34b1bede0f738962c33518\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":224}}"
  },
  {
   "name": "trap-none",
@@ -5904,7 +5904,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"4dc7d23d5d046dcfeb465b71d0f2002d8c83a0f51f6e0ddb1ee8f0848ca75636\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"090f04f9bf81b598c6c785f467c707cc43d4be517fe6e6d120c7e9850df6b1fd\",\"outcome\":\"exit\",\"exitCode\":1,\"fuel\":{\"limit\":20000000,\"used\":227}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"4dc7d23d5d046dcfeb465b71d0f2002d8c83a0f51f6e0ddb1ee8f0848ca75636\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"090f04f9bf81b598c6c785f467c707cc43d4be517fe6e6d120c7e9850df6b1fd\",\"outcome\":\"exit\",\"exitCode\":1,\"fuel\":{\"limit\":20000000,\"used\":227}}"
  },
  {
   "name": "segment-outside",
@@ -5954,7 +5954,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-ad84be41b710dee6628058d7b8cdce9727b426f39d73e5842bf2a19e63fa10a4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"2bb28ed4022c771c527534a10b0e44a0f2c8400d2c8ebf4d0bf70b49840e875f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-ad84be41b710dee6628058d7b8cdce9727b426f39d73e5842bf2a19e63fa10a4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"2bb28ed4022c771c527534a10b0e44a0f2c8400d2c8ebf4d0bf70b49840e875f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
  },
  {
   "name": "segment-outside-child",
@@ -6023,7 +6023,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"ff355ad3ea0c370f84b5f7b9119f238bfc08223f38013761f0f11b7e62f6026b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":12857}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"ff355ad3ea0c370f84b5f7b9119f238bfc08223f38013761f0f11b7e62f6026b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":9618}}"
  },
  {
   "name": "file-changes",
@@ -6119,7 +6119,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-6cc802af124822293d96a23230cceec37e469c5ce2dde88c0a41d6fcecaee454\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"69f395103967e17e426e24c1bbafaf011d76841c9c2d03f10783e69ebcfe969d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"64178b99387c72da87e4ef1986283772ddd3fcf4f08f63d533c41d0750731e94\",\"postState\":\"460167e16bd278f845dfb22fe3e9153095b29ab71d594b551e232c2ccfa58e13\",\"outputs\":\"5c8a288bd9f119780a17a9dd40f663661e935631631e680be85d7a845b205d1e\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":92}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-6cc802af124822293d96a23230cceec37e469c5ce2dde88c0a41d6fcecaee454\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"69f395103967e17e426e24c1bbafaf011d76841c9c2d03f10783e69ebcfe969d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"64178b99387c72da87e4ef1986283772ddd3fcf4f08f63d533c41d0750731e94\",\"postState\":\"460167e16bd278f845dfb22fe3e9153095b29ab71d594b551e232c2ccfa58e13\",\"outputs\":\"5c8a288bd9f119780a17a9dd40f663661e935631631e680be85d7a845b205d1e\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":92}}"
  },
  {
   "name": "many-pieces",
@@ -6170,7 +6170,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a564eaa0c2faabb4b798e3f2490ab2afc495b0054ad1d93cbb29f2317782f9e4\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"ba1c809fb3efe3db2f1d90a31adb350206b5f7c857b342a407a8b69012aef6b5\",\"input\":\"5bbdf543d91daf4ca61e82f69abddb60c5fa52d4388ae344610f5eb6919d9cd7\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"7b939d4c80b3f9af12df5a5f487d3ce70838590327bf806000ab1d3ca89164a1\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":7506}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a564eaa0c2faabb4b798e3f2490ab2afc495b0054ad1d93cbb29f2317782f9e4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"ba1c809fb3efe3db2f1d90a31adb350206b5f7c857b342a407a8b69012aef6b5\",\"input\":\"5bbdf543d91daf4ca61e82f69abddb60c5fa52d4388ae344610f5eb6919d9cd7\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"7b939d4c80b3f9af12df5a5f487d3ce70838590327bf806000ab1d3ca89164a1\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":7506}}"
  },
  {
   "name": "fuel-limits",
@@ -6243,7 +6243,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"3cf274f2ea90945e98ffdb18e268ed2e9270b7d51a9be3c7c877fd7623cda374\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fe8b9e45e13b6cdce25af0e4d41f151008772c96f230a08d0fa54325aa12e2da\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":250912}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"3cf274f2ea90945e98ffdb18e268ed2e9270b7d51a9be3c7c877fd7623cda374\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0ee850f02d23b562cd3959915f352c325724a321ac6d5ce404e2ec84f5e9a2b1\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":250861}}"
  },
  {
   "name": "fuel-limits-below-package",
@@ -6322,7 +6322,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"fea55013e9440d1746e96e4cd7fc4fe19f84c3e1ccb6b8817f514c23d7313d3c\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3a51c7f5f3b030f779d6e4d4d58f64d3ebe15d1984b2d7dbf5484f7434ddf19b\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":190911}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"fea55013e9440d1746e96e4cd7fc4fe19f84c3e1ccb6b8817f514c23d7313d3c\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9f98e5d86c3309d230f7f9649087ae08e68a9041e1ee6fc1c45358d1fb8d1e09\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":190860}}"
  },
  {
   "name": "fuel-limits-above-parent",
@@ -6389,7 +6389,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"c3716ba4b396a5b9b9e340f10521b92ee420a135e5af6805b1adac6604bb5a55\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":130000,\"used\":130000}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"c3716ba4b396a5b9b9e340f10521b92ee420a135e5af6805b1adac6604bb5a55\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":130000,\"used\":130000}}"
  },
  {
   "name": "spawn-request-fuel",
@@ -6469,7 +6469,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"bbd5c40f74d4fa86ce5e7a1c74aede0fd61a379676eb43bb76d0e5c92b4dc638\",\"input\":\"fc95244f00f56b45e8c7a7b5accd7511adadda32c0a31636b94252e9e56a9dc6\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"7bdb15b65b2267e5f8f4ab577a976e38bcdcef622e4bf61926b034c2c542828f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":497773}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"bbd5c40f74d4fa86ce5e7a1c74aede0fd61a379676eb43bb76d0e5c92b4dc638\",\"input\":\"fc95244f00f56b45e8c7a7b5accd7511adadda32c0a31636b94252e9e56a9dc6\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"57573b5221e4430bbcb9f6e22b992c4ff5f889e6e523f411e3b68ab7dc6fd9b3\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":493593}}"
  },
  {
   "name": "spawn-request-fuel-malformed",
@@ -6533,7 +6533,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"675c9bc129d65ce9198b24d78eebb20f8492ae216ac678c62b31c4629497782e\",\"input\":\"c21439449122f8098803b0afe508e467b13b788a2992d28bb2c4a3b31290f227\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"1ee4d1ca5ba69cd7038f851b8ce4e84f7af125b7adce1ab38115c980659abadd\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":11466}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"675c9bc129d65ce9198b24d78eebb20f8492ae216ac678c62b31c4629497782e\",\"input\":\"c21439449122f8098803b0afe508e467b13b788a2992d28bb2c4a3b31290f227\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"09d84b1fa1268ec104d382c4b231e5eb72d3baaa358dcd2ac017049706cf9c10\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":5366}}"
  },
  {
   "name": "spawn-request-fuel-fraction",
@@ -6591,7 +6591,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"7db945cf9e632d34e3fb3ed11d894c3b8fcc3ff8fbedb359c3f60ce268b76f3b\",\"input\":\"d85d7d3a9d1ce47cb7bfcf05132ed4cd196b994b25b3af4b97bf48586ef13acd\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"902a6bbf2e80195455af4b5f20cd72504f9f5e23727eb83e53447707627aed6a\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":1137}}",
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"7db945cf9e632d34e3fb3ed11d894c3b8fcc3ff8fbedb359c3f60ce268b76f3b\",\"input\":\"d85d7d3a9d1ce47cb7bfcf05132ed4cd196b994b25b3af4b97bf48586ef13acd\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"767ad71367eb35347708470eb330f52ee436f5014db8c40fc284f5f98ce1d740\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":537}}",
   "refused": "a JSON value outside the posix/v1 profile"
  },
  {
@@ -6650,7 +6650,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"7db945cf9e632d34e3fb3ed11d894c3b8fcc3ff8fbedb359c3f60ce268b76f3b\",\"input\":\"fedd8492ee10116413004e489213565ff4d32ea3d4369aa147b9d98033c4cd0e\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"93b4f15e6772057c9851f4b3e08d64a1b554651d97de50240b69c90d3b714a6f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":1592}}",
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"7db945cf9e632d34e3fb3ed11d894c3b8fcc3ff8fbedb359c3f60ce268b76f3b\",\"input\":\"fedd8492ee10116413004e489213565ff4d32ea3d4369aa147b9d98033c4cd0e\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"a392b626848a93a8b03d96fca41fb63ae566a8606fdf8be01271f800e18b6035\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":732}}",
   "refused": "a JSON value outside the posix/v1 profile"
  },
  {
@@ -6780,7 +6780,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-adba5521b7c4cf1e4bdd7a2a4d3691f14f093158ec4525a82a3672ef996c864b\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"dc4118f342bd9527252697685a28da0ef084a8e477dce1f120effca8d8cba18a\",\"input\":\"aaa30bd6cdfca40c9812fccf3625d6c9a6195d5010bac149cecbb6f08783e461\",\"reads\":\"19ec88fa2ca44fbaf030cb0466179b8b04f44de65690079e3d78619c7ee87138\",\"postState\":\"4c97db4f20cec52a8f02321fc2ebec076486d8f8751f796c87df84b024edf767\",\"outputs\":\"22ae10e1e89ca4ecf5f49983f8b2c218e23b05bcddce022f29e051cf3e7b1477\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":3454}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-adba5521b7c4cf1e4bdd7a2a4d3691f14f093158ec4525a82a3672ef996c864b\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"dc4118f342bd9527252697685a28da0ef084a8e477dce1f120effca8d8cba18a\",\"input\":\"aaa30bd6cdfca40c9812fccf3625d6c9a6195d5010bac149cecbb6f08783e461\",\"reads\":\"19ec88fa2ca44fbaf030cb0466179b8b04f44de65690079e3d78619c7ee87138\",\"postState\":\"4c97db4f20cec52a8f02321fc2ebec076486d8f8751f796c87df84b024edf767\",\"outputs\":\"771d65b63e4014689fc39b352e1f3c10cdb1690c75e1b673f56d8c16fbb1851e\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":3419}}"
  },
  {
   "name": "processes-pipe",
@@ -6832,7 +6832,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"4208fa089ee3ad7c3bb36dbf6ce2dbbc68e20c44c9dcef3d8fc8ff6ceed31121\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3e65e97d27da3faca62fe28916c315fdf388f21ba663dfa6938625df54d385ac\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":8760}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"4208fa089ee3ad7c3bb36dbf6ce2dbbc68e20c44c9dcef3d8fc8ff6ceed31121\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3e65e97d27da3faca62fe28916c315fdf388f21ba663dfa6938625df54d385ac\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":8760}}"
  },
  {
   "name": "processes-deadlock",
@@ -6884,7 +6884,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"349a1cccf57cb4dc6886d44eac8c9b5e2861ddb20e86507bd7c2336c96bf5c5a\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"bfcdcc3830d7068fafd69259e236c17d1df765f269460a934219f813c6b6108a\",\"outcome\":\"deadlock\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":8269}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"349a1cccf57cb4dc6886d44eac8c9b5e2861ddb20e86507bd7c2336c96bf5c5a\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"bfcdcc3830d7068fafd69259e236c17d1df765f269460a934219f813c6b6108a\",\"outcome\":\"deadlock\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":8269}}"
  },
  {
   "name": "processes-full",
@@ -6936,7 +6936,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"87dba3de91502d1a4c1bf5c9363736e589faf075e588d786d8eadda8fa422b92\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"304bdd90caa97c02908fee20aae919f2c6ea34ed44bbd3a51ead9a025aa19045\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":9111}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"87dba3de91502d1a4c1bf5c9363736e589faf075e588d786d8eadda8fa422b92\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"304bdd90caa97c02908fee20aae919f2c6ea34ed44bbd3a51ead9a025aa19045\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":9111}}"
  },
  {
   "name": "processes-session",
@@ -6988,7 +6988,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"8169350f01d21a42f7f5bfdfe8e07b34f62434d4004b3ef699a38885296b16f3\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"05813c7eb32a948c1277e7d3ea3d1ff7adcd42239162d5697e453e5d30009e59\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":8746}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"8169350f01d21a42f7f5bfdfe8e07b34f62434d4004b3ef699a38885296b16f3\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"05813c7eb32a948c1277e7d3ea3d1ff7adcd42239162d5697e453e5d30009e59\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":8746}}"
  },
  {
   "name": "processes-asks",
@@ -7040,7 +7040,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"a924aacdd824313e68d80502a252764917bb5bc0f53c4c4ec008286c46546c91\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"53373d840fbd46109a6c81d01e7fc3c2e4b6854e964377ff41a9d797ddac57f2\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":8765}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"a924aacdd824313e68d80502a252764917bb5bc0f53c4c4ec008286c46546c91\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"53373d840fbd46109a6c81d01e7fc3c2e4b6854e964377ff41a9d797ddac57f2\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":8765}}"
  },
  {
   "name": "processes-orphans",
@@ -7092,7 +7092,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"48273e59c65613829241d25b0c2ee4a721fabf9c2c85bf56bb56245746b52f63\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"83d861cb08afcbd0856533df2a0199237905b7c43f40e8ef61897738943eaca5\",\"outcome\":\"exit\",\"exitCode\":3,\"fuel\":{\"limit\":20000000,\"used\":16660}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"48273e59c65613829241d25b0c2ee4a721fabf9c2c85bf56bb56245746b52f63\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"83d861cb08afcbd0856533df2a0199237905b7c43f40e8ef61897738943eaca5\",\"outcome\":\"exit\",\"exitCode\":3,\"fuel\":{\"limit\":20000000,\"used\":16660}}"
  },
  {
   "name": "processes-yields",
@@ -7144,7 +7144,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"79705942ab7710a47382eb1cbd98ef59521d2a640e680f93f8ddb5bd26ed474c\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"339bac1145702df55656449af6b7b00b058f3726fa2cc4c7335b3da0df252300\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":17117}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"79705942ab7710a47382eb1cbd98ef59521d2a640e680f93f8ddb5bd26ed474c\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"339bac1145702df55656449af6b7b00b058f3726fa2cc4c7335b3da0df252300\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":17117}}"
  },
  {
   "name": "processes-nonblock",
@@ -7196,7 +7196,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"b9161a8a5bc6a0c07db91c133c960fd770898a9a4527ba712fce38534ff0a0a5\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"ec2f4a719bbe462567cc580b1b0912782746eddd48084514a0649bc1b8036724\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":8760}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"b9161a8a5bc6a0c07db91c133c960fd770898a9a4527ba712fce38534ff0a0a5\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"ec2f4a719bbe462567cc580b1b0912782746eddd48084514a0649bc1b8036724\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":8760}}"
  },
  {
   "name": "processes-random",
@@ -7248,7 +7248,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"52aa798d3f1290c8c0e440907f82d5def806fe87c57427c5c9ffa22723742629\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"30d8a1609454fa420de4096863ddef9fa7a82b6fd1587a845299dc1efd30b12b\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":9064}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"52aa798d3f1290c8c0e440907f82d5def806fe87c57427c5c9ffa22723742629\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"30d8a1609454fa420de4096863ddef9fa7a82b6fd1587a845299dc1efd30b12b\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":9064}}"
  },
  {
   "name": "processes-two",
@@ -7300,7 +7300,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"b8a26914b7f3a0f70b0458924124c71076f582c76d0431cd170b93f0247c39fb\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"159d95d43810a192a5b0d4596f587df89c0bcf92bae50dc0b6165ee8f5af898f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":17092}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"b8a26914b7f3a0f70b0458924124c71076f582c76d0431cd170b93f0247c39fb\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"159d95d43810a192a5b0d4596f587df89c0bcf92bae50dc0b6165ee8f5af898f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":17092}}"
  },
  {
   "name": "processes-closes",
@@ -7352,7 +7352,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v1\",\"maxMemoryBytes\":16777216,\"preState\":\"88586947fa74be716d5331c7716d3f7d54f7ff41b0d4b8b06f7b5ffd69f8ff5f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"56175b869521f587faae4349294f317a37599d524dd14614da0bd638fc8cee3a\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":25075}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2ed2347b6f5c9624e5e7f68bfeecedd3e120a948072f38359c1ea9a233e83159\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"88586947fa74be716d5331c7716d3f7d54f7ff41b0d4b8b06f7b5ffd69f8ff5f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"56175b869521f587faae4349294f317a37599d524dd14614da0bd638fc8cee3a\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":25075}}"
  },
  {
   "name": "waits-whole",

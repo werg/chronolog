@@ -19,7 +19,7 @@ const run = (/** @type {string} */ command, /** @type {string[]} */ args, env = 
 
 run(
   process.env.CHRONOLOG_PROOF_CARGO ?? 'cargo',
-  ['build', '-j4', '--locked', '--release', '--manifest-path', `${sp1Dir}/Cargo.toml`, '--lib', '--target', 'wasm32-unknown-unknown'],
+  ['+1.93.1', 'build', '-j4', '--locked', '--release', '--manifest-path', `${sp1Dir}/Cargo.toml`, '--lib', '--target', 'wasm32-unknown-unknown'],
   {
     ...process.env,
     RUSTC_WRAPPER: `${root}proofs/wasi/scripts/rustc-reproducible.sh`,

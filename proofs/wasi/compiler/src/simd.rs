@@ -1,5 +1,5 @@
 //! Deterministic `#![no_std]` implementation of all 236 fixed-width 128-bit SIMD instructions
-//! (`0xfd 0x00..=0xff`) conforming to `chronolog-wasm-rules/v1`.
+//! (`0xfd 0x00..=0xff`) conforming to `chronolog-wasm-rules/v2`.
 //!
 //! This module serves both the portable IR executor (`exec.rs`) and the `BASE_HOST_IMAGE`
 //! `HostAbi::Simd` helper table for RV32IM / RV64IM proof-carrying jets (no SIMDe pin needed).
@@ -98,7 +98,7 @@ fn mask64(cond: bool) -> u64 {
     if cond { 0xffff_ffff_ffff_ffff } else { 0 }
 }
 
-/// Fuel weight for a fixed-width SIMD sub-opcode (`0x00..=0xff`), matching `chronolog-wasm-rules/v1`.
+/// Fuel weight for a fixed-width SIMD sub-opcode (`0x00..=0xff`), matching `chronolog-wasm-rules/v2`.
 #[inline]
 pub fn simd_fuel_weight(sub: u8) -> i64 {
     match sub {

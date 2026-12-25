@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
+import { decodeCasBodyAsync } from './cas-body-encoding.js'
 import type * as RecordsModule from './index.js'
 import type * as CanonicalModule from '@chronolog/canonical'
 import {
@@ -115,5 +116,24 @@ describe('CAS writes in a host without node:zlib', () => {
     expect(await records.encodeCasBodyAsync(random)).toBe(random)
     expect(await records.encodeCasBodyAsync(small)).toEqual(records.encodeCasBody(small))
     expect(deflates).toBe(0)
+  })
+})
+
+describe('CAS bodies inflated on Node’s thread pool', () => {
+  it('give the same bytes, and refuse the same bodies the same way', async () => {
+    const plain = encodeCasNode(TEXT, []), body = encodeCasBody(plain), max = plain.byteLength
+    const changed = (at: number, byte: number) => { const copy = body.slice(); copy[at] = byte; return copy }
+    const longer = body.slice(), shorter = body.slice()
+    new DataView(longer.buffer).setUint32(4, plain.byteLength + 1)
+    new DataView(shorter.buffer).setUint32(4, plain.byteLength - 1)
+    const outcome = async (read: () => Uint8Array | Promise<Uint8Array>) => {
+      try { return await read() } catch (error) { return (error as Error).message }
+    }
+    expect(await decodeCasBodyAsync(body, max)).toEqual(plain)
+    for (const [bad, limit] of [[body, max - 1], [longer, max + 1], [shorter, max], [body.slice(0, -20), max], [changed(8, 0xff), max], [changed(0, 0), max]] as const) {
+      const said = await outcome(() => decodeCasBody(bad, limit))
+      expect(said).toMatch(/^CAS_BODY_INVALID/u)
+      expect(await outcome(() => decodeCasBodyAsync(bad, limit))).toBe(said)
+    }
   })
 })

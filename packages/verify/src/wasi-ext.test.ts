@@ -173,6 +173,24 @@ it('executes a child pipeline, shared file writeback and local-only stream/datag
   expect(await run(100_000)).toEqual(first)
 })
 
+it('maps more than 16 MiB at once where the memory has room, and answers ENOMEM where it has not', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const size = 24 * 1024 * 1024, pages = 520
+  const map = `(call $map (i32.const 0) (i32.const ${size}) (i32.const 3) (i32.const 34) (i32.const -1) (i64.const 0) (i32.const 32))`
+  const program = casRef(await cas.put(wasm(`(module
+    (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+    (import "wasi_ext" "mmap" (func $map (param i32 i32 i32 i32 i32 i64 i32) (result i32)))
+    (memory (export "memory") ${pages})
+    (func (export "_start")
+      (if ${map} (then (call $exit (i32.const 1))))
+      (if (i32.ne (i32.load (i32.const 32)) (i32.const ${pages * 65_536 - size})) (then (call $exit (i32.const 2))))
+      (i32.store (i32.add (i32.load (i32.const 32)) (i32.const ${size - 4})) (i32.const 7))
+      (call $exit ${map})))`), [], 'public'))
+  const { output } = await executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: {},
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: pages * 65_536, maxFuel: 100_000_000 } })
+  expect(output).toMatchObject({ exitCode: 48 })
+})
+
 it('restores open endpoints, aliases, wait status and mappings in fresh quantum instances', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const descriptor = await install(cas, true)

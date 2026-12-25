@@ -5,7 +5,7 @@
 //! ```text
 //! {"format":"chronolog-wasi-process-run/v3","profile":"wasi-proc-v3","io":"posix/v1",
 //!  "module":"cas:sha256-<blob DAG root of the executed .wasm>",
-//!  "rules":"chronolog-wasm-rules/v1","maxMemoryBytes":N,
+//!  "rules":"chronolog-wasm-rules/v2","maxMemoryBytes":N,
 //!  "preState":"<hex>","input":"<hex>","reads":"<hex>","postState":"<hex>","outputs":"<hex>",
 //!  "outcome":"exit"|"fuel_exhausted"|"stack_exhausted"|"trapped"|"module_rejected",
 //!  "exitCode":N|null,"fuel":{"limit":N,"used":N}}

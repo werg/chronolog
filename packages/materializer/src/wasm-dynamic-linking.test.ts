@@ -7,13 +7,14 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putTreeDag } from '@chronolog/records'
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
+import { PAUSE_EXPORTED, pauseDeep } from './wasm-pausing.js'
 import { compileWasmContinuation, compileWasmContinuationSide, compileWasmContinuationSync } from './wasm-continuation-compiler.js'
 import { isContinuationAdmitted, WASM_CONTINUATION_COMPILER } from './wasm-continuation-prototype.js'
 import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { sideBuildKey, type WasiProgramBuilds } from './program-builds.js'
 import { linksIn } from './wasi-proc-v3-test-fixture.js'
 import {
-  clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3JetInput, type WasiProcV3Output,
+  clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build, type WasiProcV3JetInput, type WasiProcV3Output,
 } from './wasi-proc-v3.js'
 import {
   DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isDynamicMain, MAX_LOADED_MODULES, parseSideModule,
@@ -66,6 +67,15 @@ function sideFromText(wat: string, memSize = 16): Uint8Array {
 }
 
 describe('dynamic linking', () => {
+  it('gives what a program exports to its libraries by a table, and only what a host calls as exports of the module', () => {
+    const main = fixture('main.wasm'), names = WebAssembly.Module.exports(new WebAssembly.Module(main as BufferSource))
+    const build = wasiProcV3Build(main, { maxMemoryBytes: 4 * 1024 * 1024, lowering: 'main' })
+    const own = new Set(WebAssembly.Module.exports(new WebAssembly.Module(build as BufferSource)).map(e => e.name)), functions = names.filter(e => e.kind === 'function')
+    expect(functions.length).toBeGreaterThan(100)
+    expect(functions.filter(e => own.has(e.name) || own.has(pauseDeep(e.name))).map(e => e.name).sort()).toEqual(['_start', 'aligned_alloc'])
+    expect(own.has(PAUSE_EXPORTED)).toBe(true)
+  })
+
   it('loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules', async () => {
     expect(isDynamicMain(fixture('main.wasm'))).toBe(true)
     const out = await runMain('abXtsq')

@@ -64,7 +64,7 @@ import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.j
 import { COPY_PAGE, copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
 import { AwayLostError, changedIn, comesHomeAt, madeAtHome, type AwayMessage, type AwayProcess, type ProcessWorkers } from './process-workers.js'
 import { compileForkBuild, openForkBuild } from './wasm-fork-build.js'
-import { librariesOf, linkStoppable, restoreLibraries, type OpenLibrary } from './process-libraries.js'
+import { exportsToLibraries, librariesOf, linkStoppable, restoreLibraries, type OpenLibrary } from './process-libraries.js'
 import { CALL_STOPS, openPausing, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
 import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals, StoppableProgram } from './wasm-stoppable-calls.js'
 import {
@@ -725,6 +725,28 @@ function openLibrary(side: SideModule, maxMemoryBytes: number, builds?: RunBuild
   if (stored?.bytes !== undefined) cacheSet(takenSideCache, stored.root!, opened, MAX_CACHED_LIBRARIES)
   else cacheSet(compiledSideCache, key, opened, MAX_CACHED_LIBRARIES)
   return opened
+}
+
+/** The library files read last, by blob root: a process that loads one again neither reads, checks nor hashes it. */
+const libraryFiles = new Map<string, Uint8Array>()
+const MAX_LIBRARY_FILE_BYTES = 48 * 1024 * 1024
+let libraryFileBytes = 0
+
+/** The bytes of a library `file`: the same array while it is kept. The run has the file: opening it found its root. */
+function libraryBytes(file: PagedFile): Uint8Array {
+  const { knownRoot: root } = file, kept = root === undefined ? undefined : libraryFiles.get(root)
+  if (root === undefined) return file.bytes()
+  const bytes = kept ?? file.bytes()
+  if (kept !== undefined) libraryFiles.delete(root)
+  else if (bytes.length > MAX_LIBRARY_FILE_BYTES) return bytes
+  else libraryFileBytes += bytes.length
+  libraryFiles.set(root, bytes)
+  for (const [oldest, { length }] of libraryFiles) {
+    if (libraryFileBytes <= MAX_LIBRARY_FILE_BYTES) break
+    libraryFiles.delete(oldest)
+    libraryFileBytes -= length
+  }
+  return bytes
 }
 
 /** What a run remembers of its programs across the times it starts again. */
@@ -2287,6 +2309,8 @@ interface SharedProcState {
   readonly timeMs: number
   readonly intentId: string
   spawnCount: number
+  /** The blob roots of the files it started as programs: it has read each whole. */
+  readonly startedFiles: Set<string>
   readonly onMissing: (hash: string) => never
   /** One-shot builds kept beyond the run, when the caller keeps them. */
   readonly builds: RunBuilds | undefined
@@ -2372,8 +2396,8 @@ interface ProcessState {
 /** Where a process has to let others go on. */
 interface ProcessTurn {
   readonly scheduler: ExtScheduler<OpenFd>
-  /** Why it stops: it waits, and then makes the call `again`; it goes on `after` the call; its turn is `over`; or it forks. */
-  stop: 'again' | 'after' | 'over' | 'fork' | null
+  /** Why it stops: it waits, and then makes the call `again`; it goes on `after` the call, or `yields` and does so after the others; its turn is `over`; or it forks. */
+  stop: 'again' | 'after' | 'yields' | 'over' | 'fork' | null
   /** Its turn is over once its counter holds no more than this. */
   over: bigint
   /** The `fork` it stopped at: where the PID goes, and once that has been made its answer. */
@@ -2531,11 +2555,19 @@ function buildProcessHost(
     if (st.kind !== 'file') return ERRNO_ACCES
     if (st.size > WASM_ENGINE_LIMITS.module_size) return ERRNO_NOEXEC
     chargeHost(st.size)
-    const bytes = shared.vfs.open(path).bytes()
-    if (!isWasmMagic(bytes)) return ERRNO_NOEXEC
+    const file = shared.vfs.open(path), { knownRoot } = file
+    let root = knownRoot, program: ProgramSource = { held: () => true, read: () => file.bytes() }
+    // One that this run started before was read then
+    if (root === undefined || !shared.startedFiles.has(root)) {
+      const bytes = file.bytes()
+      if (!isWasmMagic(bytes)) return ERRNO_NOEXEC
+      shared.startedFiles.add(root = file.blobRoot(bytes))
+      program = inHand(bytes)
+    }
+    const source = root
     // A file has no manifest: it runs with the descriptor's cap and its parent's budget.
     return startable(() => ({
-      mod: compiledFor(computeBlobDagHash(bytes), inHand(bytes), shared.descriptor.maxMemoryBytes, 'child', shared.builds, posixProcesses && shared.vfs.wrote(path)),
+      mod: compiledFor(source, program, shared.descriptor.maxMemoryBytes, 'child', shared.builds, posixProcesses && shared.vfs.wrote(path)),
       defaults: {},
       memory: shared.descriptor.maxMemoryBytes,
     })) ?? ERRNO_NOEXEC
@@ -3035,7 +3067,7 @@ function buildProcessHost(
     },
     sched_yield: () => {
       chargeHost()
-      if (turn.pass()) turn.scheduler.stop('after')
+      if (turn.pass()) turn.scheduler.stop('yields')
       return ERRNO_SUCCESS
     },
     sock_accept: () => ERRNO_NOSYS,
@@ -3500,7 +3532,7 @@ function* runJob(
         if (st === null || st.kind !== 'file') return null
         if (st.size > WASM_ENGINE_LIMITS.module_size) throw new DynamicLinkError(`${path}: file too large`)
         host.chargeHost(st.size)
-        const bytes = readable(() => shared.vfs.open(path).bytes())
+        const bytes = readable(() => libraryBytes(shared.vfs.open(path)))
         if (typeof bytes === 'number') throw new DynamicLinkError(`${path}: input/output error`)
         return bytes
       },
@@ -3529,7 +3561,7 @@ function* runJob(
           turn.inside--
         }
       },
-    }, { exports }, had?.state)
+    }, { exports: exportsToLibraries(instances.main.code, exports) }, had?.state)
     host.dl.bind(linker)
     if (had !== undefined) restoreLibraries(linker, libraries, had)
     return linker
@@ -3589,7 +3621,7 @@ function* runJob(
     procs.set(pid, child)
   }
 
-  /** Gives `proc`, whose turn is over, to a worker, if there is one and it computes more than it calls. */
+  /** Gives `proc`, whose turn is over or which yielded, to a worker, if there is one and it computes more than it calls. */
   const sendAway = function* (proc: JobProcess): Generator<JobWait, void> {
     const { program: { mod }, host, frames } = proc, { workers } = shared
     if (workers === undefined || level > 0 || stack.length > 0 || mod.stoppable === undefined || frames === null || proc.live === null || shared.exactTraps || shared.wrapImports !== undefined) return
@@ -3792,7 +3824,8 @@ function* runJob(
       const proc = procs.get(next.pid)!
       if (proc === until) return
       yield* turn(proc)
-      if (proc.turn.stop === 'over' && proc.away === null && schedule.live(proc.pid)) yield* sendAway(proc)
+      // Neither waits for an answer, so what it computes next it may compute while others have their turns
+      if ((proc.turn.stop === 'over' || proc.turn.stop === 'yields') && proc.away === null && schedule.live(proc.pid)) yield* sendAway(proc)
     }
   }
 
@@ -4184,6 +4217,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           timeMs,
           intentId,
           spawnCount: 0,
+          startedFiles: new Set(),
           onMissing,
           builds,
           jobs: [],

@@ -5,7 +5,7 @@
  * the list of instructions; no tree of expressions.
  */
 import { skipImmediates, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
-import { isSimdMemoryOp, isSimdStoreOp, simdOpInfo, simdTakesAnyNan } from './wasm-rules.js'
+import { isSimdMemoryOp, isSimdStoreOp, simdOpInfo, simdTakesAnyNan, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
 
 export const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b
 export type NumericType = typeof I32 | typeof I64 | typeof F32 | typeof F64 | typeof V128
@@ -29,7 +29,7 @@ export const reject = (feature: string): never => { throw new WasmModuleRejected
 const NO_TYPES: readonly NumericType[] = []
 
 /** Operands and result of the instructions 0x45 to 0xc4. */
-function numericSignature(op: number): readonly [operands: number, operand: NumericType, result: NumericType] {
+export function numericSignature(op: number): readonly [operands: number, operand: NumericType, result: NumericType] {
   if (op === 0x45) return [1, I32, I32]
   if (op <= 0x4f) return [2, I32, I32]
   if (op === 0x50) return [1, I64, I32]
@@ -69,7 +69,7 @@ const SIGNATURES = Array.from({ length: 0xc5 }, (_, op) => op < 0x45 ? null : nu
 
 const loadType = (op: number): NumericType => op === 0x28 ? I32 : op === 0x29 ? I64 : op === 0x2a ? F32 : op === 0x2b ? F64 : op <= 0x2f ? I32 : I64
 
-/** Instructions whose NaN results may differ between engines (`chronolog-wasm-rules/v1`). */
+/** Instructions whose NaN results may differ between engines (`chronolog-wasm-rules/v2`). */
 export const nanResult = (op: number): NumericType | 0 =>
   (op >= 0x8d && op <= 0x97) || op === 0xb6 ? F32 : (op >= 0x9b && op <= 0xa5) || op === 0xbb ? F64 : 0
 
@@ -198,7 +198,7 @@ export interface BodySummary {
 
 const POLICY = { native: false } as const
 
-function signed32(r: WasmReader): number {
+export function signed32(r: WasmReader): number {
   let value = 0, shift = 0, byte: number
   do { byte = r.byte(); value |= (byte & 0x7f) << shift; shift += 7 } while ((byte & 0x80) !== 0)
   return shift < 32 && (byte & 0x40) !== 0 ? value | (-1 << shift) : value
@@ -473,12 +473,25 @@ export function walkBody(
     for (let i = 0; i < n; i++) { const at = from[from.length - 1 - i]!; if (at >= 0) consumeProducer(at, 0, 0, true) }
   }
 
-  let i = 0, cost = 0, segment = -1, entryCharge = 0
-  const closeSegment = (at: number): void => {
-    if (segment < 0) entryCharge = cost
-    else charge[segment] = cost
+  // A stretch is one piece, or several with a `br_if` or an `if` between them: `cost` is of the piece being read, which began at `piece`,
+  // `charged` of those before it, `overrun` of those but the first (WASM_STRETCH_OVERRUN)
+  let i = 0, cost = 0, charged = 0, overrun = -1, piece = -1, segment = -1, entryCharge = 0
+  const closeStretch = (at: number): void => {
+    if (segment < 0) entryCharge = charged
+    else charge[segment] = charged
     segment = at
+  }
+  const closePiece = (at: number): void => {
+    if (overrun < 0) { charged = cost; overrun = 0 }
+    else if (overrun + cost <= WASM_STRETCH_OVERRUN) { charged += cost; overrun += cost }
+    else { closeStretch(piece); charged = cost; overrun = 0 }
+    piece = at
     cost = 0
+  }
+  const closeSegment = (at: number): void => {
+    closePiece(at)
+    closeStretch(at)
+    overrun = -1
   }
   /** Blocks opened inside code that no way leads to. */
   let deadDepth = 0, isDead = false
@@ -492,6 +505,7 @@ export function walkBody(
       const t = blockType()
       const number = op === 0x03 ? nextSite++ : -1
       if (op === 0x03) closeSegment(i)
+      else if (op === 0x04) closePiece(i)
       if (isDead) { deadDepth++; known?.skipLoop(op); continue }
       if (op === 0x04) pop(op)
       const at = i, height = types.length - t.params.length
@@ -559,6 +573,7 @@ export function walkBody(
       continue
     }
     if (op === 0x0c || op === 0x0d) {
+      if (op === 0x0d) closePiece(i)
       const label = r.u32()
       immediate[i] = label
       if (isDead) continue

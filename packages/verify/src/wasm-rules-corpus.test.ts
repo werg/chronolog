@@ -1,5 +1,5 @@
 /**
- * Shared conformance suite for `chronolog-wasm-rules/v1` (docs/WASM_RULES.md).
+ * Shared conformance suite for `chronolog-wasm-rules/v2` (docs/WASM_RULES.md).
  *
  * Executes every case in `proofs/wasi/fixtures/rules-corpus.json` through:
  *   1. TS `instrumentWasmModule`, and `tightenWasmModule`, its form for one-shot runs
@@ -156,6 +156,19 @@ describe(`shared Wasm rules conformance corpus (${WASM_RULES_VERSION})`, () => {
   it('matches the active rules version and has at least 15 cases', () => {
     expect(corpus.rules).toBe(WASM_RULES_VERSION)
     expect(corpus.cases.length).toBeGreaterThanOrEqual(15)
+  })
+
+  it('charges at most 16 units for code behind a `br_if` or an `if` that does not run', () => {
+    const fuel = Object.fromEntries(corpus.cases.filter(c => c.name.startsWith('stretch-')).map(c => [c.name.slice(8), c.expected.fuelUsed]))
+    expect(fuel).toEqual({
+      'br-if-taken-past-17': 3 + 1, // 17 `nop` and the `end` behind them are a stretch of their own
+      'br-if-taken-past-15': 3 + 16 + 1,
+      'br-if-not-taken': 3 + 18 + 1,
+      'if-skipped': 2 + 1,
+      'if-entered': 2 + 31 + 1,
+      'several-br-if': 3 + 12 + 1, // the second piece still fits, the third does not
+      'br-if-in-dead-code': 4 + 1,
+    })
   })
 
   for (const c of corpus.cases) {

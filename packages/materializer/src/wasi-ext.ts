@@ -10,7 +10,7 @@ const NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PERM = 63, PIPE = 64
 const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, MAX_DATAGRAMS = 256
 /** The pipe ends and sockets of a job. */
 const MAX_JOB_ENDPOINTS = 8192
-const PAGE = 4096, MAX_MAPPINGS = 128, MAX_MAPPING_BYTES = 16 * 1024 * 1024
+const PAGE = 4096, MAX_MAPPINGS = 4096
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
 const STREAM = 1, DGRAM = 2
 const FILETYPE_UNKNOWN = 0, FILETYPE_SOCKET_DGRAM = 5, FILETYPE_SOCKET_STREAM = 6
@@ -236,7 +236,7 @@ export interface ExtScheduler<F extends FileDescription> {
   /** Starts the child, whose PID is the schedule's next, with the table it is to have, and stops for it if it runs first. An errno when it cannot. */
   readonly start: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => number
   /** The process stops at this call. `again`: when it goes on it makes the call again; `after`: it goes on after it. */
-  readonly stop: (how: 'again' | 'after') => number
+  readonly stop: (how: 'again' | 'after' | 'yields') => number
   /** For a start that has to be asked again: the child, or the errno of one whose program does not run. */
   readonly started?: () => number | { readonly pid: number } | undefined
   /** The process may wait for what is outside the job, so its host says how a poll waits. */
@@ -544,7 +544,7 @@ export class WasiExt<F extends FileDescription> {
     this.host.charge()
     if (!this.valid(out, 4)) return FAULT
     if (len <= 0 || (prot & ~7) || ![1, 2, 0x22].includes(flags) || offset < 0n || offset % 4096n || offset > BigInt(Number.MAX_SAFE_INTEGER - len)) return INVAL
-    if (len > MAX_MAPPING_BYTES || this.mappings.size >= MAX_MAPPINGS) return NOMEM
+    if (this.mappings.size >= MAX_MAPPINGS) return NOMEM
     const file = flags === 0x22 ? undefined : this.table.files.get(fd)
     if (flags !== 0x22 && file?.kind !== 'file') return BADF
     if (flags === 1 && (prot & 2) && !file!.writable) return ACCES

@@ -224,13 +224,16 @@ function functionTypes(body: Uint8Array | undefined): Uint8Array[] {
   return out
 }
 
-/** A function type, as its type section encodes it, with an `i32` as its last parameter. */
-function withDepth(type: Uint8Array): number[] {
+/** A function type, as its type section encodes it, as `wasm-pausing.ts` has it: the depth and the fuel are its last parameters, and the fuel its last result. */
+function asCalled(type: Uint8Array): number[] {
   const r = new WasmReader(type)
   r.pos = 1
-  const n = r.u32(), from = r.pos
-  for (let k = n; k > 0; k--) { const valtype = r.byte(); if (valtype === 0x63 || valtype === 0x64) r.u32() }
-  return [0x60, ...encodeU32(n + 1), ...type.subarray(from, r.pos), 0x7f, ...type.subarray(r.pos)]
+  const list = (added: readonly number[]): number[] => {
+    const n = r.u32(), from = r.pos
+    for (let k = n; k > 0; k--) { const valtype = r.byte(); if (valtype === 0x63 || valtype === 0x64) r.u32() }
+    return [...encodeU32(n + added.length), ...type.subarray(from, r.pos), ...added]
+  }
+  return [0x60, ...list([0x7f, 0x7e]), ...list([0x7e])]
 }
 
 /**
@@ -242,7 +245,7 @@ function wrongTypeImport(imports: readonly SideImport[], env: Readonly<Record<st
   for (const imp of imports) {
     const value = env[imp.name]
     if (imp.module !== 'env' || imp.kind !== 'function' || imp.type === undefined || typeof value !== 'function') continue
-    const typeSection = [...encodeU32(1), ...(deep && !Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, imp.name) ? withDepth(imp.type) : imp.type)]
+    const typeSection = [...encodeU32(1), ...(deep && !Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, imp.name) ? asCalled(imp.type) : imp.type)]
     const importSection = [1, 1, 0x65, 1, 0x66, 0, 0]
     const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
       1, ...encodeU32(typeSection.length), ...typeSection, 2, ...encodeU32(importSection.length), ...importSection])
@@ -523,6 +526,15 @@ export function parseSideModule(bytes: Uint8Array): SideModule {
   return { bytes, hash: bytesToHex(sha256Sync(bytes)), dylink, data, imports, exports, prepared }
 }
 
+/** The side modules parsed of files whose bytes are still held: a host that reads a file again may give the same array. */
+const parsedFiles = new WeakMap<Uint8Array, SideModule>()
+
+function sideModuleOf(bytes: Uint8Array): SideModule {
+  let side = parsedFiles.get(bytes)
+  if (side === undefined) parsedFiles.set(bytes, side = parseSideModule(bytes))
+  return side
+}
+
 /** One loaded side module, as the checkpoint records it. */
 export interface LinkedModule {
   readonly path: string
@@ -558,7 +570,10 @@ export function emptyDynamicLinkState(): DynamicLinkState {
 
 /** What a host gives the linker. */
 export interface DynamicLinkHost {
-  /** The bytes of an absolute path in the process's file view, or null. The host records the read, and charges for it first. */
+  /**
+   * The bytes of an absolute path in the process's file view, or null. The host records the read, and charges
+   * for it first. Nobody changes the array: what was parsed of it holds when it is given again.
+   */
   readonly readFile: (path: string) => Uint8Array | null
   readonly cwd: () => string
   /** The directories of `LD_LIBRARY_PATH`, in order. */
@@ -772,7 +787,7 @@ export class DynamicLinker {
       visiting.add(file.path)
       let side: SideModule
       try {
-        side = parseSideModule(file.bytes)
+        side = sideModuleOf(file.bytes)
       } catch (error) {
         if (error instanceof DynamicLinkError) throw new DynamicLinkError(`${file.path}: ${error.message}`)
         if (isModuleRefusal(error)) throw new DynamicLinkError(`${file.path}: malformed module`)

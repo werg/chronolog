@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 /// Slot index inside the current function's explicit `sp_wasm` frame.
 pub type Slot = u32;
 
-/// WebAssembly value types admitted under `chronolog-wasm-rules/v1`.
+/// WebAssembly value types admitted under `chronolog-wasm-rules/v2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValType {
     I32,
@@ -338,7 +338,7 @@ pub struct CompiledFunc {
     pub local_types: Vec<ValType>,
     /// Total frame slots needed on `sp_wasm` (params + declared locals + peak operand stack).
     pub frame_slots: u32,
-    /// Weighted call depth per `chronolog-wasm-rules/v1`.
+    /// Weighted call depth per `chronolog-wasm-rules/v2`.
     pub depth_weight: i64,
     /// Flat instruction stream with resolved branch targets.
     pub ops: Vec<Op>,

@@ -4,6 +4,7 @@ import { perfCount } from '@chronolog/canonical'
 type NativeZlib = {
   deflateRawSync(buf: Uint8Array, options?: { readonly level?: number }): Uint8Array
   inflateRawSync(buf: Uint8Array, options?: { readonly maxOutputLength?: number }): Uint8Array
+  readonly inflateRaw?: (buf: Uint8Array, options: { readonly maxOutputLength?: number }, done: (error: Error | null, plain: Uint8Array) => void) => void
 }
 
 /**
@@ -63,6 +64,8 @@ const MAGIC = [0x43, 0x5a, 0x42, 0x01] as const
 const HEADER_BYTES = 8
 /** Bodies shorter than this are kept plain: deflate's fixed cost outweighs what they could save. */
 export const CAS_COMPRESSION_MIN_BYTES = 512
+/** Bodies of this plain length or more inflate on Node's thread pool where the caller can wait: several at a time, beside the event loop. */
+const POOLED_INFLATE_MIN_BYTES = 32 * 1024
 /** Hard ceiling on a compressed body's declared plain length, whatever the caller allows. */
 export const CAS_COMPRESSED_MAX_PLAIN_BYTES = 256 * 1024 * 1024
 /**
@@ -222,34 +225,49 @@ export function decodeCasBody(body: Uint8Array, maxPlainBytes: number): Uint8Arr
   let plain: Uint8Array
   try {
     if (nativeZlib !== null) {
-      const raw = nativeZlib.inflateRawSync(body.subarray(HEADER_BYTES), { maxOutputLength: declared + 1 })
-      plain = raw.constructor === Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+      plain = plainBytes(nativeZlib.inflateRawSync(body.subarray(HEADER_BYTES), { maxOutputLength: declared + 1 }))
     } else {
       plain = inflateSync(body.subarray(HEADER_BYTES), { out: new Uint8Array(declared + 1) })
     }
-  } catch (err) {
-    if (err !== null && typeof err === 'object' && (err as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE') {
-      throw new Error('CAS_BODY_INVALID: length mismatch', { cause: err })
-    }
-    throw new Error('CAS_BODY_INVALID: corrupt deflate stream', { cause: err })
-  }
+  } catch (err) { throw inflateRefusal(err) }
   return checkedPlain(plain, declared)
+}
+
+function plainBytes(raw: Uint8Array): Uint8Array {
+  return raw.constructor === Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+}
+
+function inflateRefusal(err: unknown): Error {
+  const tooLong = err !== null && typeof err === 'object' && (err as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE'
+  return new Error(tooLong ? 'CAS_BODY_INVALID: length mismatch' : 'CAS_BODY_INVALID: corrupt deflate stream', { cause: err })
 }
 
 /**
  * `decodeCasBody`, the same function, for a caller that can wait: where the host has no
  * `node:zlib` but has `DecompressionStream('deflate-raw')` (browsers), the platform's native
- * inflate runs instead of `fflate`, 5-10x faster on the nodes a cold start fetches. On a stream
+ * inflate runs instead of `fflate`, 5-10x faster on the nodes a cold start fetches, and in Node a
+ * large body inflates on the thread pool, so a batch of them takes several cores. On a stream
  * the native inflate rejects (one that `fflate` tolerates, such as trailing bytes) it decodes with
  * `fflate`, so it accepts exactly what `decodeCasBody` does and gives the same bytes: an RFC 1951
  * stream has one decoding, and every caller hash-checks the result.
  */
 export async function decodeCasBodyAsync(body: Uint8Array, maxPlainBytes: number): Promise<Uint8Array> {
-  if (nativeZlib !== null || !nativeInflateStream || (body.byteLength > 0 && body[0] === 0x82)) return decodeCasBody(body, maxPlainBytes)
+  if (body.byteLength > 0 && body[0] === 0x82) return body
+  if (nativeZlib?.inflateRaw !== undefined && declaredPlainLength(body, maxPlainBytes) >= POOLED_INFLATE_MIN_BYTES) return inflatePooled(nativeZlib.inflateRaw, body, maxPlainBytes)
+  if (nativeZlib !== null || !nativeInflateStream) return decodeCasBody(body, maxPlainBytes)
   const declared = declaredPlainLength(body, maxPlainBytes)
   countInflate(declared)
   const plain = await inflateRawStream(body.subarray(HEADER_BYTES), declared + 1)
   return plain === null ? decodeCasBody(body, maxPlainBytes) : checkedPlain(plain, declared)
+}
+
+async function inflatePooled(inflateRaw: NonNullable<NativeZlib['inflateRaw']>, body: Uint8Array, maxPlainBytes: number): Promise<Uint8Array> {
+  const declared = declaredPlainLength(body, maxPlainBytes)
+  countInflate(declared)
+  const raw = await new Promise<Uint8Array>((resolve, reject) => {
+    inflateRaw(body.subarray(HEADER_BYTES), { maxOutputLength: declared + 1 }, (error, plain) => { if (error === null) resolve(plain); else reject(inflateRefusal(error)) })
+  })
+  return checkedPlain(plainBytes(raw), declared)
 }
 
 /** Each CAS body inflate (`cas.inflate`, and the plain bytes it declares, `cas.inflate.bytes`): what a node costs to read from a compressed body. */

@@ -163,6 +163,8 @@ two calls is that far ahead, and it does not matter which of them is slow. Nothi
 
 - **Who goes away.** A process that has used up a whole turn while others were ready, as compilers do and `sh` and `make` do not. One that then makes many calls for
   the fuel it uses comes back: a call costs a message each way.
+  A process that calls `sched_yield` goes at once: nobody owes it an answer, so what comes next it can compute while others have their turns. A program that
+  splits its work reads what each part needs, yields, and computes: then all parts compute at the same time from the start, not each a turn after the last.
 - **How a worker waits for an answer.** The engine suspends the program at the call (`WebAssembly.Suspending`, as for lacking content: Chrome 137, Firefox 153,
   Safari 27, Node 24). Without that all processes stay here. No program needs another build for it.
 - **What goes back and forth.** A call takes the bytes along that it may read or write (`TOUCHED`; of one that is not listed there, the whole memory), and only those that

@@ -295,7 +295,7 @@ mod tests {
         assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));
     }
 
-    /// Shared conformance corpus for `chronolog-wasm-rules/v1`: every case in
+    /// Shared conformance corpus for `chronolog-wasm-rules/v2`: every case in
     /// `proofs/wasi/fixtures/rules-corpus.json` must produce the exact same outcome, exitCode,
     /// stdout and fuelUsed in the Rust `wasmi` reference engine as in TS `instrumentWasmModule`
     /// and TS `compilePausing`.

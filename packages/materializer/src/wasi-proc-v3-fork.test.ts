@@ -434,6 +434,36 @@ describe('the processes profile', () => {
   })
 })
 
+describe('a program that a run started before', () => {
+  it('is read and hashed once, and is the new program after a write of one byte', async () => {
+    // Exits with 33, a byte of its file
+    const file = wasm('(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1) (func (export "_start") (call $exit (i32.const 33))))')
+    const at = file.findIndex((byte, i) => byte === 0x41 && file[i + 1] === 33) + 1
+    expect(at).toBeGreaterThan(1)
+    const runsTwiceThen = (change: string): string => `(module ${NO_FORK}
+      (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_pwrite" (func $pwrite (param i32 i32 i32 i64 i32) (result i32)))
+      (data (i32.const 128) "/tmp/x") (data (i32.const 140) "x\\00") (data (i32.const 144) "\\22")
+      (data (i32.const 1024) "${[...file].map(byte => '\\' + byte.toString(16).padStart(2, '0')).join('')}")
+      (func $runs
+        (call $num (call $spawn (i32.const 128) (i32.const 6) (i32.const 140) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 32)))
+        (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
+        (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8))))
+      (func (export "_start")
+        (drop (call $open (i32.const 3) (i32.const 0) (i32.const 128) (i32.const 6) (i32.const 9) (i64.const 66) (i64.const 66) (i32.const 0) (i32.const 40)))
+        (call $put (i32.load (i32.const 40)) (i32.const 1024) (i32.const ${file.byteLength}))
+        (call $runs) (call $runs)
+        (i32.store (i32.const 0) (i32.const 144)) (i32.store (i32.const 4) (i32.const 1))
+        ${change}
+        (call $runs)))`
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const change = `(drop (call $pwrite (i32.load (i32.const 40)) (i32.const 0) (i32.const 1) (i64.const ${at}) (i32.const 8)))`
+    expect((await run(cas, await descriptorOf(cas, wasm(runsTwiceThen(change))))).stdout).toBe('00 33 00 33 00 34 ')
+    expect((await run(cas, await descriptorOf(cas, wasm(runsTwiceThen(''))))).stdout).toBe('00 33 00 33 00 33 ')
+  })
+})
+
 describe('a program that cannot be loaded', () => {
   // Writes its data (`file`) to /tmp/x, runs it, prints the errno and that it went on
   const runs = (file: Uint8Array, chunk = 1): string => `(module

@@ -9,7 +9,7 @@ flags=("--remap-path-prefix=${CARGO_HOME:-${HOME}/.cargo}=/chronolog/cargo")
 if [[ -n "${CARGO_MANIFEST_DIR:-}" && -n "${CARGO_PKG_NAME:-}" ]]; then
   flags+=("--remap-path-prefix=${CARGO_MANIFEST_DIR}=/chronolog/rust/${CARGO_PKG_NAME}-${CARGO_PKG_VERSION:-0}")
 fi
-if [[ "${CARGO_PKG_NAME:-}" == chronolog-wasi-* ]]; then
+if [[ "${CARGO_PKG_NAME:-}" == chronolog-wasi-* || "${CARGO_PKG_NAME:-}" == chronolog-wasm-compiler || "${CARGO_MANIFEST_DIR:-}" == */proofs/wasi/sp1/sha2-sp1 ]]; then
   # Unlike many rustc flags, metadata values accumulate rather than override.
   args=()
   while (( $# )); do

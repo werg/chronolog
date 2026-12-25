@@ -12,7 +12,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::format;
 
-pub const WASM_RULES_VERSION: &str = "chronolog-wasm-rules/v1";
+pub const WASM_RULES_VERSION: &str = "chronolog-wasm-rules/v2";
+/// What a stretch may charge at most for code behind the first `br_if` or `if` in it (docs/WASM_RULES.md, section 2).
+pub const WASM_STRETCH_OVERRUN: i64 = 16;
 pub const WASM_MAX_CALL_DEPTH: i64 = 1024;
 pub const WASM_LOCALS_PER_DEPTH_UNIT: u64 = 16;
 const WASM_BULK_BYTES_SHIFT: u8 = 6;
@@ -24,7 +26,7 @@ const CANONICAL_F64X2_NAN: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x7f,
 ];
 
-/// Packed `chronolog-wasm-rules/v1` metadata for fixed-width 128-bit SIMD sub-opcodes `0x00..=0xff`:
+/// Packed `chronolog-wasm-rules/v2` metadata for fixed-width 128-bit SIMD sub-opcodes `0x00..=0xff`:
 /// bit 0 = valid, bits 1..=3 = imm (0=none, 1=memarg, 2=memarg_lane, 3=v128, 4=shuffle, 5=lane),
 /// bits 4..=5 = fuel - 1, bits 6..=7 = nan (0=none, 1=f32x4, 2=f64x2).
 const SIMD_TABLE: [u8; 256] = [
@@ -541,16 +543,44 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
     body_out.extend_from_slice(m.result_block_type);
 
     let mut uses_v128_scratch = false;
+    // A stretch is one piece, or several with a `br_if` or an `if` between them: `segment` and `cost` are of the piece being read,
+    // `stretch` and `charged` of those before it, `overrun` of those but the first.
     let mut segment: Vec<u8> = Vec::new();
     let mut cost: i64 = 0;
+    let mut stretch: Vec<u8> = Vec::new();
+    let mut charged: i64 = 0;
+    let mut overrun: i64 = -1;
     let mut depth: i64 = 1;
     let mut finished = false;
-    macro_rules! close_segment {
+    macro_rules! emit_stretch {
         () => {{
-            charge_sequence(&mut body_out, m.fuel_global, cost);
-            body_out.extend_from_slice(&segment);
+            charge_sequence(&mut body_out, m.fuel_global, charged);
+            body_out.extend_from_slice(&stretch);
+            stretch.clear();
+        }};
+    }
+    macro_rules! close_piece {
+        () => {{
+            if overrun >= 0 && overrun + cost <= WASM_STRETCH_OVERRUN {
+                charged += cost;
+                overrun += cost;
+            } else {
+                if overrun >= 0 {
+                    emit_stretch!();
+                }
+                charged = cost;
+                overrun = 0;
+            }
+            stretch.extend_from_slice(&segment);
             segment.clear();
             cost = 0;
+        }};
+    }
+    macro_rules! close_segment {
+        () => {{
+            close_piece!();
+            emit_stretch!();
+            overrun = -1;
         }};
     }
     while !r.done() {
@@ -591,7 +621,12 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
             }
         }
         match op {
-            0x02 | 0x04 => depth += 1,
+            0x0d => close_piece!(),
+            0x02 => depth += 1,
+            0x04 => {
+                depth += 1;
+                close_piece!();
+            }
             0x03 => {
                 depth += 1;
                 close_segment!();

@@ -217,6 +217,20 @@ describe('processes in workers', () => {
     expect(there.result).toEqual(here.result)
   })
 
+  it('one that yields before it computes goes at once, and all compute at the same time', async () => {
+    // Less than a turn each: without the yield they would compute here, one after the other
+    const options = { children: 3, rounds: 1, work: 500_000 }, yielding = assemble(programText(options)
+      .replace('(memory (export', '(import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))\n  (memory (export')
+      .replace('(loop $l\n      (call $compute', '(call $ok (call $yield))\n    (loop $l\n      (call $compute'))
+    const ready = workers(4)
+    await run(program({ rounds: 3 }), ready)
+    expect(await run(program(options), ready)).toMatchObject({ away: 0, result: { output: { exitCode: 0 } } })
+    const here = await run(yielding), there = await run(yielding, ready)
+    expect(here.result.output).toMatchObject({ exitCode: 0 })
+    expect(there.result).toEqual(here.result)
+    expect(there.away).toBeGreaterThanOrEqual(3)
+  })
+
   it('on threads of their own they give the same, and the run ends sooner', { timeout: 60_000 }, async () => {
     const bytes = program({ children: 7, rounds: 3, work: 20_000_000 }), w = threads()
     open.push(w)

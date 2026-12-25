@@ -1,4 +1,4 @@
-//! Deterministic `#![no_std]` IEEE-754 `f32`/`f64` helpers matching `chronolog-wasm-rules/v1`.
+//! Deterministic `#![no_std]` IEEE-754 `f32`/`f64` helpers matching `chronolog-wasm-rules/v2`.
 //!
 //! Every NaN-producing arithmetic/rounding/promotion/demotion op replaces any NaN result with
 //! the canonical quiet NaN (`0x7fc0_0000` for `f32`, `0x7ff8_0000_0000_0000` for `f64`).

@@ -9,6 +9,7 @@ import {
   type BodySummary, type BodyWalk, type FunctionType, type NumericType, type PageKnowledge, type StopSite, type WalkRegion,
 } from './wasm-body-walk.js'
 import { assertWasmCompilable, WASM_COMPILE_BUDGET } from './wasm-compile-budget.js'
+import { countedLoop, type CountedLoop, type Term } from './wasm-counted-loops.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { DYNAMIC_LINK_FUNCTIONS } from './wasm-dynamic-linking.js'
 import {
@@ -61,8 +62,15 @@ export const pauseReturn = (results: readonly NumericType[]): string => own(`ret
 /** In a process of several modules, a library's first number among the functions of all: frames say whose they are by that. */
 export const PAUSE_BASE = own('base')
 export const PAUSE_DEEPEST = own('deepest')
-/** The function that a module of such a process exports as `name`, as the other modules call it: with the depth as its last parameter. */
+/** The function that a module of such a process exports as `name`, as the other modules call it: with the depth and the fuel (`Names.deep`). */
 export const pauseDeep = (name: string): string => own(`deep_${name}`)
+/**
+ * The functions a program with libraries exports, as the other modules call them, in a table: an interpreter exports thousands, of which libraries use a
+ * few, and an engine makes an object for each export at every start (`PausingCode.exported`).
+ */
+export const PAUSE_EXPORTED = own('exported')
+/** Of those, what a host calls itself: exports as in any program. */
+const CALLED_BY_HOST: ReadonlySet<string> = new Set(['_start', '_initialize', 'raise', 'aligned_alloc'])
 /** What a library takes from the program that loads it, beside `PAUSE_BASE` and what is asked of the host. */
 export const PAUSE_SHARED: readonly string[] = [WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, PAUSE_SLICE, PAUSE_FRAMES_END, PAUSE_LIMIT, PAUSE_DEEPEST, PAUSE_FRAMES, PAUSE_ABSENT, PAUSE_RESUMED, PAUSE_TAG]
 /** Frames begin here in their memory, and it has at least this many pages. */
@@ -124,8 +132,10 @@ export interface PausingProgram extends PausingCode, PausingFrames {
 export interface PausingCode {
   /** The program's module, a few functions at a time. `openPausing` without `pages` gives one without page checks this way: its frames are the same. */
   readonly emit: () => Generator<void, Uint8Array<ArrayBuffer>, void>
-  /** By exported name: the types of its functions. */
+  /** By exported name: the types of the functions a host can call. */
   readonly entries: ReadonlyMap<string, FunctionType>
+  /** Of a program with libraries, what it exports to them: a function's place in the table `PAUSE_EXPORTED`, or a constant. */
+  readonly exported: ReadonlyMap<string, { readonly slot: number } | { readonly constant: number }>
   /** The globals to keep at a stop, by their index; the counters are the last. */
   readonly globals: readonly { readonly index: number; readonly type: NumericType }[]
   readonly functions: number
@@ -482,7 +492,7 @@ interface Names {
   readonly fn: (index: number) => number
   /** Index of a global of the source. */
   readonly global: (index: number) => number
-  /** A function type of the source with the depth as its last parameter. */
+  /** A function type of the source as its functions are called: last the depth and the fuel, and the fuel comes back as the last result. */
   readonly deep: (type: FunctionType) => number
   readonly stop: number
   readonly tag: number
@@ -580,13 +590,13 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   const { ops, subs, start, immediate, dead, charge, canonical, cleanLocalGet, kept, regions, elseOf } = walk, imported = source.imports.length
   const w = new ByteWriter(body.length * 2 + 64)
 
-  // Locals: the source's keep their order, with the depth after the parameters
+  // Locals: the source's keep their order, with the depth and the fuel after the parameters
   const depth = resumed ? 0 : walk.params
-  const local = (index: number): number => resumed ? index + 1 : index < walk.params ? index : index + 1
+  const local = (index: number): number => resumed ? index + 1 : index < walk.params ? index : index + 2
   const added: NumericType[] = []
-  const addLocal = (t: NumericType): number => { added.push(t); return walk.locals.length + added.length }
+  const addLocal = (t: NumericType): number => { added.push(t); return walk.locals.length + added.length + (resumed ? 0 : 1) }
   const lazy = (t: NumericType): (() => number) => { let index = -1; return () => index < 0 ? index = addLocal(t) : index }
-  const fuel = addLocal(I64)
+  const fuel = resumed ? addLocal(I64) : walk.params + 1
   const site = lazy(I32), entering = lazy(I32), condition = lazy(I32), frame = lazy(I32)
   const scratchI32 = lazy(I32), scratchGrow = lazy(I32), scratchAddress = lazy(I32), scratchF32 = lazy(F32), scratchF64 = lazy(F64), scratchV128 = lazy(V128)
   const emitCanonicalize = (kind: number): void => {
@@ -608,8 +618,11 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   const pausable = walk.sites.length > 0
 
   // ---- fuel
-  /** Whether the local is ahead of the global here. A stretch of code is entered only at its top, so this is known. */
-  let ahead = false
+  /**
+   * Whether the local is ahead of the global here. A stretch of code is entered only at its top, so this is known. The program's own functions
+   * hand the fuel to each other in a register: through the global, each call and each return would wait for the write before.
+   */
+  let ahead = !resumed
   const settle = (): void => { if (ahead) { w.get(fuel).setGlobal(names.fuel); ahead = false } }
   /**
    * Where a loop asks whether to stop: at this much fuel. The slice's mark, read where it may have changed, so that a loop reads
@@ -648,6 +661,62 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   /** On the way to the frame: a NaN in it is canonical. */
   const clean = ({ unclean }: StopSite): void => { for (const [l, kind] of unclean) { w.get(local(l)); emitCanonicalize(kind); w.set(local(l)) } }
   const askToStop = (at: StopSite, blocks = 0): void => { w.get(fuel).call(names.stop).tee(fuel).i64(0).op(0x53, 0x04, 0x40); clean(at); w.i32(at.number).op(0x0c).u32(open - SAVE + 1 + blocks).end() }
+
+  // ---- loops paid for at once
+  /**
+   * The loop at `at`, when the number of its rounds is known on entry and nothing in it leaves the program: a page may be missing, and
+   * in the exact form each trap finds the fuel as it is.
+   */
+  const paidAtOnce = (at: number): CountedLoop | null => {
+    const { params } = regions.get(at)!
+    if (resumed || exactTrap || params.length > 0 || body[start[at]! + 1] !== 0x40 || charge[at] === 0) return null
+    const found = countedLoop(walk, body, at)
+    if (found === null || charge[found.end - 1] !== 0) return null
+    if (walk.pages !== null) for (let i = at + 1; i < found.end; i++) {
+      if ((ops[i]! >= 0x28 && ops[i]! <= 0x3e || ops[i] === 0xfd && isSimdMemoryOp(subs[i]!)) && walk.pages.how[i] !== PAGE_KNOWN) return null
+    }
+    const { to, step, down, until, inclusive, signed } = found
+    if (until === 'past' && to.local < 0) {
+      const limit = (signed ? to.add : to.add >>> 0) + (inclusive ? down ? -1 : 1 : 0)
+      if (down ? limit < (signed ? -(2 ** 31) : 0) + step - 1 : limit > (signed ? 2 ** 31 : 2 ** 32) - step) return null
+    }
+    return found
+  }
+  const rounds = lazy(I64), limit = lazy(I64), after = lazy(I64)
+  /**
+   * `if` the loop comes to its end by its count and the fuel for all of that leaves it above the mark: pays, and begins the loop as the
+   * source has it. A round that does not come round again is one too.
+   */
+  const payAtOnce = ({ from, to, step, down, until, inclusive, signed }: CountedLoop, cost: number): void => {
+    const wide = (n: number): number[] => [0x42, ...encodeS64(BigInt(n))]
+    const value = ({ local: l, add }: Term): void => { if (l < 0) w.i32(add); else { w.get(local(l)); if (add !== 0) w.i32(add).op(0x6a) } }
+    const extend = signed ? 0xac : 0xad
+    if (until === 'equal') {
+      if (down) { value(from); value(to) } else { value(to); value(from) }
+      w.op(0x6b, 0xad).set(rounds())
+      // Not a multiple: it would go round zero first
+      w.get(rounds()).i64(step - 1).op(0x83, 0x50)
+    } else {
+      value(to)
+      w.op(extend)
+      if (inclusive) w.i64(down ? -1 : 1).op(0x7c)
+      w.set(limit())
+      if (down) { value(from); w.op(extend).get(limit()) } else { w.get(limit()); value(from); w.op(extend) }
+      w.op(0x7d).i64(step - 1).op(0x7c).tee(rounds()).i64(0).op(0x59)
+      // The last round's value is one too that 32 bits hold
+      if (to.local >= 0) {
+        w.get(limit())
+        if (down) w.op(...wide((signed ? -(2 ** 31) : 0) + step - 1), 0x59)
+        else w.op(...wide((signed ? 2 ** 31 : 2 ** 32) - step), 0x57)
+        w.op(0x71)
+      }
+    }
+    w.get(fuel).get(rounds())
+    if (step > 1) w.i64(Math.log2(step)).op(0x88)
+    w.i64(1).op(0x7c).i64(cost).op(0x7e, 0x7d).tee(after())
+    if (mark >= 0) w.get(mark); else w.i64(-1)
+    w.op(0x55, 0x71, 0x04, 0x40).get(after()).set(fuel).op(0x03, 0x40)
+  }
 
   // ---- pages
   /** Checks the page of access `i`, whose operands are on the stack, and leaves them there. */
@@ -827,7 +896,7 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   }
 
   /** Ends a program that nests too deep, which the host tells by the depth it leaves. */
-  const tooDeep = (): void => { w.get(depth); if (plan.weight > WASM_MAX_CALL_DEPTH) w.i32(WASM_MAX_CALL_DEPTH); else w.global(names.deepest); w.op(0x4b, 0x04, 0x40).global(names.deepest).i32(1).op(0x6a).setGlobal(names.depth).op(0x00, 0x0b) }
+  const tooDeep = (): void => { if (!resumed) w.get(fuel).setGlobal(names.fuel); w.get(depth); if (plan.weight > WASM_MAX_CALL_DEPTH) w.i32(WASM_MAX_CALL_DEPTH); else w.global(names.deepest); w.op(0x4b, 0x04, 0x40).global(names.deepest).i32(1).op(0x6a).setGlobal(names.depth).op(0x00, 0x0b) }
   w.get(depth).i32(plan.weight).op(0x6a).set(depth)
   // One comparison covers both where the function looks at the limit. Frames are never deeper (`unpackFrames`)
   if (!resumed && (!slices.entry || plan.weight > WASM_MAX_CALL_DEPTH)) tooDeep()
@@ -839,8 +908,7 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   enterRegion(regions.get(-1)!)
   if (!resumed) {
     const begin = (): void => {
-      w.global(names.fuel).i64(walk.entryCharge).op(0x7d).set(fuel)
-      ahead = true
+      spend(walk.entryCharge)
       if (slices.entry) stopHere(siteAt.get(-1)!)
       readMark()
     }
@@ -858,9 +926,29 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
     begin()
   } else if (slices.entry) arriveAt(siteAt.get(-1)!)
 
+  /** The loop that is paid for at once: its code as the source has it comes first, then the ordinary one. */
+  let paid = null as { readonly at: number; readonly end: number; done: boolean } | null
   for (let i = 0; i < walk.count - 1; i++) {
     if (dead[i] !== 0) continue
     const op = ops[i]!, from = start[i]!, to = start[i + 1]!
+    if (op === 0x03 && paid === null) {
+      const found = paidAtOnce(i)
+      if (found !== null) {
+        paid = { at: i, end: found.end, done: false }
+        payAtOnce(found, charge[i]!)
+        open += 2
+        labels.push(open)
+        continue
+      }
+    }
+    if (paid?.end === i && !paid.done) {
+      w.end().op(0x05)
+      open--
+      labels.pop()
+      paid.done = true
+      i = paid.at - 1
+      continue
+    }
     if (op === 0x02 || op === 0x03 || op === 0x04) {
       const region = regions.get(i)!, outer = entered.at(-1)!, place = outer.region.places[outer.next]
       if (resumed && place?.at === i && place.site === null) {
@@ -898,7 +986,7 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
           else w.get(fuel).get(mark).op(0x57, 0x0d).u32(open - labels.at(-1)! + 1)
           if (resumed) arriveAt(s)
         } else if (charge[i]! > 0) outOfFuel()
-      }
+      } else if (op === 0x04) spend(charge[i]!)
       continue
     }
     if (op === 0x05 || op === 0x0b) {
@@ -909,12 +997,13 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
         open--
         labels.pop()
         if (loops.pop() === true) { if (outside.at(-1) === null) outside.pop(); else askOutside() }
+        if (paid?.end === i) { w.end(); open--; paid = null; ahead = true }
       }
       keepResults(i)
       spend(charge[i]!)
       continue
     }
-    if (op === 0x0c || op === 0x0d) { w.op(op).u32(branch(immediate[i]!)); continue }
+    if (op === 0x0c || op === 0x0d) { w.op(op).u32(branch(immediate[i]!)); if (op === 0x0d) spend(charge[i]!); continue }
     if (op === 0x0e) {
       const r = new WasmReader(body)
       r.pos = from + 1
@@ -923,19 +1012,20 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
       for (let j = 0; j <= n; j++) w.u32(branch(r.u32()))
       continue
     }
-    if (op === 0x0f) { settle(); w.op(op); continue }
+    if (op === 0x0f) { if (resumed) settle(); else w.get(fuel); w.op(op); continue }
     if (op >= 0x20 && op <= 0x22) {
       w.op(op).u32(local(immediate[i]!))
       if (cleanLocalGet[i] !== 0) emitCanonicalize(cleanLocalGet[i]!)
     } else if (op === 0x23 || op === 0x24) {
       // The host sets these, at each start of the process alike
       if (op === 0x24 && source.importedGlobals[immediate[i]!]?.module.startsWith('GOT.') === true) reject('address_written')
-      w.op(op).u32(names.global(immediate[i]!))
+      const constant = op === 0x23 ? constantOf(source, immediate[i]!) : null
+      if (constant !== null) w.bytes(constant); else w.op(op).u32(names.global(immediate[i]!))
     } else if (op === 0x10 || op === 0x11) {
       const index = op === 0x10 ? plan.called(immediate[i]!) : immediate[i]!
-      settle()
       const s = siteAt.get(i)
       if (op === 0x10 && index === source.stop) {
+        settle()
         askToStop(s!)
         readMark()
         if (resumed) arriveAt(s!)
@@ -951,25 +1041,33 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
         w.i32(s.number).op(0x0c).u32(open - SAVE + 1).end()
       }
       if (op === 0x10 && (index < imported && !source.imports[index]!.guest || index === source.signal)) {
+        settle()
         outOfFuel()
         w.get(depth).setGlobal(names.depth).call(index === source.signal ? names.signal : names.fn(index))
-      } else if (op === 0x10) {
-        w.get(depth)
+        reload()
+        keepResults(i)
+        continue
+      }
+      if (op === 0x10) {
+        w.get(depth).get(fuel)
         calling(source.types[source.functions[index]!]!, () => { w.call(names.fn(index)) })
       } else {
         const type = source.types[index]!
-        w.set(scratchI32()).get(depth)
+        // It may trap before anything of the callee runs
+        if (exactTrap) settle()
+        w.set(scratchI32()).get(depth).get(fuel)
         calling(type, () => { w.get(scratchI32()).op(0x11).u32(names.deep(type)).u32(0) })
       }
+      w.set(fuel)
+      ahead = true
+      readMark()
       if (resumed && s !== undefined) {
         const base = s.operands.length
         for (let j = s.results.length - 1; j >= 0; j--) w.set(slot(base + j, s.results[j]!))
-        reload()
         arriveAt(s)
         s.results.forEach((t, j) => { w.get(slot(base + j, t)) })
         continue
       }
-      reload()
     } else if (op === 0x40) {
       settle()
       outOfFuel()
@@ -995,10 +1093,11 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   leaveRegion()
   if (pausable) { w.op(0x0c).u32(1).end().set(site()); saveFrame() }
   w.end()
-  w.get(fuel).setGlobal(names.fuel).end()
+  if (resumed) w.get(fuel).setGlobal(names.fuel); else w.get(fuel)
+  w.end()
 
   const locals = [...walk.locals.slice(resumed ? 0 : walk.params), ...added]
-  if (locals.length > WASM_ENGINE_LIMITS.locals - (resumed ? 1 : type.params.length + 1)) reject('wasm_limit_locals')
+  if (locals.length > WASM_ENGINE_LIMITS.locals - (resumed ? 1 : type.params.length + 2)) reject('wasm_limit_locals')
   const runs: [number, NumericType][] = []
   for (const t of locals) { const last = runs.at(-1); if (last?.[1] === t) last[0]++; else runs.push([1, t]) }
   const code = new ByteWriter(w.length + 64).u32(runs.length)
@@ -1138,6 +1237,14 @@ function finish<T>(steps: Generator<void, T, void>): T {
   for (;;) { const step = steps.next(); if (step.done === true) return step.value }
 }
 
+/** The instruction that gives an integer global nothing changes, or null: the code has it in the global's place. */
+function constantOf(source: Source, index: number): Uint8Array | null {
+  const { type, mutable, init } = source.globals[index]!
+  // One instruction, and not an extended constant expression: one number lies between its opcode and the `end`
+  const alone = init.length > 2 && init.subarray(1, -1).findIndex(b => b < 0x80) === init.length - 3
+  return !mutable && alone && (type === I32 && init[0] === 0x41 || type === I64 && init[0] === 0x42) ? init.subarray(0, -1) : null
+}
+
 function evalI32ConstExpr(expr: Uint8Array, source: Source): number {
   const r = new WasmReader(expr)
   const op = r.byte()
@@ -1217,10 +1324,23 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
   const maxPages = source.memory.max, hasMap = pages !== undefined || linking === 'main'
   /** The type of an imported function in the module. */
   const importType = (types: Types, i: Import): number => i.guest ? deepOf(types)(source.types[i.type]!) : i.type
-  const deepOf = (types: Types) => (type: FunctionType): number => types.of([...type.params, I32], type.results)
+  const deepOf = (types: Types) => (type: FunctionType): number => types.of([...type.params, I32, I64], [...type.results, I64])
 
   const entries = new Map<string, FunctionType>()
-  for (const e of source.exports) if (e.kind === 0 && !(linking === 'main' && source.interrupt >= 0 && e.name === RAISE)) entries.set(e.name, source.types[source.functions[e.index]!]!)
+  const exported = new Map<string, { readonly slot: number } | { readonly constant: number }>(), inExported: number[] = []
+  if (linking === 'main') {
+    const slots = new Map<number, number>()
+    for (const { name, kind, index } of source.exports) {
+      if (kind === 0) {
+        let slot = slots.get(index)
+        if (slot === undefined) slots.set(index, slot = inExported.push(index) - 1)
+        exported.set(name, { slot })
+      } else if (kind === 3 && source.globals[index]!.type === I32 && constantOf(source, index) !== null) exported.set(name, { constant: evalI32ConstExpr(source.globals[index]!.init, source) })
+    }
+  }
+  /** Whether it is an export of the module itself. */
+  const stays = ({ name, kind }: { readonly name: string; readonly kind: number }): boolean => linking !== 'main' || (kind === 0 ? CALLED_BY_HOST.has(name) : !exported.has(name))
+  for (const e of source.exports) if (e.kind === 0 && stays(e) && !(linking === 'main' && source.interrupt >= 0 && e.name === RAISE)) entries.set(e.name, source.types[source.functions[e.index]!]!)
 
   /** Calls `callee` at the depth the host has counted, and leaves that as it was. A program out of fuel does not get to return. */
   const outer = (w: ByteWriter, params: number, call: (w: ByteWriter) => void): ByteWriter => {
@@ -1260,19 +1380,19 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
     add(types.of([I64], [I64]), new ByteWriter().u32(0).get(0).setGlobal(fuel).get(0).i64(0).op(0x53, 0x04, 0x40, 0x00, 0x0b).call(imported).op(0x04, I64).i64(-1).op(0x05).global(fuel).end().end())
     if (pages !== undefined) add(types.of([I32, I32], []), rangeCheck(names))
     const wrappers = new Map<number, number>()
-    const exported = (index: number): number => {
+    const wrapped = (index: number): number => {
       let wrapper = wrappers.get(index)
       if (wrapper !== undefined) return wrapper
       const typeIndex = source.functions[index]!, { params } = source.types[typeIndex]!
       wrapper = index < imported && !isGuest(index) ? index : add(typeIndex, outer(new ByteWriter(), params.length, w => {
         for (let i = 0; i <= params.length; i++) w.get(i)
-        w.call(fn(index))
+        w.global(fuel).call(fn(index)).setGlobal(fuel)
       }))
       wrappers.set(index, wrapper)
       return wrapper
     }
     const inTable = new Map<number, number>()
-    /** An imported function in the table takes the depth like any other, and tells the host. */
+    /** An imported function in the table takes the depth and the fuel like any other, and tells the host. */
     const tabled = (index: number): number => {
       if (index >= imported || isGuest(index)) return fn(index)
       const waits = source.waits.get(index)
@@ -1280,16 +1400,17 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
       let wrapper = inTable.get(index)
       if (wrapper !== undefined) return wrapper
       const type = source.types[source.functions[index]!]!, w = new ByteWriter().u32(0)
-      w.global(fuel).i64(0).op(0x53, 0x04, 0x40, 0x00, 0x0b).get(type.params.length).setGlobal(depth)
+      w.get(type.params.length + 1).setGlobal(fuel).get(type.params.length + 1).i64(0).op(0x53, 0x04, 0x40, 0x00, 0x0b).get(type.params.length).setGlobal(depth)
       type.params.forEach((_, i) => { w.get(i) })
-      wrapper = add(deep(type), w.call(index).end())
+      wrapper = add(deep(type), w.call(index).global(fuel).end())
       inTable.set(index, wrapper)
       return wrapper
     }
-    const exportList = source.exports.map(e => (w: ByteWriter) => { w.name(e.name).op(e.kind).u32(e.kind === 0 ? exported(e.index) : e.kind === 3 ? globalAt(e.index) : e.index) })
+    const exportList = source.exports.filter(stays).map(e => (w: ByteWriter) => { w.name(e.name).op(e.kind).u32(e.kind === 0 ? wrapped(e.index) : e.kind === 3 ? globalAt(e.index) : e.index) })
     // Wrappers are functions: they have to be known before the sections are written
-    if (linking !== undefined) for (const { name, kind, index } of source.exports) if (kind === 0) exportList.push(w => { w.name(pauseDeep(name)).op(0).u32(tabled(index)) })
+    if (side) for (const { name, kind, index } of source.exports) if (kind === 0) exportList.push(w => { w.name(pauseDeep(name)).op(0).u32(tabled(index)) })
     const exportBytes = exportList.map(item => { const w = new ByteWriter(); item(w); return w })
+    const exportedFunctions = inExported.map(tabled)
     const elementLists = source.elements.map(e => ({ offset: e.offset, functions: e.functions.map(f => f === null ? null : tabled(f)) }))
     const bits = source.globals.flatMap(({ type, mutable }, i) => {
       if (!mutable || (type !== F32 && type !== F64 && type !== V128)) return []
@@ -1305,7 +1426,7 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
         { name: set, index: add(types.of([integer], []), new ByteWriter().u32(0).get(0).op(type === F32 ? 0xbe : 0xbf).setGlobal(globalAt(i)).end()) }]
     })
     const list = [...callees].sort((a, b) => a - b)
-    const guestTables = source.table === null ? 0 : 1, resumeTable = guestTables + (side ? 0 : 1), calleeTable = guestTables + (side ? 1 : 0)
+    const guestTables = source.table === null ? 0 : 1, resumeTable = guestTables + (side ? 0 : 1), calleeTable = guestTables + (side ? 1 : 0), exportedTable = guestTables + 2
     // One way in for each type an entry returns: through the frame's function
     const ways = new Map<string, number>()
     if (!side) for (const { results } of entries.values()) {
@@ -1359,6 +1480,7 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
       ...(side || source.table === null ? [] : [(w: ByteWriter) => { const { min, max } = source.table!; w.op(0x70, max === null ? 0 : 1).u32(min); if (max !== null) w.u32(max) }]),
       (w: ByteWriter) => { w.op(0x70, 1).u32(imported + source.bodies.length).u32(imported + source.bodies.length) },
       ...(side ? [] : [(w: ByteWriter) => { w.op(0x70, linking === undefined ? 1 : 0).u32(source.bodies.length); if (linking === undefined) w.u32(source.bodies.length) }]),
+      ...(linking !== 'main' ? [] : [(w: ByteWriter) => { w.op(0x70, 1).u32(exportedFunctions.length).u32(exportedFunctions.length) }]),
     ]))
     if (!side) section(out, 5, vector([
       ...(shareMem ? [] : [(w: ByteWriter) => { w.op(1).u32(source.memory.min).u32(source.memory.max) }]),
@@ -1376,11 +1498,11 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
     section(out, 7, vector([
       ...exportBytes.map(b => (w: ByteWriter) => { w.bytes(b.view()) }),
       share(WASM_FUEL_GLOBAL_EXPORT, 3, fuel), share(WASM_DEPTH_GLOBAL_EXPORT, 3, depth), share(WASM_GROW_REFUSED_GLOBAL_EXPORT, 3, grow),
-      ...globals.map((_, i) => share(pauseGlobal(i), 3, sharedGlobal(i))), ...bits.map(b => share(b.name, 0, b.index)), share(PAUSE_SLICE, 3, slice), share(PAUSE_FRAMES_END, 3, framesEnd), share(PAUSE_LIMIT, 3, limit),
+      ...globals.flatMap((_, i) => i < ownGlobals && constantOf(source, i) !== null ? [] : [share(pauseGlobal(i), 3, sharedGlobal(i))]), ...bits.map(b => share(b.name, 0, b.index)), share(PAUSE_SLICE, 3, slice), share(PAUSE_FRAMES_END, 3, framesEnd), share(PAUSE_LIMIT, 3, limit),
       ...(linking === undefined ? [] : [share(PAUSE_DEEPEST, 3, deepest)]), ...(side ? [share(PAUSE_BASE, 3, base)] : []),
       share(PAUSE_MEMORY, 2, 0), share(PAUSE_FRAMES, 2, frames),
       ...(hasMap ? [share(PAUSE_ABSENT, 2, absent)] : []), ...(pages === undefined ? [] : [share(PAUSE_MISS, 0, names.miss), share(PAUSE_STALE, 0, names.stale), share(PAUSE_RANGE, 0, names.range)]),
-      ...(source.table === null ? [] : [share(PAUSE_TABLE, 1, 0)]), share(PAUSE_CALLEES, 1, calleeTable), share(PAUSE_RESUMED, 1, resumeTable),
+      ...(source.table === null ? [] : [share(PAUSE_TABLE, 1, 0)]), share(PAUSE_CALLEES, 1, calleeTable), share(PAUSE_RESUMED, 1, resumeTable), ...(linking !== 'main' ? [] : [share(PAUSE_EXPORTED, 1, exportedTable)]),
       ...[...ways].map(([name, index]) => share(name, 0, index)),
       share(PAUSE_STOP, 0, names.stop), share(PAUSE_TAG, 4, 0), ...signalled.map(name => share(name, 0, names.signal)),
     ]))
@@ -1396,6 +1518,7 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
         w.u32(2).u32(calleeTable).i32(first).end().op(0).u32(n)
         for (let i = 0; i < n; i++) w.u32(fn(first + i))
       }),
+      ...(exportedFunctions.length === 0 ? [] : [(w: ByteWriter) => { w.u32(2).u32(exportedTable).i32(0).end().op(0).u32(exportedFunctions.length); for (const f of exportedFunctions) w.u32(f) }]),
     ]))
     section(out, 10, vector(code.map(c => (w: ByteWriter) => { w.u32(c.length).bytes(c.view()) })))
     if (!shareMem && source.data !== null) section(out, 11, new ByteWriter(source.data.length).bytes(source.data))
@@ -1412,7 +1535,7 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
     const ours = [PAUSE_STOP, ...(pages === undefined ? [] : [PAUSE_MISS, PAUSE_STALE, PAUSE_RANGE]), ...signalled], first = called.length + ours.length, stop = hosts.length
     const functionIndex = new Map(called.map((c, i) => [c, i < stop ? i : i + ours.length]))
     const used = new Set<number>()
-    for (const { walk } of plans) for (let i = 0; i < walk.count; i++) if (walk.ops[i] === 0x23 || walk.ops[i] === 0x24) used.add(walk.immediate[i]!)
+    for (const { walk } of plans) for (let i = 0; i < walk.count; i++) if ((walk.ops[i] === 0x23 || walk.ops[i] === 0x24) && constantOf(source, walk.immediate[i]!) === null) used.add(walk.immediate[i]!)
     const kept = [...used].sort((a, b) => a - b), globalIndex = new Map(kept.map((g, i) => [g, i])), n = kept.length
     const types = new Types(source.types), deep = deepOf(types), nothing = types.of([], [])
     const resumeTable = source.table === null ? 0 : 1
@@ -1456,7 +1579,7 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
   }
   const numberOf = (name: string): number => { const index = source.exports.find(e => e.kind === 0 && e.name === name)?.index; return index === undefined ? -1 : index - imported }
   return {
-    emit, entries, functions: source.bodies.length, resumeModule, framesOf, numberOf, interrupt: source.interrupt,
+    emit, entries, exported, functions: source.bodies.length, resumeModule, framesOf, numberOf, interrupt: source.interrupt,
     memoryLimits: source.memory, tableLimits: source.table, applyData: memory => applySourceData(source, memory),
     globals: globals.flatMap(({ type, mutable }, index) => mutable && index >= importedGlobals && (!side || index < ownGlobals) ? [{ index, type }] : []),
     get maxDepth() { return maxDepth }, get framePages() { return framePages },

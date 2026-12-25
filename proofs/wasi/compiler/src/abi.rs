@@ -65,7 +65,7 @@ pub enum HostHelperId {
     DataDrop = 5,
     /// Raise a deterministic trap (`TrapKind`), reading `FUEL` and `DEPTH` immediately.
     Trap = 6,
-    /// Canonical IEEE-754 `f32`/`f64` helper (softfloat + `chronolog-wasm-rules/v1` NaNs).
+    /// Canonical IEEE-754 `f32`/`f64` helper (softfloat + `chronolog-wasm-rules/v2` NaNs).
     SoftFloat = 7,
     /// Fixed-width 128-bit SIMD (`0xfd`) helper.
     Simd = 8,
@@ -73,7 +73,7 @@ pub enum HostHelperId {
     CallIndirectLookup = 9,
 }
 
-/// Deterministic trap causes matching `chronolog-wasm-rules/v1`.
+/// Deterministic trap causes matching `chronolog-wasm-rules/v2`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrapKind {

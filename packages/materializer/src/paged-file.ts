@@ -1,5 +1,5 @@
 import {
-  casRef, computeBlobDagHash, computeCasHash, MerklePageFile, putBlobDag,
+  casRef, computeBlobDagHash, computeCasHash, MerklePageFile, parseCasRef, putBlobDag,
   type BlobDagReader, type CasNode, type CasPartition, type ContentAddressedStore,
 } from '@chronolog/records'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
@@ -82,6 +82,8 @@ export class PagedFile {
   /** At most what the file takes in a store, its holes apart, to the page. */
   #stored: number
   #staged: StagedFile | undefined
+  /** The blob root of the content as it is, once it was computed: a snapshot and the file share it until one of them changes. */
+  #root: { hash?: string } = {}
 
   private constructor(store: PagedFileStore, base: Base | null, live: number, size: number, stored: number) {
     this.#store = store
@@ -189,6 +191,7 @@ export class PagedFile {
     const copy = new PagedFile(this.#store, this.#base, this.#live, this.#size, this.#stored)
     copy.#pages = new Map(this.#pages)
     copy.#staged = this.#staged
+    copy.#root = this.#root
     this.#own.clear()
     return copy
   }
@@ -286,6 +289,7 @@ export class PagedFile {
     }
     this.#size = Math.max(this.#size, offset + bytes.byteLength)
     this.#staged = undefined
+    this.#root = {}
   }
 
   truncate(size: number): void {
@@ -304,19 +308,34 @@ export class PagedFile {
     }
     this.#size = size
     this.#staged = undefined
+    this.#root = {}
   }
+
+  /** Whether it is what it was, all of it. */
+  #unchanged(base: Base | null): base is Base {
+    return base !== null && this.#pages.size === 0 && this.#live === base.size && this.#size === base.size
+  }
+
+  /** The blob root of its bytes where that takes no reading: a stored blob nothing changed, or one `blobRoot` was asked for. */
+  get knownRoot(): string | undefined {
+    const base = this.#base
+    return this.#root.hash ?? (this.#unchanged(base) && !base.pages && base.ref !== null ? parseCasRef(base.ref) : undefined)
+  }
+
+  /** The blob root of its bytes, which are `bytes`. */
+  blobRoot(bytes: Uint8Array): string { return this.knownRoot ?? (this.#root.hash = computeBlobDagHash(bytes)) }
 
   /** The content as an answer or a checkpoint names it. */
   staged(): StagedFile { return this.#staged ??= this.#stage() }
 
   #stage(): StagedFile {
     const base = this.#base
-    if (base !== null && base.ref !== null && this.#pages.size === 0 && this.#live === base.size && this.#size === base.size) {
+    if (this.#unchanged(base) && base.ref !== null) {
       return { ref: base.ref, pages: base.pages, content: [] }
     }
     if (this.#size <= BLOB_FILE_MAX_BYTES) {
       const bytes = this.bytes()
-      return { ref: casRef(computeBlobDagHash(bytes)), pages: false, content: bytes }
+      return { ref: casRef(this.blobRoot(bytes)), pages: false, content: bytes }
     }
     const { cas, partition, onMissingCas } = this.#store
     // A changed file has a base only where that is a page tree (`#prepare`)

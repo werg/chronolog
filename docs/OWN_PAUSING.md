@@ -83,11 +83,12 @@ form of the pass, which takes 23 to 46 s for LLVM on that machine.
 
 ## The five changes
 
-### 1. Fuel in a local
+### 1. Fuel in a register
 
-A function reads the fuel global once, on entry and after each call, and counts in a local. It writes
-the global back before anything that can observe it: a call, a return, a stop, `memory.grow`, a bulk operation,
-`unreachable`. Not before a load or store, a division or a truncation. If one of these traps, the count is lost, and the step is run again
+A function gets the fuel as its last parameter, counts in it, and gives it back as its last result. So it stays in a register from
+function to function. It is written to its global before anything that can observe it: a call of the host, a stop, `memory.grow`, a bulk operation,
+`unreachable`. Through the global, as it was at first, each call and each return waited for the write before: `fib(30)` took 14.5 ms, against 10.7 ms now and
+9.3 ms without any checks (Node 22 on a desktop computer). Not before a load or store, a division or a truncation. If one of these traps, the count is lost, and the step is run again
 in a form that writes it there too (`exactTrap`), once for each stretch of code that is charged as one
 ([FASTER_PROGRAMS.md](FASTER_PROGRAMS.md), B).
 
@@ -120,11 +121,16 @@ goes on, the loop is entered again with its charge taken back and the mark set b
 where that may have changed: at the entry, after a call, and after a page that was missing. A NaN is made canonical on the way to the frame, for the locals of that stop only,
 and no longer in the loop. With both, OpenBLAS's `dgemm` takes 6.4 ms, against 5.8 ms as it is and 40 ms before (n2-standard-16, Node 24).
 
+**A loop whose rounds are known on entry pays for them at once** (`wasm-counted-loops.ts`). That is one straight piece of code, ending with its only
+`br_if`, which compares a local that each round adds a power of two to with a value the loop does not change. If the fuel for all
+rounds leaves the program above the mark, it is taken before the loop, which then runs as the source has it. Otherwise the ordinary loop runs. A loop has no such copy
+where a page may be missing in it, in the form that begins at a frame, or in the exact form. The fuel a program uses is the same.
+
 ### 2. Depth as a parameter
 
-Each function of the program gets one more `i32` parameter, the depth its caller has reached. It compares
+Each function of the program gets an `i32` parameter before the fuel, the depth its caller has reached. It compares
 on entry and passes the sum on. Nothing is written and nothing is taken back at a return. Functions in the
-table have the parameter too, and so do those of side modules, so an indirect call needs no wrapper.
+table have both parameters too, and so do those of side modules, so an indirect call needs no wrapper.
 Exports and imported functions in a table get one. The global is written before an imported function is called, which
 may call back into the program.
 

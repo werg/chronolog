@@ -1,6 +1,6 @@
 //! Single-pass `#![no_std]` WebAssembly compiler frontend for Proof-Carrying Jet Compilation.
 //!
-//! Compiles validated `chronolog-wasm-rules/v1` modules (including all 236 fixed-width 128-bit
+//! Compiles validated `chronolog-wasm-rules/v2` modules (including all 236 fixed-width 128-bit
 //! SIMD instructions, canonical NaNs, weighted call depth, and stretch-metered fuel) in one
 //! linear pass into an explicit-stack Register/Slot IR (`ir`), ready for mechanical RV64IM or
 //! RV32IM PIC slot emission and directly verifiable via `exec`.

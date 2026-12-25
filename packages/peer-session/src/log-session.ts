@@ -802,6 +802,22 @@ const NOTHING_FOLDED: Omit<FoldedCut, 'engine'> = { settled: [], settledCount: 0
 /** How long an answer over a link is waited for before a key is asked for again. */
 const KEYS_WAIT_MS = 5_000
 
+/** How `LogSession` fetches the nodes under some hashes. */
+interface NodeFetchOptions {
+  readonly onBytes?: (bytes: number) => void
+  readonly signal?: AbortSignal
+  /** Once it aborts, the requests in flight end and no other is sent (`IdlePrefetcher.preempt`). */
+  readonly yielded?: AbortSignal
+  readonly links?: false
+  readonly closure?: false | 'adaptive'
+  /** Idle prefetch's own: no demand read, so it does not preempt idle prefetch. */
+  readonly idle?: true
+  /** Priority of the idle prefetch job: `active`/`explicit` jobs use bounded parallelism. */
+  readonly idlePriority?: 'active' | 'explicit' | 'advice' | 'image' | 'programs' | 'content'
+  /** Best-effort batch (e.g. read-ahead): store every available node without throwing on unavailable neighbours. */
+  readonly bestEffort?: true
+}
+
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -3916,20 +3932,21 @@ export class LogSession {
     }
   }
 
-  async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly PublicName[], shown: ContentReadProgress | null, progress?: {
-    readonly onBytes?: (bytes: number) => void
-    readonly signal?: AbortSignal
-    /** Once it aborts, the requests in flight end and no other is sent (`IdlePrefetcher.preempt`). */
-    readonly yielded?: AbortSignal
-    readonly links?: false
-    readonly closure?: false | 'adaptive'
-    /** Idle prefetch's own: no demand read, so it does not preempt idle prefetch. */
-    readonly idle?: true
-    /** Priority of the idle prefetch job: `active`/`explicit` jobs use bounded parallelism. */
-    readonly idlePriority?: 'active' | 'explicit' | 'advice' | 'image' | 'programs' | 'content'
-    /** Best-effort batch (e.g. read-ahead): store every available node without throwing on unavailable neighbours. */
-    readonly bestEffort?: true
-  }): Promise<number> {
+  async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly PublicName[], shown: ContentReadProgress | null, progress?: NodeFetchOptions): Promise<number> {
+    // Nodes that came and are not stored yet: whoever asks for one of them meanwhile joins its request (`#getContentOnce`)
+    const coming: (() => void)[] = []
+    const stored = (): void => { for (const release of coming.splice(0)) release() }
+    let over = false
+    try {
+      return await this.#fetchRounds(cas, host, hashes, shown, progress, release => { if (over) release(); else coming.push(release) }, stored)
+    } finally {
+      over = true
+      stored()
+    }
+  }
+
+  async #fetchRounds(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly PublicName[], shown: ContentReadProgress | null, progress: NodeFetchOptions | undefined,
+    untilStored: (release: () => void) => void, stored: () => void): Promise<number> {
     const goOn = (): void => { progress?.signal?.throwIfAborted(); progress?.yielded?.throwIfAborted() }
     const initialRoots = new Set<string>(hashes)
     // What public content names is public too, so all that is found from here on may be asked for
@@ -4220,7 +4237,7 @@ export class LogSession {
           const index = cursor++
           let got: Awaited<ReturnType<LogServiceApi['getContent']>>
           try {
-            got = await this.#getContentOnce(publicNames(slices[index]!), closure, isIdle, progress?.signal)
+            got = await this.#getContentOnce(publicNames(slices[index]!), closure, isIdle, progress?.signal, untilStored)
           } catch (error) {
             if (!fallback || progress?.signal?.aborted === true) throw error
             hostError ??= error instanceof Error ? error : new Error("CONTENT_HOST_FAILED", { cause: error })
@@ -4319,6 +4336,7 @@ export class LogSession {
         // Plain bytes, as a builtin's expected size counts them
         progress?.onBytes?.(nodes.reduce((n, node) => n + node.bytes.byteLength, 0))
       }
+      stored()
       fetched += nodes.length
       if (progress?.links !== false) for (const n of nodes) {
         const links = trustedCasNodeLinks(n.bytes)
@@ -4578,8 +4596,9 @@ export class LogSession {
    * nodes link (`getContent`'s closure answer). The answer holds this request's own answer whole
    * and, from requests it joined, only the nodes it asked for: a reader admits a node only when it
    * asked for it or a node before it links it, and what a joined answer linked is fetched next.
+   * With `untilStored`, whoever asks between the answer and the store still joins: it gets a function to call once the nodes are stored.
    */
-  #getContentOnce(hashes: readonly PublicName[], closure = false, idle = false, signal?: AbortSignal): Promise<ContentAnswer> {
+  #getContentOnce(hashes: readonly PublicName[], closure = false, idle = false, signal?: AbortSignal, untilStored?: (release: () => void) => void): Promise<ContentAnswer> {
     const host = this.host
     if (host === null) return Promise.reject(new Error('SESSION_NO_HOST'))
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
@@ -4609,8 +4628,13 @@ export class LogSession {
       })
       own = request
       for (const h of fresh) this.#contentInFlight.set(h, request)
-      const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
-      request.then(done, done)
+      const done = (of: readonly string[]) => { for (const h of of) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
+      request.then(({ nodes }) => {
+        if (untilStored === undefined) return done(fresh)
+        const came = new Set<string>(nodes.map(n => n.hash))
+        done(fresh.filter(h => !came.has(h)))
+        untilStored(() => done(fresh))
+      }, () => done(fresh))
     }
     if (joined.size === 0) return own!
     return Promise.all([own ?? Promise.resolve(null), ...joined]).then(([mine, ...others]) => {

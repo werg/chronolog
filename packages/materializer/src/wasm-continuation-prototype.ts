@@ -19,6 +19,7 @@ import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOB
 import {
   openPausing, PAUSE_ABSENT, PAUSE_FRAMES, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_MOST_FRAME_BYTES, PAUSE_SLICE, pauseDeep,
 } from './wasm-pausing.js'
+import { exportsToLibraries } from './process-libraries.js'
 import { StoppableCalls, StoppableInstances, StoppableProgram } from './wasm-stoppable-calls.js'
 import {
   completeWasiImports, deferredDynamicLinkImports, DYNAMIC_LINK_FUNCTIONS, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isDynamicMain, isModuleRefusal,
@@ -38,7 +39,7 @@ export const WASM_CONTINUATION_CHECKPOINT = 'chronolog-wasm-continuation/v3' as 
 export const WASM_CONTINUATION_RESIDENT_PAGE = 4096
 
 /** The compiler a program's profile names; a process builds side modules only with this one. */
-export const WASM_CONTINUATION_COMPILER = 'chronolog-pausing-compiler/v2'
+export const WASM_CONTINUATION_COMPILER = 'chronolog-pausing-compiler/v3'
 
 export type ContinuationNumericType = 'i32' | 'i64' | 'f32' | 'f64' | 'v128'
 /** How a program was compiled (`compileWasmContinuation`), so its side modules build the same way. */
@@ -1725,7 +1726,7 @@ export async function runContinuationParts(
           try { return calls.within(call, () => fail('DEPTH_EXHAUSTED')) } finally { nested-- }
         },
       }
-      linker = kept?.linker ?? new DynamicLinker(linkHost, instance, restored?.state ?? emptyDynamicLinkState())
+      linker = kept?.linker ?? new DynamicLinker(linkHost, { exports: exportsToLibraries(modules.main.code, instance.exports) }, restored?.state ?? emptyDynamicLinkState())
       if (kept !== undefined) linker.serve(linkHost)
       dl.bind(linker)
       if (restored !== undefined) {

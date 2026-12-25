@@ -17,7 +17,7 @@ Both proving engines commit the same journal, a fixed-order JSON object:
 
 ```json
 {"format":"chronolog-wasi-process-run/v3","profile":"wasi-proc-v3","io":"posix/v1",
- "module":"cas:sha256-…","rules":"chronolog-wasm-rules/v1","maxMemoryBytes":N,
+ "module":"cas:sha256-…","rules":"chronolog-wasm-rules/v2","maxMemoryBytes":N,
  "preState":"…","input":"…","reads":"…","postState":"…","outputs":"…",
  "outcome":"exit|fuel_exhausted|stack_exhausted|trapped|module_rejected","exitCode":N|null,
  "fuel":{"limit":N,"used":N}}
