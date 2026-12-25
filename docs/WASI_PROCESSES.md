@@ -382,7 +382,12 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   (`process-workers.ts`; [how](FASTER_PROGRAMS.md#at-the-same-time-with-the-same-result)). Its calls are answered in the order above, so nothing in the result shows it.
 - **Waiting.** `waitpid`, a read of an empty pipe, a write to a full one and `poll_oneoff` on pipes stop the process
   there; with `WNOHANG` or `O_NONBLOCK` they answer `EAGAIN`. A `poll` with a time limit, as each
-  sleep is, elapses once no other process can go on. A pipe holds 64 KiB. A write of up to 4,096 bytes goes in
+  sleep is, elapses once no other process can go on, or once the run has used, since the wait began, the work of that
+  much time: 1,500,000,000 fuel for a second (`PROCESS_WORK_PER_SECOND`), so `sleep 1; kill` gets its turn beside a
+  process that never stops. It is decided between turns, in their fixed order: limits that come at one boundary go by
+  when they are due, then by PID. While one waits so, a process that computes gives up its turn as to one that is ready.
+  The clocks count as before (the monotonic one a microsecond for each unit of fuel), so a deadline given as a time on
+  them also passes when that clock reaches it. A pipe holds 64 KiB. A write of up to 4,096 bytes goes in
   whole or waits; a longer one goes in as room comes and answers with all of it, or with `O_NONBLOCK` with what fitted.
 - **Bounds.** Nothing counts the processes a run starts, nor how deep. Each start (`posix_spawn`, `spawn`, `fork`)
   charges 1,000,000 fuel (`WASI_PROC_V3_PROCESS_START_FUEL`) as `wasmOps`, so `maxFuel` ends a program that never stops

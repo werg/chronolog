@@ -17,6 +17,7 @@ function program(body: string): Uint8Array {
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+    (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
     (memory (export "memory") 1)
     (func $num (param $n i32)
@@ -35,6 +36,14 @@ function program(body: string): Uint8Array {
       (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
       (drop (call $read (i32.load (i32.const 40)) (i32.const 0) (i32.const 1) (i32.const 8))))
     (func $spin (loop $l (drop (call $yield)) (br $l)))
+    ;; Computes for ever and calls nothing
+    (func $busy (loop $l (br $l)))
+    ;; A sleep as a libc's: a wait of this long from when it is made
+    (func $sleep (param $ms i32)
+      (memory.fill (i32.const 700) (i32.const 0) (i32.const 48))
+      (i32.store (i32.const 716) (i32.const 1))
+      (i64.store (i32.const 724) (i64.mul (i64.extend_i32_u (local.get $ms)) (i64.const 1000000)))
+      (drop (call $poll (i32.const 700) (i32.const 800) (i32.const 1) (i32.const 840))))
     ;; The errno, then the signal that ended the child, or its exit code (they lie apart in the status)
     (func $wait (param $pid i32)
       (call $num (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
@@ -47,16 +56,16 @@ function program(body: string): Uint8Array {
   } finally { module.dispose() }
 }
 
-async function run(body: string, posix = true) {
+async function run(body: string, posix = true, maxFuel = 1_000_000_000) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const result = await executeWasiProcV3({
     cas, partition: 'public', context: {}, inputs: { args: ['t'] },
     descriptor: {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(posix ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}),
-      program: casRef((await putBlobDag(cas, program(body), 'public')).hash), maxMemoryBytes: 1 << 20, maxFuel: 1_000_000_000,
+      program: casRef((await putBlobDag(cas, program(body), 'public')).hash), maxMemoryBytes: 1 << 20, maxFuel,
     },
   })
-  return result.output as { stdout: string; exitCode: number; signal?: number }
+  return result.output as { stdout: string; exitCode: number; signal?: number; usage: { wasmOps: number } }
 }
 
 const child = (does: string) => `(if (i32.eqz (local.tee $pid (call $dofork))) (then ${does} (call $exit (i32.const 3))))`
@@ -97,4 +106,35 @@ it('ends a process that signals itself, as a death by that signal', async () => 
 
 it('has neither without the profile', async () => {
   expect((await run(`${kill('(i32.const 1)', 15)} (call $num (call $catch (i32.const 0) (i32.const 0)))`, false)).stdout).toBe('52 52 ')
+})
+
+it('lets a time limit run out while another process computes, after the work of that much time', async () => {
+  for (const posix of [true, false]) {
+    // A second is 1,500,000,000 fuel. Without `posix-processes-v1` there is no kill: the child ends by its budget's end
+    const body = posix
+      ? `${child('(call $busy)')} (call $sleep (i32.const 1000)) ${kill(PID, 9)} (call $wait ${PID})`
+      : `${child('(local.set $pid (i32.const 0)) (loop $l (br_if $l (i32.lt_u (local.tee $pid (i32.add (local.get $pid) (i32.const 1))) (i32.const 40000000))))')}
+         (call $sleep (i32.const 100)) (call $num (i32.const 1)) (call $wait ${PID})`
+    const out = await run(body, posix, 3_000_000_000)
+    expect(out.stdout).toBe(posix ? '00 00 09 ' : '01 00 03 ')
+    if (!posix) continue
+    expect(out.usage.wasmOps).toBeGreaterThan(1_500_000_000)
+    expect(out.usage.wasmOps).toBeLessThan(1_800_000_000)
+  }
+})
+
+it('lets time limits run out in the order in which they are due, beside one that computes and among themselves', async () => {
+  const sleeper = (ms: number, says: number) => child(`(call $sleep (i32.const ${ms})) (call $num (i32.const ${says}))`)
+  // The longer sleep is started first. With and without a process that never stops
+  for (const busy of ['', child('(call $busy)')]) {
+    const out = await run(`${sleeper(30, 30)} ${sleeper(10, 10)} ${sleeper(20, 20)} ${busy} (call $sleep (i32.const 40)) (call $num (i32.const 40))
+      ${busy === '' ? '' : '(drop (call $kill (local.get $pid) (i32.const 9)))'}`)
+    expect(out.stdout).toBe('10 20 30 40 ')
+  }
+})
+
+it('lets a time limit run out at once where all that are beside it wait', async () => {
+  const out = await run(`${child('(call $stuck)')} (call $sleep (i32.const 10000)) ${kill(PID, 9)} (call $wait ${PID})`)
+  expect(out.stdout).toBe('00 00 09 ')
+  expect(out.usage.wasmOps).toBeLessThan(10_000_000)
 })

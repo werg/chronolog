@@ -211,6 +211,19 @@ describe('processes in workers', () => {
     expect(there.lost).toBe(0)
   })
 
+  it('a wait with a time limit runs out at the same fuel with and without workers', async () => {
+    // The first sleeps 100 ms beside children that compute longer, then kills the last
+    const sleep = `(memory.fill (i32.const 700) (i32.const 0) (i32.const 48)) (i32.store (i32.const 716) (i32.const 1))
+      (i64.store (i32.const 724) (i64.const 100000000)) (call $ok (call $poll (i32.const 700) (i32.const 800) (i32.const 1) (i32.const 840)))`
+    const text = programText({ then: `${sleep} (call $ok (call $kill (i32.const 4) (i32.const 15)))`, work: 30_000_000 })
+    const bytes = assemble(text.replace('(import "wasi_ext" "proc_kill"', '(import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))\n  (import "wasi_ext" "proc_kill"'))
+    const here = await run(bytes), there = await run(bytes, workers())
+    expect((here.result.output as { stderr: string }).stderr.match(/^D/gmu)?.length ?? 0).toBeLessThan(4)
+    expect(there.result).toEqual(here.result)
+    expect(there.away).toBeGreaterThan(1)
+    expect(there.lost).toBe(0)
+  })
+
   it('the run ends at the same fuel limit, wherever it is reached', async () => {
     const bytes = program(), all = await run(bytes), used = (all.result.output as { usage: { wasmOps: number } }).usage.wasmOps
     for (const part of [0.35, 0.6, 0.93]) {

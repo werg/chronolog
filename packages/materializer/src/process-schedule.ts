@@ -10,6 +10,8 @@
 /** The fuel of one turn, after which a process lets the others go on. */
 export const PROCESS_TURN_FUEL = 100_000_000
 export const PROCESS_PIPE_CAPACITY = 65_536
+/** The work that stands for a second of a wait with a time limit, while the processes of a one-shot run compute beside it. */
+export const PROCESS_WORK_PER_SECOND = 1_500_000_000
 /** What it costs a process to start another. */
 export const PROCESS_START_FUEL = 1_000_000
 /** A write of no more than this goes into a pipe whole or not at all. */
@@ -108,6 +110,11 @@ export class ProcessSchedule {
   readonly #ready: number[] = [1]
   readonly #procs = new Map<number, Scheduled>([[1, { pid: 1, parent: 0, state: 'ready', wait: null, end: null, memory: 0, session: 1, group: 1, ends: new Map() }]])
   readonly #pipes = new Map<number, Pipe>()
+  /**
+   * Who has a wait with a time limit that is not over, in a one-shot run: `due`, the work of the run at which it is, and
+   * whether it has come. A checkpoint has none: a long-running job waits for the time outside (`OutsideWait.until`).
+   */
+  readonly #timers = new Map<number, { readonly due: number; elapsed: boolean }>()
 
   constructor(readonly limits: { readonly memory: number; readonly processes: number } = { memory: DEFAULT_MAX_JOB_MEMORY_BYTES, processes: MAX_JOB_PROCS }) {}
 
@@ -183,9 +190,17 @@ export class ProcessSchedule {
    * Who runs now. `below`: processes that cannot go on yet, whatever they wait for, because the host runs the others from
    * inside a call of theirs. They keep their place.
    */
-  next(below: ReadonlySet<number> = NOBODY): SchedulePick {
+  next(below: ReadonlySet<number> = NOBODY, used = 0): SchedulePick {
     if (this.#running !== null) return { kind: 'run', pid: this.#running }
-    const at = this.#ready.findIndex(pid => !below.has(pid))
+    // Those whose time limit the run's work has reached go on; where nobody can, the one that is due first does
+    const sleepers = this.#sleepers()
+    for (const [pid, timer] of sleepers) if (timer.due <= used) this.#elapse(pid, timer)
+    let at = this.#ready.findIndex(pid => !below.has(pid))
+    const first = at < 0 ? sleepers.find(([pid, timer]) => !timer.elapsed && !below.has(pid)) : undefined
+    if (first !== undefined) {
+      this.#elapse(...first)
+      at = this.#ready.findIndex(pid => !below.has(pid))
+    }
     if (at >= 0) {
       const pid = this.#ready.splice(at, 1)[0]!
       this.#procs.get(pid)!.state = 'running'
@@ -287,6 +302,7 @@ export class ProcessSchedule {
     if (this.#running === pid) this.#running = null
     const at = this.#ready.indexOf(pid)
     if (at >= 0) this.#ready.splice(at, 1)
+    this.#timers.delete(pid)
     p.state = 'ended'
     p.wait = null
     p.end = end
@@ -453,6 +469,31 @@ export class ProcessSchedule {
   /** Waits until one of `ends` can be read or written, or for something `outside` the job. */
   waitFor(pid: number, ends: readonly PipeEnd[], outside?: OutsideWait): void {
     this.#block(this.#one(pid), { kind: 'pipe', ends, room: PROCESS_PIPE_ATOMIC, ...(outside === undefined ? {} : { outside }) })
+  }
+
+  /** Waits as `waitFor` does, and until the run has used `due` fuel. */
+  sleep(pid: number, ends: readonly PipeEnd[], due: number): void {
+    this.waitFor(pid, ends)
+    this.#timers.set(pid, { due, elapsed: false })
+  }
+
+  /** The time limit of the wait that `pid` is in, or has been woken from and not left (`awake`). */
+  timer(pid: number): { readonly due: number; readonly elapsed: boolean } | undefined { return this.#timers.get(pid) }
+
+  /** The wait of `pid` is over. */
+  awake(pid: number): void { this.#timers.delete(pid) }
+
+  /** Whether another could run after a turn: one is ready, or waits until a time. */
+  get contended(): boolean { return this.#ready.length > 0 || this.#sleepers().length > 0 }
+
+  /** Those that wait until a time, the first due first, then by PID. */
+  #sleepers(): [number, { readonly due: number; elapsed: boolean }][] {
+    return [...this.#timers].filter(([pid]) => this.waits(pid)).sort(([a, x], [b, y]) => x.due - y.due || byPid(a, b))
+  }
+
+  #elapse(pid: number, timer: { elapsed: boolean }): void {
+    timer.elapsed = true
+    this.wake(pid)
   }
 
   /** Whose turn it is. */

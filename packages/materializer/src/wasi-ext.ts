@@ -1,7 +1,7 @@
 import { base64ToBytes, bytesToBase64, decodeUtf8 } from '@chronolog/canonical'
 import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
-import { PROCESS_PIPE_ATOMIC, type PipeEnd, type ProcessSchedule } from './process-schedule.js'
+import { PROCESS_PIPE_ATOMIC, PROCESS_WORK_PER_SECOND, type PipeEnd, type ProcessSchedule } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14
@@ -294,6 +294,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly kill?: (pid: number, signal: number) => number
   /** The signals that the process takes itself (bit n-1 for signal n): a `kill` queues them for `sig_next`. */
   readonly catches?: (signals: bigint) => void
+  /** The fuel the run has used, by which a time limit passes while others compute. Not of a host that waits `outside`. */
+  readonly used?: () => number
   /** Every description that a live process of the job has a descriptor of. */
   readonly open: () => Iterable<F>
 }
@@ -677,12 +679,22 @@ export class WasiExt<F extends FileDescription> {
    */
   /**
    * A poll that found nothing waits for the first of its pipes that changes. One with a time limit, as every sleep is, lets the
-   * others go on as long as one of them can, since no time passes while they do not. Answers whether the process stops.
+   * others go on: it elapses once none of them can, or once they have done the work of that much time since it began
+   * (`PROCESS_WORK_PER_SECOND`). `limit`: what is left of it, in nanoseconds. Answers whether the process stops.
    */
-  private waitForPipes(ends: readonly PipeEnd[], limited: boolean): number | null {
-    const { scheduler: { schedule, stop } } = this.host
-    if (limited ? schedule.ready.length === 0 : ends.length === 0) return null
-    if (limited) schedule.pass(this.table.pid); else schedule.waitFor(this.table.pid, ends)
+  private waitForPipes(ends: readonly PipeEnd[], limit: bigint | null): number | null {
+    const { scheduler: { schedule, stop, used } } = this.host, { pid } = this.table
+    if (limit === null) {
+      if (ends.length === 0) return null
+      schedule.waitFor(pid, ends)
+    } else {
+      const timer = schedule.timer(pid)
+      if (timer?.elapsed === true) return null
+      const now = used!(), work = (limit * BigInt(PROCESS_WORK_PER_SECOND) + 999_999_999n) / 1_000_000_000n
+      const due = timer?.due ?? now + Number(work < BigInt(Number.MAX_SAFE_INTEGER) ? work : BigInt(Number.MAX_SAFE_INTEGER))
+      if (now >= due || !schedule.contended) return null
+      schedule.sleep(pid, ends, due)
+    }
     return stop('again')
   }
 
@@ -766,9 +778,10 @@ export class WasiExt<F extends FileDescription> {
     if (!events.length) {
       const ends = this.polledPipes(inPtr, count)
       if (this.host.scheduler.outside === true) return { rc: 0, block: deadline, ends }
-      const stops = this.waitForPipes(ends, deadline !== null)
+      const stops = this.waitForPipes(ends, deadline)
       return stops === null ? { rc: 0, block: deadline } : { rc: stops }
     }
+    this.host.scheduler.schedule.awake(this.table.pid)
     const memory = this.host.memory()
     memory.fill(0, outPtr >>> 0, (outPtr >>> 0) + events.length * 32)
     events.forEach((event, i) => {

@@ -3504,6 +3504,7 @@ function* runJob(
       stop: null, over: -1n, fork: null, inside: own.mod.stoppable === undefined ? 1 : 0,
       scheduler: {
         schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
+        used: () => shared.fuel.used,
         open: () => [...procs.values()].flatMap(p => [...p.state.table.files.values()]),
         leave() {
           host.syncFuelFromWasm()
@@ -3535,7 +3536,7 @@ function* runJob(
         },
       },
       pass() {
-        if (schedule.ready.length === 0) return false
+        if (!schedule.contended) return false
         schedule.pass(pid)
         return true
       },
@@ -3925,7 +3926,7 @@ function* runJob(
     while (done === null && (until === undefined || schedule.live(until.pid))) {
       const below = new Set(stack.filter(p => p !== until).map(p => p.pid))
       if (stack.length > 0 && stackFull(shared)) for (const p of procs.values()) if (p !== until && p.program.mod.stoppable === undefined) below.add(p.pid)
-      const next = schedule.next(below)
+      const next = schedule.next(below, shared.fuel.used)
       if (next.kind === 'deadlock' || next.kind === 'idle') throw new WasiDeadlockError()
       if (next.kind === 'done') { done = next; return }
       const proc = procs.get(next.pid)!
