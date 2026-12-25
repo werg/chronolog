@@ -75,26 +75,26 @@
     },
     {
       "name": "simd-v128-depth-weight-within-limit",
-      "wasmBase64": "AGFzbQEAAAABFQRgBH9/f38Bf2ABfwBgAX8Bf2AAAAJGAhZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxCGZkX3dyaXRlAAAWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQlwcm9jX2V4aXQAAQMDAgIDBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAADCicCFwEEeyAARQR/QQAFIABBAWsQAkEBagsLDQBB/gMQAkH+A2sQAQs=",
+      "wasmBase64": "AGFzbQEAAAABFQRgBH9/f38Bf2ABfwBgAX8Bf2AAAAJGAhZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxCGZkX3dyaXRlAAAWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQlwcm9jX2V4aXQAAQMDAgIDBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAADCiYCGAH3H3sgAEUEf0EABSAAQQFrEAJBAWoLCwsAQQAQAkEAaxABCw==",
       "maxFuel": 100000,
       "maxMemoryBytes": 262144,
       "expected": {
         "outcome": "exit",
         "exitCode": 0,
         "stdout": "",
-        "fuelUsed": 6642
+        "fuelUsed": 12
       }
     },
     {
       "name": "simd-v128-depth-weight-stack-exhausted",
-      "wasmBase64": "AGFzbQEAAAABFQRgBH9/f38Bf2ABfwBgAX8Bf2AAAAJGAhZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxCGZkX3dyaXRlAAAWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQlwcm9jX2V4aXQAAQMDAgIDBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAADCiICFwEEeyAARQR/QQAFIABBAWsQAkEBagsLCABB/wMQAhoL",
+      "wasmBase64": "AGFzbQEAAAABFQRgBH9/f38Bf2ABfwBgAX8Bf2AAAAJGAhZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxCGZkX3dyaXRlAAAWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQlwcm9jX2V4aXQAAQMDAgIDBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAADCiICGAH/H3sgAEUEf0EABSAAQQFrEAJBAWoLCwcAQQAQAhoL",
       "maxFuel": 100000,
       "maxMemoryBytes": 262144,
       "expected": {
         "outcome": "stack_exhausted",
         "exitCode": null,
         "stdout": "",
-        "fuelUsed": 6136
+        "fuelUsed": 4
       }
     },
     {

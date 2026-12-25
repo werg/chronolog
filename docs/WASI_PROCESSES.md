@@ -430,6 +430,13 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   own [rules](#a-long-running-job), not by the mask.
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
+- **Deep calls.** A program's calls nest up to 65,536 units of depth ([the rules](WASM_RULES.md#3-weighted-call-depth)), about as many as in
+  the 8 MiB of stack it has on Linux. The fastest form of a program has 1,024 of them on the engine's stack. A run in which one needs
+  more begins again with that program in the form that keeps its frames in memory, and this device remembers it. One that has no such form (the
+  programs that cannot stop) ends at 1,024.
+- **Fuel after a crash.** The others go on with exactly the fuel that was left when a process crashed. The fast form does not know it
+  ([why](OWN_PAUSING.md#1-fuel-in-a-register)), so the run begins again with that program in the form that does. A program that the run itself wrote, such as
+  the ones `configure` tries, has that form from the start.
 - **Programs that cannot start.** Starting a file or package that would be refused as a run's own
   program, whose segments lie outside its memory or tables, or that has no `_start` is `ENOEXEC`
   (`proc:not_executable` from `chronolog_proc.spawn`). That is decided before any of it runs: what a

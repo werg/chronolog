@@ -20,6 +20,8 @@ use chronolog_wasm_compiler::rv64im::{
     ctx_off, emit_rv64im, eval_host_conv, eval_host_float_bin, eval_host_float_un, host_abi_off,
     Rv64Config, Rv64Image, CALL_FRAME_BYTES, SLOT_BYTES,
 };
+use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
+use chronolog_wasm_compiler::sp1_elf::stack_bytes;
 use chronolog_wasm_compiler::{compile_module, simd, CompiledModule, TargetArch};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,9 +37,8 @@ const CTX_BASE: u64 = 0x3000_0000;
 const HOST_STACK_BASE: u64 = 0x4000_0000;
 const HOST_STACK_SIZE: usize = 64 * 1024;
 const WASM_STACK_BASE: u64 = 0x5000_0000;
-const WASM_STACK_SIZE: usize = 4 * 1024 * 1024;
 const FP_STACK_BASE: u64 = 0x6000_0000;
-const FP_STACK_SIZE: usize = 256 * 1024;
+const FP_STACK_SIZE: usize = (WASM_MAX_CALL_DEPTH as usize + 4) * CALL_FRAME_BYTES as usize;
 const LINEAR_MEM_BASE: u64 = 0x8000_0000;
 const EXIT_SENTINEL_PC: u64 = 0xFFFF_FFFF_FFFF_FFF0;
 
@@ -143,12 +144,12 @@ impl Rv64Instance {
             }
         }
         let mut inst = Self {
+            wasm_stack: vec![0u8; stack_bytes(&module.funcs) as usize],
             module,
             image,
             cfg,
             ctx_mem: [0u8; 128],
             host_stack: vec![0u8; HOST_STACK_SIZE],
-            wasm_stack: vec![0u8; WASM_STACK_SIZE],
             fp_stack: vec![0u8; FP_STACK_SIZE],
             linear_mem,
             globals,

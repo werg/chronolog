@@ -6,7 +6,7 @@ import {
 } from './wasm-instrumentation.js'
 export {
   instrumentWasmModule, WasmModuleRejectedError,
-  WASM_MAX_CALL_DEPTH, WASM_LOCALS_PER_DEPTH_UNIT,
+  PROCESS_MAX_CALL_DEPTH, WASM_MAX_CALL_DEPTH, WASM_LOCALS_PER_DEPTH_UNIT,
   WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
 } from './wasm-instrumentation.js'
 export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'

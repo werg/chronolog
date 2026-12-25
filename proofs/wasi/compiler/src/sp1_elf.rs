@@ -13,11 +13,12 @@
 //! Zero `clang`, zero `wasm2c`, zero `ld`, zero `rustc` per Wasm module (~1 ms stamp time).
 
 use crate::ir::*;
-use crate::rv64im::Rv64Image;
+use crate::rv64im::{Rv64Image, SLOT_BYTES};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 
 /// 64-bit little-endian sentinel values placed in `BASE_HOST_ELF`'s `.rodata` (8-byte aligned).
 /// The stamper locates each unique 8-byte sentinel once and patches it with the stamped vaddr.
@@ -36,6 +37,16 @@ const PF_W: u32 = 2;
 const PF_R: u32 = 4;
 const SP1_MAX_PROGRAM_BYTES: u64 = (1 << 22) * 4; // 16 MiB max `.text`
 
+/// The bytes that the frames of calls that nest to the limit take at most, and those of the call that goes past it, which writes
+/// its locals before it looks. A frame's slots are its own: a function may keep far more operands than its weight counts.
+pub fn stack_bytes(funcs: &[CompiledFunc]) -> u64 {
+    let slot = SLOT_BYTES as u64;
+    let per_unit = funcs.iter().filter(|f| f.depth_weight <= WASM_MAX_CALL_DEPTH)
+        .map(|f| (u64::from(f.frame_slots) * slot).div_ceil(f.depth_weight as u64)).max().unwrap_or(0);
+    let widest = funcs.iter().map(|f| u64::from(f.frame_slots) * slot).max().unwrap_or(0);
+    per_unit * WASM_MAX_CALL_DEPTH as u64 + 2 * widest
+}
+
 /// Compact, `#![no_std]` decodable runtime metadata for one compiled module inside a Mode B bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StampedModuleMeta {
@@ -46,6 +57,8 @@ pub struct StampedModuleMeta {
     pub code_rel_off: u32,
     pub code_bytes: u32,
     pub max_frame_slots: u32,
+    /// What its frames may take together, in bytes: calls that nest as deep as they may (`WASM_MAX_CALL_DEPTH`) have room.
+    pub stack_bytes: u64,
     pub start_func: Option<u32>,
     pub has_memory_export: bool,
     pub segments_fit: bool,
@@ -86,6 +99,8 @@ pub struct StampedModuleView<'a> {
     pub code_rel_off: u32,
     pub code_bytes: u32,
     pub max_frame_slots: u32,
+    /// What its frames may take together, in bytes: calls that nest as deep as they may (`WASM_MAX_CALL_DEPTH`) have room.
+    pub stack_bytes: u64,
     pub start_func: Option<u32>,
     pub has_memory_export: bool,
     pub segments_fit: bool,
@@ -121,6 +136,7 @@ impl BundleMeta {
             w.u32(m.code_rel_off);
             w.u32(m.code_bytes);
             w.u32(m.max_frame_slots);
+            w.u64(m.stack_bytes);
             w.u32(m.start_func.unwrap_or(u32::MAX));
             w.u8(u8::from(m.has_memory_export));
             w.u8(u8::from(m.segments_fit));
@@ -208,6 +224,7 @@ impl BundleMeta {
                     code_rel_off: m.code_rel_off,
                     code_bytes: m.code_bytes,
                     max_frame_slots: m.max_frame_slots,
+                    stack_bytes: m.stack_bytes,
                     start_func: m.start_func,
                     has_memory_export: m.has_memory_export,
                     segments_fit: m.segments_fit,
@@ -249,6 +266,7 @@ impl<'a> BundleMetaView<'a> {
             let code_rel_off = r.u32()?;
             let code_bytes = r.u32()?;
             let max_frame_slots = r.u32()?;
+            let stack_bytes = r.u64()?;
             let sf = r.u32()?;
             let start_func = (sf != u32::MAX).then_some(sf);
             let has_memory_export = r.u8()? != 0;
@@ -333,6 +351,7 @@ impl<'a> BundleMetaView<'a> {
                 code_rel_off,
                 code_bytes,
                 max_frame_slots,
+                stack_bytes,
                 start_func,
                 has_memory_export,
                 segments_fit,
@@ -423,6 +442,7 @@ pub fn stamp_sp1_elf(base_elf: &[u8], modules: &[(&CompiledModule, &Rv64Image)])
             code_rel_off,
             code_bytes: bytes.len() as u32,
             max_frame_slots,
+            stack_bytes: stack_bytes(&cm.funcs),
             start_func: cm.header.start_func,
             has_memory_export: cm.header.has_memory_export,
             segments_fit: cm.header.segments_fit,

@@ -31,6 +31,11 @@ const PRODUCTION_ADMISSION: InstrumentationPolicy = { native: false }
  * engine's native stack (~1 MiB on V8): the trap fires at the same call on every replica.
  */
 export const WASM_MAX_CALL_DEPTH = 1024
+/**
+ * How deep the calls of a process may nest (`wasi-proc-v3`), in the same units: its frames leave the engine's stack in time
+ * (`wasm-pausing.ts`). 8 MiB of locals, which is the stack a program has on Linux.
+ */
+export const PROCESS_MAX_CALL_DEPTH = 65_536
 /** Raised by a module of the deep-call compiler that ran out of memory for frames (`wasm-deep-calls.ts`), before it traps. */
 export const WASM_OUT_OF_FRAMES_EXPORT = 'chronolog_out_of_frames'
 /** Whether a run ended because the module's memory for frames was full: its stack is exhausted, it did not crash. */
@@ -423,12 +428,12 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
   throw new WasmModuleRejectedError(feature)
 }
 
-/** Stack-neutral sequence: depth += weight; if (depth > WASM_MAX_CALL_DEPTH) unreachable. */
-function depthEnterSequence(depthGlobal: number, weight: number): number[] {
+/** Stack-neutral sequence: depth += weight; if (depth > limit) unreachable. */
+function depthEnterSequence(depthGlobal: number, weight: number, limit: number): number[] {
   const g = encodeU32(depthGlobal)
   return [
     0x23, ...g, 0x41, ...encodeS64(BigInt(weight)), 0x6a, 0x24, ...g,
-    0x23, ...g, 0x41, ...encodeS64(BigInt(WASM_MAX_CALL_DEPTH)), 0x4b, 0x04, 0x40, 0x00, 0x0b,
+    0x23, ...g, 0x41, ...encodeS64(BigInt(limit)), 0x4b, 0x04, 0x40, 0x00, 0x0b,
   ]
 }
 
@@ -458,6 +463,7 @@ interface FunctionMetering {
   /** Block type (encoded) of the function's results, for the depth-accounting wrapper block. */
   readonly resultBlockType: readonly number[]
   readonly parameterWeight: number
+  readonly maxCallDepth: number
   readonly policy: InstrumentationPolicy
   readonly stats: { maxFuelDebit: number; sites: number }
   readonly analysis: BodyAnalysis | null
@@ -510,7 +516,9 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
   const scratchGrow = localCount + (policy.forbidFloats ? 1 : 3)
   const scratchV128 = scratchGrow + 1
   const added = scratchGrow + 1 - localCount
-  const weight = 1 + Math.floor((localWeight + (policy.forbidFloats ? added : 3)) / WASM_LOCALS_PER_DEPTH_UNIT)
+  const units = 1 + Math.floor((localWeight + (policy.forbidFloats ? added : 3)) / WASM_LOCALS_PER_DEPTH_UNIT)
+  // A frame that an engine's stack has no room for is past every limit
+  const weight = units > WASM_MAX_CALL_DEPTH ? PROCESS_MAX_CALL_DEPTH + 1 : units
   const exit = depthExitSequence(depthGlobal, weight)
   let usesV128Scratch = analysis !== null && (analysis.canonical.some(kind => kind > 2) || analysis.cleanLocalGet.some(kind => kind > 2))
   // Where code comes round again the counter is in a local, read back after what may have charged it elsewhere
@@ -518,7 +526,7 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
   const fuelLocal = scratchGrow + 1 + (usesV128Scratch ? 1 : 0)
   const reload = loops ? [0x23, ...encodeU32(fuelGlobal), 0x21, ...encodeU32(fuelLocal)] : []
   const bodyOut: number[] = []
-  bodyOut.push(...depthEnterSequence(depthGlobal, weight), ...reload)
+  bodyOut.push(...depthEnterSequence(depthGlobal, weight, metering.maxCallDepth), ...reload)
   bodyOut.push(0x02, ...metering.resultBlockType)
 
   // A stretch is one piece, or several with a `br_if` or an `if` between them: `segment` and `cost` are of the piece being read,
@@ -643,6 +651,8 @@ export interface WasmInstrumentationOptions {
    * process that is stopped and resumed saves its first memory only.
    */
   readonly fixedMemories?: boolean
+  /** How deep calls may nest. `WASM_MAX_CALL_DEPTH`, or more for an engine that keeps the program's frames off its own stack. */
+  readonly maxCallDepth?: number
 }
 
 const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsym', 2], ['dlclose', 1], ['dlerror', 0]])
@@ -1173,6 +1183,7 @@ function rewriteWasm(
           fuelGlobal, depthGlobal, growGlobal, globalIndex: side ? globalIndex : undefined,
           memoryMaxPages: memoryMaxBytes / 65_536, resultBlockType: blockTypes[i]!,
           parameterWeight: typeParamWeights[funcTypes[importedFuncs + i]!]!,
+          maxCallDepth: options.maxCallDepth ?? WASM_MAX_CALL_DEPTH,
           policy: importedFuncs + i === unpolledStartFunctionIndex ? constructorPolicy : policy, stats,
           analysis: module === null ? null : analyse!(module, funcTypes[importedFuncs + i]!, fnBody),
         })

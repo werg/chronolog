@@ -18,13 +18,15 @@
 \*     and where nobody else can go on. A turn is over for one that computes while another sleeps.
 \*   - A step may end within a turn. The process is the next then, so no other runs that would not have run (`CutChangesNothing`).
 \*
-\* The suite has three processes with a byte, two with a pipe that fills (`-writes`), and two in steps (`-steps`). `MaxProcs` 3 with the other bounds
-\* of `-writes` has 6,131,028 states; TLC found nothing in them.
+\* The suite has three processes with a byte, two with a pipe that fills (`-writes`), and two in steps (`-steps`), and three
+\* with time limits (`-limits`). TLC found nothing either in the 1,527,201 states of the first with signals and time limits.
 EXTENDS Naturals, Sequences
 
 CONSTANTS MaxProcs, Cap, Atomic, TotalBytes, Fuel,
   OwnFuel,  \* at least 1, as nobody starts a process with none
-  Steps     \* a long-running job: with steps and waits for something outside
+  Steps,    \* a long-running job: with steps and waits for something outside
+  Signals,  \* processes send signals that others take themselves
+  Limits    \* waits with a time limit, in a one-shot run
 
 P == 1..MaxProcs
 VARIABLES
@@ -223,9 +225,10 @@ Over == (Done \/ Deadlock \/ fuel = 0) /\ UNCHANGED vars
 Next ==
   \/ Pick \/ Work(TRUE) \/ Work(FALSE)
   \/ \E ends \in SUBSET {"read", "write"}, own, later \in BOOLEAN : Start(ends, own, later)
-  \/ CloseRead \/ CloseWrite \/ (\E n \in 1..TotalBytes : Write(n) \/ Read(n)) \/ (\E c \in P : Waitpid(c)) \/ WaitAny \/ Exit \/ Kill \/ Interrupt \/ OutOfMemory
+  \/ CloseRead \/ CloseWrite \/ (\E n \in 1..TotalBytes : Write(n) \/ Read(n)) \/ (\E c \in P : Waitpid(c)) \/ WaitAny \/ Exit \/ Kill \/ OutOfMemory
   \/ (Steps /\ ((\E poll \in BOOLEAN : WaitOutside(poll)) \/ Event \/ Cut))
-  \/ (~Steps /\ ((\E doze \in BOOLEAN : Sleep(doze)) \/ Elapse))
+  \/ (Signals /\ Interrupt)
+  \/ (Limits /\ ((\E doze \in BOOLEAN : Sleep(doze)) \/ Elapse))
   \/ Over
 
 Spec == Init /\ [][Next]_vars

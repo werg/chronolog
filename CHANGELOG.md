@@ -30,6 +30,9 @@ Programs are compiled and charged differently, so this goes out as 0.5.0 and not
 - **`mmap` maps files of any size** that the program's memory has room for, up to 4,096 of them. It refused more than 16 MiB at a time and more than 128.
 - **In Node, large compressed bodies inflate on the thread pool**, several at a time, when a store sends or takes content.
 - **A run that starts many processes starts each one sooner.** A program is read and hashed once per run, not at each start, until something changes its file. Three starts take 8 ms instead of 11, and with a file of 8 MB 12 ms instead of 18.
+- **A process may nest its calls 64 times deeper**, up to 65,536 units of depth instead of 1,024 (docs/WASM_RULES.md §3). `json.loads('[' * 300 + ']' * 300)` in CPython ended with `wasi:stack_exhausted`. Proofs have the same limit.
+- **A program with a large function that uses SIMD can be stopped again.** The estimate of its compile cost knew no SIMD instructions, so the program had no form that pauses: `kill` and `timeout` never ended it while it computed.
+- **A program that crashes beside others leaves them the fuel it had.** What a crashed child had used was counted too low, or with loops paid at once far too high, and the run went on with that.
 - **Content that has come but isn't stored yet is not asked for again.** Two readers of one node share one request until the node lies in the store, not only until the answer is there.
 
 ### On-log modules

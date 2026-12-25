@@ -107,7 +107,8 @@ topic answer.
 Host fuel charges, the fuel global synchronization, the order of range faults and the trap
 classification follow `wasi-proc-v3.ts`. A child's trap ends the whole run, classified with
 its own globals: `fuel_exhausted` when the fuel global is at or below zero,
-then `stack_exhausted` above the weighted depth 1024, else `trapped`. A call the profile does not
+then `stack_exhausted` above the weighted depth 65,536, else `trapped`. Where the guest itself has no room for a program's
+frames, nothing is proved. A call the profile does not
 cover stops the guest (`UNSUPPORTED_IMPORT`): nothing is proved rather than something different.
 The metering rewriter is also ported (`meter.rs`), so every engine runs the same metered program
 and `fuel.used` is the same number everywhere.

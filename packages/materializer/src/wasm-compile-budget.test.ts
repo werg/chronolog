@@ -3,8 +3,9 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, casRef } from '@chronolog/records'
 import {
-  assertWasmCompilable, moduleRejection, WASM_COMPILE_BUDGET, wasmCompileCost, WasmCompileBudgetError,
+  assertWasmCompilable, moduleRejection, WASM_COMPILE_BUDGET, wasmCompileCost, WasmCompileBudgetError, wasmFunctionCost,
 } from './wasm-compile-budget.js'
+import { simdOpInfo } from './wasm-rules.js'
 import { precompileWasmContinuation, runWasmContinuationQuantum, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 import {
   executeWasiProcV3, validateWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3JetInput,
@@ -54,6 +55,24 @@ describe('the compile budget (locals × control constructs of one function)', ()
     expect(err).toBeInstanceOf(WasmModuleRejectedError)
     expect((err as WasmCompileBudgetError).rejection).toBe('wasi:module_too_complex:function_0:locals_40000:blocks_420')
     expect(moduleRejection(err as WasmCompileBudgetError)).toBe('wasi:module_too_complex:function_0:locals_40000:blocks_420')
+  })
+
+  it('counts through every fixed-width SIMD instruction', () => {
+    const imm = { none: [], memarg: [4, 0], memarg_lane: [4, 0, 1], v128: Array<number>(16).fill(0x02), shuffle: Array<number>(16).fill(0x04), lane: [1] }
+    const each = Array.from({ length: 256 }, (_, op) => ({ op, info: simdOpInfo(op) })).filter(({ info }) => info !== undefined)
+    expect(each).toHaveLength(236)
+    const simd = (locals: number, blocks: number): Uint8Array => {
+      const body = [1, ...uleb(locals), 0x7f, 0x00, ...each.flatMap(({ op, info }) => [0xfd, ...uleb(op), ...imm[info!.imm]])]
+      for (let i = 0; i < blocks; i++) body.push(0x02, 0x40, 0x0b)
+      body.push(0x0b)
+      return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...section(1, [1, 0x60, 0, 0]), ...section(3, [1, 0]), ...section(10, [1, ...uleb(body.length), ...body])])
+    }
+    expect(wasmFunctionCost(simd(3, 5), 0)).toEqual({ functionIndex: 0, locals: 3, blocks: 5 })
+    expect(wasmCompileCost(simd(40_000, 419))).toBeNull()
+    expect(wasmCompileCost(simd(40_000, 420))).toEqual({ functionIndex: 0, locals: 40_000, blocks: 420 })
+    // Relaxed SIMD is none of a program's
+    expect(() => wasmFunctionCost(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...section(1, [1, 0x60, 0, 0]), ...section(3, [1, 0]), ...section(10, [1, 5, 0, 0xfd, 0x80, 0x02, 0x0b])]), 0))
+      .toThrow('compile_cost_0xfd_256')
   })
 
   it('refuses a one-shot run before any engine compiles it, with the jet\'s engine as without it', async () => {

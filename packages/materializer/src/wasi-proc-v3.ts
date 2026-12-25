@@ -63,10 +63,10 @@ import { tightenWasmModule } from './wasm-tight.js'
 import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
 import { COPY_PAGE, copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
 import { AwayLostError, changedIn, comesHomeAt, madeAtHome, type AwayMessage, type AwayProcess, type ProcessWorkers } from './process-workers.js'
-import { compileForkBuild, openForkBuild } from './wasm-fork-build.js'
+import { compileForkBuild, exactForkBuild, openForkBuild } from './wasm-fork-build.js'
 import { exportsToLibraries, librariesOf, linkStoppable, restoreLibraries, type OpenLibrary } from './process-libraries.js'
-import { CALL_STOPS, openPausing, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
-import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals, StoppableProgram } from './wasm-stoppable-calls.js'
+import { CALL_STOPS, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
+import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals, type StoppableProgram } from './wasm-stoppable-calls.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -75,6 +75,7 @@ import {
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_GROW_REFUSED_GLOBAL_EXPORT,
+  PROCESS_MAX_CALL_DEPTH,
   WASM_MAX_CALL_DEPTH,
   WasmModuleRejectedError,
   WasmStackExhaustedError,
@@ -636,7 +637,9 @@ interface CompiledV3Module {
   readonly stoppable?: StoppableProgram
   /** The program before the pass, of a form that stops. */
   readonly pausingSource?: Uint8Array
-  /** The same form with the fuel exact at every trap, for a run that is proved (`exactForm`). */
+  /** Of a form that stops: with the fuel exact at every trap. In the others the count is in a register, or paid ahead, and lost. */
+  readonly exactTraps?: true
+  /** This form with exact traps (`exactForm`). */
   exact?: CompiledV3Module
   /** The pages its data segments fill, once a fork of it asked (`copyImage`). */
   imagePages?: readonly number[]
@@ -969,9 +972,9 @@ function sideBuild(prepared: Uint8Array, maxMemoryBytes: number): Uint8Array {
   return compileForkBuild(lowerWasmExceptions(prepared, 'side'), maxMemoryBytes, 'side')
 }
 
-function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowering): Uint8Array {
-  if (lowering === 'main') return compileForkBuild(lowerWasmExceptions(bytes, 'main'), maxMemoryBytes, 'main')
-  if (lowering === 'stopping') try { return compileForkBuild(lowerWasmExceptions(bytes, 'static'), maxMemoryBytes) } catch (error) {
+function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowering, exactTraps = false): Uint8Array {
+  if (lowering === 'main') return compileForkBuild(lowerWasmExceptions(bytes, 'main'), maxMemoryBytes, 'main', exactTraps)
+  if (lowering === 'stopping') try { return compileForkBuild(lowerWasmExceptions(bytes, 'static'), maxMemoryBytes, undefined, exactTraps) } catch (error) {
     // Refused by its bytes, so alike on every device: it runs whole, and its `fork` answers ENOSYS
     if (error instanceof WasmModuleRejectedError) return mainBuild(bytes, maxMemoryBytes, 'static')
     throw error
@@ -996,6 +999,20 @@ async function loadSmallBlobs(cas: ContentAddressedStore, roots: readonly string
 /** The builds a program that another starts may have been kept as. */
 const CHILD_BUILDS = ['stopping', 'main'] as const, ANY_BUILDS = ['static', 'main', 'stopping'] as const
 
+/**
+ * The programs, by content and memory cap, whose calls nested deeper than the engine's stack holds, so that they run in the form
+ * that keeps its frames in memory; and the builds that crashed as another program's child, whose exact fuel the run goes on with.
+ * A run that finds one out begins again.
+ */
+const deepPrograms = new Set<string>(), crashedPrograms = new Set<string>()
+class OtherFormError extends Error {
+  constructor(readonly programs: Set<string>, readonly key: string) { super('WASI_PROC_V3_OTHER_FORM') }
+  remember(): void {
+    if (this.programs.size >= 4096) this.programs.delete(this.programs.values().next().value!)
+    this.programs.add(this.key)
+  }
+}
+
 /** A program where a run finds it: whether the run's partition holds it, and its bytes. */
 interface ProgramSource { readonly held: () => boolean; readonly read: () => Uint8Array }
 
@@ -1006,10 +1023,10 @@ const inHand = (bytes: Uint8Array): ProgramSource => ({ held: () => true, read: 
  * process nor `builds` holds it built: a kept build is the program whole. What this process compiled
  * for another store or partition is no way around this one's: the run must find the program, or a
  * build of it, where it reads. `own`: the run wrote the program itself, so no kept build is asked
- * for and none is kept.
+ * for and none is kept. Such programs are the ones that crash (what `configure` tries), so theirs has exact traps from the start.
  */
-function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes: number, use: ProgramUse, builds?: RunBuilds, own = false): CompiledV3Module {
-  const plainKey = `${source}:${maxMemoryBytes}`, stoppingKey = `${plainKey}:stopping`
+function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes: number, asked: ProgramUse, builds?: RunBuilds, own = false): CompiledV3Module {
+  const plainKey = `${source}:${maxMemoryBytes}`, stoppingKey = `${plainKey}:stopping`, use = deepPrograms.has(plainKey) ? 'child' : asked
   const fits = (mod: CompiledV3Module | undefined): mod is CompiledV3Module => mod !== undefined &&
     (mod.dynamic || mod.runsWhole === true || (use === 'plain' ? mod.stoppable === undefined : (use === 'child' || mod.coop) === (mod.stoppable !== undefined)))
   if (own || program.held()) for (const key of use === 'child' ? [stoppingKey, plainKey] : [plainKey, stoppingKey]) {
@@ -1036,7 +1053,7 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
   }
   const bytes = program.read()
   const lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || use === 'root' && callsProcesses(bytes) ? 'stopping' : 'static'
-  const build = mainBuild(bytes, maxMemoryBytes, lowering)
+  const build = mainBuild(bytes, maxMemoryBytes, lowering, own)
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
   const key = lowering === 'stopping' ? stoppingKey : plainKey, mod = openBuild(key, build, lowering)
@@ -1053,19 +1070,21 @@ function openBuild(key: string, build: Uint8Array, lowering: MainLowering): Comp
   const form = lowering === 'static' ? null : openForkBuild(build), source = form?.source ?? build, dynamic = lowering === 'main'
   if (dynamic && form === null) throw new HostFaultError('wasi: a program build cannot be read')
   return {
-    key, bytes: build, dynamic, starts: assertCallable(source, dynamic), segmentsFit: segmentsFit(source), coop: callsProcesses(source),
-    ...(form === null ? {} : { stoppable: form.program, pausingSource: form.source }), ...(lowering === 'stopping' && form === null ? { runsWhole: true } : {}),
+    key: form?.exactTraps === true ? `${key}:exact` : key, bytes: build, dynamic, starts: assertCallable(source, dynamic), segmentsFit: segmentsFit(source), coop: callsProcesses(source),
+    ...(form === null ? {} : { stoppable: form.program, pausingSource: form.source, ...(form.exactTraps ? { exactTraps: true } : {}) }), ...(lowering === 'stopping' && form === null ? { runsWhole: true } : {}),
   }
 }
 
 /** `mod`, a form that stops, with the fuel exact at every trap. It stops and goes on at the same places. */
 function exactForm(mod: CompiledV3Module): CompiledV3Module {
-  if (mod.exact !== undefined) return mod.exact
-  const code = openPausing(mod.pausingSource!, undefined, true), emitted = code.emit()
-  let step = emitted.next()
-  while (step.done !== true) step = emitted.next()
-  const { module: _module, compiling: _compiling, engineHash: _hash, ...same } = mod
-  return mod.exact = { ...same, key: `${mod.key}:exact`, bytes: step.value, stoppable: new StoppableProgram(code) }
+  if (mod.exactTraps === true) return mod
+  return mod.exact ??= openBuild(mod.key, exactForkBuild(mod.bytes), mod.dynamic ? 'main' : 'stopping')
+}
+/** `library`, for a program with exact traps. */
+function exactLibrary(library: OpenLibrary): OpenLibrary {
+  if (library.exact !== undefined) return library.exact
+  const build = exactForkBuild(library.build)
+  return library.exact = { key: `${library.key}:exact`, build, program: openForkBuild(build)!.program, module: compileWasmSync(build, 'wasi-proc-v3.side') }
 }
 
 /** The module a run runs the program at `source` as. One with a name that is no UTF-8 is refused as any malformed one. */
@@ -2083,7 +2102,7 @@ class WasiGuestTrap extends Error {}
 /** Whether `error` ends the run, or stops this device's attempt at it, whichever process it was thrown in. */
 const endsRun = (error: unknown): boolean => [
   PendingProcQueryError, MissingDependencyError, PendingWasmCompileError, FuelExhaustedError, TooManyQueriesError, WasmStackExhaustedError, WasmModuleRejectedError,
-  HostFaultError, WasiGuestTrap, WasiDeadlockError, AwayLostError,
+  HostFaultError, WasiGuestTrap, WasiDeadlockError, AwayLostError, OtherFormError,
 ].some(kind => error instanceof kind)
 
 class WasiDeadlockError extends Error {
@@ -3487,7 +3506,7 @@ function* runJob(
 
   /** `from`: what a `fork` copies. `was`: the state of the program that this one takes the place of. */
   const make = (pid: number, resolved: ResolvedProgram, given: ProcessLaunch, budget: FuelBudget, table: ExtDescriptors<OpenFd>, from?: JobProcess, was?: ProcessState): JobProcess => {
-    const exact = shared.exactTraps && resolved.mod.stoppable !== undefined
+    const exact = resolved.mod.stoppable !== undefined && (shared.exactTraps || crashedPrograms.has(resolved.mod.key))
     const own = exact ? { ...resolved, mod: exactForm(resolved.mod) } : resolved
     const state: ProcessState = {
       table, output, nextFd: from?.state.nextFd ?? was?.nextFd ?? 4, rngCounter: was?.rngCounter ?? 0, lastOut: from?.state.lastOut ?? new Uint8Array(0),
@@ -3632,7 +3651,7 @@ function* runJob(
   }
 
   /** The loader of `proc`'s new instance, with the libraries it had. */
-  const link = ({ host, turn, libraries, program: { memory: maxMemory }, launch: { cwd, env } }: JobProcess, instances: StoppableInstances, exports: WebAssembly.Exports, had: ProcessImage['libraries']): DynamicLinker => {
+  const link = ({ host, turn, libraries, program: { memory: maxMemory, mod: { exactTraps } }, launch: { cwd, env } }: JobProcess, instances: StoppableInstances, exports: WebAssembly.Exports, had: ProcessImage['libraries']): DynamicLinker => {
     const linker = new DynamicLinker({
       readFile: named => {
         const path = shared.vfs.resolve(named, true)
@@ -3651,7 +3670,7 @@ function* runJob(
       charge: bytes => host.chargeHost(bytes),
       // A library shares the process's memory, so it counts toward the process's maximum.
       compile: side => {
-        const library = openLibrary(side, maxMemory, shared.builds)
+        const opened = openLibrary(side, maxMemory, shared.builds), library = exactTraps === true ? exactLibrary(opened) : opened
         libraries.set(side.hash, library)
         return library.module
       },
@@ -3662,7 +3681,8 @@ function* runJob(
         slice.value = -1n
         try {
           return host.runtime.calls!.within(call, () => {
-            host.runtime.depthGlobal!.value = WASM_MAX_CALL_DEPTH + 1
+            unprovable('dlopen')
+            host.runtime.depthGlobal!.value = PROCESS_MAX_CALL_DEPTH + 1
             throw new WebAssembly.RuntimeError('call stack of a constructor')
           })
         } finally {
@@ -3893,7 +3913,13 @@ function* runJob(
     }
     // Under `posix-processes-v1` a fault ends the process that made it, as a signal does, not the run.
     const child = posixProcesses && (level > 0 || proc.pid > 1)
-    if ((host.runtime.depthGlobal!.value as number) > WASM_MAX_CALL_DEPTH || outOfFrames(exports)) {
+    const { mod } = proc.program, depth = host.runtime.depthGlobal!.value as number
+    if (mod.stoppable === undefined && depth > WASM_MAX_CALL_DEPTH) {
+      if (mod.runsWhole !== true) throw new OtherFormError(deepPrograms, mod.key)
+      // The proof guest has room for more
+      unprovable('a deep call')
+    }
+    if (depth > (mod.stoppable === undefined ? WASM_MAX_CALL_DEPTH : PROCESS_MAX_CALL_DEPTH) || outOfFrames(exports)) {
       if (!child) throw new WasmStackExhaustedError()
       return { exitCode: 0, signal: SIGSEGV }
     }
@@ -3901,6 +3927,8 @@ function* runJob(
     // catch its traps there and name them, or the program is recorded as crashed for our mistake.
     if (!(error instanceof WebAssembly.RuntimeError)) throw error
     if (!child) throw new WasiGuestTrap()
+    // The others go on with the fuel it left
+    if (mod.stoppable !== undefined && mod.exactTraps !== true) throw new OtherFormError(crashedPrograms, mod.key)
     return { exitCode: 0, signal: SIGILL }
   }
 
@@ -4378,7 +4406,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             for (; step.done !== true; step = job.next()) await (step.value instanceof Promise ? step.value : compileV3Async(step.value))
             res = step.value
           } catch (error) {
-            if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError) && !(error instanceof PendingWasmCompileError)) {
+            if (![MissingDependencyError, PendingProcQueryError, PendingWasmCompileError, OtherFormError].some(kind => error instanceof kind)) {
               options.observer?.reads?.(readsSoFar(vfs, shared))
               options.observer?.fuelRemaining?.(shared.fuel.remaining)
             }
@@ -4449,6 +4477,13 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (err instanceof PendingWasmCompileError) {
             perfCount('wasi-proc-v3.compile-restart')
             await err.compile()
+            compiles++
+            continue
+          }
+          if (err instanceof OtherFormError) {
+            perfCount('wasi-proc-v3.form-restart')
+            err.remember()
+            programs.clear()
             compiles++
             continue
           }
