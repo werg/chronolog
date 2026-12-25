@@ -7,6 +7,7 @@ import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { LogRows } from './log-rows.js'
 import type { CheckpointParts } from './log-session-types.js'
 import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority.js'
+import type { LogAuthorityView } from './log-authority-view.js'
 
 /** How a device writes the bases it starts from. One of another format is dropped, and the domain read again from its start. */
 export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint'
@@ -147,6 +148,13 @@ export function encodeCheckpointBundle({ base: { state, authority } }: { readonl
 
 /** The names of what goes along with them (`CheckpointParts`). */
 export const checkpointPartsOf = ({ first, programs }: Pick<LogCheckpointBundle, 'first' | 'programs'>): Pick<CheckpointParts, 'first' | 'programs'> => ({ first: first.map(hashCasNode), programs: programs.map(hashCasNode) })
+
+/** The cut of the root of a domain that is decided through `throughMs` and stands on this chain, and the position its bindings are read at. */
+export function standingAt(view: LogAuthorityView, domain: string, throughMs: number, { chain, withdrawn }: Pick<LogRows, 'chain' | 'withdrawn'>): Pick<LogCheckpointBase, 'cut' | 'positionMs'> {
+  const positionMs = Math.max(throughMs, chain?.authorityMs ?? throughMs)
+  // As of its last batch, where somebody orders the domain. By the rights there, or as of the last withdrawal it leaves out
+  return { positionMs, cut: { throughMs: chain?.throughMs == null ? throughMs : chain.atMs, authorityMs: withdrawn === 0 ? positionMs : Math.max(positionMs, view.lastWithdrawalMs(domain)) } }
+}
 
 export function decodeCheckpointBundle(bytes: Uint8Array): CheckpointHints {
   let hints: unknown = null

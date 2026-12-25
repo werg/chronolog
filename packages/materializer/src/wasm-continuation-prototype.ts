@@ -736,7 +736,8 @@ export async function hydrateWarmContinuation(
   const key = `${programCommitment(program)}:${warmCheckpointKey}`, entry = warmInstances.get(key)
   if (entry === undefined || entry.unguarded || entry.imageBytes > HYDRATE_MAX_BYTES) return false
   const absent: number[] = []
-  entry.residentPages.forEach((there, page) => { if (there !== 1) absent.push(page) })
+  const backingPages = Math.floor(memory.byteLength / WASM_CONTINUATION_RESIDENT_PAGE)
+  entry.residentPages.forEach((there, page) => { if (there !== 1 && page < backingPages) absent.push(page) })
   for (let from = 0, until = 0; from < absent.length; from += HYDRATE_PAGES) {
     if (performance.now() >= until) {
       await new Promise(resolve => { setTimeout(resolve, 0) })
@@ -755,8 +756,8 @@ export async function hydrateWarmContinuation(
     }
   }
   if (!isFullyResident(entry.residentPages)) return false
-  perfCount('wasm-continuation.background-hydrated')
   await compileUnguarded(program)
+  perfCount('wasm-continuation.background-hydrated')
   return true
 }
 

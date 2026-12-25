@@ -3848,6 +3848,8 @@ interface UnsavedState {
   readonly frames: Uint8Array
   /** By page: 1 where the memory may differ from the saved one; without it any page may. */
   readonly touched?: Uint8Array
+  /** Byte length of the Merkle memory image at `header.memoryRoot` (smaller than `header.memoryBytes` after `memory.grow`). */
+  readonly backingBytes?: number
 }
 
 /** The state a checkpoint that saved no memory stands for, once made again: where it is saved, and the pages that may have changed since the saved one. */
@@ -4067,7 +4069,7 @@ interface NotedImage {
   readonly since: readonly ReplayStep[]
   readonly touched: Uint8Array | undefined
   /** Kept with the instance (`UnsavedState`), or made again (`RepeatedState`). */
-  readonly kept?: { readonly frames: Uint8Array; readonly snapshot: Uint8Array | undefined; readonly hashes: Uint8Array | undefined }
+  readonly kept?: { readonly frames: Uint8Array; readonly snapshot: Uint8Array | undefined; readonly hashes: Uint8Array | undefined; readonly backingBytes?: number }
 }
 
 /** A checkpoint that saved the memory: the pages that have not changed since are its. */
@@ -4130,6 +4132,8 @@ interface StepProcess {
   readonly workingSet: QuantumWorkingSet | undefined
   readonly lazy: boolean
   readonly savedImage: SavedImage | undefined
+  /** The Merkle memory image in CAS that untouched pages of this instance still match. */
+  readonly backingImage: SavedImage | undefined
   /** The memory of its instance. */
   readonly bytes: number
   /** It ended. */
@@ -4153,6 +4157,8 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
   let res: TurnResult | undefined
   /** The last image that was saved of its memory. */
   let saved: SavedImage | undefined
+  /** The Merkle image in CAS that untouched pages of this instance come from. */
+  let backing: SavedImage | undefined
   let lazyMemory: ReturnType<typeof lazyMerkleMemory> | undefined
   let prevMemory: PreviousMemory | null = null
   /** Where the memory it goes on from is not the saved one: the image that one left. */
@@ -4198,6 +4204,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     const { memoryBytes } = image
     resumedBytes = memoryBytes
     saved = noted?.saved ?? { memoryRoot: image.memoryRoot, memoryBytes }
+    backing = { memoryRoot: image.memoryRoot, memoryBytes: noted?.kept?.backingBytes ?? (image.memoryRoot === saved.memoryRoot ? saved.memoryBytes : memoryBytes) }
     touchedBefore = noted === undefined ? new Uint8Array(Math.ceil(memoryBytes / CHECKPOINT_PAGE_SIZE)) : noted.touched
     // Scope warm reuse by verifying this CAS actually holds the checkpoint's memoryRoot node
     // (safe across fresh reducer-worker CAS proxies and branch overlays, while never bypassing
@@ -4474,22 +4481,26 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     loans.clear()
     lent?.release()
     res.parkWarmInstance?.(key, snapshot, state, snapshotHashes)
-    // The rest of what it saved is loaded while it waits — from this device's store, and from the
-    // host via `fetchNodes` when pages live only remotely (never after a noted step: its memory is
-    // ahead of the saved one) — so that it soon runs without page checks.
-    if (preferUnguardedWarm && state === undefined && memoryRoot !== undefined && res.absent !== undefined) {
+    // The rest of what it saved — or on a noted step, the untouched pages still matching the
+    // backing image below `backing.memoryBytes` — is loaded while it waits, from this device's
+    // store and from the host via `fetchNodes` when pages live only remotely, so that it soon
+    // runs without page checks. Every page touched, written or grown since the backing image is
+    // already marked resident (`1`) in `entry.residentPages` and is skipped by hydration.
+    const hydrateRoot = state === undefined ? memoryRoot : backing?.memoryRoot
+    const hydrateBytes = state === undefined ? res.memory.byteLength : backing?.memoryBytes
+    if (preferUnguardedWarm && hydrateRoot !== undefined && hydrateBytes !== undefined && res.absent !== undefined) {
       const fetchBg = options.fetchNodes === undefined ? undefined : async (hashes: readonly string[]) => {
         if (!isWarmContinuationParked(program, key)) return
         await options.fetchNodes!(hashes)
       }
-      const rest = lazyMerkleMemory(cas, memoryRoot, res.memory.byteLength, partition, fetchBg, true)
+      const rest = lazyMerkleMemory(cas, hydrateRoot, hydrateBytes, partition, fetchBg, true)
       void hydrateWarmContinuation(program, key, rest).catch(() => undefined)
     }
   }
   return {
     pid, start, resident, run, lend, saveMemory, stopped, imageOf, save, park, touchedNow, keptImage, keptHashes,
     get used() { return used }, get result() { return res }, get resumedBytes() { return resumedBytes }, get workingSet() { return workingSet },
-    get lazy() { return lazyMemory !== undefined }, prevLink, get savedImage() { return saved },
+    get lazy() { return lazyMemory !== undefined }, prevLink, get savedImage() { return saved }, get backingImage() { return backing },
     close: (): void => {
       for (const loan of loans) loan.take()
       lent?.release()
@@ -4675,7 +4686,10 @@ async function runStep(
       const unsaved = kept?.state as UnsavedState | undefined
       if (unsaved !== undefined) {
         at = { bytes: utf8(unsaved.header), links: unsaved.links }
-        noted = { saved: savedImage, since, touched: unsaved.touched, kept: { frames: unsaved.frames, snapshot: kept!.snapshot, hashes: kept!.snapshotHashes } }
+        noted = {
+          saved: savedImage, since, touched: unsaved.touched,
+          kept: { frames: unsaved.frames, snapshot: kept!.snapshot, hashes: kept!.snapshotHashes, ...(unsaved.backingBytes === undefined ? {} : { backingBytes: unsaved.backingBytes }) },
+        }
       } else {
         const again = await attempts.repeated(ref, replay) ?? invalid()
         standsAt = again.root
@@ -5073,10 +5087,10 @@ async function runStep(
     if (options.expect !== undefined && (noteHash === undefined || casRef(noteHash) !== options.expect)) return invalid()
     if (noteHash !== undefined && options.expect === undefined) {
       checkpointRoot = casRef(noteHash)
-      const touched = proc.touchedNow(), savedRoot = proc.savedImage!.memoryRoot, absent = proc.result!.absent
+      const touched = proc.touchedNow(), savedRoot = proc.savedImage!.memoryRoot, absent = proc.result!.absent, backingBytes = proc.backingImage?.memoryBytes
       const unsaved: UnsavedState = {
         header: stoppedText(header(imageRoot!, savedRoot)), links: [...new Set([...saved!.links, ...content!.links])],
-        frames: row[10] as Uint8Array, ...(touched === undefined ? {} : { touched }),
+        frames: row[10] as Uint8Array, ...(touched === undefined ? {} : { touched }), ...(backingBytes === undefined ? {} : { backingBytes }),
       }
       const pages = absent === undefined ? [] : [...absent.keys()].filter(page => absent[page] === 0)
       if (pages.length > 0) workingSet = { from: parseCasRef(savedRoot), to: [parseCasRef(savedRoot)], pages }

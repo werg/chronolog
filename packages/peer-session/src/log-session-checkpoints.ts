@@ -19,8 +19,9 @@ import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import { loadAfter, type LogSessionStore } from './log-session-store.js'
 import type { BootCheckpoint, DomainRecord, DomainLogGenesis, SettledCommandRecord } from './log-session-types.js'
 import {
-  baseOf, checkpointBaseRecord, type EarlierVotes, decodeCheckpointBundle, type FirstReads, FIRST_PARTS_BYTES, NAMED_PARTS, type LogBase, type LogCheckpointBase, type LogCheckpointBundle, PROGRAMS_BYTES,
+  baseOf, checkpointBaseRecord, type EarlierVotes, decodeCheckpointBundle, type FirstReads, FIRST_PARTS_BYTES, NAMED_PARTS, type LogBase, type LogCheckpointBase, type LogCheckpointBundle, PROGRAMS_BYTES, standingAt,
 } from './log-session-checkpoint-format.js'
+export { standingAt } from './log-session-checkpoint-format.js'
 import type { AuthorityRoots } from './authority-roots.js'
 import type { Since } from './sequence-runtime.js'
 import type { LogSession } from './log-session.js'
@@ -96,13 +97,6 @@ export interface LogSessionCheckpointsAccess {
   coverAuthority(fromMs: number): Promise<void>
   /** Settles once the authority's pulls under way have ended. */
   authorityPulled(): Promise<void>
-}
-
-/** The cut of the root of a domain that is decided through `throughMs` and stands on this chain, and the position its bindings are read at. */
-export function standingAt(view: LogAuthorityView, domain: string, throughMs: number, { chain, withdrawn }: Pick<LogRows, 'chain' | 'withdrawn'>): Pick<LogCheckpointBase, 'cut' | 'positionMs'> {
-  const positionMs = Math.max(throughMs, chain?.authorityMs ?? throughMs)
-  // As of its last batch, where somebody orders the domain. By the rights there, or as of the last withdrawal it leaves out
-  return { positionMs, cut: { throughMs: chain?.throughMs == null ? throughMs : chain.atMs, authorityMs: withdrawn === 0 ? positionMs : Math.max(positionMs, view.lastWithdrawalMs(domain)) } }
 }
 
 /** Export the final fold at the domain's final cut, or at `atMostMs` when that is earlier: null for a domain that has final entries after it. */
