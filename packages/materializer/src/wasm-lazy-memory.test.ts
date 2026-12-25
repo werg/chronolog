@@ -710,4 +710,154 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     expect(offStep3).toEqual(hostStep3)
     clearWarmContinuationInstances()
   })
+
+  it('hydrates untouched pages in the background on noted steps too (including after memory.grow) and matches cold eager runs bit-for-bit', async () => {
+    clearWarmContinuationInstances()
+    // Four phases: phase 1 fills 2,048 pages; phase 2 (noted, no save: true) modifies pages 400, 500,
+    // 700, 800 and calls memory.grow(1) + writes page IMAGE_PAGES; phase 3 (save: true, promoted to
+    // unguarded after background hydration) verifies modified, grown and untouched hydrated pages and
+    // mutates an untouched hydrated page (900); phase 4 checks all of it and writes "ok\n" from page 600.
+    const FOUR_PHASE_WAT = `(module
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+      (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+      (memory (export "memory") ${IMAGE_PAGES / 16} ${IMAGE_PAGES / 8})
+      (func $eq (param $a i32) (param $b i32) (if (i32.ne (local.get $a) (local.get $b)) (then (unreachable))))
+      (func $pause (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0))))))
+      (func (export "_start") (local $p i32)
+        (local.set $p (i32.const ${PAGE}))
+        (loop $fill
+          (i32.store (local.get $p) (local.get $p))
+          (local.set $p (i32.add (local.get $p) (i32.const ${PAGE})))
+          (br_if $fill (i32.lt_u (local.get $p) (i32.const ${at(IMAGE_PAGES)}))))
+        (i32.store8 (i32.const ${at(600, 16)}) (i32.const 111))
+        (i32.store8 (i32.const ${at(600, 17)}) (i32.const 107))
+        (i32.store8 (i32.const ${at(600, 18)}) (i32.const 10))
+        (call $pause)
+        (call $eq (i32.load (i32.const ${at(5)})) (i32.const ${at(5)}))
+        (memory.copy (i32.const ${at(400, 8)}) (i32.const ${at(300)}) (i32.const 4))
+        (memory.fill (i32.const ${at(500, 8)}) (i32.const 127) (i32.const 4))
+        (i32.store (i32.const ${at(800, 4)}) (i32.const 4660))
+        (i32.store (i32.const 32) (i32.const ${at(700, 100)})) (i32.store (i32.const 36) (i32.const 2))
+        (call $eq (call $read (i32.const 0) (i32.const 32) (i32.const 1) (i32.const 40)) (i32.const 0))
+        (call $eq (memory.grow (i32.const 1)) (i32.const ${IMAGE_PAGES / 16}))
+        (i32.store (i32.const ${at(IMAGE_PAGES, 4)}) (i32.const 99))
+        (call $pause)
+        (call $eq (i32.load (i32.const ${at(400, 8)})) (i32.const ${at(300)}))
+        (call $eq (i32.load (i32.const ${at(500, 8)})) (i32.const 2139062143))
+        (call $eq (i32.load (i32.const ${at(800, 4)})) (i32.const 4660))
+        (call $eq (i32.load8_u (i32.const ${at(700, 101)})) (i32.const 121))
+        (call $eq (i32.load (i32.const ${at(IMAGE_PAGES, 4)})) (i32.const 99))
+        (call $eq (i32.load (i32.const ${at(900)})) (i32.const ${at(900)}))
+        (i32.store (i32.const ${at(900, 8)}) (i32.const 777))
+        (i32.store (i32.const 32) (i32.const ${at(900, 16)})) (i32.store (i32.const 36) (i32.const 1))
+        (call $eq (call $read (i32.const 0) (i32.const 32) (i32.const 1) (i32.const 40)) (i32.const 0))
+        (call $pause)
+        (call $eq (i32.load (i32.const ${at(900, 8)})) (i32.const 777))
+        (call $eq (i32.load (i32.const ${at(IMAGE_PAGES, 4)})) (i32.const 99))
+        (i32.store (i32.const 0) (i32.const ${at(600, 16)})) (i32.store (i32.const 4) (i32.const 3))
+        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`
+
+    const compiled = await compileWasmContinuation(wasm(FOUR_PHASE_WAT), { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls: 'io', residency: true })
+    const hostCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const progRef = await putWasmContinuationProgram(hostCas, compiled, 'private')
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: progRef, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000 }
+
+    const p1 = (await executeWasiProcV3({
+      cas: hostCas, descriptor, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000 } },
+    })).output as Record<string, JsonValue>
+    expect(p1).toMatchObject({ status: 'suspended' })
+    const p1Ckpt = p1.checkpointRoot as string
+
+    // Cold reader gets only program + checkpoint 1 metadata + stack + memory root (no memory leaves).
+    const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const copySubtree = async (hash: string) => {
+      const node = await hostCas.get(hash, 'any')
+      if (node === null || await coldCas.get(hash, 'private') !== null) return
+      for (const link of node.links) await copySubtree(link)
+      await coldCas.put(node.bytes, node.links, 'private')
+    }
+    await copySubtree(progRef.slice('cas:sha256-'.length))
+    const p1Hash = p1Ckpt.slice('cas:sha256-'.length)
+    const p1Node = (await hostCas.get(p1Hash, 'any'))!
+    const p1Payload = JSON.parse(new TextDecoder().decode(p1Node.bytes)) as { memoryRoot: string; stackRoot: string }
+    await copySubtree(p1Payload.stackRoot.slice('cas:sha256-'.length))
+    const p1MemNode = (await hostCas.get(p1Payload.memoryRoot.slice('cas:sha256-'.length), 'any'))!
+    await coldCas.put(p1MemNode.bytes, p1MemNode.links, 'private')
+    await coldCas.put(p1Node.bytes, p1Node.links, 'private')
+
+    let remoteNodes = 0
+    const fetchRemote = async (hashes: readonly string[]) => {
+      for (const h of hashes) {
+        const node = await hostCas.get(h, 'any')
+        if (node !== null) {
+          remoteNodes++
+          await coldCas.put(node.bytes, node.links, 'private')
+        }
+      }
+    }
+
+    clearWarmContinuationInstances()
+    const beforeNoted = perfCounters()['wasi-proc-v3.step-noted'] ?? 0
+    const beforeHydrated = perfCounters()['wasm-continuation.background-hydrated'] ?? 0
+
+    // Step 2: noted step (no save: true) — modifies pages and grows memory.
+    const coldStep2 = (await executeWasiProcV3({
+      cas: coldCas, descriptor, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, checkpointRoot: p1Ckpt, deliveries: [{ kind: 'stdin', data: 'xy' }] } },
+      fetchNodes: fetchRemote,
+    })).output as Record<string, JsonValue>
+    expect(coldStep2).toMatchObject({ status: 'suspended' })
+    expect((perfCounters()['wasi-proc-v3.step-noted'] ?? 0) - beforeNoted).toBe(1)
+    const nodesAfterStep2 = remoteNodes
+
+    // Wait for background hydration of untouched pages below saved.memoryBytes to finish.
+    const deadline = Date.now() + 5_000
+    while ((perfCounters()['wasm-continuation.background-hydrated'] ?? 0) === beforeHydrated && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    expect((perfCounters()['wasm-continuation.background-hydrated'] ?? 0) - beforeHydrated).toBe(1)
+    expect(remoteNodes).toBeGreaterThan(nodesAfterStep2)
+
+    // Step 3: promotes zero-copy to unguarded and saves a full checkpoint (save: true).
+    const beforePromote = perfCounters()['wasm-continuation.zero-copy-promote'] ?? 0
+    const coldStep3 = (await executeWasiProcV3({
+      cas: coldCas, descriptor, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, save: true, checkpointRoot: coldStep2.checkpointRoot as string, deliveries: [{ kind: 'stdin', data: 'a' }] } },
+      fetchNodes: fetchRemote,
+    })).output as Record<string, JsonValue>
+    expect((perfCounters()['wasm-continuation.zero-copy-promote'] ?? 0) - beforePromote).toBe(1)
+    expect(coldStep3).toMatchObject({ status: 'suspended' })
+
+    // Step 4: finishes and writes "ok\n" from untouched page 600.
+    const coldStep4 = (await executeWasiProcV3({
+      cas: coldCas, descriptor, partition: 'private', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, checkpointRoot: coldStep3.checkpointRoot as string, deliveries: [{ kind: 'stdin', data: 'b' }] } },
+      fetchNodes: fetchRemote,
+    })).output as Record<string, JsonValue>
+    expect(coldStep4).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
+
+    // Compare against a cold eager run of steps 2, 3, 4 on hostCas: bit-identical outputs and checkpoints!
+    clearWarmContinuationInstances()
+    const eagerStep2 = (await executeWasiProcV3({
+      cas: hostCas, descriptor, partition: 'private', context: {}, memory: 'eager',
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, checkpointRoot: p1Ckpt, deliveries: [{ kind: 'stdin', data: 'xy' }] } },
+    })).output as Record<string, JsonValue>
+    clearWarmContinuationInstances()
+    const eagerStep3 = (await executeWasiProcV3({
+      cas: hostCas, descriptor, partition: 'private', context: {}, memory: 'eager',
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, save: true, checkpointRoot: eagerStep2.checkpointRoot as string, deliveries: [{ kind: 'stdin', data: 'a' }] } },
+    })).output as Record<string, JsonValue>
+    clearWarmContinuationInstances()
+    const eagerStep4 = (await executeWasiProcV3({
+      cas: hostCas, descriptor, partition: 'private', context: {}, memory: 'eager',
+      inputs: { quantum: { entry: '_start', quantumFuel: 2_000_000, checkpointRoot: eagerStep3.checkpointRoot as string, deliveries: [{ kind: 'stdin', data: 'b' }] } },
+    })).output as Record<string, JsonValue>
+
+    expect(coldStep2).toEqual(eagerStep2)
+    expect(coldStep3).toEqual(eagerStep3)
+    expect(coldStep4).toEqual(eagerStep4)
+    clearWarmContinuationInstances()
+  })
 })

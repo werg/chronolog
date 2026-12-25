@@ -17,7 +17,7 @@ import { checkPullProgress, compareAuthored } from './log-entries.js'
 import type { LogReadViewQueryResult } from './log-application.js'
 import { takePictures, type PictureQuestion } from './picture.js'
 import { STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
-import type { FirstReads, LogBase } from './log-session-checkpoint-format.js'
+import { standingAt, type FirstReads, type LogBase } from './log-session-checkpoint-format.js'
 import { type FoldedEntry, type LogRows, logRowsAfter, NO_LOG_ROWS } from './log-rows.js'
 import { certificateProblem, isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers, unpackCertificate, type SequenceCertificate, type SequencePolicy } from './settled-sequence.js'
 import { type ContentPlace, DeclaredContent } from './declared-content.js'
@@ -191,7 +191,7 @@ import { encodeLogWire } from './log-wire.js'
 import type { NamedContent } from './named-content.js'
 import type { BlobAsked, ProcessPrefetch } from './process-prefetch.js'
 import { publicNames, type PublicName } from './public-name.js'
-import { contentToPublish, type ContentToSend, MAX_INLINE_NODES, namedMissing, privateBelow, PUBLICATION_READS, walkContent } from './log-content-probe.js'
+import type { ContentToSend, walkContent as WalkContentFn } from './log-content-probe.js'
 import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
 import {
@@ -227,19 +227,13 @@ import type { EarlyAccess, RemovalStands } from './early-word.js'
 import type { BranchBase, PastReads } from './past-reads.js'
 import type { SaidWithRows, SignedAuthority } from './seats-between-logs.js'
 import { type BlobReference, contentRootOf } from './content-bytes.js'
-import { type LogSessionCheckpointsAccess, addPastCheckpoints, exportCheckpoint, installCheckpoints, signedRoot, standingAt } from './log-session-checkpoints.js'
-import {
-  type LogSessionAuthoringAccess,
-  type AuthoredWrite,
-  authorCommand,
-  commitAuthored,
-  openOwn,
-  refusePrivate,
-  sealForNow,
-  signAgain,
-  publishDeclaredContent,
-  unpublishedDeclaredRoots,
-  type WritingDate,
+import type { LogSessionCheckpointsAccess } from './log-session-checkpoints.js'
+import type {
+  LogSessionAuthoringAccess,
+  AuthoredWrite,
+  WritingDate,
+  authorCommand as AuthorCommandFn,
+  openOwn as OpenOwnFn,
 } from './log-session-authoring.js'
 import { entriesNamed, type LogSessionReconcileAccess } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore, takeOutbox } from './log-session-persistence.js'
@@ -616,6 +610,12 @@ const trials = () => import('./log-session-trials.js')
 const namesNothing = (err: unknown): boolean => /^CONTENT_(?:MISSING|NOT_PUBLIC|UNAVAILABLE|INVALID)\b/u.test(errorMessage(err))
 /** What goes between logs: loaded with the first. */
 const family = () => import('./log-session-family.js')
+/** Authoring and publishing entries: loaded with the first write or seal. */
+const authoring = () => import('./log-session-authoring.js')
+/** Content publication probing: loaded with the first upload or inline check. */
+const contentProbe = () => import('./log-content-probe.js')
+/** Checkpoint export and installation: loaded with the first checkpoint operation. */
+const checkpoints = () => import('./log-session-checkpoints.js')
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
 /** What every entry point of a closed `LogSession` throws (`LogSession.close`). */
 const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { code: 'SESSION_CLOSED' })
@@ -3110,7 +3110,7 @@ export class LogSession {
    * by is not held (`DomainFinality.lacking`).
    */
   exportCheckpoint(domain: string, { throughMs, firstQueries }: { readonly throughMs?: number; readonly firstQueries?: readonly PictureQuestion[] } = {}): Promise<LogCheckpointBundle | null> {
-    return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain, throughMs, firstQueries))
+    return this.#whileOpen(async () => (await checkpoints()).exportCheckpoint(this.#checkpointsAccess, domain, throughMs, firstQueries))
   }
 
   /**
@@ -3285,7 +3285,7 @@ export class LogSession {
 
   /** The root that enough of the log's signers signed for `checkpoint`, by the votes and the log's `steps` that came with it. Throws where they aren't enough. */
   signedRoot(checkpoint: BootCheckpoint, steps?: readonly ShownStep[]): Promise<RootAnswer> {
-    return this.#whileOpen(() => signedRoot(this.#checkpointsAccess, checkpoint, steps))
+    return this.#whileOpen(async () => (await checkpoints()).signedRoot(this.#checkpointsAccess, checkpoint, steps))
   }
 
   /** Start domains from published checkpoints: from the roots that enough of the log's signers signed, checked before anything else happens. Refused domains replay instead. */
@@ -3304,7 +3304,7 @@ export class LogSession {
     for (const c of candidates) this.#costs.add('checkpointBytes', c.bundle.byteLength)
     return this.#whileOpen(async () => {
       const { rebase, response } = options ?? {}, bring = response === undefined ? undefined : (domain: string) => this.#takeBootDelta(domain, response, response.bestCheckpoints[domain] ?? null)
-      const result = await installCheckpoints(this.#checkpointsAccess, candidates, { ...(rebase === undefined ? {} : { rebase }), ...(bring === undefined ? {} : { bring }) })
+      const result = await (await checkpoints()).installCheckpoints(this.#checkpointsAccess, candidates, { ...(rebase === undefined ? {} : { rebase }), ...(bring === undefined ? {} : { bring }) })
       // What this device starts from, it offers its peers (they check it as it did)
       for (const domain of result.installed) {
         const installed = candidates.find(c => c.checkpoint.domain === domain)
@@ -3322,7 +3322,7 @@ export class LogSession {
    * `PAST_CHECKPOINTS`, across reopen.
    */
   addPastCheckpoints(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[]): Promise<{ readonly kept: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
-    return addPastCheckpoints(this.#checkpointsAccess, candidates)
+    return checkpoints().then(m => m.addPastCheckpoints(this.#checkpointsAccess, candidates))
   }
 
   /** The published checkpoints kept as starting points for reads of the past, by cut. */
@@ -3489,7 +3489,7 @@ export class LogSession {
       cas: () => this.#modulePrograms!.options.cas,
       fetchContent: hashes => this.fetchContent(hashes),
       fetchOpen: (...asked) => this.#fetchOpen(...asked),
-      refusePrivate: hashes => refusePrivate(this.#claimed, hashes),
+      refusePrivate: async hashes => (await authoring()).refusePrivate(this.#claimed, hashes),
       declaredAfter: (domain, atMs) => [...this.#entries.known.get(domain)?.values() ?? []].flatMap(entry => entry.head.at! > atMs ? entry.content : []).slice(0, 256),
     }))
     this.#ownContentLoaded.catch(() => { this.#ownContentLoaded = null })
@@ -3522,7 +3522,7 @@ export class LogSession {
   /** `program` as a binding of `domain` may name it to anybody (`OwnContent.bound`). It throws where it names private content that would have to go out openly. */
   async #nameable<T extends Omit<BindTopicParams, 'domain' | 'topic'>>(domain: string, program: T): Promise<T> {
     const sealed = this.#modulePrograms !== null && this.#states.epochs(domain) !== null
-    await refusePrivate(this.#claimed, sealed ? contentResourceHashes([program.initialState ?? null]) : bindContent(program))
+    await (await authoring()).refusePrivate(this.#claimed, sealed ? contentResourceHashes([program.initialState ?? null]) : bindContent(program))
     return sealed ? (await this.#ownContent()).bound(domain, program) : program
   }
 
@@ -4681,6 +4681,7 @@ export class LogSession {
   async #publishContentChecked(cas: ContentToSend, host: LogServiceApi, roots: readonly string[], results?: PutContentBody['results']): Promise<number> {
     // A machine's next state shares all but a few pages with the one the host already took, so the walk stops at every
     // subtree it took before. A large new graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
+    const { contentToPublish, namedMissing } = await contentProbe()
     const { here, elsewhere } = await contentToPublish(cas, roots, this.#at.holds, this.#contentProbe(host))
     let sent = 0
     for (let named: NamedContent | null = null, next = here; ;) {
@@ -4761,6 +4762,7 @@ export class LogSession {
       }
     }
     try {
+      const { PUBLICATION_READS } = await contentProbe()
       // Bounded store reads, children before parents so a root never lands on the host ahead of its subtree.
       const order = [...hashes].reverse()
       for (let at = 0; at < order.length; at += PUBLICATION_READS) {
@@ -4795,7 +4797,7 @@ export class LogSession {
     const own = this.#modulePrograms?.options.cas
     if (own === undefined || !this.host) return { kind: 'none' }
     if (this.publishContent !== LogSession.prototype.publishContent) return { kind: 'separate' }
-    const roots = await unpublishedDeclaredRoots(this.#authoringAccess, domain, entries), label = domainLabel(this.#domainSpecs.get(domain))!
+    const roots = await (await authoring()).unpublishedDeclaredRoots(this.#authoringAccess, domain, entries), label = domainLabel(this.#domainSpecs.get(domain))!
     const claimed = entries.map(entry => [domain, entry.copy, claimedContent(entry, label)] as const).filter(([, , named]) => named.length > 0)
     // What the claims name goes with the writes if all of it is small, otherwise after them: nobody waits for it
     if (claimed.length > 0) {
@@ -4808,7 +4810,8 @@ export class LogSession {
   async #inlineContent(cas: ContentToSend, roots: readonly string[], results: NonNullable<PutContentBody['results']>):
     Promise<{ readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }> {
     const MAX_INLINE_BYTES = results.length > 0 ? 64 * 1024 : 512 * 1024
-    let walked: Awaited<ReturnType<typeof walkContent>>
+    const { walkContent, MAX_INLINE_NODES, PUBLICATION_READS } = await contentProbe()
+    let walked: Awaited<ReturnType<typeof WalkContentFn>>
     try { walked = await walkContent(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#at.holds, MAX_INLINE_NODES) } catch { return { kind: 'separate' } }
     if (walked.capped) return { kind: 'separate' }
     const order = walked.here
@@ -5086,7 +5089,7 @@ export class LogSession {
   }
 
   async #refusePrivateIn(names: readonly string[]): Promise<void> {
-    const hash = await privateBelow(this.#claimed, names, true)
+    const hash = await (await contentProbe()).privateBelow(this.#claimed, names, true)
     if (hash !== undefined) {
       throw Object.assign(new Error(`CONTENT_PRIVATE:${hash}: this device knows it as private content alone, and anybody may read the authority. \`bindTopic\` binds a program of a private domain by the name of its sealed copy`), { code: 'CONTENT_PRIVATE' })
     }
@@ -5640,7 +5643,7 @@ export class LogSession {
     if (!this.#pendingOutbox.some(({ row }) => row.label === group)) return
     this.#sealing = Promise.allSettled([this.#sealing, this.#publishing]).then(() => this.#whileOpen(async () => {
       const waiting = this.#pendingOutbox.filter(item => item.row.label === group && !this.#storing.has(item.factId) && (this.host !== null || !this.#takenAsSealed(item.row))), before = new Map(waiting.map(item => [item, item.row.copy]))
-      await sealForNow(this.#authoringAccess, waiting)
+      await (await authoring()).sealForNow(this.#authoringAccess, waiting)
       const fresh = new Map<string, string[]>()
       for (const item of waiting) if (item.row.copy !== before.get(item) && !this.#heldBack.get(item.domain)?.has(item.factId)) fresh.set(item.domain, [...fresh.get(item.domain) ?? [], item.factId])
       for (const [domain, ids] of fresh) this.#emitPeerFacts({ domain, copies: this.#copiesOf(domain, ids), source: 'author' })
@@ -6499,8 +6502,8 @@ export class LogSession {
    * Offline-first authoring: the entry is signed at once with no network, folded here (`DomainFoldEngine`, provisional),
    * and queued for the next sync.
    */
-  authorCommand(params: Parameters<typeof authorCommand>[1]): Promise<AuthoredWrite> {
-    const write = (content = params.content) => authorCommand(this.#authoringAccess, { ...params, ...(content !== undefined ? { content } : {}) })
+  authorCommand(params: Parameters<typeof AuthorCommandFn>[1]): Promise<AuthoredWrite> {
+    const write = async (content = params.content) => (await authoring()).authorCommand(this.#authoringAccess, { ...params, ...(content !== undefined ? { content } : {}) })
     const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? [], programs = this.#modulePrograms
     // In a private domain the sealed copies go out of what this device keeps as private, and to a batch program of all that may not lie open
     const sealed = names.length > 0 && programs !== null && this.#states.epochs(params.domain) !== null
@@ -6515,6 +6518,7 @@ export class LogSession {
     const says = rule === undefined ? [] : [{ relation: 'source', value: rule }]
     return this.#whileOpen(() => this.#requested(async () => {
       await this.#takeShown(shown, says)
+      const { commitAuthored } = await authoring()
       if (approved !== undefined) {
         const { draft, signer } = await (await import(/*! @chronolog-lazy */ './session-approvals.js')).askApprover(this.#authoringAccess, approved, domain, { says })
         return commitAuthored(this.#authoringAccess, domain, { ...draft, at: this.nextAuthorTime(domain) }, { signer, attest: false })
@@ -6786,7 +6790,7 @@ export class LogSession {
    * (`CONTENT_UNAVAILABLE`). Content this device lacks, or may not put, is left for the service to judge.
    */
   #publishDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<void> {
-    return publishDeclaredContent(this.#authoringAccess, domain, entries)
+    return authoring().then(m => m.publishDeclaredContent(this.#authoringAccess, domain, entries))
   }
 
   /** This device's entries by the request they carry (`ownEntryFor`, `revisedWrite`): several where one was written again. */
@@ -8676,7 +8680,7 @@ export class LogSession {
       if (this.#writingNow(domain).length > 0 || this.#againAt(domain, factId) === null || this.withdrawal(domain, factId) !== 'none') return []
       const now = this.#ownWritesAfter(domain, factId)
       if (following.length > 0 && (now.length !== after.length || now.some((w, i) => w.id !== after[i]!.id || w.standing !== after[i]!.standing))) return []
-      const renamed = new Map<string, string>(), made: { readonly from: LogEntry; readonly open: ReturnType<typeof openOwn> }[] = []
+      const renamed = new Map<string, string>(), made: { readonly from: LogEntry; readonly open: ReturnType<typeof OpenOwnFn> }[] = []
       // By date, the entries that serve a write (previews, claims): they carry its date
       const serving = new Map<number, string[]>()
       for (const { domain: d, factId: id, entry } of this.#pendingOutbox) {
@@ -8701,7 +8705,7 @@ export class LogSession {
           renamed.set(id, open.entry.id)
           made.push({ from, open })
         }
-        const items = await signAgain(this.#authoringAccess, domain, made.map(({ open }) => open)), moves: OwnMove[] = made.map(({ from }, i) => {
+        const items = await (await authoring()).signAgain(this.#authoringAccess, domain, made.map(({ open }) => open)), moves: OwnMove[] = made.map(({ from }, i) => {
           const late = this.#decisions.get(domain)?.decisions.get(from.id) === 'refused', limited = !late && this.#pastLimit(domain, from.id) !== null, { entry, row } = items[i]!
           return {
             domain, from, row: this.#rowOf(domain, from.id), onlyUnsent: !late && !(limited && !this.#unsent.has(from.id)), origin: this.#origins.get(from.id)!,
@@ -8747,7 +8751,8 @@ export class LogSession {
    * For writing `ids` again, one after the other: the entry that says the same again. What its run found stays with it, and the clock that run saw, as long
    * as nothing it read has changed. Else it runs once more, by the clock of now. Null: what it rests on isn't folded yet.
    */
-  async #runsAgain(domain: string, ids: readonly string[]): Promise<{ of(from: LogEntry, draft: OwnDraft): Promise<ReturnType<typeof openOwn> | null> }> {
+  async #runsAgain(domain: string, ids: readonly string[]): Promise<{ of(from: LogEntry, draft: OwnDraft): Promise<ReturnType<typeof OpenOwnFn> | null> }> {
+    const { openOwn } = await authoring()
     const ran = (from: LogEntry): boolean => from.clock !== null || claimed(from) || (this.#factSteps.get(from.id)?.size ?? 0) > 0
     const known = this.#entries.known.get(domain)!, engine = ids.some(id => ran(known.get(id)!)) ? await this.#foldWithout(domain, new Set(ids)) : null, authority = this.#makeAuthorityOracle()
     const folds = async (entry: LogEntry): Promise<boolean | null> => {
@@ -13217,7 +13222,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       logId: this.logId,
-      commitAuthored: (domain, draft, options) => commitAuthored(this.#authoringAccess, domain, draft, options),
+      commitAuthored: (domain, draft, options) => authoring().then(m => m.commitAuthored(this.#authoringAccess, domain, draft, options)),
       derivationTables: this.#derivationTables,
       overturnedDomains: this.#overturnedDomains,
       foldAnew: domain => this.#foldAnew(domain),
@@ -13261,7 +13266,7 @@ export class LogSession {
       store: this.#store,
       getGroupKey: (...args) => this.getGroupKey(...args),
       keyOf: this.keyOf,
-      sealForNow: items => sealForNow(this.#authoringAccess, items),
+      sealForNow: items => authoring().then(m => m.sealForNow(this.#authoringAccess, items)),
       publishDeclaredContent: (...args) => this.#publishDeclaredContent(...args),
       prepareInlineDeclaredContent: (domain, entries) => this.#prepareInlineDeclaredContent(domain, entries),
       publishResults: (domain, entries) => { this.#publishResults(domain, entries) },
