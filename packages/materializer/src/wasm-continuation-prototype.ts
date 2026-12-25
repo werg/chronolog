@@ -723,9 +723,10 @@ export function peekWarmContinuationSnapshotHashes(
 const HYDRATE_PAGES = 64, HYDRATE_MAX_BYTES = 256 * 1024 * 1024
 
 /**
- * Load what a kept instance lacks of its memory, from this device's store, a little at a time. It
- * ends where a page is not there, or once the instance is taken for its next step. With all of them
- * the next step may go over to the form without page checks, which is then made. Whether it is whole.
+ * Load what a kept instance lacks of its memory — from this device's store, and from a remote host
+ * when `memory.fetch` brings absent nodes — a little at a time. It ends where a page cannot be
+ * fetched, or once the instance is taken for its next step. With all of them the next step may go
+ * over to the form without page checks, which is then made. Whether it is whole.
  */
 export async function hydrateWarmContinuation(
   program: WasmContinuationProgram,
@@ -741,8 +742,9 @@ export async function hydrateWarmContinuation(
       await new Promise(resolve => { setTimeout(resolve, 0) })
       until = performance.now() + EMIT_SLICE_MS
     }
+    if (warmInstances.get(key) !== entry) return false
     const pages = absent.slice(from, from + HYDRATE_PAGES)
-    try { await memory.fetch(pages) } catch (error) { if (error instanceof MissingDependencyError) return false; throw error }
+    try { await memory.fetch(pages) } catch { return false }
     // Taken meanwhile: the memory is the running step's
     if (warmInstances.get(key) !== entry) return false
     const image = new Uint8Array(entry.memory.buffer)
@@ -756,6 +758,11 @@ export async function hydrateWarmContinuation(
   perfCount('wasm-continuation.background-hydrated')
   await compileUnguarded(program)
   return true
+}
+
+/** Whether a warm instance is still parked under `(program, warmCheckpointKey)`. */
+export function isWarmContinuationParked(program: WasmContinuationProgram, warmCheckpointKey: string): boolean {
+  return warmInstances.has(`${programCommitment(program)}:${warmCheckpointKey}`)
 }
 
 /** What the host gave with a kept instance (`parkWarmInstance`), and the memory image it gave: the last one it saved. */

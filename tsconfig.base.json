@@ -142,6 +142,9 @@
       "@chronolog/records/indexeddb-browser": [
         "./packages/records/src/indexeddb-bytes-store.ts"
       ],
+      "@chronolog/records/merkle-pages": [
+        "./packages/records/src/merkle-pages.ts"
+      ],
       "@chronolog/transport-webrtc": [
         "./packages/transport-webrtc/src/index.ts"
       ],
@@ -228,6 +231,9 @@
       ],
       "@chronolog/peer-session/canonical": [
         "./packages/peer-session/src/canonical.ts"
+      ],
+      "@chronolog/peer-session/shown": [
+        "./packages/peer-session/src/shown.ts"
       ],
       "@chronolog/peer-session/reducer-types": [
         "./packages/peer-session/src/reducer-types.ts"

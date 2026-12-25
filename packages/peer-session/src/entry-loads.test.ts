@@ -25,7 +25,7 @@ describe('what an entry loads at once', () => {
       entryPoints: ['packages/peer-session/src/eager.ts', 'packages/peer-session/src/lazy.ts'],
       plugins: [{ name: 'texts', setup(b) {
         b.onResolve({ filter: /.*/ }, args => ({ path: args.kind === 'entry-point' ? resolve(root, args.path) : resolve(args.resolveDir, args.path) }))
-        b.onLoad({ filter: /.*/ }, args => ({ contents: texts[args.path.slice(root.length + 1)]!, resolveDir: resolve(args.path, '..'), loader: 'ts' }))
+        b.onLoad({ filter: /.*/ }, args => ({ contents: texts[args.path.slice(root.length + 1).replaceAll('\\', '/')]!, resolveDir: resolve(args.path, '..'), loader: 'ts' }))
       } }],
     })
     expect(loadedTooEarly(metafile, { index: 'packages/peer-session/src/eager.ts' })).toEqual([

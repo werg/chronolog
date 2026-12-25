@@ -58,7 +58,7 @@ Node 24 on a DGX Spark (`bench/pausing/pass.ts`, 2026-12-24):
   packages where it pays, not for all: it makes code larger.
 - A jet refuses a module with SIMD, and the reference guest proves it. wasm2c writes SIMD as SIMDe calls, which would have to be pinned with
   the jet.
-- The corpus in Chromium, Firefox and WebKit, on x86 and ARM. So far it ran in Node on ARM.
+- The corpus on ARM browsers. On x86-64, Chromium 158, Firefox 159 and WebKit 27.2 all pass 32/32 cases × 5 forms (`node tools/test-wasm-rules-browsers.mjs`; Chromium uses the full `chromium` channel because Playwright's `chromium_headless_shell` 158 crashes on Wasm OOB traps on Linux 7.0).
 
 ## B. Fuel after a crash
 
@@ -73,7 +73,13 @@ end in a trap or without fuel, the engine is at fault, and the step ends as a fa
 | The same with page checks | 34.3 | 28.6 |
 | Loops of calls, of numbers, of indirect calls | | the same within 2 % |
 
-[OWN_PAUSING.md](OWN_PAUSING.md), "Fuel in a local", has numbers for CPython. **Left to do:** browsers.
+[OWN_PAUSING.md](OWN_PAUSING.md), "Fuel in a local", has numbers for CPython. On x86-64 (`bench/pausing/browsers.ts 4`, 2026-12-25):
+
+| ms (unguarded pass, x86-64) | Chromium 158 | Firefox 159 | WebKit 27.2 |
+|---|---|---|---|
+| `dotScalar` / `dotSimd` | 5.7 / 1.1 | 17.0 / 5.0 | 16.0 / 6.0 |
+| `scanScalar` / `scanSimd` | 19.2 / 1.2 | 28.0 / 3.0 | 18.0 / 2.0 |
+| `memory` (plain / unguarded / exact traps) | 29.7 / 31.9 / 29.8 | 31.0 / 33.0 / 43.0 | 28.0 / 32.0 / 35.0 |
 
 ## D. Page checks end once the pages are there
 
@@ -82,8 +88,7 @@ without checks, in every domain:
 
 - In a public domain the first steps stay in the form with checks. The pages they touch are the advice for other devices' cold starts;
   later steps give none and readers keep the last.
-- While a program waits after its first step, what it lacks is loaded from this device's store, 64 pages at a time and never for longer than a
-  slice of the thread, for memories up to 256 MiB.
+- While a program waits after a saved step, what it lacks is loaded from this device's store — and from the remote host via `fetchNodes` when pages live only remotely — 64 pages at a time and never for longer than a slice of the thread, for memories up to 256 MiB (`wasm-lazy-memory.test.ts`).
 - Both forms import their memory, so the second is a new instance on the same memory. Nothing is copied. It also happens within a
   step when its last page arrives.
 - Without checks a save has to find what changed. Up to 128 MiB it compares with a copy of the last saved memory. Above that it keeps 16 bytes for
@@ -92,7 +97,7 @@ without checks, in every domain:
 Lines typed into CPython in a public domain (`bench/pausing/session.ts --public`, the same machine, the median of 15): `x = 1` takes 1.3 to
 1.5 ms, before 2.7 to 2.9; one that makes a dictionary of 20,000 strings 10 to 11 ms, before 13 to 15. A step so large that it is saved takes as long as before.
 
-**Left to do.** Pages that only a host has are not loaded in the background, so such a program keeps its checks until it has touched them all.
+**Done.** Pages that only a host has are now also loaded in the background via `fetchNodes` once a step parks on a saved checkpoint (stopping cleanly if the instance is taken or the host is offline).
 
 ## E. One kind of process
 
@@ -249,7 +254,7 @@ Compiled programs and the answers of pure runs are kept by their bytes now, not 
 | Limit | Now | Proposal |
 |---|---|---|
 | Fuel a device repeats to go on from a noted checkpoint | 500,000,000 and 32 steps | Measure: the fuel that takes a phone 200 ms |
-| Compiled code between page loads | Not kept by us | Check whether each browser keeps compiled code for `compileStreaming` from a service worker; if so, serve programs that way |
+| Compiled code between page loads | Not kept by us | Measured on x86-64 with 1.3 MiB `sqlite-cas.wasm`: raw `WebAssembly.compile` takes 3.8 / 15.0 / 5.0 ms (Chromium 158 / Firefox 159 / WebKit 27.2) vs 8.2 / 17.0 / 13.0 ms via Service Worker CacheStorage `compileStreaming`. Baseline JITs already outpace Service Worker IPC; keep direct `compileStreaming` from HTTP/CAS without a Service Worker cache layer |
 
 ## What it costs to leave it
 

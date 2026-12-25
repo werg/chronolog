@@ -18,7 +18,7 @@ export * from '@chronolog/kernel'
  * `session.open.*`, `kernel.*` timings, `envelope.decrypt`, ...) for diagnostics and benches.
  * Read them in the realm that runs the session (its Worker).
  */
-export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+export { perfCounters, resetPerfCounters, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 export {
   bytesToHex,
   hexToBytes,

@@ -58,6 +58,7 @@ import {
   freezeContinuationProgram,
   hasCompiledWasmContinuation,
   hydrateWarmContinuation,
+  isWarmContinuationParked,
   installCompiledWasmContinuation, isContinuationAdmitted,
   markPrecompiledContinuationProgram,
   peekWarmContinuationSnapshot,
@@ -4473,10 +4474,15 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     loans.clear()
     lent?.release()
     res.parkWarmInstance?.(key, snapshot, state, snapshotHashes)
-    // The rest of what it saved is loaded while it waits, if this device has it (never after a noted
-    // step: its memory is ahead of the saved one), so that it soon runs without page checks
+    // The rest of what it saved is loaded while it waits — from this device's store, and from the
+    // host via `fetchNodes` when pages live only remotely (never after a noted step: its memory is
+    // ahead of the saved one) — so that it soon runs without page checks.
     if (preferUnguardedWarm && state === undefined && memoryRoot !== undefined && res.absent !== undefined) {
-      const rest = lazyMerkleMemory(cas, memoryRoot, res.memory.byteLength, partition, undefined, true)
+      const fetchBg = options.fetchNodes === undefined ? undefined : async (hashes: readonly string[]) => {
+        if (!isWarmContinuationParked(program, key)) return
+        await options.fetchNodes!(hashes)
+      }
+      const rest = lazyMerkleMemory(cas, memoryRoot, res.memory.byteLength, partition, fetchBg, true)
       void hydrateWarmContinuation(program, key, rest).catch(() => undefined)
     }
   }

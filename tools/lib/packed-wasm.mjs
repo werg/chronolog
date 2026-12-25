@@ -11,6 +11,7 @@ export const packedSource = (before, bytes) => before + text(bytes, deflateRawSy
 
 /** Whether `source` is what `packedSource` makes. Another zlib may pack the same bytes differently, so what counts is what comes out. */
 export function packedMatches(source, before, bytes) {
-  const base64 = [...source.matchAll(/^ {4}'([^']*)',$/gmu)].map(m => m[1]).join('')
-  try { return source === before + text(bytes, base64) && inflateRawSync(Buffer.from(base64, 'base64')).equals(bytes) } catch { return false }
+  const normalized = source.replaceAll('\r\n', '\n')
+  const base64 = [...normalized.matchAll(/^ {4}'([^']*)',$/gmu)].map(m => m[1]).join('')
+  try { return normalized === before + text(bytes, base64) && inflateRawSync(Buffer.from(base64, 'base64')).equals(bytes) } catch { return false }
 }

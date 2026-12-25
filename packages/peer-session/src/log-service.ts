@@ -52,7 +52,7 @@ export {
 } from './object-bytes-store.js'
 
 /** Chronolog's process-wide work counters (QuickJS, SQLite, CBOR, hashing), for diagnostics. */
-export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+export { perfCounters, resetPerfCounters, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 export {
   createTopicGroup,
   createOrderedSignalLane,

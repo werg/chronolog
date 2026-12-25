@@ -42,13 +42,10 @@ import {
 } from '@chronolog/prolly'
 import {
   casRef,
-  diffMerklePageRoots,
-  MerklePageFile,
   openBlobDagSync,
   openContentList,
   parseCasRef,
   readBlobDagSync,
-  readMerklePageFile,
   resolvePackageRelativePath,
   tryDecodePackageNode,
   tryParseCasRef,
@@ -57,8 +54,14 @@ import {
   type ChronologPackageNode,
   type ContentAddressedStore,
   type ContentList,
-  type MerklePageSize,
 } from '@chronolog/records'
+import type * as MerklePagesModule from '@chronolog/records/merkle-pages'
+import type { MerklePageFile, MerklePageSize } from '@chronolog/records/merkle-pages'
+
+let merklePagesModule: typeof MerklePagesModule | null = null
+async function loadMerklePages(): Promise<typeof MerklePagesModule> {
+  return merklePagesModule ??= await import('@chronolog/records/merkle-pages')
+}
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -1251,6 +1254,9 @@ export class QuickJsSandbox {
             }
           }
           const qjs = getLoadedQuickJsModule(this.#wasmModule) ?? await loadQuickJsModule(this.#wasmModule)
+          if (Object.hasOwn(input.builtins, 'chronolog:pages') && merklePagesModule === null) {
+            await loadMerklePages()
+          }
           if (this.#vmImages && (!hasVmImageSlot(this.#wasmModule, 0) || !hasVmImageSlot(this.#wasmModule, 1))) {
             await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
           }
@@ -1260,6 +1266,7 @@ export class QuickJsSandbox {
         } catch (err) {
           if (err instanceof MissingPageFileError) {
             const readPartitions: readonly CasPartition[] = readPartition === 'public' ? ['public'] : [input.casPartition, 'public']
+            const { readMerklePageFile } = await loadMerklePages()
             const loaded = await readMerklePageFile(input.cas, err.pageFileRoot, readPartitions, err.pageSize)
             if (loaded !== null) {
               this.#machineLogs.get(input)?.preloadedFiles.set(err.pageFileRoot, loaded)
@@ -2295,6 +2302,11 @@ export class QuickJsSandbox {
             })
           }
           if (builtin === 'chronolog:pages') {
+            if (merklePagesModule === null) {
+              latchInterruption(new HostReadPendingError('merklePages', async () => { await loadMerklePages() }))
+              return
+            }
+            const pagesMod = merklePagesModule
             if ((registeredBuiltins & 16) !== 0) return
             registeredBuiltins |= 16
             const lenientUtf8 = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -2316,7 +2328,7 @@ export class QuickJsSandbox {
               const opts = JSON.parse(exactString(optsJsonH)) as { pageSize?: number; readOnly?: boolean }
               const readOnly = input.readOnly || opts.readOnly === true
               if (rootHash !== null) reportRootRead(rootHash)
-              const file = metered.run(meterNodes, () => new MerklePageFile({
+              const file = metered.run(meterNodes, () => new pagesMod.MerklePageFile({
                 dbRoot: rootHash,
                 cas: metered.cas,
                 partition: writePartition,
@@ -2392,7 +2404,7 @@ export class QuickJsSandbox {
               if (fromHash !== null) reportRootRead(fromHash)
               if (toHash !== null) reportRootRead(toHash)
               try {
-                const diff = metered.run(meterNodes, () => diffMerklePageRoots(metered.cas, fromHash, toHash, readPartition))
+                const diff = metered.run(meterNodes, () => pagesMod.diffMerklePageRoots(metered.cas, fromHash, toHash, readPartition))
                 const text = JSON.stringify(diff)
                 chargeBytes(text.length)
                 return ctx.newString(text)

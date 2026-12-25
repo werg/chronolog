@@ -81,8 +81,9 @@ export const STANDALONE_SPECS = {
       index: 'packages/records/src/index.ts',
       native: 'packages/records/src/native.ts',
       'indexeddb-browser': 'packages/records/src/indexeddb-bytes-store.ts',
+      'merkle-pages': 'packages/records/src/merkle-pages.ts',
     },
-    portableEntries: ['index', 'indexeddb-browser'],
+    portableEntries: ['index', 'indexeddb-browser', 'merkle-pages'],
     keywords: ['chronolog', 'cas', 'merkle-dag', 'storage', 'sqlite', 'indexeddb'],
     async smokeTest(dir) {
       runNode(dir, `
