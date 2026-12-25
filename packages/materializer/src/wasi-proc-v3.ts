@@ -2290,6 +2290,8 @@ interface SharedProcState {
   readonly vfs: DemandVfs
   readonly fuel: FuelMeter
   readonly writesAllowed: ReadonlySet<string>
+  /** The run's first process was started with `UID=0`: it writes files whatever their mode. */
+  superuser: boolean
   readonly stagedWrites: Record<string, { command: string; arguments: JsonValue }[]>
   /** What each write staged takes, in the order they were staged (`posix-processes-v1`). */
   readonly stagedSizes: number[]
@@ -3006,6 +3008,9 @@ function buildProcessHost(
         return ERRNO_SUCCESS
       }
       if (trunc && st.readOnly) return ERRNO_ROFS
+      // A file without its owner's write bit is opened to read. One made here is written through this descriptor, whatever mode it gets
+      const sealed = !st.readOnly && (st.mode & 0o200) === 0 && !shared.superuser
+      if (sealed && (trunc || (rightsBase & 64n) !== 0n)) return ERRNO_ACCES
       if (!trunc && (rightsBase & 2n) !== 0n) shared.vfs.noteRead(full)
       const content = trunc ? shared.vfs.file(new Uint8Array(0)) : shared.vfs.open(full)
       if (trunc) {
@@ -3013,7 +3018,7 @@ function buildProcessHost(
         if (rc !== ERRNO_SUCCESS) return rc
       }
       procState.nextFd = fd + 1
-      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data: new Uint8Array(0), content })
+      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly && !sealed, append, offset: 0, data: new Uint8Array(0), content })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return ERRNO_SUCCESS
     },
@@ -4261,6 +4266,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           vfs,
           fuel,
           writesAllowed,
+          superuser: false,
           stagedWrites: Object.create(null) as SharedProcState['stagedWrites'],
           stagedSizes: [],
           lookupUser: wasiProcUsers(context),
@@ -4321,6 +4327,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0], 'root')
+          shared.superuser = { ...exec.defaults, ...env }.UID === '0'
           let res: JobEnd
           try {
             // The root program and those the top of the job starts are compiled before they run, not by stopping the run

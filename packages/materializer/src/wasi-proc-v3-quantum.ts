@@ -2954,7 +2954,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_filestat_get: fdStat,
-    path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rb: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
+    path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, rights: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
       // `O_CREAT` of a directory's name makes nothing
       const full = resolveRel(dirFd, pathPtr, pathLen, (oflags & 1) === 0 ? undefined : full => {
         const above = kindAt(full.slice(0, full.lastIndexOf('/')) || '/')
@@ -3064,6 +3064,9 @@ function buildQuantumWasiHost(init: {
       if (directory && existing?.kind !== 'dir') return 54 // ENOTDIR
       if (existing?.kind === 'dir' && (creat || trunc)) return 31 // EISDIR
       const kind = existing?.kind === 'dir' ? 'dir' : 'file'
+      // As in a one-shot run: a file without its owner's write bit is opened to read, but by a job of `UID=0`
+      const sealed = kind === 'file' && existing?.mode !== undefined && (existing.mode & 0o200) === 0 && init.state.env.UID !== '0'
+      if (sealed && (trunc || (rights & 64n) !== 0n)) return 2 // EACCES
       const dirty = existing === null || trunc
       const content = kind === 'dir' ? undefined : dirty ? emptyFile() : driveFile(sub, existing)
       if (dirty) {
@@ -3072,7 +3075,7 @@ function buildQuantumWasiHost(init: {
         deleted.delete(sub)
       }
       me.nextFd = fd + 1
-      me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file', append, dirty })
+      me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && !sealed, append, dirty })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     },

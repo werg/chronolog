@@ -324,6 +324,8 @@ pub struct Shared {
     pub executables: Vec<Executable>,
     pub(crate) spawn_count: u32,
     pub writes_allowed: Vec<String>,
+    /// The run's first process was started with `UID=0`: it writes files whatever their mode.
+    pub superuser: bool,
     /// Staged topic writes, in first-write topic order.
     pub staged: Vec<(String, Vec<Json>)>,
     pub queries_log: bool,
@@ -1392,7 +1394,7 @@ impl Process {
             | ("wasi_snapshot_preview1", "proc_raise") => Ok(ERRNO_NOSYS),
             // A drive holds no two names of one file
             ("wasi_snapshot_preview1", "path_link") => Ok(ERRNO_PERM),
-            ("wasi_snapshot_preview1", "path_open") => self.path_open(sh, inst, s(0), u(2), u(3), s(4), s(7), u(8)),
+            ("wasi_snapshot_preview1", "path_open") => self.path_open(sh, inst, s(0), u(2), u(3), s(4), big(5) as u64, s(7), u(8)),
             ("wasi_snapshot_preview1", "path_filestat_get") => {
                 sh.charge_host(inst, u64::from(u(3)))?;
                 let full = match self.resolve_there(sh, inst.memory(), s(0), u(2), u(3))? {
@@ -1850,7 +1852,7 @@ impl Process {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn path_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, dir_fd: i32, path_ptr: u32, path_len: u32, oflags: i32, fdflags: i32, out_fd: u32) -> HostResult {
+    fn path_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, dir_fd: i32, path_ptr: u32, path_len: u32, oflags: i32, rights: u64, fdflags: i32, out_fd: u32) -> HostResult {
         sh.charge_host(inst, u64::from(path_len))?;
         // `O_CREAT` of a directory's name makes nothing
         let found = if oflags & 1 == 0 {
@@ -1926,6 +1928,11 @@ impl Process {
         if trunc && st.read_only {
             return Ok(ERRNO_ROFS);
         }
+        // A file without its owner's write bit is opened to read. One made here is written through this descriptor
+        let sealed = !st.read_only && st.mode & 0o200 == 0 && !sh.superuser;
+        if sealed && (trunc || rights & 64 != 0) {
+            return Ok(ERRNO_ACCES);
+        }
         let (data, base) = if trunc {
             Default::default()
         } else {
@@ -1940,7 +1947,7 @@ impl Process {
                 return Ok(rc);
             }
         }
-        let mut desc = OpenFd::new(FdKind::File, &full, !st.read_only, append, data);
+        let mut desc = OpenFd::new(FdKind::File, &full, !st.read_only && !sealed, append, data);
         desc.base = base;
         self.install(sh, fd, desc);
         set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;

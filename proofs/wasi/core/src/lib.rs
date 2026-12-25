@@ -75,6 +75,7 @@ pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
         ..Default::default()
     };
     sh.vfs.log_files = inv.queries_log;
+    sh.superuser = inv.env.iter().any(|(name, value)| name == "UID" && value == "0");
     sh.set_limit(inv.max_fuel);
     // The run's first program runs within its package's fuel budget.
     let own = sh.within(None, inv.program_limits.max_fuel);

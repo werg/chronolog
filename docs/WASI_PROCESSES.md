@@ -348,6 +348,13 @@ The local namespace is bounded to 128 endpoints with 64 KiB socket receive rings
 a file there is `ENOTDIR`, and `path_open` with `O_CREAT` makes nothing (`EISDIR`). The empty path is
 `ENOENT`. `fd_sync` and `fd_datasync` of a descriptor that is not open are `EBADF`.
 
+A file whose mode lacks its owner's write bit (`chmod 444`; a drive can hold one from an earlier run) is
+opened to read only: asking for the write right or for `O_TRUNC` is `EACCES`, in every run, long-running
+program and proof. A descriptor opened before the mode changed still writes, as does the one that made the
+file, whatever mode it asked for. A run or job whose first process was started with `UID=0` in its
+environment (how the OS marks `sudo`) is not refused; what a program sets for itself or a child later does
+not count. Directories, reading and running are not governed by modes, and neither are removing and renaming.
+
 ## Processes as POSIX programs expect
 
 A one-shot descriptor with `processes: 'posix-processes-v1'` runs shells, `make` and `configure`
