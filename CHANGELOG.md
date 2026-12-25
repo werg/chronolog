@@ -6,6 +6,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+### Outer shell
+
+### On-log modules
+
+## [0.4.0] - 2026-12-25
+
 ### What an app has to change
 
 A log of an earlier version isn't opened. Make it anew. Each line: what is gone, and what does it now.
