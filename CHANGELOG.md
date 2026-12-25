@@ -177,7 +177,17 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   step since was given. The device that keeps the program goes on in it; another makes those steps again and checks that they
   end there. A step's output may therefore have no `memoryRoot`. `quantum.save: true` makes a step save (docs/WASI_PROCESSES.md,
   "What a step saves").
-- **A program that forks needs no build of its own.** `compileWasmFork` is gone. In a run with `processes: 'posix-processes-v1'` any program that imports `wasi_ext.fork` stops at the call and goes on from its frames, once in its own instance and once in the copy. The first argument of `fork` is no longer used, and the frames may be as many as calls may nest. The form such a program runs in is kept like other builds: `lowering: 'fork'` of `wasiProcV3Build` and `wasiProcV3BuildKey`.
+- **A program that forks needs no build of its own.** `compileWasmFork` is gone. In a one-shot run any program that imports `wasi_ext.fork` stops at the call and goes on from its frames, once in its own instance and once in the copy. The first argument of `fork` is no longer used, and the frames may be as many as calls may nest. The form such a program runs in is kept like other builds: `lowering: 'stopping'` of `wasiProcV3Build` and `wasiProcV3BuildKey`.
+- **The processes of a command take turns.** Before, a child ran to its end inside the call that started it, and one that had to wait
+  was undone and run again. Now each stops where it waits, and another goes on (docs/WASI_PROCESSES.md, "Who runs"): programs that answer
+  each other over pipes work, a command goes on after its first process ends, 4,096 processes live at a time in any depth, and nothing runs
+  twice. A pipe holds 64 KiB, also in a run without `processes`, which has `fork`, `O_NONBLOCK` and no count of its processes now either.
+  Results change: the order in which processes write, what they use, and `wasi:deadlock` where nobody can go on. The program that proves
+  runs follows the same rules, and proves runs that fork.
+  A write to a pipe that waits goes in as room comes and answers with all of it, as on Linux. A native engine
+  (`runWithEngine`) is no longer given programs that other processes start or that start others.
+- **Breaking: pin the `stopping` build of a program that others start** (`wasiProcV3Build(…, { lowering: 'stopping' })`; `fork` is
+  gone). A pinned `static` build is not taken for these. The `stopping` one is taken wherever a program runs, so a package needs no other.
 - **Functions with up to 16,000 locals nest as deep as any other** in a program that can be stopped. Those of more than 8,000 went only as deep as in a one-shot run.
 - **A page's worker starts without the code for links between devices.** It is a file of its own, asked for as the session opens, and nothing waits for it. Until it is there `app.peers.list()` is empty, and `connect`, `attach` and `settled` wait for it.
 - **A batch program can say that a refusal is for good** (`lasts` of a `BatchOutcome`): no later state and no later time makes the entry good, so nobody has to wait for it.

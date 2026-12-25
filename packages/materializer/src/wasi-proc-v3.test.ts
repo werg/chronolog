@@ -849,7 +849,7 @@ it('bounds pipe slots and refuses bad pointers and invalid dup2 without leaking 
     ...args.flatMap(i32Const), 0x10, fn, ...i32Const(errno), 0x47, 0x04, 0x40, 0x00, 0x0b,
   ]
   const body = [0, ...check([65532], 0, 21), ...check([1, 1024], 1, 8), ...check([4, 1], 1, 8),
-    ...Array.from({ length: 64 }, () => check([0], 0, 0)).flat(), ...check([0], 0, 33), 0x0b]
+    ...Array.from({ length: 510 }, () => check([0], 0, 0)).flat(), ...check([0], 0, 33), 0x0b]
   const module = Uint8Array.from([
     0, 97, 115, 109, 1, 0, 0, 0,
     ...section(1, [3, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
@@ -858,7 +858,7 @@ it('bounds pipe slots and refuses bad pointers and invalid dup2 without leaking 
     ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 2]),
     ...section(10, [1, ...uleb(body.length), ...body]),
   ])
-  expect((await runEhWasi(module, 10_000)).output).toMatchObject({ exitCode: 0 })
+  expect((await runEhWasi(module, 100_000)).output).toMatchObject({ exitCode: 0 })
   expect((await runEhWasi(module, 16)).output).toEqual({ rejected: 'wasi:fuel_exhausted' })
 })
 

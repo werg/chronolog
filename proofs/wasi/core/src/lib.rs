@@ -22,6 +22,7 @@ pub mod cas;
 pub mod host;
 pub mod json;
 pub mod meter;
+pub mod schedule;
 pub mod statement;
 pub mod vfs;
 #[cfg(feature = "reference")]
@@ -76,7 +77,8 @@ pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
     sh.vfs.log_files = inv.queries_log;
     sh.set_limit(inv.max_fuel);
     // The run's first program runs within its package's fuel budget.
-    sh.enter(inv.program_limits.max_fuel);
+    let own = sh.within(None, inv.program_limits.max_fuel);
+    sh.run_for(own);
     let launch = Launch { args: core::mem::take(&mut inv.args), env: core::mem::take(&mut inv.env), cwd: core::mem::take(&mut inv.cwd) };
     (header, sh, launch, core::mem::take(&mut inv.stdin))
 }
@@ -91,7 +93,6 @@ pub fn classify(sh: &mut Shared, inst: &mut dyn Instance, end: End) -> Result<i3
         }
         End::Rejected => Err(Stop::ModuleRejected),
         End::Stopped(Stop::Exit(code)) => Ok(code),
-        End::Stopped(Stop::Trapped) => Err(Stop::Fault(String::from("ENGINE: a propagated trap needs the instance's depth"))),
         End::Stopped(other) => Err(other),
         End::Trap { depth, grow_refused } => {
             if grow_refused {
@@ -117,10 +118,9 @@ pub fn js_trim(s: &str) -> &str {
     s.trim_matches(ws)
 }
 
-/// Map the root's ending onto the runtime's outcome and build the journal. `root_fuel` is the
-/// root instance's fuel global at the end (`None` when no instance ran). An `Err` means the
+/// Map the root's ending onto the runtime's outcome and build the journal. An `Err` means the
 /// runtime would raise a host error rather than report an outcome: nothing is proved.
-pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink: Option<usize>, root_fuel: Option<i64>, result: Result<i32, Stop>) -> Result<Finished, String> {
+pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink: Option<usize>, result: Result<i32, Stop>) -> Result<Finished, String> {
     let outside = |what: &str| alloc::format!("UNSUPPORTED_IMPORT: {what} is outside the provable posix/v1 profile");
     let outcome = match result {
         Ok(code) => Outcome::Exit(code),
@@ -130,6 +130,8 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         Err(Stop::StackExhausted) => Outcome::StackExhausted,
         Err(Stop::Trapped) => Outcome::Trapped,
         Err(Stop::ModuleRejected) => Outcome::ModuleRejected,
+        Err(Stop::Deadlock) => Outcome::Deadlock,
+        Err(Stop::Turn(_)) => return Err(String::from("HOST_FAULT: a process that waits is no end of a run")),
         Err(Stop::Unsupported(what)) => return Err(outside(&what)),
         Err(Stop::Fault(what)) => return Err(alloc::format!("HOST_FAULT: {what}")),
         Err(Stop::Refused { errno, .. }) => return Err(alloc::format!("HOST_FAULT: a refused call ({errno}) reached the run's end")),
@@ -145,8 +147,7 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         fuel_used: match outcome {
             Outcome::FuelExhausted => header.max_fuel,
             Outcome::ModuleRejected => 0,
-            // The root's counter holds what is left of its budget, above its floor.
-            _ => (header.max_fuel as i128 - i128::from(root_fuel.map_or(header.max_fuel as i64, |f| f + sh.budget.floor as i64))) as u64,
+            _ => sh.used(),
         },
         reads: json::Json::Null,
     };

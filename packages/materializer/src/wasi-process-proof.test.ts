@@ -31,7 +31,7 @@ describe('wasi-proc-v3 process proof statements', () => {
   it('covers every outcome and the drive, pipe, spawn and recorded-read profile', () => {
     const proven = cases.filter(c => c.journal !== undefined)
     const outcomes = new Set(proven.map(c => parseWasiProcessJournal(c.journal!).outcome))
-    expect([...outcomes].sort()).toEqual(['exit', 'fuel_exhausted', 'module_rejected', 'stack_exhausted', 'trapped'])
+    expect([...outcomes].sort()).toEqual(['deadlock', 'exit', 'fuel_exhausted', 'module_rejected', 'stack_exhausted', 'trapped'])
     expect(cases.some(c => c.unprovable !== undefined)).toBe(true)
     const input = (name: string) => cases.find(c => c.name === name)!.input as { drive: { nodes: unknown[] }; executables: unknown[]; answers: unknown[]; users: unknown[] }
     expect(input('drive-write').drive.nodes.length).toBeGreaterThan(0)

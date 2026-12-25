@@ -9,6 +9,7 @@
 risc0_zkvm::guest::entry!(main);
 
 use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop};
+use chronolog_wasi_proof_core::schedule::ProcessEnd;
 use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude as finish, root_process, setup, End};
 use risc0_zkvm::guest::env;
@@ -42,8 +43,8 @@ struct State {
 struct NoChildren;
 
 impl Spawner for NoChildren {
-    fn spawn(&mut self, _: &mut Shared, _: usize, child: Process) -> (Result<i32, Stop>, Option<Process>) {
-        (Err(Stop::Unsupported("a child process in a jet (the reference image proves runs with children)".into())), Some(child))
+    fn spawn(&mut self, _: &mut Shared, _: usize, _: Process, _: Option<usize>) -> Result<ProcessEnd, Stop> {
+        Err(Stop::Unsupported("a child process in a jet (the reference image proves runs with children)".into()))
     }
 }
 
@@ -78,8 +79,7 @@ impl Instance for JetInstance {
 fn conclude(end: End) -> ! {
     let st = state();
     let result = classify(&mut st.shared, &mut JetInstance, end);
-    let fuel = JetInstance.fuel();
-    let finished = finish(&st.header, &st.id, &mut st.shared, Some(st.process.sink), Some(fuel), result).unwrap_or_else(|e| panic!("{e}"));
+    let finished = finish(&st.header, &st.id, &mut st.shared, Some(st.process.sink), result).unwrap_or_else(|e| panic!("{e}"));
     env::commit_slice(&finished.journal);
     env::exit(0)
 }
@@ -96,7 +96,7 @@ pub extern "C" fn chronolog_jet_host_call(module: *const u8, module_len: u32, fi
     let st = state();
     match st.process.call(&mut st.shared, &mut NoChildren, &mut JetInstance, module, field, args) {
         Ok(v) => u64::from(v),
-        Err(stop) => conclude(End::Stopped(stop)),
+        Err(stop) => conclude(End::Stopped(stop.alone())),
     }
 }
 

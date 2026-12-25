@@ -214,10 +214,12 @@ as large as those of a full stack can be, which is known from the module.
 
 ### 8. A fork is a stop that goes on twice
 
-In a run that may fork (docs/WASI_PROCESSES.md, "Fork") a program that imports `wasi_ext.fork` is compiled with `forks`. It
-stops at that call alone, when the host answers `FORK_STOPS`, and never waits. The host keeps memory, globals and frames, runs
-the copy from them in an instance of its own, and then goes on with the first one where it stopped. Each asks `fork` once
-more when it goes on and gets its answer then. All of it happens within the run, without a wait (`StoppableCalls.runNow`).
+In a one-shot run (docs/WASI_PROCESSES.md, "Who runs") a program that others started, or that can start or wait for others, is compiled
+with `forks`. It stops where it waits, when the host answers `CALL_STOPS`, and after it started a child or gave way. `EAGAIN` is an
+answer like any other there, so a call that does not wait is made once. The host keeps the frames, runs who is next, and goes on
+with the first one where it stopped. It makes the call again then, as often as the host says to stop. For a `fork` the host keeps memory
+and globals too and runs the copy from them in an instance of its own; each asks `fork` once more and gets its own answer.
+All of it happens within the run (`StoppableCalls.runNow`).
 What is run, stored and hashed as the program is its source: the build (`wasm-fork-build.ts`) is one more thing made of it.
 
 ## A frame

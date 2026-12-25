@@ -14,6 +14,8 @@ import { WASI_PROC_V3_BUILD_FORMAT, WASM_CONTINUATION_BUILD_FORMAT, wasiProcV3Bu
 import { HOST_READS } from './reducer-host.js'
 import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { WASM_COMPILE_BUDGET } from './wasm-compile-budget.js'
 import {
@@ -242,8 +244,8 @@ describe('one-shot builds', () => {
     const taking: WasiProgramBuilds = { find: (_k, pinned) => { asked.push(pinned); return pinned?.slice('cas:sha256-'.length) }, built: () => {} }
     const taken = await run({ [key]: make(counter) }, { builds: taking })
     expect(taken.taken).toBe(1)
-    // Asked as a dynamic main, which has no pin here, and as what it is
-    expect(asked).toEqual([undefined, taken.pinned[key]])
+    // Asked as what it is, and as the kinds it might be, which have no pin here
+    expect(asked).toEqual([taken.pinned[key], undefined, undefined])
     // A package an input names pins nothing: only the descriptor's pin vouches.
     const fromInputs = await run({ [key]: make(other) }, { inInputs: true })
     expect(fromInputs.output).toEqual(plain.output)
@@ -273,6 +275,41 @@ describe('one-shot builds', () => {
     expect(await run(device)).toEqual(built)
     // A policy that has this device build it again needs the source, and says which content is missing
     await expect(run(device, store())).rejects.toMatchObject({ hash: computeBlobDagHash(counter) })
+  })
+
+  it('takes the form that stops wherever a program runs: as the first of a run, started by another, and in a step of a resident one', async () => {
+    const key = (lowering: 'static' | 'stopping') => wasiProcV3BuildKey(computeBlobDagHash(counter), { maxMemoryBytes: MEMORY, lowering })
+    const parent = wasm(`(module
+      (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+      (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+      (memory (export "memory") 1) (data (i32.const 64) "/pkg/p")
+      (func (export "_start")
+        (if (call $spawn (i32.const 64) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 128)) (then (unreachable)))
+        (if (call $wait (i32.load (i32.const 128)) (i32.const 132) (i32.const 0)) (then (unreachable)))
+        (if (i32.load (i32.const 132)) (then (unreachable)))))`)
+    const run = async (how: 'first' | 'child' | 'resident', lowering?: 'static' | 'stopping') => {
+      cold()
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const builds = lowering === undefined ? {} : { [key(lowering)]: casRef((await putBlobDag(cas, wasiProcV3Build(counter, { maxMemoryBytes: MEMORY, lowering }))).hash) }
+      const pkg = casRef((await putPackageDag(cas, {
+        runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': counter }, wasm: { entry: 'bin/p.wasm', abi: 'wasi-proc-v3' }, tool: { bin: { p: 'bin/p.wasm' }, builds },
+      })).hash)
+      const program = how === 'first' ? pkg : how === 'child' ? casRef((await putBlobDag(cas, parent)).hash)
+        : await putWasmContinuationProgram(cas, await compileWasmContinuation(parent, { allowWasi: true, maxMemoryBytes: MEMORY, stackMemoryBytes: 64 * 1024 }), 'public')
+      resetPerfCounters()
+      const { output } = await executeWasiProcV3({
+        cas, partition: 'public', context: {}, inputs: how === 'resident' ? { quantum: { entry: '_start', quantumFuel: FUEL } } : { args: ['p'] },
+        descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: { p: pkg }, maxMemoryBytes: MEMORY, maxFuel: FUEL },
+      })
+      return { output, taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
+    }
+    for (const how of ['first', 'child', 'resident'] as const) {
+      const without = await run(how)
+      expect(without.output).toMatchObject({ stdout: 'ok\n' })
+      expect(await run(how, 'stopping')).toEqual({ output: without.output, taken: 1 })
+      // The other form has no place to stop at, which a program that another starts needs
+      expect(await run(how, 'static')).toEqual({ output: without.output, taken: how === 'child' ? 0 : 1 })
+    }
   })
 
   it('pins a build\'s bytes: a change to lowering or metering that changes them needs a new WASI_PROC_V3_BUILDER', () => {

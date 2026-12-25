@@ -60,6 +60,130 @@ fn refused(bytes: &[u8]) -> Stop {
     Stop::ModuleRejected
 }
 
+/// The calls a program makes to run others, or to let them run (`callsProcesses`).
+fn process_call(module: &str, name: &str) -> bool {
+    match module {
+        "wasi_ext" => matches!(name, "fork" | "posix_spawn" | "pipe" | "waitpid" | "setsid"),
+        _ => module == "wasi_snapshot_preview1" && name == "sched_yield",
+    }
+}
+
+/// Of a function that the pass surely gives a form that stops: its size, its locals, and locals × control constructs.
+/// The largest there are in programs people use stay far below.
+const STOPPING_SIZE: usize = 1 << 20;
+const STOPPING_LOCALS: u64 = 20_000;
+const STOPPING_PAIRS: u64 = COMPILE_BUDGET >> 4;
+
+/// Whether the runtime may have no form of a program that stops where it waits (`wasm-pausing.ts` refuses reference
+/// values, several tables, segments used while it runs, and functions that grow too large): such a program lets others run
+/// from inside its calls, in another order, or cannot `fork`. Says so of some that have one. `child`: another started it.
+pub fn may_run_whole(bytes: &[u8], child: bool) -> Result<bool, Rejected> {
+    let sections = sections(bytes)?;
+    let (mut types, mut functions) = (Vec::new(), Vec::new());
+    let mut asks = child;
+    for (id, mut r) in sections {
+        if matches!(id, 0 | 8 | 12) {
+            continue;
+        }
+        let n = r.u32()?;
+        if id == 10 && !asks {
+            return Ok(false);
+        }
+        if matches!(id, 4 | 5) && n > 1 {
+            return Ok(true);
+        }
+        for i in 0..n as usize {
+            match id {
+                1 => {
+                    r.byte()?;
+                    let (params, results) = (r.vector()?, r.vector()?);
+                    if params.iter().chain(results).any(|&t| meter::is_ref(t)) {
+                        return Ok(true);
+                    }
+                    types.push(params.len() as u64);
+                }
+                2 => {
+                    asks |= process_call(r.name()?, r.name()?);
+                    if r.byte()? != 0 {
+                        return Ok(true);
+                    }
+                    r.u32()?;
+                }
+                3 => functions.push(r.u32()?),
+                4 => {
+                    if r.byte()? != 0x70 {
+                        return Ok(true);
+                    }
+                    minimum(&mut r)?;
+                }
+                5 => {
+                    minimum(&mut r)?;
+                }
+                6 => {
+                    if meter::is_ref(r.byte()?) {
+                        return Ok(true);
+                    }
+                    r.byte()?;
+                    constant(&mut r, &[])?;
+                }
+                7 => {
+                    if r.name()?.starts_with("__chronolog_pause") {
+                        return Ok(true);
+                    }
+                    r.byte()?;
+                    r.u32()?;
+                }
+                9 => {
+                    let flags = r.u32()?;
+                    if flags & 3 == 1 || flags & 3 == 2 && r.u32()? != 0 {
+                        return Ok(true);
+                    }
+                    if flags & 1 == 0 {
+                        constant(&mut r, &[])?;
+                    }
+                    if flags & 3 != 0 {
+                        r.byte()?;
+                    }
+                    for _ in 0..r.u32()? {
+                        if flags & 4 == 0 {
+                            r.u32()?;
+                        } else {
+                            if !matches!(r.peek(), Some(0xd0 | 0xd2)) {
+                                return Ok(true);
+                            }
+                            constant(&mut r, &[])?;
+                        }
+                    }
+                }
+                10 => {
+                    let size = r.u32()? as usize;
+                    let end = r.pos + size;
+                    let mut locals = functions.get(i).and_then(|&t| types.get(t as usize)).copied().unwrap_or(0);
+                    for _ in 0..r.u32()? {
+                        locals += u64::from(r.u32()?);
+                        if meter::is_ref(r.byte()?) {
+                            return Ok(true);
+                        }
+                    }
+                    match plain_constructs(&mut r, end)? {
+                        Some(n) if size <= STOPPING_SIZE && locals <= STOPPING_LOCALS && locals * n <= STOPPING_PAIRS => {}
+                        _ => return Ok(true),
+                    }
+                }
+                _ => {
+                    if r.u32()? == 1 {
+                        return Ok(true);
+                    }
+                    constant(&mut r, &[])?;
+                    let length = r.u32()?;
+                    r.skip(length as usize)?;
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Each section of a module, by id.
 fn sections(bytes: &[u8]) -> Result<Vec<(u8, Reader<'_>)>, Rejected> {
     let mut top = Reader::new(bytes);
@@ -256,6 +380,32 @@ impl<'a> Module<'a> {
                 && *results == returned
         })
     }
+}
+
+/// `constructs` of a function that handles no reference and changes no segment while it runs, else `None`.
+fn plain_constructs(r: &mut Reader, end: usize) -> Result<Option<u64>, Rejected> {
+    let mut n = 0;
+    while r.pos < end {
+        let op = r.byte()?;
+        let reference = match op {
+            0x02..=0x04 => r.peek().is_some_and(meter::is_ref),
+            // A `select` with a type names one
+            0x1c => {
+                let types = r.vector()?;
+                if types.iter().any(|&t| meter::is_ref(t)) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            _ => matches!(op, 0x25 | 0x26 | 0xd0..=0xd2),
+        };
+        n += u64::from(matches!(op, 0x02..=0x04));
+        let sub = meter::skip_immediates(r, op)?;
+        if reference || op == 0xfc && matches!(sub, 8 | 9 | 12..=17) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(n))
 }
 
 /// The control constructs of a function's code, which ends at `end`.

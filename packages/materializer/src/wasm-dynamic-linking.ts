@@ -112,12 +112,8 @@ export function isDynamicMain(bytes: Uint8Array): boolean {
   return importsFunction(bytes, (module, name) => module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name))
 }
 
-/** Whether a program imports `wasi_ext.fork`: the host then copies its instances itself. */
-export function importsFork(bytes: Uint8Array): boolean {
-  return importsFunction(bytes, (module, name) => module === 'wasi_ext' && name === 'fork')
-}
-
-function importsFunction(bytes: Uint8Array, matches: (module: string, name: string) => boolean): boolean {
+/** Whether a program imports a function that `matches`. */
+export function importsFunction(bytes: Uint8Array, matches: (module: string, name: string) => boolean): boolean {
   for (const s of sections(bytes, false)) {
     if (s.id !== 2) continue
     const r = new WasmReader(s.body)

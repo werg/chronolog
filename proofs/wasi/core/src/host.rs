@@ -16,8 +16,10 @@
 //! not safe integers.
 
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
+use crate::schedule::{Blocked, End as PipeSide, PipeEnd, ProcessEnd, ProcessSchedule};
 use crate::vfs::{self, NodeKind, Stat, Vfs};
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -30,8 +32,7 @@ pub const MAX_STDIO_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SPAWN_DEPTH: u32 = 16;
 const MAX_SPAWN_COUNT: u32 = 128;
 const MAX_FDS: i32 = 1024;
-const MAX_ENDPOINTS: usize = 128;
-const PIPE_CAPACITY: u64 = 4 * 1024 * 1024;
+const MAX_ENDPOINTS: usize = 8192;
 
 const ERRNO_SUCCESS: u32 = 0;
 const ERRNO_ACCES: u32 = 2;
@@ -47,7 +48,6 @@ const ERRNO_MFILE: u32 = 33;
 const ERRNO_NOENT: u32 = 44;
 const ERRNO_NOSPC: u32 = 51;
 const ERRNO_NOSYS: u32 = 52;
-const ERRNO_NOTCONN: u32 = 53;
 const ERRNO_NOTDIR: u32 = 54;
 const ERRNO_NOTTY: u32 = 59;
 const ERRNO_PIPE: u32 = 64;
@@ -65,11 +65,11 @@ pub trait Instance {
     fn set_fuel(&mut self, value: i64);
 }
 
-/// Runs a child process to completion on the same engine.
+/// Runs a job inside a call (`chronolog_proc.spawn`) on the same engine.
 pub trait Spawner {
-    /// Run `executables[exe]` as `child`: its exit code or how it ended, and the finished child
-    /// (`None` only when it never existed). The child's descriptor table is released by the caller.
-    fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process) -> (Result<i32, Stop>, Option<Process>);
+    /// Run `executables[exe]` as `child` and what it starts, with the running budget: how it ended. `caller`: the
+    /// budget of the process that asked.
+    fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process, caller: Option<usize>) -> Result<ProcessEnd, Stop>;
 }
 
 /// The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux.
@@ -91,6 +91,10 @@ pub enum Stop {
     Trapped,
     /// `WasmModuleRejectedError` (a child module the rewriter refused or without `_start`).
     ModuleRejected,
+    /// Nobody can go on (`WasiDeadlockError`).
+    Deadlock,
+    /// The process stops for others (`ProcessTurn.stop`), which the job goes on with.
+    Turn(Box<Turn>),
     /// The runtime would serve this import from state the `posix/v1` profile does not model.
     Unsupported(String),
     /// What the program passed cannot be used (`GuestCallError`): its call answers `errno`
@@ -98,6 +102,32 @@ pub enum Stop {
     Refused { errno: u32, read: u64 },
     /// The runtime would throw a host error, which is not an outcome.
     Fault(String),
+}
+
+/// Why a process stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Turn {
+    /// It waits, and then makes the call again.
+    Again,
+    /// It goes on after the call.
+    After,
+    Fork { pid_out: u32 },
+    Start { exe: usize, launch: Launch, table: Table, max_fuel: Option<u64>, pid_out: u32 },
+}
+
+fn turn<T>(how: Turn) -> Result<T, Stop> {
+    Err(Stop::Turn(Box::new(how)))
+}
+
+impl Stop {
+    /// How a stop ends a run of an engine that has one process, and can start no other.
+    pub fn alone(self) -> Stop {
+        match self {
+            Stop::Turn(how) if *how == Turn::Again => Stop::Deadlock,
+            Stop::Turn(_) => Stop::Unsupported("a child process in a jet (the reference image proves runs with children)".into()),
+            other => other,
+        }
+    }
 }
 
 type HostResult = Result<u32, Stop>;
@@ -138,12 +168,10 @@ pub struct Executable {
     pub limits: Limits,
 }
 
-/// The part of the run's fuel the running process may use: down to `floor` remaining. `own` when
-/// its program's `maxFuel` set it; otherwise it is the rest of its parent's (`FuelBudget`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Budget {
-    pub floor: u64,
-    pub own: bool,
+/// The fuel a program may use, itself and what it starts (`FuelBudget`): within the budget `above` it.
+pub(crate) struct Budget {
+    left: u64,
+    above: Option<usize>,
 }
 
 /// A recorded user lookup answer: `null`, one account or the account list.
@@ -204,34 +232,26 @@ impl OpenFd {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EpKind {
-    Read,
-    Write,
-}
-
+/// An end of a pipe of the job's schedule, which has its bytes.
 struct Endpoint {
-    kind: EpKind,
+    at: PipeEnd,
     refs: u32,
-    peer: u32,
-    queue: VecDeque<u8>,
 }
 
-/// `LocalNetwork`: one namespace of pipes per synchronous process tree.
+/// `LocalNetwork`: the pipe ends the descriptors of a job's processes name.
 pub struct Net {
     endpoints: BTreeMap<u32, Endpoint>,
     next_id: u32,
-    next_pid: i32,
 }
 
 impl Net {
     fn new() -> Net {
-        Net { endpoints: BTreeMap::new(), next_id: 1, next_pid: 2 }
+        Net { endpoints: BTreeMap::new(), next_id: 1 }
     }
-    fn create(&mut self, kind: EpKind) -> u32 {
+    fn create(&mut self, at: PipeEnd) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
-        self.endpoints.insert(id, Endpoint { kind, refs: 1, peer: 0, queue: VecDeque::new() });
+        self.endpoints.insert(id, Endpoint { at, refs: 1 });
         id
     }
     fn release(&mut self, id: u32) {
@@ -252,13 +272,15 @@ pub(crate) struct Sink {
 }
 
 /// `ExtDescriptors`: a process's descriptor table.
-#[derive(Clone)]
-struct Table {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Table {
     files: BTreeMap<i32, usize>,
     handles: BTreeMap<i32, u32>,
+    /// The pipe ends that answer `EAGAIN` instead of waiting (`O_NONBLOCK`).
+    nonblock: BTreeSet<i32>,
     net: usize,
-    pid: i32,
-    ppid: i32,
+    pub(crate) pid: i32,
+    pub(crate) ppid: i32,
 }
 
 impl Table {
@@ -287,8 +309,11 @@ pub struct Shared {
     pub time_ms: i64,
     pub intent_id: String,
     pub max_memory_bytes: u64,
-    /// The running process's fuel budget.
-    pub budget: Budget,
+    pub(crate) budgets: Vec<Budget>,
+    /// Whose budget is used now, the fuel there was when that began, and what of it the process has to leave.
+    pub budget: Option<usize>,
+    pub(crate) budget_from: u64,
+    pub floor: u64,
     pub vfs: Vfs,
     pub(crate) descs: Vec<OpenFd>,
     pub(crate) nets: Vec<Net>,
@@ -307,6 +332,8 @@ pub struct Shared {
     pub(crate) log_seen: BTreeSet<String>,
     pub users: BTreeMap<String, UserAnswer>,
     pub user_reads: BTreeMap<String, String>,
+    /// Of the job that runs.
+    pub schedule: ProcessSchedule,
 }
 
 impl Shared {
@@ -319,6 +346,7 @@ impl Shared {
     pub fn set_limit(&mut self, limit: u64) {
         self.limit = limit;
         self.remaining = limit;
+        self.budget_from = limit;
     }
 
     /// `wasiProgramMemory`: a program's memory maximum, at most the descriptor's cap.
@@ -326,20 +354,38 @@ impl Shared {
         limits.max_memory_bytes.unwrap_or(self.max_memory_bytes).min(self.max_memory_bytes)
     }
 
-    /// `childBudget`: make the running budget that of a program with `max_fuel` started now, and
-    /// return the starting process's, to restore when it ends.
-    pub fn enter(&mut self, max_fuel: Option<u64>) -> Budget {
-        let parent = self.budget;
-        self.budget = match max_fuel {
-            Some(f) if f < self.remaining.saturating_sub(parent.floor) => Budget { floor: self.remaining - f, own: true },
-            _ => Budget { floor: parent.floor, own: false },
-        };
-        parent
+    /// A budget of `max_fuel` within `above`, or `above`.
+    pub fn within(&mut self, above: Option<usize>, max_fuel: Option<u64>) -> Option<usize> {
+        match max_fuel {
+            None => above,
+            Some(left) => {
+                self.budgets.push(Budget { left, above });
+                Some(self.budgets.len() - 1)
+            }
+        }
+    }
+    /// The budgets a process with `budget` uses, the innermost first.
+    pub fn budgets(&self, budget: Option<usize>) -> impl Iterator<Item = usize> + '_ {
+        core::iter::successors(budget, |&b| self.budgets[b].above)
+    }
+    /// Counts the fuel used since the last call for whoever ran, and lets a process with `budget` run from here on.
+    pub fn run_for(&mut self, budget: Option<usize>) {
+        let used = self.budget_from - self.remaining;
+        for b in self.budgets(self.budget).collect::<Vec<_>>() {
+            self.budgets[b].left = self.budgets[b].left.saturating_sub(used);
+        }
+        let left = self.budgets(budget).map(|b| self.budgets[b].left).min();
+        self.floor = left.map_or(0, |left| self.remaining.saturating_sub(left));
+        (self.budget, self.budget_from) = (budget, self.remaining);
+    }
+    /// The outermost of the budgets a process with `budget` uses that is used up.
+    pub fn used_up(&self, budget: Option<usize>) -> Option<usize> {
+        self.budgets(budget).filter(|&b| self.budgets[b].left == 0).last()
     }
 
     /// How a process that ran out of its fuel ends: its budget's end, or the run's.
     pub fn exhausted(&self) -> Stop {
-        if self.budget.floor > 0 {
+        if self.floor > 0 {
             Stop::FuelLimit
         } else {
             Stop::FuelExhausted
@@ -348,11 +394,11 @@ impl Shared {
 
     /// What is left of the running process's budget.
     fn left(&self) -> u64 {
-        self.remaining.saturating_sub(self.budget.floor)
+        self.remaining.saturating_sub(self.floor)
     }
 
     /// `FuelMeter.chargeResource('wasmOps', delta)`.
-    fn charge_ops(&mut self, delta: u64) -> Result<(), Stop> {
+    pub(crate) fn charge_ops(&mut self, delta: u64) -> Result<(), Stop> {
         if self.exhausted {
             return Err(Stop::FuelExhausted);
         }
@@ -364,6 +410,12 @@ impl Shared {
         }
         self.remaining -= delta;
         Ok(())
+    }
+    /// `chargeOps`: instructions' worth of work within the running budget.
+    pub(crate) fn charge_work(&mut self, ops: u64) -> Result<(), Stop> {
+        let left = self.left();
+        self.charge_ops(if self.floor > 0 { ops.min(left) } else { ops })?;
+        if ops > left { Err(self.exhausted()) } else { Ok(()) }
     }
     /// `FuelMeter.charge(units)`.
     fn charge(&mut self, units: u64) -> Result<(), Stop> {
@@ -386,7 +438,7 @@ impl Shared {
         if rem >= cap {
             return Ok(());
         }
-        if rem < 0 && self.budget.floor > 0 {
+        if rem < 0 && self.floor > 0 {
             self.charge_ops(cap as u64)?;
             return Err(self.exhausted());
         }
@@ -399,7 +451,7 @@ impl Shared {
     /// `chargeUnits`: a charge within the running budget.
     fn charge_units(&mut self, units: u64) -> Result<(), Stop> {
         let left = self.left();
-        if self.budget.floor > 0 && units > left {
+        if self.floor > 0 && units > left {
             if left > 0 {
                 self.charge(left)?;
             }
@@ -464,7 +516,7 @@ impl Shared {
         self.descs.push(OpenFd::new(FdKind::Preopen, "/", true, false, Vec::new()));
         self.nets.push(Net::new());
         let files = (0..4).map(|fd| (fd, base + fd as usize)).collect();
-        Table { files, handles: BTreeMap::new(), net: self.nets.len() - 1, pid: 1, ppid: 0 }
+        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), net: self.nets.len() - 1, pid: 1, ppid: 0 }
     }
 
     fn endpoint(&self, table: &Table, fd: i32) -> Option<&Endpoint> {
@@ -474,7 +526,10 @@ impl Shared {
     fn close(&mut self, table: &mut Table, fd: i32) -> u32 {
         match table.handles.remove(&fd) {
             Some(id) => {
+                let at = self.nets[table.net].endpoints[&id].at;
                 self.nets[table.net].release(id);
+                table.nonblock.remove(&fd);
+                self.schedule.close(table.pid as u32, at);
                 ERRNO_SUCCESS
             }
             None => {
@@ -502,12 +557,34 @@ impl Shared {
                 table.files.insert(to, f);
             }
             (None, Some(id)) => {
-                self.nets[table.net].endpoints.get_mut(&id).expect("endpoint").refs += 1;
+                let ep = self.nets[table.net].endpoints.get_mut(&id).expect("endpoint");
+                ep.refs += 1;
+                let at = ep.at;
                 table.handles.insert(to, id);
+                self.schedule.open(table.pid as u32, at);
             }
             _ => {}
         }
         ERRNO_SUCCESS
+    }
+
+    #[cfg(feature = "reference")]
+    pub(crate) fn pipe_ends(&self, table: &Table) -> Vec<PipeEnd> {
+        table.handles.values().map(|id| self.nets[table.net].endpoints[id].at).collect()
+    }
+
+    pub(crate) fn close_handles(&mut self, table: &mut Table) {
+        for fd in table.handles.keys().copied().collect::<Vec<i32>>() {
+            self.close(table, fd);
+        }
+    }
+
+    /// `table.inherit(pid)`: the slots are copied; every endpoint gains a reference.
+    fn inherit(&mut self, table: &Table, pid: i32) -> Table {
+        for id in table.handles.values() {
+            self.nets[table.net].endpoints.get_mut(id).expect("endpoint").refs += 1;
+        }
+        Table { files: table.files.clone(), handles: table.handles.clone(), nonblock: BTreeSet::new(), net: table.net, pid, ppid: table.pid }
     }
 
     fn askable(&self, topic: &str) -> bool {
@@ -682,7 +759,7 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("waitpid", "iii"), ("mmap", "iiiiiIi"), ("munmap", "ii"),
         ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
         ("sock_connect", "iii"), ("sock_poll", "iii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
-        ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
+        ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
     ]),
 ];
 
@@ -816,7 +893,20 @@ fn write_filestat(mem: &mut [u8], ptr: u64, st: &Stat) -> Result<(), Stop> {
     set_u64(mem, ptr + 56, ns)
 }
 
+/// `length` bytes of the vectors in a row, from the one at `from`.
+fn gather(mem: &[u8], vectors: &[(u64, u64)], from: u64, length: u64) -> Vec<u8> {
+    let (mut skip, mut bytes) = (from, Vec::with_capacity(length as usize));
+    for &(base, len) in vectors {
+        let part = len.saturating_sub(skip).min(length - bytes.len() as u64);
+        let at = base + skip.min(len);
+        bytes.extend_from_slice(&mem[at as usize..(at + part) as usize]);
+        skip = skip.saturating_sub(len);
+    }
+    bytes
+}
+
 /// How a spawned child is launched.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
     pub args: Vec<String>,
     /// `{ ...defaults, ...env }`, insertion order with later keys overriding.
@@ -853,13 +943,14 @@ pub struct Process {
     last_out: Vec<u8>,
     table: Table,
     next_fd: i32,
-    children: BTreeMap<i32, i32>,
     pub sink: usize,
     depth: u32,
+    /// What the write to a pipe that waits has put in.
+    sent: u64,
 }
 
 impl Process {
-    fn build(launch: Launch, table: Table, sink: usize, depth: u32) -> Process {
+    pub(crate) fn build(launch: Launch, table: Table, sink: usize, depth: u32) -> Process {
         Process {
             args: launch.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
             env_bytes: env_list(&launch.cwd, &launch.env).into_iter().map(String::into_bytes).collect(),
@@ -869,10 +960,39 @@ impl Process {
             last_out: Vec::new(),
             table,
             next_fd: 4,
-            children: BTreeMap::new(),
             sink,
             depth,
+            sent: 0,
         }
+    }
+
+    #[cfg(feature = "reference")]
+    pub(crate) fn fork_clone(&self, sh: &mut Shared, child_pid: i32) -> Process {
+        let mut table = sh.inherit(&self.table, child_pid);
+        table.nonblock = self.table.nonblock.clone();
+        Process {
+            args: self.args.clone(),
+            env_bytes: self.env_bytes.clone(),
+            env: self.env.clone(),
+            cwd: self.cwd.clone(),
+            rng_counter: 0,
+            last_out: self.last_out.clone(),
+            table,
+            next_fd: self.next_fd,
+            sink: self.sink,
+            depth: self.depth,
+            sent: 0,
+        }
+    }
+
+    #[cfg(feature = "reference")]
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    #[cfg(feature = "reference")]
+    pub(crate) fn table_mut(&mut self) -> &mut Table {
+        &mut self.table
     }
 
     /// The first process of a run: fresh standard streams over `stdin`, a fresh output sink.
@@ -1033,7 +1153,12 @@ impl Process {
                 let n = u(1);
                 read_mem(inst.memory(), u(0), n)?;
                 sh.charge_call(inst, u64::from(n), u64::from(n).div_ceil(32))?;
-                let bytes = deterministic_random_bytes(&sh.intent_id, self.rng_counter, n as usize);
+                // A process that another started draws its own bytes: with its parent's it would pick the names its parent picks
+                let seed = match self.table.pid {
+                    1 => sh.intent_id.clone(),
+                    pid => alloc::format!("{}\0fork\0{pid}", sh.intent_id),
+                };
+                let bytes = deterministic_random_bytes(&seed, self.rng_counter, n as usize);
                 self.rng_counter += 1;
                 set_bytes(inst.memory(), &bytes, u64::from(u(0)))?;
                 Ok(ERRNO_SUCCESS)
@@ -1083,6 +1208,10 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "fd_fdstat_set_flags") => {
                 sh.charge_host(inst, 0)?;
+                if self.table.handles.contains_key(&s(0)) {
+                    if s(1) & 4 != 0 { self.table.nonblock.insert(s(0)); } else { self.table.nonblock.remove(&s(0)); }
+                    return Ok(ERRNO_SUCCESS);
+                }
                 let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
                 if sh.descs[i].kind == FdKind::File {
                     sh.descs[i].append = (s(1) & 1) != 0;
@@ -1215,8 +1344,15 @@ impl Process {
             | ("wasi_snapshot_preview1", "fd_datasync")
             | ("wasi_snapshot_preview1", "fd_advise")
             | ("wasi_snapshot_preview1", "path_filestat_set_times")
-            | ("wasi_snapshot_preview1", "fd_filestat_set_times")
-            | ("wasi_snapshot_preview1", "sched_yield") => Ok(ERRNO_SUCCESS),
+            | ("wasi_snapshot_preview1", "fd_filestat_set_times") => Ok(ERRNO_SUCCESS),
+            ("wasi_snapshot_preview1", "sched_yield") => {
+                sh.charge_host(inst, 0)?;
+                if !sh.schedule.others_ready() {
+                    return Ok(ERRNO_SUCCESS);
+                }
+                sh.schedule.pass(self.table.pid as u32);
+                turn(Turn::After)
+            }
             ("wasi_snapshot_preview1", "path_symlink")
             | ("wasi_snapshot_preview1", "path_link")
             | ("wasi_snapshot_preview1", "sock_accept")
@@ -1423,10 +1559,9 @@ impl Process {
                 if r < 0 || w < 0 || sh.nets[net].endpoints.len() + 2 > MAX_ENDPOINTS {
                     return Ok(ERRNO_MFILE);
                 }
-                let reader = sh.nets[net].create(EpKind::Read);
-                let writer = sh.nets[net].create(EpKind::Write);
-                sh.nets[net].endpoints.get_mut(&reader).expect("endpoint").peer = writer;
-                sh.nets[net].endpoints.get_mut(&writer).expect("endpoint").peer = reader;
+                let pipe = sh.schedule.pipe(self.table.pid as u32);
+                let reader = sh.nets[net].create((pipe, PipeSide::Read));
+                let writer = sh.nets[net].create((pipe, PipeSide::Write));
                 self.table.handles.insert(r, reader);
                 self.table.handles.insert(w, writer);
                 let mem = inst.memory();
@@ -1439,7 +1574,7 @@ impl Process {
                 // No `flush` host hook in a run: the replaced description needs no write-back.
                 Ok(sh.dup2(&mut self.table, s(0), s(1)))
             }
-            ("wasi_ext", "posix_spawn") => self.posix_spawn(sh, sp, inst, s(0), s(1), s(2), s(3), s(4), s(5), s(6)),
+            ("wasi_ext", "posix_spawn") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), s(6)),
             ("wasi_ext", "waitpid") => {
                 sh.charge_host(inst, 0)?;
                 if s(2) & !1 != 0 {
@@ -1448,8 +1583,31 @@ impl Process {
                 if !valid(inst.memory(), s(1), 4) {
                     return Ok(ERRNO_FAULT);
                 }
-                let Some(status) = self.children.remove(&s(0)) else { return Ok(ERRNO_CHILD) };
-                set_u32(inst.memory(), u64::from(u(1)), status as u32)?;
+                let wait = s(2) & 1 == 0;
+                match sh.schedule.reap(self.table.pid as u32, s(0) as u32, wait) {
+                    None => Ok(ERRNO_CHILD),
+                    Some(None) if wait => turn(Turn::Again),
+                    Some(None) => Ok(ERRNO_AGAIN),
+                    Some(Some(end)) => {
+                        let status = end.signal.map_or((end.exit_code & 255) << 8, |signal| signal & 0x7f);
+                        set_u32(inst.memory(), u64::from(u(1)), status as u32)?;
+                        Ok(ERRNO_SUCCESS)
+                    }
+                }
+            }
+            ("wasi_ext", "fork") => {
+                sh.charge_host(inst, 0)?;
+                if !valid(inst.memory(), s(1), 4) {
+                    return Ok(ERRNO_INVAL);
+                }
+                turn(Turn::Fork { pid_out: u(1) })
+            }
+            ("wasi_ext", "setsid") => {
+                sh.charge_host(inst, 0)?;
+                if !valid(inst.memory(), s(0), 4) {
+                    return Ok(ERRNO_FAULT);
+                }
+                set_u32(inst.memory(), u64::from(u(0)), self.table.pid as u32)?;
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_ext", "munmap") | ("wasi_ext", "mprotect") | ("wasi_ext", "msync") => {
@@ -1708,7 +1866,7 @@ impl Process {
 
     fn ext_fdstat(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, ptr: i32) -> HostResult {
         let Some(ep) = sh.endpoint(&self.table, fd) else { return Ok(ERRNO_BADF) };
-        let kind = ep.kind;
+        let side = ep.at.1;
         if !valid(inst.memory(), ptr, 24) {
             return Ok(ERRNO_FAULT);
         }
@@ -1716,8 +1874,8 @@ impl Process {
         let mem = inst.memory();
         mem[p as usize..p as usize + 24].fill(0);
         set_u8(mem, p, FILETYPE_UNKNOWN)?;
-        set_u16(mem, p + 2, 4)?;
-        let rights: u64 = (1 << 27) | if kind != EpKind::Write { 2 } else { 0 } | if kind != EpKind::Read { 64 } else { 0 };
+        set_u16(mem, p + 2, if self.table.nonblock.contains(&fd) { 4 } else { 0 })?;
+        let rights: u64 = (1 << 27) | if side == PipeSide::Read { 2 } else { 64 };
         set_u64(mem, p + 8, rights)?;
         Ok(ERRNO_SUCCESS)
     }
@@ -1725,7 +1883,7 @@ impl Process {
     fn ext_filestat(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, ptr: i32) -> HostResult {
         let Some(&id) = self.table.handles.get(&fd) else { return Ok(ERRNO_BADF) };
         let Some(ep) = sh.nets[self.table.net].endpoints.get(&id) else { return Ok(ERRNO_BADF) };
-        let used = ep.queue.len() as u64;
+        let used = sh.schedule.length(ep.at.0) as u64;
         if !valid(inst.memory(), ptr, 64) {
             return Ok(ERRNO_FAULT);
         }
@@ -1744,12 +1902,9 @@ impl Process {
     fn ext_transfer(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, ptr: i32, count: i32, out: i32, write: bool) -> HostResult {
         sh.charge_call(inst, 0, if count > 1024 { 0 } else { count.max(0) as u64 })?;
         let net = self.table.net;
-        let id = *self.table.handles.get(&fd).expect("handle");
-        let (kind, peer_id) = {
-            let ep = sh.nets[net].endpoints.get(&id).expect("endpoint");
-            (ep.kind, ep.peer)
-        };
-        if (write && kind == EpKind::Read) || (!write && kind == EpKind::Write) {
+        let Some(&id) = self.table.handles.get(&fd) else { return Ok(ERRNO_BADF) };
+        let (pipe, side) = sh.nets[net].endpoints[&id].at;
+        if write != (side == PipeSide::Write) {
             return Ok(ERRNO_BADF);
         }
         if !(0..=1024).contains(&count) {
@@ -1771,42 +1926,47 @@ impl Process {
             vectors.push((u64::from(base), u64::from(len)));
             total += u64::from(len);
         }
-        let peer_alive = sh.nets[net].endpoints.contains_key(&peer_id);
-        if write && !peer_alive {
-            return Ok(ERRNO_PIPE);
-        }
-        let target = if write { peer_id } else { id };
-        let used = sh.nets[net].endpoints.get(&target).expect("endpoint").queue.len() as u64;
-        let mut size = total.min(if write { PIPE_CAPACITY - used } else { used });
-        if size == 0 && total > 0 && peer_alive {
-            return Ok(ERRNO_AGAIN);
-        }
-        sh.charge_host(inst, size + count as u64 * 8)?;
-        let transferred = size;
-        let mem = inst.memory();
-        let queue = &mut sh.nets[net].endpoints.get_mut(&target).expect("endpoint").queue;
-        for (base, len) in vectors {
-            if size == 0 {
-                break;
-            }
-            let part = len.min(size);
-            let span = &mut mem[base as usize..(base + part) as usize];
-            if write {
-                queue.extend(span.iter().copied());
-            } else {
-                for b in span.iter_mut() {
-                    *b = queue.pop_front().expect("queued byte");
+        let (pid, wait) = (self.table.pid as u32, !self.table.nonblock.contains(&fd));
+        let mut size = 0u64;
+        if write {
+            // A write that waits goes in as room comes, and answers with all of it, as on Linux
+            size = self.sent;
+            loop {
+                let room = match sh.schedule.may_write(pid, pipe, total - size, wait) {
+                    Ok(room) => room as u64,
+                    Err(Blocked::BrokenPipe) if size == 0 => return Ok(ERRNO_PIPE),
+                    Err(Blocked::BrokenPipe) => break,
+                    Err(Blocked::Waits) if !wait => return Ok(ERRNO_AGAIN),
+                    Err(Blocked::Waits) => {
+                        self.sent = size;
+                        return turn(Turn::Again);
+                    }
+                };
+                sh.schedule.put(pipe, &gather(inst.memory(), &vectors, size, room));
+                size += room;
+                if !wait || size == total {
+                    break;
                 }
             }
-            size -= part;
+            self.sent = 0;
+        } else {
+            let Some(bytes) = sh.schedule.read(pid, pipe, total, wait) else {
+                return if wait { turn(Turn::Again) } else { Ok(ERRNO_AGAIN) };
+            };
+            let mem = inst.memory();
+            for (base, len) in vectors {
+                let part = len.min(bytes.len() as u64 - size);
+                mem[base as usize..(base + part) as usize].copy_from_slice(&bytes[size as usize..(size + part) as usize]);
+                size += part;
+            }
         }
-        let _ = ERRNO_NOTCONN;
-        set_u32(mem, u64::from(out as u32), transferred as u32)?;
+        sh.charge_host(inst, size + count as u64 * 8)?;
+        set_u32(inst.memory(), u64::from(out as u32), size as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn posix_spawn(&mut self, sh: &mut Shared, sp: &mut dyn Spawner, inst: &mut dyn Instance, path_ptr: i32, path_len: i32, argv: i32, len: i32, actions: i32, count: i32, out: i32) -> HostResult {
+    fn posix_spawn(&mut self, sh: &mut Shared, inst: &mut dyn Instance, path_ptr: i32, path_len: i32, argv: i32, len: i32, actions: i32, count: i32, out: i32) -> HostResult {
         sh.charge_host(inst, 0)?;
         if !(1..=4096).contains(&path_len) || !(0..=65536).contains(&len) || !(0..=256).contains(&count) {
             return Ok(ERRNO_INVAL);
@@ -1816,10 +1976,6 @@ impl Process {
             if !valid(mem, path_ptr, i64::from(path_len)) || !valid(mem, argv, i64::from(len)) || !valid(mem, actions, i64::from(count) * 12) || !valid(mem, out, 4) {
                 return Ok(ERRNO_FAULT);
             }
-        }
-        let net = self.table.net;
-        if sh.nets[net].next_pid > 129 {
-            return Ok(ERRNO_AGAIN);
         }
         sh.charge_host(inst, (path_len + len + count * 12) as u64)?;
         let Some(path) = ext_text(inst.memory(), path_ptr, path_len) else { return Ok(ERRNO_INVAL) };
@@ -1835,15 +1991,12 @@ impl Process {
         if args.len() > 1024 {
             return Ok(ERRNO_INVAL);
         }
-        let pid = sh.nets[net].next_pid;
-        // `table.inherit(pid)`: the slots are copied; every endpoint gains a reference.
-        let mut child = Table { files: self.table.files.clone(), handles: self.table.handles.clone(), net, pid, ppid: self.table.pid };
-        for id in child.handles.values() {
-            sh.nets[net].endpoints.get_mut(id).expect("endpoint").refs += 1;
-        }
+        // It has its PID, and the job counts its pipe ends, once it is started (`reference.rs`)
+        let mut child = sh.inherit(&self.table, 0);
         let mut env: Option<Vec<(String, String)>> = None;
         let mut cwd: Option<String> = None;
         let mut max_fuel: Option<u64> = None;
+        let mut started = None;
         let result = (|| -> HostResult {
             for k in 0..count as u64 {
                 let at = u64::from(actions as u32) + k * 12;
@@ -1868,55 +2021,32 @@ impl Process {
                     return Ok(rc);
                 }
             }
-            sh.nets[net].next_pid += 1;
-            // host.spawn(path, args, child, options)
-            if self.depth >= MAX_SPAWN_DEPTH || sh.spawn_count >= MAX_SPAWN_COUNT {
-                sh.nets[net].next_pid -= 1;
-                return Ok(ERRNO_AGAIN);
-            }
             let Some(name) = package_command(&path) else {
                 // The runtime runs a program file by its path; posix/v1 proves no such run.
-                sh.nets[net].next_pid -= 1;
                 return match sh.vfs.stat(&path)? {
                     None => Ok(ERRNO_NOENT),
                     Some(_) => unsupported("wasi_ext.posix_spawn of a program file"),
                 };
             };
             let Some(pkg) = sh.package_ref(name).map(String::from) else {
-                sh.nets[net].next_pid -= 1;
                 return Ok(ERRNO_NOENT);
             };
             let exe = sh.resolve(&pkg, name)?;
-            sh.spawn_count += 1;
             let launch = Launch {
                 args: args.clone(),
                 env: merge_env(&sh.executables[exe].env, env.as_deref().unwrap_or(&self.env)),
                 cwd: cwd.clone().unwrap_or_else(|| self.cwd.clone()),
             };
-            // The child runs on the inherited table itself; whatever it still holds when it
-            // finishes is released below, as `host.spawn(name, args, child)` then `finally`.
-            let table = core::mem::replace(&mut child, Table { files: BTreeMap::new(), handles: BTreeMap::new(), net, pid, ppid: self.table.pid });
-            let proc = Process::build(launch, table, self.sink, self.depth + 1);
-            let (status, finished) = run_child(sh, sp, exe, proc, max_fuel);
-            if let Some(finished) = finished {
-                child = finished.table;
-            }
-            // The parent's counter holds what is left also when the child's ending ends the run.
-            sh.sync_to(inst);
-            let status = match status? {
-                Ending::Exit(code) => (code & 255) << 8,
-                Ending::Signal(signal) => signal & 0x7f,
-            };
-            self.children.insert(pid, status);
-            set_u32(inst.memory(), u64::from(out as u32), pid as u32)?;
+            started = Some((exe, launch));
             Ok(ERRNO_SUCCESS)
         })();
-        for id in child.handles.values() {
-            if sh.nets[net].endpoints.contains_key(id) {
-                sh.nets[net].release(*id);
+        match started {
+            Some((exe, launch)) => turn(Turn::Start { exe, launch, table: child, max_fuel, pid_out: out as u32 }),
+            None => {
+                sh.close_handles(&mut child);
+                result
             }
         }
-        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1970,12 +2100,18 @@ impl Process {
         let child = Process::root(sh, launch, stdin);
         let child = Process { depth: self.depth + 1, ..child };
         let sink = child.sink;
-        let (ending, _) = run_child(sh, sp, exe, child, max_fuel);
+        let caller = sh.budget;
+        let own = sh.within(caller, sh.executables[exe].limits.max_fuel.into_iter().chain(max_fuel).min());
+        sh.run_for(own);
+        let ended = sp.spawn(sh, exe, child, caller);
+        sh.run_for(caller);
+        // The parent's counter holds what is left however the child ended.
         sh.sync_to(inst);
         // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
-        let (code, signal) = match ending? {
-            Ending::Exit(code) => (code, String::new()),
-            Ending::Signal(signal) => (128 + signal, alloc::format!(",\"signal\":{signal}")),
+        let end = ended?;
+        let (code, signal) = match end.signal {
+            None => (end.exit_code, String::new()),
+            Some(signal) => (128 + signal, alloc::format!(",\"signal\":{signal}")),
         };
         let (out, err) = sh.sink_output(sink);
         let payload = alloc::format!(
@@ -1985,29 +2121,6 @@ impl Process {
         );
         self.write_out(inst, payload.into_bytes(), out_ptr, out_cap)
     }
-}
-
-/// How a child ended, as its parent sees it.
-enum Ending {
-    Exit(i32),
-    Signal(i32),
-}
-
-/// Run `executables[exe]` as `child` within the least of its program's budget and the one it is
-/// started with (`runSingleWasmInstance` of a child): a child that used its own budget stops with `SIGXCPU`, and its parent pays exactly
-/// that budget. Any other ending of the run passes on.
-fn run_child(sh: &mut Shared, sp: &mut dyn Spawner, exe: usize, child: Process, given: Option<u64>) -> (Result<Ending, Stop>, Option<Process>) {
-    let max_fuel = sh.executables[exe].limits.max_fuel.into_iter().chain(given).min();
-    let parent = sh.enter(max_fuel);
-    let own = sh.budget.own;
-    let (ended, finished) = sp.spawn(sh, exe, child);
-    sh.budget = parent;
-    let ending = match ended {
-        Ok(code) => Ok(Ending::Exit(code)),
-        Err(Stop::FuelLimit) if own => Ok(Ending::Signal(SIGXCPU)),
-        Err(stop) => Err(stop),
-    };
-    (ending, finished)
 }
 
 /// `WasiExt.launchOption`: a replaced environment (3) or working directory (4).

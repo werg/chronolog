@@ -1,7 +1,7 @@
 # Faster programs: what to change in how Chronolog runs Wasm
 
-Status, 2026-12-24: A, B, C and D are in place, and so are the limits but one. **E is a specification**; nothing of it is
-built. Two smaller changes came before these: programs stay ready for longer
+Status, 2026-12-25: A, B, C and D are in place, and so are the limits but one. **E is in place for one-shot runs** and their
+proofs. Resident processes still have the old way, and nothing runs ahead. Two smaller changes came before these: programs stay ready for longer
 ([WASI_PROCESSES.md](WASI_PROCESSES.md), "A program between its steps"), and a small step is noted instead of saved
 ([WASI_PROCESSES.md](WASI_PROCESSES.md), "What a step saves").
 
@@ -15,7 +15,7 @@ Nobody has data to keep yet, so there are no two formats side by side: each chan
 | B | Fuel is written back before a memory access no more | Loops of loads and stores: 15 % | No | No | In place |
 | C | 128-bit SIMD | numpy, compression, hashing, text search | Only of programs refused before | Yes | In place; no program of the image is built with it yet |
 | D | Page checks end once all pages are there, in public domains too | Resident programs in public domains | No | No | In place |
-| E | One kind of process | Shells, pipes, `configure`, `make -j`, cold starts | Yes: PIDs, order of effects, fuel shares | Yes | Not built |
+| E | One kind of process | Shells, pipes, `configure`, `make -j`, cold starts | Yes: PIDs, order of effects, fuel shares | Yes | In place for one-shot runs |
 
 ## What must stay true
 
@@ -96,25 +96,24 @@ Lines typed into CPython in a public domain (`bench/pausing/session.ts --public`
 
 ## E. One kind of process
 
-**Today there are two.**
+**One-shot runs** (a command in a fold or a derivation) have the new kind ([WASI_PROCESSES.md](WASI_PROCESSES.md), "Processes
+as POSIX programs expect"). **Resident processes** (shell, Python, server) do not yet:
 
-| | One-shot run (a command in a fold or a derivation) | Resident process (shell, Python, server) |
+| | One-shot run | Resident process |
 |---|---|---|
-| Can stop and go on | No. Lacking content starts it over (up to 256 times) | Yes |
+| Can stop and go on | Where it waits. Lacking content still starts the run over (up to 256 times) | Yes |
 | `fork` | Yes | No |
-| Children | Run to their end inside the parent's call, nested on the engine's stack | Processes of their own with a fact per step, if the package has a stoppable build; else nested |
-| How many | 128 in all, 16 deep; with POSIX processes 1,024 and 64 deep | 16 a step |
-| When a child must wait for a pipe | Refused or answered `EAGAIN` | The parent's step is undone and made again |
+| Children | Processes of the job, by the schedule | Processes of their own with a fact per step, if the package has a stoppable build; else nested |
+| How many | 4,096 at a time, any depth | 16 a step |
+| When a child must wait for a pipe | It waits, and others go on | The parent's step is undone and made again |
 | At the same time | Never | Never |
-
-Each new feature is built twice, and what a child may do depends on where it happens to run.
 
 ### The process
 
 A process is an instance of the pausing form with its frames, descriptors and PID. Every one can stop at every place. The pausing form
 costs nothing for that: without page checks CPython runs in 1,440 to 1,510 ms with it and in 1,430 when only metered
-([OWN_PAUSING.md](OWN_PAUSING.md)). So the metered module is no longer run by a device at all, and the choice between
-two builds of a command (`tool.continuation`) goes.
+([OWN_PAUSING.md](OWN_PAUSING.md)). A run's first program that has no call to start or wait for another runs whole, as do the few that the
+pass refuses; what such a one does where it waits is in [WASI_PROCESSES.md](WASI_PROCESSES.md).
 
 A **job** is a tree of processes with a scheduler, its pipes, its `/tmp` and its budget. A one-shot run is a job that is run until it
 ends. A resident process is a job that is run until it waits for something outside or its slice is over, and is then
@@ -133,7 +132,7 @@ the right one, and it is defined without a clock or a device:
 5. Lacking content is no event. The device fetches it and goes on at the same place; the schedule does not show it.
 6. PIDs come from the job's one counter in the order of the spawns.
 
-Child first is what a one-shot run does today, so for a tree without waits nothing changes but that it works in more cases.
+Child first is what a one-shot run did before, so for a tree without waits nothing changed but that it works in more cases.
 A job in which nobody can go on and nothing outside can help is a deadlock: it ends with an outcome of its own
 (`wasi:deadlock`) in a one-shot run, and waits in a resident one, where a signal can come.
 
@@ -178,47 +177,48 @@ wrote outside the job.
 
 ### Proofs
 
-The reference guest runs the same schedule, one process at a time; running ahead is no part of it. wasmi can suspend a call when a
-host function traps and resume it (`call_resumable`), so a process that waits is a suspended call, and nothing nests in the
-guest either. A turn's end is a stop between two instructions; the guest needs its metering to call the host there. `fork` cannot copy a
-suspended call: the guest runs the program again to the `fork` with the recorded answers of its host calls. That is slow for a
-program that forks often; such runs may stay outside the profile at first, as they are today. A jet still proves runs of a
+The reference guest runs the same schedule (`proofs/wasi/core/src/schedule.rs`), one process at a time. wasmi suspends a call when a
+host function traps and resumes it (`call_resumable`), so a process that waits is a suspended call, and nothing nests in the
+guest either. `fork` cannot copy a suspended call: the guest runs the program again up to the `fork` with the recorded answers of
+its host calls. That is slow for a program that forks often. A turn's end is a stop between two instructions, which the guest
+does not know: it refuses a run in which a process used a whole turn while others were ready. A jet still proves runs of a
 single program.
 
 ### Limits after that
 
-| Limit | Today | Then | Why there is one |
+| Limit | Before | With E | Why there is one |
 |---|---|---|---|
 | Processes alive in a job | 1,024, or 16 per step | 4,096 | A table of a job is read as a whole |
-| Processes in the life of a job | 128 without POSIX processes | None but fuel: a spawn costs 100,000 | |
+| Processes in the life of a job | 128 without POSIX processes | None but fuel: with POSIX processes a start costs 1,000,000 | |
 | Depth of the tree | 16 or 64 | None | Nothing nests on the engine's stack |
-| Memory of a job | 1 GB above the program's | The descriptor's `maxJobMemoryBytes`, 4 GB if not given. The memory of waiting processes may go to the store | Must be the same on each device |
-| Restarts for lacking content | 8 and 256 | None: it goes on | |
-| Slices of children per fact | 8 | None: the step's fuel | |
+| Memory of a job | 1 GB above the program's | 4 GB. The youngest process ends when it is more. A device keeps 32 instances, and of the other processes only the pages they wrote | Must be the same on each device |
+| Restarts for lacking content | 8 and 256 | None: it goes on (not built: 256) | |
+| Slices of children per fact | 8 | None: the step's fuel (not built) | |
 
 A device without room for a job that is within its limit says so as a fault of the device, and takes another's result if there is one.
 
 ### What was tried
 
-A first version of 2026-12-24 was not taken over. It had the scheduler, its model and guessing ahead, but in a small runtime of its own that knew
-only `/tmp` and pipes: no drive, topics, terminal or network, a clock at 0 and no random bytes. One-shot runs did not use
-it, and the process table had lost its handling of child processes to it. The scheduler and its model are a good start for step 2 below. The
-engine that is there gets it; no other one is written. What children can do today is given up only when the tests for it
-(`packages/verify/src/proc-tree-{pipes,children}.test.ts`, `wasi-proc-v3-fork.test.ts`) pass on the new way.
+- A small runtime of its own for jobs (2026-12-24) knew only `/tmp` and pipes: no drive, topics, terminal or network, a clock at 0 and
+  no random bytes. Its scheduler and model were the start of the ones that are there.
+- A resident runtime on the same scheduler (2026-12-24) lost what the present one can: a program that opens libraries did not start
+  (Python), and a job was never kept between two steps, so each step read and wrote all of its memory. Step 4 has to begin with these.
+- Running ahead, tried in the scheduler itself, was a second way through every call. It has to be one device's matter, beside the schedule.
 
 ### Steps to it
 
 Each lands by itself and leaves the tree working.
 
-1. One-shot runs of a single program on the pausing form; lacking content pauses. `MAX_STOPS` and starting over go.
-2. The scheduler as a pure state machine (`process-schedule.ts`: events in, next process out), with a bounded model in `specs/tla`
-   that takes the place of `ChildProcesses` and `ProcessPipes`: no lost byte, no process that waits for what has happened,
-   budget never exceeded, one order for one input.
-3. Children of one-shot runs through it. Nested calls and their limits go.
-4. Resident jobs through it: checkpoint of a job, `fork` in resident programs, process table by step. Facts for steps of children go.
-5. The reference guest.
-6. Running ahead.
-7. The shell: a pipeline and `&` in the OS's shell use `fork` or `posix_spawn` freely, bash from the image without patches.
+1. One-shot runs of a single program on the pausing form; lacking content pauses. `MAX_STOPS` and starting over go. *Open.*
+2. The scheduler as a pure state machine (`process-schedule.ts`: events in, next process out), with a bounded model (`ProcessSchedule.tla`):
+   no lost byte, no process that waits for what has happened, no fuel past a limit. *In place.* `ChildProcesses` and `ProcessPipes`
+   describe what resident processes do, until step 4.
+3. Children of one-shot runs through it. Nested calls and their limits go. *In place*, but for `chronolog_proc.spawn`, whose answer is
+   the whole output of what it runs: it runs a job within the call.
+4. Resident jobs through it: checkpoint of a job, `fork` in resident programs, process table by step. Facts for steps of children go. *Open.*
+5. The reference guest. *In place.*
+6. Running ahead. *Open.*
+7. The shell: a pipeline and `&` in the OS's shell use `fork` or `posix_spawn` freely, bash from the image without patches. *Open.*
 
 ### Tests
 

@@ -163,8 +163,8 @@ describe('fork', () => {
     }
     const plain = await runWith(new MemoryBytesStore())
     expect(await runWith(store, builds)).toEqual(plain)
-    const key = wasiProcV3BuildKey(computeBlobDagHash(program), { maxMemoryBytes: 4 * 1024 * 1024, lowering: 'fork' })
-    expect(await readBlobDag(new ContentAddressedStore({ store }), kept.get(key)!.slice('cas:sha256-'.length))).toEqual(wasiProcV3Build(program, { maxMemoryBytes: 4 * 1024 * 1024, lowering: 'fork' }))
+    const key = wasiProcV3BuildKey(computeBlobDagHash(program), { maxMemoryBytes: 4 * 1024 * 1024, lowering: 'stopping' })
+    expect(await readBlobDag(new ContentAddressedStore({ store }), kept.get(key)!.slice('cas:sha256-'.length))).toEqual(wasiProcV3Build(program, { maxMemoryBytes: 4 * 1024 * 1024, lowering: 'stopping' }))
     const taken = perfCounters()['wasi-proc-v3.build-taken'] ?? 0
     expect(await runWith(store, builds)).toEqual(plain)
     expect(perfCounters()['wasi-proc-v3.build-taken']! - taken).toBe(1)
@@ -201,7 +201,7 @@ const waits = (after: string): string => `(module ${PRELUDE}
     ${after}))`
 
 describe('a child that reads what its parent has yet to write', () => {
-  it('leaves nothing of its first attempt, and runs whole when the parent waits for it', async () => {
+  it('waits there while the parent goes on, and goes on itself with what the parent writes', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const result = await run(cas, await descriptorOf(cas, wasm(waits(`
       (call $num (call $waitpid (local.get $pid) (i32.const 36) (i32.const 1)))
@@ -209,21 +209,20 @@ describe('a child that reads what its parent has yet to write', () => {
       (drop (call $close (i32.load (i32.const 20))))
       (call $num (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
       (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8)))`))))
-    // Still running (EAGAIN) for WNOHANG; then its output once, both writes read, its own status
-    expect(result.stdout).toBe('parent 06 child data data 00 07 ')
+    // Still running (EAGAIN) for WNOHANG; then both writes read, and its own status
+    expect(result.stdout).toBe('child parent 06 data data 00 07 ')
   })
 
   it('goes on when the parent ends without waiting', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    expect((await run(cas, await descriptorOf(cas, wasm(waits(''))))).stdout).toBe('parent child data ')
+    expect((await run(cas, await descriptorOf(cas, wasm(waits(''))))).stdout).toBe('child parent data ')
   })
 
-  it('is a deadlock (EDEADLK) when the parent waits for it and keeps the pipe open', async () => {
+  it('is a deadlock when the parent waits for it and keeps the pipe open', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const result = await run(cas, await descriptorOf(cas, wasm(waits(
       '(call $num (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0))) (call $exit (i32.const 3))'))))
-    expect(result.stdout!.startsWith('parent 16 ')).toBe(true)
-    expect(result.exitCode).toBe(3)
+    expect(result.rejected).toBe('wasi:deadlock')
   })
 })
 
@@ -290,7 +289,7 @@ describe('the processes profile', () => {
     expect((await run(cas, plain)).stdout).toBe('52 44 ')
   })
 
-  it('starts more than 128 children, which a run without it does not', async () => {
+  it('starts more than 128 children, with it or without', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const child = await putPackageDag(cas, { name: 'nop', runtime: 'wasi-proc-v3', tool: { bin: { nop: 'bin/nop.wasm' } },
       files: { 'bin/nop.wasm': wasm('(module (memory (export "memory") 1) (func (export "_start")))') } }, 'public')
@@ -308,7 +307,7 @@ describe('the processes profile', () => {
     const descriptor = await descriptorOf(cas, parent, { packages: { nop: child.ref } })
     expect((await run(cas, descriptor)).exitCode).toBe(0)
     const { processes: _, ...plain } = descriptor
-    expect((await run(cas, plain)).exitCode).toBe(128)
+    expect((await run(cas, plain)).exitCode).toBe(0)
   })
 
   it('keeps output that is not UTF-8 as a blob', async () => {
@@ -395,7 +394,7 @@ describe('a program that cannot be loaded', () => {
     const descriptor = await descriptorOf(cas, wasm(parent), { packages: { bad: child.ref, ...lib }, queriesLog: true })
     return ((await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'], ...over.inputs }, context: { drive: null }, partition: 'public' })).output as { stdout?: string }).stdout
   }
-  const WENT_ON = 'parent child data 00 07 '
+  const WENT_ON = 'child parent data 00 07 '
 
   it('leaves the processes as they were, whatever it fails on', async () => {
     const start = '(func (export "_start"))'
@@ -480,7 +479,7 @@ describe('a program that cannot be loaded', () => {
       (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8)))`
     // SIGXCPU is 24
     expect(await goesOn(spends('', waited), { maxFuel: 20_000_000 })).toBe(`child 00 24 ${WENT_ON}`)
-    expect(await goesOn(spends(forPipe, '(call $put (i32.const 1) (i32.const 80) (i32.const 7))'), { maxFuel: 20_000_000 })).toBe(`parent child 00 00 ${WENT_ON}`)
+    expect(await goesOn(spends(forPipe, '(call $put (i32.const 1) (i32.const 80) (i32.const 7))'), { maxFuel: 20_000_000 })).toBe('parent 00 00 child parent child data 00 07 ')
   })
 
   it('that the run built is compiled in place: the run does not start again', async () => {

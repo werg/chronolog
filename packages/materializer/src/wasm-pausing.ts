@@ -19,6 +19,8 @@ import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, isSimdMemoryOp, simdOpInfo } 
 
 /** Where both modules and the host find what they share. */
 export const PAUSE_MODULE = '__chronolog_pause'
+/** What `PAUSE_MODULE` answers a program that is to run whole. */
+export const PAUSE_NEVER = { poll: () => 0, signal: () => 0 }
 /** The functions a resume module calls, by their index in the source. */
 export const PAUSE_FUNCTIONS = '__chronolog_pause_function'
 const own = (name: string): string => `${PAUSE_MODULE}_${name}`
@@ -98,7 +100,7 @@ export interface PausingOptions extends Pick<WasmInstrumentationOptions, 'allowW
    * other's functions as their own, so any of them may stop below the others.
    */
   readonly linking?: 'main' | 'side'
-  /** The program stops at `wasi_ext.fork` alone, where the host answers `FORK_STOPS`, and never waits (docs/WASI_PROCESSES.md, "Fork"). */
+  /** Of a one-shot run: the program stops where the host answers `CALL_STOPS`, and after it started another (docs/WASI_PROCESSES.md, "Who runs"). */
   readonly forks?: boolean
   /**
    * Write the local fuel counter back to the global before loads, stores, divisions and truncations
@@ -107,8 +109,8 @@ export interface PausingOptions extends Pick<WasmInstrumentationOptions, 'allowW
    */
   readonly exactTrap?: boolean
 }
-/** What the host answers `wasi_ext.fork` to have the program stop there: when it goes on it asks again. No errno is negative. */
-export const FORK_STOPS = -1
+/** What the host answers a call of a one-shot program (`forks`) to have it stop there: when it goes on it asks again. No errno is negative. */
+export const CALL_STOPS = -1
 
 /** What `compilePausing` makes. */
 export interface PausingProgram extends PausingCode, PausingFrames {
@@ -252,12 +254,18 @@ interface Source {
 }
 
 /** Imports where a program may wait, and the answer that says it would have to. */
-type Wait = 'again' | 'zero' | 'always' | 'fork'
+type Wait = 'again' | 'zero' | 'always' | 'stops'
 const WAITS: ReadonlyMap<string, Wait> = new Map([
   ['wasi_snapshot_preview1.fd_read', 'again'], ['wasi_snapshot_preview1.fd_write', 'again'], ['wasi_snapshot_preview1.poll_oneoff', 'again'],
   ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'again'], ['chronolog_proc.await_input', 'zero'],
 ])
-const FORKS: ReadonlyMap<string, Wait> = new Map([['wasi_ext.fork', 'fork']])
+/**
+ * Of a one-shot program (`forks`): it also stops where it started another one, or a copy of itself. There `EAGAIN` is the answer
+ * to one that does not wait, and one that waits stops as often as it takes: another may have been first.
+ */
+const FORKS: ReadonlyMap<string, Wait> = new Map([
+  ...[...WAITS].map(([name, kind]) => [name, kind === 'again' ? 'stops' : kind] as const), ['wasi_ext.posix_spawn', 'always'], ['wasi_ext.fork', 'stops'],
+])
 const EAGAIN = 6, EINTR = 27
 const RAISE = 'raise'
 
@@ -305,13 +313,20 @@ function extend(source: Source): Extended {
   for (const { index, type, kind } of waiting) {
     const n = types[type]!.params.length, w = new ByteWriter().u32(1).u32(1).op(I32)
     const call = (): void => { for (let i = 0; i < n; i++) w.get(i); w.call(index).set(n) }
-    const ifBlocked = (then: () => void): void => { w.get(n); if (kind === 'zero') w.op(0x45); else w.i32(kind === 'fork' ? FORK_STOPS : EAGAIN).op(0x46); w.op(0x04, 0x40); then(); w.end() }
+    const ifBlocked = (then: () => void): void => { w.get(n); if (kind === 'zero') w.op(0x45); else w.i32(EAGAIN).op(0x46); w.op(0x04, 0x40); then(); w.end() }
     /** A signal that is there ends the wait. */
     const unlessInterrupted = (then?: () => void): void => {
       if (kind !== 'again' || !interrupted) { then?.(); return }
       w.call(raiseAll).op(0x04, 0x40).i32(EINTR).set(n)
       if (then !== undefined) { w.op(0x05); then() }
       w.end()
+    }
+    if (kind === 'stops') {
+      w.op(0x03, 0x40)
+      call()
+      w.get(n).i32(CALL_STOPS).op(0x46).op(0x04, 0x40).call(stop).op(0x0c).u32(1).end().end()
+      waits.set(index, imported + add(type, w.get(n)))
+      continue
     }
     call()
     if (kind === 'always') w.call(stop)

@@ -50,7 +50,7 @@ export const WASI_PROCESS_JOURNAL_FORMAT = 'chronolog-wasi-process-run/v3' as co
 export const WASI_PROCESS_IO_PROFILE = 'posix/v1' as const
 export const WASI_PROCESS_INPUT_FORMAT = 'chronolog-wasi-proof-input/v2' as const
 
-export type WasiProcessOutcome = 'exit' | 'fuel_exhausted' | 'stack_exhausted' | 'trapped' | 'module_rejected'
+export type WasiProcessOutcome = 'exit' | 'fuel_exhausted' | 'stack_exhausted' | 'trapped' | 'module_rejected' | 'deadlock'
 
 export interface WasiProcessStatement {
   readonly format: typeof WASI_PROCESS_JOURNAL_FORMAT
@@ -130,7 +130,7 @@ export interface WasiProcessInvocation {
 const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
   wasi_snapshot_preview1: new Set(['poll_oneoff']),
   chronolog_proc: new Set(['deflate_raw', 'inflate_raw', 'cas_get', 'cas_put', 'zk_verify']),
-  wasi_ext: new Set(['fork', 'path_chmod', 'fd_chmod', 'mmap', 'sock_open', 'sock_bind', 'sock_connect', 'sock_listen', 'sock_accept', 'sock_poll']),
+  wasi_ext: new Set(['path_chmod', 'fd_chmod', 'mmap', 'sock_open', 'sock_bind', 'sock_connect', 'sock_listen', 'sock_accept', 'sock_poll']),
 }
 
 interface ImportWatch {
@@ -286,7 +286,7 @@ export function wasiProcessPostStateDigest(output: JsonValue): string {
 function outcomeOf(output: JsonValue): { readonly outcome: WasiProcessOutcome; readonly exitCode: number | null } {
   if (isRecord(output) && typeof output.rejected === 'string') {
     const name = output.rejected.replace(/^wasi:/u, '')
-    if (!['fuel_exhausted', 'stack_exhausted', 'trapped', 'module_rejected'].includes(name)) throw new Error('WASI_PROCESS_OUTCOME_UNSUPPORTED')
+    if (!['fuel_exhausted', 'stack_exhausted', 'trapped', 'module_rejected', 'deadlock'].includes(name)) throw new Error('WASI_PROCESS_OUTCOME_UNSUPPORTED')
     return { outcome: name as WasiProcessOutcome, exitCode: null }
   }
   if (isRecord(output) && typeof output.exitCode === 'number') return { outcome: 'exit', exitCode: output.exitCode }
@@ -332,7 +332,7 @@ export function parseWasiProcessJournal(bytes: Uint8Array | string): WasiProcess
     raw.rules === WASM_RULES_VERSION &&
     Number.isSafeInteger(raw.maxMemoryBytes) &&
     ['preState', 'input', 'reads', 'postState', 'outputs'].every(k => typeof raw[k] === 'string' && HEX64.test(raw[k])) &&
-    ['exit', 'fuel_exhausted', 'stack_exhausted', 'trapped', 'module_rejected'].includes(raw.outcome as string) &&
+    ['exit', 'fuel_exhausted', 'stack_exhausted', 'trapped', 'module_rejected', 'deadlock'].includes(raw.outcome as string) &&
     (raw.outcome === 'exit' ? Number.isSafeInteger(raw.exitCode) : raw.exitCode === null) &&
     isRecord(fuel) && Number.isSafeInteger(fuel.limit) && Number.isSafeInteger(fuel.used)
   if (!ok) throw new Error('WASI_PROCESS_JOURNAL_INVALID')
@@ -446,7 +446,7 @@ export async function runWasiProcessForProof(
   const partition: CasPartition = options.partition
   if (descriptor.processes !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   const name = options.moduleName ?? ((_ref: string, bytes: Uint8Array) => `base64:${bytesToBase64(bytes)}`)
-  const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined } & ImportWatch = { bytes: undefined, fuel: undefined, active: 0, violations: [] }
+  const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined; fuelRemaining: number | undefined } & ImportWatch = { bytes: undefined, fuel: undefined, fuelRemaining: undefined, active: 0, violations: [] }
   const programs = new Map<string, {
     ref: string; bin: string; wasmHash: string; bytes: Uint8Array; toolEnv: Readonly<Record<string, string>>; limits?: ChronologProgramLimits
   }>()
@@ -483,6 +483,7 @@ export async function runWasiProcessForProof(
   const attempt = async () => {
     captured.bytes = undefined
     captured.fuel = undefined
+    captured.fuelRemaining = undefined
     captured.active = 0
     captured.violations.length = 0
     return executeWasiProcV3({
@@ -490,6 +491,11 @@ export async function runWasiProcessForProof(
       observer: {
         reads: reads => { observed = reads },
         program: p => { programs.set(`${p.ref}\0${p.bin}`, p) },
+        wrapImports: (imports, isRoot) => {
+          if (isRoot) captured.violations.length = 0
+          return guardImports(imports, captured)
+        },
+        fuelRemaining: rem => { captured.fuelRemaining = rem },
       },
     })
   }
@@ -543,8 +549,10 @@ export async function runWasiProcessForProof(
   const rootMaxFuel = invocation.programLimits?.maxFuel
   const rootFloor = rootMaxFuel !== undefined && rootMaxFuel < invocation.maxFuel ? invocation.maxFuel - rootMaxFuel : 0
   const fuelUsed = out.rejected === 'wasi:fuel_exhausted' ? invocation.maxFuel
-    : isModuleRejection(out.rejected) || captured.fuel === undefined ? 0
-      : invocation.maxFuel - (Number(captured.fuel.value as bigint) + rootFloor)
+    : isModuleRejection(out.rejected) ? 0
+      : captured.fuelRemaining !== undefined ? invocation.maxFuel - captured.fuelRemaining
+        : captured.fuel === undefined ? 0
+          : invocation.maxFuel - (Number(captured.fuel.value as bigint) + rootFloor)
   const journal = wasiProcessJournal({ module: moduleRef, rules: WASM_RULES_VERSION, invocation, reads: observed, output: result.output, fuelUsed })
 
   // The witness: committed entries, listings and page files the run opened, answers and accounts.

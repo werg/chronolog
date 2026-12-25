@@ -1,0 +1,198 @@
+---- MODULE ProcessSchedule ----
+\* The schedule of the processes of a job (docs/WASI_PROCESSES.md): `packages/materializer/src/process-schedule.ts`, and
+\* `proofs/wasi/core/src/schedule.rs`, which follows it call for call.
+\*
+\*   - One process runs at a time. A child runs before its parent, which is next. The child of a parent that cannot
+\*     stop where it is runs after those that are ready.
+\*   - Whoever got what it waits for goes behind those that are ready, by PID.
+\*   - A pipe holds at most `Cap` bytes. A write of up to `Atomic` bytes goes in whole or not at all.
+\*     A longer one that waits is several `Write`s here: the process makes the next as soon as it goes on.
+\*   - A process that ends closes its pipe ends, the read end first, and then wakes the parent that waits for it. The job
+\*     goes on after its first process, until nobody is ready.
+\*   - A process may have fuel of its own within its parent's. Where it is used up, all that use it end, the last first.
+\*     Where the memory is, the youngest ends.
+\*
+\* The suite has three processes with a byte, and two with a pipe that fills (`-writes`). `MaxProcs` 3 with the other bounds
+\* of `-writes` has 6,131,028 states; TLC found nothing in them.
+EXTENDS Naturals, Sequences
+
+CONSTANTS MaxProcs, Cap, Atomic, TotalBytes, Fuel, OwnFuel  \* OwnFuel: at least 1, as nobody starts a process with none
+
+P == 1..MaxProcs
+VARIABLES
+  nextPid,
+  ready,    \* those that may run, the next first
+  running,  \* 0: none
+  status,   \* "none", "ready", "running", "read", "write", "child", "ended", "gone" (nobody can ask for it)
+  parent,   \* 0: nobody waits for it
+  child,    \* the child a process waits for
+  room,     \* the bytes a process waits to write together
+  above,    \* the process whose fuel it uses beside its own; 0: the job's
+  left,     \* what is left of a process's own fuel; `None` for one that has none of its own
+  fuel,     \* what is left of the job's
+  buf, sent, got,
+  readers, writers
+
+vars == <<nextPid, ready, running, status, parent, child, room, above, left, fuel, buf, sent, got, readers, writers>>
+None == OwnFuel + 1
+
+Live(p) == status[p] \in {"ready", "running", "read", "write", "child"}
+Waits(p) == status[p] \in {"read", "write", "child"}
+Min(a, b) == IF a < b THEN a ELSE b
+
+RECURSIVE Sorted(_, _)
+Sorted(S, k) == IF k > MaxProcs THEN <<>> ELSE (IF k \in S THEN <<k>> ELSE <<>>) \o Sorted(S, k + 1)
+Without(s, p) == SelectSeq(s, LAMBDA q : q # p)
+
+\* Whose fuel `p` uses, its own first
+RECURSIVE Uses(_)
+Uses(p) == IF p = 0 THEN {} ELSE {p} \cup Uses(above[p])
+
+Init ==
+  /\ nextPid = 2 /\ ready = <<1>> /\ running = 0
+  /\ status = [p \in P |-> IF p = 1 THEN "ready" ELSE "none"]
+  /\ parent = [p \in P |-> 0] /\ child = [p \in P |-> 0] /\ room = [p \in P |-> 0]
+  /\ above = [p \in P |-> 0] /\ left = [p \in P |-> None] /\ fuel = Fuel
+  /\ buf = 0 /\ sent = 0 /\ got = 0 /\ readers = {1} /\ writers = {1}
+
+\* --- What waits at the pipe goes on when it can -------------------------------------------------------------------
+\* A state of the schedule as a record, for steps made of several
+Now == [ready |-> ready, running |-> running, status |-> status, parent |-> parent, readers |-> readers, writers |-> writers]
+Wake(s, S) == [s EXCEPT !.ready = @ \o Sorted(S, 1), !.status = [q \in P |-> IF q \in S THEN "ready" ELSE @[q]]]
+Changed(s, bytes) == Wake(s, {q \in P : \/ (s.status[q] = "read" /\ (bytes > 0 \/ s.writers = {}))
+                                        \/ (s.status[q] = "write" /\ (Cap - bytes >= room[q] \/ s.readers = {}))})
+DropRead(s, p) == LET t == [s EXCEPT !.readers = @ \ {p}] IN IF p \in s.readers /\ t.readers = {} THEN Changed(t, buf) ELSE t
+DropWrite(s, p) == LET t == [s EXCEPT !.writers = @ \ {p}] IN IF p \in s.writers /\ t.writers = {} THEN Changed(t, buf) ELSE t
+
+End(s, p) ==
+  LET stopped == [s EXCEPT !.running = IF @ = p THEN 0 ELSE @, !.ready = Without(@, p), !.status[p] = "ended"]
+      closed == DropWrite(DropRead(stopped, p), p)
+      alone == [closed EXCEPT !.parent = [q \in P |-> IF @[q] = p THEN 0 ELSE @[q]],
+                              !.status = [q \in P |-> IF closed.parent[q] = p /\ @[q] = "ended" THEN "gone" ELSE @[q]]]
+      by == alone.parent[p]
+  IN IF by = 0 THEN [alone EXCEPT !.status[p] = IF p = 1 THEN "ended" ELSE "gone"]
+     ELSE IF alone.status[by] = "child" /\ child[by] = p THEN Wake(alone, {by}) ELSE alone
+
+RECURSIVE EndAll(_, _, _)
+EndAll(s, S, k) == IF k = 0 THEN s ELSE EndAll(IF k \in S THEN End(s, k) ELSE s, S, k - 1)
+
+Be(s) ==
+  /\ ready' = s.ready /\ running' = s.running /\ status' = s.status /\ parent' = s.parent
+  /\ readers' = s.readers /\ writers' = s.writers
+
+\* --- Steps ----------------------------------------------------------------------------------------------------------
+Pick ==
+  /\ running = 0 /\ ready # <<>>
+  /\ running' = Head(ready) /\ ready' = Tail(ready) /\ status' = [status EXCEPT ![Head(ready)] = "running"]
+  /\ UNCHANGED <<nextPid, parent, child, room, above, left, fuel, buf, sent, got, readers, writers>>
+
+\* It uses a piece of fuel, and with `pass` its turn is over
+Work(pass) ==
+  /\ running # 0 /\ fuel > 0
+  /\ LET p == running
+         after == [q \in P |-> IF q \in Uses(p) /\ left[q] # None THEN left[q] - 1 ELSE left[q]]
+         out == {q \in Uses(p) : after[q] = 0}
+         \* All that use the outermost of those that are used up
+         users == {q \in P : Live(q) /\ \E o \in out : o \in Uses(q) /\ \A x \in out : o \in Uses(x)}
+     IN
+     /\ fuel' = fuel - 1 /\ left' = after
+     /\ IF fuel = 1 THEN UNCHANGED <<ready, running, status, parent, readers, writers>>
+        ELSE IF out # {} THEN Be(EndAll(Now, users, MaxProcs))
+        ELSE IF pass /\ ready # <<>> THEN Be([Now EXCEPT !.running = 0, !.ready = Append(@, p), !.status[p] = "ready"])
+        ELSE UNCHANGED <<ready, running, status, parent, readers, writers>>
+  /\ UNCHANGED <<nextPid, child, room, above, buf, sent, got>>
+
+\* `ends`: those it gets, of which a `fork` gets all. `own`: with fuel of its own. `later`: its parent cannot stop here
+Start(ends, own, later) ==
+  /\ running # 0 /\ fuel > 0 /\ nextPid <= MaxProcs
+  /\ LET p == running
+         c == nextPid
+     IN
+     /\ nextPid' = c + 1
+     /\ parent' = [parent EXCEPT ![c] = p]
+     /\ above' = [above EXCEPT ![c] = p]
+     /\ left' = [left EXCEPT ![c] = IF own THEN OwnFuel ELSE None]
+     /\ readers' = IF p \in readers /\ "read" \in ends THEN readers \cup {c} ELSE readers
+     /\ writers' = IF p \in writers /\ "write" \in ends THEN writers \cup {c} ELSE writers
+     /\ IF later THEN /\ ready' = Append(ready, c) /\ status' = [status EXCEPT ![c] = "ready"] /\ UNCHANGED running
+        ELSE /\ ready' = <<p>> \o ready /\ status' = [status EXCEPT ![c] = "running", ![p] = "ready"] /\ running' = c
+  /\ UNCHANGED <<child, room, fuel, buf, sent, got>>
+
+CloseRead == running \in readers /\ Be(DropRead(Now, running)) /\ UNCHANGED <<nextPid, child, room, above, left, fuel, buf, sent, got>>
+CloseWrite == running \in writers /\ Be(DropWrite(Now, running)) /\ UNCHANGED <<nextPid, child, room, above, left, fuel, buf, sent, got>>
+
+Write(n) ==
+  /\ running \in writers /\ sent + n <= TotalBytes /\ readers # {}
+  /\ IF Cap - buf >= Min(n, Atomic)
+     THEN LET k == Min(Cap - buf, n) IN
+       /\ buf' = buf + k /\ sent' = sent + k /\ Be(Changed(Now, buf + k)) /\ UNCHANGED room
+     ELSE
+       /\ Be([Now EXCEPT !.running = 0, !.status[running] = "write"]) /\ room' = [room EXCEPT ![running] = Min(n, Atomic)]
+       /\ UNCHANGED <<buf, sent>>
+  /\ UNCHANGED <<nextPid, child, above, left, fuel, got>>
+
+Read(n) ==
+  /\ running \in readers /\ (buf > 0 \/ writers # {})
+  /\ IF buf > 0
+     THEN LET k == Min(buf, n) IN buf' = buf - k /\ got' = got + k /\ Be(Changed(Now, buf - k))
+     ELSE Be([Now EXCEPT !.running = 0, !.status[running] = "read"]) /\ UNCHANGED <<buf, got>>
+  /\ UNCHANGED <<nextPid, child, room, above, left, fuel, sent>>
+
+Waitpid(c) ==
+  /\ running # 0 /\ c # running /\ parent[c] = running /\ status[c] # "gone"
+  /\ IF status[c] = "ended" THEN status' = [status EXCEPT ![c] = "gone"] /\ UNCHANGED <<running, child>>
+     ELSE status' = [status EXCEPT ![running] = "child"] /\ child' = [child EXCEPT ![running] = c] /\ running' = 0
+  /\ UNCHANGED <<nextPid, ready, parent, room, above, left, fuel, buf, sent, got, readers, writers>>
+
+Exit == running # 0 /\ Be(End(Now, running)) /\ UNCHANGED <<nextPid, child, room, above, left, fuel, buf, sent, got>>
+
+\* The process that runs grew: the youngest but the first ends, which may be itself
+OutOfMemory ==
+  /\ running # 0
+  /\ \E y \in P \ {1} : Live(y) /\ (\A q \in P : Live(q) => q <= y) /\ Be(End(Now, y))
+  /\ UNCHANGED <<nextPid, child, room, above, left, fuel, buf, sent, got>>
+
+Done == running = 0 /\ ready = <<>> /\ status[1] = "ended"
+Deadlock == running = 0 /\ ready = <<>> /\ status[1] # "ended"
+\* TLC reports any other state that has no step
+Over == (Done \/ Deadlock \/ fuel = 0) /\ UNCHANGED vars
+
+Next ==
+  \/ Pick \/ Work(TRUE) \/ Work(FALSE)
+  \/ \E ends \in SUBSET {"read", "write"}, own, later \in BOOLEAN : Start(ends, own, later)
+  \/ CloseRead \/ CloseWrite \/ (\E n \in 1..TotalBytes : Write(n) \/ Read(n)) \/ (\E c \in P : Waitpid(c)) \/ Exit \/ OutOfMemory
+  \/ Over
+
+Spec == Init /\ [][Next]_vars
+
+\* --- What holds always ----------------------------------------------------------------------------------------------
+TypeOK ==
+  /\ nextPid \in 2..(MaxProcs + 1) /\ running \in 0..MaxProcs /\ fuel \in 0..Fuel
+  /\ status \in [P -> {"none", "ready", "running", "read", "write", "child", "ended", "gone"}]
+  /\ parent \in [P -> 0..MaxProcs] /\ left \in [P -> 0..None]
+  /\ readers \subseteq P /\ writers \subseteq P
+
+\* Every byte written is read once or still there, and there are never too many
+Bytes == sent = got + buf /\ buf <= Cap
+
+\* Nobody waits for what is there already
+NoLostWakeup ==
+  \A p \in P :
+    /\ status[p] = "read" => (p \in readers /\ buf = 0 /\ writers # {})
+    /\ status[p] = "write" => (p \in writers /\ Cap - buf < room[p] /\ readers # {})
+    /\ status[p] = "child" => (parent[child[p]] = p /\ Live(child[p]))
+
+\* A process that ended holds nothing, and is remembered only for a parent that may still ask
+EndedHoldsNothing ==
+  /\ readers \cup writers \subseteq {p \in P : Live(p)}
+  /\ \A p \in P : status[p] = "ended" => (p = 1 \/ (parent[p] # 0 /\ Live(parent[p])))
+
+\* The queue has each process that is ready, once
+Queue ==
+  /\ \A i, j \in 1..Len(ready) : ready[i] = ready[j] => i = j
+  /\ {ready[i] : i \in 1..Len(ready)} = {p \in P : status[p] = "ready"}
+  /\ {p \in P : status[p] = "running"} = {running} \ {0}
+
+\* Nobody runs with fuel that is used up
+WithinFuel == \A p \in P : Live(p) => (fuel = 0 \/ \A q \in Uses(p) : left[q] > 0)
+====

@@ -193,17 +193,6 @@ export class PagedFile {
     return copy
   }
 
-  /** Be again what `before`, a snapshot of this file, is. Only one of the two is used from then on. */
-  restore(before: PagedFile): void {
-    this.#base = before.#base
-    this.#live = before.#live
-    this.#size = before.#size
-    this.#pages = before.#pages
-    this.#own.clear()
-    this.#stored = before.#stored
-    this.#staged = before.#staged
-  }
-
   /** The bytes that writing `length` bytes at `offset`, or cutting the file, allocates when it then has `size`. */
   allocates(size: number, offset: number, length: number): number {
     let bytes = this.reads(size) + (size < this.#size && size % PAGE > 0 ? PAGE : 0)

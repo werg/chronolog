@@ -1,11 +1,5 @@
-// What a one-shot run keeps in its host's memory besides its programs' own, and how what a child
-// did is taken back (`posix-processes-v1`, docs/WASI_PROCESSES.md, "Processes as POSIX programs expect").
-
-/** Puts the state back as it was at the mark, or lets go of the mark. Marks end innermost first. */
-export interface Mark {
-  readonly undo: () => void
-  readonly keep: () => void
-}
+// What a one-shot run keeps in its host's memory besides its programs' own
+// (`posix-processes-v1`, docs/WASI_PROCESSES.md, "Processes as POSIX programs expect").
 
 /** What a visited holder reports: a buffer it alone or with others keeps (counted once), or bytes of its own. */
 export interface HeldVisitor {
@@ -24,7 +18,7 @@ const JSON_ENTRY_BYTES = 32
 const WALKED_BYTES = 1024
 
 /**
- * The bytes a run's files, pipes, output and marks keep. `#most` is what they were
+ * The bytes a run's files, pipes and output keep. `#most` is what they were
  * when last counted and all that was allocated since: only when that would pass the limit is
  * everything counted again (which the run pays for), small tables included. So the check is cheap, what a program lets go of is free again, and the
  * answer depends on what the run did alone. Buffers counted here are ones this runtime allocated.
@@ -33,16 +27,13 @@ export class HeldMemory {
   #most = 0
   constructor(
     private readonly limit: number,
-    /** The linear memories of the live processes, and what waiting ones start from. */
-    private readonly processes: () => number,
     private readonly walk: HeldWalk,
     private readonly charge: (bytes: number) => void,
   ) {}
 
   /** Whether `bytes` more fit. */
   fits(bytes: number): boolean {
-    const others = this.processes() + bytes
-    if (others + this.#most <= this.limit) return true
+    if (bytes + this.#most <= this.limit) return true
     const buffers = new Map<ArrayBufferLike, number>(), holders = new Set<object>()
     let held = 0, walked = 0
     this.walk({
@@ -53,7 +44,7 @@ export class HeldMemory {
     for (const size of buffers.values()) held += size
     this.#most = held
     this.charge(walked * WALKED_BYTES)
-    return others + held <= this.limit
+    return bytes + held <= this.limit
   }
 
   /** `fits`, and if so they are held from now on. */
@@ -87,98 +78,6 @@ export function jsonBytes(value: unknown): number {
     }
   }
   return bytes
-}
-
-type Undoable = UndoMap<unknown> | UndoSet
-const ABSENT = Symbol('absent')
-
-/**
- * The changes to maps and sets since each mark: for a key changed, what it held at the mark. A mark
- * copies nothing, and undoing one costs what was changed since.
- */
-export class Journal {
-  readonly #levels: Map<Undoable, Map<string, unknown>>[] = []
-  constructor(private readonly note: (bytes: number) => void = () => {}) {}
-
-  changing(target: Undoable, key: string): void {
-    const level = this.#levels.at(-1)
-    if (level !== undefined) this.#log(level, target, key, target.has(key) ? target.held(key) : ABSENT)
-  }
-
-  #log(level: Map<Undoable, Map<string, unknown>>, target: Undoable, key: string, before: unknown): void {
-    let log = level.get(target)
-    if (log === undefined) level.set(target, log = new Map<string, unknown>())
-    if (log.has(key)) return
-    log.set(key, before)
-    this.note(ENTRY_BYTES + 2 * key.length)
-  }
-
-  mark(): Mark {
-    this.#levels.push(new Map())
-    return {
-      undo: () => {
-        for (const [target, log] of this.#levels.pop()!) for (const [key, before] of log) target.put(key, before === ABSENT ? undefined : before)
-      },
-      keep: () => {
-        const level = this.#levels.pop()!, outer = this.#levels.at(-1)
-        if (outer !== undefined) for (const [target, log] of level) for (const [key, before] of log) this.#log(outer, target, key, before)
-      },
-    }
-  }
-
-  /** What the marks keep: `value` reports the values. */
-  walk(visit: HeldVisitor, value: (before: unknown) => void): void {
-    for (const level of this.#levels) for (const log of level.values()) for (const [key, before] of log) {
-      visit.bytes(ENTRY_BYTES + 2 * key.length)
-      if (before !== ABSENT) value(before)
-    }
-  }
-}
-
-/** A map whose changes `journal` can take back. A value in it is replaced, never changed. */
-export class UndoMap<V> extends Map<string, V> {
-  readonly #journal: Journal
-  constructor(journal: Journal) {
-    super()
-    this.#journal = journal
-  }
-  override set(key: string, value: V): this {
-    this.#journal.changing(this, key)
-    return super.set(key, value)
-  }
-  override delete(key: string): boolean {
-    this.#journal.changing(this, key)
-    return super.delete(key)
-  }
-  override clear(): void { for (const key of [...this.keys()]) this.delete(key) }
-  held(key: string): unknown { return this.get(key) }
-  /** Put back what `held` gave; undefined for no entry. */
-  put(key: string, value: unknown): void {
-    if (value === undefined) super.delete(key)
-    else super.set(key, value as V)
-  }
-}
-
-export class UndoSet extends Set<string> {
-  readonly #journal: Journal
-  constructor(journal: Journal) {
-    super()
-    this.#journal = journal
-  }
-  override add(key: string): this {
-    this.#journal.changing(this, key)
-    return super.add(key)
-  }
-  override delete(key: string): boolean {
-    this.#journal.changing(this, key)
-    return super.delete(key)
-  }
-  override clear(): void { for (const key of [...this]) this.delete(key) }
-  held(_key: string): unknown { return true }
-  put(key: string, value: unknown): void {
-    if (value === undefined) super.delete(key)
-    else super.add(key)
-  }
 }
 
 export type OutputStream = 'stdout' | 'stderr'

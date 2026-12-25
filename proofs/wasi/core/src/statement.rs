@@ -438,6 +438,8 @@ pub enum Outcome {
     /// A guest trap; the runtime raises the engine's `RuntimeError` for the default profile.
     Trapped,
     ModuleRejected,
+    /// All remaining live processes are mutually blocked with no external wakeups (`wasi:deadlock`).
+    Deadlock,
 }
 
 impl Outcome {
@@ -448,6 +450,7 @@ impl Outcome {
             Outcome::StackExhausted => "stack_exhausted",
             Outcome::Trapped => "trapped",
             Outcome::ModuleRejected => "module_rejected",
+            Outcome::Deadlock => "deadlock",
         }
     }
 }

@@ -340,58 +340,55 @@ The v3 process host and its WASI continuations provide `wasi_ext` by default. Ea
 - `mmap(hint, length, prot, flags, fd, offset, addrOut)` ignores the hint. Reserve space at the **top of existing linear memory**, outside the guest allocator. Regions descend in 4 KiB pages. Use Linux `MAP_PRIVATE | MAP_ANONYMOUS` (34), file `MAP_PRIVATE` (2) or `MAP_SHARED` (1) with a 4 KiB-aligned offset. `mprotect(addr, length, prot)` and `munmap(addr, length)` operate on whole mappings. Protection cannot intercept direct Wasm loads or stores. `msync(addr, length, flags)` requires `PROT_WRITE` (2) for shared writeback, does not extend files and never writes private pages. Sync before unmapping.
 - `sock_open(domain, type, fdOut)` accepts `AF_UNIX` (1) or `AF_INET` (2) and `SOCK_STREAM` (1) or `SOCK_DGRAM` (2). `sock_bind(fd, addr, len)` and `sock_connect(fd, addr, len)` use absolute Unix paths or literal `127.0.0.1:port` UTF-8 strings. Stream servers call `sock_listen(fd, backlog)` then `sock_accept(fd, fdOut)`. `sock_poll(fds, count, readyOut)` checks `{i32 fd, i16 events, i16 revents}` records without blocking; masks are `POLLIN` (1), `POLLOUT` (4), `POLLERR` (8), `POLLHUP` (16) and `POLLNVAL` (32).
 
-The local namespace is bounded to 128 endpoints with 64 KiB socket receive rings, pipes that grow to 4 MiB (a child that runs to completion inside `posix_spawn` leaves its whole output in the pipe) and at most 256 queued datagrams per endpoint. Pipes and sockets report Preview 1 `fdstat` (`O_NONBLOCK` always set) and `filestat` (bytes queued), and take part in `poll_oneoff`. Descriptor numbers are below 1024. A process can hold 128 mappings of up to 16 MiB each, subject to its linear memory limit.
+The local namespace is bounded to 128 endpoints with 64 KiB socket receive rings, pipes that grow to 4 MiB (a child that runs to completion inside `posix_spawn` leaves its whole output in the pipe) and at most 256 queued datagrams per endpoint. In a one-shot run a pipe holds 64 KiB, and there are 8,192 ends. Pipes and sockets report Preview 1 `fdstat` (`O_NONBLOCK` always set, but for the pipes of a one-shot run) and `filestat` (bytes queued), and take part in `poll_oneoff`. Descriptor numbers are below 1024. A process can hold 128 mappings of up to 16 MiB each, subject to its linear memory limit.
 
 ## Processes as POSIX programs expect
 
 A one-shot descriptor with `processes: 'posix-processes-v1'` runs shells, `make` and `configure`
-scripts. A run without the field has 128 processes 16 levels deep, no `fork`, no modes or times. The field is part of the descriptor, so every replica runs the same rules. Such a run
-cannot be proved (`WASI_PROCESS_NOT_PROVABLE:processes`). Resident programs do not have it yet:
-there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
+scripts. A run without the field has the same processes, `fork` and pipes, but no modes or times, a start costs nothing, and a trap in any process ends the run. The field is part of the descriptor, so every replica runs the same rules. Such a run
+cannot be proved (`WASI_PROCESS_NOT_PROVABLE:processes`), one without the field can
+([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)). Resident programs have neither yet: there `fork`, `path_chmod` and `fd_chmod`
+answer `ENOSYS`.
 
-- **Bounds.** Nothing counts the processes a run starts. Each start (`posix_spawn`, `spawn`, `fork`)
-  charges 1,000,000 fuel (`WASI_PROC_V3_PROCESS_START_FUEL`) as `wasmOps`, and a `fork` also one per
-  byte of the memory pages and frames it copies, so `maxFuel` ends a program that never stops starting them. A
-  child that is undone and run again is charged each time. A process may have 4096 children it has
-  not reaped. A start takes up to 2 MiB of arguments (65,536) and 2 MiB of environment.
-- **What a run holds at one time.** The host's memory and stack are bounded by the run's own state, so
-  every replica refuses the same call:
-  - 1024 processes that run (each but the innermost waits for its child) or wait to run again, 64
-    levels, and 1024 units of call depth below a new process, where each process counts 8 besides its
-    frames (`EAGAIN`). They share one host stack: with the new process's own 1024 units this fits the
-    smallest measured, a Chromium worker's.
-  - The descriptor's `maxMemoryBytes` and 1 GiB for everything together: the processes' memories, the
-    copies and argument lists waiting children start from, files in `/tmp` and changes to the drive
-    (kept until the run ends), files that are open though unlinked, pipes, output, writes staged for
-    topics (`topic_write`, `sql_exec` and `source_push` answer -4), and what undoing a child needs. A start past it gets `ENOMEM`, as does a write to a pipe and opening a file to read
-    it; a write to a file or to the output gets `ENOSPC`. What a program closes, unlinks or cuts is
-    free again, and a hole in a file takes nothing. A process that runs may still grow its own memory
-    to its maximum.
-  - A waiting child that no longer fits when it is to run again ends with `SIGKILL`.
+- **Who runs.** One process at a time, in an order that every replica finds the same way (`process-schedule.ts`;
+  `specs/tla/ProcessSchedule.tla`). A child runs first and its parent next. A process runs until it waits, ends, calls
+  `sched_yield` or has used 100,000,000 fuel while others are ready; then it goes behind them. Whoever gets what it waited for
+  does too, by PID if several do. The run goes on after its first process, until nobody can, and ends with that
+  process's code. If the first process waits and nobody can go on, the run ends with `wasi:deadlock`.
+- **Waiting.** `waitpid`, a read of an empty pipe, a write to a full one and `poll_oneoff` on pipes stop the process
+  there; with `WNOHANG` or `O_NONBLOCK` they answer `EAGAIN`. A pipe holds 64 KiB. A write of up to 4,096 bytes goes in
+  whole or waits; a longer one goes in as room comes and answers with all of it, or with `O_NONBLOCK` with what fitted.
+- **Bounds.** Nothing counts the processes a run starts, nor how deep. Each start (`posix_spawn`, `spawn`, `fork`)
+  charges 1,000,000 fuel (`WASI_PROC_V3_PROCESS_START_FUEL`) as `wasmOps`, so `maxFuel` ends a program that never stops
+  starting them. A `fork` also charges one per byte of the memory pages that hold something. A start takes up to 2 MiB of
+  arguments (65,536) and 2 MiB of environment. `chronolog_proc.spawn`, which answers with all that its program wrote, runs a
+  job inside the call: 64 levels of these, 16 and 128 in all without the field.
+- **What a run holds at one time.** The host's memory is bounded by the run's own state, so every replica does the same:
+  - 4,096 processes that live; a start past them is `EAGAIN`.
+  - 4 GiB for the memories of the processes of a job. A `fork` past it gets `ENOMEM`; when processes grow past it, the youngest
+    ends with `SIGKILL`. A host has the instances of 32 of them. Of others that have stopped it keeps the pages that hold
+    something (`MAX_LIVE_INSTANCES`), which no run shows.
+  - The descriptor's `maxMemoryBytes` and 1 GiB for everything else: files in `/tmp` and changes to the drive
+    (kept until the run ends), files that are open though unlinked, pipes, output, and writes staged for
+    topics (`topic_write`, `sql_exec` and `source_push` answer -4). Past it a write to a pipe and opening a file to read
+    it get `ENOMEM`, a write to a file or to the output `ENOSPC`. What a program closes, unlinks or cuts is
+    free again, and a hole in a file takes nothing.
 - **Fork.** `wasi_ext.fork(0, pidOut)` copies the process: its memory, its globals and the frames between
-  `_start` and the call. A program needs no build of its own for it: in such a run, one that imports `fork`
-  stops at the call and goes on from its frames, once here and once in the copy
-  ([OWN_PAUSING.md](OWN_PAUSING.md)). The form it runs in is kept like other builds (`lowering: 'fork'`).
-  A program with state that a copy would lack gets `ENOSYS`: one that loads libraries, changes its table
-  or has passive segments.
-- **Children that wait.** A child runs to its end inside the call that starts it. When it would wait
-  for bytes that only a process above it can write to a pipe, everything it did is undone (files,
-  pipes, output, staged writes), and it runs again from its start when its parent waits for it, waits
-  for a pipe itself, or ends, once that pipe has changed. Until then `waitpid` with `WNOHANG` answers
-  `EAGAIN`. The fuel of an undone attempt stays used. A parent that waits for a child which waits for
-  it gets `EDEADLK`. Two processes that answer each other over open pipes are not supported: the one
-  above gets `EAGAIN`. A descriptor set `O_NONBLOCK` never waits. A writer never waits either: a pipe
-  holds 64 MiB, since the first process of a pipeline writes everything before the next one reads,
-  and a write past that is `EAGAIN`.
+  `_start` and the call. A program needs no build of its own for it: one that another started, or that has a call to start or
+  wait for another, runs in the form that stops ([OWN_PAUSING.md](OWN_PAUSING.md)), kept like other builds (`lowering: 'stopping'`).
+  A package that pins that build (`tool.builds`) needs no `static` one: it serves a first program and a resident step too.
+- **Programs that cannot stop.** One that opens libraries, changes its table or has passive segments runs whole. `fork` answers
+  it `ENOSYS`. Where it waits, the others go on from inside its call; the child it starts runs after those that are ready,
+  and a pipe takes 64 MiB from it. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8
+  besides its frames) a start is `EAGAIN`. A run in which one waits or starts another is not provable.
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
 - **Programs that cannot start.** Starting a file or package that would be refused as a run's own
   program, whose segments lie outside its memory or tables, or that has no `_start` is `ENOEXEC`
   (`proc:not_executable` from `chronolog_proc.spawn`). That is decided before any of it runs: what a
   child does once it runs is never the errno of its start. Without the field the first ends the run.
-- **Shared fuel budgets.** When the children of a program with its own `maxFuel` use it up, the
-  program stops with `SIGXCPU` and what they wrote stays. A child still waiting when that program ends
-  stops alone.
+- **Shared fuel budgets.** When a program with its own `maxFuel` and what it started use it up, all of them end with `SIGXCPU`,
+  the last started first, and what they wrote stays.
 - **First uses.** What a host has loaded, built or compiled never shows in a run, only in its time.
   To wait for one of them a run stops and starts again, which does all it did so far again. So a
   program of up to 16 MiB is compiled where it is started, and when a second child is not at hand

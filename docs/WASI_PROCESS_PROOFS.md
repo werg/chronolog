@@ -98,14 +98,15 @@ topic answer.
   `topic_write`, `log_query`, `sql_query`, `source_query`, `sql_exec`, `source_push` and
   `spawn`. Answers come from the witness and are recorded in the read set exactly as the
   runtime records them.
-- **`wasi_ext`:** `pipe`, `dup2`, `posix_spawn` (file actions dup2, close, env, cwd), `waitpid`,
-  `proc_ids`, `sig_next`, `tty_get` and `tty_set`. Pipe ends are reference-counted endpoints of
-  one local network per process tree, as in `wasi-ext.ts`; a child runs to completion inside
-  `posix_spawn` on the inherited descriptor table, which is released when it finishes.
+- **`wasi_ext`:** `pipe`, `dup2`, `posix_spawn` (file actions dup2, close, env, cwd), `fork`, `waitpid`, `setsid`,
+  `proc_ids`, `sig_next`, `tty_get` and `tty_set`. The processes of a job take turns as in the runtime: `schedule.rs` is
+  `process-schedule.ts`, call for call ([WASI_PROCESSES.md](WASI_PROCESSES.md), "Who runs"). A process that waits is a
+  suspended call of the interpreter. It cannot copy one, so a forked process runs its program again up to the `fork`
+  with the answers its parent got.
 
 Host fuel charges, the fuel global synchronization, the order of range faults and the trap
-classification follow `wasi-proc-v3.ts`. A child's trap ends the whole run, and each level
-classifies it with its own globals: `fuel_exhausted` when the fuel global is at or below zero,
+classification follow `wasi-proc-v3.ts`. A child's trap ends the whole run, classified with
+its own globals: `fuel_exhausted` when the fuel global is at or below zero,
 then `stack_exhausted` above the weighted depth 1024, else `trapped`. A call the profile does not
 cover stops the guest (`UNSUPPORTED_IMPORT`): nothing is proved rather than something different.
 The metering rewriter is also ported (`meter.rs`), so every engine runs the same metered program
@@ -149,6 +150,8 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
     an unmounted drive and `/tmp` with a working-directory change;
   - two-stage `posix_spawn` pipelines, a failing child, a missing package and nested pipelines
     inside a `chronolog_proc.spawn` child;
+  - each rule of the schedule (`processes`, a mode for each): order at a pipe's end, `sched_yield`, two readers of one pipe,
+    full pipes, orphans, deadlock, `WNOHANG` and `O_NONBLOCK`, random bytes after a `fork`; and a program that cannot stop;
   - spawn environments;
   - log, SQL and account reads, staged writes, a salted run and fuel exhaustion mid-listing;
   - per-program limits: a child's own fuel budget and memory maximum (a child that traps under
@@ -373,10 +376,13 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, `fork`, `path_chmod` and
+  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, `path_chmod` and
   `fd_chmod`, spawning a program by CAS
   reference, and non-integer JSON numbers in topic answers. A program may import
   them: the guest refuses the run once one is called.
+- **Jobs whose order the guest does not know.** One in which a process uses 100,000,000 fuel in one turn while others are ready:
+  the runtime lets them go on in between. And one in which a program starts another or waits that the runtime may be unable to stop
+  there (`may_run_whole` in `admission.rs`): with passive segments, reference values, several tables or very large functions.
 - **POSIX processes.** A run whose descriptor sets `processes`, and a drive entry with a modification
   time a program set (`drive_entry`).
 - **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may

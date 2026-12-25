@@ -1,17 +1,18 @@
 import { base64ToBytes, bytesToBase64, decodeUtf8 } from '@chronolog/canonical'
 import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
-import { ENTRY_BYTES, type HeldMemory, type HeldVisitor, type Mark } from './wasi-held.js'
+import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
+import { PROCESS_PIPE_ATOMIC, type PipeEnd, type ProcessSchedule } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
-const DEADLK = 16, NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PIPE = 64
+const NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PIPE = 64
 // Children run to completion inside posix_spawn, so a pipe holds a child's whole output. A pipe
 // between processes (`SharedPipeState`) holds what Linux's does by default.
 const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, PIPE_CAPACITY = 4 * 1024 * 1024, MAX_DATAGRAMS = 256
+/** The pipe ends and sockets of a job whose state is never written down. */
+const MAX_JOB_ENDPOINTS = 8192
 export const SHARED_PIPE_CAPACITY = 65536
-/** In a `posix-processes-v1` run: the unpacked archive one process writes before `tar` starts to read it. */
-const POSIX_PIPE_CAPACITY = 64 * 1024 * 1024
 const PAGE = 4096, MAX_MAPPINGS = 128, MAX_MAPPING_BYTES = 16 * 1024 * 1024
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
 const STREAM = 1, DGRAM = 2
@@ -61,14 +62,12 @@ interface Endpoint {
   pending: number[]
   packets: number[]
   buffer: Uint8Array
-  /** `buffer` is also one a child's undoing needs (`LocalNetwork.mark`): the next write copies it. */
-  frozen?: boolean
   start: number
   used: number
-  /** Most bytes it holds, when that is not `PIPE_CAPACITY`. */
-  capacity?: number
   /** A pipe between processes: its id (`ownerPid:n`). Its bytes live outside this process between steps. */
   shared?: string
+  /** The pipe of the job's schedule this is an end of: its bytes are there (`ExtScheduler`). */
+  readonly pipe?: number
 }
 
 /**
@@ -128,37 +127,15 @@ class LocalNetwork {
   /** The bytes each pipe between processes held when the step began. */
   readonly sharedAtStart = new Map<string, number>()
 
-  create(kind: Endpoint['kind'], domain = 0, type = STREAM): Endpoint {
-    const ep: Endpoint = { kind, domain, type, id: this.nextId++, refs: 1, pending: [], packets: [],
+  create(kind: Endpoint['kind'], domain = 0, type = STREAM, pipe?: number): Endpoint {
+    const ep: Endpoint = { kind, domain, type, ...(pipe === undefined ? {} : { pipe }), id: this.nextId++, refs: 1, pending: [], packets: [],
       buffer: new Uint8Array(0), start: 0, used: 0 }
     this.endpoints.set(ep.id, ep)
     return ep
   }
 
-  /** The endpoints as they were at each mark: at most `MAX_ENDPOINTS`, with as many connections waiting in all. */
-  readonly #marks: Endpoint[][] = []
-
-  /** Remember every pipe and socket. PIDs given since stay given. */
-  mark(): Mark {
-    const copy = (ep: Endpoint): Endpoint => {
-      ep.frozen = true
-      return { ...ep, pending: [...ep.pending], packets: [...ep.packets] }
-    }
-    const saved = [...this.endpoints.values()].map(copy), nextId = this.nextId
-    this.#marks.push(saved)
-    return {
-      undo: () => {
-        this.#marks.pop()
-        this.endpoints.clear()
-        for (const ep of saved) this.endpoints.set(ep.id, ep)
-        this.nextId = nextId
-      },
-      keep: () => { this.#marks.pop() },
-    }
-  }
-
   walk(visit: HeldVisitor): void {
-    for (const endpoints of [this.endpoints.values(), ...this.#marks]) for (const ep of endpoints) {
+    for (const ep of this.endpoints.values()) {
       visit.buffer(ep.buffer)
       visit.bytes(ENTRY_BYTES + 16 * (ep.pending.length + ep.packets.length))
     }
@@ -182,9 +159,21 @@ export class ExtDescriptors<F extends FileDescription> {
    * not close-on-exec, so a process child gets them too.
    */
   readonly passed = new Set<number>()
+  /** What the write to a pipe that waits has put in (`WasiExt.pipeTransfer`). */
+  sent = 0
   constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, readonly ppid = 0,
     /** The first number a new descriptor may have: 0 as POSIX has it, 4 in the other runs. */
     readonly first = 4) {}
+
+  /** The job's schedule, once the process is part of it: it knows which pipe ends the descriptors hold. */
+  schedule?: ProcessSchedule
+
+  /** The end of a pipe of the schedule that `fd` is. */
+  pipeEnd(fd: number): PipeEnd | undefined {
+    const ep = this.net.endpoints.get(this.handles.get(fd) ?? -1)
+    return ep?.pipe === undefined ? undefined : { pipe: ep.pipe, end: ep.kind === 'read' ? 'read' : 'write' }
+  }
+  pipeEnds(): PipeEnd[] { return [...this.handles.keys()].flatMap(fd => this.pipeEnd(fd) ?? []) }
 
   /** The lowest free number from `start` on. 3 is the root directory's, also when a program closed it: wasi-libc goes on using it. */
   free(start = this.first): number {
@@ -201,6 +190,8 @@ export class ExtDescriptors<F extends FileDescription> {
   close(fd: number): number {
     const id = this.handles.get(fd)
     if (id === undefined) return this.files.delete(fd) ? 0 : BADF
+    const pipe = this.pipeEnd(fd)
+    if (pipe !== undefined) this.schedule?.close(this.pid, pipe)
     this.handles.delete(fd)
     this.nonblock.delete(fd)
     this.passed.delete(fd)
@@ -217,29 +208,15 @@ export class ExtDescriptors<F extends FileDescription> {
     else {
       this.net.endpoints.get(id!)!.refs++
       this.handles.set(to, id!)
+      const pipe = this.pipeEnd(to)
+      if (pipe !== undefined) this.schedule?.open(this.pid, pipe)
     }
     return 0
   }
 
-  /** The same table for the same process, without references of its own: it stands in for this one (`WasiExt.attempt`). */
-  clone(): ExtDescriptors<F> {
-    const same = new ExtDescriptors(new Map(this.files), this.net, this.pid, this.ppid, this.first)
-    for (const [fd, id] of this.handles) same.handles.set(fd, id)
-    for (const fd of this.nonblock) same.nonblock.add(fd)
-    for (const fd of this.passed) same.passed.add(fd)
-    return same
-  }
-
-  holds(id: number, net: unknown): boolean {
-    if (net !== this.net) return false
-    for (const held of this.handles.values()) if (held === id) return true
-    return false
-  }
-
   /** Close every pipe and socket descriptor. */
   closeHandles(): void {
-    for (const id of this.handles.values()) this.net.release(id)
-    this.handles.clear()
+    for (const fd of [...this.handles.keys()]) this.close(fd)
   }
 
   inherit(pid = 0): ExtDescriptors<F> {
@@ -294,68 +271,21 @@ const RUNNING = -1
 const waitStatus = (result: ExtSpawnResult): number =>
   result.running ? RUNNING : result.signal !== undefined ? result.signal & 0x7f : (result.exitCode & 255) << 8
 
-/**
- * A process that would wait for bytes only a process above it can still write (docs/WASI_PROCESSES.md,
- * "Children that wait"): what it did is undone, and its parent runs it again later.
- */
-export class ChildWaitsError extends Error {
-  constructor(readonly read: number, readonly writer: number) { super('WASI_CHILD_WAITS') }
-}
-
-/** The processes of a run that are running, outermost first, and how to undo what one did. */
-export interface ExtWaits<F extends FileDescription> {
-  readonly chain: WasiExt<F>[]
-  /** Remember the run's files, the open `files` among them. */
-  readonly mark: (files: Iterable<F>) => Mark
-  /** What the run holds: its processes' memories (`liveMemory`), pipes and files. */
-  readonly held: HeldMemory
-  readonly limits: ExtLiveLimits
-}
-
-/**
- * What the processes of a run may hold at one time: those that run (each but the innermost waits
- * for a child) and those that wait to run again. A start past a limit is refused as Linux refuses
- * one, and depends on the run's own state alone, so it is refused on every replica.
- */
-export interface ExtLiveLimits {
-  readonly processes: number
-  /**
-   * Call-depth units (`WASM_MAX_CALL_DEPTH`) below a new process: the frames of the processes there,
-   * which share the host's stack, and `processDepth` for what the host itself has there for each.
-   */
-  readonly callDepth: number
-  readonly processDepth: number
-}
-
-/** Run a child with its descriptors to its end; an errno when it cannot start. */
-type ChildRun<F extends FileDescription> = (table: ExtDescriptors<F>) => ExtSpawnResult | number
-
-/** How to run a child, and the bytes that keeps while the child runs, and while it waits to run again. */
-interface ChildStart<F extends FileDescription> {
-  readonly run: ChildRun<F>
-  readonly bytes: number
-}
-
-/** A child to run again: with its descriptors as they were, once the pipe it read holds other bytes than `held`, or its write end fewer descriptors than `writers`. */
-interface WaitingChild<F extends FileDescription> {
-  readonly table: ExtDescriptors<F>
-  readonly start: ChildStart<F>
-  readonly read: number
-  readonly writer: number
-  readonly held: number
-  readonly writers: number
-  /**
-   * The write ends it and its own children held where it stopped. `table` holds those of its start,
-   * which keep the pipes there for it to run again, but nobody writes to an end it has closed since.
-   */
-  readonly holds: ReadonlySet<number>
+/** How the processes of a job share one host (`runJob`): each stops where it has to wait, and the schedule says who goes on. */
+export interface ExtScheduler<F extends FileDescription> {
+  readonly schedule: ProcessSchedule
+  /** What a pipe takes from this process before it waits: more from one that cannot be stopped there. */
+  readonly capacity: number
+  /** Starts the child, whose PID is the schedule's next, with the table it is to have, and stops for it if it runs first. An errno when it cannot. */
+  readonly start: (path: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => number
+  /** The process stops at this call. `again`: when it goes on it makes the call again; `after`: it goes on after it. */
+  readonly stop: (how: 'again' | 'after') => number
 }
 
 /** The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux. */
 export const SIGXCPU = 24
 /** The signals that end a process whose program trapped, and one whose call stack ran out. */
-export const SIGILL = 4, SIGSEGV = 11
-const SIGKILL = 9
+export const SIGILL = 4, SIGSEGV = 11, SIGKILL = 9
 
 interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
@@ -379,22 +309,13 @@ interface ExtHost<F extends FileDescription> {
   readonly childEnded?: (pid: number) => number | undefined
   /** Wait for a running child: the process stops at its next poll until the child ends. */
   readonly waitChild?: (pid: number) => void
-  /** The call-depth units the process's frames take now. */
-  readonly callDepth?: () => number
-  /** Set when a child that would wait for this process runs again later, instead of reading EAGAIN. */
-  readonly waits?: ExtWaits<F>
+  /** The job this process is one of. Without it a child runs to its end inside `spawn`. */
+  readonly scheduler?: ExtScheduler<F>
   /** What a start may pass a child (`SPAWN_LIMITS` by default). */
   readonly spawnLimits?: ExtSpawnLimits
 }
 
-const capacity = (ep: Endpoint): number => ep.kind === 'socket' ? CAPACITY : ep.shared !== undefined ? SHARED_PIPE_CAPACITY : ep.capacity ?? PIPE_CAPACITY
-
-/** The bytes a write of `length` into `ep`, which has room for it, allocates. */
-function ringGrows(ep: Endpoint, length: number): number {
-  if (ep.used + length <= ep.buffer.length) return ep.frozen === true ? ep.buffer.length : 0
-  // Sockets keep one fixed ring. Pipes grow, linearizing the queued bytes, up to their capacity.
-  return ep.kind === 'socket' ? CAPACITY : Math.min(capacity(ep), Math.max(4096, 2 ** Math.ceil(Math.log2(ep.used + length))))
-}
+const capacity = (ep: Endpoint): number => ep.kind === 'socket' ? CAPACITY : ep.shared !== undefined ? SHARED_PIPE_CAPACITY : PIPE_CAPACITY
 
 /** Move `ep`'s bytes into a new buffer of `size`. */
 function ringReserve(ep: Endpoint, size: number): void {
@@ -403,13 +324,13 @@ function ringReserve(ep: Endpoint, size: number): void {
   next.set(ep.buffer.subarray(0, used - head), head)
   ep.buffer = next
   ep.start = 0
-  delete ep.frozen
 }
 
 function ringCopy(ep: Endpoint, bytes: Uint8Array, write: boolean): void {
   if (!bytes.length) return
   if (write && ep.used + bytes.length > ep.buffer.length) {
-    ringReserve(ep, ringGrows(ep, bytes.length))
+    // Sockets keep one fixed ring. Pipes grow, linearizing the queued bytes, up to their capacity.
+    ringReserve(ep, ep.kind === 'socket' ? CAPACITY : Math.min(capacity(ep), Math.max(4096, 2 ** Math.ceil(Math.log2(ep.used + bytes.length)))))
   }
   const size = ep.buffer.length
   const pos = (ep.start + (write ? ep.used : 0)) % size
@@ -424,6 +345,19 @@ function ringCopy(ep: Endpoint, bytes: Uint8Array, write: boolean): void {
     ep.start = (pos + bytes.length) % size
     ep.used -= bytes.length
   }
+}
+
+/** `length` bytes of the vectors in a row, from the one at `from`. */
+function gather(vectors: readonly Uint8Array[], from: number, length: number): Uint8Array {
+  const bytes = new Uint8Array(length)
+  let at = -from
+  for (const vector of vectors) {
+    if (at >= length) break
+    const part = vector.subarray(Math.max(0, -at), length - at)
+    if (at + vector.length > 0) bytes.set(part, Math.max(0, at))
+    at += vector.length
+  }
+  return bytes
 }
 
 export class WasiExt<F extends FileDescription> {
@@ -606,212 +540,11 @@ export class WasiExt<F extends FileDescription> {
     return reports
   }
 
-  /**
-   * Start a copy of this process (`fork`): it gets the next PID, the parent's descriptors with
-   * their flags and its memory mappings, and none of its children. `run` runs the copy to its end
-   * with that table (`adopt` its mappings into the copy's own `WasiExt`). Answers the PID, or an
-   * errno when the process may not start another. `bytes` is the memory the copy starts from.
-   */
-  fork(run: ChildRun<F>, bytes: number): { readonly pid: number } | number {
-    if (this.children.size >= (this.host.spawnLimits ?? SPAWN_LIMITS).children || this.net.nextPid >= PID_MAX) return AGAIN
-    const pid = this.net.nextPid++
-    const table = this.table.inherit(pid)
-    for (const fd of this.table.nonblock) table.nonblock.add(fd)
-    // Only a copy that may wait keeps the memory as it was at the call; another starts from its parent's
-    const child = this.attempt(pid, table, { run, bytes: this.childMayWait(table) ? bytes : 0 })
-    if (child.errno !== undefined) return child.errno
-    this.children.set(pid, child.status)
-    return { pid }
-  }
-
-  /** Children that would have waited, by PID, oldest first. */
-  readonly #waiting = new Map<number, WaitingChild<F>>()
-  /** What the start of the child that runs now keeps. */
-  #starting = 0
-
-  /** Charge this process what the host did for it. */
-  charge(bytes: number): void { this.host.charge(bytes) }
-
-  /** The linear memories of the run's processes, and what the waiting ones and the one that starts now keep. */
-  liveMemory(): number {
-    let bytes = 0
-    for (const process of this.host.waits!.chain) {
-      bytes += process.host.memory().length + process.#starting
-      for (const { start } of process.#waiting.values()) bytes += start.bytes
-    }
-    return bytes
-  }
-
-  /** What the processes' descriptors keep. */
+  /** What the process's descriptors keep, and once for all of a job its pipes and sockets. */
   walkHeld(visit: HeldVisitor, file: (file: F) => void): void {
-    const tables = new Set<ExtDescriptors<F>>()
-    for (const process of this.host.waits!.chain) {
-      tables.add(process.table)
-      for (const { table } of process.#waiting.values()) tables.add(table)
-    }
-    for (const { files, handles } of tables) {
-      visit.bytes(ENTRY_BYTES * (1 + files.size + handles.size))
-      for (const open of files.values()) file(open)
-    }
-    this.net.walk(visit)
-  }
-
-  /** The errno of a start that would take the run's processes past what they may be together (`ExtLiveLimits`), or 0. */
-  refused(bytes: number): number {
-    const { chain, limits, held } = this.host.waits!
-    let processes = chain.length + 1, depth = 0
-    for (const process of chain) {
-      depth += limits.processDepth + (process.host.callDepth?.() ?? 0)
-      processes += process.#waiting.size
-    }
-    return processes > limits.processes || depth > limits.callDepth ? AGAIN : held.fits(bytes) ? 0 : NOMEM
-  }
-
-  /** Whether a process other than the one `table` is for holds the write end of a pipe it can read. */
-  childMayWait(table: ExtDescriptors<F>): boolean {
-    for (const id of table.handles.values()) {
-      const ep = this.endpoints.get(id)!
-      const writer = ep.kind === 'read' ? this.peer(ep) : undefined
-      if (writer === undefined) continue
-      let own = 0
-      for (const held of table.handles.values()) if (held === writer.id) own++
-      if (writer.refs > own) return true
-    }
-    return false
-  }
-
-  /**
-   * Run child `pid` to its end and answer its wait status, its descriptors closed. A child that
-   * would wait for bytes only a process above it can write is undone instead (`RUNNING`): files,
-   * pipes and output are as before it started, and it runs again from its start later
-   * (`runWaiting`). What it used of the budget stays used. One that no longer fits what the run's
-   * processes may hold (`refused`) is not started; run again, it ends as one out of memory does.
-   */
-  private attempt(pid: number, table: ExtDescriptors<F>, start: ChildStart<F>, again = false): { readonly status: number; readonly errno?: number } {
-    const waits = this.host.waits
-    if (waits === undefined) return this.ended(table, start.run(table))
-    const errno = this.refused(start.bytes)
-    if (errno !== 0) return this.ended(table, again ? { exitCode: 0, signal: SIGKILL } : errno)
-    this.#starting = start.bytes
-    try {
-      return this.childMayWait(table) ? this.runOrWait(pid, table, start, waits) : this.ended(table, start.run(table))
-    } finally { this.#starting = 0 }
-  }
-
-  private ended(table: ExtDescriptors<F>, result: ExtSpawnResult | number): { readonly status: number; readonly errno?: number } {
-    table.closeHandles()
-    return typeof result === 'number' ? { status: 127 << 8, errno: result } : { status: waitStatus(result) }
-  }
-
-  private runOrWait(pid: number, table: ExtDescriptors<F>, start: ChildStart<F>, waits: ExtWaits<F>): { readonly status: number; readonly errno?: number } {
-    const before = table.clone(), pipes = this.net.mark(), files = waits.mark(table.files.values()), depth = waits.chain.length
-    let result: ExtSpawnResult | number
-    try {
-      result = start.run(table)
-    } catch (error) {
-      if (!(error instanceof ChildWaitsError)) throw error
-      const holds = new Set<number>()
-      for (const process of waits.chain.slice(depth)) for (const id of process.writeEnds()) holds.add(id)
-      waits.chain.length = depth
-      files.undo()
-      pipes.undo()
-      this.#waiting.set(pid, { table: before, start, read: error.read, writer: error.writer, held: this.endpoints.get(error.read)?.used ?? 0, writers: this.endpoints.get(error.writer)?.refs ?? 0, holds })
-      table.handles.clear() // its references are `before`'s now
-      return { status: RUNNING }
-    }
-    files.keep()
-    pipes.keep()
-    return this.ended(table, result)
-  }
-
-  /** Run the waiting children again whose pipe changed, oldest first, until none can go on. Answers whether one ended. */
-  private runWaiting(): boolean {
-    let ended = false
-    for (let again = true; again;) {
-      again = false
-      for (const pid of [...this.#waiting.keys()].sort((a, b) => a - b)) {
-        const child = this.#waiting.get(pid)!
-        if (this.endpoints.get(child.read)?.used === child.held && this.endpoints.get(child.writer)?.refs === child.writers) continue
-        this.#waiting.delete(pid)
-        const { status } = this.attempt(pid, child.table, child.start, true)
-        again = true
-        if (status === RUNNING) continue
-        ended = true
-        // An orphan (`end`) is nobody's to wait for.
-        if (this.children.has(pid)) this.children.set(pid, status)
-      }
-    }
-    return ended
-  }
-
-  private holds(id: number, net: unknown): boolean {
-    return this.table.holds(id, net) || [...this.#waiting.values()].some(child => child.holds.has(id))
-  }
-
-  /** The write ends this process holds, and those its waiting children hold. */
-  private *writeEnds(): Generator<number> {
-    for (const id of this.table.handles.values()) if (this.endpoints.get(id)?.kind === 'write') yield id
-    for (const child of this.#waiting.values()) yield* child.holds
-  }
-
-  /** The other end of the empty pipe or socket `ep`: none for a pipe nobody can write to any more. */
-  private writer(ep: Endpoint): Endpoint | undefined {
-    const peer = this.peer(ep)
-    if (peer === undefined || ep.kind !== 'read' || this.host.waits === undefined) return peer
-    return this.host.waits.chain.some(process => process.holds(peer.id, this.net)) ? peer : undefined
-  }
-
-  /** Whether a process above this one can still write to the pipe end `writer`, itself or through a child of this one that waits for it. */
-  private heldAbove(writer: number, seen = new Set<number>()): boolean {
-    const chain = this.host.waits!.chain
-    for (let i = chain.indexOf(this) - 1; i >= 0; i--) if (chain[i]!.holds(writer, this.net)) return true
-    if (seen.has(writer)) return false
-    seen.add(writer)
-    return [...this.#waiting.values()].some(child => child.holds.has(writer) && this.heldAbove(child.writer, seen))
-  }
-
-  /**
-   * A blocking read of the empty pipe `read` (its write end `writer` is open): the children that wait
-   * run first. Answers whether to look again; false when nothing can ever write to it. Throws when a
-   * process above can (`ChildWaitsError`).
-   */
-  private waitFor(read: number, writer: number): boolean {
-    if (this.host.waits === undefined) return false
-    const used = this.endpoints.get(read)!.used
-    this.runWaiting()
-    const ep = this.endpoints.get(read)!
-    if (ep.used !== used || this.writer(ep) === undefined) return true
-    if (this.heldAbove(writer)) throw new ChildWaitsError(read, writer)
-    return false
-  }
-
-  /** `waitFor` for a poll that found nothing: its first empty pipe a write end of which is open. */
-  waitForPoll(inPtr: number, count: number): boolean {
-    if (this.host.waits === undefined) return false
-    if (this.runWaiting()) return true
-    const view = this.view()
-    for (let i = 0; i < count; i++) {
-      const at = (inPtr >>> 0) + i * 48
-      if (view.getUint8(at + 8) !== 1) continue
-      const ep = this.endpoint(view.getInt32(at + 16, true))
-      if (ep?.kind === 'read' && ep.peer !== undefined && this.writer(ep) !== undefined && this.waitFor(ep.id, ep.peer)) return true
-    }
-    return false
-  }
-
-  /**
-   * The process ended: its pipes close, and the children it left waiting go on. One that waits for
-   * a process further up is left to the parent, as an orphan is to `init`.
-   */
-  end(): void {
-    const waits = this.host.waits
-    if (waits === undefined) return
-    this.table.closeHandles()
-    this.children.clear()
-    this.runWaiting()
-    const parent = waits.chain[waits.chain.indexOf(this) - 1]
-    for (const [pid, child] of this.#waiting) if (parent?.net === this.net) parent.#waiting.set(pid, child)
-    this.#waiting.clear()
+    visit.bytes(ENTRY_BYTES * (1 + this.table.files.size + this.table.handles.size))
+    for (const open of this.table.files.values()) file(open)
+    if (visit.first(this.net)) this.net.walk(visit)
   }
 
   /** The process's memory mappings now, for a copy of its memory (`adopt`). */
@@ -855,6 +588,7 @@ export class WasiExt<F extends FileDescription> {
       vectors.push(memory.subarray(base, base + len))
       total += len
     }
+    if (ep.pipe !== undefined) return this.pipeTransfer(ep.pipe, vectors, total, out, write, !this.table.nonblock.has(fd))
     const peer = this.peer(ep), packet = ep.type === DGRAM
     if (ep.peer === undefined && (write || !packet)) return NOTCONN
     if (write && !peer) return PIPE
@@ -862,18 +596,8 @@ export class WasiExt<F extends FileDescription> {
     const target = write ? peer! : ep
     let size = Math.min(total, write ? capacity(target) - target.used : packet ? target.packets[0] ?? 0 : target.used)
     if (packet && (write ? size < total || target.packets.length >= MAX_DATAGRAMS : !target.packets.length)) return AGAIN
-    const other = write || size ? peer : this.writer(ep)
-    if (!packet && !size && total && other) {
-      if (!write && ep.kind === 'read' && !this.table.nonblock.has(fd) && this.waitFor(ep.id, other.id)) return this.transfer(fd, ptr, count, out, write)
-      return AGAIN
-    }
+    if (!packet && !size && total && peer) return AGAIN
     this.host.charge(size + count * 8)
-    // All at once, since each vector would allocate for itself
-    if (write && size > 0 && this.host.waits !== undefined) {
-      const grows = ringGrows(target, size)
-      if (!this.host.waits.held.take(grows)) return NOMEM
-      if (grows > 0) ringReserve(target, grows)
-    }
     const transferred = size
     const discard = !write && packet ? target.packets.shift()! - size : 0
     if (write && packet) target.packets.push(size)
@@ -893,8 +617,12 @@ export class WasiExt<F extends FileDescription> {
     if (fd < 0) return 0
     const ep = this.endpoint(fd)
     if (!ep) return this.table.files.has(fd) ? POLLIN | POLLOUT : POLLNVAL
+    if (ep.pipe !== undefined) {
+      const { length, room, readers, writers } = this.host.scheduler!.schedule.state(ep.pipe)
+      return ep.kind === 'write' ? !readers ? POLLERR : room >= PROCESS_PIPE_ATOMIC ? POLLOUT : 0 : (length > 0 ? POLLIN : 0) | (writers ? 0 : POLLHUP)
+    }
     if (ep.backlog !== undefined) return ep.pending.length ? POLLIN : 0
-    const peer = ep.used ? this.peer(ep) : this.writer(ep)
+    const peer = this.peer(ep)
     let mask = ep.used || ep.packets.length ? POLLIN : 0
     if (ep.peer !== undefined && !peer) mask |= ep.kind === 'write' ? POLLERR : POLLHUP
     if (peer && ep.kind !== 'read' && peer.used < capacity(peer) && peer.packets.length < MAX_DATAGRAMS) mask |= POLLOUT
@@ -941,7 +669,7 @@ export class WasiExt<F extends FileDescription> {
     const limits = this.host.spawnLimits ?? SPAWN_LIMITS
     if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > limits.argBytes || count < 0 || count > 256) return INVAL
     if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || !this.valid(out, 4)) return FAULT
-    if (this.children.size >= limits.children || this.net.nextPid >= PID_MAX) return AGAIN
+    if (this.children.size >= limits.children || (this.host.scheduler?.schedule.nextPid ?? this.net.nextPid) >= PID_MAX) return AGAIN
     this.host.charge(pathLen + len + count * 12)
     const path = this.text(pathPtr, pathLen)
     if (path === undefined) return INVAL
@@ -952,9 +680,10 @@ export class WasiExt<F extends FileDescription> {
     const args = len ? argText.split('\0') : [path]
     if (args.at(-1) === '') args.pop()
     if (args.length > limits.args) return INVAL
-    const pid = this.net.nextPid
+    const pid = this.host.scheduler?.schedule.nextPid ?? this.net.nextPid
     const child = this.table.inherit(pid), view = this.view()
-    const options: { env?: Record<string, string>; cwd?: string; maxFuel?: number; bytes: number } = { bytes: 0 }
+    const options: { env?: Record<string, string>; cwd?: string; maxFuel?: number } = {}
+    let started = false
     try {
       // LE triples in caller order: (1, oldfd, newfd) dup2, (2, fd, 0) close,
       // (3, ptr, len) replace the environment with NUL-terminated KEY=VALUE entries,
@@ -978,20 +707,25 @@ export class WasiExt<F extends FileDescription> {
         else rc = INVAL
         if (rc) return rc
       }
+      if (this.host.scheduler !== undefined) {
+        const errno = this.host.scheduler.start(path, args, child, options)
+        if (errno !== 0) return errno
+        started = true
+        this.put(out, pid)
+        return 0
+      }
       this.net.nextPid++
-      // Text of two bytes a unit, and what a string takes besides
-      const bytes = 2 * len + 32 * args.length + options.bytes
-      const started = this.attempt(pid, child, { run: table => this.host.spawn(path, args, table, options), bytes })
-      if (started.errno !== undefined) { this.net.nextPid--; return started.errno }
-      this.children.set(pid, started.status)
+      const ended = this.host.spawn(path, args, child, options)
+      if (typeof ended === 'number') { this.net.nextPid--; return ended }
+      this.children.set(pid, waitStatus(ended))
       this.put(out, pid)
       return 0
     } finally {
-      child.closeHandles()
+      if (!started) child.closeHandles()
     }
   }
 
-  private launchOption(op: number, ptr: number, len: number, options: { env?: Record<string, string>; cwd?: string; bytes: number }): number {
+  private launchOption(op: number, ptr: number, len: number, options: { env?: Record<string, string>; cwd?: string }): number {
     if (len < 0 || len > (op === 3 ? (this.host.spawnLimits ?? SPAWN_LIMITS).envBytes : MAX_CWD_BYTES) || (op === 4 && len < 1)) return INVAL
     if (!this.valid(ptr, len)) return FAULT
     this.host.charge(len)
@@ -1009,7 +743,6 @@ export class WasiExt<F extends FileDescription> {
       env.set(entry.slice(0, eq), entry.slice(eq + 1))
     }
     options.env = Object.fromEntries(env)
-    options.bytes = 2 * len + 64 * env.size
     return 0
   }
 
@@ -1050,7 +783,7 @@ export class WasiExt<F extends FileDescription> {
     const view = this.view(), p = ptr >>> 0
     this.host.memory().fill(0, p, p + 24)
     view.setUint8(p, ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
-    view.setUint16(p + 2, this.host.waits === undefined || this.table.nonblock.has(fd) ? FDFLAGS_NONBLOCK : 0, true)
+    view.setUint16(p + 2, this.host.scheduler === undefined || this.table.nonblock.has(fd) ? FDFLAGS_NONBLOCK : 0, true)
     const rights = RIGHTS_POLL | (ep.kind !== 'write' ? RIGHTS_FD_READ : 0n) | (ep.kind !== 'read' ? RIGHTS_FD_WRITE : 0n)
     view.setBigUint64(p + 8, rights, true)
     return 0
@@ -1073,7 +806,7 @@ export class WasiExt<F extends FileDescription> {
     view.setBigUint64(p + 8, BigInt(ep.id), true)
     view.setUint8(p + 16, ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
     view.setBigUint64(p + 24, 1n, true)
-    view.setBigUint64(p + 32, BigInt(ep.used), true)
+    view.setBigUint64(p + 32, BigInt(ep.pipe === undefined ? ep.used : this.host.scheduler!.schedule.state(ep.pipe).length), true)
     if (extended) writePosixMode(view, p, { kind: 'device' })
     return 0
   }
@@ -1085,6 +818,57 @@ export class WasiExt<F extends FileDescription> {
    * deadline in nanoseconds from `now` (null when only descriptors could wake the caller), and
    * the caller decides whether and how to wait. `elapse` lets that much time pass first.
    */
+  /**
+   * A poll that found nothing waits for the first of its pipes that changes. One with a time limit lets the others go on as
+   * long as one of them can, since no time passes while they do not. Answers whether the process stops.
+   */
+  private waitForPipes(inPtr: number, count: number, limited: boolean): number | null {
+    const { scheduler } = this.host, view = this.view(), ends: PipeEnd[] = []
+    if (scheduler === undefined) return null
+    for (let i = 0; i < count; i++) {
+      const at = (inPtr >>> 0) + i * 48
+      if (view.getUint8(at + 8) === 0) continue
+      const end = this.table.pipeEnd(view.getInt32(at + 16, true))
+      if (end !== undefined) ends.push(end)
+    }
+    if (ends.length === 0 || limited && scheduler.schedule.ready.length === 0) return null
+    if (limited) scheduler.schedule.pass(this.table.pid); else scheduler.schedule.waitFor(this.table.pid, ends)
+    return scheduler.stop('again')
+  }
+
+  /** `transfer` for a pipe of the schedule. One that has to wait stops here, and makes the call again. */
+  private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean): number {
+    const { schedule, capacity, stop } = this.host.scheduler!, { pid } = this.table
+    let size = 0
+    if (write) {
+      // A write that waits goes in as room comes, and answers with all of it, as on Linux
+      for (size = this.table.sent; ;) {
+        const room = schedule.mayWrite(pid, pipe, total - size, wait, capacity)
+        if (room === 'EPIPE') { if (size === 0) return PIPE; else break }
+        if (room < Math.min(total - size, 1)) {
+          if (!wait) return AGAIN
+          this.table.sent = size
+          return stop('again')
+        }
+        schedule.put(pipe, gather(vectors, size, room))
+        size += room
+        if (!wait || size === total) break
+      }
+      this.table.sent = 0
+    } else {
+      const bytes = schedule.read(pid, pipe, total, wait)
+      if (bytes === null) return wait ? stop('again') : AGAIN
+      for (const vector of vectors) {
+        const part = bytes.subarray(size, size + vector.length)
+        vector.set(part)
+        size += part.length
+      }
+    }
+    this.host.charge(size + vectors.length * 8)
+    this.put(out, size)
+    return 0
+  }
+
   poll(inPtr: number, outPtr: number, count: number, neventsPtr: number,
     ready: (fd: number, write: boolean) => { readonly nbytes: number } | number | null,
     now: (clock: number) => bigint, elapse = 0n): { readonly rc: number; readonly block?: bigint | null } {
@@ -1112,7 +896,8 @@ export class WasiExt<F extends FileDescription> {
       if (ep) {
         const mask = this.events(fd)
         if (mask & (write ? POLLOUT | POLLERR : POLLIN | POLLHUP)) {
-          const nbytes = write ? BigInt(capacity(this.peer(ep) ?? ep) - (this.peer(ep)?.used ?? 0)) : BigInt(ep.used)
+          const pipe = ep.pipe === undefined ? undefined : this.host.scheduler!.schedule.state(ep.pipe)
+          const nbytes = pipe !== undefined ? BigInt(write ? pipe.room : pipe.length) : write ? BigInt(capacity(this.peer(ep) ?? ep) - (this.peer(ep)?.used ?? 0)) : BigInt(ep.used)
           events.push({ userdata, error: mask & POLLERR ? PIPE : 0, type, nbytes, hangup: (mask & (POLLHUP | POLLERR)) !== 0 })
         }
         continue
@@ -1122,7 +907,10 @@ export class WasiExt<F extends FileDescription> {
       else if (state !== null) events.push({ userdata, error: 0, type, nbytes: BigInt(state.nbytes), hangup: false })
     }
     if (!events.length) for (const { userdata } of expired) events.push({ userdata, error: 0, type: 0, nbytes: 0n, hangup: false })
-    if (!events.length) return { rc: 0, block: deadline }
+    if (!events.length) {
+      const stops = this.waitForPipes(inPtr, count, deadline !== null)
+      return stops === null ? { rc: 0, block: deadline } : { rc: stops }
+    }
     const memory = this.host.memory()
     memory.fill(0, outPtr >>> 0, (outPtr >>> 0) + events.length * 32)
     events.forEach((event, i) => {
@@ -1148,11 +936,11 @@ export class WasiExt<F extends FileDescription> {
       this.host.charge()
       if (!this.valid(ptr, 8)) return FAULT
       const r = this.table.free(), w = this.table.free(r + 1)
-      if (r < 0 || w < 0 || this.endpoints.size + 2 > MAX_ENDPOINTS) return MFILE
-      const reader = this.net.create('read'), writer = this.net.create('write')
+      if (r < 0 || w < 0 || this.endpoints.size + 2 > (this.host.scheduler === undefined ? MAX_ENDPOINTS : MAX_JOB_ENDPOINTS)) return MFILE
+      const pipe = this.host.scheduler?.schedule.pipe(this.table.pid)
+      const reader = this.net.create('read', 0, STREAM, pipe), writer = this.net.create('write', 0, STREAM, pipe)
       reader.peer = writer.id
       writer.peer = reader.id
-      if (this.host.waits !== undefined) reader.capacity = POSIX_PIPE_CAPACITY
       this.table.handles.set(r, reader.id)
       this.table.handles.set(w, writer.id)
       this.put(ptr, r)
@@ -1172,20 +960,18 @@ export class WasiExt<F extends FileDescription> {
       this.host.charge()
       if (options & ~1) return INVAL
       if (!this.valid(out, 4)) return FAULT
+      const { scheduler } = this.host
+      if (scheduler !== undefined) {
+        const wait = !(options & 1), ended = scheduler.schedule.reap(this.table.pid, pid, wait)
+        if (ended === 'ECHILD') return CHILD
+        if (ended === null) return wait ? scheduler.stop('again') : AGAIN
+        this.put(out, ended.signal !== null ? ended.signal & 0x7f : (ended.exitCode & 255) << 8)
+        return 0
+      }
       let status = this.children.get(pid)
       if (status === undefined) return CHILD
       if (status === RUNNING) {
-        const waiting = this.#waiting.get(pid)
-        if (waiting !== undefined) {
-          this.runWaiting()
-          const still = this.#waiting.get(pid)
-          if (still !== undefined) {
-            if (options & 1) return AGAIN
-            if (this.heldAbove(still.writer)) throw new ChildWaitsError(still.read, still.writer)
-            return DEADLK // it waits for this process, which waits for it
-          }
-        }
-        const ended = waiting !== undefined ? this.children.get(pid) : this.host.childEnded?.(pid)
+        const ended = this.host.childEnded?.(pid)
         if (ended === undefined) {
           // WNOHANG answers AGAIN while it runs; a blocking wait stops here until it ends.
           if (!(options & 1)) this.host.waitChild?.(pid)
@@ -1259,6 +1045,13 @@ export class WasiExt<F extends FileDescription> {
       if (!this.valid(out, 8)) return FAULT
       this.put(out, this.table.pid)
       this.put(out + 4, this.table.ppid)
+      return 0
+    },
+    /** There is no terminal to leave and no group to lead: the new session is the process's own, whose number is its PID. */
+    setsid: (out: number) => {
+      this.host.charge()
+      if (!this.valid(out, 4)) return FAULT
+      this.put(out, this.table.pid)
       return 0
     },
     sock_open: (domain: number, type: number, out: number) => {

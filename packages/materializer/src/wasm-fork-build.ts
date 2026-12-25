@@ -1,7 +1,7 @@
 /**
- * The form in which a program that calls `fork` runs where it may (docs/WASI_PROCESSES.md, "Fork"): it stops at the call,
- * and goes on from its frames twice, in its own instance and in the copy's. The build is the module
- * with the source for the functions' resumed forms in a section of its own, which engines pass over.
+ * The form in which a program runs that has to stop where it waits for another process, starts one, or calls `fork`
+ * (docs/WASI_PROCESSES.md, "Who runs"). It goes on from its frames, and in a copy's instance as well as in its own. The build
+ * is the module with the source for the functions' resumed forms in a section of its own, which engines pass over.
  */
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { compilePausing, openPausing } from './wasm-pausing.js'

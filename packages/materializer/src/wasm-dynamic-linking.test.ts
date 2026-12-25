@@ -574,14 +574,16 @@ describe('dynamic linking', () => {
       given.length = 0
       const canonical = await run(program, 'abXtsq', false)
       expect(canonical.output).toMatchObject({ exitCode: 0, stdout: done })
-      // The same output, fuel and reads: the engine was asked for the static parent alone.
+      // The same output, fuel and reads. The engine is given neither: a parent has to stop where it waits, which another's instance cannot.
       await expect(run(program, 'abXtsq', true)).resolves.toEqual(canonical)
-      expect(given).toEqual(program === dyn ? [] : ['static'])
+      expect(given).toEqual([])
     }
-    // Nearest refusal to run in the engine: a static child still runs there, as its parent does.
+    // Nearest case that runs there: a static program that has nobody to wait for. As a child it may have.
     given.length = 0
     const viaStatic = await run(await put(parent('/pkg/stat', 'stat')), '', true)
     expect(viaStatic.output).toMatchObject({ exitCode: 0, stdout: 'static child\n' })
-    expect(given).toEqual(['static', 'static'])
+    expect(given).toEqual([])
+    expect((await run(stat, '', true)).output).toMatchObject({ exitCode: 0, stdout: 'static child\n' })
+    expect(given).toEqual(['static'])
   })
 })
