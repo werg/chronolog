@@ -112,6 +112,8 @@ export interface ProcessScheduleState {
     /** Its process group and session, where they are not the first process's. */
     readonly group?: number
     readonly session?: number
+    /** Its first thread has ended, and others go on. */
+    readonly left?: true
     /** Its threads but the first, whose wait is the process's. */
     readonly threads?: readonly { readonly tid: number; readonly wait: Wait | null; readonly interrupted?: true }[]
     readonly ends: readonly { readonly at: PipeEnd; readonly count: number }[]
@@ -175,7 +177,7 @@ export class ProcessSchedule {
       need(pipe > 0 && pipe < state.nextPipe && !s.#pipes.has(pipe))
       s.#pipes.set(pipe, { chunks: bytes.byteLength === 0 ? [] : [bytes], length: bytes.byteLength, read: new Set(), write: new Set() })
     }
-    for (const { pid, parent, wait, end, memory, endedAt, interrupted, group = 1, session = 1, threads = [], ends } of state.processes) {
+    for (const { pid, parent, wait, end, memory, endedAt, interrupted, group = 1, session = 1, left, threads = [], ends } of state.processes) {
       need(pid > 0 && pid < state.nextPid && !s.#procs.has(pid) && memory >= 0)
       const p = s.#process({ pid, parent, memory: end !== null ? 0 : memory, session, group }, end)
       if (endedAt !== undefined) {
@@ -183,8 +185,9 @@ export class ProcessSchedule {
         p.endedAt = endedAt
         s.#ends = Math.max(s.#ends, endedAt)
       }
+      need(left === undefined || (threads.length > 0 && wait === null && interrupted === undefined))
       if (end !== null) { need(ends.length === 0 && threads.length === 0 && wait === null && interrupted === undefined && !ready.has(pid)); continue }
-      for (const t of [{ tid: pid, wait, interrupted }, ...threads]) {
+      for (const t of [...left === true ? [] : [{ tid: pid, wait, interrupted }], ...threads]) {
         need(t.tid > 0 && t.tid < state.nextPid && !s.#threads.has(t.tid) && (t.wait !== null) !== ready.has(t.tid))
         if (t.interrupted === true) { need(t.wait === null); s.#interrupted.add(t.tid) }
         s.#thread(p, t.tid, t.wait !== null ? 'waiting' : 'ready', t.wait)
@@ -218,7 +221,8 @@ export class ProcessSchedule {
       ...(this.#terminal === 1 ? {} : { terminal: this.#terminal }), ...(this.#cut === null ? {} : { cut: this.#cut }),
       processes: [...this.#procs.values()].sort((a, b) => a.pid - b.pid).map(({ pid, parent, threads, end, memory, endedAt, group, session, ends }) => ({
         pid, parent, wait: threads.get(pid)?.wait ?? null, end, memory: end !== null ? 0 : memory, ...(endedAt === undefined ? {} : { endedAt }), ...interrupted(pid), ...(group === 1 ? {} : { group }), ...(session === 1 ? {} : { session }),
-        ...(threads.size < 2 ? {} : { threads: [...threads.values()].filter(t => t.tid !== pid).sort((a, b) => a.tid - b.tid).map(({ tid, wait }) => ({ tid, wait, ...interrupted(tid) })) }),
+        ...(end !== null || threads.has(pid) ? {} : { left: true as const }),
+        ...(threads.size < 2 && (end !== null || threads.has(pid)) ? {} : { threads: [...threads.values()].filter(t => t.tid !== pid).sort((a, b) => a.tid - b.tid).map(({ tid, wait }) => ({ tid, wait, ...interrupted(tid) })) }),
         ends: [...ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1)).map(({ at, count }) => ({ at, count })),
       })),
       pipes: [...this.#pipes].sort(([a], [b]) => a - b).map(([pipe, { chunks, length }]) => {
@@ -300,12 +304,22 @@ export class ProcessSchedule {
   wake(tid: number): void { const thread = this.#threads.get(tid); if (thread?.state === 'waiting') this.#wake([thread]) }
 
   /** A signal that `pid` takes itself is there: a wait it is in ends, that of the thread that has waited for longest. */
-  interrupt(pid: number): void {
-    for (const tid of this.#waiting) if (this.#threads.get(tid)!.of.pid === pid) { this.#interrupted.add(tid); this.wake(tid); return }
+  interrupt(pid: number): void { this.rouse(pid, true) }
+  /** The thread of `pid` that has waited for longest looks again whether it has to. */
+  rouse(pid: number, interrupted = false): void {
+    for (const tid of this.#waiting) {
+      if (this.#threads.get(tid)!.of.pid !== pid) continue
+      if (interrupted) this.#interrupted.add(tid)
+      this.wake(tid)
+      return
+    }
   }
 
   /** Whether a signal ended the wait of `pid`, or a thread that woke it, which is told once. */
   interrupted(pid: number): boolean { return this.#interrupted.delete(this.#asks(pid)) }
+
+  /** Whether a wait was ended whose thread has not been told yet (`interrupted`). */
+  get untold(): boolean { return this.#interrupted.size > 0 }
 
   /** The process that has just begun to wait does not after all. */
   unblock(pid: number): void {

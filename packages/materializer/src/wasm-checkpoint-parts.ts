@@ -36,7 +36,7 @@ export async function wasmCheckpointParts(root: string, read: (hashes: readonly 
   const images = header.memoryRoot !== undefined ? [header]
     : (await read(node.links.filter(link => !whole.includes(link)))).map(parsed).filter(({ format }) => format === WASM_PROCESS_FORMAT)
   return {
-    whole: [...new Set([...images.flatMap(image => [image.stackRoot, image.linkRoot].flatMap(hashOf)), ...whole])],
+    whole: [...new Set([...images.flatMap(image => [image.stackRoot, image.linkRoot, ...(Array.isArray(image.threads) ? image.threads as { readonly stackRoot?: unknown }[] : []).map(thread => thread.stackRoot)].flatMap(hashOf)), ...whole])],
     programs: [...new Set(images.flatMap(image => hashOf(image.program)))],
     memories: [...new Map(images.flatMap(({ memoryRoot, memoryBytes: bytes }) => typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0 ? []
       : hashOf(memoryRoot).map(root => [root, { root, bytes }] as const))).values()].sort((a, b) => b.bytes - a.bytes),

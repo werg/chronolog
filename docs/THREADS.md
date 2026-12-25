@@ -1,7 +1,7 @@
 # Threads
 
-Status, 2026-12-25: one-shot runs have it (`wasi-proc-v3-threads.test.ts`). Long-running jobs answer that no thread can be started, and
-a run with threads has no proof yet. The steps at the end say what comes next.
+Status, 2026-12-25: one-shot runs and long-running jobs have it (`wasi-proc-v3-threads.test.ts`; `specs/tla/ThreadSchedule.tla` is the
+model). A program with `dlopen` can have none yet, and a run with threads has no proof. The steps at the end say what comes next.
 
 A program that uses threads runs as its toolchain builds it for `wasm32-wasip1-threads`: C and C++ with pthreads, Rust with
 `std::thread`, CPython with `threading`. The threads of a process take turns in one memory, in an order that belongs to the
@@ -63,6 +63,9 @@ The scheduler's entries become threads; a process with one is what it is now.
 3. A wait with a time ends by the job's clock, as `poll` does.
 4. If nobody can go on it is a deadlock, as with processes.
 
+In a long-running job a process that is alone has no turns. With its first `thread_start` they begin, at its next stop, so the order is the
+same however the job is cut into steps.
+
 A turn's end is needed for programs that spin without waiting. The proof guest does not know it and refuses such a run, as for processes.
 
 ## Where it goes
@@ -79,7 +82,7 @@ A turn's end is needed for programs that spin without waiting. The proof guest d
 ## Steps
 
 1. *Done.* The lowering, with a corpus of C programs compared with what the engine's own atomics give for one thread.
-2. Threads in one-shot runs (*done*); then in long-running jobs with checkpoints.
+2. *Done.* Threads in one-shot runs and in long-running jobs. A checkpoint has the frames of each in a blob of its own.
 3. The proof core, with cases for start, join, mutex, condition variable, a deadlock and a fork.
 4. The libc and `cc -pthread` in Chronolog OS; Rust's `std::thread`.
 5. CPython: its own tests `test_threading`, `test_queue`, `test_concurrent_futures`, `test_multiprocessing_fork`.

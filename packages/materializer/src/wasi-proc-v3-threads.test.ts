@@ -1,9 +1,12 @@
 // Programs with threads (docs/THREADS.md): written as their toolchains build them, with a shared memory and atomic instructions,
 // and run with their threads taking turns in an order that is part of the result.
 import binaryen from 'binaryen'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
+import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 /**
@@ -162,5 +165,127 @@ describe('threads of a program', () => {
           (br_if $on (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
         (call $say (global.get $own)))`)).toMatchObject({ stdout: '02 03 12 13 01 ', exitCode: 0 })
     expect(perfCounters()['wasi-proc-v3.instance-given-up']).toBeGreaterThan(0)
+  })
+})
+
+type Memory = 'warm' | 'cold' | 'eager'
+
+/** The program as a long-running job: a step of it, and steps of `quantumFuel` until it ends or waits. */
+async function job(body: string, residency = true) {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const compiled = await compileWasmContinuation(program(body), { maxMemoryBytes: 512 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true, residency })
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 512 * 1024, maxFuel: 1_000_000_000, program: await putWasmContinuationProgram(cas, compiled, 'public') }
+  const step = async (quantum: Record<string, string | number | { kind: string; signal: string }[]>, memory: Memory = 'warm', timeMs = 1_000) => {
+    if (memory !== 'warm') clearWarmContinuationInstances()
+    const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, ...(memory === 'eager' ? { memory: 'eager' as const } : {}), inputs: { timeMs, quantum: { entry: '_start', argv: ['job'], ...quantum } } })
+    return output as unknown as WasiProcV3QuantumOutput & { readonly rejected?: string }
+  }
+  const all = async (quantumFuel: number, memory: Memory = 'warm') => {
+    const steps = [await step({ quantumFuel }, memory)]
+    while (steps.at(-1)!.waitReason === 'quantum') steps.push(await step({ quantumFuel, checkpointRoot: steps.at(-1)!.checkpointRoot! }, memory))
+    return steps
+  }
+  return { cas, step, all }
+}
+const written = (steps: readonly { readonly stdout?: string }[]): string => steps.at(-1)!.stdout ?? ''
+
+describe('threads of a long-running job', () => {
+  afterEach(() => { clearWarmContinuationInstances() })
+
+  const ORDER = `
+    (func $thread (param $id i32) (param $arg i32) (local $kept i32)
+      (local.set $kept (i32.mul (local.get $arg) (i32.const 10)))
+      (call $say (local.get $kept))
+      (call $wait (i32.const 40) (i32.const 0))
+      (call $say (i32.add (local.get $kept) (global.get $own)))
+      (call $done))
+    (func $main
+      (drop (call $start (i32.const 1))) (drop (call $start (i32.const 2))) (drop (call $start (i32.const 3)))
+      (call $say (i32.const 9))
+      (drop (call $yield))
+      (i32.atomic.store (i32.const 40) (i32.const 1))
+      (call $say (memory.atomic.notify (i32.const 40) (i32.const 2)))
+      (drop (call $yield))
+      (call $say (i32.const 7))
+      (call $say (memory.atomic.notify (i32.const 40) (i32.const 9)))
+      (call $join (i32.const 3))
+      (call $say (global.get $own)))`
+
+  it.each([true, false])('take turns as in a one-shot run, however the steps are cut and wherever they are kept (page checks: %s)', async residency => {
+    const threads = await job(ORDER, residency), whole = await threads.all(100_000_000), { stdout } = await run(ORDER)
+    expect(stdout).toBe('09 10 20 30 02 12 23 07 01 34 01 ')
+    expect(whole).toHaveLength(1)
+    expect(whole[0]).toMatchObject({ status: 'exited', exitCode: 0, stdout })
+    const warm = await threads.all(60)
+    expect(warm.length).toBeGreaterThan(8)
+    expect(warm.at(-1)).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect(written(warm)).toBe(stdout)
+    for (const memory of ['cold', 'eager'] as const) expect(await threads.all(60, memory)).toEqual(warm)
+  })
+
+  it('that only look at a word let the others go on after a turn, from the first thread that is started on', async () => {
+    const spins = await job(`
+      (func $thread (param $id i32) (param $arg i32)
+        (call $say (i32.const 5)) (i32.atomic.store (i32.const 36) (i32.const 1)))
+      (func $main
+        (drop (call $start (i32.const 0)))
+        (loop $on (br_if $on (i32.eqz (i32.atomic.load (i32.const 36)))))
+        (call $say (i32.const 6)))`)
+    const [whole] = await spins.all(500_000_000)
+    expect(whole).toMatchObject({ status: 'exited', stdout: '05 06 ' })
+    const cut = await spins.all(30_000_000)
+    expect(cut.length).toBeGreaterThan(2)
+    expect(cut.at(-1)).toMatchObject({ status: 'exited', stdout: '05 06 ', cumulativeFuelUsed: whole!.cumulativeFuelUsed })
+  })
+
+  it('wait until a time outside, which one of them reaches while the others wait on', async () => {
+    const timed = await job(`
+      (func $thread (param $id i32) (param $arg i32)
+        (call $say (memory.atomic.wait32 (i32.const 40) (i32.const 0) (i64.mul (i64.extend_i32_u (local.get $arg)) (i64.const 1000000))))
+        (call $done))
+      (func $main (drop (call $start (i32.const 50))) (drop (call $start (i32.const 20))) (call $join (i32.const 2)) (call $say (i32.const 8)))`)
+    for (const memory of ['warm', 'cold'] as const) {
+      const first = await timed.step({ quantumFuel: 1_000_000 }, memory)
+      expect(first).toMatchObject({ status: 'suspended', waitReason: 'input', waitTimeoutMs: 20 })
+      const early = await timed.step({ quantumFuel: 1_000_000, checkpointRoot: first.checkpointRoot! }, memory, 1_010)
+      expect(early).toMatchObject({ status: 'suspended', waitTimeoutMs: 10 })
+      const second = await timed.step({ quantumFuel: 1_000_000, checkpointRoot: early.checkpointRoot! }, memory, 1_020)
+      expect(second).toMatchObject({ status: 'suspended', waitTimeoutMs: 30, stdout: '02 ' })
+      expect(await timed.step({ quantumFuel: 1_000_000, checkpointRoot: second.checkpointRoot! }, memory, 1_060)).toMatchObject({ status: 'exited', exitCode: 0, stdout: '02 02 08 ' })
+    }
+  })
+
+  const FORKS = `
+    (func $thread (param $id i32) (param $arg i32) (local $pid i32)
+      (local.set $pid (if (result i32) (local.get $arg) (then (i32.const 1)) (else (call $forks))))
+      (if (i32.eqz (local.get $pid)) (then
+        (global.set $own (i32.const 12)) (drop (call $start (i32.const 1)))
+        (call $say (global.get $own)) (return)))
+      (if (i32.eq (local.get $arg) (i32.const 1)) (then (call $say (i32.const 13)) (call $exit (i32.const 3))))
+      (call $say (call $waitpid (local.get $pid) (i32.const 56) (i32.const 0)))
+      (call $say (i32.shr_u (i32.load (i32.const 56)) (i32.const 8)))
+      (call $done))
+    (func $main (drop (call $start (i32.const 0))) (call $join (i32.const 1)) (call $say (i32.const 1)))`
+
+  it('fork the one that calls, whose copy starts others and ends before them', async () => {
+    const forks = await job(FORKS), whole = await forks.all(100_000_000)
+    expect((await run(FORKS)).stdout).toBe('12 13 00 03 01 ')
+    expect(whole.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: '12 13 00 03 01 ' })
+    const warm = await forks.all(40)
+    expect(written(warm)).toBe('12 13 00 03 01 ')
+    for (const memory of ['cold', 'eager'] as const) expect(await forks.all(40, memory)).toEqual(warm)
+  })
+
+  it('are all in the checkpoint, which names what a device needs of each', async () => {
+    const { cas, step } = await job(`
+      (func $thread (param $id i32) (param $arg i32) (call $wait (i32.const 40) (i32.const 0)) (call $say (local.get $arg)))
+      (func $main (drop (call $start (i32.const 1))) (drop (call $start (i32.const 2))) (call $wait (i32.const 44) (i32.const 0)))`)
+    const { checkpointRoot, waitReason, waitTimeoutMs } = await step({ quantumFuel: 1_000_000 })
+    expect({ waitReason, waitTimeoutMs }).toEqual({ waitReason: 'input', waitTimeoutMs: null })
+    const { whole } = await wasmCheckpointParts(parseCasRef(checkpointRoot!), hashes => Promise.all(hashes.map(hash => cas.get(hash, 'public'))))
+    // The frames of the first, and those of the other two, which are at the same place with a number of their own
+    expect(whole).toHaveLength(3)
+    // A signal that nobody takes ends them all
+    expect(await step({ quantumFuel: 1_000_000, checkpointRoot: checkpointRoot!, deliveries: [{ kind: 'signal', signal: 'SIGTERM' }] })).toMatchObject({ status: 'exited', exitCode: 143 })
   })
 })

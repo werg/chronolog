@@ -1,7 +1,7 @@
 import { base64ToBytes, bytesToBase64, decodeUtf8 } from '@chronolog/canonical'
 import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
-import { PROCESS_PIPE_ATOMIC, PROCESS_WORK_PER_SECOND, type PipeEnd, type ProcessSchedule } from './process-schedule.js'
+import { PROCESS_PIPE_ATOMIC, PROCESS_WORK_PER_SECOND, type OutsideWait, type PipeEnd, type ProcessSchedule } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14
@@ -300,6 +300,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly used?: () => number
   /** Whether a signal that the process takes itself is queued for it: no call of its then waits, but answers `AGAIN`. */
   readonly signalled?: () => boolean
+  /** In a long-running job: until when a call waits that has so many nanoseconds, counted from when it first asked. Undefined once they are over, and with `null` it asks no more. */
+  readonly until?: (nanoseconds: bigint | null) => OutsideWait | undefined
   /** Starts a thread that is entered with `arg`: its ID, or an errno below zero. Without it a program has the one it began with. */
   readonly startThread?: (arg: number) => number
   /** Every description that a live process of the job has a descriptor of. */
@@ -892,10 +894,14 @@ export class WasiExt<F extends FileDescription> {
      */
     futex_wait: (at: number, nanoseconds: bigint) => {
       this.host.charge()
-      const { schedule, stop, used } = this.host.scheduler, { pid } = this.table, timer = schedule.timer(pid)
-      if (schedule.interrupted(pid) || this.signalled()) { schedule.awake(pid); return 0 }
+      const { schedule, stop, used, until } = this.host.scheduler, { pid } = this.table, timer = schedule.timer(pid)
+      if (schedule.interrupted(pid) || this.signalled()) { schedule.awake(pid); until?.(null); return 0 }
       if (nanoseconds < 0n) schedule.waitAt(pid, at)
-      else {
+      else if (until !== undefined) {
+        const outside = until(nanoseconds)
+        if (outside === undefined) return 2
+        schedule.waitAt(pid, at, { outside })
+      } else {
         const due = timer?.due ?? this.dueIn(nanoseconds)
         if (timer?.elapsed === true || used!() >= due || !schedule.contended) { schedule.awake(pid); return 2 }
         schedule.waitAt(pid, at, { due })

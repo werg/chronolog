@@ -92,9 +92,10 @@ export interface WasmContinuationQuantumOptions {
    * Optional callback receiving the live guest linear memory right after instantiation. With
    * `lazyMemory`, `residency` is how the host makes a range resident before it reads or writes it.
    * `stopNext`, called from a host import, has the program ask `shouldYield` at its next stop.
-   * `asksSignals`: the program asks for its signals itself. `takesEvents`: and for what else is sent to it.
+   * `asksSignals`: the program asks for its signals itself. `takesEvents`: and for what else is sent to it. `globals`: what they
+   * are now, for a thread that starts with them.
    */
-  readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global, residency: ContinuationResidency | undefined, stopNext: () => void, asksSignals: boolean, takesEvents: boolean) => void
+  readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global, residency: ContinuationResidency | undefined, stopNext: () => void, asksSignals: boolean, takesEvents: boolean, globals: () => Uint8Array) => void
   /**
    * Resume a resident program (`WASM_CONTINUATION_RESIDENT_TRANSFORM`) without its memory image:
    * the checkpoint's memory is empty and each page is filled from here when the program or the host
@@ -128,6 +129,12 @@ export interface WasmContinuationQuantumOptions {
    * content-addressed warm `WebAssembly.Instance` reuse with move semantics.
    */
   readonly warmCheckpointKey?: string
+  /**
+   * Internal: the program can have several threads (docs/THREADS.md), and this turn is of the one whose frames and globals the row
+   * has, whatever the instance was left with. It begins where there are no frames. `ends`, asked when it returns: only it has
+   * ended, and the row then has no frames.
+   */
+  readonly thread?: { readonly ends: () => boolean }
   /** Internal: go on in the instance that `hold` gave, with the row of that result (its memory left out). */
   readonly held?: HeldContinuation
   /**
@@ -392,7 +399,7 @@ function globalExport(instance: WebAssembly.Instance, name: string): WebAssembly
   return found
 }
 
-function encodeArgs(types: readonly ContinuationNumericType[], args: readonly (number | bigint)[]): Uint8Array {
+export function encodeArgs(types: readonly ContinuationNumericType[], args: readonly (number | bigint)[]): Uint8Array {
   if (types.length !== args.length) return fail('ARGS_INVALID')
   const image = new Uint8Array(types.reduce((n, type) => n + scalarBytes(type), 0))
   const view = new DataView(image.buffer)
@@ -414,7 +421,7 @@ function encodeArgs(types: readonly ContinuationNumericType[], args: readonly (n
   })
   return image
 }
-function decodeArgs(types: readonly ContinuationNumericType[], image: Uint8Array): (number | bigint)[] {
+export function decodeArgs(types: readonly ContinuationNumericType[], image: Uint8Array): (number | bigint)[] {
   const view = new DataView(image.buffer, image.byteOffset, image.byteLength)
   let at = 0
   return types.map(type => {
@@ -426,6 +433,7 @@ function decodeArgs(types: readonly ContinuationNumericType[], image: Uint8Array
   })
 }
 
+const NO_FRAMES = new Uint8Array(0)
 function readGlobals(instance: WebAssembly.Instance, globals: readonly ContinuationGlobal[]): Uint8Array {
   const image = new Uint8Array(globals.reduce((n, global) => n + scalarBytes(global.type), 0))
   const view = new DataView(image.buffer)
@@ -1643,7 +1651,7 @@ export async function runContinuationParts(
   const sideOf = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   try {
     sliceGlobal = globalExport(instance, PAUSE_SLICE)
-    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals, importInfo.takesEvents)
+    options.onMemory?.(memory, fuelGlobal, residency, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
     if (promotedFromWarm !== undefined) {
       // Zero-copy promotion from a fully-resident guarded warm instance to the unguarded variant:
       // the unguarded module imported `promotedFromWarm.memory` directly, so zero bytes are copied.
@@ -1682,6 +1690,12 @@ export async function runContinuationParts(
       restoreGlobals(instance, program.globals, previous.globals)
     } else {
       fuelGlobal.value = BigInt(maxFuel)
+    }
+    if (previous !== undefined && options.thread !== undefined) {
+      restoreGlobals(instance, program.globals, previous.globals)
+      // The threads have one counter, and a new one is in no call yet
+      if (fuelPolicy === 'lifetime') fuelGlobal.value = BigInt(maxFuel) - previous.cumulativeFuelUsed
+      if (previous.frames.length === 0) globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
     }
     // A dynamic process: its side modules' programs, by content hash.
     const sideProgram = (hash: string, side: WasmContinuationProgram | undefined): WasmContinuationProgram => {
@@ -1751,7 +1765,7 @@ export async function runContinuationParts(
     const stepSliceMark = program.profile?.polls === 'io' || threshold < -1n ? -1n : threshold
     sliceGlobal.value = stepSliceMark
     let from: Parameters<StoppableCalls['run']>[0] = { entry: functionExport(instance, entryName), args: decodeArgs(entry.params, argsImage) }
-    if (previous !== undefined) {
+    if (previous !== undefined && !(options.thread !== undefined && previous.frames.length === 0)) {
       const { frames } = modules
       from = frames.unpackFrames(previous.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
       // Its queued signals come first where it goes on between two instructions: where it waits, it asks by itself
@@ -1783,7 +1797,7 @@ export async function runContinuationParts(
               calls = new StoppableCalls(modules)
               restoreGlobals(instance, program.globals, liveGlobals)
               globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
-              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals, importInfo.takesEvents)
+              options.onMemory?.(memory, fuelGlobal, undefined, () => { sliceGlobal!.value = 2n ** 63n - 1n }, importInfo.asksSignals, importInfo.takesEvents, () => readGlobals(instance, program.globals))
               sliceGlobal.value = stepSliceMark
               from = modules.frames.unpackFrames(result.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
               perfCount('wasm-continuation.mid-step-promote')
@@ -1794,6 +1808,7 @@ export async function runContinuationParts(
           // The program's depth is measured by its own functions. A library may have larger frames
           if (stopped.length > maxFrameBytes(program)) return fail('DEPTH_EXHAUSTED')
         }
+        else if (options.thread?.ends() === true) stopped = NO_FRAMES
         else value = result.value
         break
       }

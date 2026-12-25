@@ -73,6 +73,8 @@ import {
   snapshotMemoryCapBytes,
   MAX_LINK_BYTES,
   maxFrameBytes,
+  decodeArgs,
+  encodeArgs,
   WASM_CONTINUATION_CHECKPOINT,
   WASM_CONTINUATION_RESIDENT_TRANSFORM,
   WasmContinuationExitSignal,
@@ -81,6 +83,7 @@ import {
   WasmContinuationTrapReplayError,
   type ContinuationEntry,
   type ContinuationGlobal,
+  type ContinuationNumericType,
   type ContinuationProfile,
   type ContinuationResidency,
   type LazyContinuationMemory,
@@ -296,8 +299,21 @@ interface ProcessLaunch { readonly args: readonly string[]; readonly env: Readon
 /** What a process starts: a command of a package, or the bytes of a program file. */
 type ChildProgram = { readonly command: string } | { readonly bytes: Uint8Array }
 
-/** A process of a job as its host has it. */
-interface HostProcess {
+/** What the host has of one thread of a process. */
+interface HostThread {
+  /** Since when it waits in a `poll` or for a word, in milliseconds. */
+  pollSince: number | undefined
+  /** The answer to what it has stopped for to start, for when it asks again. */
+  started: number | { readonly pid: number } | undefined
+  /** The answer that `await_http` left. */
+  keepResult: boolean
+  lastOut: Uint8Array
+}
+const threadOf = ({ pollSince, started, keepResult, lastOut }: HostThread): HostThread => ({ pollSince, started, keepResult, lastOut })
+const newThread = (): HostThread => ({ pollSince: undefined, started: undefined, keepResult: false, lastOut: new Uint8Array(0) })
+
+/** A process of a job as its host has it, with what is of the thread `tid`, which runs or did last. */
+interface HostProcess extends HostThread {
   readonly pid: number
   readonly name: string
   readonly launch: ProcessLaunch
@@ -317,17 +333,24 @@ interface HostProcess {
   caught: bigint
   pending: number[]
   readonly ext: WasiExt<QuantumFd>
+  /** 0 when that thread has ended. */
+  tid: number
+  /** The other threads that are known here. */
+  readonly threads: Map<number, HostThread>
+  /** Those that this turn has started, with the globals they begin with. */
+  begun: { readonly tid: number; readonly arg: number; readonly globals: Uint8Array }[]
+  globals: () => Uint8Array
+  /** Its program has the export that a thread is entered by. */
+  hasThreads: boolean
+  /** It was alone, and has several threads from its next stop on: a turn begins there. */
+  parts: boolean
   nextFd: number
-  keepResult: boolean
-  lastOut: Uint8Array
   rngCounter: number
   /** The call it is in stops it. */
   stopped: boolean
   /** It goes on from the call it is in, and waits at its next stop, or lets the others go first there. */
   wants: OutsideWait | null
   yields: boolean
-  /** Since when it waits in a `poll`, in milliseconds. */
-  pollSince?: number | undefined
   /** What it has stopped for to start. */
   starts: 'fork' | {
     readonly pid: number; readonly program: ChildProgram; readonly maxFuel?: number
@@ -336,8 +359,6 @@ interface HostProcess {
   } | null
   /** Its program is not the one it began with (`proc_exec`). */
   replaced: boolean
-  /** The answer to that, for when it asks again. */
-  started: number | { readonly pid: number } | undefined
 }
 
 /** What a checkpoint of several processes has of the host's part of one. */
@@ -358,9 +379,11 @@ interface StoredJobProcess {
   /** `HostProcess.caught`, in decimal, and `pending`. */
   readonly caught?: string
   readonly pending?: readonly number[]
+  /** What is above of its first thread, for the others that have any of it. */
+  readonly threads?: readonly ({ readonly tid: number } & Pick<StoredJobProcess, 'result' | 'pollSince' | 'started'>)[]
 }
 
-/** A job of several processes, or of one with pipes, between two steps. */
+/** A job of several processes, or of one with pipes or threads, between two steps. */
 interface StoredJob {
   readonly schedule: Omit<ProcessScheduleState, 'pipes'> & { readonly pipes: readonly { readonly pipe: number; readonly data?: string }[] }
   readonly processes: readonly StoredJobProcess[]
@@ -393,6 +416,8 @@ interface StoredImage {
    * runtime encodes it, [program ref of each side module, in load order]]`, linking those programs.
    */
   readonly linkRoot?: string
+  /** Its other threads: the image is that of the first which lives. No frames: it has not begun. */
+  readonly threads?: readonly { readonly tid: number; readonly argsBase64: string; readonly stackRoot: string; readonly globalsBase64: string }[]
 }
 
 /** A process of a job, saved by itself. It links its program where no package has that ready. */
@@ -2076,7 +2101,7 @@ function buildQuantumWasiHost(init: {
     me.pollSince = undefined
     if (me.stopped) {
       me.stopped = false
-      if (schedule.waits(me.pid)) schedule.unblock(me.pid)
+      if (schedule.running === null) schedule.unblock(me.pid)
     }
     return signo
   }
@@ -2584,6 +2609,22 @@ function buildQuantumWasiHost(init: {
         catches: (signals: bigint) => { me.caught = signals },
         signalled: () => me.asksSignals && signalled(),
         kill,
+        until(nanoseconds) {
+          const since = me.pollSince ?? init.timeMs, until = nanoseconds === null ? 0 : since + Number((nanoseconds + 999_999n) / 1_000_000n)
+          me.pollSince = until > init.timeMs ? since : undefined
+          return until > init.timeMs ? { until } : undefined
+        },
+        startThread(arg) {
+          if (!me.hasThreads) return -6 // EAGAIN
+          const alone = schedule.living().length === 1 && schedule.threadsOf(me.pid).length === 1, tid = schedule.startThread(me.pid)
+          if (typeof tid === 'string') return -6
+          me.begun.push({ tid, arg, globals: me.globals() })
+          if (alone) {
+            me.parts = true
+            me.stopNext()
+          }
+          return tid
+        },
         open: () => [...processes.values()].flatMap(p => [...p.ext.table.files.values()]),
         started() {
           const { started } = me
@@ -2657,8 +2698,8 @@ function buildQuantumWasiHost(init: {
   function addProcess(pid: number, launch: ProcessLaunch, table: ExtDescriptors<QuantumFd>, name = (launch.args[0] ?? '').slice(0, 256)): HostProcess {
     const proc: HostProcess = {
       pid, name, guest: new ResidentGuestMemory(), fuel: restoring, turnStart: 0n, usedBefore: 0n, stopNext: () => undefined, asksSignals: false, takesEvents: false,
-      caught: 0n, pending: [], ext: makeExt(table), nextFd: 4, ...launched(launch), keepResult: false, lastOut: new Uint8Array(0), rngCounter: 0,
-      stopped: false, wants: null, yields: false, starts: null, started: undefined, replaced: false,
+      caught: 0n, pending: [], ext: makeExt(table), nextFd: 4, ...launched(launch), rngCounter: 0, ...newThread(), tid: pid, threads: new Map(), begun: [], globals: () => NOTHING, parts: false, hasThreads: false,
+      stopped: false, wants: null, yields: false, starts: null, replaced: false,
     }
     processes.set(pid, proc)
     return proc
@@ -2691,6 +2732,7 @@ function buildQuantumWasiHost(init: {
     proc.pending = [...p.pending ?? []]
     if (p.pollSince !== undefined) proc.pollSince = p.pollSince
     if (p.result !== undefined) { proc.keepResult = true; proc.lastOut = base64ToBytes(p.result) }
+    for (const { tid, pollSince, started, result } of p.threads ?? []) proc.threads.set(tid, { pollSince, started, keepResult: result !== undefined, lastOut: base64ToBytes(result ?? '') })
   }
   me = processes.get(1) ?? [...processes.values()][0]!
 
@@ -3708,31 +3750,40 @@ function buildQuantumWasiHost(init: {
   }
 
   // What has come since the last step wakes those that wait for it
-  for (const { pid, outside } of schedule.outside()) {
+  for (const { pid, tid, outside } of schedule.outside()) {
     me = processes.get(pid)!
     if ((outside.until !== undefined && outside.until <= init.timeMs) || (outside.event === true && inbox.some(isEvent)) ||
         (outside.http !== undefined && inbox.some(d => d.kind === 'http' && d.requestId === outside.http)) ||
-        (outside.stdin === true && (stdinOff < stdinBuf.byteLength || (tty !== undefined && terminalReadable().eof)))) schedule.wake(pid)
+        (outside.stdin === true && (stdinOff < stdinBuf.byteLength || (tty !== undefined && terminalReadable().eof)))) schedule.wake(tid)
   }
   for (const proc of processes.values()) {
     me = proc
-    if (signalled()) schedule.wake(proc.pid)
+    if (signalled()) schedule.rouse(proc.pid)
   }
 
   return {
     schedule, net,
     imports: (pid: number): WebAssembly.Imports => callsOf(processes.get(pid)!.ext),
-    /** The turn of `pid` begins, which used `used` so far; `base` of that before it was copied. */
-    begin: (pid: number, used: bigint, base: bigint): void => {
+    /** The turn of the thread `tid` of `pid` begins, which used `used` so far; `base` of that before it was copied. `hasThreads`: its program can have some. */
+    begin: (pid: number, tid: number, used: bigint, base: bigint, hasThreads: boolean): void => {
       me = processes.get(pid)!
+      if (me.tid !== tid) {
+        if (me.tid !== 0) me.threads.set(me.tid, threadOf(me))
+        Object.assign(me, me.threads.get(tid) ?? newThread(), { tid })
+        me.threads.delete(tid)
+      }
+      me.begun = []
+      me.parts = false
+      me.hasThreads = hasThreads
       me.usedBefore = used - base
       // What its counter will show once the program has it
       me.turnStart = BigInt(init.fuel.maxFuel) - (init.fuel.policy === 'lifetime' ? used : 0n)
       me.stopped = me.yields = false
       me.wants = null
     },
-    bindMemory: (memory: WebAssembly.Memory, counter: WebAssembly.Global, resident: ContinuationResidency | undefined, stopNext: () => void, asksSignals: boolean, takesEvents: boolean): void => {
+    bindMemory: (memory: WebAssembly.Memory, counter: WebAssembly.Global, resident: ContinuationResidency | undefined, stopNext: () => void, asksSignals: boolean, takesEvents: boolean, globals: () => Uint8Array): void => {
       me.guest.exported = memory
+      me.globals = globals
       me.guest.residency = resident
       me.fuel = counter
       me.stopNext = stopNext
@@ -3743,14 +3794,23 @@ function buildQuantumWasiHost(init: {
     pause: (used: number): void => {
       spent += BigInt(used)
       me.fuel = restoring
+      me.globals = () => NOTHING
       me.turnStart = 0n
       me.guest.exported = undefined
       me.guest.residency = undefined
       if (me.wants !== null && !me.stopped) schedule.waitFor(me.pid, [], me.wants)
     },
-    shouldYield: (): boolean => me.stopped || me.yields || me.wants !== null || writtenEnough || changedEnough,
+    shouldYield: (): boolean => me.stopped || me.yields || me.parts || me.wants !== null || writtenEnough || changedEnough,
     /** The process whose turn it was has let the others go first. */
     yielded: (): boolean => me.yields,
+    /** The threads that it has started in its turn, and whether it was alone before. */
+    begun: (): HostProcess['begun'] => me.begun,
+    parted: (): boolean => me.parts,
+    /** The thread whose turn it was has ended, which was not the last. */
+    endThread: (): void => {
+      schedule.endThread(me.pid)
+      Object.assign(me, newThread(), { tid: 0 })
+    },
     /** The step has changed as much as one may. */
     enough: (): boolean => writtenEnough || changedEnough,
     boundarySignal, nextSignal,
@@ -3801,6 +3861,7 @@ function buildQuantumWasiHost(init: {
       for (const end of table.pipeEnds()) schedule.open(pid, end)
       was.ext.table.closeHandles()
       schedule.holds(pid, 0)
+      schedule.alone(pid)
       const proc = addProcess(pid, launch, table)
       Object.assign(proc, { nextFd: was.nextFd, rngCounter: was.rngCounter, pending: was.pending, replaced: true })
       me = proc
@@ -3833,7 +3894,7 @@ function buildQuantumWasiHost(init: {
       const src = chronologFs?.work(saveContent)
       const { nextPid } = schedule, first = processes.get(1), asked = new Set(schedule.outside().map(({ outside }) => outside.http))
       // One process without pipes has its descriptors' own numbers there
-      const several = !alone || schedule.size > 1 || first === undefined || schedule.pipes > 0 || schedule.terminal !== 1 || schedule.placeOf(1)?.group !== 1 || first.started !== undefined || first.replaced
+      const several = !alone || schedule.size > 1 || first === undefined || schedule.pipes > 0 || schedule.terminal !== 1 || schedule.placeOf(1)?.group !== 1 || schedule.threadsOf(1).length > 1 || schedule.untold || first.started !== undefined || first.replaced
       if (several) extUsed = true
       const openFds: StoredOpenFd[] = [], saved = new Map<QuantumFd, number>(), contents = new Map<PagedFile, number>()
       // A shared mapping holds an open description even after its last fd closes. It has a negative number.
@@ -3859,12 +3920,18 @@ function buildQuantumWasiHost(init: {
       const parts = [...processes.values()].sort((a, b) => a.pid - b.pid).map((p): StoredJobProcess => {
         const files = [...p.ext.table.files].sort(([a], [b]) => a - b).filter(([fd]) => extUsed || fd > 3)
         const fds = files.map(([fd, file]) => [fd, several ? save(file) : save(file, fd)] as const), { handles, nonblock } = p.ext.table
-        const parent = schedule.parentOf(p.pid)
+        const parent = schedule.parentOf(p.pid), known = new Map([...p.threads, ...(p.tid === 0 ? [] : [[p.tid, threadOf(p)] as const])])
+        const stored = ({ keepResult, lastOut, pollSince, started }: HostThread) => ({
+          ...(keepResult ? { result: bytesToBase64(lastOut) } : {}), ...(pollSince === undefined ? {} : { pollSince }), ...(started === undefined ? {} : { started }),
+        })
+        const threads = schedule.threadsOf(p.pid).flatMap(tid => {
+          const thread = tid === p.pid ? undefined : known.get(tid), has = thread === undefined ? {} : stored(thread)
+          return Object.keys(has).length === 0 ? [] : [{ tid, ...has }]
+        })
         return {
           pid: p.pid, ...(parent === 0 ? {} : { parent }), name: p.name, fds, nextFd: p.nextFd,
           ...(handles.size > 0 || nonblock.size > 0 || p.ext.mappedFiles().length > 0 || p.ext.copyMappings().length > 0 ? { ext: p.ext.snapshot(save) } : {}),
-          ...(p.rngCounter > 0 ? { rng: p.rngCounter } : {}), ...(p.keepResult ? { result: bytesToBase64(p.lastOut) } : {}),
-          ...(p.pollSince === undefined ? {} : { pollSince: p.pollSince }), ...(p.started === undefined ? {} : { started: p.started }),
+          ...(p.rngCounter > 0 ? { rng: p.rngCounter } : {}), ...stored(known.get(p.pid) ?? newThread()), ...(threads.length > 0 ? { threads } : {}),
           ...(p.asksSignals ? { asksSignals: true as const } : {}),
           ...(p.replaced ? { replaced: true as const } : {}),
           ...(p.caught !== 0n ? { caught: p.caught.toString() } : {}),
@@ -4244,6 +4311,9 @@ interface NotedImage {
 /** A checkpoint that saved the memory: the pages that have not changed since are its. */
 interface SavedImage { readonly memoryRoot: string; readonly memoryBytes: number }
 
+/** A thread of a process while another one's globals are in the instance: what a row has of it. No frames: it has not begun. */
+interface StoppedThread { readonly entry: string; readonly args: Uint8Array; readonly frames: Uint8Array; readonly globals: Uint8Array }
+
 interface ProcessStart {
   readonly program: WasmContinuationProgram
   readonly entry: string
@@ -4284,7 +4354,12 @@ interface StepProcess {
   readonly pid: number
   readonly start: ProcessStart
   readonly resident: boolean
-  readonly run: (quantumFuel: number) => Promise<TurnResult>
+  /** A turn of its thread `tid`. */
+  readonly run: (tid: number, quantumFuel: number) => Promise<TurnResult>
+  /** The turn was the last of its thread, and others go on. */
+  readonly threadEnded: boolean
+  /** The entry that the thread which runs or did last was called by. */
+  readonly entered: Pick<ProcessStart, 'entry' | 'args'>
   readonly lend: () => Lent
   readonly saveMemory: () => Promise<SavedMemory>
   readonly stopped: () => Promise<{ readonly row: readonly CborValue[]; readonly linkHash: string | undefined }>
@@ -4322,6 +4397,10 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
   const lazily = resident && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS
 
   let row: CborValue[] | undefined
+  /** The thread that runs or did last, which `row` or its result has; 0 once that has ended. The others are in `threads`. */
+  let current = pid
+  const threads = new Map<number, StoppedThread>()
+  const takes = (name: string): readonly ContinuationNumericType[] => program.entries.find(e => e.name === name)?.params ?? invalid()
   let used = 0n, resumedBytes = 0, turns = 0
   let res: TurnResult | undefined
   /** The last image that was saved of its memory. */
@@ -4393,16 +4472,29 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
       const whole = memory
       prevMemory = { byteLength: whole.byteLength, image: whole, unchanged: (offset, page) => equalBytes(whole.subarray(offset, offset + page.length), page) }
     }
-    const stackHash = parseCasRef(image.stackRoot)
-    let frames: Uint8Array | null
-    try {
-      frames = noted?.kept !== undefined ? noted.kept.frames : await readBlobDag(cas, stackHash, readPart, { canonical: true, maxBytes: maxFrameBytes(program) })
-    } catch (error) {
-      if (error instanceof CasMissingNodeError) return missingInTree(stackHash)(error.hash)
-      if (error instanceof Error && /^CAS_BLOB_(CANONICAL_INVALID|READ_LIMIT_EXCEEDED)$/u.test(error.message)) return invalid()
-      throw error
+    const framesAt = async (ref: string): Promise<Uint8Array> => {
+      const stackHash = parseCasRef(ref)
+      let frames: Uint8Array | null
+      try {
+        frames = await readBlobDag(cas, stackHash, readPart, { canonical: true, maxBytes: maxFrameBytes(program) })
+      } catch (error) {
+        if (error instanceof CasMissingNodeError) return missingInTree(stackHash)(error.hash)
+        if (error instanceof Error && /^CAS_BLOB_(CANONICAL_INVALID|READ_LIMIT_EXCEEDED)$/u.test(error.message)) return invalid()
+        throw error
+      }
+      return frames ?? missingInTree(stackHash)(stackHash)
     }
-    if (frames === null) return missingInTree(stackHash)(stackHash)
+    const frames = noted?.kept !== undefined ? noted.kept.frames : await framesAt(image.stackRoot)
+    if (image.threads !== undefined) {
+      const ids = host?.schedule.threadsOf(pid) ?? []
+      if (image.threads.length + 1 !== ids.length || image.threads.some(({ tid, stackRoot }, i) => tid !== ids[i + 1] || !CAS_REF_RE.test(stackRoot) || !links.includes(parseCasRef(stackRoot)))) invalid()
+      current = ids[0]!
+      for (const { tid, argsBase64, stackRoot, globalsBase64 } of image.threads) threads.set(tid, { entry: THREAD_START, args: base64ToBytes(argsBase64), frames: await framesAt(stackRoot), globals: base64ToBytes(globalsBase64) })
+    } else if (host !== null) {
+      const ids = host.schedule.threadsOf(pid)
+      if (ids.length !== 1) invalid()
+      current = ids[0]!
+    }
     used = BigInt(image.cumulativeFuelUsed)
     if (image.linkRoot !== undefined) {
       if (!CAS_REF_RE.test(image.linkRoot)) invalid()
@@ -4442,8 +4534,17 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
   // for the next device's cold start
   const preferUnguardedWarm = resident && options.memory !== 'eager' && (partition !== 'public' || stepIndex >= 2)
 
-  /** One turn of at most about `quantumFuel`, from where it is. */
-  const run = async (quantumFuel: number): Promise<TurnResult> => {
+  const hasThreads = program.entries.some(({ name, params }) => name === THREAD_START && params.join() === 'i32,i32')
+  let threadEnded = false
+  /** How the thread that `row` has was entered. */
+  const enteredBy = (row: readonly CborValue[] | undefined): Pick<ProcessStart, 'entry' | 'args'> => {
+    if (row === undefined) return { entry, args }
+    const name = row[2] as string
+    return { entry: name, args: decodeArgs(takes(name), row[3] as Uint8Array) }
+  }
+
+  /** One turn of the thread `tid` of at most about `quantumFuel`, from where it is. */
+  const run = async (tid: number, quantumFuel: number): Promise<TurnResult> => {
     for (const loan of loans) loan.take()
     loans.clear()
     let held: ReturnType<NonNullable<Extract<TurnResult, { status: 'suspended' }>['hold']>> | undefined
@@ -4453,12 +4554,21 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
       row = [...res.row.slice(0, 9), NOTHING, ...res.row.slice(10)]
     }
     if (lent !== undefined && !lazily && res === undefined) row![9] = lent.whole()
-    host?.begin(pid, used, base)
+    if (tid !== current) {
+      const next = threads.get(tid) ?? invalid()
+      if (current !== 0) threads.set(current, stoppedAt(row!))
+      threads.delete(tid)
+      row = turnedTo(row!, next)
+      current = tid
+    }
+    threadEnded = false
+    const { entry, args } = enteredBy(row)
+    host?.begin(pid, tid, used, base, hasThreads)
     turns++
     const trapsAt = attempts.traps.get(pid), exact = trapsAt !== undefined || (attempts.traps.size > 1 && pid > 1)
     try {
       res = await runContinuationParts(program, {
-        entry, args, fuelPolicy, maxFuel, quantumFuel, borrowMemory: true,
+        entry, args, fuelPolicy, maxFuel, quantumFuel, borrowMemory: true, ...(hasThreads && host !== null ? { thread: { ends: () => entry !== '_start' && threads.size + host.begun().length > 0 } } : {}),
         ...(held !== undefined ? { held } : warmKey !== undefined && !exact ? { warmCheckpointKey: warmKey } : {}),
         ...(preferUnguardedWarm ? { preferUnguardedWarm: true } : {}),
         ...(exact ? { exactTrap: true } : {}), ...(trapsAt === turns ? { expectTrap: true } : {}),
@@ -4495,6 +4605,11 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     used = res.cumulativeFuelUsed
     untouched = res.absent
     host?.pause(res.quantumFuelUsed)
+    for (const { tid, arg, globals } of host?.begun() ?? []) threads.set(tid, { entry: THREAD_START, args: encodeArgs(takes(THREAD_START), [tid, arg]), frames: NOTHING, globals })
+    if (res.status === 'suspended' && (res.row[10] as Uint8Array).length === 0) {
+      threadEnded = true
+      current = 0
+    }
     return res
   }
 
@@ -4510,7 +4625,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
 
   /** What a copy goes on from. */
   const lend = (): Lent => {
-    if (res?.status !== 'suspended') throw new Error('WASI_PROC_V3_LEND')
+    if (res?.status !== 'suspended' || current === 0) throw new Error('WASI_PROC_V3_LEND')
     lent?.share()
     const { memory, loaded } = res, below = lazyMemory, touched = touchedNow(), read = new Set<number>()
     let shared = false
@@ -4626,9 +4741,11 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     if (res?.status !== 'suspended') throw new Error('WASI_PROC_V3_SAVE')
     canonicalInvariant(canonicalCborSize(res.row) <= program.maxMemoryBytes + maxFrameBytes(program) + 65_536 + (1 << 22), 'CBOR_LIMIT_EXCEEDED', 'CBOR input exceeds byte limit')
     // The loaded set and the side module programs it runs, which the checkpoint links.
-    if (!(res.row[12] instanceof Uint8Array)) return { row: res.row, linkHash: undefined }
+    // Whichever thread ran last: the image is that of the first
+    const first = Math.min(...threads.keys(), current === 0 ? Infinity : current), { row } = first === current ? res : { row: turnedTo(res.row, threads.get(first)!) }
+    if (!(res.row[12] instanceof Uint8Array)) return { row, linkHash: undefined }
     const libraries = await Promise.all((res.libraries ?? []).map(side => putWasmContinuationProgram(cas, side, partition)))
-    return { row: res.row, linkHash: await cas.put(encodeCanonicalCbor([res.row[12], libraries]), libraries.map(parseCasRef), partition) }
+    return { row, linkHash: await cas.put(encodeCanonicalCbor([res.row[12], libraries]), libraries.map(parseCasRef), partition) }
   }
   // A step counts as one, however many turns it has
   const imageOf = (row: readonly CborValue[], linkHash: string | undefined, memoryRoot: string, stackRoot: string): StoredImage => ({
@@ -4640,8 +4757,14 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
   /** Saved whole: what a checkpoint has of it, with what that links. */
   const save = async (): Promise<SavedMemory & { readonly image: StoredImage; readonly links: readonly string[] }> => {
     const { row, linkHash } = await stopped(), memory = await saveMemory()
+    const all = new Map([...threads, ...(current === 0 ? [] : [[current, stoppedAt((res as Extract<TurnResult, { status: 'suspended' }>).row)] as const])]), others: NonNullable<StoredImage['threads']>[number][] = [], stacks: string[] = []
+    for (const tid of [...all.keys()].sort((a, b) => a - b).slice(1)) {
+      const thread = all.get(tid)!, { hash } = await putBlobDag(cas, thread.frames, partition)
+      others.push({ tid, argsBase64: bytesToBase64(thread.args), stackRoot: casRef(hash), globalsBase64: bytesToBase64(thread.globals) })
+      stacks.push(hash)
+    }
     const { hash: stackHash } = await putBlobDag(cas, row[10] as Uint8Array, partition)
-    return { ...memory, image: imageOf(row, linkHash, memory.memoryRoot, casRef(stackHash)), links: [parseCasRef(memory.memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : [])] }
+    return { ...memory, image: { ...imageOf(row, linkHash, memory.memoryRoot, casRef(stackHash)), ...(others.length > 0 ? { threads: others } : {}) }, links: [...new Set([parseCasRef(memory.memoryRoot), stackHash, ...stacks, ...(linkHash !== undefined ? [linkHash] : [])])] }
   }
   /** Keep its instance under `key`, which stands for where it is. `state`: nothing was saved. */
   const park = (key: string, { memoryRoot, snapshot, snapshotHashes }: Partial<SavedMemory>, state?: UnsavedState): void => {
@@ -4668,7 +4791,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
   }
   return {
     pid, start, resident, run, lend, saveMemory, stopped, imageOf, save, park, touchedNow, keptImage, keptHashes,
-    get used() { return used }, get result() { return res }, get resumedBytes() { return resumedBytes }, get workingSet() { return workingSet },
+    get threadEnded() { return threadEnded }, get entered() { return enteredBy(res?.status === 'suspended' ? res.row : row) }, get used() { return used }, get result() { return res }, get resumedBytes() { return resumedBytes }, get workingSet() { return workingSet },
     get lazy() { return lazyMemory !== undefined }, prevLink, get savedImage() { return saved }, get backingImage() { return backing },
     close: (): void => {
       for (const loan of loans) loan.take()
@@ -4677,6 +4800,10 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     get bytes() { return res?.memory.byteLength ?? 0 },
   }
 }
+
+const THREAD_START = 'wasi_thread_start'
+const stoppedAt = (row: readonly CborValue[]): StoppedThread => ({ entry: row[2] as string, args: row[3] as Uint8Array, frames: row[10] as Uint8Array, globals: row[11] as Uint8Array })
+const turnedTo = (row: readonly CborValue[], { entry, args, frames, globals }: StoppedThread): CborValue[] => [...row.slice(0, 2), entry, args, ...row.slice(4, 10), frames, globals, ...row.slice(12)]
 
 /** What a process starts is no program, or one that no continuation can be made of. */
 const NOT_A_PROGRAM = 45
@@ -5017,7 +5144,7 @@ async function runStep(
     const its = saved.program === programRef ? program : await readContinuationProgram(cas, saved.program, readPart, true)
     nodes.delete(pid)
     return open(pid, {
-      program: its, entry: own ? entryName : '_start', args: own ? args : [], base: BigInt(saved.base ?? '0'),
+      program: its, entry: own ? entryName : saved.entry === THREAD_START ? THREAD_START : '_start', args: own ? args : [], base: BigInt(saved.base ?? '0'),
       source: { ref: saved.program, linked: found.links.includes(parseCasRef(saved.program)) },
     }, { kind: 'image', image: saved, links: found.links, key: `${partition}:${node.ref}` })
   }
@@ -5059,7 +5186,7 @@ async function runStep(
       host!.answer(pid, answer)
       if (typeof answer === 'number') return
       if (budget !== undefined) budgets.set(answer.pid, budget)
-      await open(answer.pid, { ...proc.start, base: proc.used }, { kind: 'copy', of: proc })
+      await open(answer.pid, { ...proc.start, ...proc.entered, base: proc.used }, { kind: 'copy', of: proc })
       return
     }
     const child = started.pid, { replaces } = started
@@ -5111,11 +5238,11 @@ async function runStep(
   }
   /** The last turn ended where its process asked for a child, and goes on with the answer. */
   let asked = false
-  /** One turn of `pid`. */
-  const turn = async (pid: number, fuel: number, taken = 0): Promise<TurnResult | null> => {
+  /** One turn of the thread `tid` of `pid`. */
+  const turn = async (pid: number, tid: number, fuel: number, taken = 0): Promise<TurnResult | null> => {
     const proc = await load(pid)
     let res: TurnResult
-    try { res = await proc.run(fuel) } catch (error) {
+    try { res = await proc.run(tid, fuel) } catch (error) {
       if (error instanceof WasmContinuationPagesMissingError || error instanceof WasmContinuationTrapReplayError || error instanceof MissingDependencyError ||
           error instanceof PendingProcQueryError || error instanceof PendingWasmCompileError || error instanceof PendingContentError || host === null) throw host === null ? new RunError(error) : error
       const how = crash(pid, error), used = Number((error as WasmContinuationFailure).fuelUsed ?? host.turnUsed())
@@ -5157,9 +5284,10 @@ async function runStep(
       end(pid, { exitCode: res.signal === undefined ? exitCode : 0, signal: res.signal ?? null })
       return res
     }
-    if (starts !== null) await startChild(proc, starts)
-    else if (!schedule.waits(pid)) {
-      const used = taken + res.quantumFuelUsed
+    if (proc.threadEnded) host.endThread()
+    else if (starts !== null) await startChild(proc, starts)
+    else if (schedule.running === pid) {
+      const used = host.parted() ? 0 : taken + res.quantumFuelUsed
       if (host.yielded() || used >= PROCESS_TURN_FUEL) schedule.pass(pid)
       else schedule.cut(pid, used)
     }
@@ -5169,7 +5297,7 @@ async function runStep(
 
   // --- The step ---
   if (host === null) {
-    const res = (await turn(1, quantumFuel))!, proc = live.get(1)!
+    const res = (await turn(1, 1, quantumFuel))!, proc = live.get(1)!
     if (res.status === 'returned') {
       const memory = await proc.saveMemory()
       dirtyPages += memory.dirtyPages
@@ -5186,13 +5314,14 @@ async function runStep(
       }
       const pick = schedule.next()
       if (pick.kind !== 'run') break
-      const { pid } = pick, taken = schedule.taken(pid), alone = schedule.living().length === 1, jobLeft = maxFuel - (fuelPolicy === 'lifetime' ? Number(usedBefore) : 0) - stepUsed
+      const single = (): boolean => schedule.living().length === 1 && schedule.threadsOf(schedule.living()[0]!).length === 1
+      const { pid, tid } = pick, taken = schedule.taken(pid), alone = single(), jobLeft = maxFuel - (fuelPolicy === 'lifetime' ? Number(usedBefore) : 0) - stepUsed
       if (jobLeft <= 0) exhausted()
       const own = Math.min(...[...budgetsOf(budgets.get(pid) ?? null)].map(b => b.left), alone ? Infinity : PROCESS_TURN_FUEL - taken, alone && childFuel === 0n ? Infinity : jobLeft)
-      await turn(pid, Math.max(1, Math.min(left, own)), alone ? 0 : taken)
+      await turn(pid, tid, Math.max(1, Math.min(left, own)), alone ? 0 : taken)
       if (stepUsed > maxFuel - (fuelPolicy === 'lifetime' ? Number(usedBefore) : 0)) exhausted()
       // One by itself has had all of the step in its turn, or has done as much as a step may
-      if (alone && !asked && schedule.ready[0] === pid && schedule.living().length === 1) break
+      if (alone && !asked && schedule.ready[0] === pid && single()) break
       let bytes = 0
       for (const proc of live.values()) bytes += proc.bytes
       for (const proc of [...live.values()]) {
