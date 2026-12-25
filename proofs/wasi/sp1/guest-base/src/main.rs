@@ -9,11 +9,17 @@
 
 extern crate alloc;
 
+#[path = "../../aggregator/src/poseidon2.rs"]
+mod poseidon2;
+
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_ref, domain_hasher};
-use chronolog_wasi_proof_core::host::{Executable, Instance, Launch, Limits, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
+use chronolog_wasi_proof_core::host::{
+    Executable, Instance, Launch, Limits, Process, Shared, Spawner, Stop, Turn, HOST_BYTES_PER_FUEL,
+    HOST_CALL_FUEL, SIGXCPU,
+};
 use chronolog_wasi_proof_core::json::{js_cmp, Json};
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity, IO_PROFILE};
@@ -46,9 +52,19 @@ const SYS_HALT: u64 = 0x0000_0000;
 const SYS_WRITE: u64 = 0x0000_0002;
 const SYS_COMMIT: u64 = 0x0000_0010;
 const SYS_COMMIT_DEFERRED: u64 = 0x0000_001A;
+const SYS_VERIFY_SP1_PROOF: u64 = 0x0000_001B;
 const SYS_HINT_LEN: u64 = 0x0000_00F0;
 const SYS_HINT_READ: u64 = 0x0000_00F1;
 const FD_PUBLIC_VALUES: u64 = 13;
+
+/// Matches `ZK_VERIFY_FUEL` in `packages/materializer/src/wasi-process-verifier.ts`.
+const ZK_VERIFY_FUEL: u64 = 20_000_000;
+/// Matches `MAX_COMPRESS_BYTES` in `packages/materializer/src/wasi-proc-v3.ts`.
+const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Running KoalaBear Poseidon2 digest of all recursive `chronolog_proc.zk_verify` proofs verified
+/// during this SP1 execution (stays `[0; 8]` when no `zk_verify` call ran).
+static mut DEFERRED_DIGEST: [u32; 8] = [0u32; 8];
 
 /// Stamped by `chronolog_wasm_compiler::stamp_sp1_elf` (read via `read_volatile`).
 #[used]
@@ -149,12 +165,161 @@ fn commit_journal_and_halt(journal: &[u8]) -> ! {
             asm!("ecall", in("t0") SYS_COMMIT, in("a0") i as u64, in("a1") word);
         }
     }
-    for i in 0..8usize {
+    let deferred = unsafe { DEFERRED_DIGEST };
+    for (i, &limb) in deferred.iter().enumerate() {
         unsafe {
-            asm!("ecall", in("t0") SYS_COMMIT_DEFERRED, in("a0") i as u64, in("a1") 0u64);
+            asm!("ecall", in("t0") SYS_COMMIT_DEFERRED, in("a0") i as u64, in("a1") limb as u64);
         }
     }
     syscall_halt(0)
+}
+
+/// Charge non-`wasmOps` host fuel units identically to `Shared::pay` without modifying `core/`.
+fn charge_host_units(sh: &mut Shared, inst: &mut dyn Instance, units: u64) -> Result<(), Stop> {
+    if units == 0 {
+        return Ok(());
+    }
+    sh.sync_from(inst)?;
+    let before_ops = sh.wasm_ops;
+    let res = sh.charge_work(units);
+    sh.wasm_ops = before_ops;
+    res?;
+    sh.sync_to(inst);
+    Ok(())
+}
+
+fn host_bytes_units(bytes: u64) -> u64 {
+    let extra = if bytes > 0 { HOST_CALL_FUEL + bytes / HOST_BYTES_PER_FUEL } else { 0 };
+    HOST_CALL_FUEL + extra
+}
+
+/// SP1-native host extensions layered cleanly over `chronolog_wasi_proof_core`:
+/// - `chronolog_proc.zk_verify`: recursive SP1 `CGZ1` receipt verification via `VERIFY_SP1_PROOF`
+///   (`0x1B`) + KoalaBear Poseidon2 `COMMIT_DEFERRED` (`0x1A`), with bit-exact `wasi-proc-v3.ts`
+///   fuel accounting (`chargeHost(rl + jl)` + `ZK_VERIFY_FUEL`).
+/// - `chronolog_proc.inflate_raw`: deterministic RFC 1951 raw inflate via `miniz_oxide`.
+fn call_import_with_sp1_ext(
+    sh: &mut Shared,
+    proc: &mut Process,
+    sp: &mut dyn Spawner,
+    inst: &mut NativeInstance<'_>,
+    imp_mod: &str,
+    imp_name: &str,
+    args: &[u64],
+) -> Result<u32, Stop> {
+    if imp_mod == "chronolog_proc" {
+        match imp_name {
+            "zk_verify" => {
+                let rp = args.first().copied().unwrap_or(0) as u32 as usize;
+                let rl = args.get(1).copied().unwrap_or(0) as u32 as usize;
+                let jp = args.get(2).copied().unwrap_or(0) as u32 as usize;
+                let jl = args.get(3).copied().unwrap_or(0) as u32 as usize;
+                let ip = args.get(4).copied().unwrap_or(0) as u32 as usize;
+                let mem_len = inst.memory().len();
+                if rl == 0
+                    || rl > 1024 * 1024
+                    || jl > 32_768
+                    || rp.checked_add(rl).is_none_or(|e| e > mem_len)
+                    || jp.checked_add(jl).is_none_or(|e| e > mem_len)
+                    || (ip != 0 && ip.checked_add(32).is_none_or(|e| e > mem_len))
+                {
+                    return Ok((-2i32) as u32);
+                }
+                let is_sp1 = rl >= 8 && &inst.memory()[rp..rp + 4] == b"CGZ1";
+                if !is_sp1 {
+                    return Err(Stop::Unsupported(alloc::string::String::from(
+                        "chronolog_proc.zk_verify (non-SP1 receipt inside SP1 guest)",
+                    )));
+                }
+                if ip == 0 {
+                    return Ok((-2i32) as u32);
+                }
+                let vk_bytes: [u8; 32] = inst.memory()[ip..ip + 32].try_into().unwrap();
+                let pv_bytes: [u8; 32] = Sha256::digest(&inst.memory()[jp..jp + jl]).into();
+                charge_host_units(sh, inst, host_bytes_units((rl + jl) as u64))?;
+                charge_host_units(sh, inst, ZK_VERIFY_FUEL)?;
+                let mut vk_limbs = [0u32; 8];
+                for j in 0..8 {
+                    let limb = u32::from_le_bytes(vk_bytes[j * 4..(j + 1) * 4].try_into().unwrap());
+                    if limb >= poseidon2::KOALABEAR_P {
+                        return Ok(0);
+                    }
+                    vk_limbs[j] = limb;
+                }
+                let mut vk_u64 = [0u64; 4];
+                let mut pv_u64 = [0u64; 4];
+                for w in 0..4 {
+                    vk_u64[w] = u64::from_le_bytes(vk_bytes[w * 8..(w + 1) * 8].try_into().unwrap());
+                    pv_u64[w] = u64::from_le_bytes(pv_bytes[w * 8..(w + 1) * 8].try_into().unwrap());
+                }
+                unsafe {
+                    asm!(
+                        "ecall",
+                        in("t0") SYS_VERIFY_SP1_PROOF,
+                        in("a0") vk_u64.as_ptr(),
+                        in("a1") pv_u64.as_ptr(),
+                    );
+                    let prev = DEFERRED_DIGEST;
+                    DEFERRED_DIGEST = poseidon2::hash_deferred_proof(&prev, &vk_limbs, &pv_bytes);
+                }
+                return Ok(1);
+            }
+            "inflate_raw" => {
+                let ptr = args.first().copied().unwrap_or(0) as u32 as usize;
+                let len = args.get(1).copied().unwrap_or(0) as u32 as usize;
+                let out_ptr = args.get(2).copied().unwrap_or(0) as u32 as usize;
+                let out_cap = args.get(3).copied().unwrap_or(0) as u32 as usize;
+                let mem_len = inst.memory().len();
+                if ptr.checked_add(len).is_none_or(|e| e > mem_len) {
+                    return Ok((-2i32) as u32);
+                }
+                if len > MAX_COMPRESS_BYTES {
+                    return Ok((-1i32) as u32);
+                }
+                let data = inst.memory()[ptr..ptr + len].to_vec();
+                charge_host_units(sh, inst, host_bytes_units(len as u64))?;
+                let Ok(plain) = miniz_oxide::inflate::decompress_to_vec_with_limit(&data, MAX_COMPRESS_BYTES) else {
+                    return Ok((-1i32) as u32);
+                };
+                let copy_len = plain.len().min(out_cap);
+                if out_ptr.checked_add(copy_len).is_none_or(|e| e > inst.memory().len()) {
+                    return Ok((-2i32) as u32);
+                }
+                if copy_len > 0 {
+                    inst.memory()[out_ptr..out_ptr + copy_len].copy_from_slice(&plain[..copy_len]);
+                }
+                let plain_len = plain.len() as u32;
+                inst.rt.inflate_last_out = Some(plain);
+                return Ok(plain_len);
+            }
+            "last_out_len" => {
+                if let Some(buf) = &inst.rt.inflate_last_out {
+                    let n = buf.len() as u32;
+                    charge_host_units(sh, inst, host_bytes_units(0))?;
+                    return Ok(n);
+                }
+            }
+            "read_last_out" => {
+                if let Some(buf) = inst.rt.inflate_last_out.clone() {
+                    let out_ptr = args.first().copied().unwrap_or(0) as u32 as usize;
+                    let out_cap = args.get(1).copied().unwrap_or(0) as u32 as usize;
+                    let n = buf.len().min(out_cap);
+                    charge_host_units(sh, inst, host_bytes_units(n as u64))?;
+                    if out_ptr.checked_add(n).is_none_or(|e| e > inst.memory().len()) {
+                        return Ok((-2i32) as u32);
+                    }
+                    if n > 0 {
+                        inst.memory()[out_ptr..out_ptr + n].copy_from_slice(&buf[..n]);
+                    }
+                    return Ok(n as u32);
+                }
+            }
+            _ => {
+                inst.rt.inflate_last_out = None;
+            }
+        }
+    }
+    proc.call(sh, sp, inst, imp_mod, imp_name, args)
 }
 
 /// Allocate `len` bytes from the monotonically-increasing bump heap without touching them.
@@ -313,6 +478,7 @@ struct NativeCtx {
     status: u64,          // 64
     trap_kind: u64,       // 72
     br_tables_base: u64,  // 80
+    globals_base: u64,    // 88
     // Rust runtime pointers (accessed only by HostAbi helpers, never by emitted RV64IM)
     rt: *mut RuntimeState,
 }
@@ -381,6 +547,7 @@ struct RuntimeState {
     dropped_data: Vec<bool>,
     last_stop: Option<Stop>,
     pending_import: Option<PendingImport>,
+    inflate_last_out: Option<Vec<u8>>,
 }
 
 struct NativeInstance<'a> {
@@ -462,7 +629,7 @@ extern "C" fn abi_call_import(
     let proc = unsafe { &mut *rt.proc };
     let mut sp = BundleSpawner { bundle_code_base: rt.bundle_code_base, bundle: rt.bundle };
     let mut inst = NativeInstance { ctx, rt };
-    match proc.call(sh, &mut sp, &mut inst, imp_mod, imp_name, &args) {
+    match call_import_with_sp1_ext(sh, proc, &mut sp, &mut inst, imp_mod, imp_name, &args) {
         Ok(v) => {
             if retc > 0 {
                 unsafe { *(ret_ptr as *mut i64) = i64::from(v as i32) };
@@ -799,6 +966,7 @@ impl NativeLive {
             dropped_data,
             last_stop: None,
             pending_import: None,
+            inflate_last_out: None,
         };
         let ctx = NativeCtx {
             mem_base,
@@ -812,6 +980,7 @@ impl NativeLive {
             status: 0,
             trap_kind: 0,
             br_tables_base: meta_ref.br_table_offsets.as_ptr() as u64,
+            globals_base: 0,
             rt: core::ptr::null_mut(),
         };
         Ok(Self {
@@ -908,6 +1077,7 @@ impl NativeLive {
             dropped_data: self.rt.dropped_data.clone(),
             last_stop: None,
             pending_import: self.rt.pending_import.clone(),
+            inflate_last_out: self.rt.inflate_last_out.clone(),
         };
         let ctx = NativeCtx {
             mem_base,
@@ -921,6 +1091,7 @@ impl NativeLive {
             status: 0,
             trap_kind: 0,
             br_tables_base: self.ctx.br_tables_base,
+            globals_base: 0,
             rt: core::ptr::null_mut(),
         };
         Self {
@@ -943,6 +1114,7 @@ impl NativeLive {
         self.ctx.mem_base = self.rt.linear_mem.as_mut_ptr() as u64;
         self.ctx.mem_size = self.rt.linear_mem.len() as u64;
         self.ctx.br_tables_base = meta.br_table_offsets.as_ptr() as u64;
+        self.ctx.globals_base = self.rt.globals.as_mut_ptr() as u64;
         self.ctx.rt = &mut self.rt as *mut RuntimeState;
 
         let resume_off = if !self.started {
@@ -957,7 +1129,7 @@ impl NativeLive {
                 let (imp_mod, imp_name, _) = &meta.imports[start_fn as usize];
                 let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle };
                 let mut inst = NativeInstance { ctx: &mut self.ctx, rt: &mut self.rt };
-                return match proc.call(sh, &mut sp, &mut inst, imp_mod, imp_name, &args) {
+                return match call_import_with_sp1_ext(sh, proc, &mut sp, &mut inst, imp_mod, imp_name, &args) {
                     Ok(_) => Err(End::Returned),
                     Err(Stop::Turn(how)) => {
                         let answer = (*how == Turn::After).then_some(0);
@@ -988,7 +1160,7 @@ impl NativeLive {
                     let (imp_mod, imp_name, _) = &meta.imports[pending.import_idx];
                     let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle };
                     let mut inst = NativeInstance { ctx: &mut self.ctx, rt: &mut self.rt };
-                    match proc.call(sh, &mut sp, &mut inst, imp_mod, imp_name, &pending.args) {
+                    match call_import_with_sp1_ext(sh, proc, &mut sp, &mut inst, imp_mod, imp_name, &pending.args) {
                         Ok(v) => v,
                         Err(Stop::Turn(how)) => {
                             let answer = (*how == Turn::After).then_some(0);

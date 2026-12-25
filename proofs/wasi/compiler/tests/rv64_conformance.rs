@@ -28,6 +28,7 @@ use std::rc::Rc;
 // Virtual guest memory regions for the RV64IM simulator (non-overlapping, 64-bit addresses).
 const CODE_BASE: u64 = 0x1000_0000;
 const BR_TABLES_BASE: u64 = 0x1800_0000;
+const GLOBALS_BASE: u64 = 0x1900_0000;
 const HOST_ABI_BASE: u64 = 0x2000_0000;
 const HOST_TRAMPOLINE_BASE: u64 = 0x2000_1000; // Magic PCs that trap into Rust HostAbi
 const CTX_BASE: u64 = 0x3000_0000;
@@ -163,6 +164,7 @@ impl Rv64Instance {
         inst.write_ctx_u64(ctx_off::SP_WASM, WASM_STACK_BASE);
         inst.write_ctx_u64(ctx_off::FP_STACK, FP_STACK_BASE);
         inst.write_ctx_u64(ctx_off::BR_TABLES_BASE, BR_TABLES_BASE);
+        inst.write_ctx_u64(ctx_off::GLOBALS_BASE, GLOBALS_BASE);
         Ok(inst)
     }
 
@@ -239,6 +241,12 @@ impl Rv64Instance {
             }
             return out;
         }
+        if addr >= GLOBALS_BASE && addr < GLOBALS_BASE + (self.globals.len() * 16) as u64 {
+            let o = (addr - GLOBALS_BASE) as usize;
+            let g = o / 16;
+            let off = o % 16;
+            return self.globals[g][off..off + len].to_vec();
+        }
         if addr >= CODE_BASE && addr < CODE_BASE + (self.image.words.len() * 4) as u64 {
             let o = (addr - CODE_BASE) as usize;
             let mut out = Vec::with_capacity(len);
@@ -277,6 +285,13 @@ impl Rv64Instance {
         if addr >= CTX_BASE && addr + len as u64 <= CTX_BASE + self.ctx_mem.len() as u64 {
             let o = (addr - CTX_BASE) as usize;
             self.ctx_mem[o..o + len].copy_from_slice(bytes);
+            return;
+        }
+        if addr >= GLOBALS_BASE && addr + len as u64 <= GLOBALS_BASE + (self.globals.len() * 16) as u64 {
+            let o = (addr - GLOBALS_BASE) as usize;
+            let g = o / 16;
+            let off = o % 16;
+            self.globals[g][off..off + len].copy_from_slice(bytes);
             return;
         }
         panic!("RV64IM write out of mapped memory: addr=0x{addr:x} len={len}");

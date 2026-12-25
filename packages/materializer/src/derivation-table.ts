@@ -30,7 +30,10 @@ export type { WasmContinuationCompileOptions } from './wasm-continuation-compile
 import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
 export { wasmCheckpointParts }
 import { continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
-import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
+import {
+  adoptWasiProcessBatchProof, adoptWasiProcessProof, isWasiProcessBatchProof,
+  type WasiProcessBatchStatement, type WasiProcessProofOptions, type WasiProcessProofOrBatch,
+} from './wasi-process-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 function isWasiQuantum(inputs: JsonValue): boolean {
@@ -231,9 +234,9 @@ export interface DerivationTableOptions {
    * blobs are in `cas`). A proof that binds to the request and whose read set is valid in its
    * context is taken instead of running it, under every policy: no signer is trusted.
    */
-  readonly proofs?: (drvHash: string) => readonly WasiProcessProof[]
-  /** Which jet images this replica trusts when it adopts `proofs`. */
-  readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages'>
+  readonly proofs?: (drvHash: string) => readonly WasiProcessProofOrBatch[]
+  /** Which jet images / SP1 VK attestations this replica trusts when it adopts `proofs`. */
+  readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkAttestations' | 'trustedVkSigners' | 'vkThreshold'>
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
   readonly onProofRejected?: (drvHash: string, error: unknown) => void
   /**
@@ -867,24 +870,37 @@ export class DerivationTable implements DeriveHost {
     return facts
   }
 
-  /** The first proof of this run that binds to the request and reads validly in its context. */
+  readonly #verifiedBatches = new Map<string, WasiProcessBatchStatement>()
+
+  /** The first proof (single or recursive batch) of this run that binds to the request and reads validly in its context. */
   async #fromProofs(d: WasiProcV3Descriptor, request: DeriveRequest, keys: DeriveKeys, view?: DeriveView, run?: DeriveScheduling): Promise<DerivationAnswer | null> {
     if (isWasiQuantum(request.inputs)) return null
     const partition = this.partition
     const readPart = this.#readPartition
     const proofs = this.#options.proofs!(keys.drvHash)
     if (proofs.length > 0) await this.#fetchImage(d)
+    const policy = this.#options.policy
+    const pp = this.#options.processProofs
+    const adoptOptions: WasiProcessProofOptions = {
+      ...pp,
+      ...(pp?.vkAttestations !== undefined && pp.trustedVkSigners === undefined && policy.mode !== 'execute'
+        ? { trustedVkSigners: policy.trustedSigners, vkThreshold: pp.vkThreshold ?? policy.threshold }
+        : {}),
+    }
     for (const proof of proofs) {
       try {
-        const adopted = await adoptWasiProcessProof(this.#options.cas, readPart, d, request.inputs, proof, this.#options.processProofs)
+        const adopted = isWasiProcessBatchProof(proof)
+          ? await adoptWasiProcessBatchProof(this.#options.cas, readPart, d, request.inputs, proof, { ...adoptOptions, verifiedBatches: this.#verifiedBatches })
+          : await adoptWasiProcessProof(this.#options.cas, readPart, d, request.inputs, proof, adoptOptions)
         if (!(await this.#valid(d, request, adopted.observed as unknown as JsonValue, view, run))) throw new Error('WASI_PROCESS_READS_STALE')
         const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
         const reads = storedWasiProcV3Reads(adopted.reads as unknown as JsonValue, request.context)
+        const proofRef = isWasiProcessBatchProof(proof) ? proof.receiptRef : proof.proof.receiptRef
         return {
           profile: d.profile, request, keys, output: adopted.output,
           outputRoot: `cas:sha256-${await store(adopted.output)}`,
           readsRoot: `cas:sha256-${await store(reads, true)}`,
-          basis: 'proven', claimers: [], reads, proofRef: proof.proof.receiptRef,
+          basis: 'proven', claimers: [], reads, proofRef,
           ...(doesQueryLog(d) ? { view } : {}),
         }
       } catch (error) {

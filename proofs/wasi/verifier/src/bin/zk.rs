@@ -1,21 +1,26 @@
 //! `zk`: the Chronolog OS process-proof command (wasm32-wasip1).
 //!
 //! ```text
-//! zk verify <bundle.json|-> [--jet-image <hex>] [--salt <hex>] [--print] [--portable]
-//! zk image                                                 print the pinned reference image id
+//! zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--salt <hex>] [--print] [--portable]
+//! zk image                                                 print the pinned RISC Zero reference image id
+//! zk sp1-image                                             print the pinned SP1 reference & aggregator VKs
 //! zk prove ...                                             refused: proving is owner-run, native
 //! ```
 //!
-//! `verify` takes a bundle `{ certificate, blobs }` (`chronolog-wasi-process-proof/v2`, each blob
-//! by its reference, base64): it checks every blob against its blob DAG reference, the disclosed
-//! output and read set against the journal's digests, then the succinct receipt under the pinned
-//! recursion root against the pinned reference image (or a jet image the caller names after
-//! checking its build record). The receipt check runs on the runtime's native pinned verifier
-//! (`chronolog_proc.zk_verify`, a fixed fuel charge); `--portable` runs the verifier compiled
-//! into this module instead (about 522 M fuel: above the default budget).
+//! `verify` supports:
+//! - `chronolog-wasi-process-proof/v2` (`risc0-wasi/v1` reference/jet and `sp1-rv64-wasi/v1` reference/aot)
+//! - `chronolog-wasi-process-batch-proof/v1` (`sp1-rv64-wasi/v1` recursive N-to-1 batch proofs)
+//!
+//! Every blob is checked against its blob DAG reference, disclosed output and read sets against
+//! the journal's digests, and receipts against the runtime's pinned verifier (`chronolog_proc.zk_verify`).
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::process::ExitCode;
+
+/// Pinned universal SP1 Hypercube v6.10.0 reference guest VK (`wasi-sp1-ref`).
+const SP1_REFERENCE_VK_HEX: &str = "8d7c527bcaa6f347ad743a3881f4b76ade44f87dbe0bbd4f890f8a6a0e65ce06";
+/// Pinned SP1 Hypercube v6.10.0 recursive batch proof aggregator VK (`wasi-sp1-aggregator`).
+const SP1_AGGREGATOR_VK_HEX: &str = "7fefae681ffa53037d6da85645c43d6359e5a719a4eaf6049543ad232a2a8409";
 
 fn b64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
@@ -40,6 +45,21 @@ fn b64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn hex_bytes32(h: &str) -> Option<[u8; 32]> {
+    if h.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn sha256_hex(payload: &[u8]) -> String {
+    Sha256::digest(payload).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn domain_hex(domain: &str, payload: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update((domain.len() as u32).to_be_bytes());
@@ -61,8 +81,8 @@ extern "C" {
     fn zk_verify(receipt: *const u8, receipt_len: u32, journal: *const u8, journal_len: u32, image: *const u8) -> i32;
 }
 
-/// Verify with the runtime's pinned verifier (`chronolog_proc.zk_verify`), or in this module.
-fn check_receipt(receipt: &[u8], journal: &[u8], image: Option<[u32; 8]>, portable: bool) -> bool {
+/// Verify a RISC Zero receipt with `chronolog_proc.zk_verify`, or `--portable` in-module.
+fn check_risc0_receipt(receipt: &[u8], journal: &[u8], image: Option<[u32; 8]>, portable: bool) -> bool {
     #[cfg(target_arch = "wasm32")]
     if !portable {
         let bytes: Option<Vec<u8>> = image.map(|w| w.iter().flat_map(|x| x.to_le_bytes()).collect());
@@ -76,10 +96,113 @@ fn check_receipt(receipt: &[u8], journal: &[u8], image: Option<[u32; 8]>, portab
     }
 }
 
+/// Verify an SP1 `CGZ1` receipt via `chronolog_proc.zk_verify`.
+fn check_sp1_receipt(receipt: &[u8], journal: &[u8], vk: &[u8; 32]) -> Result<bool, &'static str> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(unsafe { zk_verify(receipt.as_ptr(), receipt.len() as u32, journal.as_ptr(), journal.len() as u32, vk.as_ptr()) } == 1)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (receipt, journal, vk);
+        Err("SP1 receipt verification requires the wasm32 runtime chronolog_proc.zk_verify import")
+    }
+}
+
+fn check_blob(bundle: &serde_json::Value, field: &serde_json::Value) -> Result<Option<Vec<u8>>, String> {
+    let Some(r) = field.as_str() else { return Ok(None) };
+    let data = bundle["blobs"][r].as_str().and_then(b64).ok_or_else(|| format!("the bundle lacks {r}"))?;
+    let actual = chronolog_wasi_proof_core::cas::cas_ref(&chronolog_wasi_proof_core::cas::blob_dag_hash(&data));
+    if actual != r {
+        return Err(format!("{r} does not match its bytes ({actual})"));
+    }
+    Ok(Some(data))
+}
+
+fn check_disclosed(statement: &serde_json::Value, output: Option<&[u8]>, reads: Option<&[u8]>, salt_flag: Option<String>) -> Result<(), String> {
+    if let Some(output) = output {
+        if statement["outputs"].as_str() != Some(domain_hex("chronolog-wasi-outputs/v1", output).as_str()) {
+            return Err("disclosed output does not match the proven outputs digest".into());
+        }
+    }
+    if let Some(reads) = reads {
+        let salt: Vec<u8> = match salt_flag {
+            Some(h) if h.len() == 64 => (0..32).map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap_or(0)).collect(),
+            Some(_) => return Err("--salt takes 32 bytes of hex".into()),
+            None => vec![0u8; 32],
+        };
+        if statement["reads"].as_str() != Some(domain_hex("chronolog-wasi-reads/v1", &[salt, reads.to_vec()].concat()).as_str()) {
+            return Err("disclosed read set does not match the proven reads digest (wrong --salt?)".into());
+        }
+    }
+    Ok(())
+}
+
+fn verify_batch(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let cert = &bundle["certificate"];
+    if cert["profile"] != "sp1-rv64-wasi/v1" {
+        return fail("batch proof must use profile sp1-rv64-wasi/v1");
+    }
+    let expected_agg_vk = flag("--aggregator-vk").unwrap_or_else(|| SP1_AGGREGATOR_VK_HEX.to_string());
+    if cert["aggregatorVk"].as_str() != Some(expected_agg_vk.as_str()) {
+        return fail("batch proof aggregatorVk does not match the trusted aggregator VK");
+    }
+    let Some(agg_vk) = hex_bytes32(&expected_agg_vk) else {
+        return fail("invalid --aggregator-vk hex");
+    };
+    let (receipt, batch_journal) = match (check_blob(bundle, &cert["receiptRef"]), check_blob(bundle, &cert["batchJournalRef"])) {
+        (Ok(Some(r)), Ok(Some(j))) => (r, j),
+        (Err(e), _) | (_, Err(e)) => return fail(&e),
+        _ => return fail("batch certificate lacks receiptRef or batchJournalRef"),
+    };
+    let Ok(batch_text) = std::str::from_utf8(&batch_journal) else { return fail("batch journal is not UTF-8") };
+    let Ok(batch_stmt) = serde_json::from_str::<serde_json::Value>(batch_text) else { return fail("batch journal is not JSON") };
+    if batch_stmt["format"] != "chronolog-wasi-process-batch/v1" {
+        return fail("batch journal format is not chronolog-wasi-process-batch/v1");
+    }
+    let Some(runs) = batch_stmt["runs"].as_array() else { return fail("batch journal lacks runs") };
+    let Some(entries) = cert["entries"].as_array() else { return fail("batch certificate lacks entries") };
+    if runs.is_empty() || runs.len() != entries.len() {
+        return fail("batch certificate entries count does not match batch journal runs");
+    }
+    for (i, (run, entry)) in runs.iter().zip(entries.iter()).enumerate() {
+        let j = match check_blob(bundle, &entry["journalRef"]) {
+            Ok(Some(b)) => b,
+            Ok(None) => return fail(&format!("batch entry {i} lacks journalRef")),
+            Err(e) => return fail(&e),
+        };
+        if run["journalSha256"].as_str() != Some(sha256_hex(&j).as_str()) || run["vk"].as_str() != entry["image"].as_str() {
+            return fail(&format!("batch entry {i} does not match the proven batch journal"));
+        }
+        let Ok(jt) = std::str::from_utf8(&j) else { return fail("entry journal is not UTF-8") };
+        let stmt: serde_json::Value = serde_json::from_str(jt).unwrap_or_default();
+        let out = match check_blob(bundle, &entry["outputRef"]) {
+            Ok(o) => o,
+            Err(e) => return fail(&e),
+        };
+        let reads = match check_blob(bundle, &entry["readsRef"]) {
+            Ok(d) => d,
+            Err(e) => return fail(&e),
+        };
+        if let Err(e) = check_disclosed(&stmt, out.as_deref(), reads.as_deref(), flag("--salt")) {
+            return fail(&e);
+        }
+    }
+    match check_sp1_receipt(&receipt, &batch_journal, &agg_vk) {
+        Ok(true) => {
+            println!("verified batch ({} runs) {batch_text}", runs.len());
+            ExitCode::SUCCESS
+        }
+        Ok(false) => fail("batch receipt does not verify"),
+        Err(e) => fail(e),
+    }
+}
+
 fn verify(args: &[String]) -> ExitCode {
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let Some(path) = args.first().filter(|a| *a == "-" || !a.starts_with("--")) else {
-        eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--salt <hex>] [--print] [--portable]");
+        eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--salt <hex>] [--print] [--portable]");
         return ExitCode::from(2);
     };
     let mut bytes = Vec::new();
@@ -89,59 +212,75 @@ fn verify(args: &[String]) -> ExitCode {
     }
     let Ok(bundle) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return fail("not JSON") };
     let cert = &bundle["certificate"];
-    if cert["format"] != "chronolog-wasi-process-proof/v2" || cert["proof"]["profile"] != "risc0-wasi/v1" {
+    if cert["format"] == "chronolog-wasi-process-batch-proof/v1" {
+        return verify_batch(&bundle, args);
+    }
+    let profile = cert["proof"]["profile"].as_str().unwrap_or("");
+    if cert["format"] != "chronolog-wasi-process-proof/v2" || (profile != "risc0-wasi/v1" && profile != "sp1-rv64-wasi/v1") {
         return fail("not a chronolog-wasi-process-proof/v2 bundle");
     }
-    // Each blob the certificate names must hash (as a blob DAG) to its reference.
-    let blob = |field: &serde_json::Value| -> Result<Option<Vec<u8>>, String> {
-        let Some(r) = field.as_str() else { return Ok(None) };
-        let data = bundle["blobs"][r].as_str().and_then(b64).ok_or_else(|| format!("the bundle lacks {r}"))?;
-        let actual = chronolog_wasi_proof_core::cas::cas_ref(&chronolog_wasi_proof_core::cas::blob_dag_hash(&data));
-        if actual != r {
-            return Err(format!("{r} does not match its bytes ({actual})"));
-        }
-        Ok(Some(data))
-    };
-    let (receipt, journal, output, reads) = match (blob(&cert["proof"]["receiptRef"]), blob(&cert["proof"]["journalRef"]), blob(&cert["outputRef"]), blob(&cert["readsRef"])) {
+    let (receipt, journal, output, reads) = match (
+        check_blob(&bundle, &cert["proof"]["receiptRef"]),
+        check_blob(&bundle, &cert["proof"]["journalRef"]),
+        check_blob(&bundle, &cert["outputRef"]),
+        check_blob(&bundle, &cert["readsRef"]),
+    ) {
         (Ok(Some(r)), Ok(Some(j)), Ok(o), Ok(d)) => (r, j, o, d),
         (Err(e), ..) | (_, Err(e), ..) | (.., Err(e), _) | (.., Err(e)) => return fail(&e),
         _ => return fail("the certificate names no receipt or journal"),
     };
     let Ok(journal_text) = std::str::from_utf8(&journal) else { return fail("journal is not UTF-8") };
     let statement: serde_json::Value = serde_json::from_str(journal_text).unwrap_or_default();
-    // The certificate's `image` is the producer's claim. Only the pinned reference image, or a
-    // jet image the user names (after checking its build record), is trusted.
-    let image = match (cert["proof"]["engine"].as_str(), flag("--jet-image")) {
-        (Some("reference"), None) => None,
-        (Some("jet"), Some(h)) => {
-            let jet = &cert["proof"]["jet"];
-            let names_module = jet["modules"].as_array().is_some_and(|m| m.contains(&statement["module"]));
-            match chronolog_wasi_verifier::image_from_hex(&h) {
-                Some(words) if names_module && jet["imageId"].as_str() == Some(h.as_str()) && jet["maxMemoryBytes"] == statement["maxMemoryBytes"] => Some(words),
-                _ => return fail("the jet build record does not name this statement's module, memory limit and image"),
+    if let Err(e) = check_disclosed(&statement, output.as_deref(), reads.as_deref(), flag("--salt")) {
+        return fail(&e);
+    }
+
+    if profile == "sp1-rv64-wasi/v1" {
+        let vk = match (cert["proof"]["engine"].as_str(), flag("--vk").or_else(|| flag("--jet-image"))) {
+            (Some("reference"), None) => {
+                if cert["proof"]["image"].as_str() != Some(SP1_REFERENCE_VK_HEX) {
+                    return fail("SP1 reference proof image does not match pinned SP1 reference VK");
+                }
+                hex_bytes32(SP1_REFERENCE_VK_HEX).unwrap()
             }
-        }
-        (Some("jet"), None) => return fail(&format!("jet proof: pass --jet-image {} once you trust its build record (rebuild the jet to check)", cert["proof"]["image"].as_str().unwrap_or("?"))),
-        _ => return fail("unknown engine"),
-    };
-    if let Some(output) = &output {
-        if statement["outputs"].as_str() != Some(domain_hex("chronolog-wasi-outputs/v1", output).as_str()) {
-            return fail("disclosed output does not match the proven outputs digest");
-        }
-    }
-    if let Some(reads) = &reads {
-        let salt = match flag("--salt") {
-            Some(h) if h.len() == 64 => (0..32).map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap_or(0)).collect(),
-            Some(_) => return fail("--salt takes 32 bytes of hex"),
-            None => vec![0u8; 32],
+            (Some("aot"), Some(h)) => {
+                let sp1 = &cert["proof"]["sp1"];
+                let names_module = sp1["modules"].as_array().is_some_and(|m| m.contains(&statement["module"]));
+                match hex_bytes32(&h) {
+                    Some(vk) if names_module
+                        && sp1["format"] == "chronolog-wasi-sp1-build/v1"
+                        && sp1["vkHash"].as_str() == Some(h.as_str())
+                        && sp1["maxMemoryBytes"] == statement["maxMemoryBytes"] => vk,
+                    _ => return fail("the SP1 build record does not name this statement's module, memory limit and VK"),
+                }
+            }
+            (Some("aot"), None) => return fail(&format!("SP1 Mode B proof: pass --vk {} once you trust its build record", cert["proof"]["image"].as_str().unwrap_or("?"))),
+            _ => return fail("unknown SP1 engine"),
         };
-        if statement["reads"].as_str() != Some(domain_hex("chronolog-wasi-reads/v1", &[salt, reads.clone()].concat()).as_str()) {
-            return fail("disclosed read set does not match the proven reads digest (wrong --salt?)");
+        match check_sp1_receipt(&receipt, &journal, &vk) {
+            Ok(true) => {}
+            Ok(false) => return fail("SP1 receipt does not verify"),
+            Err(e) => return fail(e),
+        }
+    } else {
+        let image = match (cert["proof"]["engine"].as_str(), flag("--jet-image")) {
+            (Some("reference"), None) => None,
+            (Some("jet"), Some(h)) => {
+                let jet = &cert["proof"]["jet"];
+                let names_module = jet["modules"].as_array().is_some_and(|m| m.contains(&statement["module"]));
+                match chronolog_wasi_verifier::image_from_hex(&h) {
+                    Some(words) if names_module && jet["imageId"].as_str() == Some(h.as_str()) && jet["maxMemoryBytes"] == statement["maxMemoryBytes"] => Some(words),
+                    _ => return fail("the jet build record does not name this statement's module, memory limit and image"),
+                }
+            }
+            (Some("jet"), None) => return fail(&format!("jet proof: pass --jet-image {} once you trust its build record (rebuild the jet to check)", cert["proof"]["image"].as_str().unwrap_or("?"))),
+            _ => return fail("unknown engine"),
+        };
+        if !check_risc0_receipt(&receipt, &journal, image, args.iter().any(|a| a == "--portable")) {
+            return fail("receipt does not verify");
         }
     }
-    if !check_receipt(&receipt, &journal, image, args.iter().any(|a| a == "--portable")) {
-        return fail("receipt does not verify");
-    }
+
     println!("verified {journal_text}");
     if args.iter().any(|a| a == "--print") {
         match output.as_deref().and_then(|o| serde_json::from_slice::<serde_json::Value>(o).ok()) {
@@ -164,13 +303,18 @@ fn main() -> ExitCode {
             println!("{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
             ExitCode::SUCCESS
         }
+        Some("sp1-image") => {
+            println!("reference {SP1_REFERENCE_VK_HEX}");
+            println!("aggregator {SP1_AGGREGATOR_VK_HEX}");
+            ExitCode::SUCCESS
+        }
         Some("prove") => {
-            eprintln!("zk prove: proving runs the native RISC Zero prover on the owner's machine, never in a reducer, the shell or a browser.");
+            eprintln!("zk prove: proving runs the native prover on the owner's machine, never in a reducer, the shell or a browser.");
             eprintln!("Run `chronolog zk prove -- <command> [args...]` on the host, then `zk verify <bundle.json>` here.");
             ExitCode::from(69)
         }
         _ => {
-            eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--salt <hex>] [--print] [--portable] | zk image | zk prove (host only)");
+            eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--salt <hex>] [--print] [--portable] | zk image | zk sp1-image | zk prove (host only)");
             ExitCode::from(2)
         }
     }

@@ -4,7 +4,7 @@ import type { LogSessionOptions, VerificationPolicy, VerifySetting } from './log
 type Options = NonNullable<LogSessionOptions['modules']>['derive']
 type ProcessProofs = NonNullable<NonNullable<Options>['processProofs']>
 export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane'])
-export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages'])
+export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages', 'vkAttestations', 'trustedVkSigners', 'vkThreshold'])
 
 /** Refuses a key it does not know (`OPTION_UNKNOWN:<key>`), at each level. */
 export function assertDeriveOptions(options: Options, where: string): void {
@@ -25,13 +25,20 @@ function signersById(signers: Iterable<string>): ReadonlySet<string> {
  */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
-  const { policy, processProofs, verify, deferUnclaimedMs } = options, images = processProofs?.trustedJetImages
+  const { policy, processProofs, verify, deferUnclaimedMs } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkAttestations = processProofs?.vkAttestations
   if (deferUnclaimedMs !== undefined && !(typeof deferUnclaimedMs === 'number' && deferUnclaimedMs >= 0)) throw new Error('DERIVE_DEFER_INVALID')
   return {
     ...options,
     policy: policy.mode === 'execute' ? { ...policy } : { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' : signersById(policy.trustedSigners) },
     ...(verify === undefined ? {} : { verify: captureVerify(verify) }),
-    ...(processProofs === undefined ? {} : { processProofs: { ...processProofs, ...(images === undefined ? {} : { trustedJetImages: new Set(images) }) } }),
+    ...(processProofs === undefined ? {} : {
+      processProofs: {
+        ...processProofs,
+        ...(images === undefined ? {} : { trustedJetImages: new Set(images) }),
+        ...(vkSigners === undefined ? {} : { trustedVkSigners: vkSigners === '*' ? '*' : signersById(vkSigners) }),
+        ...(vkAttestations === undefined ? {} : { vkAttestations: vkAttestations.map(c => structuredClone(c)) }),
+      },
+    }),
   }
 }
 

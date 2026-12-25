@@ -15,8 +15,9 @@ import {
 import {
   SP1_RECEIPT_VERIFIER_CAS_REF, SP1_RECEIPT_VERIFIER_METERED_SHA256, SP1_RECEIPT_VERIFIER_SHA256, SP1_RECEIPT_VERIFIER_SOURCES_SHA256,
 } from '../../materializer/src/sp1-receipt-verifier-artifact.js'
+import { WASI_SP1_GUEST_SOURCES_SHA256 } from '../../materializer/src/sp1-guest-artifacts.js'
 import { packedMatches } from '../../../tools/lib/packed-wasm.mjs'
-import { embeddedSp1VerifierBefore, embeddedVerifierBefore, receiptVerifierSources, sp1ReceiptVerifierSources } from '../../../tools/lib/receipt-verifier-inputs.js'
+import { embeddedSp1VerifierBefore, embeddedVerifierBefore, receiptVerifierSources, sp1GuestSources, sp1ReceiptVerifierSources } from '../../../tools/lib/receipt-verifier-inputs.js'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
 const REPAIR = 'stale receipt checker: run node tools/build-receipt-verifier.mjs'
@@ -50,4 +51,10 @@ it('the shipped SP1 verifier files are the pinned build and its metered form', a
   expect(bytesToHex(sha256Sync(metered)), SP1_REPAIR).toBe(SP1_RECEIPT_VERIFIER_METERED_SHA256)
   expect(packedMatches(await readFile(`${root}packages/materializer/src/sp1-receipt-verifier-wasm.ts`, 'utf8'), embeddedSp1VerifierBefore, metered), SP1_REPAIR).toBe(true)
   expect(bytesToHex(sha256Sync(instrumentWasmModule(raw).bytes)), SP1_REPAIR).toBe(SP1_RECEIPT_VERIFIER_METERED_SHA256)
+})
+
+const SP1_GUEST_REPAIR = 'stale SP1 guests: run node tools/build-sp1-guests.mjs'
+
+it('the pinned SP1 guests were built from the sources as they are', () => {
+  expect(sp1GuestSources(root), SP1_GUEST_REPAIR).toBe(WASI_SP1_GUEST_SOURCES_SHA256)
 })

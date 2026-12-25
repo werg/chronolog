@@ -353,6 +353,7 @@ async fn prove_with_node(
     stamped: &StampedBundle,
     raw_receipt: bool,
     vk_cache: Option<&Mutex<BTreeMap<String, SP1VerifyingKey>>>,
+    deferred_dirs: &[PathBuf],
 ) -> Result<Proved, String> {
     let elf_sha = sha256_hex(&stamped.elf);
     let vk = if let Some(cache) = vk_cache {
@@ -371,6 +372,18 @@ async fn prove_with_node(
 
     let mut stdin = SP1Stdin::new();
     stdin.write_slice(&stamped.witness);
+    for dir in deferred_dirs {
+        let receipt_bytes = std::fs::read(dir.join("receipt.bin")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let raw_proof = inflate_if_cgz1(&receipt_bytes)?;
+        let sp1_proof: SP1Proof = bincode::deserialize(&raw_proof).map_err(|e| format!("deserialize deferred proof: {e}"))?;
+        let SP1Proof::Compressed(inner) = sp1_proof else {
+            return Err(format!("{}: expected SP1Proof::Compressed", dir.display()));
+        };
+        let vk_full_bytes = std::fs::read(dir.join("vk.full.bin"))
+            .map_err(|e| format!("{}/vk.full.bin required for recursion: {e}", dir.display()))?;
+        let vk_full: SP1VerifyingKey = bincode::deserialize(&vk_full_bytes).map_err(|e| format!("deserialize vk.full: {e}"))?;
+        stdin.write_proof(*inner, vk_full.vk);
+    }
     let res = node
         .prove_with_mode(&stamped.elf, stdin, SP1Context::default(), ProofMode::Compressed)
         .await
@@ -555,7 +568,7 @@ async fn run_http_server(node: Arc<SP1LocalNode>, base_elf: Arc<Vec<u8>>, addr: 
                 .map_err(|e| e.to_string())
                 .and_then(|doc| stamp_request(&base_elf, &doc, Path::new(".")))
             {
-                Ok(stamped) => match prove_with_node(&node, &base_elf, &stamped, false, Some(&vk_cache)).await {
+                Ok(stamped) => match prove_with_node(&node, &base_elf, &stamped, false, Some(&vk_cache), &[]).await {
                     Ok(proved) => (
                         "200 OK",
                         serde_json::json!({
@@ -587,7 +600,7 @@ fn usage() -> ! {
     eprintln!("  stamp <base-elf> <input.json> <out.elf> <out.witness>");
     eprintln!("  vk <base-elf> <input.json> [vk.full.bin]");
     eprintln!("  execute <base-elf> <input.json>");
-    eprintln!("  prove <base-elf> <input.json> <out-dir> [--raw] [--gpu]");
+    eprintln!("  prove <base-elf> <input.json> <out-dir> [--deferred <proof-dir>]... [--raw] [--gpu]");
     eprintln!("  prove-batch <aggregator-elf> <out-dir> <proof-dir>... [--raw] [--gpu]");
     eprintln!("  serve <base-elf> [--addr 127.0.0.1:7199] [--gpu]");
     std::process::exit(1)
@@ -675,6 +688,11 @@ async fn main() {
             let base_elf = std::fs::read(&args[1]).expect("read base elf");
             let input_path = Path::new(&args[2]);
             let out_dir = PathBuf::from(&args[3]);
+            let deferred_dirs: Vec<PathBuf> = args
+                .windows(2)
+                .filter(|w| w[0] == "--deferred")
+                .map(|w| PathBuf::from(&w[1]))
+                .collect();
             let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(input_path).expect("read input")).expect("parse input");
             let stamped = stamp_request(&base_elf, &doc, input_path.parent().unwrap_or(Path::new("."))).expect("stamp failed");
             let write_out = move |proved: Proved| {
@@ -689,7 +707,7 @@ async fn main() {
                     sp1_gpu_cudart::spawn(move |t| async move {
                         let wb = sp1_gpu_prover::cuda_worker_builder_with_machine(t.clone(), machine).await;
                         let node = SP1LocalNodeBuilder::from_worker_client_builder(wb).build().await.expect("GPU node");
-                        let proved = prove_with_node(&node, &base_elf, &stamped, raw_receipt, None).await.expect("prove failed");
+                        let proved = prove_with_node(&node, &base_elf, &stamped, raw_receipt, None, &deferred_dirs).await.expect("prove failed");
                         write_out(proved);
                     })
                     .await
@@ -699,7 +717,7 @@ async fn main() {
                 panic!("--gpu requires building wasi-sp1-prover with `--features gpu`");
             } else {
                 let node = build_cpu_node().await;
-                let proved = prove_with_node(&node, &base_elf, &stamped, raw_receipt, None).await.expect("prove failed");
+                let proved = prove_with_node(&node, &base_elf, &stamped, raw_receipt, None, &deferred_dirs).await.expect("prove failed");
                 write_out(proved);
             }
         }

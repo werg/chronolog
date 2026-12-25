@@ -2,10 +2,12 @@ import { expect, it } from 'vitest'
 import { assertDeriveOptions, captureLogDeriveOptions, DERIVE_OPTIONS, PROCESS_PROOF_OPTIONS } from './log-derive-options.js'
 
 type Options = NonNullable<Parameters<typeof captureLogDeriveOptions>[0]>
-const signer = 'a'.repeat(64), images = new Set(['b'.repeat(64)]), signers = new Set([signer]), verify = { default: { sample: 3 }, topics: { calc: 'always' as const } }
+const signer = 'a'.repeat(64), images = new Set(['b'.repeat(64)]), vkSigners = new Set(['c'.repeat(64)]), signers = new Set([signer]), verify = { default: { sample: 3 }, topics: { calc: 'always' as const } }
 /** One of each: a new option doesn't compile without a value here. */
 const all: { readonly [name in keyof Options]-?: NonNullable<Options[name]> } = {
-  policy: { mode: 'trust', trustedSigners: signers, threshold: 1 }, attest: 'own', processProofs: { trustedJetImages: images }, verify,
+  policy: { mode: 'trust', trustedSigners: signers, threshold: 1 }, attest: 'own',
+  processProofs: { trustedJetImages: images, vkAttestations: [], trustedVkSigners: vkSigners, vkThreshold: 1 },
+  verify,
   deferUnclaimedMs: 5, claimAnySize: true, runLane: { run: () => Promise.reject(new Error('not called')), close: () => undefined },
 }
 

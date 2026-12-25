@@ -40,7 +40,7 @@ export async function probe(
       receipt: Uint8Array.from(p.receipt), journal: Uint8Array.from(p.journal), ...(p.image === undefined ? {} : { image: Uint8Array.from(p.image) }),
     } satisfies ReceiptProof,
   }))
-  for (const [i, { name, profile, proof }] of proofs.entries()) {
+  for (const { name, profile, proof } of proofs) {
     const verifier = await wasiProcessReceiptVerifier(profile)
     const maxReceiptBytes = WASI_PROCESS_MAX_RECEIPT_BYTES[profile]
     const first = new FuelMeter(4_000_000), again = new FuelMeter(4_000_000)
@@ -48,7 +48,8 @@ export async function probe(
     verifier.verify(proof, { fuel: again, maxReceiptBytes })
     assert(first.used === again.used, `${name}: another fuel the second time`)
     fuel[name] = first.used
-    const { receipt, journal, image } = proof, other = proofs[(i + 1) % proofs.length]!.proof
+    const { receipt, journal, image } = proof
+    const other = proofs.find(q => q.proof.journal.length !== journal.length || q.proof.journal.some((b, idx) => b !== journal[idx]))!.proof
     refuses(`${name} with a changed receipt`, () => verifier.verify({ ...proof, receipt: changed(receipt, receipt.length - 1) }, { maxReceiptBytes }))
     refuses(`${name} cut short`, () => verifier.verify({ ...proof, receipt: receipt.slice(0, 40) }, { maxReceiptBytes }))
     refuses(`${name} with a changed journal`, () => verifier.verify({ ...proof, journal: changed(journal, journal.length - 2) }, { maxReceiptBytes }))

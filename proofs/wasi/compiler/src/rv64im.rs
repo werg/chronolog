@@ -43,6 +43,7 @@ pub mod ctx_off {
     pub const STATUS: i32 = 64; // 0=running, 1=returned, 2=yielded, 3=trapped
     pub const TRAP_KIND: i32 = 72;
     pub const BR_TABLES_BASE: i32 = 80;
+    pub const GLOBALS_BASE: i32 = 88;
 }
 
 /// Fixed byte offsets inside `HostAbi` jump table (pointed to by `s0`, 8 bytes per entry).
@@ -897,9 +898,12 @@ fn emit_function(
                     | Op::SimdUnary { .. }
                     | Op::SimdBinary { .. }
                     | Op::SimdBitselect { .. }
-                    | Op::GlobalGet { .. }
-                    | Op::GlobalSet { .. }
-            )
+            ) || match *op {
+                Op::GlobalGet { idx, .. } | Op::GlobalSet { idx, .. } => {
+                    module.globals.get(idx as usize).is_some_and(|g| g.ty == ValType::V128)
+                }
+                _ => false,
+            }
         });
     let n_ops = func.ops.len();
     let mut op_offsets = vec![0u32; n_ops + 1];
@@ -995,12 +999,30 @@ fn emit_function(
             }
             Op::Select { dst, a: sa, b: sb, cond } => {
                 lv.rw(cond, cur_bb, ir_pc, true);
-                lv.opaque(sa, 1);
-                lv.opaque(sb, 1);
-                lv.opaque(dst, 1);
+                if has_v128 {
+                    lv.opaque(sa, 1);
+                    lv.opaque(sb, 1);
+                    lv.opaque(dst, 1);
+                } else {
+                    lv.rw(sa, cur_bb, ir_pc, true);
+                    lv.rw(sb, cur_bb, ir_pc, true);
+                    lv.rw(dst, cur_bb, ir_pc, false);
+                }
             }
-            Op::GlobalGet { dst, .. } => lv.opaque(dst, 1),
-            Op::GlobalSet { src, .. } => lv.opaque(src, 1),
+            Op::GlobalGet { dst, idx } => {
+                if module.globals.get(idx as usize).is_some_and(|g| g.ty == ValType::V128) {
+                    lv.opaque(dst, 1);
+                } else {
+                    lv.rw(dst, cur_bb, ir_pc, false);
+                }
+            }
+            Op::GlobalSet { src, idx } => {
+                if module.globals.get(idx as usize).is_some_and(|g| g.ty == ValType::V128) {
+                    lv.opaque(src, 1);
+                } else {
+                    lv.rw(src, cur_bb, ir_pc, true);
+                }
+            }
             Op::TableGet { dst, idx, .. } => { lv.rw(idx, cur_bb, ir_pc, true); lv.opaque(dst, 1); }
             Op::TableSet { idx, val, .. } => { lv.rw(idx, cur_bb, ir_pc, true); lv.opaque(val, 1); }
             Op::Br(_) => { cur_bb += 1; }
@@ -1230,18 +1252,49 @@ fn emit_function(
                 a.store_slot_u64(T0, dst);
             }
             Op::GlobalGet { dst, idx } => {
-                a.flush_and_clear();
-                a.addi(A0, S1, 0);
-                a.li32(A1, idx as i32);
-                a.slot_addr(A2, dst);
-                a.call_host(host_abi_off::GLOBAL_GET);
+                let gty = module.globals.get(idx as usize).map(|g| g.ty);
+                if gty == Some(ValType::V128) {
+                    a.flush_and_clear();
+                    a.addi(A0, S1, 0);
+                    a.li32(A1, idx as i32);
+                    a.slot_addr(A2, dst);
+                    a.call_host(host_abi_off::GLOBAL_GET);
+                } else {
+                    let is_i32 = gty == Some(ValType::I32);
+                    let off = (idx as i32) * 16;
+                    a.ld(T0, S1, ctx_off::GLOBALS_BASE);
+                    let rd = a.write_reg(dst, is_i32, 0, 0);
+                    if (-2048..=2047).contains(&off) {
+                        if is_i32 { a.lw(rd, T0, off); } else { a.ld(rd, T0, off); }
+                    } else {
+                        a.li32(T1, off);
+                        a.add(T0, T0, T1);
+                        if is_i32 { a.lw(rd, T0, 0); } else { a.ld(rd, T0, 0); }
+                    }
+                    if !a.cache_enabled { a.raw_store_slot_u64(rd, dst); }
+                }
             }
             Op::GlobalSet { idx, src } => {
-                a.flush_and_clear();
-                a.addi(A0, S1, 0);
-                a.li32(A1, idx as i32);
-                a.slot_addr(A2, src);
-                a.call_host(host_abi_off::GLOBAL_SET);
+                let gty = module.globals.get(idx as usize).map(|g| g.ty);
+                if gty == Some(ValType::V128) {
+                    a.flush_and_clear();
+                    a.addi(A0, S1, 0);
+                    a.li32(A1, idx as i32);
+                    a.slot_addr(A2, src);
+                    a.call_host(host_abi_off::GLOBAL_SET);
+                } else {
+                    let is_i32 = gty == Some(ValType::I32);
+                    let rs = if is_i32 { a.read_i32_reg(src, T1, 0) } else { a.read_u64_reg(src, T1, 0) };
+                    let off = (idx as i32) * 16;
+                    a.ld(T0, S1, ctx_off::GLOBALS_BASE);
+                    if (-2048..=2047).contains(&off) {
+                        a.sd(rs, T0, off);
+                    } else {
+                        a.li32(T2, off);
+                        a.add(T0, T0, T2);
+                        a.sd(rs, T0, 0);
+                    }
+                }
             }
             Op::TableGet { dst, table, idx } => {
                 a.load_slot_u32(A2, idx);
@@ -1469,10 +1522,23 @@ fn emit_function(
                 a.store_slot_u64(A0, dst);
             }
             Op::Conv { op: cop, dst, src } => {
-                a.flush_and_clear();
-                a.cache_enabled = false;
-                emit_conv(a, cop, dst, src, trap_epilogue_off);
-                a.cache_enabled = true;
+                if matches!(
+                    cop,
+                    ConvOp::I32WrapI64
+                        | ConvOp::I64ExtendI32S
+                        | ConvOp::I64ExtendI32U
+                        | ConvOp::I32ReinterpretF32
+                        | ConvOp::F32ReinterpretI32
+                        | ConvOp::I64ReinterpretF64
+                        | ConvOp::F64ReinterpretI64
+                ) {
+                    emit_conv_fast(a, cop, dst, src);
+                } else {
+                    a.flush_and_clear();
+                    a.cache_enabled = false;
+                    emit_conv(a, cop, dst, src, trap_epilogue_off);
+                    a.cache_enabled = true;
+                }
             }
 
             // --- SIMD ops delegated cleanly through `HostAbi::simd_op` ---
@@ -1739,37 +1805,61 @@ fn emit_load(a: &mut Asm, kind: LoadKind, dst: Slot, addr: Slot, offset: u64, cf
         LoadKind::I32 | LoadKind::F32 | LoadKind::I64Load32S | LoadKind::I64Load32U => 4,
         LoadKind::I64 | LoadKind::F64 => 8,
     };
+    let is_sext32 = matches!(
+        kind,
+        LoadKind::I32 | LoadKind::I32Load8S | LoadKind::I32Load8U | LoadKind::I32Load16S | LoadKind::I32Load16U
+    );
     emit_bounds_check(a, addr, offset, width, trap_epilogue_off);
+    let rd = a.write_reg(dst, is_sext32, 0, 0);
     if cfg.unaligned_memory || width == 1 {
         match kind {
-            LoadKind::I32 | LoadKind::I64Load32S => a.lw(T1, T0, 0),
-            LoadKind::F32 | LoadKind::I64Load32U => a.lwu(T1, T0, 0),
-            LoadKind::I64 | LoadKind::F64 => a.ld(T1, T0, 0),
-            LoadKind::I32Load8S | LoadKind::I64Load8S => a.lb(T1, T0, 0),
-            LoadKind::I32Load8U | LoadKind::I64Load8U => a.lbu(T1, T0, 0),
-            LoadKind::I32Load16S | LoadKind::I64Load16S => a.lh(T1, T0, 0),
-            LoadKind::I32Load16U | LoadKind::I64Load16U => a.lhu(T1, T0, 0),
+            LoadKind::I32 | LoadKind::I64Load32S => a.lw(rd, T0, 0),
+            LoadKind::F32 | LoadKind::I64Load32U => a.lwu(rd, T0, 0),
+            LoadKind::I64 | LoadKind::F64 => a.ld(rd, T0, 0),
+            LoadKind::I32Load8S | LoadKind::I64Load8S => a.lb(rd, T0, 0),
+            LoadKind::I32Load8U | LoadKind::I64Load8U => a.lbu(rd, T0, 0),
+            LoadKind::I32Load16S | LoadKind::I64Load16S => a.lh(rd, T0, 0),
+            LoadKind::I32Load16U | LoadKind::I64Load16U => a.lhu(rd, T0, 0),
         }
     } else {
-        // Strict-alignment byte-wise little-endian assembly.
-        a.lbu(T1, T0, 0);
+        // Strict-alignment target: 2-instruction natural-alignment fast path (`(T0 & (width - 1)) == 0`)
+        // executes native `lh`/`lw`/`ld` for ~99.9% of Wasm loads, with byte-wise fallback for unaligned.
+        a.andi(T2, T0, (width - 1) as i32);
+        let br_unaligned = a.words.len();
+        a.bne(T2, ZERO, 0);
+        match kind {
+            LoadKind::I32 | LoadKind::I64Load32S => a.lw(rd, T0, 0),
+            LoadKind::F32 | LoadKind::I64Load32U => a.lwu(rd, T0, 0),
+            LoadKind::I64 | LoadKind::F64 => a.ld(rd, T0, 0),
+            LoadKind::I32Load16S | LoadKind::I64Load16S => a.lh(rd, T0, 0),
+            LoadKind::I32Load16U | LoadKind::I64Load16U => a.lhu(rd, T0, 0),
+            _ => unreachable!(),
+        }
+        let br_done = a.words.len();
+        a.jal(ZERO, 0);
+        let unaligned_pc = a.pc_off();
+        a.words[br_unaligned] = enc_b(OP_BRANCH, 1, T2, ZERO, (unaligned_pc - (br_unaligned as u32 * 4)) as i32);
+
+        a.lbu(rd, T0, 0);
         for b in 1..width as i32 {
             a.lbu(T2, T0, b);
             a.slli(T2, T2, (b * 8) as u32);
-            a.or(T1, T1, T2);
+            a.or(rd, rd, T2);
         }
         match kind {
             LoadKind::I32Load16S | LoadKind::I64Load16S => {
-                a.slli(T1, T1, 48);
-                a.srai(T1, T1, 48);
+                a.slli(rd, rd, 48);
+                a.srai(rd, rd, 48);
             }
             LoadKind::I32 | LoadKind::I64Load32S => {
-                a.addiw(T1, T1, 0);
+                a.addiw(rd, rd, 0);
             }
             _ => {}
         }
+        let done_pc = a.pc_off();
+        a.words[br_done] = enc_j(OP_JAL, ZERO, (done_pc - (br_done as u32 * 4)) as i32);
     }
-    a.store_slot_u64(T1, dst);
+    if !a.cache_enabled { a.raw_store_slot_u64(rd, dst); }
 }
 
 fn emit_store(a: &mut Asm, kind: StoreKind, addr: Slot, val: Slot, offset: u64, cfg: Rv64Config, trap_epilogue_off: u32) {
@@ -1780,27 +1870,53 @@ fn emit_store(a: &mut Asm, kind: StoreKind, addr: Slot, val: Slot, offset: u64, 
         StoreKind::I64 | StoreKind::F64 => 8,
     };
     emit_bounds_check(a, addr, offset, width, trap_epilogue_off);
-    a.load_slot_u64(T1, val);
+    let rv = a.read_u64_reg(val, T1, 0);
     if cfg.unaligned_memory || width == 1 {
         match kind {
-            StoreKind::I32Store8 | StoreKind::I64Store8 => a.sb(T1, T0, 0),
-            StoreKind::I32Store16 | StoreKind::I64Store16 => a.sh(T1, T0, 0),
-            StoreKind::I32 | StoreKind::F32 | StoreKind::I64Store32 => a.sw(T1, T0, 0),
-            StoreKind::I64 | StoreKind::F64 => a.sd(T1, T0, 0),
+            StoreKind::I32Store8 | StoreKind::I64Store8 => a.sb(rv, T0, 0),
+            StoreKind::I32Store16 | StoreKind::I64Store16 => a.sh(rv, T0, 0),
+            StoreKind::I32 | StoreKind::F32 | StoreKind::I64Store32 => a.sw(rv, T0, 0),
+            StoreKind::I64 | StoreKind::F64 => a.sd(rv, T0, 0),
         }
     } else {
+        a.andi(T2, T0, (width - 1) as i32);
+        let br_unaligned = a.words.len();
+        a.bne(T2, ZERO, 0);
+        match kind {
+            StoreKind::I32Store16 | StoreKind::I64Store16 => a.sh(rv, T0, 0),
+            StoreKind::I32 | StoreKind::F32 | StoreKind::I64Store32 => a.sw(rv, T0, 0),
+            StoreKind::I64 | StoreKind::F64 => a.sd(rv, T0, 0),
+            _ => unreachable!(),
+        }
+        let br_done = a.words.len();
+        a.jal(ZERO, 0);
+        let unaligned_pc = a.pc_off();
+        a.words[br_unaligned] = enc_b(OP_BRANCH, 1, T2, ZERO, (unaligned_pc - (br_unaligned as u32 * 4)) as i32);
         for b in 0..width as i32 {
             if b > 0 {
-                a.srli(T2, T1, (b * 8) as u32);
+                a.srli(T2, rv, (b * 8) as u32);
                 a.sb(T2, T0, b);
             } else {
-                a.sb(T1, T0, 0);
+                a.sb(rv, T0, 0);
             }
         }
+        let done_pc = a.pc_off();
+        a.words[br_done] = enc_j(OP_JAL, ZERO, (done_pc - (br_done as u32 * 4)) as i32);
     }
 }
 
 fn emit_i32_un(a: &mut Asm, op: I32UnOp, dst: Slot, src: Slot) {
+    if a.cache_enabled && matches!(op, I32UnOp::Eqz | I32UnOp::Extend8S | I32UnOp::Extend16S) {
+        let rs = a.read_i32_reg(src, T0, 0);
+        let rd = a.write_reg(dst, true, rs, 0);
+        match op {
+            I32UnOp::Eqz => a.sltiu(rd, rs, 1),
+            I32UnOp::Extend8S => { a.slli(rd, rs, 56); a.srai(rd, rd, 56); }
+            I32UnOp::Extend16S => { a.slli(rd, rs, 48); a.srai(rd, rd, 48); }
+            _ => unreachable!(),
+        }
+        return;
+    }
     a.load_slot_u32(T0, src);
     match op {
         I32UnOp::Eqz => a.sltiu(T0, T0, 1),
@@ -1820,6 +1936,18 @@ fn emit_i32_un(a: &mut Asm, op: I32UnOp, dst: Slot, src: Slot) {
 }
 
 fn emit_i64_un(a: &mut Asm, op: I64UnOp, dst: Slot, src: Slot) {
+    if a.cache_enabled && matches!(op, I64UnOp::Eqz | I64UnOp::Extend8S | I64UnOp::Extend16S | I64UnOp::Extend32S) {
+        let rs = a.read_u64_reg(src, T0, 0);
+        let rd = a.write_reg(dst, matches!(op, I64UnOp::Eqz), rs, 0);
+        match op {
+            I64UnOp::Eqz => a.sltiu(rd, rs, 1),
+            I64UnOp::Extend8S => { a.slli(rd, rs, 56); a.srai(rd, rd, 56); }
+            I64UnOp::Extend16S => { a.slli(rd, rs, 48); a.srai(rd, rd, 48); }
+            I64UnOp::Extend32S => a.addiw(rd, rs, 0),
+            _ => unreachable!(),
+        }
+        return;
+    }
     a.load_slot_u64(T0, src);
     match op {
         I64UnOp::Eqz => a.sltiu(T0, T0, 1),
@@ -2132,6 +2260,31 @@ fn emit_i64_bin(a: &mut Asm, op: I64BinOp, dst: Slot, lhs: Slot, rhs: Slot, trap
         }
     }
     a.store_slot_u64(T0, dst);
+}
+
+fn emit_conv_fast(a: &mut Asm, op: ConvOp, dst: Slot, src: Slot) {
+    match op {
+        ConvOp::I32WrapI64 | ConvOp::I64ExtendI32S => {
+            let rs = a.read_i32_reg(src, T0, 0);
+            let rd = a.write_reg(dst, true, rs, 0);
+            a.addiw(rd, rs, 0);
+            if !a.cache_enabled { a.raw_store_slot_u64(rd, dst); }
+        }
+        ConvOp::I64ExtendI32U | ConvOp::I32ReinterpretF32 | ConvOp::F32ReinterpretI32 => {
+            let rs = a.read_u64_reg(src, T0, 0);
+            let rd = a.write_reg(dst, false, rs, 0);
+            a.slli(rd, rs, 32);
+            a.srli(rd, rd, 32);
+            if !a.cache_enabled { a.raw_store_slot_u64(rd, dst); }
+        }
+        ConvOp::I64ReinterpretF64 | ConvOp::F64ReinterpretI64 => {
+            let rs = a.read_u64_reg(src, T0, 0);
+            let rd = a.write_reg(dst, false, rs, 0);
+            if rd != rs { a.addi(rd, rs, 0); }
+            if !a.cache_enabled { a.raw_store_slot_u64(rd, dst); }
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn emit_conv(a: &mut Asm, op: ConvOp, dst: Slot, src: Slot, trap_epilogue_off: u32) {

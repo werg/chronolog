@@ -1,28 +1,33 @@
+import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, concatBytes, sha256Sync } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
+import { bytesToBase64, bytesToHex, concatBytes, sha256Sync } from '@chronolog/canonical'
+import { generateSigningKeyPair } from '@chronolog/protocol'
+import { casRef, ContentAddressedStore, deflateRawDeterministic, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { FuelMeter } from './fuel.js'
 import { DerivationTable } from './derivation-table.js'
 import { type Case, type Scenario, scenarioStore, type ScenarioStore } from './wasi-process-proof-fixture.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
+import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
+import { createSp1ProverClient } from './sp1-prover-client.js'
 import { installReceiptVerifierModule, wasiProcessReceiptVerifier, ZK_VERIFY_BUDGET } from './wasi-process-verifier.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import {
-  adoptWasiProcessProof, compressSp1Receipt, parseWasiProcessBatchJournal, parseWasiProcessJournal,
-  putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessBatchProof, verifyWasiProcessProof,
-  verifyWasiProcessReceipt,
+  adoptWasiProcessBatchProof, adoptWasiProcessProof, compressSp1Receipt, parseWasiProcessBatchJournal, parseWasiProcessJournal,
+  putWasiProcessBatchProof, putWasiProcessProof, runWasiProcessForProof, signWasiSp1VkAttestation,
+  verifyWasiProcessBatchProof, verifyWasiProcessProof, verifyWasiProcessReceipt, wasiProcessBatchProofBundle,
+  wasiProcessProofBundle, WASI_SP1_BASE_HOST_REF,
   type WasiProcessProof, type WasiProcessSp1Build,
 } from './wasi-process-proof.js'
 
 const cases = JSON.parse(readFileSync(new URL('../../../proofs/wasi/fixtures/cases.json', import.meta.url), 'utf8')) as Case[]
 const scenario = (name: string): Scenario => cases.find(c => c.name === name)!.scenario
 
-const FIXTURE_CASES = ['notes', 'filter-upper', 'drive-cat', 'pipeline', 'call-fork', 'fuel-limits'] as const
+const FIXTURE_CASES = ['notes', 'filter-upper', 'drive-cat', 'pipeline', 'call-fork', 'fuel-limits', 'pipe', 'drive-mv-dir'] as const
 
-function readSp1Fixture(name: (typeof FIXTURE_CASES)[number]): {
+function readSp1Fixture(name: string): {
   readonly receipt: Uint8Array
   readonly vk: Uint8Array
   readonly vkHex: string
@@ -36,7 +41,7 @@ function readSp1Fixture(name: (typeof FIXTURE_CASES)[number]): {
   return { receipt, vk, vkHex: bytesToHex(vk), journal, journalText: new TextDecoder().decode(journal) }
 }
 
-const PINNED_SP1_BASE_HOST = `sha256:${'a'.repeat(64)}`
+const PINNED_SP1_BASE_HOST = WASI_SP1_BASE_HOST_REF
 const PINNED_SP1_COMPILER = 'chronolog-wasm-compiler/0.1.0+rv64im-sp1-v6.10.0'
 
 async function sp1Certificate(
@@ -129,7 +134,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     expect(proof.proof.verifierRef).toBe(SP1_RECEIPT_VERIFIER_CAS_REF)
 
     // Mismatched SP1 build metadata
-    if (proof.proof.profile !== 'sp1-rv64-wasi/v1') throw new Error('expected sp1 profile')
+    if (proof.proof.profile !== 'sp1-rv64-wasi/v1' || proof.proof.engine !== 'aot') throw new Error('expected sp1 aot profile')
     await expect(verifyWasiProcessProof(st.cas, { ...proof, proof: { ...proof.proof, sp1: { ...proof.proof.sp1, modules: [`cas:sha256-${'0'.repeat(64)}`] } } }, { trustedJetImages: trusted }))
       .rejects.toThrow('WASI_PROCESS_JET_MISMATCH')
     await expect(verifyWasiProcessProof(st.cas, { ...proof, proof: { ...proof.proof, sp1: { ...proof.proof.sp1, maxMemoryBytes: 1024 } } }, { trustedJetImages: trusted }))
@@ -294,5 +299,232 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     badReceipt[badReceipt.length - 1]! ^= 1
     await expect(verifyWasiProcessBatchProof({ receipt: badReceipt, journal, aggregatorVk: aggVk, runs }))
       .rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+  }, 120_000)
+
+  it('verifies universal SP1 reference guest (notes-ref) with zero trustedJetImages allowlist', async () => {
+    const st = await scenarioStore(scenario('notes'))
+    const fx = readSp1Fixture('notes-ref')
+    expect(fx.vkHex).toBe(WASI_SP1_REFERENCE_VK)
+    const run = await runWasiProcessForProof({
+      cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic,
+    })
+    expect(fx.journalText).toBe(run.journal)
+    const proof = await putWasiProcessProof(st.cas, {
+      profile: 'sp1-rv64-wasi/v1', engine: 'reference', image: WASI_SP1_REFERENCE_VK,
+      receipt: fx.receipt, journal: fx.journalText, executables: run.invocation.executables,
+      output: run.output, reads: run.observed,
+    })
+    // Zero trustedJetImages and zero vkAttestations!
+    const adopted = await adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof)
+    expect(adopted.output).toEqual(run.output)
+    await expect(verifyWasiProcessProof(st.cas, { ...proof, proof: { ...proof.proof, image: '0'.repeat(64) } }))
+      .rejects.toThrow('WASI_PROCESS_IMAGE_MISMATCH')
+  }, 120_000)
+
+  it('verifies provable chronolog_proc.inflate_raw on SP1 Mode B', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const wasm = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/sp1-ext/inflate-smoke.wasm', import.meta.url)))
+    const fx = readSp1Fixture('inflate-smoke')
+    const program = casRef((await putBlobDag(cas, wasm, 'public')).hash)
+    const payload = deflateRawDeterministic(new TextEncoder().encode('Chronolog deterministic SP1 Mode B inflate_raw!\n'.repeat(64)))
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 50_000_000, maxMemoryBytes: 524_288 }
+    const inputs = { args: ['inflate-smoke'], stdinBase64: bytesToBase64(payload), cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) }
+    // Default posix/v1 profile still refuses inflate_raw (preserving RISC Zero contract)
+    await expect(runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public' }))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.inflate_raw')
+    // SP1 host-extension opt-in produces exact matching journal & verifies!
+    const run = await runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public', allowSp1HostImports: true })
+    expect(fx.journalText).toBe(run.journal)
+    const proof = await putWasiProcessProof(cas, {
+      profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex,
+      sp1: {
+        format: 'chronolog-wasi-sp1-build/v1', modules: [run.statement.module], maxMemoryBytes: run.statement.maxMemoryBytes,
+        compiler: PINNED_SP1_COMPILER, baseHost: PINNED_SP1_BASE_HOST, vkHash: fx.vkHex,
+      },
+      receipt: fx.receipt, journal: fx.journalText, executables: run.invocation.executables, output: run.output, reads: run.observed,
+    })
+    const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, { trustedJetImages: new Set([fx.vkHex]) })
+    expect(adopted.output).toMatchObject({ exitCode: 0, stdout: 'Chronolog deterministic SP1 Mode B inflate_raw!\n'.repeat(64) })
+  }, 120_000)
+
+  it('verifies a provable recursive chronolog_proc.zk_verify WASI job (zk-verify-smoke verifying notes inside SP1)', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const wasm = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/sp1-ext/zk-verify-smoke.wasm', import.meta.url)))
+    const notesFx = readSp1Fixture('notes')
+    const fx = readSp1Fixture('zk-verify-smoke')
+    const hdr = new Uint8Array(8)
+    const dv = new DataView(hdr.buffer)
+    dv.setUint32(0, notesFx.receipt.length, true)
+    dv.setUint32(4, notesFx.journal.length, true)
+    const stdinBytes = concatBytes(hdr, notesFx.vk, notesFx.receipt, notesFx.journal)
+
+    const program = casRef((await putBlobDag(cas, wasm, 'public')).hash)
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 100_000_000, maxMemoryBytes: 2 * 1024 * 1024 }
+    const inputs = { args: ['zk-verify-smoke'], stdinBase64: bytesToBase64(stdinBytes), cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) }
+    // Default posix/v1 profile refuses zk_verify
+    await expect(runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public' }))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
+    // SP1 recursive host-extension opt-in produces the exact bit-identical journal (including ZK_VERIFY_FUEL = 20_000_000)!
+    const run = await runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public', allowSp1HostImports: true })
+    expect(fx.journalText).toBe(run.journal)
+    expect(run.output).toMatchObject({ exitCode: 0, stdout: 'zk_verify=1\n' })
+    const proof = await putWasiProcessProof(cas, {
+      profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex,
+      sp1: {
+        format: 'chronolog-wasi-sp1-build/v1', modules: [run.statement.module], maxMemoryBytes: run.statement.maxMemoryBytes,
+        compiler: PINNED_SP1_COMPILER, baseHost: PINNED_SP1_BASE_HOST, vkHash: fx.vkHex,
+      },
+      receipt: fx.receipt, journal: fx.journalText, executables: run.invocation.executables, output: run.output, reads: run.observed,
+    })
+    const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, { trustedJetImages: new Set([fx.vkHex]) })
+    expect(adopted.output).toMatchObject({ exitCode: 0, stdout: 'zk_verify=1\n' })
+  }, 120_000)
+
+  it('in-OS zk command verifies SP1 reference, SP1 Mode B (--vk), and recursive SP1 batch bundles', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const zkBytes = new Uint8Array(readFileSync(new URL('../assets/wasi-process-zk.wasm', import.meta.url)))
+    const zkProg = casRef((await putBlobDag(cas, zkBytes, 'public')).hash)
+    const runZk = async (args: string[], stdin = '') => {
+      const res = await executeWasiProcV3({
+        cas,
+        descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: zkProg, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 500_000_000 },
+        inputs: { args: ['zk', ...args], stdin }, context: {}, partition: 'public',
+      })
+      return res.output as { exitCode: number; stdout: string; stderr: string }
+    }
+
+    // `zk sp1-image` prints pinned reference & aggregator VKs
+    const img = await runZk(['sp1-image'])
+    expect(img.exitCode).toBe(0)
+    expect(img.stdout).toContain(`reference ${WASI_SP1_REFERENCE_VK}`)
+    expect(img.stdout).toContain(`aggregator ${WASI_SP1_AGGREGATOR_VK}`)
+
+    // 1. SP1 reference bundle (no --vk required!)
+    const stRef = await scenarioStore(scenario('notes'), cas)
+    const refFx = readSp1Fixture('notes-ref')
+    const refRun = await runWasiProcessForProof({ cas, descriptor: stRef.descriptor, inputs: stRef.inputs, context: stRef.context, partition: 'public', queryTopic: stRef.queryTopic })
+    const refCert = await putWasiProcessProof(cas, {
+      profile: 'sp1-rv64-wasi/v1', engine: 'reference', image: WASI_SP1_REFERENCE_VK,
+      receipt: refFx.receipt, journal: refFx.journalText, executables: refRun.invocation.executables, output: refRun.output, reads: refRun.observed,
+    })
+    const refOut = await runZk(['verify', '-'], JSON.stringify(await wasiProcessProofBundle(cas, refCert)))
+    expect(refOut.exitCode, refOut.stderr).toBe(0)
+    expect(refOut.stdout).toContain('verified ')
+
+    // 2. SP1 Mode B bundle (requires --vk; refuses without it)
+    const { proof: aotCert, vkHex: notesVk } = await sp1Certificate(stRef, 'notes')
+    const aotBundle = JSON.stringify(await wasiProcessProofBundle(cas, aotCert))
+    expect((await runZk(['verify', '-'], aotBundle)).exitCode).toBe(1)
+    const aotOut = await runZk(['verify', '-', '--vk', notesVk], aotBundle)
+    expect(aotOut.exitCode, aotOut.stderr).toBe(0)
+    expect(aotOut.stdout).toContain('verified ')
+
+    // 3. Recursive 3-in-1 SP1 batch bundle (pinned aggregator VK, 1 zk_verify call!)
+    const batchFx = readSp1Fixture('batch-3')
+    const entries = await Promise.all((['notes', 'pipeline', 'call-fork'] as const).map(async name => {
+      const st = await scenarioStore(scenario(name), cas)
+      const run = await runWasiProcessForProof({ cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic })
+      const fx = readSp1Fixture(name)
+      return {
+        engine: 'aot' as const, image: fx.vkHex, journal: fx.journalText, executables: run.invocation.executables,
+        output: run.output, reads: run.observed,
+        sp1: {
+          format: 'chronolog-wasi-sp1-build/v1' as const,
+          modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+          maxMemoryBytes: run.statement.maxMemoryBytes, compiler: PINNED_SP1_COMPILER, baseHost: PINNED_SP1_BASE_HOST, vkHash: fx.vkHex,
+        },
+      }
+    }))
+    const batchCert = await putWasiProcessBatchProof(cas, {
+      receipt: batchFx.receipt, batchJournal: batchFx.journalText, aggregatorVk: WASI_SP1_AGGREGATOR_VK, entries,
+    })
+    const batchOut = await runZk(['verify', '-'], JSON.stringify(await wasiProcessBatchProofBundle(cas, batchCert)))
+    expect(batchOut.exitCode, batchOut.stderr).toBe(0)
+    expect(batchOut.stdout).toContain('verified batch (3 runs)')
+  }, 180_000)
+
+  it('createSp1ProverClient talks to warm worker HTTP API, builds certificates, and adopts via on-log VK attestation', async () => {
+    const st = await scenarioStore(scenario('notes'))
+    const fx = readSp1Fixture('notes')
+    const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic })
+    const sp1: WasiProcessSp1Build = {
+      format: 'chronolog-wasi-sp1-build/v1',
+      modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+      maxMemoryBytes: run.statement.maxMemoryBytes, compiler: PINNED_SP1_COMPILER, baseHost: PINNED_SP1_BASE_HOST, vkHash: fx.vkHex,
+    }
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c as Buffer))
+      req.on('end', () => {
+        res.setHeader('content-type', 'application/json')
+        if (req.method === 'GET' && req.url === '/health') {
+          res.end(JSON.stringify({ ok: true, baseHost: PINNED_SP1_BASE_HOST }))
+        } else if (req.method === 'POST' && req.url === '/vk') {
+          res.end(JSON.stringify({ vkHash: fx.vkHex, stampedElfSha256: '1'.repeat(64), baseHost: PINNED_SP1_BASE_HOST, modules: sp1.modules, compileMs: 1.1, setupMs: 120 }))
+        } else if (req.method === 'POST' && req.url === '/prove') {
+          res.end(JSON.stringify({
+            proof: { profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, compressed: true, sp1 },
+            vkHex: fx.vkHex, journal: fx.journalText, receiptHex: bytesToHex(fx.receipt),
+          }))
+        } else {
+          res.statusCode = 404
+          res.end(JSON.stringify({ error: 'not found' }))
+        }
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const addr = server.address() as { port: number }
+      const client = createSp1ProverClient(`http://127.0.0.1:${addr.port}`)
+      expect(await client.health()).toEqual({ ok: true, baseHost: PINNED_SP1_BASE_HOST })
+      expect((await client.vk(run.input)).vkHash).toBe(fx.vkHex)
+      const { certificate, sp1: provedSp1 } = await client.proveRun(st.cas, run)
+      const kp = await generateSigningKeyPair()
+      const attestation = await signWasiSp1VkAttestation(provedSp1, bytesToHex(kp.publicKey), kp.privateKey)
+      const adopted = await adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, certificate, {
+        vkAttestations: [attestation], trustedVkSigners: '*',
+      })
+      expect(adopted.output).toEqual(run.output)
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  }, 120_000)
+
+  it('adoptWasiProcessBatchProof verifies shared batch STARK once across all 3 runs', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const batchFx = readSp1Fixture('batch-3')
+    const items = await Promise.all((['notes', 'pipeline', 'call-fork'] as const).map(async name => {
+      const st = await scenarioStore(scenario(name), cas)
+      const run = await runWasiProcessForProof({ cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic })
+      const fx = readSp1Fixture(name)
+      const sp1: WasiProcessSp1Build = {
+        format: 'chronolog-wasi-sp1-build/v1',
+        modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.statement.maxMemoryBytes, compiler: PINNED_SP1_COMPILER, baseHost: PINNED_SP1_BASE_HOST, vkHash: fx.vkHex,
+      }
+      return { st, run, fx, sp1 }
+    }))
+    const batchCert = await putWasiProcessBatchProof(cas, {
+      receipt: batchFx.receipt, batchJournal: batchFx.journalText, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
+      entries: items.map(i => ({
+        engine: 'aot' as const, image: i.fx.vkHex, journal: i.fx.journalText,
+        executables: i.run.invocation.executables, output: i.run.output, reads: i.run.observed, sp1: i.sp1,
+      })),
+    })
+    const verifiedBatches = new Map()
+    const trustedJetImages = new Set(items.map(i => i.fx.vkHex))
+    const f1 = new FuelMeter(8_000_000)
+    const a1 = await adoptWasiProcessBatchProof(cas, 'public', items[0]!.st.descriptor, items[0]!.st.inputs, batchCert, { trustedJetImages, verifiedBatches, fuel: f1 })
+    expect(a1.output).toEqual(items[0]!.run.output)
+    expect(f1.used).toBeGreaterThan(200_000)
+    // Runs 2 and 3 reuse the verified batch STARK verdict: near-zero fuel (< 5k)!
+    const f2 = new FuelMeter(8_000_000)
+    const a2 = await adoptWasiProcessBatchProof(cas, 'public', items[1]!.st.descriptor, items[1]!.st.inputs, batchCert, { trustedJetImages, verifiedBatches, fuel: f2 })
+    expect(a2.output).toEqual(items[1]!.run.output)
+    expect(f2.used).toBeLessThan(10_000)
+    const f3 = new FuelMeter(8_000_000)
+    const a3 = await adoptWasiProcessBatchProof(cas, 'public', items[2]!.st.descriptor, items[2]!.st.inputs, batchCert, { trustedJetImages, verifiedBatches, fuel: f3 })
+    expect(a3.output).toEqual(items[2]!.run.output)
+    expect(f3.used).toBeLessThan(10_000)
   }, 120_000)
 })
