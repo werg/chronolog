@@ -284,19 +284,19 @@ for a module that imports it; the `posix/v1` host refuses the call, so a run tha
 Cycle counts are exact. Times are upper bounds, since the computers ran other jobs too; those that name
 no computer are from one with 16 threads and 30 GB.
 
-**posix/v1 runs** (statement v2), with the reference image `214f7d54…` and jets of the translator
-`5e5961b7…`. Proved on 2026-12-25 with `r0vm` 3.1.0 on 4 threads of an x86-64 computer, without a
+**posix/v1 runs** (statement v2), with the reference image `0714944f…` and jets of the translator
+`8516a383…`. Proved on 2026-12-25 with `r0vm` 3.1.0 on 4 threads of an x86-64 computer, without a
 graphics card and beside other work. Rows without a time were only executed.
 
 | Run | Fuel used | Engine | User / total cycles | Segments | In all |
 | --- | ---: | --- | ---: | --- | ---: |
 | `notes` (1.4 KB `no_std` module): drive read, drive write | 1,079 | reference | 1,179,255 / 2,097,152 | 4 (po2 19) | |
-| | | jet | 269,827 / 524,288 | 1 (po2 19) | 5 min 38 s |
+| | | jet | 270,576 / 524,288 | 1 (po2 19) | 3 min 21 s |
 | `drive-cat` (121 KB Rust `tool` module) | 14,032 | reference | 50,329,990 / 57,671,680 | 55 (po2 20) | |
 | | | jet | 869,177 / 1,572,864 | 2 (po2 20) | |
-| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,449 | reference | 2,753,011 / 4,325,376 | 9 (po2 19) | 49 min 48 s |
+| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,449 | reference | 2,753,925 / 4,325,376 | 9 (po2 19) | 26 min 17 s |
 | `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 16,744 | reference | 50,725,121 / 57,671,680 | 55 (po2 20) | |
-| | | jet | 839,043 / 1,572,864 | 3 (po2 19) | 12 min 05 s |
+| | | jet | 839,268 / 1,572,864 | 3 (po2 19) | 15 min 04 s |
 
 Nearly all of the time is the proof of the segments, and it grows with the total cycles. An ARM computer
 with 6 free cores took between a quarter and a sixth of these times for an earlier guest. Peak memory was 4.8 GB at
