@@ -1,15 +1,20 @@
 /**
- * Live TypeScript HTTP client for a warm `wasi-sp1-prover serve [--gpu]` worker.
+ * Live TypeScript HTTP client for a warm `wasi-sp1-prover serve [--gpu] [--aggregator <elf>]` worker.
  *
- * Connects `tools/wasi-process-proof.ts` and application provers directly to an SP1 Hypercube
- * v6.10.0 worker with automatic VK caching, canonical journal verification, and CAS certificate
- * assembly (`putWasiProcessProof`).
+ * Supports:
+ * - `GET /health`
+ * - `POST /vk` (stamp + cached SP1 VK derivation)
+ * - `POST /prove` (single or recursive `--deferred` `chronolog_proc.zk_verify` proving)
+ * - `POST /prove-batch` (recursive N-to-1 `wasi-sp1-aggregator` batch folding)
  */
-import { hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import type { ContentAddressedStore } from '@chronolog/records'
 import {
+  parseWasiProcessBatchJournal,
   parseWasiProcessJournal,
+  putWasiProcessBatchProof,
   putWasiProcessProof,
+  type WasiProcessBatchProof,
   type WasiProcessProof,
   type WasiProcessProofInput,
   type WasiProcessRun,
@@ -19,6 +24,7 @@ import {
 export interface Sp1ProverHealth {
   readonly ok: boolean
   readonly baseHost: string
+  readonly hasAggregator?: boolean
 }
 
 export interface Sp1ProverVkResponse {
@@ -30,6 +36,11 @@ export interface Sp1ProverVkResponse {
   readonly setupMs: number
 }
 
+export interface Sp1DeferredProofInput {
+  readonly receiptHex: string
+  readonly vkFullHex: string
+}
+
 export interface Sp1ProverProveResponse {
   readonly proof: {
     readonly profile: 'sp1-rv64-wasi/v1'
@@ -39,6 +50,19 @@ export interface Sp1ProverProveResponse {
     readonly sp1: WasiProcessSp1Build
   }
   readonly vkHex: string
+  readonly vkFullHex?: string
+  readonly journal: string
+  readonly receipt: Uint8Array
+}
+
+export interface Sp1BatchItemInput {
+  readonly receiptHex: string
+  readonly vkFullHex: string
+  readonly journal: string
+}
+
+export interface Sp1ProverBatchResponse {
+  readonly aggregatorVk: string
   readonly journal: string
   readonly receipt: Uint8Array
 }
@@ -54,16 +78,28 @@ export interface Sp1ProverClient {
   readonly baseUrl: string
   health(): Promise<Sp1ProverHealth>
   vk(input: WasiProcessProofInput): Promise<Sp1ProverVkResponse>
-  prove(input: WasiProcessProofInput): Promise<Sp1ProverProveResponse>
+  prove(input: WasiProcessProofInput, options?: { readonly deferred?: readonly Sp1DeferredProofInput[] }): Promise<Sp1ProverProveResponse>
+  proveBatch(items: readonly Sp1BatchItemInput[]): Promise<Sp1ProverBatchResponse>
   /**
    * Prove a `runWasiProcessForProof` run against the warm worker, check that the proved journal
    * matches `run.journal` byte-for-byte, and store a ready-to-adopt `WasiProcessProof` in `cas`.
    */
-  proveRun(cas: ContentAddressedStore, run: WasiProcessRun): Promise<{
+  proveRun(
+    cas: ContentAddressedStore,
+    run: WasiProcessRun,
+    options?: { readonly deferred?: readonly Sp1DeferredProofInput[] },
+  ): Promise<{
     readonly certificate: WasiProcessProof
     readonly vkHex: string
+    readonly vkFullHex?: string
+    readonly receiptHex: string
     readonly sp1: WasiProcessSp1Build
   }>
+  /**
+   * Prove `N` (`1..=64`) runs on the warm worker, fold them into ONE recursive `WasiProcessBatchProof`
+   * via `POST /prove-batch`, and store all blobs in `cas`.
+   */
+  proveRunsBatch(cas: ContentAddressedStore, runs: readonly WasiProcessRun[]): Promise<WasiProcessBatchProof>
 }
 
 async function requestJson<T>(
@@ -108,29 +144,61 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
       timeoutMs,
     )
 
-  const prove = async (input: WasiProcessProofInput): Promise<Sp1ProverProveResponse> => {
+  const prove = async (
+    input: WasiProcessProofInput,
+    proveOptions?: { readonly deferred?: readonly Sp1DeferredProofInput[] },
+  ): Promise<Sp1ProverProveResponse> => {
+    const body = proveOptions?.deferred !== undefined && proveOptions.deferred.length > 0
+      ? { input, deferred: proveOptions.deferred }
+      : input
     const raw = await requestJson<{
       readonly proof: Sp1ProverProveResponse['proof']
       readonly vkHex: string
+      readonly vkFullHex?: string
       readonly journal: string
       readonly receiptHex: string
     }>(
       fetchFn,
       `${cleanUrl}/prove`,
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) },
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
       timeoutMs,
     )
     parseWasiProcessJournal(raw.journal)
     return {
       proof: raw.proof,
       vkHex: raw.vkHex,
+      ...(raw.vkFullHex === undefined ? {} : { vkFullHex: raw.vkFullHex }),
       journal: raw.journal,
       receipt: hexToBytes(raw.receiptHex),
     }
   }
 
-  const proveRun = async (cas: ContentAddressedStore, run: WasiProcessRun) => {
-    const proved = await prove(run.input)
+  const proveBatch = async (items: readonly Sp1BatchItemInput[]): Promise<Sp1ProverBatchResponse> => {
+    if (items.length === 0 || items.length > 64) throw new Error('WASI_PROCESS_BATCH_MISMATCH')
+    const raw = await requestJson<{
+      readonly aggregatorVk: string
+      readonly journal: string
+      readonly receiptHex: string
+    }>(
+      fetchFn,
+      `${cleanUrl}/prove-batch`,
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ items }) },
+      timeoutMs,
+    )
+    parseWasiProcessBatchJournal(new TextEncoder().encode(raw.journal))
+    return {
+      aggregatorVk: raw.aggregatorVk,
+      journal: raw.journal,
+      receipt: hexToBytes(raw.receiptHex),
+    }
+  }
+
+  const proveRun = async (
+    cas: ContentAddressedStore,
+    run: WasiProcessRun,
+    proveOptions?: { readonly deferred?: readonly Sp1DeferredProofInput[] },
+  ) => {
+    const proved = await prove(run.input, proveOptions)
     if (proved.journal !== run.journal) throw new Error('SP1_PROVER_JOURNAL_MISMATCH')
     const certificate = await putWasiProcessProof(cas, {
       profile: 'sp1-rv64-wasi/v1',
@@ -143,8 +211,55 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
       output: run.output,
       reads: run.observed,
     })
-    return { certificate, vkHex: proved.vkHex, sp1: proved.proof.sp1 }
+    return {
+      certificate,
+      vkHex: proved.vkHex,
+      ...(proved.vkFullHex === undefined ? {} : { vkFullHex: proved.vkFullHex }),
+      receiptHex: bytesToHex(proved.receipt),
+      sp1: proved.proof.sp1,
+    }
   }
 
-  return { baseUrl: cleanUrl, health, vk, prove, proveRun }
+  const proveRunsBatch = async (cas: ContentAddressedStore, runs: readonly WasiProcessRun[]): Promise<WasiProcessBatchProof> => {
+    const provedItems: {
+      readonly run: WasiProcessRun
+      readonly vkHex: string
+      readonly vkFullHex: string
+      readonly receiptHex: string
+      readonly sp1: WasiProcessSp1Build
+    }[] = []
+    for (const run of runs) {
+      const p = await prove(run.input)
+      if (p.journal !== run.journal) throw new Error('SP1_PROVER_JOURNAL_MISMATCH')
+      if (p.vkFullHex === undefined) throw new Error('SP1_PROVER_MISSING_VK_FULL')
+      provedItems.push({
+        run,
+        vkHex: p.vkHex,
+        vkFullHex: p.vkFullHex,
+        receiptHex: bytesToHex(p.receipt),
+        sp1: p.proof.sp1,
+      })
+    }
+    const batch = await proveBatch(provedItems.map(p => ({
+      receiptHex: p.receiptHex,
+      vkFullHex: p.vkFullHex,
+      journal: p.run.journal,
+    })))
+    return putWasiProcessBatchProof(cas, {
+      receipt: batch.receipt,
+      batchJournal: batch.journal,
+      aggregatorVk: batch.aggregatorVk,
+      entries: provedItems.map(p => ({
+        engine: 'aot' as const,
+        image: p.vkHex,
+        journal: p.run.journal,
+        executables: p.run.invocation.executables,
+        output: p.run.output,
+        reads: p.run.observed,
+        sp1: p.sp1,
+      })),
+    })
+  }
+
+  return { baseUrl: cleanUrl, health, vk, prove, proveBatch, proveRun, proveRunsBatch }
 }

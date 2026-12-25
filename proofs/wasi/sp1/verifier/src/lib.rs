@@ -31,9 +31,20 @@ pub const MAX_JOURNAL_BYTES: usize = 32 * 1024;
 pub const COMPRESSED_RECEIPT_MAGIC: &[u8; 4] = b"CGZ1";
 const RUN_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-run/v3\",";
 const BATCH_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-batch/v1\",";
+const QUANTUM_STEP_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-quantum-step/v1\",";
+const COMPILE_FORMAT_MARKER: &[u8] = b",\"format\":\"chronolog-wasi-sp1-compile/v1\",";
+const CHAIN_FORMAT_MARKER: &[u8] = b",\"format\":\"chronolog-wasi-process-chain/v1\",";
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
 
 fn allowed_journal(journal: &[u8]) -> bool {
-    journal.starts_with(RUN_JOURNAL_PREFIX) || journal.starts_with(BATCH_JOURNAL_PREFIX)
+    journal.starts_with(RUN_JOURNAL_PREFIX)
+        || journal.starts_with(BATCH_JOURNAL_PREFIX)
+        || journal.starts_with(QUANTUM_STEP_PREFIX)
+        || (journal.starts_with(b"{\"baseHost\":\"sha256:") && contains_subslice(journal, COMPILE_FORMAT_MARKER))
+        || (journal.starts_with(b"{\"endCheckpointRoot\":\"") && contains_subslice(journal, CHAIN_FORMAT_MARKER))
 }
 
 fn adler32(bytes: &[u8]) -> u32 {

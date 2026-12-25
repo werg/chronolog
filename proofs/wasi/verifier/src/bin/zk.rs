@@ -19,8 +19,10 @@ use std::process::ExitCode;
 
 /// Pinned universal SP1 Hypercube v6.10.0 reference guest VK (`wasi-sp1-ref`).
 const SP1_REFERENCE_VK_HEX: &str = "8d7c527bcaa6f347ad743a3881f4b76ade44f87dbe0bbd4f890f8a6a0e65ce06";
-/// Pinned SP1 Hypercube v6.10.0 recursive batch proof aggregator VK (`wasi-sp1-aggregator`).
-const SP1_AGGREGATOR_VK_HEX: &str = "7fefae681ffa53037d6da85645c43d6359e5a719a4eaf6049543ad232a2a8409";
+/// Pinned SP1 Hypercube v6.10.0 recursive batch & multi-quantum chain aggregator VK (`wasi-sp1-aggregator`).
+const SP1_AGGREGATOR_VK_HEX: &str = "2f9d1d17072d8e168fcd3e5a21b14d363653af149beca74cf28c16063f570e0a";
+/// Pinned SP1 Hypercube v6.10.0 proof-carrying Mode B compiler VK (`wasi-sp1-compiler`).
+const SP1_COMPILER_VK_HEX: &str = "1a728a0c6cc58d1c10f1c8443571623f2cceb55a29dedc16d403ec553eef3f58";
 
 fn b64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
@@ -306,6 +308,7 @@ fn main() -> ExitCode {
         Some("sp1-image") => {
             println!("reference {SP1_REFERENCE_VK_HEX}");
             println!("aggregator {SP1_AGGREGATOR_VK_HEX}");
+            println!("compiler {SP1_COMPILER_VK_HEX}");
             ExitCode::SUCCESS
         }
         Some("prove") => {

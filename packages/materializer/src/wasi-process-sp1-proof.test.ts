@@ -9,15 +9,18 @@ import { DerivationTable } from './derivation-table.js'
 import { type Case, type Scenario, scenarioStore, type ScenarioStore } from './wasi-process-proof-fixture.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
-import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
+import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_COMPILER_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
 import { createSp1ProverClient } from './sp1-prover-client.js'
 import { installReceiptVerifierModule, wasiProcessReceiptVerifier, ZK_VERIFY_BUDGET } from './wasi-process-verifier.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import {
-  adoptWasiProcessBatchProof, adoptWasiProcessProof, compressSp1Receipt, parseWasiProcessBatchJournal, parseWasiProcessJournal,
-  putWasiProcessBatchProof, putWasiProcessProof, runWasiProcessForProof, signWasiSp1VkAttestation,
-  verifyWasiProcessBatchProof, verifyWasiProcessProof, verifyWasiProcessReceipt, wasiProcessBatchProofBundle,
+  adoptWasiProcessBatchProof, adoptWasiProcessProof, compressSp1Receipt, parseWasiProcessBatchJournal,
+  parseWasiProcessChainJournal, parseWasiProcessJournal, parseWasiSp1CompileJournal,
+  putWasiProcessBatchProof, putWasiProcessChainProof, putWasiProcessProof, putWasiSp1CompileProof,
+  runWasiProcessForProof, signWasiSp1VkAttestation,
+  verifyWasiProcessBatchProof, verifyWasiProcessChainProof, verifyWasiProcessProof,
+  verifyWasiProcessReceipt, verifyWasiSp1CompileProof, wasiProcessBatchProofBundle,
   wasiProcessProofBundle, WASI_SP1_BASE_HOST_REF,
   type WasiProcessProof, type WasiProcessSp1Build,
 } from './wasi-process-proof.js'
@@ -526,5 +529,63 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     const a3 = await adoptWasiProcessBatchProof(cas, 'public', items[2]!.st.descriptor, items[2]!.st.inputs, batchCert, { trustedJetImages, verifiedBatches, fuel: f3 })
     expect(a3.output).toEqual(items[2]!.run.output)
     expect(f3.used).toBeLessThan(10_000)
+  }, 120_000)
+
+  it('verifies proof-carrying Mode B compilation (wasi-sp1-compiler -> stampedElfSha256)', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const fx = readSp1Fixture('compile-notes')
+    expect(fx.vkHex).toBe(WASI_SP1_COMPILER_VK)
+    const cert = await putWasiSp1CompileProof(cas, {
+      receipt: fx.receipt, journal: fx.journalText, compilerVk: WASI_SP1_COMPILER_VK,
+    })
+    const fuel1 = new FuelMeter(8_000_000), fuel2 = new FuelMeter(8_000_000)
+    const stmt = await verifyWasiSp1CompileProof(cas, cert, { fuel: fuel1, expectedBaseHost: WASI_SP1_BASE_HOST_REF })
+    await verifyWasiSp1CompileProof(cas, cert, { fuel: fuel2, expectedBaseHost: WASI_SP1_BASE_HOST_REF })
+    expect(fuel1.used).toBe(fuel2.used)
+    expect(stmt).toEqual(parseWasiSp1CompileJournal(fx.journalText))
+    expect(stmt.baseHost).toBe(WASI_SP1_BASE_HOST_REF)
+    expect(stmt.maxMemoryBytes).toBe(1048576)
+    expect(stmt.stampedElfSha256).toMatch(/^[0-9a-f]{64}$/u)
+
+    // Refuses wrong baseHost, untrusted compilerVk, or tampered receipt
+    await expect(verifyWasiSp1CompileProof(cas, cert, { expectedBaseHost: `sha256:${'0'.repeat(64)}` }))
+      .rejects.toThrow('WASI_PROCESS_JET_MISMATCH')
+    await expect(verifyWasiSp1CompileProof(cas, { ...cert, compilerVk: '0'.repeat(64) }))
+      .rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+    const bad = fx.receipt.slice()
+    bad[bad.length - 1]! ^= 1
+    const badCert = await putWasiSp1CompileProof(cas, { receipt: bad, journal: fx.journalText })
+    await expect(verifyWasiSp1CompileProof(cas, badCert)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+  }, 120_000)
+
+  it('verifies a recursive 3-step multi-quantum resident process chain (ramRoot_0 -> ramRoot_3) in one receipt', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const fx = readSp1Fixture('chain-3')
+    expect(fx.vkHex).toBe(WASI_SP1_AGGREGATOR_VK)
+    const cert = await putWasiProcessChainProof(cas, {
+      receipt: fx.receipt, chainJournal: fx.journalText, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
+    })
+    const fuel1 = new FuelMeter(8_000_000), fuel2 = new FuelMeter(8_000_000)
+    const stmt = await verifyWasiProcessChainProof(cas, cert, {
+      fuel: fuel1,
+      trustedStepVks: new Set([WASI_SP1_AGGREGATOR_VK]),
+      expect: { fromStep: 0, toStep: 2, startRamRoot: '11'.repeat(32), startCheckpointRoot: '22'.repeat(32) },
+    })
+    await verifyWasiProcessChainProof(cas, cert, { fuel: fuel2, trustedStepVks: new Set([WASI_SP1_AGGREGATOR_VK]) })
+    expect(fuel1.used).toBe(fuel2.used)
+    expect(stmt).toEqual(parseWasiProcessChainJournal(fx.journalText))
+    expect(stmt.stepsCount).toBe(3)
+    expect(stmt.totalFuelUsed).toBe(7500)
+    expect(stmt.endRamRoot).toMatch(/^3478df98f5853f20/u)
+
+    // Refuses wrong endRamRoot, untrusted step VK, or tampered chain receipt
+    await expect(verifyWasiProcessChainProof(cas, cert, { expect: { endRamRoot: '00'.repeat(32) } }))
+      .rejects.toThrow('WASI_PROCESS_CHAIN_MISMATCH')
+    await expect(verifyWasiProcessChainProof(cas, cert, { trustedStepVks: new Set(['00'.repeat(32)]) }))
+      .rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+    const bad = fx.receipt.slice()
+    bad[bad.length - 1]! ^= 1
+    const badCert = await putWasiProcessChainProof(cas, { receipt: bad, chainJournal: fx.journalText })
+    await expect(verifyWasiProcessChainProof(cas, badCert)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
   }, 120_000)
 })

@@ -13,7 +13,7 @@ import { wasiProcessReceiptVerifier, WASI_PROCESS_MAX_RECEIPT_BYTES, WASI_PROCES
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
-import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
+import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_COMPILER_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
   executeWasiProcV3,
@@ -1343,6 +1343,324 @@ export async function adoptWasiProcessBatchProof(
 
 /** Reference helper for the pinned `wasi-sp1-base` host digest string (`sha256:...`). */
 export const WASI_SP1_BASE_HOST_REF = `sha256:${WASI_SP1_BASE_ELF_SHA256}` as const
+
+// --- On-log claim notes for automatic LogSession / DerivationClaimIndex ingestion ---------
+
+/** Build a log entry `claim` note carrying a signed `chronolog-wasi-sp1-vk/v1` VK attestation. */
+export function wasiSp1VkClaimNote(claim: SignedClaim<'build'>): { readonly relation: 'claim'; readonly value: Record<string, unknown> } {
+  if (claim.payload.runtime !== WASI_SP1_VK_ATTESTATION_FORMAT || claim.payload.drvRef === undefined) {
+    throw new Error('WASI_SP1_VK_CLAIM_INVALID')
+  }
+  return {
+    relation: 'claim',
+    value: {
+      kind: 'build',
+      derivationHash: claim.payload.drvRef,
+      outputRoot: claim.payload.outputRef,
+      runtime: WASI_SP1_VK_ATTESTATION_FORMAT,
+      context: { signedClaim: claim },
+    },
+  }
+}
+
+/** Build a log entry `claim` note carrying a single `WasiProcessProof` for `drvHash`. */
+export function wasiProcessProofClaimNote(
+  drvHash: string,
+  proof: WasiProcessProof,
+): { readonly relation: 'claim'; readonly value: Record<string, unknown> } {
+  return {
+    relation: 'claim',
+    value: {
+      kind: 'execution',
+      derivationHash: drvHash,
+      outputRoot: proof.proof.receiptRef,
+      runtime: WASI_PROCESS_PROOF_FORMAT,
+      context: { proof },
+    },
+  }
+}
+
+/** Build a log entry `claim` note carrying a recursive N-to-1 `WasiProcessBatchProof` for `drvHashes`. */
+export function wasiProcessBatchProofClaimNote(
+  drvHashes: readonly string[],
+  batchProof: WasiProcessBatchProof,
+): { readonly relation: 'claim'; readonly value: Record<string, unknown> } {
+  if (drvHashes.length === 0) throw new Error('WASI_PROCESS_BATCH_MISMATCH')
+  return {
+    relation: 'claim',
+    value: {
+      kind: 'execution',
+      derivationHash: drvHashes[0]!,
+      outputRoot: batchProof.receiptRef,
+      runtime: WASI_PROCESS_BATCH_PROOF_FORMAT,
+      context: { drvHashes: [...drvHashes], batchProof },
+    },
+  }
+}
+
+// --- Proof-carrying Mode B compilation (`chronolog-wasi-sp1-compile/v1`) ------------------
+
+export const WASI_SP1_COMPILE_JOURNAL_FORMAT = 'chronolog-wasi-sp1-compile/v1' as const
+export const WASI_SP1_COMPILE_PROOF_FORMAT = 'chronolog-wasi-sp1-compile-proof/v1' as const
+
+export interface WasiSp1CompileStatement {
+  readonly format: typeof WASI_SP1_COMPILE_JOURNAL_FORMAT
+  readonly baseHost: string
+  readonly compiler: string
+  readonly maxMemoryBytes: number
+  readonly modules: readonly string[]
+  readonly stampedElfSha256: string
+}
+
+export interface WasiSp1CompileProof {
+  readonly format: typeof WASI_SP1_COMPILE_PROOF_FORMAT
+  readonly profile: 'sp1-rv64-wasi/v1'
+  readonly verifierRef: string
+  readonly compilerVk: string
+  readonly receiptRef: string
+  readonly journalRef: string
+}
+
+/** Parse and canonically validate a `wasi-sp1-compiler` compilation proof journal. */
+export function parseWasiSp1CompileJournal(bytes: Uint8Array | string): WasiSp1CompileStatement {
+  const text = typeof bytes === 'string' ? bytes : decodeUtf8(bytes)
+  if (text.length === 0 || text.length > 32768) throw new Error('WASI_PROCESS_JOURNAL_INVALID')
+  let parsed: unknown
+  try { parsed = JSON.parse(text) } catch { throw new Error('WASI_PROCESS_JOURNAL_INVALID') }
+  if (!isRecord(parsed) || parsed.format !== WASI_SP1_COMPILE_JOURNAL_FORMAT ||
+    typeof parsed.baseHost !== 'string' || !parsed.baseHost.startsWith('sha256:') ||
+    typeof parsed.compiler !== 'string' || parsed.compiler.length === 0 ||
+    !Number.isSafeInteger(parsed.maxMemoryBytes) || (parsed.maxMemoryBytes as number) <= 0 ||
+    !Array.isArray(parsed.modules) || parsed.modules.length === 0 ||
+    !parsed.modules.every(m => typeof m === 'string' && CAS_REF_RE.test(m)) ||
+    typeof parsed.stampedElfSha256 !== 'string' || !HEX64.test(parsed.stampedElfSha256)) {
+    throw new Error('WASI_PROCESS_JOURNAL_INVALID')
+  }
+  const stmt: WasiSp1CompileStatement = {
+    format: WASI_SP1_COMPILE_JOURNAL_FORMAT,
+    baseHost: parsed.baseHost,
+    compiler: parsed.compiler,
+    maxMemoryBytes: parsed.maxMemoryBytes as number,
+    modules: parsed.modules as string[],
+    stampedElfSha256: parsed.stampedElfSha256,
+  }
+  const canonical = stableJson(stmt as unknown as JsonValue)
+  if (text !== canonical) throw new Error('WASI_PROCESS_JOURNAL_NON_CANONICAL')
+  return stmt
+}
+
+/** Put a proof-carrying compilation receipt + journal into CAS. */
+export async function putWasiSp1CompileProof(
+  cas: ContentAddressedStore,
+  input: { readonly receipt: Uint8Array; readonly journal: string; readonly compilerVk?: string },
+): Promise<WasiSp1CompileProof> {
+  const blob = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
+  parseWasiSp1CompileJournal(input.journal)
+  return {
+    format: WASI_SP1_COMPILE_PROOF_FORMAT,
+    profile: 'sp1-rv64-wasi/v1',
+    verifierRef: SP1_RECEIPT_VERIFIER_CAS_REF,
+    compilerVk: input.compilerVk ?? WASI_SP1_COMPILER_VK,
+    receiptRef: await blob(input.receipt),
+    journalRef: await blob(utf8(input.journal)),
+  }
+}
+
+/**
+ * Verify a proof-carrying Mode B compilation certificate (`wasi-sp1-compiler`), proving without
+ * trusting any external compiler that compiling `(modules, maxMemoryBytes)` onto `baseHost` yields
+ * the exact Mode B ELF whose digest is `stampedElfSha256`.
+ */
+export async function verifyWasiSp1CompileProof(
+  cas: ContentAddressedStore,
+  proof: WasiSp1CompileProof,
+  options: { readonly fuel?: FuelMeter; readonly expectedBaseHost?: string; readonly trustedCompilerVks?: ReadonlySet<string> } = {},
+): Promise<WasiSp1CompileStatement> {
+  if (proof.format !== WASI_SP1_COMPILE_PROOF_FORMAT || proof.profile !== 'sp1-rv64-wasi/v1' ||
+    proof.verifierRef !== SP1_RECEIPT_VERIFIER_CAS_REF || !HEX64.test(proof.compilerVk)) {
+    throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  }
+  if (proof.compilerVk !== WASI_SP1_COMPILER_VK && options.trustedCompilerVks?.has(proof.compilerVk) !== true) {
+    throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+  }
+  const fuel = options.fuel ?? new FuelMeter(8_000_000)
+  const journalBytes = await readProofBlob(cas, proof.journalRef, 32768, fuel)
+  const receipt = await readProofBlob(cas, proof.receiptRef, WASI_PROCESS_MAX_RECEIPT_BYTES['sp1-rv64-wasi/v1'], fuel)
+  const stmt = parseWasiSp1CompileJournal(journalBytes)
+  if (options.expectedBaseHost !== undefined && stmt.baseHost !== options.expectedBaseHost) {
+    throw new Error('WASI_PROCESS_JET_MISMATCH')
+  }
+  await verifyWasiProcessReceipt(
+    { receipt, journal: journalBytes, image: hexToBytes(proof.compilerVk) },
+    { profile: 'sp1-rv64-wasi/v1', fuel },
+  )
+  return stmt
+}
+
+// --- Recursive multi-quantum / resident process chain proofs (`ramRoot_0 -> ... -> ramRoot_k`) ---
+
+export const WASI_QUANTUM_STEP_JOURNAL_FORMAT = 'chronolog-wasi-quantum-step/v1' as const
+export const WASI_PROCESS_CHAIN_JOURNAL_FORMAT = 'chronolog-wasi-process-chain/v1' as const
+export const WASI_PROCESS_CHAIN_PROOF_FORMAT = 'chronolog-wasi-process-chain-proof/v1' as const
+
+export interface WasiQuantumStepStatement {
+  readonly format: typeof WASI_QUANTUM_STEP_JOURNAL_FORMAT
+  readonly module: string
+  readonly maxMemoryBytes: number
+  readonly stepIndex: number
+  readonly prevRamRoot: string
+  readonly nextRamRoot: string
+  readonly prevCheckpointRoot: string
+  readonly nextCheckpointRoot: string
+  readonly inputDigest: string
+  readonly outputsDigest: string
+  readonly fuelUsed: number
+}
+
+export interface WasiProcessChainStatement {
+  readonly format: typeof WASI_PROCESS_CHAIN_JOURNAL_FORMAT
+  readonly module: string
+  readonly maxMemoryBytes: number
+  readonly fromStep: number
+  readonly toStep: number
+  readonly startRamRoot: string
+  readonly endRamRoot: string
+  readonly startCheckpointRoot: string
+  readonly endCheckpointRoot: string
+  readonly stepsCount: number
+  readonly totalFuelUsed: number
+  readonly stepVks: readonly string[]
+  readonly stepJournalSha256s: readonly string[]
+}
+
+export interface WasiProcessChainProof {
+  readonly format: typeof WASI_PROCESS_CHAIN_PROOF_FORMAT
+  readonly profile: 'sp1-rv64-wasi/v1'
+  readonly verifierRef: string
+  readonly aggregatorVk: string
+  readonly receiptRef: string
+  readonly chainJournalRef: string
+}
+
+/** Parse and canonically validate a recursive multi-quantum chain journal (`chronolog-wasi-process-chain/v1`). */
+export function parseWasiProcessChainJournal(bytes: Uint8Array | string): WasiProcessChainStatement {
+  const text = typeof bytes === 'string' ? bytes : decodeUtf8(bytes)
+  if (text.length === 0 || text.length > 32768) throw new Error('WASI_PROCESS_JOURNAL_INVALID')
+  let parsed: unknown
+  try { parsed = JSON.parse(text) } catch { throw new Error('WASI_PROCESS_JOURNAL_INVALID') }
+  if (!isRecord(parsed) || parsed.format !== WASI_PROCESS_CHAIN_JOURNAL_FORMAT ||
+    typeof parsed.module !== 'string' || !CAS_REF_RE.test(parsed.module) ||
+    !Number.isSafeInteger(parsed.maxMemoryBytes) || (parsed.maxMemoryBytes as number) <= 0 ||
+    !Number.isSafeInteger(parsed.fromStep) || (parsed.fromStep as number) < 0 ||
+    !Number.isSafeInteger(parsed.toStep) || (parsed.toStep as number) < (parsed.fromStep as number) ||
+    typeof parsed.startRamRoot !== 'string' || !HEX64.test(parsed.startRamRoot) ||
+    typeof parsed.endRamRoot !== 'string' || !HEX64.test(parsed.endRamRoot) ||
+    typeof parsed.startCheckpointRoot !== 'string' || !HEX64.test(parsed.startCheckpointRoot) ||
+    typeof parsed.endCheckpointRoot !== 'string' || !HEX64.test(parsed.endCheckpointRoot) ||
+    !Number.isSafeInteger(parsed.stepsCount) || (parsed.stepsCount as number) < 1 || (parsed.stepsCount as number) > 64 ||
+    (parsed.toStep as number) !== (parsed.fromStep as number) + (parsed.stepsCount as number) - 1 ||
+    !Number.isSafeInteger(parsed.totalFuelUsed) || (parsed.totalFuelUsed as number) < 0 ||
+    !Array.isArray(parsed.stepVks) || parsed.stepVks.length !== parsed.stepsCount ||
+    !parsed.stepVks.every(v => typeof v === 'string' && HEX64.test(v)) ||
+    !Array.isArray(parsed.stepJournalSha256s) || parsed.stepJournalSha256s.length !== parsed.stepsCount ||
+    !parsed.stepJournalSha256s.every(h => typeof h === 'string' && HEX64.test(h))) {
+    throw new Error('WASI_PROCESS_JOURNAL_INVALID')
+  }
+  const stmt: WasiProcessChainStatement = {
+    format: WASI_PROCESS_CHAIN_JOURNAL_FORMAT,
+    module: parsed.module,
+    maxMemoryBytes: parsed.maxMemoryBytes as number,
+    fromStep: parsed.fromStep as number,
+    toStep: parsed.toStep as number,
+    startRamRoot: parsed.startRamRoot,
+    endRamRoot: parsed.endRamRoot,
+    startCheckpointRoot: parsed.startCheckpointRoot,
+    endCheckpointRoot: parsed.endCheckpointRoot,
+    stepsCount: parsed.stepsCount,
+    totalFuelUsed: parsed.totalFuelUsed as number,
+    stepVks: parsed.stepVks as string[],
+    stepJournalSha256s: parsed.stepJournalSha256s as string[],
+  }
+  const canonical = stableJson(stmt as unknown as JsonValue)
+  if (text !== canonical) throw new Error('WASI_PROCESS_JOURNAL_NON_CANONICAL')
+  return stmt
+}
+
+/** Put a recursive multi-quantum chain proof into CAS. */
+export async function putWasiProcessChainProof(
+  cas: ContentAddressedStore,
+  input: { readonly receipt: Uint8Array; readonly chainJournal: string; readonly aggregatorVk?: string },
+): Promise<WasiProcessChainProof> {
+  const blob = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
+  parseWasiProcessChainJournal(input.chainJournal)
+  return {
+    format: WASI_PROCESS_CHAIN_PROOF_FORMAT,
+    profile: 'sp1-rv64-wasi/v1',
+    verifierRef: SP1_RECEIPT_VERIFIER_CAS_REF,
+    aggregatorVk: input.aggregatorVk ?? WASI_SP1_AGGREGATOR_VK,
+    receiptRef: await blob(input.receipt),
+    chainJournalRef: await blob(utf8(input.chainJournal)),
+  }
+}
+
+/**
+ * Verify ONE constant-size recursive chain proof (`~806 KiB`) attesting a contiguous sequence of
+ * `stepsCount` resident/quantum transitions (`startRamRoot -> endRamRoot`, `startCheckpointRoot -> endCheckpointRoot`).
+ */
+export async function verifyWasiProcessChainProof(
+  cas: ContentAddressedStore,
+  proof: WasiProcessChainProof,
+  options: {
+    readonly fuel?: FuelMeter
+    readonly trustedStepVks?: ReadonlySet<string>
+    readonly trustedAggregatorVks?: ReadonlySet<string>
+    readonly expect?: {
+      readonly module?: string
+      readonly startRamRoot?: string
+      readonly endRamRoot?: string
+      readonly startCheckpointRoot?: string
+      readonly endCheckpointRoot?: string
+      readonly fromStep?: number
+      readonly toStep?: number
+    }
+  } = {},
+): Promise<WasiProcessChainStatement> {
+  if (proof.format !== WASI_PROCESS_CHAIN_PROOF_FORMAT || proof.profile !== 'sp1-rv64-wasi/v1' ||
+    proof.verifierRef !== SP1_RECEIPT_VERIFIER_CAS_REF || !HEX64.test(proof.aggregatorVk)) {
+    throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  }
+  if (proof.aggregatorVk !== WASI_SP1_AGGREGATOR_VK && options.trustedAggregatorVks?.has(proof.aggregatorVk) !== true) {
+    throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+  }
+  const fuel = options.fuel ?? new FuelMeter(8_000_000)
+  const journalBytes = await readProofBlob(cas, proof.chainJournalRef, 32768, fuel)
+  const receipt = await readProofBlob(cas, proof.receiptRef, WASI_PROCESS_MAX_RECEIPT_BYTES['sp1-rv64-wasi/v1'], fuel)
+  const stmt = parseWasiProcessChainJournal(journalBytes)
+  if (options.trustedStepVks !== undefined) {
+    for (const vk of stmt.stepVks) {
+      if (vk !== WASI_SP1_REFERENCE_VK && !options.trustedStepVks.has(vk)) {
+        throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+      }
+    }
+  }
+  const exp = options.expect
+  if (exp !== undefined) {
+    if ((exp.module !== undefined && stmt.module !== exp.module) ||
+      (exp.startRamRoot !== undefined && stmt.startRamRoot !== exp.startRamRoot) ||
+      (exp.endRamRoot !== undefined && stmt.endRamRoot !== exp.endRamRoot) ||
+      (exp.startCheckpointRoot !== undefined && stmt.startCheckpointRoot !== exp.startCheckpointRoot) ||
+      (exp.endCheckpointRoot !== undefined && stmt.endCheckpointRoot !== exp.endCheckpointRoot) ||
+      (exp.fromStep !== undefined && stmt.fromStep !== exp.fromStep) ||
+      (exp.toStep !== undefined && stmt.toStep !== exp.toStep)) {
+      throw new Error('WASI_PROCESS_CHAIN_MISMATCH')
+    }
+  }
+  await verifyWasiProcessReceipt(
+    { receipt, journal: journalBytes, image: hexToBytes(proof.aggregatorVk) },
+    { profile: 'sp1-rv64-wasi/v1', fuel },
+  )
+  return stmt
+}
 
 function parseExecutables(raw: unknown): WasiProcessExecutable[] {
   if (!Array.isArray(raw) || raw.length > 256) throw new Error('WASI_PROCESS_PROOF_INCOMPLETE')

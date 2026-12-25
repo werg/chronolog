@@ -1,7 +1,7 @@
 import { bytesToBase64, getOwn, utf8, perfCount } from '@chronolog/canonical'
 import { claimsIn, sealedClaim, type SealedClaim } from '@chronolog/derivations'
 import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type LogEntry, type PendingStep, type UsageVector } from '@chronolog/kernel'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, type JsonValue, type SignedClaim } from '@chronolog/protocol'
 import { casRef, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { DeriveKeyMemo, deriveInputsRef, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
@@ -32,7 +32,9 @@ export { wasmCheckpointParts }
 import { continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import {
   adoptWasiProcessBatchProof, adoptWasiProcessProof, isWasiProcessBatchProof,
-  type WasiProcessBatchStatement, type WasiProcessProofOptions, type WasiProcessProofOrBatch,
+  WASI_PROCESS_BATCH_PROOF_FORMAT, WASI_PROCESS_PROOF_FORMAT, WASI_SP1_VK_ATTESTATION_FORMAT,
+  type WasiProcessBatchProof, type WasiProcessBatchStatement, type WasiProcessProof,
+  type WasiProcessProofOptions, type WasiProcessProofOrBatch,
 } from './wasi-process-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
@@ -235,6 +237,8 @@ export interface DerivationTableOptions {
    * context is taken instead of running it, under every policy: no signer is trusted.
    */
   readonly proofs?: (drvHash: string) => readonly WasiProcessProofOrBatch[]
+  /** Live on-log `chronolog-wasi-sp1-vk/v1` claims indexed by `DerivationClaimIndex` (merged with `processProofs.vkAttestations`). */
+  readonly vkAttestations?: () => readonly SignedClaim[]
   /** Which jet images / SP1 VK attestations this replica trusts when it adopts `proofs`. */
   readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkAttestations' | 'trustedVkSigners' | 'vkThreshold'>
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
@@ -881,10 +885,15 @@ export class DerivationTable implements DeriveHost {
     if (proofs.length > 0) await this.#fetchImage(d)
     const policy = this.#options.policy
     const pp = this.#options.processProofs
+    const dynamicVks = this.#options.vkAttestations?.() ?? []
+    const mergedVks = pp?.vkAttestations !== undefined
+      ? (dynamicVks.length > 0 ? [...pp.vkAttestations, ...dynamicVks] : pp.vkAttestations)
+      : (dynamicVks.length > 0 ? dynamicVks : undefined)
     const adoptOptions: WasiProcessProofOptions = {
       ...pp,
-      ...(pp?.vkAttestations !== undefined && pp.trustedVkSigners === undefined && policy.mode !== 'execute'
-        ? { trustedVkSigners: policy.trustedSigners, vkThreshold: pp.vkThreshold ?? policy.threshold }
+      ...(mergedVks !== undefined ? { vkAttestations: mergedVks } : {}),
+      ...(mergedVks !== undefined && pp?.trustedVkSigners === undefined && policy.mode !== 'execute'
+        ? { trustedVkSigners: policy.trustedSigners, vkThreshold: pp?.vkThreshold ?? policy.threshold }
         : {}),
     }
     for (const proof of proofs) {
@@ -1779,14 +1788,73 @@ function scheduled(run: DeriveScheduling | undefined, fallback?: ComputePriority
 /** The execution claims seen in a log, by derivation: feed it every fact before the fold reaches it. */
 export class DerivationClaimIndex {
   readonly #byDrv = new Map<string, DerivationClaim[]>()
+  readonly #proofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessProofOrBatch }[]>()
+  readonly #vkAttestations: { readonly label: string; readonly claim: SignedClaim }[] = []
   readonly #seen = new Set<string>()
 
   /** `label`: who may read the entry's domain. */
   ingest(entry: LogEntry, label: string): void {
     for (const c of claimsIn(entry)) {
-      if (c.kind !== 'execution' || c.runtime === null) continue
+      if (c.runtime === null) continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
-      const ctx = c.context as { readonly reads?: unknown; readonly hotPages?: unknown; readonly sealed?: unknown } | null
+      const ctx = c.context as {
+        readonly reads?: unknown
+        readonly hotPages?: unknown
+        readonly sealed?: unknown
+        readonly signedClaim?: unknown
+        readonly proof?: unknown
+        readonly batchProof?: unknown
+        readonly drvHashes?: unknown
+        readonly processProof?: unknown
+      } | null
+
+      // On-log SP1 VK attestation (`chronolog-wasi-sp1-vk/v1`) carried in a `build` claim note.
+      if (c.kind === 'build' && c.runtime === WASI_SP1_VK_ATTESTATION_FORMAT && ctx !== null && typeof ctx === 'object' &&
+        ctx.signedClaim !== null && typeof ctx.signedClaim === 'object') {
+        const key = `vk:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
+        if (!this.#seen.has(key)) {
+          this.#seen.add(key)
+          this.#vkAttestations.push({ label, claim: ctx.signedClaim as SignedClaim })
+        }
+        continue
+      }
+
+      // On-log single process proof (`chronolog-wasi-process-proof/v2`) note.
+      if (c.kind === 'execution' && c.runtime === WASI_PROCESS_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
+        ctx.proof !== null && typeof ctx.proof === 'object') {
+        const key = `proof:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
+        if (!this.#seen.has(key)) {
+          this.#seen.add(key)
+          this.#pushProof(drvHash, label, ctx.proof as WasiProcessProof)
+        }
+        continue
+      }
+
+      // On-log recursive N-to-1 batch process proof (`chronolog-wasi-process-batch-proof/v1`) note.
+      if (c.kind === 'execution' && c.runtime === WASI_PROCESS_BATCH_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
+        ctx.batchProof !== null && typeof ctx.batchProof === 'object') {
+        const hashes = Array.isArray(ctx.drvHashes)
+          ? ctx.drvHashes.filter((h): h is string => typeof h === 'string').map(h => CAS_REF.exec(h)?.[1] ?? h)
+          : [drvHash]
+        const targets = hashes.length > 0 ? hashes : [drvHash]
+        for (const target of targets) {
+          const key = `batch:${label}:${c.entryId}:${target}:${c.outputRoot}`
+          if (!this.#seen.has(key)) {
+            this.#seen.add(key)
+            this.#pushProof(target, label, ctx.batchProof as WasiProcessBatchProof)
+          }
+        }
+        continue
+      }
+
+      if (c.kind !== 'execution') continue
+      if (ctx !== null && typeof ctx === 'object' && ctx.processProof !== null && typeof ctx.processProof === 'object') {
+        const pKey = `inline-proof:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
+        if (!this.#seen.has(pKey)) {
+          this.#seen.add(pKey)
+          this.#pushProof(drvHash, label, ctx.processProof as WasiProcessProofOrBatch)
+        }
+      }
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
       const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
       const sealed = label !== 'public' && ctx !== null && typeof ctx === 'object' ? sealedClaim(ctx.sealed) : undefined
@@ -1801,9 +1869,27 @@ export class DerivationClaimIndex {
     }
   }
 
+  #pushProof(drvHash: string, label: string, proof: WasiProcessProofOrBatch): void {
+    let list = this.#proofsByDrv.get(drvHash)
+    if (list === undefined) this.#proofsByDrv.set(drvHash, list = [])
+    list.push({ label, proof })
+  }
+
   claims(drvHash: string, label?: string): readonly DerivationClaim[] {
     const list = this.#byDrv.get(drvHash)
     if (list === undefined) return []
     return label === undefined ? list : list.filter(c => c.label === label)
+  }
+
+  /** Process proofs (single or recursive batch) indexed for `drvHash` within `label` (or public). */
+  proofs(drvHash: string, label?: string): readonly WasiProcessProofOrBatch[] {
+    const list = this.#proofsByDrv.get(drvHash)
+    if (list === undefined) return []
+    return (label === undefined ? list : list.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
+  }
+
+  /** Signed `chronolog-wasi-sp1-vk/v1` attestations indexed within `label` (or public). */
+  vkAttestations(label?: string): readonly SignedClaim[] {
+    return (label === undefined ? this.#vkAttestations : this.#vkAttestations.filter(v => v.label === label || v.label === 'public')).map(v => v.claim)
   }
 }

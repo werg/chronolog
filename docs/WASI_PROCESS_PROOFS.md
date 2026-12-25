@@ -320,14 +320,21 @@ gated by `packages/verify/src/receipt-verifier-pins.test.ts`):
 - **`wasi-sp1-ref`** (`proofs/wasi/sp1/guest-ref`, pinned `WASI_SP1_REFERENCE_VK`): universal SP1
   reference guest running any arbitrary Wasm module under one pinned VK with zero `trustedJetImages`
   allowlist (`engine: 'reference'`).
-- **`wasi-sp1-aggregator`** (`proofs/wasi/sp1/aggregator`, pinned `WASI_SP1_AGGREGATOR_VK`): 32 KiB
-  recursive N-to-1 batch proof aggregator folding up to 64 proofs into one `~806 KiB` `CGZ1` receipt
-  (`WasiProcessBatchProof`, adopted natively by `DerivationTable` with 1 STARK check per batch).
+- **`wasi-sp1-aggregator`** (`proofs/wasi/sp1/aggregator`, pinned `WASI_SP1_AGGREGATOR_VK`): 52 KiB
+  recursive guest supporting both N-to-1 batch aggregation (`CHBA` -> `chronolog-wasi-process-batch/v1`,
+  adopted natively by `DerivationTable` with 1 STARK check per batch) and recursive multi-quantum
+  resident process chains (`CHCH` -> `chronolog-wasi-process-chain/v1`, enforcing contiguous
+  `ramRoot_0 -> … -> ramRoot_k` and `checkpointRoot_0 -> … -> checkpointRoot_k` continuity).
+- **`wasi-sp1-compiler`** (`proofs/wasi/sp1/guest-compiler`, pinned `WASI_SP1_COMPILER_VK`):
+  proof-carrying Mode B compiler guest (`CHCO` -> `chronolog-wasi-sp1-compile/v1`) running the
+  `#![no_std]` Wasm → RV64IM compiler and ELF stamper inside SP1 to cryptographically attest
+  `(baseHost, compiler, modules, maxMemoryBytes) -> stampedElfSha256` with zero compiler trust.
 
 Mode B builds eliminate manual `trustedJetImages` via on-log ML-DSA-65 `chronolog-attestation/v1`
-(`chronolog-wasi-sp1-vk/v1`) claims (`signWasiSp1VkAttestation` / `verifyWasiSp1VkAttestation`)
-binding `(baseHost, compiler, modules, maxMemoryBytes) -> vkHash`, resolved automatically by
-`DerivationTable` under the session's authority policy. Proved on `dgx` NVIDIA GB10 (`sm_121`, CUDA 13):
+(`chronolog-wasi-sp1-vk/v1`) claims (`signWasiSp1VkAttestation` / `wasiSp1VkClaimNote`),
+automatically indexed from log entries by `DerivationClaimIndex` and wired directly into `LogSession`
+alongside single and recursive batch proof notes (`wasiProcessProofClaimNote`,
+`wasiProcessBatchProofClaimNote`). Proved on `dgx` NVIDIA GB10 (`sm_121`, CUDA 13):
 
 | Run | Fuel used | Compile + stamp | RV64IM insns (SHA syscalls) | SP1 gas | Setup (warm) | Compressed GPU prove | Receipt size (`CGZ1`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -343,21 +350,21 @@ binding `(baseHost, compiler, modules, maxMemoryBytes) -> vkHash`, resolved auto
 | `cxx-exceptions` (42 KB lowered C++ EH; 176.2 s on RISC Zero GPU) | 7,599 | 4.26 ms | 148,202 (62) | 184,156 | 253 ms | 6.90 s | 813,642 B |
 | `inflate-smoke` (provable `chronolog_proc.inflate_raw`) | 1,795 | 0.64 ms | 299,474 (160) | 376,734 | 88 ms | 6.01 s | 805,460 B |
 | `zk-verify-smoke` (provable recursive `chronolog_proc.zk_verify` of `notes`) | 20,000,201 | 1.27 ms | 8,448,129 (25,602) | 17,371,815 | 170 ms | 8.73 s | 804,749 B |
-| `batch-3` (recursive `wasi-sp1-aggregator` folding `notes` + `pipeline` + `call-fork`) | — | — | 285,298 (18) | 280,220 | 170 ms | 18.56 s | 806,630 B |
+| `compile-notes` (proof-carrying Mode B compilation of `notes.wasm`) | — | — | 29,581,083 (48,912) | 44,201,130 | 1.52 s | 259.76 s | 801,146 B |
+| `chain-3` (recursive 3-step quantum chain `ramRoot_0 -> ramRoot_3`) | 7,500 | — | 499,524 (98) | 468,183 | 132 ms | 3.51 s | 784,641 B |
+| `batch-3` (recursive `wasi-sp1-aggregator` folding `notes` + `pipeline` + `call-fork`) | — | — | 285,841 (18) | 280,515 | 132 ms | 3.63 s | 800,776 B |
 
-All 13 committed SP1 receipts live in `proofs/wasi/fixtures/proofs-sp1/` in deterministic `CGZ1`
-framing (`CGZ1 || u32_le(rawLen) || raw_deflate || u32_le(adler32)`, ~796–826 KiB vs 1,272,546 B
+All 15 committed SP1 receipts live in `proofs/wasi/fixtures/proofs-sp1/` in deterministic `CGZ1`
+framing (`CGZ1 || u32_le(rawLen) || raw_deflate || u32_le(adler32)`, ~784–826 KiB vs 1,272,546 B
 raw, fitting within a single 1 MiB CAS leaf and the 1 MiB in-OS `chronolog_proc.zk_verify` buffer).
 They are verified by the pinned import-free `wasm32` checker `sp1-receipt-verifier-metered.wasm`
-(`591 KB` raw, `848 KB` metered, built by `tools/build-sp1-receipt-verifier.mjs`) in
-`wasi-process-sp1-proof.test.ts` (including in-OS `wasi-process-zk.wasm` for SP1 reference, Mode B
-`--vk`, and batch bundles, `createSp1ProverClient`, and `adoptWasiProcessBatchProof`), in
-`packages/verify/src/wasi-process-sp1-replication.test.ts` (`DstCluster` Byzantine & blind-host
-replication), and across Node, Chromium, and Cloudflare `workerd` in
-`tools/test-receipt-verifier.mjs` (all 16 receipts — 3 RISC Zero + 13 SP1 — verify with bit-exact
-identical fuel and 127/127 tamper/refusal checks). `proofs/wasi/sp1/prover` provides the standalone
-CLI (`stamp`, trustless local CPU `vk`, `execute`, `prove` with `--deferred`, `prove-batch`, and
-warm HTTP `serve` worker with VK cache consumed by `createSp1ProverClient`).
+(`592 KB` raw, `849 KB` metered, built by `tools/build-sp1-receipt-verifier.mjs`) in
+`wasi-process-sp1-proof.test.ts`, `log-wasi-sp1-proofs.test.ts`,
+`packages/verify/src/wasi-process-sp1-replication.test.ts`, and across Node, Chromium, and Cloudflare
+`workerd` in `tools/test-receipt-verifier.mjs` (all 18 receipts — 3 RISC Zero + 15 SP1 — verify with
+bit-exact identical fuel and 143/143 tamper/refusal checks). `proofs/wasi/sp1/prover` provides the
+standalone CLI (`stamp`, trustless local CPU `vk`, `execute`, `prove` with `--deferred`,
+`prove-batch`, and warm HTTP `serve --aggregator` worker consumed by `createSp1ProverClient`).
 
 The reference pays a fixed cost per module in the guest (hashing, metering, validating and
 compiling every executable with wasmi), which dominates small runs: about 1 M cycles for the

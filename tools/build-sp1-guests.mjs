@@ -24,11 +24,12 @@ const only = argIdx >= 0 ? process.argv[argIdx + 1] : 'all'
 const GUESTS = [
   { id: 'base', dir: 'guest-base', bin: 'wasi-sp1-base' },
   { id: 'ref', dir: 'guest-ref', bin: 'wasi-sp1-ref' },
+  { id: 'compiler', dir: 'guest-compiler', bin: 'wasi-sp1-compiler' },
   { id: 'aggregator', dir: 'aggregator', bin: 'wasi-sp1-aggregator' },
 ]
 
 const selected = only === 'all' ? GUESTS : GUESTS.filter(g => g.id === only)
-if (selected.length === 0) throw new Error(`Unknown --guest ${only}; expected base|ref|aggregator|all`)
+if (selected.length === 0) throw new Error(`Unknown --guest ${only}; expected base|ref|compiler|aggregator|all`)
 
 await mkdir(artifactsDir, { recursive: true })
 
