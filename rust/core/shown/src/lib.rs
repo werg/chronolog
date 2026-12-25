@@ -246,13 +246,13 @@ fn form<'i, 'a>(part: &'i Item<'a>) -> Option<Form<'i, 'a>> {
             taker: Some(taker).filter(|t| !t.is_null()),
         })
     };
-    Some((
-        of,
-        root.digest()?,
-        word,
-        rows.iter().map(asked).collect::<Option<_>>()?,
-        proof.bytes()?,
-    ))
+    let rows: Vec<Asked> = rows.iter().map(asked).collect::<Option<_>>()?;
+    // A row named twice would be handed over twice, and the program be given more than the entry has bytes for
+    let twice = |(i, row): (usize, &Asked)| rows[..i].iter().any(|r| r.item.raw == row.item.raw);
+    if rows.iter().enumerate().any(twice) {
+        return None;
+    }
+    Some((of, root.digest()?, word, rows, proof.bytes()?))
 }
 
 /// The most that an honest proof of these paths takes, as `pathLimits` in packages/state-tree has it.

@@ -2,7 +2,7 @@
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import { bytesToHex, hexToBytes, NO_STEP, type Path, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
 import type { StepRecord } from '@chronolog/authority'
-import { MAX_SHOWN_ROWS, shownSigners, type ShownRow, type ShownRows } from '@chronolog/kernel'
+import { MAX_SHOWN_ROWS, namesTwice, shownSigners, type ShownRow, type ShownRows } from '@chronolog/kernel'
 import { type EarlyVote, inHistory, pathsOf, readRows, ShownError, wordValues, type WordStart } from '@chronolog/state-tree/shown'
 import { type OpenedEntry, readOpened } from './entry-log.js'
 import type { AuthorityTree } from './authority-tree.js'
@@ -91,6 +91,7 @@ export async function showRows(session: ShowRowsAccess, { domain, votes }: { rea
     if (at === null) throw rowMissing()
     return { path: [...at, ...row.path], taker: row.taker }
   })
+  if (namesTwice(rows.map(r => r.path))) throw new Error('SHOW_ROWS: a row is asked for twice')
   const root = hexToBytes(named.stateRoot), word = wordValues(start, at, domain, steps, votes), shown: ShownRows[] = []
   if (as === undefined && rows.length > MAX_SHOWN_ROWS) throw new Error(`SHOW_ROWS: a log that introduces itself shows ${MAX_SHOWN_ROWS} rows at a time`)
   // The word stands once. After it the reader's record holds the root

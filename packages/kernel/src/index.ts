@@ -19,4 +19,4 @@ export { lazyRecord, readSoFar, topicSource, topicView, type TopicSource } from 
 export * from './compute-pool.js'
 export * from './compute-tasks.js'
 export * from './worker-jets.js'
-export { isPath, MAX_SHOWN, MAX_SHOWN_BYTES, MAX_SHOWN_ROWS, readShown, shownFits, shownPart, shownSigners, type EarlyWord, type Given, type GivenRow, type HeldRoot, type SeatOpened, type SignInClaim, type ShownRow, type ShownRows, type SourceOf } from './shown.js'
+export { isPath, MAX_SHOWN, MAX_SHOWN_BYTES, MAX_SHOWN_ROWS, namesTwice, readShown, shownFits, shownPart, shownSigners, type EarlyWord, type Given, type GivenRow, type HeldRoot, type SeatOpened, type SignInClaim, type ShownRow, type ShownRows, type SourceOf } from './shown.js'

@@ -2,7 +2,7 @@
  * The parts `shown/<n>` of an entry: rows of another log's state, whose word that is, and their proof (docs/SHOWN.md). What stands in them is for whoever checks
  * them (`@chronolog/state-tree/shown`); here is only their form and how much there may be.
  */
-import { isStep, type Path, type StepName } from '@chronolog/canonical'
+import { bytesToHex, isStep, type Path, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { isDigest, signersOfWord, type EntryPart } from './entry.js'
 
@@ -33,6 +33,9 @@ export const MAX_SHOWN_BYTES = 384 * 1024
 export const isPath = (v: unknown): v is Path => Array.isArray(v) && v.length > 0 && v.length <= 256 && v.every(isStep)
 const isSource = (v: unknown): v is SourceOf => Array.isArray(v) && v.length === 2 && isDigest(v[0]) && typeof v[1] === 'string' && v[1].length > 0
 
+/** Whether two of these paths are the same. */
+export const namesTwice = (paths: readonly unknown[]): boolean => new Set(paths.map(path => bytesToHex(encodeKernelCbor(path)))).size < paths.length
+
 /** One such part, or null where it isn't of this form. */
 export function readShown(part: EntryPart): ShownRows | null {
   const [, of, root, word, rows, proof, ...more] = part
@@ -47,6 +50,8 @@ export function readShown(part: EntryPart): ShownRows | null {
     if (!isPath(path) || !(taker === null || isPath(taker))) return null
     read.push({ path, taker })
   }
+  // A row named twice would be handed over twice, and the program be given more than the entry has bytes for
+  if (namesTwice(read.map(r => r.path))) return null
   return { of, root, word, rows: read, proof }
 }
 

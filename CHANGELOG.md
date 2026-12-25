@@ -37,6 +37,7 @@ Programs are compiled and charged differently, so this goes out as 0.5.0 and not
 - **A program with a large function that uses SIMD can be stopped again.** The estimate of its compile cost knew no SIMD instructions, so the program had no form that pauses: `kill` and `timeout` never ended it while it computed.
 - **A program that crashes beside others leaves them the fuel it had.** What a crashed child had used was counted too low, or with loops paid at once far too high, and the run went on with that.
 - **Content that has come but isn't stored yet is not asked for again.** Two readers of one node share one request until the node lies in the store, not only until the answer is there.
+- **An entry names each row of another log once** in a part `shown/<n>`. Named twice, it was handed to the program twice though it stands in the entry once: from a few KB somebody could have a program given some 4 MB. Such an entry is of no valid form now, and `app.show` refuses such a request (`SHOW_ROWS`).
 
 ### On-log modules
 

@@ -409,7 +409,7 @@ A device checks the signatures of a word once and remembers it, whoever brings i
 
 | Code | |
 |---|---|
-| `shown:form` | The bytes are no such part, or there is a proof of no row |
+| `shown:form` | The bytes are no such part, it names a row twice, or there is a proof of no row |
 | `shown:kind` | This version doesn't know that kind of word |
 | `shown:word` | The word doesn't hold: a signature, a list, a step, too few by the other log's own list, or another root |
 | `shown:few` | Enough for the other log, and not for this domain's rule |

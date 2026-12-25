@@ -11,6 +11,8 @@ import { checkShown, firstRecord, goesOnFrom, MAX_AHEAD_MS, MAX_HELD_ROOTS, read
 const word = (of: SourceOf, root: Uint8Array, value: unknown) => readWord(of, root, value, keyOf)
 const take = (shown: ShownRows, record: SourceRecord | null = null, at: number | null = F + 50): ShownTaken => takeShown(shown, record, at, word)
 const record = (rule: Partial<SourceRule> = {}): SourceRecord => firstRecord({ ...RULE, ...rule })
+/** An entry's part as it comes, with the keys beside it. */
+const bytes = (shown: ShownRows, keys: readonly unknown[] = KEYS) => encodeKernelCbor([shownPart(0, shown), keys])
 const code = (f: () => unknown): string => { try { f(); return 'taken' } catch (error) { return (error as { code?: string }).code ?? String(error) } }
 
 describe('a log that introduces itself', () => {
@@ -309,7 +311,6 @@ it('a key that is not here refuses nothing', () => {
 })
 
 describe('for a program that was handed bytes', () => {
-  const bytes = (shown: ShownRows, keys: readonly unknown[] = KEYS) => encodeKernelCbor([shownPart(0, shown), keys])
   it('it is the same, from the keys in them', () => {
     const shown = show('home', src), got = checkShown(bytes(shown), record())
     expect(got).toEqual(takeShown(shown, record(), null, word))
@@ -324,8 +325,16 @@ describe('the part of an entry', () => {
     const shown = show('home', src), part = shownPart(3, shown)
     expect(readShown(part)).toEqual(shown)
     const bad: unknown[][] = [part.slice(0, -1), [...part, null], part.with(1, ''), part.with(1, 5), part.with(1, [fill(1)]), part.with(2, new Uint8Array(31)), part.with(3, 'x'), part.with(4, [[[], null]]), part.with(4, [[['a', 1.5], null]]), part.with(4, [[['a', 2n ** 63n], null]]), part.with(4, [[['a', '\ud800'], null]]), part.with(4, [[['a'], ['b', -(2n ** 70n)]]]),
-      part.with(4, [[['a']]]), part.with(4, [[['a'], []]]), part.with(4, Array.from({ length: MAX_SHOWN_ROWS + 1 }, () => [['a'], null])), part.with(5, null), part.with(1, null), part.with(1, [...src.of]).with(3, null)]
+      part.with(4, [[['a']]]), part.with(4, [[['a'], []]]), part.with(4, Array.from({ length: MAX_SHOWN_ROWS + 1 }, (_, i) => [['a', i], null])), part.with(5, null), part.with(1, null), part.with(1, [...src.of]).with(3, null)]
     for (const [i, p] of bad.entries()) expect(readShown(p as unknown as EntryPart), String(i)).toBeNull()
+  })
+  it('names each row once, so that a program is given no more than the entry has bytes for', () => {
+    const row = { path: ['notes', 'ann'], taker: null }, other = { path: ['notes', 'ben'], taker: null }, of = (...rows: ShownRows['rows']) => show(src.of, src, { rows })
+    expect(code(() => checkShown(bytes(of(row, other)), null))).toBe('taken')
+    for (const twice of [of(row, row), of(row, other, row), { ...of(row), rows: [row, row] }, of({ path: ROW, taker: null }, { path: ROW, taker: TAKER })]) {
+      expect(readShown(shownPart(0, twice))).toBeNull()
+      expect(code(() => checkShown(bytes(twice), null))).toBe('shown:form')
+    }
   })
   it('stays within what an entry may show', () => {
     const small: ShownRows = { of: null, root: fill(1), word: null, rows: [], proof: new Uint8Array() }, parts = (n: number, more: Partial<ShownRows> = {}) => Array.from({ length: n }, (_, i) => shownPart(i, { ...small, ...more }))
