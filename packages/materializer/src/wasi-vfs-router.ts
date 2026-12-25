@@ -102,6 +102,24 @@ export interface ChronologDeviceHost {
   readonly handleLink?: (request: Readonly<Record<string, JsonValue>>) => ChronologDeviceReply
 }
 
+/** Whether a path, as a program wrote it, names a directory by its form: it ends in `/` or `/.`, or is `.`. */
+export const namesDirectory = (path: string): boolean => /(?:^|\/)\.?$/u.test(path)
+
+/**
+ * `..` steps out of a directory that is there, so none is taken away unseen: `directory` answers
+ * where the directory before each one is, or the errno. The path with every `..` taken, or that errno.
+ */
+export function leaveDirectories(path: string, directory: (before: string) => string | number): string | number {
+  const parts = path.split('/')
+  for (let up = parts.indexOf('..'); up > 0; up = parts.indexOf('..')) {
+    const left = directory(parts.slice(0, up).join('/') || '/')
+    if (typeof left === 'number') return left
+    const parent = left.slice(0, left.lastIndexOf('/')).split('/')
+    parts.splice(0, up + 1, ...(parent.length > 1 ? parent : ['']))
+  }
+  return parts.join('/') || '/'
+}
+
 /**
  * Unified `/dev/chronolog` request dispatcher shared by one-shot and resident WASI runtimes.
  * Handles `sql_query`, `sql_exec`, `source_query`, `source_push`, `topic_write`, `log_query`,

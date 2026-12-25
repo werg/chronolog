@@ -57,7 +57,7 @@ import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } fro
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, isProgramModule, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
+import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, leaveDirectories, namesDirectory, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
 import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
@@ -2467,25 +2467,38 @@ function buildProcessHost(
     return bytes.byteLength
   }
 
-  /** The path a call names, through the links on its way, the last name's own only with `follow`; or the errno. */
-  const resolveRel = (dirFd: number, relPtr: number, relLen: number, follow = true): string | number => {
+  /**
+   * The path a call names, through the links on its way, the last name's own only with `follow`; or
+   * the errno. A path written as a directory's (`new/`) names no file: `lookup` follows the link
+   * there and refuses one, `entry` refuses the name itself, and a function answers in their place.
+   */
+  const resolveRel = (dirFd: number, relPtr: number, relLen: number, follow = true,
+    slashed: 'lookup' | 'entry' | ((full: string) => string | number) = 'lookup'): string | number => {
     const base = fds.get(dirFd)
     if (base === undefined || (base.kind !== 'preopen' && base.kind !== 'dir')) return ERRNO_INVAL
     const rel = readStr(relPtr, relLen)
-    return resolvePath(rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`), follow)
+    if (rel === '') return ERRNO_NOENT
+    const slash = namesDirectory(rel)
+    const full = resolvePath(rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`), follow || slash && slashed === 'lookup')
+    if (typeof full === 'number' || !slash) return full
+    if (typeof slashed === 'function') return slashed(full)
+    const st = shared.vfs.stat(full)
+    return st !== null && st.kind !== 'dir' ? ERRNO_NOTDIR : full
   }
   const resolvePath = (path: string, follow: boolean): string | number => {
-    const parts = posixProcesses ? path.split('/') : []
     // What is above a link is above where it leads
-    for (let up = parts.indexOf('..'); up > 0; up = parts.indexOf('..')) {
-      const above = resolvePath(parts.slice(0, up).join('/') || '/', true)
-      if (typeof above === 'number') return above
-      parts.splice(0, up + 1, ...parentOf(above).split('/').filter((part, i) => i === 0 || part !== ''))
-      path = parts.join('/')
-    }
-    const plain = normPath(path)
+    const left = leaveDirectories(path, before => {
+      const at = resolvePath(before, true)
+      if (typeof at === 'number') return at
+      const st = shared.vfs.stat(at)
+      return st === null ? ERRNO_NOENT : st.kind === 'dir' ? at : ERRNO_NOTDIR
+    })
+    if (typeof left === 'number') return left
+    const plain = normPath(left)
     return plain === null ? ERRNO_INVAL : shared.vfs.resolve(plain, follow)
   }
+  /** A name that is to be made: the errno of one written as a directory's. */
+  const notMade = (full: string, there: number): number => shared.vfs.stat(full) === null ? ERRNO_NOENT : there
 
   const writeFilestat = (bufPtr: number, st: NonNullable<ReturnType<DemandVfs['stat']>>) => {
     writeWasiFilestat(u8(), dv(), bufPtr, st)
@@ -2662,6 +2675,7 @@ function buildProcessHost(
   }
   const flushControl = (entry: OpenFd | undefined): number => entry === undefined ? ERRNO_SUCCESS
     : flushChronologControlFd(entry, (control, bytes) => shared.vfs.sendControl(control, bytes))
+  const syncFd = (fd: number): number => !fds.has(fd) && !table.handles.has(fd) ? ERRNO_BADF : flushControl(fds.get(fd))
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
       chargeHost()
@@ -2910,13 +2924,17 @@ function buildProcessHost(
       const closeRc = table.close(fd)
       return flushRc !== ERRNO_SUCCESS ? flushRc : closeRc
     },
-    fd_sync: (fd: number) => flushControl(fds.get(fd)),
-    fd_datasync: (fd: number) => flushControl(fds.get(fd)),
+    fd_sync: (fd: number) => syncFd(fd),
+    fd_datasync: (fd: number) => syncFd(fd),
     fd_advise: () => ERRNO_SUCCESS,
     path_open: (dirFd: number, lookup: number, pathPtr: number, pathLen: number, oflags: number, rightsBase: bigint, _rightsInh: bigint, fdflags: number, outFdPtr: number) => {
       chargeHost(pathLen >>> 0)
       const exclusive = (oflags & 5) === 5
-      const full = resolveRel(dirFd, pathPtr, pathLen, (lookup & 1) !== 0 && !exclusive)
+      // `O_CREAT` of a directory's name makes nothing
+      const full = resolveRel(dirFd, pathPtr, pathLen, (lookup & 1) !== 0 && !exclusive, (oflags & 1) === 0 ? 'lookup' : full => {
+        const above = shared.vfs.stat(parentOf(full))
+        return above === null ? ERRNO_NOENT : above.kind === 'dir' ? ERRNO_ISDIR : ERRNO_NOTDIR
+      })
       if (typeof full === 'number') return full
       const fd = table.openSlot(procState.nextFd)
       if (fd < 0) return 33
@@ -2990,23 +3008,31 @@ function buildProcessHost(
     path_filestat_get: pathStat,
     path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false, full => full)
       return typeof full === 'number' ? full : shared.vfs.mkdir(full)
     },
     path_remove_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false, full => full)
       return typeof full === 'number' ? full : shared.vfs.unlink(full, true)
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false, 'entry')
       return typeof full === 'number' ? full : shared.vfs.unlink(full, false)
     },
     path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
       chargeHost((oldLen >>> 0) + (newLen >>> 0))
-      const from = resolveRel(oldFd, oldPtr, oldLen, false)
-      const to = resolveRel(newFd, newPtr, newLen, false)
+      const from = resolveRel(oldFd, oldPtr, oldLen, false, 'entry')
+      // Only a directory goes to a directory's name
+      const to = resolveRel(newFd, newPtr, newLen, false, full => {
+        if (typeof from === 'number') return from
+        const moved = shared.vfs.stat(from)
+        if (moved === null) return ERRNO_NOENT
+        if (moved.kind !== 'dir') return ERRNO_NOTDIR
+        const there = shared.vfs.stat(full)
+        return there !== null && there.kind !== 'dir' ? ERRNO_NOTDIR : full
+      })
       if (typeof from === 'number') return from
       if (typeof to === 'number') return to
       const rc = shared.vfs.rename(from, to)
@@ -3032,7 +3058,7 @@ function buildProcessHost(
       if (!posixProcesses) return ERRNO_NOSYS
       const target = readStr(targetPtr, targetLen)
       if (target === '' || target.length > MAX_LINK_TARGET) return target === '' ? ERRNO_NOENT : ERRNO_NAMETOOLONG
-      const full = resolveRel(dirFd, pathPtr, pathLen, false)
+      const full = resolveRel(dirFd, pathPtr, pathLen, false, full => notMade(full, ERRNO_EXIST))
       return typeof full === 'number' ? full : shared.vfs.symlink(target, full)
     },
     // A file is its path, on the drive as in /tmp: two names for one file would be two files, and a

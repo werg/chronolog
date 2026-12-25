@@ -1012,12 +1012,17 @@ impl Process {
         Ok(n as u32)
     }
 
-    fn resolve_rel(&self, sh: &Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32) -> Result<Option<String>, Stop> {
-        let Some(base) = self.entry(sh, dir_fd) else { return Ok(None) };
+    /// `resolveRel`: the path a call names and whether it is written as a directory's, or the errno.
+    fn resolve_rel(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32) -> Result<Result<(String, bool), u32>, Stop> {
+        let Some(base) = self.entry(sh, dir_fd) else { return Ok(Err(ERRNO_INVAL)) };
         if base.kind != FdKind::Preopen && base.kind != FdKind::Dir {
-            return Ok(None);
+            return Ok(Err(ERRNO_INVAL));
         }
         let rel = read_str(mem, ptr, len)?;
+        if rel.is_empty() {
+            return Ok(Err(ERRNO_NOENT));
+        }
+        let slash = vfs::names_directory(&rel);
         let combined = if rel.starts_with('/') {
             rel
         } else if base.path == "/" {
@@ -1025,7 +1030,34 @@ impl Process {
         } else {
             alloc::format!("{}/{rel}", base.path)
         };
-        Ok(vfs::norm_path(&combined))
+        // `..` steps out of a directory that is there
+        let mut parts: Vec<String> = combined.split('/').map(String::from).collect();
+        while let Some(up) = parts.iter().position(|p| p == "..").filter(|&up| up > 0) {
+            let Some(before) = vfs::norm_path(&parts[..up].join("/")) else { return Ok(Err(ERRNO_INVAL)) };
+            match sh.vfs.stat(&before)? {
+                None => return Ok(Err(ERRNO_NOENT)),
+                Some(st) if st.kind != NodeKind::Dir => return Ok(Err(ERRNO_NOTDIR)),
+                Some(_) => {}
+            }
+            let mut left: Vec<String> = vfs::parent_of(&before).split('/').map(String::from).collect();
+            if left.iter().all(String::is_empty) {
+                left = alloc::vec![String::new()];
+            }
+            parts.splice(0..=up, left);
+        }
+        Ok(vfs::norm_path(&parts.join("/")).map(|full| (full, slash)).ok_or(ERRNO_INVAL))
+    }
+
+    /// `resolveRel` for a call that looks at what is there: a directory's name names no file.
+    fn resolve_there(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32) -> Result<Result<String, u32>, Stop> {
+        let (full, slash) = match self.resolve_rel(sh, mem, dir_fd, ptr, len)? {
+            Ok(found) => found,
+            Err(errno) => return Ok(Err(errno)),
+        };
+        if slash && sh.vfs.stat(&full)?.is_some_and(|st| st.kind != NodeKind::Dir) {
+            return Ok(Err(ERRNO_NOTDIR));
+        }
+        Ok(Ok(full))
     }
 
     /// Install a description at the next free slot (`table.openSlot(nextFd)`).
@@ -1336,9 +1368,10 @@ impl Process {
                 sh.charge_host(inst, 0)?;
                 Ok(sh.close(&mut self.table, s(0)))
             }
-            ("wasi_snapshot_preview1", "fd_sync")
-            | ("wasi_snapshot_preview1", "fd_datasync")
-            | ("wasi_snapshot_preview1", "fd_advise")
+            ("wasi_snapshot_preview1", "fd_sync" | "fd_datasync") => {
+                Ok(if self.table.files.contains_key(&s(0)) || self.table.handles.contains_key(&s(0)) { ERRNO_SUCCESS } else { ERRNO_BADF })
+            }
+            ("wasi_snapshot_preview1", "fd_advise")
             | ("wasi_snapshot_preview1", "path_filestat_set_times")
             | ("wasi_snapshot_preview1", "fd_filestat_set_times") => Ok(ERRNO_SUCCESS),
             ("wasi_snapshot_preview1", "sched_yield") => {
@@ -1359,7 +1392,10 @@ impl Process {
             ("wasi_snapshot_preview1", "path_open") => self.path_open(sh, inst, s(0), u(2), u(3), s(4), s(7), u(8)),
             ("wasi_snapshot_preview1", "path_filestat_get") => {
                 sh.charge_host(inst, u64::from(u(3)))?;
-                let Some(full) = self.resolve_rel(sh, inst.memory(), s(0), u(2), u(3))? else { return Ok(ERRNO_INVAL) };
+                let full = match self.resolve_there(sh, inst.memory(), s(0), u(2), u(3))? {
+                    Ok(full) => full,
+                    Err(errno) => return Ok(errno),
+                };
                 let Some(st) = sh.vfs.stat(&full)? else { return Ok(ERRNO_NOENT) };
                 write_filestat(inst.memory(), u64::from(u(4)), &st)?;
                 Ok(ERRNO_SUCCESS)
@@ -1368,7 +1404,16 @@ impl Process {
             | ("wasi_snapshot_preview1", "path_remove_directory")
             | ("wasi_snapshot_preview1", "path_unlink_file") => {
                 sh.charge_host(inst, u64::from(u(2)))?;
-                let Some(full) = self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2))? else { return Ok(ERRNO_INVAL) };
+                // A file written as a directory is not unlinked; the others take the name as it is
+                let found = if field == "path_unlink_file" {
+                    self.resolve_there(sh, inst.memory(), s(0), u(1), u(2))?
+                } else {
+                    self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2))?.map(|(full, _)| full)
+                };
+                let full = match found {
+                    Ok(full) => full,
+                    Err(errno) => return Ok(errno),
+                };
                 match field {
                     "path_create_directory" => sh.vfs.mkdir(&full, 0o755),
                     "path_remove_directory" => sh.vfs.unlink(&full, true),
@@ -1377,9 +1422,24 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "path_rename") => {
                 sh.charge_host(inst, u64::from(u(2)) + u64::from(u(5)))?;
-                let from = self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2))?;
-                let to = self.resolve_rel(sh, inst.memory(), s(3), u(4), u(5))?;
-                let (Some(from), Some(to)) = (from, to) else { return Ok(ERRNO_INVAL) };
+                let from = self.resolve_there(sh, inst.memory(), s(0), u(1), u(2))?;
+                let to = match self.resolve_rel(sh, inst.memory(), s(3), u(4), u(5))? {
+                    // Only a directory goes to a directory's name
+                    Ok((to, true)) => match &from {
+                        Err(errno) => Err(*errno),
+                        Ok(from) => match sh.vfs.stat(from)? {
+                            None => Err(ERRNO_NOENT),
+                            Some(moved) if moved.kind != NodeKind::Dir => Err(ERRNO_NOTDIR),
+                            Some(_) if sh.vfs.stat(&to)?.is_some_and(|st| st.kind != NodeKind::Dir) => Err(ERRNO_NOTDIR),
+                            Some(_) => Ok(to),
+                        },
+                    },
+                    other => other.map(|(to, _)| to),
+                };
+                let (from, to) = match (from, to) {
+                    (Ok(from), Ok(to)) => (from, to),
+                    (Err(errno), _) | (_, Err(errno)) => return Ok(errno),
+                };
                 let rc = sh.vfs.rename(&from, &to)?;
                 // This process's descriptions of what moved go with it
                 if rc == vfs::ERRNO_SUCCESS {
@@ -1393,7 +1453,10 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "path_readlink") => {
                 sh.charge_host(inst, u64::from(u(2)))?;
-                let Some(full) = self.resolve_rel(sh, inst.memory(), s(0), u(1), u(2))? else { return Ok(ERRNO_INVAL) };
+                let full = match self.resolve_there(sh, inst.memory(), s(0), u(1), u(2))? {
+                    Ok(full) => full,
+                    Err(errno) => return Ok(errno),
+                };
                 let Some(st) = sh.vfs.stat(&full)? else { return Ok(ERRNO_NOENT) };
                 let (NodeKind::Symlink, Some(target)) = (st.kind, st.target) else { return Ok(ERRNO_INVAL) };
                 let tb = target.into_bytes();
@@ -1781,7 +1844,23 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn path_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, dir_fd: i32, path_ptr: u32, path_len: u32, oflags: i32, fdflags: i32, out_fd: u32) -> HostResult {
         sh.charge_host(inst, u64::from(path_len))?;
-        let Some(full) = self.resolve_rel(sh, inst.memory(), dir_fd, path_ptr, path_len)? else { return Ok(ERRNO_INVAL) };
+        // `O_CREAT` of a directory's name makes nothing
+        let found = if oflags & 1 == 0 {
+            self.resolve_there(sh, inst.memory(), dir_fd, path_ptr, path_len)?
+        } else {
+            match self.resolve_rel(sh, inst.memory(), dir_fd, path_ptr, path_len)? {
+                Ok((full, true)) => Err(match sh.vfs.stat(&vfs::parent_of(&full))? {
+                    None => ERRNO_NOENT,
+                    Some(above) if above.kind == NodeKind::Dir => vfs::ERRNO_ISDIR,
+                    Some(_) => ERRNO_NOTDIR,
+                }),
+                other => other.map(|(full, _)| full),
+            }
+        };
+        let full = match found {
+            Ok(full) => full,
+            Err(errno) => return Ok(errno),
+        };
         let fd = self.table.open_slot(self.next_fd);
         if fd < 0 {
             return Ok(ERRNO_MFILE);

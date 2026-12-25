@@ -191,6 +191,11 @@ pub fn norm_path(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// `namesDirectory`: the path ends in `/` or `/.`, or is `.`.
+pub fn names_directory(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some("" | "."))
+}
+
 /// `parentOf`.
 pub fn parent_of(p: &str) -> String {
     if p == "/" {

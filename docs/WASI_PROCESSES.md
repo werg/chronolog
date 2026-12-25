@@ -342,6 +342,11 @@ The v3 process host and its WASI continuations provide `wasi_ext` by default. Ea
 
 The local namespace is bounded to 128 endpoints with 64 KiB socket receive rings and at most 256 queued datagrams per endpoint. A pipe holds 64 KiB, and a job has at most 8,192 pipe ends. Pipes and sockets report Preview 1 `fdstat` (`O_NONBLOCK` where it was set) and `filestat` (bytes queued), and take part in `poll_oneoff`. Descriptor numbers are below 1024. A process can hold 128 mappings of up to 16 MiB each, subject to its linear memory limit.
 
+**Paths**, in every run, mean what they do in Linux. `..` steps out of a directory that is there
+(`missing/..` is `ENOENT`, `file/..` `ENOTDIR`). A path that ends in `/` or `/.` names a directory:
+a file there is `ENOTDIR`, and `path_open` with `O_CREAT` makes nothing (`EISDIR`). The empty path is
+`ENOENT`. `fd_sync` and `fd_datasync` of a descriptor that is not open are `EBADF`.
+
 ## Processes as POSIX programs expect
 
 A one-shot descriptor with `processes: 'posix-processes-v1'` runs shells, `make` and `configure`

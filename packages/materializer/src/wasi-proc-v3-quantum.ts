@@ -52,7 +52,7 @@ import {
 } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
 import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
-import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { leaveDirectories, namesDirectory, chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
@@ -2378,13 +2378,40 @@ function buildQuantumWasiHost(init: {
     }
   }
 
-  const resolveRel = (dirFd: number, ptr: number, len: number): string | null => {
+  /** What is at `full`, to resolve a path: undefined where the step may not look, which is taken as named. */
+  const kindAt = (full: string): string | null | undefined => {
+    if (full === '/') return 'dir'
+    if (full === CHRONOLOG_DEVICE) return 'device'
+    const pkg = pkgSub(full), inTmp = tmpSub(full)
+    if (pkg !== null) return init.packages.stat(pkg)?.kind ?? null
+    if (inTmp !== null) return tmpStat(inTmp)?.kind ?? null
+    if (chronologFs !== null && ChronologFs.split(full) !== null) return chronologFs.stat(full)?.kind ?? null
+    const sub = stripMnt(full)
+    return sub === null ? null : allowed(full) ? stat(sub)?.kind ?? null : undefined
+  }
+  /**
+   * The path a call names, or the errno, as in a one-shot run: a path written as a directory's
+   * (`new/`) names no file, and `slashed` answers in place of that.
+   */
+  const resolveRel = (dirFd: number, ptr: number, len: number, slashed?: (full: string) => string | number): string | number => {
     const base = me.ext.table.files.get(dirFd)
-    if (base?.kind !== 'dir' && base?.kind !== 'preopen') return null
+    if (base?.kind !== 'dir' && base?.kind !== 'preopen') return 28
     chargeCall(len >>> 0)
     const rel = readStr(ptr, len)
-    const combined = rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`)
-    return normVfsPath(combined)
+    if (rel === '') return 44
+    const left = leaveDirectories(rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`), before => {
+      const at = normVfsPath(before)
+      if (at === null) return 28
+      const kind = kindAt(at)
+      return kind === null ? 44 : kind === undefined || kind === 'dir' ? at : 54
+    })
+    if (typeof left === 'number') return left
+    const full = normVfsPath(left)
+    if (full === null) return 28
+    if (!namesDirectory(rel)) return full
+    if (slashed !== undefined) return slashed(full)
+    const kind = kindAt(full)
+    return kind === null || kind === undefined || kind === 'dir' ? full : 54
   }
 
   const stripMnt = (p: string): string | null => {
@@ -2613,7 +2640,7 @@ function buildQuantumWasiHost(init: {
   }
   const pathStat = (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number, extended = false) => {
     const full = resolveRel(dirFd, pathPtr, pathLen)
-    if (full === null) return 28
+    if (typeof full === 'number') return full
     if (full === CHRONOLOG_DEVICE) {
       u8().fill(0, outPtr >>> 0, (outPtr >>> 0) + 64)
       dv().setUint8((outPtr >>> 0) + 16, 2)
@@ -2916,7 +2943,7 @@ function buildQuantumWasiHost(init: {
     // one-shot runtime's, are normalized to zero and never read a wall clock.
     path_filestat_set_times: (dirFd: number, flags: number, ptr: number, len: number, _atime: bigint, _mtime: bigint, times: number) => {
       const full = resolveRel(dirFd, ptr, len)
-      if (full === null) return 28
+      if (typeof full === 'number') return full
       const path = tmpSub(full)
       if (path === null) return 58 // The drive and packages still refuse timestamp changes.
       if ((flags & ~1) || (times & ~15) || (times & 3) === 3 || (times & 12) === 12) return 28
@@ -2930,8 +2957,12 @@ function buildQuantumWasiHost(init: {
     },
     fd_filestat_get: fdStat,
     path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rb: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return 28
+      // `O_CREAT` of a directory's name makes nothing
+      const full = resolveRel(dirFd, pathPtr, pathLen, (oflags & 1) === 0 ? undefined : full => {
+        const above = kindAt(full.slice(0, full.lastIndexOf('/')) || '/')
+        return above === null ? 44 : above === undefined || above === 'dir' ? 31 : 54
+      })
+      if (typeof full === 'number') return full
       if (full === '/dev/tty') {
         // The controlling terminal: another read/write description of the process's terminal.
         if (tty === undefined) return 60 // ENXIO
@@ -3050,7 +3081,7 @@ function buildQuantumWasiHost(init: {
     path_filestat_get: pathStat,
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return 28
+      if (typeof full === 'number') return full
       const pkg = pkgSub(full)
       if (pkg !== null) return init.packages.stat(pkg) === null ? 44 : 28 // packages hold no links
       if (tmpSub(full) !== null) return tmpStat(tmpSub(full)!) === null ? 44 : 28 // nor does /tmp
@@ -3068,8 +3099,8 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return 28
+      const full = resolveRel(dirFd, pathPtr, pathLen, full => full)
+      if (typeof full === 'number') return full
       const inTmp = tmpSub(full)
       if (inTmp !== null) {
         if (tmpStat(inTmp) !== null) return 20
@@ -3097,7 +3128,7 @@ function buildQuantumWasiHost(init: {
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return 28
+      if (typeof full === 'number') return full
       const inTmp = tmpSub(full)
       if (inTmp !== null) {
         const entry = tmpStat(inTmp)
@@ -3124,8 +3155,8 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     path_remove_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return 28
+      const full = resolveRel(dirFd, pathPtr, pathLen, full => full)
+      if (typeof full === 'number') return full
       const inTmp = tmpSub(full)
       if (inTmp !== null) {
         if (inTmp === '/') return 2
@@ -3163,8 +3194,17 @@ function buildQuantumWasiHost(init: {
     // what it did so far, then a `move`. A file the phase wrote moves with its bytes.
     path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
       const from = resolveRel(oldFd, oldPtr, oldLen)
-      const to = resolveRel(newFd, newPtr, newLen)
-      if (from === null || to === null) return 28
+      // Only a directory goes to a directory's name
+      const to = resolveRel(newFd, newPtr, newLen, full => {
+        if (typeof from === 'number') return from
+        const moved = kindAt(from)
+        if (moved === null) return 44
+        if (moved !== undefined && moved !== 'dir') return 54
+        const there = kindAt(full)
+        return there !== null && there !== undefined && there !== 'dir' ? 54 : full
+      })
+      if (typeof from === 'number') return from
+      if (typeof to === 'number') return to
       const fromTmp = tmpSub(from)
       const toTmp = tmpSub(to)
       if ((fromTmp === null) !== (toTmp === null)) return ERRNO_XDEV
