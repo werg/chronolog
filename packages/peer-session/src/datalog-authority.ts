@@ -71,7 +71,7 @@ import {
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import type { GivenEntry } from './log-session-types.js'
-import { encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits, type WholeKey, copyBySealing, type EntrySealing } from '@chronolog/kernel'
+import { SOURCE_TOPICS, encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits, type WholeKey, copyBySealing, type EntrySealing } from '@chronolog/kernel'
 import type { LogHost } from './log-hosts.js'
 import {
   GENESIS_POSITION,
@@ -1765,6 +1765,8 @@ export interface AuthorityRegistersRecord {
   readonly acceptedKeys: ReadonlyMap<string, KeyHex>
   /** The other logs that this one's rights go by, by the names it has for them (`source`). */
   readonly sources: ReadonlyMap<string, SourceRegister>
+  /** The other logs whose rows the programs of a domain get, by `domainSourceKey`: each a rule with its name (`source` with a `domain`). The record of what was seen of one stands in the domain. */
+  readonly domainSources: ReadonlyMap<string, Readonly<Record<string, unknown>>>
   /** Other keys of devices, by which only a service knows them (`admit`). */
   readonly hostKeys: ReadonlyMap<PrincipalId, KeyHex>
   /** Everybody's seat, by person: an account's subject, or that of a key without one (docs/AUTHORITY_MODEL.md §2.10). */
@@ -2509,6 +2511,7 @@ export class AuthorityRegisters {
   readonly worksFor: Map<string, WorksFor>
   readonly acceptedKeys: Map<string, KeyHex>
   readonly sources: Map<string, SourceRegister>
+  readonly domainSources: Map<string, Readonly<Record<string, unknown>>>
   readonly hostKeys: Map<PrincipalId, KeyHex>
   readonly seats: Map<string, SeatRegister>
   readonly cohorts: Map<string, CohortRegister>
@@ -2591,6 +2594,7 @@ export class AuthorityRegisters {
       this.worksFor = new LayeredMap()
       this.acceptedKeys = new LayeredMap()
       this.sources = new LayeredMap()
+      this.domainSources = new LayeredMap()
       this.hostKeys = new LayeredMap()
       this.seats = new LayeredMap()
       this.cohorts = new LayeredMap()
@@ -2663,6 +2667,7 @@ export class AuthorityRegisters {
     this.worksFor = cloneMap(src.worksFor)
     this.acceptedKeys = cloneMap(src.acceptedKeys)
     this.sources = cloneMap(src.sources)
+    this.domainSources = cloneMap(src.domainSources)
     this.hostKeys = cloneMap(src.hostKeys)
     this.seats = cloneMap(src.seats)
     this.cohorts = cloneMap(src.cohorts)
@@ -2808,6 +2813,7 @@ export class AuthorityRegisters {
       worksFor: this.worksFor,
       acceptedKeys: this.acceptedKeys,
       sources: this.sources,
+      domainSources: this.domainSources,
       hostKeys: this.hostKeys,
       seats: this.seats,
       cohorts: this.cohorts,
@@ -2880,6 +2886,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.worksFor) r.worksFor.set(k, v)
     for (const [k, v] of record.acceptedKeys) r.acceptedKeys.set(k, v)
     for (const [k, v] of record.sources) r.sources.set(k, v)
+    for (const [k, v] of record.domainSources) r.domainSources.set(k, v)
     for (const [k, v] of record.hostKeys) r.hostKeys.set(k, v)
     for (const [k, v] of record.seats) r.seats.set(k, v)
     for (const [k, v] of record.cohorts) r.cohorts.set(k, v)
@@ -3492,6 +3499,9 @@ function expiryPassed(expiries: readonly number[], from: number, to: number): bo
   return lo < expiries.length && expiries[lo]! < to
 }
 
+/** Where a domain's source stands in `domainSources`. A source's name has no slash. */
+export const domainSourceKey = (domain: string, name: string): string => `${name}/${domain}`
+
 /** Assertions that can take `read` away from someone (then key groups may need a new epoch). */
 const NARROWING: ReadonlySet<string> = new Set([
   'admit', 'revoke_device', 'revoke_keyring', 'grant', 'revoke_grant', 'role', 'group_member', 'target_policy', 'ban',
@@ -3602,6 +3612,12 @@ function guardedChange(rule: ApprovalRule, regs: AuthorityRegisters, next: Autho
     // What a log's signers say moves the record too, but keeps its rule: that is a new one only once somebody here said it, whatever way it came
     const line = regs.bindingOf(topic)?.follows?.source, ruleOf = (r: AuthorityRegisters) => (r.sources.get(line!)?.record as SourceRecord | undefined)?.rule
     if (line !== undefined && ruleOf(next) !== ruleOf(regs)) return `where the releases for ${topic} come from`
+  }
+  // What another log says is true for the programs that go by it
+  const readers = new Set(topics.flatMap(topic => regs.bindingOf(topic)?.domain ?? []))
+  for (const key of readers.size === 0 ? [] : keysChanged(regs.domainSources, next.domainSources)) {
+    const domain = key.slice(key.indexOf('/') + 1)
+    if (readers.has(domain)) return `which log ${key.slice(0, key.indexOf('/'))} is for ${domain}`
   }
   for (const branch of branches) if (next.releases.get(branch) !== regs.releases.get(branch)) return `the release of ${branch}`
   // Another branch could be sent to everybody in its place
@@ -5118,6 +5134,25 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           break
         }
         case 'source': {
+          if (a.domain !== undefined) {
+            // What such a log says is true for the domain's programs: so it takes whoever may put another program there
+            const refused = need('bind', domainTarget(a.domain), `the source ${a.name} of ${a.domain}`), key = domainSourceKey(a.domain, a.name)
+            if (refused !== null) return refused
+            if (a.domain === AUTHORITY_DOMAIN || !next.domainFinality.has(a.domain)) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
+            if (next.isBindSealed(SOURCE_TOPICS + a.name)) return reject('AUTHORITY_SEALED', `bind on ${SOURCE_TOPICS}${a.name} is sealed`)
+            if (a.rule === null) {
+              if (!next.domainSources.delete(key)) return reject('AUTHORITY_MALFORMED', `no source ${a.name} of ${a.domain}`)
+              break
+            }
+            const value = { name: a.name, ...a.rule }, made = check?.source(value)
+            if (made === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
+            if (made === null || made.record === null) return reject('AUTHORITY_MALFORMED', 'this is no rule for a source')
+            // By the same rule its record goes on as it was, also where the source had stopped: that takes one that names the step to go on from
+            const now = next.domainSources.get(key)
+            if (now !== undefined && bytesToHex(encodeKernelCbor(now)) === bytesToHex(encodeKernelCbor(value))) return reject('AUTHORITY_SOURCE', `${a.domain} goes by ${a.name} by this rule already: \`from\` names the step to begin anew at`)
+            next.domainSources.set(key, value)
+            break
+          }
           const refused = governs('going by another log')
           if (refused !== null) return refused
           if (a.rule === null) {

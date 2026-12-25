@@ -15,16 +15,25 @@ const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fue
 /** Keeps under which step each command's rows stood, and what they said. */
 const program: DomainProgram = { hash: PROG, parallel: true, reduce: async (state, command, _input, { shown }) => ({ state: [...state as unknown[], [command, ...shown.map(s => [s.by!.step.hash.slice(0, 8), s.rows[0]!.value])]] }) }
 
+/** The log's authority says from here on by which rule the domain goes by `home`. */
+interface Says { readonly rule: Readonly<Record<string, unknown>> }
+/** An entry with the rule that was in force. */
+interface Judged extends Says { readonly entry: LogEntry }
+function judged(list: readonly (LogEntry | Says)[]): readonly Judged[] {
+  let rule: Says['rule'] | undefined
+  return list.flatMap(it => { if ('rule' in it) { rule = it.rule; return [] } return [{ entry: it, rule: rule! }] })
+}
+
 function device(check: ShownCheck, from: DomainFoldState | null = null) {
   const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: LOG, shown: check })
   e.registerProgram(program)
   if (from === null) e.bindInitial('a', PROG, [])
   else e.importState(from)
-  const fold = async (facts: readonly LogEntry[]) => (await e.fold(facts.map(entry => ({ entry, authority, authorityPosition: 0 })))).map(o => o.reason ?? o.status)
+  const fold = async (facts: readonly Judged[]) => (await e.fold(facts.map(({ entry, rule }) => ({ entry, authority: { ...authority, source: () => rule }, authorityPosition: 0 })))).map(o => o.reason ?? o.status)
   return { fold, state: () => decodeKernelCbor(encodeKernelCbor(e.exportState())) as DomainFoldState, a: () => e.getTopicState('a'), record: () => e.getTopicState('source/home') as SourceRecord }
 }
 let clock = AT
-const says = (rule: Partial<SourceRule>) => entryBy(ann, ++clock, { log: LOG, commands: [], says: [{ relation: 'source', value: sourceValue('home', { ...RULE, ...rule }) }] })
+const says = (rule: Partial<SourceRule>): Says => ({ rule: sourceValue('home', { ...RULE, ...rule }) })
 const pays = (command: string, shown: ShownRows) => entryBy(ann, ++clock, { log: LOG, commands: [{ topic: 'a', command, input: {} }], shown: [shown] })
 /** Nothing but the root with its word. */
 const brings = (shown: ShownRows) => entryBy(ann, ++clock, { log: LOG, commands: [], shown: [{ ...shown, rows: [], proof: new Uint8Array() }] })
@@ -40,14 +49,15 @@ const first = show('home', src, { over: state('first') }), last = show('home', s
 const name = (step: StepName) => step.hash.slice(0, 8), W = name(bad.signers.step), S = name(good.signers.step)
 
 /** Folds `facts` as each device might, and says what came of them once all agree. */
-async function everywhere(facts: readonly LogEntry[], stronger: ShownRows) {
+async function everywhere(list: readonly (LogEntry | Says)[], stronger: ShownRows) {
+  const facts = judged(list)
   const one = device(shownCheck(keyOf)), outcomes: string[] = [], states = [one.state()]
   for (const fact of facts) { outcomes.push(...await one.fold([fact])); states.push(one.state()) }
   const all = device(shownCheck(keyOf))
   expect([await all.fold(facts), all.state()]).toEqual([outcomes, one.state()])
   // One that found out about the stronger step before it folded anything
   const knows = shownCheck(keyOf), early = device(knows), late = device(knows)
-  await early.fold([facts[0]!, pays('early', stronger)])
+  await early.fold(judged([list[0]!, pays('early', stronger)]))
   expect([await late.fold(facts), late.state()]).toEqual([outcomes, one.state()])
   for (const [i, from] of states.entries()) {
     if (i === 0) continue
@@ -62,23 +72,23 @@ describe('a stronger step after rows under a weaker one', () => {
 
   it('`follow`: what was taken before stays, nothing more counts under the one that fell, and the source goes on', async () => {
     const { outcomes, a, record } = await everywhere(facts({ stronger: 'follow' }), strong)
-    expect(outcomes).toEqual(['accepted', 'accepted', 'accepted', 'accepted', 'shown:step', 'shown:root', 'accepted', 'accepted'])
+    expect(outcomes).toEqual(['accepted', 'accepted', 'accepted', 'shown:step', 'shown:root', 'accepted', 'accepted'])
     expect(a).toEqual([['one', [W, 'stolen']], ['two', [W, 'stolen']], ['three', [S, 'mine']], ['six', [S, 'mine']], ['seven', [name(on.signers.step), 'last']]])
     // A log where nobody ever showed the weaker one has the same record
     const without = await everywhere([says({ stronger: 'follow' }), pays('three', strong), pays('four', weak), pays('seven', last)], strong)
-    expect(without.outcomes).toEqual(['accepted', 'accepted', 'shown:step', 'accepted'])
+    expect(without.outcomes).toEqual(['accepted', 'shown:step', 'accepted'])
     expect(without.record).toEqual(record)
   })
 
-  it('`stop`: what was taken before stays, and nothing counts any more until the rule is said anew', async () => {
+  it('`stop`: what was taken before stays, and nothing counts any more until a rule names the step to go on from', async () => {
     const rule = { stronger: 'stop' } as const, before = [says(rule), pays('one', weak), pays('two', held(weak)), pays('three', strong), pays('four', weak)]
-    const { outcomes, a, record } = await everywhere([...before, brings(strong), pays('five', weak), pays('six', held(weak)), pays('seven', strong), pays('eight', held(strong)), says(rule), pays('nine', last)], strong)
+    const { outcomes, a, record } = await everywhere([...before, brings(strong), pays('five', weak), pays('six', held(weak)), pays('seven', strong), pays('eight', held(strong)), says({ ...rule, old: 5 }), says(rule), pays('again', last), says({ ...rule, from: good.signers.step }), pays('nine', last)], strong)
     // An entry that would end the source and does something too is refused, and changes nothing: only one that brings nothing else ends it
-    expect(outcomes).toEqual(['accepted', 'accepted', 'accepted', 'shown:ended', 'accepted', 'accepted', 'shown:ended', 'shown:ended', 'shown:ended', 'shown:ended', 'accepted', 'accepted'])
+    expect(outcomes).toEqual(['accepted', 'accepted', 'shown:ended', 'accepted', 'accepted', 'shown:ended', 'shown:ended', 'shown:ended', 'shown:ended', 'shown:ended', 'accepted'])
     expect(a).toEqual([['one', [W, 'stolen']], ['two', [W, 'stolen']], ['four', [W, 'stolen']], ['nine', [name(on.signers.step), 'last']]])
     expect(record.ended).toBeNull()
     // Where the stronger one came first there is nothing to stop for
-    expect((await everywhere([says(rule), pays('three', strong), pays('four', weak), pays('six', held(strong))], strong)).outcomes).toEqual(['accepted', 'accepted', 'shown:step', 'accepted'])
+    expect((await everywhere([says(rule), pays('three', strong), pays('four', weak), pays('six', held(strong))], strong)).outcomes).toEqual(['accepted', 'shown:step', 'accepted'])
   })
 
   it('in any order, with both rules', async () => {

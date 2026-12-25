@@ -6,7 +6,7 @@ import { Tree } from './index.js'
 import { walkSteps, type ShownStep } from './signers.js'
 import { A, AT, claimedSteps, code as codeKey, F, fill, idOf, keyOf, KEYS, laptop, madeStep, passkey, person, phone, service, tablet, thief, took, vote, type Person, type VoteSaid } from './path-check.fixture.js'
 import { after, AGAIN, at, inDomain, KINDS, other, ROW, RULE, show, type Said, source, src, STATE, stateTree, SWAP, TAKER } from './shown.fixture.js'
-import { checkShown, firstRecord, MAX_AHEAD_MS, MAX_HELD_ROOTS, readSourceRule, readWord, ShownKeyMissing, sourceValue, takeShown, wordValues, type ShownTaken, type SourceRecord, type SourceRule } from './shown.js'
+import { checkShown, firstRecord, goesOnFrom, MAX_AHEAD_MS, MAX_HELD_ROOTS, readSourceRule, readWord, ShownKeyMissing, sourceValue, takeShown, wordValues, type ShownTaken, type SourceRecord, type SourceRule } from './shown.js'
 
 const word = (of: SourceOf, root: Uint8Array, value: unknown) => readWord(of, root, value, keyOf)
 const take = (shown: ShownRows, record: SourceRecord | null = null, at: number | null = F + 50): ShownTaken => takeShown(shown, record, at, word)
@@ -137,6 +137,11 @@ describe('a source that the domain has a record of', () => {
     expect(stopped.ended).toEqual({ step: { number: 1, hash: good.signers.step.hash } })
     expect(stopped.roots.map(r => r.root)).toEqual([bytesToHex(fill(1))])
     for (const next of [over, { ...over, root: fill(1), word: null }]) expect(code(() => take(next, stopped))).toBe('shown:ended')
+    // A new rule goes on from the step that stopped the old one, and only for that same log. One that never stopped begins without a step
+    const from = goesOnFrom(stopped, stopped.rule.of)
+    expect(from).toEqual({ number: 1, hash: good.signers.step.hash })
+    expect(take(over, record({ stronger: 'stop', from })).record!.ended).toBe(null)
+    expect([goesOnFrom(stopped, [stopped.rule.of[0], 'another']), goesOnFrom(follow, follow.rule.of), goesOnFrom(undefined, stopped.rule.of)]).toEqual([null, null, null])
   })
 
   it('goes by no step that a sign-in alone made, until a key from before says yes to it or takes it back', () => {

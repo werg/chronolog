@@ -316,7 +316,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),
   remove_person: record({ accountId: may('account', account), seat: may('seat', of((v): v is readonly [string, number] => Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && SOURCE_NAME.test(v[0]) && Number.isSafeInteger(v[1]) && v[1] >= 0)) }, a => (a.accountId === undefined) !== (a.seat === undefined)),
   audience: record({ name: must('name', role), question: orNull('question', record<AudienceQuestion>({ caps: must('caps', caps(MAX_AUDIENCE_CAPS, 1)), target: must('target', target) })) }),
-  source: record({ name: must('name', sourceName), rule: orNull('rule', of((v): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array) && !Object.hasOwn(v, 'name'))) }),
+  source: record({ name: must('name', sourceName), domain: may('domain', domainOf), rule: orNull('rule', of((v): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array) && !Object.hasOwn(v, 'name'))) }),
   seated: record({
     source: must('source', sourceName), audience: must('audience', role),
     people: must('people', list(record<SeatShown>({ deviceHex: must('device', keyId), seat: must('seat', minutes), cohort: must('cohort', minutes), until: must('until', minutes), slots: must('slots', of((v): v is Uint8Array => v instanceof Uint8Array && v.length > 0 && v.length <= MAX_SLOT_BYTES)) }), 1, MAX_SEATED)),

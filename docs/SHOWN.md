@@ -12,7 +12,7 @@ An entry of the one log **shows** rows of the other: the rows, one short proof t
 It is checked before any program runs. Everybody who has the entry comes to the same answer, with nothing but the entry, so nobody has to reach or trust the other log's service.
 
 In all three the reading log first gives the other one a name, with `setSource(name, …)`. That is a **source** (§4). An owner or
-admin does it, or, for one domain's programs, whoever may `bind` there. `setSource(name, null)` undoes it.
+admin does it, or, for one domain's programs, whoever may `bind` there. Where a quorum decides about the programs (`gated` with `bind`), it decides about this as well. `setSource(name, null)` undoes it.
 
 The examples below are whole programs but for their first lines, and are run by the tests: [`people-from-home`](../examples/people-from-home.mjs),
 [`row-from-another-log`](../examples/row-from-another-log.mjs), [`release-line`](../examples/release-line.mjs). What they share is in [`logs.mjs`](../examples/logs.mjs): one service, a new
@@ -170,8 +170,8 @@ assert.equal((await paid()).rejectionCode, 'shown:taken')
 console.log('and no other with the same payment')
 ```
 
-- `for: 'app'` names the domain of the shop whose programs are shown the rows. That domain keeps the source itself. Without `for` a source is for people and releases, and the
-  authority keeps it.
+- `for: 'app'` names the domain of the shop whose programs are shown the rows. The log's authority says it, like which programs run there, and the domain keeps the record of what it
+  has seen. Without `for` a source is for people and releases.
 - A payment is a map, and a map is shown as how many members it has. So the two members that the shop needs are rows of their own. All three share one proof.
 - `taker` says that the row is taken here: by the state of the topic `orders`, once and for all. A row that is only read, like a price, has `taker: null`.
 - **The program looks at `of` and `path`,** since whoever wrote the entry chose them.
@@ -313,7 +313,8 @@ waits for an administrator.
 
 ## 4. A source and its record
 
-A domain says once by whom it goes, and from then on entries name that source. `setSource` writes `["say/0", "source", rule]`:
+The log's authority says once by whom a domain goes, and from then on entries name that source. `setSource` writes `["say/0", "source", { name, domain, rule }]`. An entry of the domain itself says nothing
+of the kind and is refused (`ENTRY_SAYS`): or whoever may bind would do alone what may take several. The `rule`, with its `name`:
 
 | | |
 |---|---|
@@ -328,15 +329,15 @@ A domain says once by whom it goes, and from then on entries name that source. `
 | `stronger` | `"follow"` or `"stop"`: what happens when the other log goes over to a stronger step |
 | `from` | `null`: the genesis. Or the step to go on from; nothing takes the place of that one here |
 
-It never asks for less than the other log's own list does. `{ name }` alone takes the source back: the record is then `null`. The record is the topic `source/<name>` of the domain. No program changes it, and it stands in
+It never asks for less than the other log's own list does. `rule: null` takes the source back. The record is the topic `source/<name>` of the domain, there from the first root shown on, and it stays when the source is taken back. No program changes it, and it stands in
 the state with a proof like any other topic:
 
 | | |
 |---|---|
-| `rule` | As it was said. Said anew, the record begins anew |
+| `rule` | As it was said. By another rule the record begins anew. By the same it goes on, also after the source was taken back |
 | `steps` | The last 16 steps seen, with the keys behind each, its time, and how long a stronger one can take its place |
 | `roots` | The newest roots, with their times, step and weight: those at most `old` before the newest, never more than 16. `weight` means that at least so much is shown to have signed |
-| `ended` | `null`, or why the source counts for nothing: until its rule is said anew, or until the next step if it was for two roots of one time |
+| `ended` | `null`, or why the source counts for nothing: until a rule names in `from` the step to go on from, or until the next step if it was for two roots of one time. `setSource` fills `from` in by itself |
 
 - **A root that comes with its word counts whenever it is within `old` of the newest,** whether the record still holds it or not. Being held only saves
   sending the word again.
@@ -416,7 +417,7 @@ A device checks the signatures of a word once and remembers it, whoever brings i
 | `shown:root` | The record doesn't hold this root |
 | `shown:early` | The root is of a time more than a minute after the entry's date |
 | `shown:old` | Too old by the rule, or a row that could only be taken earlier |
-| `shown:ended` | The source counts for nothing until its rule is said anew, or its log's next step is shown |
+| `shown:ended` | The source counts for nothing until a rule names the step to go on from (§4), or its log's next step is shown |
 | `shown:source` | The domain has no such source |
 | `shown:path` | The source doesn't count for that path, or nothing stands where something is to be taken |
 | `shown:proof` | The proof doesn't lead from the root to these rows |

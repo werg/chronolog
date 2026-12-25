@@ -33,7 +33,7 @@ export interface SourceRule {
   /** The step to go on from; null: the source's genesis. */
   readonly from: StepName | null
 }
-/** Why a source counts for nothing until its rule is said anew: two roots for one time, or a step that took the place of one that was seen. */
+/** Why a source counts for nothing until a rule names the step to go on from: two roots for one time, or a step that took the place of one that was seen. */
 export type SourceEnd = { readonly split: readonly [string, string] } | { readonly step: StepName }
 /** A step of a source as it was seen here. */
 export interface SeenStep extends StepName {
@@ -54,16 +54,25 @@ export const MAX_AHEAD_MS = 60_000
 /** A record keeps so many steps, so that a word under one of them still counts while the source goes on. */
 export const MAX_HELD_STEPS = 16
 
+/**
+ * The step for `from` by which a new rule for that same log goes on where the `record` of the old one stopped (null: nothing stopped it, or that log is at its beginning).
+ * `setSource` names it in the rule it writes, so whoever decides about that rule sees which step it takes for true.
+ */
+export function goesOnFrom(record: unknown, of: readonly [logId: string, domain: string]): SourceRule['from'] {
+  if (!isRecord(record) || record.ended == null) return null
+  const { rule, ended, steps } = record as unknown as SourceRecord, last = ended !== null && 'step' in ended ? ended.step : steps.at(-1)!
+  return last.number === 0 || rule.of[0] !== of[0] || rule.of[1] !== of[1] ? null : { number: last.number, hash: last.hash }
+}
 export const firstRecord = (rule: SourceRule): SourceRecord => ({ rule, steps: [{ ...rule.from ?? NO_STEP, made: null }], roots: [], ended: null })
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v) && !(v instanceof Uint8Array)
 const isMs = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0
 
-/** What an entry says of a source, `["say/n", "source", value]`: its name and its rule, with every hash as bytes. */
+/** What a log's authority says of a source: its name and its rule, with every hash as bytes. */
 export const sourceValue = (name: string, { of: [log, domain], who, from, ...rule }: SourceRule): Readonly<Record<string, unknown>> =>
   ({ name, ...rule, of: [hexToBytes(log), domain], who: who === null ? null : who.map(hexToBytes), from: from === null ? null : { number: from.number, hash: hexToBytes(from.hash) } })
 
-/** The same read back, if it can be a rule. A name alone: the domain goes by that source no longer. */
+/** The same read back, if it can be a rule. A name alone: that source is gone. */
 export function readSourceRule(v: unknown): { readonly name: string; readonly rule: SourceRule | null } | null {
   if (isRecord(v) && Object.keys(v).join() === 'name') return typeof v['name'] === 'string' && SOURCE_NAME.test(v['name']) ? { name: v['name'], rule: null } : null
   if (!isRecord(v) || Object.keys(v).sort().join() !== 'age,at,from,name,need,of,old,sample,stronger,who') return null
@@ -345,7 +354,7 @@ function overtaken(steps: readonly SeenStep[], { step, throughMs }: Pick<HeldRoo
 export function takeWord(record: SourceRecord, word: Word, at: number | null = null, barred: readonly string[] = []): { readonly record: SourceRecord; readonly held: HeldRoot; readonly settled: boolean } {
   const { rule, ended } = record, on = goOn(record.steps, word.through), step = plainStep(word.through.at(-1)!)
   // Of two roots for one time one signer lied. The next step says who signs from then on
-  if (ended !== null && !('split' in ended && on !== null && !sameStep(on.steps.at(-1)!, record.steps.at(-1)!))) throw new ShownError('shown:ended', 'this source counts for nothing until its rule is said anew')
+  if (ended !== null && !('split' in ended && on !== null && !sameStep(on.steps.at(-1)!, record.steps.at(-1)!))) throw new ShownError('shown:ended', 'this source counts for nothing until a rule names the step to go on from')
   if (word.early === undefined) assertEnough(word, rule)
   const fresh = on === null || on.fresh === 0 ? [] : word.madeBy.slice(-on.fresh), settled = fresh.includes(null), out = (id: string) => !settled && barred.includes(id)
   if (word.by.some(out)) throw new ShownError('shown:word', 'one of those who signed was put out there')
@@ -375,7 +384,7 @@ export function takeWord(record: SourceRecord, word: Word, at: number | null = n
 
 /** The root that a record holds, or why it doesn't. */
 export function heldRoot({ roots, ended }: SourceRecord, root: Uint8Array): HeldRoot {
-  if (ended !== null) throw new ShownError('shown:ended', 'this source counts for nothing until its rule is said anew')
+  if (ended !== null) throw new ShownError('shown:ended', 'this source counts for nothing until a rule names the step to go on from')
   const hex = bytesToHex(root), held = roots.find(r => r.root === hex)
   if (held === undefined) throw new ShownError('shown:root', 'the source\'s record does not hold this root')
   return held

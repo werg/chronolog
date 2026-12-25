@@ -9,7 +9,7 @@ import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-key
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName, concatBytes } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot, readVote } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot, readVote } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import {
   ContentAddressedStore,
@@ -41,7 +41,7 @@ import { hkdfSha256 } from '@chronolog/crypto'
 import { LISTED_AT_ONCE, voteOf, type Vote } from './vote-book.js'
 import { shownCheck } from './shown-check.js'
 import * as Decides from './authority-decides.js'
-import { logOf, type AuthorityCheck } from './authority-sources.js'
+import { needsSources, logOf, type AuthorityCheck } from './authority-sources.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { earlyBetween, newsBetween, type EarlyAuthority, type SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
@@ -1871,7 +1871,7 @@ export class LogService {
 
   /** What checks what these entries of the authority show of other logs: with `keys` and those that came with earlier ones (`#storeEntry`). */
   async #checkOfShown(logId: string, entries: readonly LogEntry[], keys: readonly WholeKey[] = [], quorum: QuorumConfig | null = null): Promise<AuthorityCheck | undefined> {
-    const showing = entries.filter(bringsSource)
+    const showing = entries.filter(needsSources)
     if (showing.length === 0 && !decidesMore(quorum) && !entries.some(setsMore)) return undefined
     const known = await this.#keysOf(logId, [...new Set(showing.flatMap(e => signersIn(e).map(id => bytesToHex(id) as PrincipalId)))])
     const beside = keysBeside(keys)
@@ -2705,8 +2705,7 @@ export class LogService {
         if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)
         if (standing.joins === undefined) guest = standing
       }
-      // An entry of a public domain says whom it lets in and nothing else that only the authority says
-      if (said?.says.some(({ relation }) => relation !== 'source') === true) return refuse('UNAUTHORIZED', 'ENTRY_SAYS: only entries of the authority say anything of the log')
+      if ((said?.says.length ?? 0) > 0) return refuse('UNAUTHORIZED', 'ENTRY_SAYS: only entries of the authority say anything of the log')
     }
 
     // A fold may read the content an entry declares, and every reader fetches it from here: so one

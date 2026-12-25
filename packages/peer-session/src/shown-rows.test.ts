@@ -7,9 +7,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { checkedRows } from './approval-shown.js'
 import { testApprovalWindow } from './approved-by.js'
 import { admitAs } from './datalog-authority.js'
-import { sealed, written } from './entries.fixture.js'
+import { give, handIn, said, sealed, written } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
-import { LogApplicationSession } from './log-application.js'
+import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import type { ShowRow } from './show-rows.js'
@@ -49,6 +49,11 @@ type Page = Awaited<ReturnType<typeof page>>
 /** Rows of `page` as somebody else gets them. */
 async function shows({ app }: Page, rows: readonly ShownRow[], as?: string, neighbours = false): Promise<ShownWithKeys> {
   return (await app.show('app', rows, { ...(as === undefined ? {} : { as }), neighbours }))!
+}
+/** The log's authority says that `domain` goes by `log` under the name `shop`. */
+async function ruled(session: LogSession, domain: string, log: string): Promise<void> {
+  const { name, ...said } = sourceValue('shop', rule(log))
+  expect(await session.submitAuthority([{ relation: 'source', name: name as string, domain, rule: said }])).toMatchObject({ ok: true })
 }
 const rule = (log: string, more: Partial<SourceRule> = {}): SourceRule =>
   ({ of: [log, 'app'], at: [['topic', 'prices']], need: null, who: null, sample: null, old: 60_000, age: null, stronger: 'follow', from: null, ...more })
@@ -219,7 +224,7 @@ it('a source that a domain keeps for its programs counts until it is taken back,
   expect(await pays('d')).toBe('accepted')
   // Every device comes to it, and the state with a source taken back is signed and shown like any other
   await here.app.setSource('shop', null, { for: 'app' })
-  await here.final(9)
+  await here.final(4)
   const root = await here.app.show('app', [{ path: ['topic', 'source/shop'], taker: null }])
   expect(root).not.toBeNull()
   const other = await here.device(createLogIdentity())
@@ -227,9 +232,42 @@ it('a source that a domain keeps for its programs counts until it is taken back,
   await expect(other.setSource('shop', is, { for: 'app' })).rejects.toThrow(/UNAUTHORIZED/u)
 }, 60_000)
 
+it('where several decide about the programs, they decide whom these go by, and nobody alone, not even the owner', async () => {
+  const shop = await page('prices', false), other = await page('prices', false), here = await page('payments', false), second = createLogIdentity(), is = { logId: shop.log, domain: 'app' }
+  await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
+  await shop.final(1)
+  await here.app.admitMember({ principalHex: second.id, role: 'admin', accountId: 'ben' })
+  await here.app.setSource('shop', is, { for: 'app' })
+  expect(await here.app.setQuorum({ gated: ['bind', 'govern'], need: 2, approvers: 'holders:bind' })).toBe(null)
+  const ben = await here.device(second), shown = await shows(shop, [PRICE], 'shop')
+  const pays = async (key: string) => { const { outcome, rejectionCode } = await (await here.app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key } }], shown })).materialized(); return rejectionCode ?? outcome }
+  expect(await pays('a')).toBe('accepted')
+  // Another log under that name, or none, takes both
+  const asked: unknown[] = []
+  for (const app of [here.app, ben]) for (const to of [{ ...is, logId: other.log }, null]) await app.setSource('shop', to, { for: 'app' }).catch((e: unknown) => asked.push(e))
+  expect(asked.map(isQuorumRequired)).toEqual([true, true, true, true])
+  // Nor is there a way around it, by an entry of the domain that says so
+  const said = sourceValue('shop', rule(other.log)), entry = written(here.owner, { logId: here.log, domain: 'app', at: Date.now(), commands: [], says: [{ relation: 'source', value: said }] })
+  expect(await handIn(here.host, here.log, { domain: 'app', ...entry })).toMatchObject({ ok: false, code: 'UNAUTHORIZED', reason: expect.stringContaining('ENTRY_SAYS') })
+  await here.app.sync()
+  expect(await pays('b')).toBe('accepted')
+  const { proposalId } = await here.app.propose((asked[0] as QuorumRequiredError).assertions)
+  await ben.sync()
+  expect(await pays('c')).toBe('accepted')
+  expect(await ben.endorse(proposalId)).toEqual({ proposalId, applied: true })
+  await here.app.sync()
+  expect(await pays('d')).toBe('shown:word')
+  // So does a device that never heard of a source before: what a voice carries out it judges like all others
+  const third = createLogIdentity()
+  await here.app.admitMember({ principalHex: third.id, role: 'writer', accountId: 'cat' })
+  const fresh = await here.device(third), goesBy = (app: LogApplicationSession) => app.session.authority!.latest().registers.domainSources.get('shop/app')
+  expect(goesBy(fresh)).toEqual(goesBy(ben))
+  expect(goesBy(here.app)).toEqual(goesBy(ben))
+}, 60_000)
+
 it('whoever guards a program guards the names it goes by, too: another log behind one takes an approval, given in a window that shows it', async () => {
   const origin = 'https://home.example', window = testApprovalWindow({ origin }), owner = createLogIdentity(), shop = await page('prices', false)
-  const here = await page('payments', true, false, { owner, passkey: (await window.key(owner.id)).id }), is = { logId: shop.log, domain: 'app' }, sources = () => here.app.session.getEngine('app').hasTopic('source/shop')
+  const here = await page('payments', true, false, { owner, passkey: (await window.key(owner.id)).id }), is = { logId: shop.log, domain: 'app' }, sources = () => here.app.session.authority!.latest().registers.domainSources.has('shop/app')
   // Where nothing of the domain is guarded, whoever may bind there says it
   const helper = createLogIdentity()
   expect((await here.app.session.submitAuthority(admitAs(helper.id, 'admin', 'helper'))).ok).toBe(true)
@@ -240,21 +278,21 @@ it('whoever guards a program guards the names it goes by, too: another log behin
   await here.app.setApproval({ origin, on: ['branch:main', 'topic:payments'] }, { approved: window.approver })
   await other.sync()
   // Only the program is named, and nobody changes what it goes by alone, neither its owner nor one who may bind
-  for (const app of [here.app, other]) for (const name of ['shop', 'stock']) await expect(app.setSource(name, is, { for: 'app' })).rejects.toMatchObject({ code: `APPROVAL_REQUIRED:source/${name}` })
+  for (const app of [here.app, other]) for (const name of ['shop', 'stock']) await expect(app.setSource(name, { ...is, old: 1 }, { for: 'app' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
   expect(sources()).toBe(false)
   await here.app.setSource('shop', is, { for: 'app', approved: window.approver })
   expect(sources()).toBe(true)
   expect(window.shown.at(-1)!.writes[0]).toMatchObject({ title: 'Change which log shop is?', facts: expect.arrayContaining([['For the programs of', 'app'], ['Log', shop.log]]) })
-  await expect(here.app.setSource('shop', null, { for: 'app' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED:source/shop' })
+  await expect(here.app.setSource('shop', null, { for: 'app' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
 }, 60_000)
 
-it('the rule of a source is said by whoever may bind, and its record stands in the state', async () => {
+it('the rule of a source is said in the authority, and its record stands in the state of the domain', async () => {
   const shop = await page('prices', false), here = await page('payments', false)
   await shop.app.write('prices', 'set', { key: 'tea', value: 1 })
   await shop.final(1)
-  await here.app.session.authorSource('app', { rule: sourceValue('shop', rule(shop.log)) })
+  await ruled(here.app.session, 'app', shop.log)
   await here.app.session.authorSource('app', { shown: await shows(shop, [], 'shop') })
-  const { base } = await (async () => { await here.final(2); return (await here.app.session.exportCheckpoint('app'))! })(), checkpoint = (await here.app.session.signCheckpoint(base))!
+  const { base } = await (async () => { await here.final(1); return (await here.app.session.exportCheckpoint('app'))! })(), checkpoint = (await here.app.session.signCheckpoint(base))!
   const row = await here.app.session.showRows(checkpoint, base, [{ path: ['topic', 'source/shop', 'roots', 0, 'throughMs'], taker: null }, { path: ['topic', 'source/shop', 'rule', 'of', 0], taker: null }])
   expect(row.rows[0]!.proof.length).toBeGreaterThan(0)
   expect(row.rows[0]!.of).toEqual([hexToBytes(here.log), 'app'])
@@ -357,13 +395,19 @@ it('a batch program receives checked shown rows, takes a row once, and leaves th
     expect(calls).toBe(0)
 
     // Register source `'shop'` for domain `'bank'`
-    await session.authorSource('bank', { rule: sourceValue('shop', rule(shop.log)) })
+    await ruled(session, 'bank', shop.log)
     const good = await shows(shop, [take], 'shop')
 
     // When the batch program refuses, the `shown:taken` mark is not consumed
     expect(await submit(0, good)).toBe('too_low')
     expect(calls).toBe(1)
     expect(seen[0]).toMatchObject([{ of: 'shop', by: { weight: 1, step: { number: 0 } }, rows: [{ path: take.path, found: 'value', value: 5, taken: take.taker }] }])
+
+    // Nor does it run for an entry that says beside its command whom the domain goes by
+    const says = written(owner, { logId: genesis.logId, domain: 'bank', at: session.nextAuthorTime('bank'), commands: [{ topic: 'vault', command: 'entry', input: Uint8Array.of(1) }], says: [{ relation: 'source', value: sourceValue('shop', rule(shop.log)) }] })
+    await give(session, 'bank', [says])
+    expect(session.getEngine('bank').getOutcome(said(says.entry).id, 0)).toMatchObject({ status: 'rejected', reason: 'ENTRY_SAYS' })
+    expect(calls).toBe(1)
 
     // Now accept: consumes the mark and records the root in `source/shop`
     expect(await submit(1, good)).toBe('accepted')

@@ -7,7 +7,7 @@ import type { VotersThen } from './voting-periods.js'
 import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import { type Ballot, SOURCE_TOPICS, type GuestStanding, type LogEntry } from '@chronolog/kernel'
+import type { Ballot, GuestStanding, LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
@@ -38,6 +38,7 @@ import { domainFactKey, factsNamedIn, signedInAs, trusting,
   type AuthorityFoldSession,
   type BindRegister,
   type GuestEntry,
+  domainSourceKey,
 } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
@@ -494,6 +495,11 @@ export class LogAuthorityView {
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
   }
 
+  /** By which rule `domain` goes by another log under this name (`AuthorityOracle.source`). */
+  source(domain: string, name: string, cutTimeMs: number, placeMs?: number): Readonly<Record<string, unknown>> | null {
+    return this.atTime(cutTimeMs, placeMs).registers.domainSources.get(domainSourceKey(domain, name)) ?? null
+  }
+
   /** Whether `principalHex` writes anything now, in `domain` or on the whole page (`holdsWithin`). */
   writes(principalHex: string, domain?: string): boolean {
     const at = this.latest()
@@ -588,7 +594,7 @@ export class LogAuthorityView {
   approved(entry: LogEntry, topic: string, cutTimeMs: number, domain: string, placeMs?: number): boolean | undefined {
     const { registers } = this.atTime(cutTimeMs, placeMs), { approval } = registers
     if (approval === null) return undefined
-    const guarded = approval.on.includes(topicTarget(topic)) || (topic.startsWith(SOURCE_TOPICS) && [...registers.bindings.values()].some(b => b.domain === domain && b.topics.some(t => approval.on.includes(topicTarget(t)))))
+    const guarded = approval.on.includes(topicTarget(topic))
     return guarded ? approvedHere(registers, entry) : undefined
   }
 
