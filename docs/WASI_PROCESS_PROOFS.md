@@ -284,23 +284,23 @@ for a module that imports it; the `posix/v1` host refuses the call, so a run tha
 Cycle counts are exact. Times are upper bounds, since the computers ran other jobs too; those that name
 no computer are from one with 16 threads and 30 GB.
 
-**posix/v1 runs** (statement v2), with the reference image `5f8c0232…` and jets of the translator
-`681ffc1a…`. Proved on 2026-12-23 with `r0vm` 3.1.0 on an ARM computer, on 6 of its cores and without a
-graphics card. Rows without a time were only executed.
+**posix/v1 runs** (statement v2), with the reference image `214f7d54…` and jets of the translator
+`5e5961b7…`. Proved on 2026-12-25 with `r0vm` 3.1.0 on 4 threads of an x86-64 computer, without a
+graphics card and beside other work. Rows without a time were only executed.
 
-| Run | Fuel used | Engine | User / total cycles | Segments | Running | Proving the segments | Joining them | In all |
-| --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,104 | reference | 1,101,600 / 1,835,008 | 4 (po2 19) | | | | |
-| | | jet | 266,177 / 524,288 | 1 (po2 19) | 0.02 s | 51 s | 11 s | 1 min 02 s |
-| `drive-cat` (121 KB Rust `tool` module) | 18,159 | reference | 42,453,052 / 48,758,784 | 47 (po2 20) | | | | |
-| | | jet | 864,492 / 1,572,864 | 2 (po2 20) | | | | |
-| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,397,209 / 3,670,016 | 4 (po2 20) | 0.07 s | 6 min 33 s | 1 min 15 s | 7 min 48 s |
-| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 21,714 | reference | 42,820,692 / 49,283,072 | 47 (po2 20) | | | | |
-| | | jet | 833,442 / 1,572,864 | 2 (po2 20) | 0.06 s | 2 min 47 s | 33 s | 3 min 19 s |
+| Run | Fuel used | Engine | User / total cycles | Segments | In all |
+| --- | ---: | --- | ---: | --- | ---: |
+| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,079 | reference | 1,179,255 / 2,097,152 | 4 (po2 19) | |
+| | | jet | 269,827 / 524,288 | 1 (po2 19) | 5 min 38 s |
+| `drive-cat` (121 KB Rust `tool` module) | 14,032 | reference | 50,329,990 / 57,671,680 | 55 (po2 20) | |
+| | | jet | 869,177 / 1,572,864 | 2 (po2 20) | |
+| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,449 | reference | 2,753,011 / 4,325,376 | 9 (po2 19) | 49 min 48 s |
+| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 16,744 | reference | 50,725,121 / 57,671,680 | 55 (po2 20) | |
+| | | jet | 839,043 / 1,572,864 | 3 (po2 19) | 12 min 05 s |
 
-Over 80% of the time is the proof of the segments: about 1 min 50 s for a full one of 2^20 cycles, half
-of that for 2^19. Joining takes about 11 s for each segment, to make its proof one that can be joined, and 11 s for each
-join. Peak memory was 4.8 GB at po2 19 and 9.6 GB at po2 20, and every receipt is about 225 KB. The
+Nearly all of the time is the proof of the segments, and it grows with the total cycles. An ARM computer
+with 6 free cores took between a quarter and a sixth of these times for an earlier guest. Peak memory was 4.8 GB at
+po2 19 and 9.6 GB at po2 20, and every receipt is about 225 KB. The
 `drive-mv-dir` jet proves the one `move` a one-shot run stages for a directory rename. The committed
 receipts are `proofs/wasi/fixtures/proofs/notes-jet` and `drive-mv-dir-jet` (jets) and
 `proofs/wasi/fixtures/proofs/pipeline` (reference), each verified in `wasi-process-proof.test.ts`.
@@ -525,13 +525,29 @@ Chromium, and Cloudflare `workerd`).
 ### Prover Worker, On-Log Plumbing & In-OS `zk`
 
 - **Warm worker (`wasi-sp1-prover serve`)**: Enforces 16 MiB body cap (`413`), 64 KiB header cap,
-  30 s read timeout (`408`), and optional constant-time Bearer token auth (`--bearer-token` /
-  `CHRONOLOG_SP1_PROVER_TOKEN`, returning `401` on unauthorized `POST`s while keeping `GET /health`
-  open). Exposes `/health`, `/vk`, `/prove`, `/prove-batch`, and `/prove-chain`, mirrored by
-  `createSp1ProverClient`.
-- **Cold-CAS & authority gating**: `DerivationTable` prefetches missing proof blob DAGs and drive
-  Prolly nodes before adoption; `LogSession` and `PastReads` filter `DerivationClaimIndex.vkAttestations`
-  through live `authorityView` + withdrawn-entry checks on both the entry author and inner signed claim.
+  30 s read timeout (`408`), bounded queue backpressure (`--max-queue-depth`, returning `503` +
+  `Retry-After: 5`), client-disconnect cancellation before burning GPU time, and optional
+  constant-time Bearer token auth (`--bearer-token` / `CHRONOLOG_SP1_PROVER_TOKEN`, returning `401`
+  on unauthorized `POST`s while keeping `GET /health` and `GET /metrics` open). Exposes `/health`,
+  `/metrics`, `/vk`, `/prove`, `/prove-batch`, `/prove-chain`, `/prove-compile`, and
+  `/prove-quantum-step`, mirrored by `createSp1ProverClient`.
+- **On-log plumbing & opt-in orchestration**: `DerivationClaimIndex` auto-ingests
+  `chronolog-wasi-process-proof/v2`, `chronolog-wasi-process-batch-proof/v1`,
+  `chronolog-wasi-sp1-vk/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
+  `chronolog-wasi-process-chain-proof/v1`; `DerivationTable` prefetches missing proof/compile blob
+  DAGs and drive Prolly nodes from cold CAS; `LogSession` and `PastReads` filter VK attestations
+  through live `authorityView` + withdrawn-entry checks and support opt-in background proving via
+  `modules.derive.sp1Prover`.
+- **Host extensions & quantum VFS**: `wasi-sp1-base` supports `chronolog_proc.inflate_raw`,
+  recursive `chronolog_proc.zk_verify` (with `CGZ1` + Adler-32 validation), and `chronolog_proc.cas_get`
+  / `cas_put` (via hash-verified `SP1X` `admittedCas` trailer without modifying `proofs/wasi/core/`).
+  `wasi-sp1-quantum` supports both `CHQW` v1 and `/mnt` read-only VFS `CHQ2` v2 + `chronolog_proc.sha256`
+  with persistent open file descriptors across `CQCK` v2 checkpoints.
+- **4-layer verification & CI**: Layer 1 `specs/tla/Sp1ProofTrust.tla`, Layer 3 `DstCluster`
+  revocation/withdrawal/compile/chain replication (`wasi-process-sp1-replication.test.ts`), Layer 4
+  Lean 4 `ChronologCore.lean` (`chain_telescope`, `chain_append_valid`, `revocation_monotone`,
+  `compile_binding_authorizes`, verified by `nanoda-lean4.wasm`), and `.github/workflows/process-proof.yml`
+  (`sp1-guests` two-path ELF reproducibility matrix via `node tools/build-sp1-guests.mjs --guest all --check`).
 - **In-OS `zk verify`**: Verifies `chronolog-wasi-process-proof/v2` (`risc0-wasi/v1` + `sp1-rv64-wasi/v1`),
   `chronolog-wasi-process-batch-proof/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
   `chronolog-wasi-process-chain-proof/v1` (`--step-vk`, `--compiler-vk`, `--aggregator-vk`).

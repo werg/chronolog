@@ -6,8 +6,8 @@
 //! committing a canonical `chronolog-wasi-quantum-step/v1` JSON journal that chains directly into
 //! `wasi-sp1-aggregator` (`CHCH`) and verifies in `wasi-sp1-verifier`.
 //!
-//! Witness layout (`CHQW`, 4 bytes):
-//! - `b"CHQW"` (4)
+//! Witness layout (`CHQW` v1 or `CHQ2` v2):
+//! - `b"CHQW"` or `b"CHQ2"` (4)
 //! - `max_memory_bytes: u64 LE`
 //! - `step_index: u64 LE`
 //! - `max_step_fuel: u64 LE`
@@ -15,6 +15,7 @@
 //! - `prev_ram_len: u32 LE` + `prev_ram`
 //! - `prev_ckpt_len: u32 LE` + `prev_ckpt` (`0` on `step_index == 0`)
 //! - `stdin_len: u32 LE` + `stdin_chunk`
+//! - (`CHQ2` only) `drive_count: u32 LE` + `(path_len: u32 LE || path_utf8 || data_len: u32 LE || data)*`
 
 #![no_std]
 #![no_main]
@@ -22,7 +23,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use chronolog_wasm_compiler::exec::{decode_quantum_witness, run_quantum_step};
+use chronolog_wasm_compiler::exec::{decode_quantum_witness_v2, run_quantum_step_with_drive};
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
@@ -188,11 +189,11 @@ pub extern "C" fn rust_main() -> ! {
     let (witness_words, witness_len) = read_witness_words();
     let input =
         unsafe { core::slice::from_raw_parts(witness_words.as_ptr() as *const u8, witness_len) };
-    let witness = decode_quantum_witness(input).unwrap_or_else(|_| syscall_halt(2));
+    let witness = decode_quantum_witness_v2(input).unwrap_or_else(|_| syscall_halt(2));
     if witness.module.is_empty() {
         syscall_halt(2);
     }
-    let result = run_quantum_step(
+    let result = run_quantum_step_with_drive(
         witness.module,
         witness.max_memory_bytes,
         witness.step_index,
@@ -200,6 +201,7 @@ pub extern "C" fn rust_main() -> ! {
         witness.prev_ram,
         witness.prev_checkpoint,
         witness.stdin_chunk,
+        witness.drive_files,
     )
     .unwrap_or_else(|_| syscall_halt(3));
     commit_journal_and_halt(&result.journal)

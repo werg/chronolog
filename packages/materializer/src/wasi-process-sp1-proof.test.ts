@@ -752,4 +752,31 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   }, 30_000)
+
+  it('verifies provable chronolog_proc.cas_get & cas_put on SP1 Mode B via SP1X admittedCas trailer', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const seedHash = await cas.put(new TextEncoder().encode('chronolog-sp1-cas-payload'), [], 'public')
+    const wasm = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/sp1-ext/cas-get-smoke.wasm', import.meta.url)))
+    const fx = readSp1Fixture('cas-get-smoke')
+    const program = casRef((await putBlobDag(cas, wasm, 'public')).hash)
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 50_000_000, maxMemoryBytes: 524_288 }
+    const inputs = { args: ['cas-get-smoke'], stdin: '', cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) }
+    // Default posix/v1 profile still refuses cas_get/cas_put
+    await expect(runWasiProcessForProof({ cas, descriptor, inputs, context: { seed: casRef(seedHash) }, partition: 'public' }))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.cas_get')
+    // SP1 host-extension opt-in captures admittedCas and matches the GPU-proved journal bit-for-bit!
+    const run = await runWasiProcessForProof({ cas, descriptor, inputs, context: { seed: casRef(seedHash) }, partition: 'public', allowSp1HostImports: true })
+    expect(run.input.admittedCas?.length).toBeGreaterThanOrEqual(1)
+    expect(fx.journalText).toBe(run.journal)
+    const proof = await putWasiProcessProof(cas, {
+      profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex,
+      sp1: {
+        format: 'chronolog-wasi-sp1-build/v1', modules: [run.statement.module], maxMemoryBytes: run.statement.maxMemoryBytes,
+        compiler: PINNED_SP1_COMPILER, baseHost: PINNED_SP1_BASE_HOST, vkHash: fx.vkHex,
+      },
+      receipt: fx.receipt, journal: fx.journalText, executables: run.invocation.executables, output: run.output, reads: run.observed,
+    })
+    const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, { trustedJetImages: new Set([fx.vkHex]) })
+    expect(String((adopted.output as { stdout?: string }).stdout)).toMatch(/^chronolog-sp1-cas-payload:[0-9a-f]{64}\n$/u)
+  }, 120_000)
 })

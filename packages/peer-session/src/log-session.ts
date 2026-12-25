@@ -1287,6 +1287,13 @@ export class LogSession {
   readonly #overturnedDomains = new Set<string>()
   /** Executed answers an attesting session has yet to publish claims for (`publishAttestations`). */
   readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string }>()
+  /** Background opt-in SP1 prover queue (`modules.derive.sp1Prover`): deduplicated by drvHash, concurrency 1. */
+  readonly #sp1ProverSeen = new Set<string>()
+  readonly #sp1ProverQueue: { readonly domain: string; readonly answer: DerivationAnswer }[] = []
+  readonly #sp1AttestedVks = new Set<string>()
+  #sp1ProverDraining: Promise<void> | null = null
+  #sp1ProverAbort: AbortController | null = null
+  #sp1ProverClosed = false
   /** Entry ids authored with `attest: 'deferred'` whose executed answers should be published when folded. */
   readonly #deferredAttestFacts = new Set<string>()
   /** Non-zero while folding an unpublished local branch (cache answers, never queue parent attestations). */
@@ -1778,6 +1785,7 @@ export class LogSession {
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
           proofs: drvHash => claims.proofs(drvHash, label),
           vkAttestations: () => claims.vkAttestations(label, c => this.#claimAllowed(c)),
+          compileProofs: () => claims.compileProofs(label),
           claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
           // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`)
           ...(derive?.deferUnclaimedMs === undefined || derive.policy.mode !== 'trust' ? {} : { defer: {
@@ -1828,6 +1836,9 @@ export class LogSession {
             // against the signed entry once authoring completes.
             if ((derive?.attest === true || derive?.attest === 'deferred') && a.basis === 'executed' && this.#suppressPendingAttestations === 0) {
               this.#pendingAttestations.set(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a })
+            }
+            if (derive?.sp1Prover !== undefined && !isPrivate && a.basis === 'executed' && a.profile === 'wasi-proc-v3' && this.#suppressPendingAttestations === 0) {
+              this.#enqueueSp1Proof(binding.domain, a)
             }
           },
           onUse: (a, factId) => {
@@ -2375,6 +2386,9 @@ export class LogSession {
     if (this.#closing !== null) return this.#closing
     this.#writers?.stopWatching()
     this.#idle?.close()
+    this.#sp1ProverClosed = true
+    this.#sp1ProverQueue.length = 0
+    this.#sp1ProverAbort?.abort()
     this.#declaredContent.close()
     this.#retries.close()
     if (this.#deferredFoldTimer !== null) {
@@ -2390,6 +2404,7 @@ export class LogSession {
     }
     this.#members.close()
     this.#closing = (async () => {
+      if (this.#sp1ProverDraining !== null) await this.#sp1ProverDraining.catch(() => undefined)
       // A write or peer ingest started before close is running from its call on (`#startRunning`),
       // though it takes its domain's lock only later: a write once it is signed, with the turn's
       // other writes (`signAuthored`), an ingest once its entries are checked. Wait for every one,
@@ -6753,6 +6768,137 @@ export class LogSession {
   /** Whether this device executed steps it has not claimed yet: the next sync signs and sends the claims. */
   get owesClaims(): boolean {
     return this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0
+  }
+
+  /** Enqueue a public-domain `wasi-proc-v3` derivation for opt-in background SP1 proving (deduplicated by drvHash, concurrency 1). */
+  #enqueueSp1Proof(domain: string, answer: DerivationAnswer): void {
+    if (this.#sp1ProverClosed || this.#closing !== null || this.#deriveOptions?.sp1Prover === undefined) return
+    const inputs = answer.request.inputs
+    if (inputs !== null && typeof inputs === 'object' && !Array.isArray(inputs) && 'quantum' in inputs &&
+      inputs.quantum !== null && typeof inputs.quantum === 'object' && !Array.isArray(inputs.quantum)) {
+      return
+    }
+    const drvHash = answer.keys.drvHash
+    if (this.#sp1ProverSeen.has(drvHash)) return
+    this.#sp1ProverSeen.add(drvHash)
+    this.#sp1ProverQueue.push({ domain, answer })
+    if (this.#sp1ProverDraining === null) {
+      this.#sp1ProverDraining = this.#drainSp1ProverQueue().finally(() => {
+        this.#sp1ProverDraining = null
+        if (this.#sp1ProverQueue.length > 0 && !this.#sp1ProverClosed && this.#closing === null) {
+          this.#sp1ProverDraining = this.#drainSp1ProverQueue().finally(() => { this.#sp1ProverDraining = null })
+        }
+      })
+    }
+  }
+
+  async #drainSp1ProverQueue(): Promise<void> {
+    const cfg = this.#deriveOptions?.sp1Prover
+    const cas = this.#modulePrograms?.options.cas
+    if (cfg === undefined || cas === undefined) {
+      this.#sp1ProverQueue.length = 0
+      return
+    }
+    const [mat, proto] = await Promise.all([
+      import('@chronolog/materializer'),
+      import('@chronolog/protocol'),
+    ])
+    const baseFetch = globalThis.fetch
+    const abortCtrl = this.#sp1ProverAbort ??= new AbortController()
+    const fetchWithAbort: typeof fetch = (input, init) => {
+      if (abortCtrl.signal.aborted) {
+        return Promise.reject(abortCtrl.signal.reason instanceof Error ? abortCtrl.signal.reason : new Error('SP1_PROVER_ABORTED'))
+      }
+      if (init?.signal !== undefined && init.signal !== null) {
+        if (typeof AbortSignal.any === 'function') {
+          return baseFetch(input, { ...init, signal: AbortSignal.any([init.signal, abortCtrl.signal]) })
+        }
+        const combined = new AbortController()
+        const onAbort = () => combined.abort()
+        init.signal.addEventListener('abort', onAbort, { once: true })
+        abortCtrl.signal.addEventListener('abort', onAbort, { once: true })
+        return baseFetch(input, { ...init, signal: combined.signal }).finally(() => {
+          init.signal?.removeEventListener('abort', onAbort)
+          abortCtrl.signal.removeEventListener('abort', onAbort)
+        })
+      }
+      return baseFetch(input, { ...init, signal: abortCtrl.signal })
+    }
+    const client = mat.createSp1ProverClient(cfg.url, {
+      ...(cfg.bearerToken !== undefined ? { bearerToken: cfg.bearerToken } : {}),
+      fetch: fetchWithAbort,
+    })
+    let signingKey: Awaited<ReturnType<typeof proto.importSigningPrivateKey>> | null = null
+    while (this.#sp1ProverQueue.length > 0 && !this.#sp1ProverClosed && this.#closing === null) {
+      const job = this.#sp1ProverQueue.shift()!
+      const { domain, answer } = job
+      const drvHash = answer.keys.drvHash
+      try {
+        const spec = this.#domainSpecs.get(domain)
+        if (spec === undefined || domainLabel(spec) !== 'public') continue
+        const descriptor = await mat.readWasiProcV3Descriptor(cas, answer.request.fn, 'public')
+        if (this.#sp1ProverClosed || this.#closing !== null) break
+        const run = await mat.runWasiProcessForProof({
+          cas,
+          descriptor,
+          inputs: answer.request.inputs,
+          context: answer.request.context,
+          partition: 'public',
+          ...(cfg.allowSp1HostImports === true ? { allowSp1HostImports: true } : {}),
+        })
+        if (this.#sp1ProverClosed || this.#closing !== null) break
+        const proved = await client.proveRun(cas, run)
+        if (this.#sp1ProverClosed || this.#closing !== null) break
+        const cert = proved.certificate
+        const notes: EntryStatement[] = [mat.wasiProcessProofClaimNote(drvHash, cert)]
+        const at = this.nextAuthorTime(domain)
+        const guestNotes = this.#guestCredentialNotes(spec)
+        const canAttest = this.#canIAttest({
+          by: this.identity.id,
+          head: { log: hexToBytes(this.logId), domain, by: hexToBytes(this.identity.id), at },
+          notes: [...notes, ...guestNotes],
+          family: null,
+        })
+        let vkKey: string | null = null
+        if (canAttest) {
+          vkKey = `${proved.sp1.vkHash}:${mat.wasiSp1BuildDrvRef(proved.sp1)}:${proved.sp1.stampedElfSha256 ?? ''}`
+          const existingVks = this.#derivationClaims?.vkAttestations('public', c => this.#claimAllowed(c)) ?? []
+          const alreadyAttested = this.#sp1AttestedVks.has(vkKey) ||
+            mat.isTrustedSp1Build(proved.sp1, { vkAttestations: existingVks, trustedVkSigners: new Set([this.identity.id]) })
+          if (!alreadyAttested) {
+            signingKey ??= await proto.importSigningPrivateKey(this.identity.signingSeed)
+            const vkClaim = await mat.signWasiSp1VkAttestation(proved.sp1, this.identity.publicKeyHex, signingKey)
+            notes.push(mat.wasiSp1VkClaimNote(vkClaim))
+          } else {
+            vkKey = null
+          }
+        }
+        if (this.#sp1ProverClosed || this.#closing !== null) break
+        const proofRoots = [
+          cert.proof.receiptRef,
+          cert.proof.journalRef,
+          ...(cert.outputRef !== undefined ? [cert.outputRef] : []),
+          ...(cert.readsRef !== undefined ? [cert.readsRef] : []),
+        ].map(parseCasRef)
+        if (this.host !== null && this.#online) {
+          await this.publishContent(proofRoots)
+        }
+        if (this.#sp1ProverClosed || this.#closing !== null) break
+        const { commitAuthored } = await authoring()
+        await commitAuthored(this.#authoringAccess, domain, { at, notes: [...notes, ...guestNotes] }, { attest: false })
+        if (vkKey !== null) this.#sp1AttestedVks.add(vkKey)
+        if (this.host !== null && this.#online && !this.#sp1ProverClosed && this.#closing === null) {
+          await this.publishPending()
+        }
+        if (!this.#sp1ProverClosed && this.#closing === null) {
+          cfg.onProved?.({ domain, drvHash, vkHash: proved.vkHex })
+        }
+      } catch (error) {
+        if (!this.#sp1ProverClosed && this.#closing === null) {
+          cfg.onError?.(error)
+        }
+      }
+    }
   }
 
   /**

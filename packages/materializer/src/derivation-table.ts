@@ -32,9 +32,11 @@ export { wasmCheckpointParts }
 import { continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import {
   adoptWasiProcessBatchProof, adoptWasiProcessProof, isWasiProcessBatchProof,
-  WASI_PROCESS_BATCH_PROOF_FORMAT, WASI_PROCESS_PROOF_FORMAT, WASI_SP1_VK_ATTESTATION_FORMAT,
-  type WasiProcessBatchProof, type WasiProcessBatchStatement, type WasiProcessProof,
-  type WasiProcessProofOptions, type WasiProcessProofOrBatch,
+  WASI_PROCESS_BATCH_PROOF_FORMAT, WASI_PROCESS_CHAIN_PROOF_FORMAT, WASI_PROCESS_PROOF_FORMAT,
+  WASI_SP1_COMPILE_PROOF_FORMAT, WASI_SP1_VK_ATTESTATION_FORMAT,
+  type WasiProcessBatchProof, type WasiProcessBatchStatement, type WasiProcessChainProof,
+  type WasiProcessProof, type WasiProcessProofOptions, type WasiProcessProofOrBatch,
+  type WasiSp1CompileProof,
 } from './wasi-process-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
@@ -239,6 +241,8 @@ export interface DerivationTableOptions {
   readonly proofs?: (drvHash: string) => readonly WasiProcessProofOrBatch[]
   /** Live on-log `chronolog-wasi-sp1-vk/v1` claims indexed by `DerivationClaimIndex` (merged with `processProofs.vkAttestations`). */
   readonly vkAttestations?: () => readonly SignedClaim[]
+  /** Live on-log `chronolog-wasi-sp1-compile-proof/v1` certificates indexed by `DerivationClaimIndex` (merged with `processProofs.compileProofs`). */
+  readonly compileProofs?: () => readonly WasiSp1CompileProof[]
   /** Which jet images / SP1 VK attestations / compile proofs this replica trusts when it adopts `proofs`. */
   readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkAttestations' | 'trustedVkSigners' | 'vkThreshold' | 'compileProofs' | 'trustedVkBindings'>
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
@@ -901,8 +905,15 @@ export class DerivationTable implements DeriveHost {
     if (proofs.length === 0) return null
     await this.#fetchImage(d)
 
+    const policy = this.#options.policy
+    const pp = this.#options.processProofs
+    const dynamicCompileProofs = this.#options.compileProofs?.() ?? []
+    const mergedCompileProofs = pp?.compileProofs !== undefined
+      ? (dynamicCompileProofs.length > 0 ? [...pp.compileProofs, ...dynamicCompileProofs] : pp.compileProofs)
+      : (dynamicCompileProofs.length > 0 ? dynamicCompileProofs : undefined)
+
     // Prefetch all public blob DAGs and executable packages referenced by candidate proof(s)
-    // before adoption so cold replicas adopt proofs on the first try without CAS_MISSING_NODE.
+    // and compile proof(s) before adoption so cold replicas adopt proofs on the first try without CAS_MISSING_NODE.
     const cas = this.#options.cas
     const blobRoots = new Set<string>()
     const execRoots = new Set<string>()
@@ -933,6 +944,12 @@ export class DerivationTable implements DeriveHost {
         for (const ex of proof.executables) addRef(ex.package, execRoots)
       }
     }
+    if (mergedCompileProofs !== undefined) {
+      for (const cp of mergedCompileProofs) {
+        addRef(cp.receiptRef)
+        addRef(cp.journalRef)
+      }
+    }
     for (const h of execRoots) blobRoots.add(h)
     if (blobRoots.size > 0 && this.#options.prefetchRun !== undefined) {
       const missing: string[] = []
@@ -947,8 +964,6 @@ export class DerivationTable implements DeriveHost {
       if (node !== null && node.links.length > 0) await cas.get(node.links[0]!, readPart)
     }
 
-    const policy = this.#options.policy
-    const pp = this.#options.processProofs
     const dynamicVks = this.#options.vkAttestations?.() ?? []
     const mergedVks = pp?.vkAttestations !== undefined
       ? (dynamicVks.length > 0 ? [...pp.vkAttestations, ...dynamicVks] : pp.vkAttestations)
@@ -956,6 +971,7 @@ export class DerivationTable implements DeriveHost {
     const adoptOptions: WasiProcessProofOptions = {
       ...pp,
       ...(mergedVks !== undefined ? { vkAttestations: mergedVks } : {}),
+      ...(mergedCompileProofs !== undefined ? { compileProofs: mergedCompileProofs } : {}),
       ...(mergedVks !== undefined && pp?.trustedVkSigners === undefined && policy.mode !== 'execute'
         ? { trustedVkSigners: policy.trustedSigners, vkThreshold: pp?.vkThreshold ?? policy.threshold }
         : {}),
@@ -1876,6 +1892,8 @@ export class DerivationClaimIndex {
   readonly #byDrv = new Map<string, DerivationClaim[]>()
   readonly #proofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessProofOrBatch }[]>()
   readonly #vkAttestations: { readonly label: string; readonly entryId: string; readonly signerHex: string; readonly claim: SignedClaim }[] = []
+  readonly #compileProofs: { readonly label: string; readonly proof: WasiSp1CompileProof }[] = []
+  readonly #chainProofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessChainProof }[]>()
   readonly #seen = new Set<string>()
 
   /** `label`: who may read the entry's domain. */
@@ -1892,6 +1910,8 @@ export class DerivationClaimIndex {
         readonly batchProof?: unknown
         readonly drvHashes?: unknown
         readonly processProof?: unknown
+        readonly compileProof?: unknown
+        readonly chainProof?: unknown
       } | null
 
       // On-log SP1 VK attestation (`chronolog-wasi-sp1-vk/v1`) carried in a `build` claim note.
@@ -1901,6 +1921,17 @@ export class DerivationClaimIndex {
         if (!this.#seen.has(key)) {
           this.#seen.add(key)
           this.#vkAttestations.push({ label, entryId: c.entryId, signerHex: c.signerHex, claim: ctx.signedClaim as SignedClaim })
+        }
+        continue
+      }
+
+      // On-log proof-carrying Mode B compile proof (`chronolog-wasi-sp1-compile-proof/v1`) note.
+      if (c.kind === 'build' && c.runtime === WASI_SP1_COMPILE_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
+        ctx.compileProof !== null && typeof ctx.compileProof === 'object') {
+        const key = `compile:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
+        if (!this.#seen.has(key)) {
+          this.#seen.add(key)
+          this.#compileProofs.push({ label, proof: ctx.compileProof as WasiSp1CompileProof })
         }
         continue
       }
@@ -1929,6 +1960,19 @@ export class DerivationClaimIndex {
             this.#seen.add(key)
             this.#pushProof(target, label, ctx.batchProof as WasiProcessBatchProof)
           }
+        }
+        continue
+      }
+
+      // On-log recursive multi-quantum chain proof (`chronolog-wasi-process-chain-proof/v1`) note.
+      if (c.kind === 'execution' && c.runtime === WASI_PROCESS_CHAIN_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
+        ctx.chainProof !== null && typeof ctx.chainProof === 'object') {
+        const key = `chain:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
+        if (!this.#seen.has(key)) {
+          this.#seen.add(key)
+          let list = this.#chainProofsByDrv.get(drvHash)
+          if (list === undefined) this.#chainProofsByDrv.set(drvHash, list = [])
+          list.push({ label, proof: ctx.chainProof as WasiProcessChainProof })
         }
         continue
       }
@@ -1984,5 +2028,17 @@ export class DerivationClaimIndex {
           (principalOf(v.claim.signer) === v.signerHex || filter({ signerHex: principalOf(v.claim.signer), factId: v.entryId }))
         )))
       .map(v => v.claim)
+  }
+
+  /** Proof-carrying Mode B compile proofs indexed within `label` (or public). */
+  compileProofs(label?: string): readonly WasiSp1CompileProof[] {
+    return (label === undefined ? this.#compileProofs : this.#compileProofs.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
+  }
+
+  /** Recursive multi-quantum chain proofs indexed for `drvHash` within `label` (or public). */
+  chainProofs(drvHash: string, label?: string): readonly WasiProcessChainProof[] {
+    const list = this.#chainProofsByDrv.get(drvHash)
+    if (list === undefined) return []
+    return (label === undefined ? list : list.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
   }
 }

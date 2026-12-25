@@ -224,7 +224,7 @@ pub extern "C" fn rust_main() -> ! {
     let mut pos = 4usize;
     let base_len = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
-    if pos + base_len + 12 > input.len() {
+    if pos.checked_add(base_len).and_then(|n| n.checked_add(12)).is_none_or(|end| end > input.len()) {
         syscall_halt(3);
     }
     let base_elf = &input[pos..pos + base_len];
@@ -243,7 +243,7 @@ pub extern "C" fn rust_main() -> ! {
     let mut module_refs: BTreeSet<String> = BTreeSet::new();
 
     for _ in 0..module_count {
-        if pos + 13 > input.len() {
+        if pos.checked_add(13).is_none_or(|end| end > input.len()) {
             syscall_halt(5);
         }
         let is_child = input[pos] != 0;
@@ -252,7 +252,7 @@ pub extern "C" fn rust_main() -> ! {
         pos += 8;
         let wasm_len = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
-        if pos + wasm_len > input.len() {
+        if pos.checked_add(wasm_len).is_none_or(|end| end > input.len()) {
             syscall_halt(6);
         }
         let wasm = &input[pos..pos + wasm_len];
@@ -263,6 +263,9 @@ pub extern "C" fn rust_main() -> ! {
         let compiled = compile_module(wasm, mem_limit, is_child, TargetArch::Rv64Im).unwrap_or_else(|_| syscall_halt(7));
         let img = emit_rv64im(&compiled, cfg);
         compiled_list.push((compiled, img));
+    }
+    if pos != input.len() {
+        syscall_halt(9);
     }
 
     let refs: Vec<(&_, &_)> = compiled_list.iter().map(|(c, i)| (c, i)).collect();
