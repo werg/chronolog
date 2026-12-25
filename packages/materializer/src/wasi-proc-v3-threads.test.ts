@@ -1,9 +1,10 @@
 // Programs with threads (docs/THREADS.md): written as their toolchains build them, with a shared memory and atomic instructions,
 // and run with their threads taking turns in an order that is part of the result.
+import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { afterEach, describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putTreeDag } from '@chronolog/records'
 import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
@@ -323,5 +324,35 @@ describe('threads of a long-running job', () => {
     expect(whole).toHaveLength(3)
     // A signal that nobody takes ends them all
     expect(await step({ quantumFuel: 1_000_000, checkpointRoot: checkpointRoot!, deliveries: [{ kind: 'signal', signal: 'SIGTERM' }] })).toMatchObject({ status: 'exited', exitCode: 143 })
+  })
+})
+
+describe('threads in a library that a program loads', () => {
+  const file = (name: string): Uint8Array => new Uint8Array(readFileSync(new URL(`./fixtures/dynamic-linking/${name}`, import.meta.url)))
+  const PRINTS = '0 /pkg/lib/libwaits.so: refused (WASM_MODULE_REJECTED:side_atomic_wait)\n60064\n'
+  const put = async (cas: ContentAddressedStore) => (await putTreeDag(cas, { 'libthreads.so': file('libthreads.so'), 'libwaits.so': file('libwaits.so') }, 'public')).ref
+  const limits = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 64 << 20, maxFuel: 2_000_000_000 } as const
+  const env = { LD_LIBRARY_PATH: '/pkg/lib' }
+
+  it('take turns in it, in a run and in a job of any steps, and one that waits by itself does not load', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), lib = await put(cas), main = file('threads-main.wasm')
+    const { output } = await executeWasiProcV3({
+      cas, partition: 'public', context: {}, inputs: { env },
+      descriptor: { ...limits, program: casRef(await cas.put(main, [], 'public')), packages: { lib } },
+    })
+    expect(output).toMatchObject({ exitCode: 0, stdout: PRINTS })
+    const descriptor = { ...limits, program: await putWasmContinuationProgram(cas, await compileWasmContinuation(main, { maxMemoryBytes: 64 << 20, allowWasi: true, residency: true }), 'public'), packages: { lib } }
+    for (const [quantumFuel, cold] of [[1_000_000_000, false], [20_000, false], [20_000, true]] as const) {
+      let state: WasiProcV3QuantumOutput | undefined, steps = 0
+      do {
+        if (cold) clearWarmContinuationInstances()
+        state = (await executeWasiProcV3({
+          cas, descriptor, partition: 'public', context: {},
+          inputs: { quantum: { entry: '_start', env, quantumFuel, ...(state === undefined ? {} : { checkpointRoot: state.checkpointRoot! }) } },
+        })).output as unknown as WasiProcV3QuantumOutput
+        steps++
+      } while (state.status === 'suspended' && steps < 500)
+      expect({ status: state.status, stdout: state.stdout, several: steps > 1 }).toEqual({ status: 'exited', stdout: PRINTS, several: quantumFuel === 20_000 })
+    }
   })
 })

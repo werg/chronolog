@@ -970,14 +970,14 @@ export function wasiProcV3Build(source: Uint8Array, options: { readonly maxMemor
 type MainLowering = Exclude<WasiProcV3Lowering, 'side'>
 
 function sideBuild(prepared: Uint8Array, maxMemoryBytes: number): Uint8Array {
-  return compileForkBuild(lowerWasmExceptions(prepared, 'side'), maxMemoryBytes, 'side')
+  return compileForkBuild(lowerWasmThreads(lowerWasmExceptions(prepared, 'side'), 'side'), maxMemoryBytes, 'side')
 }
 
 /** A program without the instructions for exceptions and threads, which the rules do not know. */
 const lowerMain = (bytes: Uint8Array): Uint8Array => lowerWasmThreads(lowerWasmExceptions(bytes, 'static'))
 
 function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowering, exactTraps = false): Uint8Array {
-  if (lowering === 'main') return compileForkBuild(lowerWasmExceptions(bytes, 'main'), maxMemoryBytes, 'main', exactTraps)
+  if (lowering === 'main') return compileForkBuild(lowerWasmThreads(lowerWasmExceptions(bytes, 'main')), maxMemoryBytes, 'main', exactTraps)
   if (lowering === 'stopping') try { return compileForkBuild(lowerMain(bytes), maxMemoryBytes, undefined, exactTraps) } catch (error) {
     // Refused by its bytes, so alike on every device: it runs whole, and its `fork` answers ENOSYS
     if (error instanceof WasmModuleRejectedError) return mainBuild(bytes, maxMemoryBytes, 'static')

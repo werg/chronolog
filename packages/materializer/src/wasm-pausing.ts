@@ -70,7 +70,7 @@ export const pauseDeep = (name: string): string => own(`deep_${name}`)
  */
 export const PAUSE_EXPORTED = own('exported')
 /** Of those, what a host calls itself: exports as in any program. */
-const CALLED_BY_HOST: ReadonlySet<string> = new Set(['_start', '_initialize', 'raise', 'aligned_alloc'])
+const CALLED_BY_HOST: ReadonlySet<string> = new Set(['_start', '_initialize', 'wasi_thread_start', 'raise', 'aligned_alloc'])
 /** What a library takes from the program that loads it, beside `PAUSE_BASE` and what is asked of the host. */
 export const PAUSE_SHARED: readonly string[] = [WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, PAUSE_SLICE, PAUSE_FRAMES_END, PAUSE_LIMIT, PAUSE_DEEPEST, PAUSE_FRAMES, PAUSE_ABSENT, PAUSE_RESUMED, PAUSE_TAG]
 /** Frames begin here in their memory, and it has at least this many pages. */

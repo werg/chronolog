@@ -14,6 +14,9 @@
  *   a function that does nothing else, so that a program that stops never stops in one with a segment (`wasm-pausing.ts`).
  *
  * Exceptions are lowered before it.
+ *
+ * A library that a program loads has the program's memory and no start of its own: only its atomic instructions are lowered, and one that
+ * waits or wakes by itself, rather than with a call of the C library, is refused.
  */
 import { utf8 } from '@chronolog/canonical'
 import { encodeS64, encodeU32, skipImmediates, WasmModuleRejectedError, WasmReader, type InstrumentationPolicy } from './wasm-instrumentation.js'
@@ -64,6 +67,22 @@ export function hasWasmThreads(bytes: Uint8Array): boolean {
     for (let n = r.u32(); n > 0; n--) { r.name(); r.name(); if (r.peek() === 4) return false; if (importedShared(r)) return true }
     return false
   })
+}
+
+/** Whether the code of a module has atomic instructions, as a library for programs with threads may. */
+function hasAtomics(code: Uint8Array | undefined): boolean {
+  if (code === undefined || !code.includes(0xfe)) return false
+  const r = new WasmReader(code)
+  for (let n = r.u32(); n > 0; n--) {
+    const end = r.u32() + r.pos
+    for (let groups = r.u32(); groups > 0; groups--) { r.u32(); r.byte() }
+    while (r.pos < end) {
+      const op = r.byte()
+      if (op === 0xfe) return true
+      skipImmediates(r, op, PLAIN)
+    }
+  }
+  return false
 }
 
 /** Each width of an atomic instruction, in the order of the opcodes: its type, its plain load and store, and their alignment. */
@@ -126,10 +145,13 @@ class Parts {
   }
 }
 
-/** The module without threads' instructions, or `bytes` where it has no shared memory. */
-export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
-  if (!hasWasmThreads(bytes)) return bytes
+/** The module without threads' instructions, or `bytes` where it has no shared memory; a library (`side`) without its atomic ones, or `bytes`. */
+export function lowerWasmThreads(bytes: Uint8Array, linking?: 'side'): Uint8Array {
+  const side = linking === 'side'
+  if (!side && !hasWasmThreads(bytes)) return bytes
   const sections = sectionsOf(bytes), body = (id: number) => sections.find(s => s.id === id)?.bytes
+  if (side && !hasAtomics(body(10))) return bytes
+  if (side && hasWasmThreads(bytes)) reject('side_shared_memory')
   const count = (id: number): number => { const b = body(id); return b === undefined ? 0 : new WasmReader(b).u32() }
 
   // Imports: the memory goes, thread-spawn has the host's name, and the two calls to wait and wake come last
@@ -144,7 +166,7 @@ export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
     const r = new WasmReader(body(2)!)
     for (let n = r.u32(); n > 0; n--) {
       const start = r.pos, module = r.name(), name = r.name(), described = r.pos, kind = r.peek()
-      if (kind === 2) {
+      if (kind === 2 && !side) {
         if (memory !== null) reject('multi_memory')
         r.byte()
         memory = memoryOf(r)
@@ -163,10 +185,11 @@ export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
     if (n > 0) { if (n > 1 || memory !== null) reject('multi_memory'); memory = memoryOf(r) }
   }
 
-  const functions = count(3), types = count(1), hostWait = importedFunctions, hostWake = importedFunctions + 1, shift = 2
+  const functions = count(3), types = count(1), hostWait = importedFunctions, hostWake = importedFunctions + 1, shift = side ? 0 : 2
   const moved = (f: number): number => f < importedFunctions ? f : f + shift
   const helpers = new Map<number, number>(), firstOwn = importedFunctions + shift + functions
   const helper = (sub: number): number => {
+    if (side) reject(sub >= INIT ? 'side_passive_segment' : 'side_atomic_wait')
     let f = helpers.get(sub)
     if (f === undefined) helpers.set(sub, f = firstOwn + helpers.size)
     return f
@@ -237,21 +260,21 @@ export function lowerWasmThreads(bytes: Uint8Array): Uint8Array {
       exports++
     }
   }
-  if (start !== null && entries.length === 0) reject('start_without_entry')
-  if (!exportsMemory) { exported.push(nameOf('memory'), [2, 0]); exports++ }
+  if (!side && start !== null && entries.length === 0) reject('start_without_entry')
+  if (!side && !exportsMemory) { exported.push(nameOf('memory'), [2, 0]); exports++ }
 
   const waitType = types, wakeType = types + 1, entryType = types + 2, ownType = types + 3
   const typeSection = new Parts().push(encodeU32(ownType + own.length), rest(body(1), 'type_index'),
     [0x60, 2, I32, I64, 1, I32], [0x60, 2, I32, I32, 1, I32], [0x60, 0, 0], ...own.map(h => [0x60, h.params.length, ...h.params, ...(h.result === null ? [0] : [1, h.result])]))
-  imports.push(nameOf(EXT), nameOf('futex_wait'), [0, ...encodeU32(waitType)], nameOf(EXT), nameOf('futex_wake'), [0, ...encodeU32(wakeType)])
+  if (!side) imports.push(nameOf(EXT), nameOf('futex_wait'), [0, ...encodeU32(waitType)], nameOf(EXT), nameOf('futex_wake'), [0, ...encodeU32(wakeType)])
   for (const h of own) code.sized(new Parts().push([0], h.code, [0x0b]))
   for (const { calls } of entries) code.sized(new Parts().push([0, 0x10, ...encodeU32(start!), 0x10, ...encodeU32(calls), 0x0b]))
 
   const made = new Map<number, Parts>([
     [1, typeSection],
-    [2, new Parts().push(encodeU32(kept + 2)).push(imports.bytes())],
+    [2, new Parts().push(encodeU32(kept + shift)).push(imports.bytes())],
     [3, new Parts().push(encodeU32(functions + own.length + entries.length), rest(body(3)), ...own.map((_, i) => encodeU32(ownType + i)), ...entries.map(() => encodeU32(entryType)))],
-    [5, new Parts().push(memory!)],
+    ...(side ? [] : [[5, new Parts().push(memory!)]] as const),
     [7, new Parts().push(encodeU32(exports), exported.bytes())],
     [10, new Parts().push(encodeU32(functions + own.length + entries.length), code.bytes())],
   ])

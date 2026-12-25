@@ -28,3 +28,14 @@ $CC -fPIC -fvisibility=default -Oz -c libunresolved.c -o "$tmp/libunresolved.o"
 $CC $side -o libunresolved.so "$tmp/libunresolved.o"
 $CC -fPIC -fvisibility=default -Oz -c libloader.c -o "$tmp/libloader.o"
 $CC $side -o libloader.so "$tmp/libloader.o"
+
+# A program with threads. Its libraries have atomic instructions and the program's memory, which is not shared for them.
+CC="$WASI_SDK/bin/clang --target=wasm32-wasip1-threads -pthread"
+keep=""
+for symbol in aligned_alloc pthread_mutex_lock pthread_mutex_unlock sched_yield; do keep="$keep -Wl,-u,$symbol"; done
+$CC -Oz -s -o threads-main.wasm threads-main.c -Wl,--import-memory,--export-memory,--max-memory=67108864 \
+  -Wl,--export-all -Wl,--export-table -Wl,--growable-table -Wl,--allow-undefined-file=chronolog-dl.syms $keep
+for library in libthreads libwaits; do
+  $CC -fPIC -fvisibility=default -Oz -c $library.c -o "$tmp/$library.o"
+  $WASI_SDK/bin/clang --target=wasm32-wasip1 $side -o $library.so "$tmp/$library.o"
+done

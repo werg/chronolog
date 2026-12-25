@@ -1,7 +1,7 @@
 # Threads
 
 Status, 2026-12-25: one-shot runs and long-running jobs have it (`wasi-proc-v3-threads.test.ts`; `specs/tla/ThreadSchedule.tla` is the
-model), and proofs of one-shot runs cover it (`threads-*` in `proofs/wasi/fixtures/cases.json`). A program with `dlopen` can have none yet.
+model), and proofs of one-shot runs cover it (`threads-*` in `proofs/wasi/fixtures/cases.json`). One that loads libraries has them too, but no proof yet.
 The steps at the end say what comes next.
 
 A program that uses threads runs as its toolchain builds it for `wasm32-wasip1-threads`: C and C++ with pthreads, Rust with
@@ -82,7 +82,8 @@ A turn's end is needed for programs that spin without waiting. The proof guest d
 - **Proof core:** the reference engine (wasmi) keeps a suspended call for each thread over the same store and exchanges the globals. The
   compiled engines refuse `wasi_ext.thread_start` by name.
 - **C library:** wasi-sdk's `wasm32-wasip1-threads` libc with libchronolog-posix built for it. What waits there waits in the host.
-- **Libraries loaded with `dlopen`** are built without atomics as now: right under this order. Their thread-local variables are then one for all threads.
+- **Libraries loaded with `dlopen`** are built from the same objects as programs and linked without a shared memory. Their atomic instructions
+  are lowered like the program's; one that waits or wakes by itself, not through the C library, is refused. Thread-local variables of a library are one for all threads.
   *Open:* give each its own, which needs the loader to set them up for threads that are there already.
 - **CPython** is built with threads. The adapters for asyncio, `multiprocessing.Queue` and `run_in_executor` go.
 
@@ -91,5 +92,5 @@ A turn's end is needed for programs that spin without waiting. The proof guest d
 1. *Done.* The lowering, with a corpus of C programs compared with what the engine's own atomics give for one thread.
 2. *Done.* Threads in one-shot runs and in long-running jobs. A checkpoint has the frames of each in a blob of its own.
 3. *Done.* The proof core, with cases for start, join, mutex, condition variable, time limits, sleep, a deadlock, a trap and a fork.
-4. The libc and `cc -pthread` in Chronolog OS; Rust's `std::thread`.
+4. *Under way.* The libc and `cc` in Chronolog OS; Rust's `std::thread`.
 5. CPython: its own tests `test_threading`, `test_queue`, `test_concurrent_futures`, `test_multiprocessing_fork`.

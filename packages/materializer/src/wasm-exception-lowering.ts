@@ -31,7 +31,7 @@ import {
 /** The in-flight exception global a dynamic main exports and its side modules import. */
 export const WASM_EXCEPTION_GLOBAL = '__chronolog_exn'
 /** Entry points of a dynamic main that trap when an exception escapes them. */
-const DYNAMIC_ENTRIES = new Set(['_start', '_initialize'])
+const DYNAMIC_ENTRIES = new Set(['_start', '_initialize', 'wasi_thread_start'])
 
 /**
  * How a module takes part in dynamic linking (docs/WASI_DYNAMIC_LINKING.md). A `main` imports

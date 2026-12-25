@@ -120,7 +120,7 @@ These modules are refused:
 - a side module that imports anything other than `env.*`, `GOT.mem.*` and `GOT.func.*`, or a reserved name
 - a main or side module whose dl call has another signature
 - one that defines exception tags, a memory or a table
-- one that uses threads, shared memory or a second memory
+- a side module with a shared memory or a second one, or with an instruction that waits or wakes. Its other atomic instructions are lowered, and a main may have threads ([THREADS.md](THREADS.md))
 - one with a passive data segment, a data segment not at `__memory_base`, or an initializer that reads a global the module defines
 - one whose `dylink.0` asks for more memory or table space than the process limits allow
 - a main without the exports listed above

@@ -98,7 +98,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
   if (typeof residency !== 'boolean') throw new Error('WASM_CONTINUATION_RESIDENCY_INVALID')
   const linking = side ? 'side' as const : isDynamicMain(raw) ? 'main' as const : undefined
   const lowered = lowerWasmExceptions(side ? parseSideModule(raw).prepared : raw, linking ?? 'static')
-  const program = compilePausing(linking === undefined && allowWasi ? lowerWasmThreads(lowered) : lowered, {
+  const program = compilePausing(side ? lowerWasmThreads(lowered, 'side') : allowWasi ? lowerWasmThreads(lowered) : lowered, {
     memoryMaxBytes: maxMemoryBytes, stackBytes: stackMemoryBytes,
     ...(allowWasi && !side ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
     ...(linking === undefined ? {} : { linking }),
