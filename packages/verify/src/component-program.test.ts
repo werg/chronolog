@@ -58,12 +58,33 @@ describe('Layer 3 — standard component programs use the canonical named ABI', 
       expect(await f.invoke('test/selectors', 'default', 'query', null, null)).toEqual({ diagnostic: true })
     } finally { f.sandbox.dispose() }
   })
-  it('refuses misspelled construction fields instead of creating an empty public program', async () => {
+  it('hands on the messages and the commands for other topics that a command returns beside its state, and nothing else', async () => {
+    const f = await fixture()
+    const module = await f.cas.put(utf8(`
+      import { defineReducer } from 'chronolog/reducer';
+      const outbox = [{ to: { domain: 'bank', topic: 'in' }, slot: 'a', payload: 1 }], applies = [{ topic: 'log', command: 'add', arguments: {} }];
+      export default defineReducer({ initialState: 0, commands: {
+        send: { run: state => ({ state: state + 1, outbox, applies, other: true }) },
+        quiet: { run: state => ({ state: state + 1, outbox: [] }) },
+      } });
+    `), [], 'public')
+    f.imports['test/messages'] = `cas:sha256-${module}`
+    const reduce = (command: string) => f.invoke('test/messages', 'default', 'reduce', 1, { command, arguments: {} })
+    try {
+      expect(await reduce('send')).toEqual({
+        ok: true, state: 2, outbox: [{ to: { domain: 'bank', topic: 'in' }, slot: 'a', payload: 1 }], applies: [{ topic: 'log', command: 'add', arguments: {} }],
+      })
+      expect(await reduce('quiet')).toEqual({ ok: true, state: 2 })
+    } finally { f.sandbox.dispose() }
+  })
+
+  // The rows that a topic exports are declared by its binding (docs/CROSS_DOMAIN.md); here they would have no effect
+  it.each(['{ actions: {} }', '{ exports: {} }'])('refuses construction fields that it does not know: %s', async spec => {
     const f = await fixture()
     const module = await f.cas.put(utf8(`
       import { defineReducer } from 'chronolog/reducer';
       export default { query() {
-        try { defineReducer({ actions: {} }); return false; }
+        try { defineReducer(${spec}); return false; }
         catch (error) { return error.message; }
       } };
     `), [], 'public')

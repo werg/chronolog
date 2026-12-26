@@ -3,7 +3,7 @@ import type { StandardProgram } from './std-modules.js'
 
 /** Every standard `chronolog/*` program, under the name it is imported by. */
 export const STANDARD_PROGRAMS: Readonly<Record<string, StandardProgram>> = {
-  "chronolog/reducer": { ref: "cas:sha256-8270a6de5353272f0a13164bc7ec90bd6a686b5b58f1dd0b6a786a354d9600b6", release: 4, imports: ["chronolog/schema"], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/reducer.generated.js') },
+  "chronolog/reducer": { ref: "cas:sha256-5dad96cf95082772eaf957ba8f537c391b1b435c2d413d94152a74ff0ff36b8d", release: 5, imports: ["chronolog/schema"], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/reducer.generated.js') },
   "chronolog/schema": { ref: "cas:sha256-4b6015b497c4dcb44e0494ab1331a64b3c1d8077762b7d1cb2832c96b5a2b2ae", release: 1, imports: [], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/schema.generated.js') },
   "chronolog/publications": { ref: "cas:sha256-cff034190544b7adfbfcdb160fe970c1108d10d0e82e91e08533c4aa33bbb5d3", release: 8, imports: [], builtins: ["chronolog:crypto","chronolog:cas"], load: () => import(/*! @chronolog-lazy */ './std/text/publications.generated.js') },
   "chronolog/rls": { ref: "cas:sha256-055b833fd9fb96e03990dfc2a1a34ff3d3cb385ff2123fe8915385c7b7a52ac1", release: 2, imports: [], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/rls.generated.js') },
@@ -22,5 +22,5 @@ export const STANDARD_PROGRAMS: Readonly<Record<string, StandardProgram>> = {
   "chronolog/upgrade-planner": { ref: "cas:sha256-6199d6a32c3517b8520748ab7479ad796ec0068d173154ea2b3e279ffa217178", release: 2, imports: [], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/upgrade-planner.generated.js') },
   "chronolog/votes": { ref: "cas:sha256-db2042f586787dcc0bf902ba1314dbbe896257c93a6bc6e93006bfe1fc5330cc", release: 1, imports: [], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/votes.generated.js') },
   "chronolog/quotas": { ref: "cas:sha256-96fba7c76a9341258ecaecbcc1a8ae8e9702870e0d06b5d3bcc5a2c62b6d3ab6", release: 2, imports: [], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/quotas.generated.js') },
-  "chronolog/effects": { ref: "cas:sha256-444cafccfbca63f95212916be72d760afb4a5cccc1eecc21fabec0bed524c9af", release: null, imports: [], builtins: ["chronolog:sqlite","chronolog:crypto"], load: () => import(/*! @chronolog-lazy */ './std/text/effects.generated.js') },
+  "chronolog/effects": { ref: "cas:sha256-cf405e57714005a49beb1c7881b410c37690e125f91a721b4accf8591c98ae83", release: null, imports: [], builtins: ["chronolog:sqlite","chronolog:crypto"], load: () => import(/*! @chronolog-lazy */ './std/text/effects.generated.js') },
 }

@@ -45,7 +45,9 @@ export function defineReducer(spec) {
       }
       // Commands for other topics, which the fold hands them right after this one (docs/PARALLEL_FOLDS.md)
       const applies = object(result) && own(result, 'state') && Array.isArray(result.applies) ? result.applies : [];
-      return { ok: true, state: nextState, ...(events.length ? { events } : {}), ...(applies.length ? { applies } : {}) };
+      // Messages to other domains or logs, which are delivered later (docs/CROSS_DOMAIN.md)
+      const outbox = object(result) && own(result, 'state') && Array.isArray(result.outbox) ? result.outbox : [];
+      return { ok: true, state: nextState, ...(events.length ? { events } : {}), ...(applies.length ? { applies } : {}), ...(outbox.length ? { outbox } : {}) };
     },
     query(state, envelope, ctx) {
       const current = state === null || state === undefined ? initialState : state;
