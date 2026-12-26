@@ -23,6 +23,7 @@ import {
   sha1Hex,
   tryParseCasRef,
   type CasPartition,
+  type ChronologPackageNode,
   type ChronologProgramLimits,
   type ContentAddressedStore,
 } from '@chronolog/records'
@@ -1197,6 +1198,21 @@ function readProgramBlob(cas: ContentAddressedStore, named: { readonly wasmHash:
   }
 }
 
+/** The file of a package that the command `binName` runs, or its first where it has none by that name. */
+function programEntryOf(pkg: ChronologPackageNode, binName: string | undefined): string | undefined {
+  const bin = pkg.tool?.bin
+  const own = binName !== undefined && bin !== undefined && Object.hasOwn(bin, binName) ? bin[binName] : undefined
+  return own ?? pkg.wasm?.entry ?? (bin === undefined ? undefined : Object.values(bin)[0]) ?? pkg.exports['.']
+}
+
+/** The stored continuation program of the command `name` (`tool.continuation`), where its program is the package's file `file`. */
+function storedProgramOf(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any', name: string, file: string): string | undefined {
+  const hash = parseCasRef(ref), node = cas.getSyncView(hash, partition)
+  if (node === null) throw new MissingContentNodesError(hash)
+  const pkg = isWasmMagic(node.bytes) ? null : packageNodeOf(node), stored = pkg?.tool?.continuation
+  return stored !== undefined && Object.hasOwn(stored, name) && programEntryOf(pkg!, name) === file ? stored[name] : undefined
+}
+
 /** Which module a program reference names: a Wasm leaf (with its bytes), a blob, or a package's entry. */
 function executableEntry(
   cas: ContentAddressedStore,
@@ -1214,10 +1230,7 @@ function executableEntry(
   if (isWasmMagic(node.bytes)) return { wasmHash: hash, packaged: false, bytes: node.bytes }
   const pkg = packageNodeOf(node)
   if (pkg === null) return { wasmHash: hash, packaged: false }
-  const bin = pkg.tool?.bin
-  const binEntry = binName !== undefined && bin !== undefined && Object.hasOwn(bin, binName) ? bin[binName] : undefined
-  const firstBin = pkg.tool?.bin !== undefined ? Object.values(pkg.tool.bin)[0] : undefined
-  const entry = binEntry ?? pkg.wasm?.entry ?? firstBin ?? pkg.exports['.']
+  const entry = programEntryOf(pkg, binName)
   const entryRef = entry === undefined ? undefined : getOwn(pkg.files, entry)
   if (entryRef === undefined) throw new NotAProgramError('WASI_PROC_V3_PKG_ENTRY_MISSING')
   return {
@@ -1243,7 +1256,7 @@ function commandProgram(
     if (error instanceof NotAProgramError) return null
     throw error
   }
-  const hash = tryParseCasRef(refOrHash) ?? refOrHash, node = cas.getSyncView(hash, partition), { program, toolEnv, limits } = found
+  const hash = tryParseCasRef(refOrHash) ?? refOrHash, node = cas.getSyncView(hash, partition), { program, wasmHash, toolEnv, limits } = found
   if (node === null) throw new MissingContentNodesError(hash)
   const pkg = isWasmMagic(node.bytes) ? null : packageNodeOf(node), bin = pkg?.tool?.bin ?? {}, builds = pkg?.tool?.continuation ?? {}
   const key = Object.hasOwn(bin, binName) ? binName : pkg?.wasm?.entry === undefined ? Object.keys(bin)[0] : undefined
@@ -1255,6 +1268,7 @@ function commandProgram(
         throw error
       }
     },
+    ...(program.held() ? { blob: wasmHash } : {}),
     defaults: toolEnv ?? {}, maxMemoryBytes: wasiProgramMemory(descriptor, limits),
     ...(limits?.maxFuel === undefined ? {} : { maxFuel: limits.maxFuel }),
   }
@@ -4300,6 +4314,10 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       descriptorMaxMemoryBytes: descriptor.maxMemoryBytes,
       isCommand: name => Object.hasOwn(effectivePackages, name),
       programOf: name => commandProgram(cas, effectivePackages[name]!, readPart, name, descriptor),
+      programFile: path => {
+        const at = path.indexOf('/'), name = path.slice(0, at)
+        return at > 0 && Object.hasOwn(effectivePackages, name) ? storedProgramOf(cas, effectivePackages[name]!, readPart, name, path.slice(at + 1)) : undefined
+      },
       quantum: inputs.quantum,
       packages: effectivePackages,
       context,

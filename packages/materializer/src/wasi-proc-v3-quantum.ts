@@ -304,8 +304,8 @@ const HOST_STATE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxNodes: 65_536, maxDep
 
 /** What a process was started with. */
 interface ProcessLaunch { readonly args: readonly string[]; readonly env: Readonly<Record<string, string>>; readonly cwd: string }
-/** What a process starts: a command of a package, or the bytes of a program file. */
-type ChildProgram = { readonly command: string } | { readonly bytes: Uint8Array }
+/** What a process starts: a command of a package, a program file that is one's (its stored continuation program), or the bytes of another. */
+type ChildProgram = { readonly command: string } | { readonly programRef: string } | { readonly bytes: Uint8Array }
 
 /** What the host has of one thread of a process. */
 interface HostThread {
@@ -1158,6 +1158,7 @@ const NO_PINS: ReadonlyMap<string, string> = new Map()
 /** Forget the side module builds of this process (tests of `ProgramBuilds`). */
 export function clearSideBuilds(): void {
   startedBuilds.clear()
+  startedSources.clear()
   sideBuilds.clear()
   unkept.clear()
   takenSideBuilds.clear()
@@ -1892,6 +1893,8 @@ function buildQuantumWasiHost(init: {
   readonly job: StoredJob | undefined
   /** Whether there is a package command of this name. */
   readonly commands: (name: string) => boolean
+  /** The stored continuation program of the command whose program is the file `/pkg/<path>`, if it has one. */
+  readonly programFile: (path: string) => string | undefined
   /** Terminal input delivered since the checkpoint, processed by the line discipline on arrival. */
   readonly input: Uint8Array
   readonly context: JsonValue
@@ -2792,9 +2795,13 @@ function buildQuantumWasiHost(init: {
             if (typeof file === 'number') return file
             if (file.byteLength > WASM_ENGINE_LIMITS.module_size ) return 45 // ENOEXEC
             charge(file.byteLength)
-            const bytes = file.bytes()
-            if (!isWasmMagic(bytes)) return 45
-            program = { bytes }
+            const sub = pkgSub(path), programRef = sub === null ? undefined : init.programFile(sub.slice(1))
+            if (programRef !== undefined) program = { programRef }
+            else {
+              const bytes = file.bytes()
+              if (!isWasmMagic(bytes)) return 45
+              program = { bytes }
+            }
           }
           pay(PROCESS_START_FUEL)
           const launch = { args, env: options.env ?? me.launch.env, cwd: options.cwd ?? me.launch.cwd }
@@ -4242,6 +4249,8 @@ export interface QuantumProgram {
   readonly programRef?: string
   /** The program itself, which one is made of otherwise. Null where its bytes are no program. */
   readonly read: () => Uint8Array | null
+  /** Where its bytes are stored, in a store that has at least that node. */
+  readonly blob?: string
   /** Its package's environment, and the least of its memory and fuel limits and the descriptor's. */
   readonly defaults: Readonly<Record<string, string>>
   readonly maxMemoryBytes: number
@@ -4255,6 +4264,8 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly onQuantumObservations?: (observed: QuantumObservations) => void
   /** Whether there is a package command `name`, and its program: null when it is none. */
   readonly isCommand: (name: string) => boolean
+  /** The stored continuation program of the command whose program is the file `/pkg/<path>`: starting the file by its path starts that. */
+  readonly programFile: (path: string) => string | undefined
   readonly programOf: (name: string) => QuantumProgram | null
   readonly cas: ContentAddressedStore
   readonly programRef: string
@@ -5033,13 +5044,25 @@ const NOT_A_PROGRAM = 45
 /** Continuation programs made here for processes that started them, by build key. */
 const startedBuilds = new Map<string, WasmContinuationProgram>()
 const MAX_STARTED_BUILDS = 32
+/** The SHA-256 of the programs of these, by where their bytes are stored: a compiler of 88 MB is not read and hashed at each start. */
+const startedSources = new Map<string, string>()
 
-/** The continuation program of the program `source`: the same on every device, whoever makes it. Null for one that has none. */
-async function startedProgram(options: ExecuteWasiProcV3QuantumOptions, source: Uint8Array | null, maxMemoryBytes: number): Promise<{ readonly program: WasmContinuationProgram; readonly ref: string } | null> {
-  if (source === null) return null
+/** The continuation program of the program that `read` gives: the same on every device, whoever makes it. Null for one that has none. */
+async function startedProgram(options: ExecuteWasiProcV3QuantumOptions, { read, blob, maxMemoryBytes }: Pick<QuantumProgram, 'read' | 'blob' | 'maxMemoryBytes'>): Promise<{ readonly program: WasmContinuationProgram; readonly ref: string } | null> {
   const { cas, partition, builds } = options, readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const compile: WasmContinuationCompileOptions = { maxMemoryBytes, allowWasi: true, polls: 'io+fuel', residency: true }
-  const sourceHash = await sha256HexAsync(source), key = continuationBuildKey(sourceHash, compile), pinned = options.pinnedBuilds?.get(key)
+  let sourceHash = blob === undefined ? undefined : startedSources.get(blob), source: Uint8Array | null | undefined
+  if (sourceHash === undefined) {
+    perfCount('wasi-proc-v3.program-read')
+    source = read()
+    if (source === null) return null
+    sourceHash = await sha256HexAsync(source)
+    if (blob !== undefined) {
+      startedSources.set(blob, sourceHash)
+      if (startedSources.size > MAX_STARTED_BUILDS) startedSources.delete(startedSources.keys().next().value!)
+    }
+  }
+  const key = continuationBuildKey(sourceHash, compile), pinned = options.pinnedBuilds?.get(key)
   let program = startedBuilds.get(key)
   if (program === undefined) {
     const found = builds === undefined ? pinned : await builds.find(key, pinned)
@@ -5053,6 +5076,8 @@ async function startedProgram(options: ExecuteWasiProcV3QuantumOptions, source: 
       }
     }
     if (program === undefined) {
+      source ??= read()
+      if (source === null) return null
       perfCount('wasi-proc-v3.program-built')
       try {
         program = await compileWasmContinuation(source, compile)
@@ -5291,6 +5316,7 @@ async function runStep(
       schedule,
       job: baseState.job,
       commands: options.isCommand,
+      programFile: options.programFile,
       vfs,
       context: options.context ?? null,
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
@@ -5417,8 +5443,12 @@ async function runStep(
       if ('command' in started.program) {
         given = options.programOf(started.program.command)
         if (given?.programRef !== undefined) made = { program: await readContinuationProgram(cas, given.programRef, readPart, true), ref: given.programRef }
-        else if (given !== null) made = await startedProgram(options, given.read(), given.maxMemoryBytes)
-      } else made = await startedProgram(options, started.program.bytes, options.descriptorMaxMemoryBytes)
+        else if (given !== null) made = await startedProgram(options, given)
+      } else if ('programRef' in started.program) made = { program: await readContinuationProgram(cas, started.program.programRef, readPart, true), ref: started.program.programRef }
+      else {
+        const { bytes } = started.program
+        made = await startedProgram(options, { read: () => bytes, maxMemoryBytes: options.descriptorMaxMemoryBytes })
+      }
     } catch (error) {
       if (!(error instanceof WasmModuleRejectedError)) throw error
     }
@@ -5438,7 +5468,7 @@ async function runStep(
     }
     const launch = host!.launchOf(child)
     if (given !== null) host!.launch(child, { ...launch, env: { ...given.defaults, ...launch.env } })
-    starts.set(child, { program: made.program, entry: '_start', args: [], source: { ref: made.ref, linked: given?.programRef === undefined }, base: 0n })
+    starts.set(child, { program: made.program, entry: '_start', args: [], source: { ref: made.ref, linked: given?.programRef === undefined && !('programRef' in started.program) }, base: 0n })
     const most = Math.min(started.maxFuel ?? Infinity, given?.maxFuel ?? Infinity)
     if (most !== Infinity) budgets.set(child, { left: most, within: budget ?? null })
     else if (budget !== undefined) budgets.set(child, budget)

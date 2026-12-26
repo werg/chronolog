@@ -189,14 +189,14 @@ describe('a job in steps', () => {
 
   it('takes the build that a package has ready for its program, with the same outcome as one that this device makes', async () => {
     const child = wasm(`(module ${PRELUDE} (func (export "_start") (call $put (i32.const 1) (i32.const 64) (i32.const 6))))`)
-    const parent = wasm(`(module ${PRELUDE} ${CALLS} (data (i32.const 96) "/pkg/p") (func (export "_start")
-      (call $num (call $spawn (i32.const 96) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+    const parent = (path: string) => wasm(`(module ${PRELUDE} ${CALLS} (data (i32.const 96) "${path}") (func (export "_start")
+      (call $num (call $spawn (i32.const 96) (i32.const ${path.length}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
       (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))))`)
-    const run = async (ready: boolean) => {
+    const run = async (ready: boolean, path = '/pkg/p') => {
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), limits = { allowWasi: true, maxMemoryBytes: 256 * 1024 }
       const put = async (bytes: Uint8Array) => putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, { ...limits, polls: 'io+fuel', residency: true }), 'public')
-      const { ref } = await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': child }, tool: { bin: { p: 'bin/p.wasm' }, ...(ready ? { continuation: { p: await put(child) } } : {}) } }, 'public')
-      const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 256 * 1024, maxFuel: 10_000_000, program: await put(parent), packages: { p: ref } }
+      const { ref } = await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': child, 'bin/q.wasm': child }, tool: { bin: { p: 'bin/p.wasm' }, ...(ready ? { continuation: { p: await put(child) } } : {}) } }, 'public')
+      const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 256 * 1024, maxFuel: 10_000_000, program: await put(parent(path)), packages: { p: ref } }
       clearSideBuilds()
       resetPerfCounters()
       const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })
@@ -205,6 +205,26 @@ describe('a job in steps', () => {
     const made = await run(false)
     expect(made).toMatchObject({ output: { status: 'exited', exitCode: 0, stdout: 'child 00 ' }, made: 1 })
     expect(await run(true)).toEqual({ ...made, made: 0 })
+    // The same program by the path of its file, as Python's `sys.executable` names it. Another file of the package is not its command
+    const file = await run(false, '/pkg/p/bin/p.wasm')
+    expect(file).toMatchObject({ output: { status: 'exited', exitCode: 0, stdout: 'child 00 ' }, made: 1 })
+    expect(await run(true, '/pkg/p/bin/p.wasm')).toEqual({ ...file, made: 0 })
+    expect(await run(true, '/pkg/p/bin/q.wasm')).toMatchObject({ output: { stdout: 'child 00 ' }, made: 1 })
+  })
+
+  it('reads and hashes a program that it starts again only the first time', async () => {
+    const child = wasm(`(module ${PRELUDE} (func (export "_start") (call $put (i32.const 1) (i32.const 64) (i32.const 6))))`)
+    const start = `(drop (call $spawn (i32.const 96) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+      (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))`
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), { ref } = await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': child }, tool: { bin: { p: 'bin/p.wasm' } } }, 'public')
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(`(module ${PRELUDE} ${CALLS} (data (i32.const 96) "/pkg/p") (func (export "_start") ${start} ${start} ${start}))`),
+      { allowWasi: true, maxMemoryBytes: 256 * 1024, polls: 'io+fuel', residency: true }), 'public')
+    clearSideBuilds()
+    resetPerfCounters()
+    const { output } = await executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 256 * 1024, maxFuel: 10_000_000, program, packages: { p: ref } } })
+    expect(output).toMatchObject({ status: 'exited', stdout: 'child child child ' })
+    expect([perfCounters()['wasi-proc-v3.program-read'], perfCounters()['wasi-proc-v3.program-built']]).toEqual([1, 1])
   })
 
   it('keeps the descriptors that a single process has duplicated', async () => {
