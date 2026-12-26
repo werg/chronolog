@@ -67,6 +67,34 @@ jobs:
           path: out
           retention-days: 3
 
+  # Every shared case on a jet of its program, in the zkVM: the journal has to be the runtime's
+  compare:
+    needs: guests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v7
+        with:
+          name: guests
+          path: out
+      - run: tools/install-proof-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" jets
+      - run: |
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          tar xf out/pins.tar && chmod +x out/chronolog-wasi-prover
+          mapfile -t cases < <(jq -r '[group_by(.scenario.module)[] | {name: .[].name, part: .[0].name}] | [group_by(.part)[]] | to_entries[] | select(.key % 4 == ${{ matrix.part }}) | .value[].name' proofs/wasi/fixtures/cases.json)
+          node --import tsx tools/wasi-process-proof.ts jet-differential out/chronolog-wasi-prover "$RUNNER_TEMP/compare" "${cases[@]}"
+
   prove:
     needs: guests
     runs-on: ubuntu-24.04

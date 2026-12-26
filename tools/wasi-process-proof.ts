@@ -10,7 +10,7 @@
  *       certificate and `zk verify` bundle from `chronolog-wasi-prover prove` output
  *   node --import tsx tools/wasi-process-proof.ts jet-differential <prover> <work-dir> [case...]
  *       execute every proven case in the zkVM (at nice 15), on the reference image and on a jet built for
- *       its module: each commits the runtime's journal, or the jet refuses because the run starts a child process
+ *       its module: each commits the runtime's journal, or the jet refuses what only the reference image proves
  */
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -188,11 +188,12 @@ if (process.argv[2] === 'fixtures') {
     }
     try { await compare('jet', ['--jet', dir]) } catch (error) {
       const message = (error as { stderr?: string }).stderr ?? String(error)
-      if (message.includes('a child process in a jet')) refused.push(c.name)
+      // Programs of other modules, with threads or that load libraries are the reference engine's
+      if (/a child process in a jet|wasi_ext\.thread_start|dynamic_linking/u.test(message)) refused.push(c.name)
       else failures.push(`${c.name}: ${message.trim().split('\n').slice(-3).join(' | ')}`)
     }
   }
-  console.log(JSON.stringify({ matched, refusedChildren: refused, noJet: unbuilt, failures }, null, 1))
+  console.log(JSON.stringify({ matched, refused, noJet: unbuilt, failures }, null, 1))
   if (failures.length > 0) process.exitCode = 1
 } else if (import.meta.url === `file://${process.argv[1]}`) {
   console.error('usage: wasi-process-proof.ts fixtures | run <scenario.json> | input <case> <out.json> | certify <input.json> <prove-dir> <bundle.json> | jet-differential <prover> <work-dir> [case...]')
