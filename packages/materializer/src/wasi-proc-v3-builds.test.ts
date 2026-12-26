@@ -350,9 +350,11 @@ describe('one-shot builds', () => {
     }
   })
 
-  it('pins a build\'s bytes: a change to lowering or metering that changes them needs a new WASI_PROC_V3_BUILDER', () => {
+  it('pins a build\'s bytes: a change to lowering or metering that changes them needs a new WASI_PROC_V3_BUILDER, or compiler', () => {
     const made = tightenWasmModule(counter, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
     expect(bytesToHex(sha256Sync(made)), 'bump WASI_PROC_V3_BUILDER, then this digest').toBe(PINNED_BUILD)
+    const stopping = wasiProcV3Build(counter, { maxMemoryBytes: MEMORY, lowering: 'stopping' })
+    expect(bytesToHex(sha256Sync(stopping)), 'bump WASM_CONTINUATION_COMPILER, which its key names, then this digest').toBe(PINNED_STOPPING_BUILD)
   })
 
   it('asks the session from a reducer worker: find, then built, under the session\'s rules', async () => {
@@ -382,4 +384,5 @@ describe('one-shot builds', () => {
   })
 })
 
+const PINNED_STOPPING_BUILD = 'dba6c431f805287d04a9a00946ef901a1520124425a00aafe155ecf12a52e708'
 const PINNED_BUILD = '3e29a631be179ac95e8325735b0b037d29bc16b083ae8550af9ab02a095250d5'
