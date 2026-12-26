@@ -4136,7 +4136,7 @@ function* runJob(
 
   /** What `proc` has written to the memory it shares is there for others, as it stops or ends. Where there is no room for it, it ends. */
   const shares = (proc: JobProcess, ends: boolean): void => {
-    if (!schedule.live(proc.pid) || (!ends && schedule.living().length === 1)) return
+    if (!schedule.live(proc.pid) || (!ends && schedule.single())) return
     if (proc.host.ext.shared.give() !== ERRNO_SUCCESS) throw new WasiSignalled(SIGBUS)
   }
 

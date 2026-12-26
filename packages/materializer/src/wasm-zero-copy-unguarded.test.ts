@@ -8,6 +8,7 @@ import {
   isUnguardedWorthMaking,
   runContinuationParts,
   setSnapshotMemoryCapBytes,
+  setWasmContinuationCompiledListener,
   WASM_CONTINUATION_RESIDENT_PAGE,
 } from './wasm-continuation-prototype.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -29,8 +30,17 @@ const LOOP_SOURCE = `(module
       (br_if $l (i32.lt_u (local.get $i) (i32.const 400))))))`
 const LOOP_PROGRAM = assemble(LOOP_SOURCE)
 
+/** Waits until the form without page checks is there, `most` ms: it is made beside the steps, and a crowded machine takes its time. */
+const withoutPageChecks = (): (most: number) => Promise<void> => {
+  const made = new Promise<void>(resolve => {
+    setWasmContinuationCompiledListener(moduleHash => { if (moduleHash.endsWith(':unguarded')) resolve() })
+  })
+  return most => Promise.race([made, new Promise<void>(resolve => { setTimeout(resolve, most) })])
+}
+
 describe('a resident program goes over to the form without page checks', () => {
   afterEach(() => {
+    setWasmContinuationCompiledListener(null)
     setSnapshotMemoryCapBytes(undefined)
     clearWarmContinuationInstances()
     clearPureWasiProcV3Memo()
@@ -49,14 +59,14 @@ describe('a resident program goes over to the form without page checks', () => {
       program: await putWasmContinuationProgram(cas, program, 'public'),
     }
 
+    const made = withoutPageChecks()
     // Run 1: warm device on a PUBLIC partition.
     resetPerfCounters()
     const warmSteps: Record<string, unknown>[] = []
     const warmWorkingSets: unknown[] = []
     let ckpt: string | undefined
     for (let step = 0; step < 6; step++) {
-      // Let background compileUnguarded + local hydration settle between steps
-      if (step > 0) await new Promise(r => setTimeout(r, step === 1 ? 1000 : 30))
+      if (step > 0) await made(1000)
       const res = await executeWasiProcV3({
         cas, descriptor, partition: 'public', context: {},
         inputs: { quantum: ckpt === undefined ? { entry: '_start', quantumFuel: 2500, save: true } : { entry: '_start', checkpointRoot: ckpt, quantumFuel: 2500, save: true } },
@@ -240,10 +250,11 @@ describe('a resident program goes over to the form without page checks', () => {
       program: await putWasmContinuationProgram(cas, program, 'public'),
     }
 
+    const made = withoutPageChecks()
     const hashSteps: Record<string, unknown>[] = []
     let ckpt: string | undefined
     for (let step = 0; step < 5; step++) {
-      if (step > 0) await new Promise(r => setTimeout(r, step === 1 ? 1000 : 30))
+      if (step > 0) await made(1000)
       const res = await executeWasiProcV3({
         cas, descriptor, partition: 'public', context: {},
         inputs: { quantum: ckpt === undefined ? { entry: '_start', quantumFuel: 2500, save: true } : { entry: '_start', checkpointRoot: ckpt, quantumFuel: 2500, save: true } },

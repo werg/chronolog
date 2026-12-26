@@ -177,7 +177,9 @@ if (process.argv[2] === 'fixtures') {
       } catch (error) {
         // A module no engine runs has no translation; the reference proves that.
         jets.set(key, null)
-        console.log(`jet-build ${c.scenario.module}: ${(error as { stderr?: string }).stderr?.trim().split('\n').at(-1) ?? String(error)}`)
+        const said = (error as { stderr?: string }).stderr?.trim().split('\n') ?? [String(error)]
+        // The program refuses a module in one line; a tool that failed says why in those before it
+        console.log(`jet-build ${c.scenario.module}: ${said.slice(said.at(-1)!.startsWith('JET_MODULE_REJECTED') ? -1 : -15).join('\n  ')}`)
       }
     }
     const dir = jets.get(key)

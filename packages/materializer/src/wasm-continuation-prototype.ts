@@ -74,8 +74,8 @@ export interface WasmContinuationProgram {
   readonly entries: readonly ContinuationEntry[]
   /** Maximum unsigned bytes for cumulative work and transition counters (default 32). */
   readonly maxCounterBytes: number
-  /** The compiler and its options; a dynamic main needs one to load side modules. */
-  readonly profile?: ContinuationProfile
+  /** The compiler and its options: side modules are built by the same one. */
+  readonly profile: ContinuationProfile
 }
 export interface WasmContinuationQuantumOptions {
   readonly entry: string
@@ -488,7 +488,7 @@ export function freezeContinuationProgram<T extends WasmContinuationProgram>(pro
     Object.freeze(e)
   }
   Object.freeze(program.entries)
-  if (program.profile !== undefined) Object.freeze(program.profile)
+  Object.freeze(program.profile)
   Object.freeze(program)
   frozenPrograms.add(program)
   return program
@@ -502,7 +502,7 @@ function programCommitment(program: WasmContinuationProgram): string {
     program.globals.map(global => [global.exportName, global.type, global.getBits ?? null, global.setBits ?? null]),
     program.entries.map(entry => [entry.name, entry.params, entry.results]),
     BigInt(program.maxCounterBytes),
-    program.profile === undefined ? null : [program.profile.compiler, program.profile.polls],
+    [program.profile.compiler, program.profile.polls],
   ]))
   if (frozenPrograms.has(program)) cachedCommitments.set(program, commitment)
   return commitment
@@ -1721,7 +1721,7 @@ export async function runContinuationParts(
       // The program must be built from exactly the bytes the process loads, as the main was.
       if (side === undefined || side.sourceHash !== hash || side.format !== program.format || side.stackMemoryBytes !== program.stackMemoryBytes ||
           side.maxMemoryBytes !== program.maxMemoryBytes || side.maxCounterBytes !== program.maxCounterBytes ||
-          side.profile?.compiler !== program.profile?.compiler || side.profile?.polls !== program.profile?.polls) {
+          side.profile.compiler !== program.profile.compiler || side.profile.polls !== program.profile.polls) {
         return fail('CHECKPOINT_LIBRARY')
       }
       sidePrograms.set(hash, side)
@@ -1735,7 +1735,6 @@ export async function runContinuationParts(
           if ((fuelGlobal.value as bigint) < 0n) throw new WebAssembly.RuntimeError('fuel exhausted')
         },
         compile: side => {
-          if (program.profile === undefined) throw new DynamicLinkError('program has no compiler profile')
           let built = sidePrograms.get(side.hash)
           try { built ??= linking.build(side) } catch (error) {
             // A library the compiler refuses fails its dlopen, like one the loader refuses.
@@ -1779,7 +1778,7 @@ export async function runContinuationParts(
     if (globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value !== 0) return fail('CHECKPOINT_DEPTH')
     threshold = startingFuel - BigInt(quantumFuel)
     // Below -1 the program would not see where its fuel ends. Under `io` it asks only where it waits
-    const stepSliceMark = program.profile?.polls === 'io' || threshold < -1n ? -1n : threshold
+    const stepSliceMark = program.profile.polls === 'io' || threshold < -1n ? -1n : threshold
     sliceGlobal.value = stepSliceMark
     let from: Parameters<StoppableCalls['run']>[0] = { entry: functionExport(instance, entryName), args: decodeArgs(entry.params, argsImage) }
     if (previous !== undefined && !(options.thread !== undefined && previous.frames.length === 0)) {

@@ -235,7 +235,7 @@ export function isContinuationBuildOf(program: WasmContinuationProgram, sourceHa
   const o = resolveContinuationCompileOptions(options)
   return program.sourceHash === sourceHash && program.format === (o.residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM) &&
     program.maxMemoryBytes === o.maxMemoryBytes && program.stackMemoryBytes === o.stackMemoryBytes &&
-    program.maxCounterBytes === o.maxCounterBytes && program.profile?.compiler === WASM_CONTINUATION_COMPILER &&
+    program.maxCounterBytes === o.maxCounterBytes && program.profile.compiler === WASM_CONTINUATION_COMPILER &&
     program.profile.polls === o.polls &&
     bytesToHex(sha256Sync(program.bytes)) === program.moduleHash && bytesToHex(sha256Sync(program.prepared)) === program.preparedHash
 }

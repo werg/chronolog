@@ -157,7 +157,7 @@ interface StoredContinuationManifest {
   /** The entries table's blob (`continuationEntries`), linked from the manifest. */
   readonly entriesRef: string
   readonly maxCounterBytes: number
-  readonly profile?: ContinuationProfile
+  readonly profile: ContinuationProfile
 }
 
 export interface ProcInboxDelivery {
@@ -546,7 +546,7 @@ export async function putWasmContinuationProgram(
     globals: program.globals,
     entriesRef: casRef(entriesBlob.hash),
     maxCounterBytes: program.maxCounterBytes,
-    ...(program.profile !== undefined ? { profile: program.profile } : {}),
+    profile: program.profile,
   }
   const ref = casRef(await noting.put(utf8(canonicalJson(manifest as unknown as JsonValue)), [moduleCasHash, preparedCasHash, entriesBlob.hash], partition))
   // Where the store dropped something meanwhile its identity is another, and nothing finds this
@@ -1098,7 +1098,7 @@ function continuationProgram(parsed: Partial<StoredContinuationManifest>, modByt
     globals: parsed.globals!,
     entries,
     maxCounterBytes: parsed.maxCounterBytes!,
-    ...(parsed.profile !== undefined ? { profile: continuationProfile(parsed.profile) } : {}),
+    profile: continuationProfile(parsed.profile),
   }
 }
 
@@ -2845,7 +2845,7 @@ function buildQuantumWasiHost(init: {
         },
         startThread(arg) {
           if (!me.hasThreads) return -6 // EAGAIN
-          const alone = schedule.living().length === 1 && schedule.threadsOf(me.pid).length === 1, tid = schedule.startThread(me.pid)
+          const alone = schedule.single() && schedule.threadsOf(me.pid).length === 1, tid = schedule.startThread(me.pid)
           if (typeof tid === 'string') return -6
           me.begun.push({ tid, arg, globals: me.globals() })
           if (alone) {
@@ -4108,7 +4108,7 @@ function buildQuantumWasiHost(init: {
     give: (ended: boolean): void => {
       if (!schedule.live(me.pid)) return
       const goesOn = me.wants === null && !me.stopped && !me.yields && me.starts === null
-      if (!ended && (me.starts === null && schedule.living().length === 1 || goesOn && me.taken + Number(turnFuel()) < PROCESS_TURN_FUEL)) return
+      if (!ended && (me.starts === null && schedule.single() || goesOn && me.taken + Number(turnFuel()) < PROCESS_TURN_FUEL)) return
       if (me.ext.shared.give() !== 0) throw new WasmContinuationExitSignal(128 + SIGBUS, SIGBUS)
     },
     /** Its turn is over, for which it paid `used`. Where the program goes on by itself until it stops, it begins to wait now. */
@@ -5702,7 +5702,7 @@ async function runStep(
       }
       const pick = schedule.next()
       if (pick.kind !== 'run') break
-      const single = (): boolean => schedule.living().length === 1 && schedule.threadsOf(schedule.living()[0]!).length === 1
+      const single = (): boolean => schedule.single() && schedule.threadsOf(schedule.living()[0]!).length === 1
       const { pid, tid } = pick, taken = schedule.taken(pid), alone = single(), jobLeft = maxFuel - (fuelPolicy === 'lifetime' ? Number(usedBefore) : 0) - stepUsed
       if (jobLeft <= 0) exhausted()
       const own = Math.min(...[...budgetsOf(budgets.get(pid) ?? null)].map(b => b.left), alone ? Infinity : PROCESS_TURN_FUEL - taken, alone && childFuel === 0n ? Infinity : jobLeft)

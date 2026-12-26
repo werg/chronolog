@@ -58,7 +58,7 @@ describe('a stored continuation program', () => {
 
   it('of another compiler is no outcome but a fault of the device, which names both', async () => {
     const program = await compileWasmContinuation(SOURCE, COMPILE), cas = store()
-    const ref = await putWasmContinuationProgram(cas, { ...program, profile: { ...program.profile!, compiler: 'chronolog-pausing-compiler/v4' } }, 'public')
+    const ref = await putWasmContinuationProgram(cas, { ...program, profile: { ...program.profile, compiler: 'chronolog-pausing-compiler/v4' } }, 'public')
     const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref, maxMemoryBytes: 1 << 20, maxFuel: 10_000_000 }
     const run = executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })
     await expect(run).rejects.toThrow(HostFaultError)

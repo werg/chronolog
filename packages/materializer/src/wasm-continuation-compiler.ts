@@ -65,7 +65,6 @@ export function resolveContinuationCompileOptions(options: WasmContinuationCompi
 
 /** The options a side module of `main` is built with: the main's limits and profile. */
 export function sideCompileOptions(main: WasmContinuationProgram): WasmContinuationCompileOptions {
-  if (main.profile === undefined) throw new Error('WASM_CONTINUATION_NO_PROFILE')
   if (main.profile.compiler !== WASM_CONTINUATION_COMPILER) throw new Error('WASM_CONTINUATION_OTHER_COMPILER')
   return {
     side: true, maxMemoryBytes: main.maxMemoryBytes, stackMemoryBytes: main.stackMemoryBytes,

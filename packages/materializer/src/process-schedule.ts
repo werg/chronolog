@@ -762,6 +762,12 @@ export class ProcessSchedule {
   get pipes(): number { return this.#pipes.size }
   /** The parent of `pid`; 0 once that has ended. */
   parentOf(pid: number): number { return this.#procs.get(pid)?.parent ?? 0 }
+  /** Whether one process is all that runs: asked at every turn, so without a list of them. */
+  single(): boolean {
+    let running = 0
+    for (const p of this.#procs.values()) if (p.end === null && ++running > 1) return false
+    return running === 1
+  }
   /** The processes that live, by PID. */
   living(): number[] { return [...this.#procs.values()].filter(p => p.end === null).map(p => p.pid).sort(byPid) }
   /** How `pid` ended, if there is a record of it. */

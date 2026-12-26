@@ -412,11 +412,6 @@ describe('dynamic linking', () => {
     expect(await resume([libraries[0]!, otherCode])).toEqual({ rejected: 'wasi:wasm_continuation_checkpoint_link' })
     const otherProfile = await putWasmContinuationProgram(cas, compileWasmContinuationSync(fixture('libb.so'), { ...limits, side: true, polls: 'io' }), 'public')
     expect(await resume([libraries[0]!, otherProfile])).toEqual({ rejected: 'wasi:wasm_continuation_checkpoint_library' })
-    // A main without a profile cannot build libraries: its dlopen fails, and the process goes on.
-    const { profile: _, ...unprofiled } = main
-    expect(await run({ stdin: 'aq' }, { ...descriptor, program: await putWasmContinuationProgram(cas, unprofiled, 'public') })).toMatchObject({
-      status: 'exited', stdout: 'start\ndlopen liba.so: /pkg/lib/liba.so: program has no compiler profile\n',
-    })
   })
 
   it('keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build', async () => {
@@ -456,7 +451,7 @@ describe('dynamic linking', () => {
     expect(first.compiled).toEqual(new Map(await Promise.all(loaded.map(async name => [keyOf(name), await refOf(name)] as const))))
     // A key names the source, the main's transform, profile and limits
     expect(sideBuildKey({ ...main, maxMemoryBytes: main.maxMemoryBytes * 2 }, build('liba.so').sourceHash)).not.toBe(keyOf('liba.so'))
-    expect(sideBuildKey({ ...main, profile: { ...main.profile!, polls: 'io' } }, build('liba.so').sourceHash)).not.toBe(keyOf('liba.so'))
+    expect(sideBuildKey({ ...main, profile: { ...main.profile, polls: 'io' } }, build('liba.so').sourceHash)).not.toBe(keyOf('liba.so'))
 
     // Another device that finds those builds compiles nothing and runs alike
     clearSideBuilds()

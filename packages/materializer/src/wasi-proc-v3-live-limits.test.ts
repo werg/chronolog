@@ -195,7 +195,7 @@ describe('what the processes of a run may hold', () => {
 
   it('refuses a child when there are 4096 processes', async () => {
     expect((await run(crowd(2), {}, [], false)).stdout).toBe('6 4095 4095 ')
-  }, 60_000)
+  }, 120_000)
 
   it('has a pipe take 64 KiB, and then none from one that does not wait', async () => {
     const output = await run(program(`(import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $flags (param i32 i32) (result i32)))

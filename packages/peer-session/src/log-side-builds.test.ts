@@ -224,7 +224,7 @@ describe('program builds as claimed derivations', () => {
     const io = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true, polls: 'io' } as const
     const first = await a.session.buildContinuation(at, source, io)
     expect(first).toMatchObject({ compiled: true })
-    expect(first.program.profile?.polls).toBe('io')
+    expect(first.program.profile.polls).toBe('io')
     expect(await a.kept()).toEqual([first.key])
     // Again on A: its own build, nothing compiled
     expect(await a.session.buildContinuation(at, source, io)).toMatchObject({ compiled: false, key: first.key, programRef: first.programRef })

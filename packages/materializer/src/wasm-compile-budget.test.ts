@@ -6,7 +6,7 @@ import {
   assertWasmCompilable, moduleRejection, WASM_COMPILE_BUDGET, wasmCompileCost, WasmCompileBudgetError, wasmFunctionCost,
 } from './wasm-compile-budget.js'
 import { simdOpInfo } from './wasm-rules.js'
-import { precompileWasmContinuation, runWasmContinuationQuantum, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
+import { WASM_CONTINUATION_COMPILER, precompileWasmContinuation, runWasmContinuationQuantum, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 import {
   executeWasiProcV3, validateWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3JetInput,
 } from './wasi-proc-v3.js'
@@ -111,7 +111,7 @@ describe('the compile budget (locals × control constructs of one function)', ()
     const program: WasmContinuationProgram = {
       format: WASM_CONTINUATION_TRANSFORM, sourceHash: bytesToHex(sha256Sync(bytes)), moduleHash: bytesToHex(sha256Sync(bytes)), bytes, prepared: bytes, preparedHash: bytesToHex(sha256Sync(bytes)),
       maxMemoryBytes: 65_536, stackMemoryBytes: 65_536, globals: [], entries: [{ name: '_start', params: [], results: [] }],
-      maxCounterBytes: 32,
+      maxCounterBytes: 32, profile: { compiler: WASM_CONTINUATION_COMPILER, polls: 'io+fuel' },
     }
     const compile = vi.spyOn(WebAssembly, 'compile').mockRejectedValueOnce(new Error('interrupted'))
     try {
@@ -128,7 +128,7 @@ describe('the compile budget (locals × control constructs of one function)', ()
     const program: WasmContinuationProgram = {
       format: WASM_CONTINUATION_TRANSFORM, sourceHash: bytesToHex(sha256Sync(bytes)), moduleHash: bytesToHex(sha256Sync(bytes)), bytes, prepared: bytes, preparedHash: bytesToHex(sha256Sync(bytes)),
       maxMemoryBytes: 65_536, stackMemoryBytes: 65_536, globals: [], entries: [{ name: '_start', params: [], results: [] }],
-      maxCounterBytes: 32,
+      maxCounterBytes: 32, profile: { compiler: WASM_CONTINUATION_COMPILER, polls: 'io+fuel' },
     }
     await expect(precompileWasmContinuation(program)).rejects.toBeInstanceOf(WasmCompileBudgetError)
     const run = runWasmContinuationQuantum(program, { entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000, quantumFuel: 1_000 })
