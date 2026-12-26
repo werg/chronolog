@@ -74,7 +74,7 @@ const PREPARE_MS = 1_000
 /** So many missing votes a device remembers to have asked for. */
 const MAX_WANTED = 4_096
 /** Bounded state for non-voter tag confirmations. */
-const MAX_CONFIRMING = 512, MAX_CONFIRMED = 4_096, CONFIRM_WAIT_MS = 60_000
+const MAX_CONFIRMING = 512, MAX_CONFIRMED = 4_096
 const STATUS_RANK: Record<ConfirmStatus, number> = { accepted: 1, final: 2, refused: 2 }
 
 interface ConfirmTracker {
@@ -93,7 +93,6 @@ interface ConfirmWaiter {
   readonly factHex: string
   readonly fact: Uint8Array
   readonly to: PrincipalId
-  readonly atMs: number
   sent: ConfirmStatus | null
 }
 
@@ -173,7 +172,7 @@ export class SessionTags {
   readonly #confirming = new Map<string, ConfirmTracker>()
   /** Tag-confirmed fact statuses by `${domain}/${factHex}` (local to this non-voter, never transferable). */
   readonly #confirmed = new Map<string, ConfirmStatus>()
-  /** Voter-side pending non-voter confirmation asks by `${domain}/${factHex}/${to}`. */
+  /** Voter-side pending non-voter confirmation asks by `${domain}/${factHex}/${to}`, until the last word on them is said, however long that takes, or `MAX_CONFIRMING` newer ones came. */
   readonly #confirmWaiters = new Map<string, ConfirmWaiter>()
 
   constructor(host: SessionTagsHost) {
@@ -253,7 +252,12 @@ export class SessionTags {
     const group = this.#host.groupFor?.(domain, factId) ?? null, { tagsFrom = TAGS_FROM, identity } = this.#host
     if (group === null || group.voters.signers.length < tagsFrom || group.voters.signers.includes(identity.id)) return false
     const existing = this.#confirming.get(key)
-    if (existing !== undefined) { this.#sendConfirmAsks(existing); return true }
+    if (existing !== undefined) {
+      // A voter that started again meanwhile has forgotten the question
+      for (const to of existing.sent) { const said = existing.got.get(to); if (said === undefined || said === 'accepted') existing.sent.delete(to) }
+      this.#sendConfirmAsks(existing)
+      return true
+    }
     const reachable = new Set<PrincipalId>([...this.#peers(), ...this.#host.relay()?.online() ?? []])
     const chosen = pickConfirmVoters(identity.id, domain, group, reachable)
     if (chosen.length === 0) return false
@@ -269,9 +273,7 @@ export class SessionTags {
 
   /** Notify waiting non-voters once decisions in `domain` have moved. */
   notifyConfirm(domain: string): void {
-    const now = this.#host.now()
     for (const [key, waiter] of this.#confirmWaiters) {
-      if (now - waiter.atMs > CONFIRM_WAIT_MS) { this.#confirmWaiters.delete(key); continue }
       if (waiter.domain !== domain) continue
       const status = this.#host.statusOf?.(domain, waiter.factHex) ?? null
       if (status === null || (waiter.sent !== null && STATUS_RANK[status] <= STATUS_RANK[waiter.sent])) continue
@@ -296,9 +298,10 @@ export class SessionTags {
       if (sent === 'final' || sent === 'refused') return
       const key = `${msg.domain}/${factHex}/${msg.from}`
       this.#confirmWaiters.delete(key)
-      this.#confirmWaiters.set(key, { domain: msg.domain, factHex, fact: msg.fact, to: msg.from, atMs: this.#host.now(), sent })
+      this.#confirmWaiters.set(key, { domain: msg.domain, factHex, fact: msg.fact, to: msg.from, sent })
       for (const old of this.#confirmWaiters.keys()) { if (this.#confirmWaiters.size <= MAX_CONFIRMING) break; this.#confirmWaiters.delete(old) }
-      if (!this.#keys.has(msg.from)) void this.prepare([msg.from]).catch(() => undefined)
+      // A voter that has just started has the key in its store
+      if (!this.#keys.has(msg.from)) void this.prepare([msg.from]).then(() => { if (this.#keys.has(msg.from)) this.#flushConfirmFor(msg.from) }).catch(() => undefined)
       return
     }
     const key = `${msg.domain}/${factHex}`, tracker = this.#confirming.get(key)
@@ -467,9 +470,7 @@ export class SessionTags {
 
   #flushConfirmFor(peer: PrincipalId): void {
     for (const tracker of this.#confirming.values()) if (tracker.chosen.includes(peer)) this.#sendConfirmAsks(tracker)
-    const now = this.#host.now()
     for (const [key, waiter] of this.#confirmWaiters) {
-      if (now - waiter.atMs > CONFIRM_WAIT_MS) { this.#confirmWaiters.delete(key); continue }
       if (waiter.to !== peer) continue
       const status = this.#host.statusOf?.(waiter.domain, waiter.factHex) ?? null
       if (status !== null && (waiter.sent === null || STATUS_RANK[status] > STATUS_RANK[waiter.sent]) && this.#replyConfirm(waiter.domain, waiter.fact, waiter.to, status)) {
