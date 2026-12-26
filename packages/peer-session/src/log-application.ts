@@ -961,7 +961,7 @@ export interface LogApplicationStatus {
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferInitialSync', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
@@ -1095,6 +1095,12 @@ export interface OpenLogApplicationOptions {
    * anonymous device opening a public page so its initial cold boot uses cacheable GET.
    */
   readonly bootAuthenticated?: boolean
+  /**
+   * Defer the immediate background sync kick at `open()` (default `false`). Useful when a fresh
+   * device on a private log is about to call `join()` immediately and would otherwise waste a
+   * `boot` (400 `LOG_PRIVATE`) + `standing` round-trip while `selfAdmit` is in flight.
+   */
+  readonly deferInitialSync?: boolean
   /** The keys that came with this device's join (`LogEntered.lockboxes`), where it joined before it opened the log. */
   readonly lockboxes?: readonly GroupLockbox[]
 }
@@ -1813,9 +1819,9 @@ export class LogApplicationSession {
     // Before any pull or link: an empty domain starts from its checkpoint
     app.#holdEmptyDomains()
     app.#watchPeerCheckpoints()
-    // Restored state is readable at once; the host catches it up in the background
+    // Restored state is readable at once; the host catches it up in the background unless deferred
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
-    app.#kick(0)
+    if (options.deferInitialSync !== true) app.#kick(0)
     app.session.tagRelay = app.#tagRelay
     app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
