@@ -55,6 +55,42 @@ describe('a stored continuation program', () => {
     })
   })
 
+  it('is not hashed and written again while the store has it, and is where the store or its partition lacks it', async () => {
+    const program = await compileWasmContinuation(SOURCE, COMPILE), cas = store()
+    let puts = 0
+    const put = cas.put.bind(cas)
+    cas.put = (...args) => { puts++; return put(...args) }
+    const ref = await putWasmContinuationProgram(cas, program, 'public'), first = puts
+    expect(first).toBeGreaterThan(3)
+    // Noted as written by whoever asks, as if it had been
+    const again = cas.recordWrites()
+    expect(await putWasmContinuationProgram(cas, program, 'public')).toBe(ref)
+    again.stop()
+    expect([puts, again.hashes]).toEqual([first, await cas.reachable([parseCasRef(ref)])])
+    // Private content is not what public content is
+    expect(await putWasmContinuationProgram(cas, program, 'private')).toBe(ref)
+    expect(puts).toBe(2 * first)
+    // Nothing names it: a collection drops it, and it is written whole
+    await cas.collectGarbage([])
+    expect(await cas.get(parseCasRef(ref), 'public')).toBeNull()
+    expect(await putWasmContinuationProgram(cas, program, 'public')).toBe(ref)
+    expect(puts).toBe(3 * first)
+    for (const hash of again.hashes) expect(await cas.get(hash, 'public')).not.toBeNull()
+  })
+
+  it('is spared by a collection that spares what was written since the last one, also stored again', async () => {
+    const program = await compileWasmContinuation(SOURCE, COMPILE), cas = store()
+    cas.trackRecentWrites()
+    const ref = parseCasRef(await putWasmContinuationProgram(cas, program, 'public')), other = await cas.put(bytes('other'), [], 'public')
+    // The first collection ends the time in which it counts as written; storing it again begins another
+    await cas.collectGarbage([other], { spareRecent: true })
+    await putWasmContinuationProgram(cas, program, 'public')
+    await cas.collectGarbage([other], { spareRecent: true })
+    expect(await cas.get(ref, 'public')).not.toBeNull()
+    await cas.collectGarbage([other], { spareRecent: true })
+    expect(await cas.get(ref, 'public')).toBeNull()
+  })
+
   it('keeps an entries table past one JSON node in its own linked blob, and reads it back whole', async () => {
     const compiled = await compileWasmContinuation(SOURCE, COMPILE)
     const program: WasmContinuationProgram = { ...compiled, entries: MANY }

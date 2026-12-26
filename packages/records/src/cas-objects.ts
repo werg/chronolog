@@ -411,7 +411,7 @@ export function computeBlobDagHash(bytes: Uint8Array): string {
 
 /** Store arbitrary bytes into CAS as a leaf (<=64 KiB) or 64-way chunked chronolog-blob/v1 Merkle tree. */
 export async function putBlobDag(
-  cas: ContentAddressedStore,
+  cas: Pick<ContentAddressedStore, 'put'>,
   bytes: Uint8Array,
   partition: CasPartition = 'public',
 ): Promise<{ readonly hash: string; readonly bytes: number }> {

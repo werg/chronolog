@@ -762,6 +762,20 @@ export class ContentAddressedStore {
     return { hashes, stop: () => { this.#writeRecords.delete(hashes) } }
   }
 
+  /**
+   * As writing nodes again that were written through this instance when its `readCacheIdentity` was
+   * `since`: they are noted, and spared by a collection, as written now. False where it may have
+   * dropped one of them since: they have to be written.
+   */
+  writtenAgain(since: object, hashes: readonly string[]): boolean {
+    if (since !== this.#readCacheIdentity) return false
+    for (const hash of hashes) {
+      this.#recent?.add(hash)
+      for (const record of this.#writeRecords) record.add(hash)
+    }
+    return true
+  }
+
   /** Who waits for a node to be written (`whenWritten`), by its hash. */
   readonly #awaited = new Map<string, Set<() => void>>()
 

@@ -495,16 +495,33 @@ export interface WasiProcV3QuantumOutput {
   readonly usage: UsageVector
 }
 
+/** A stored program: its manifest, and every node of it. */
+interface StoredProgram { readonly ref: string; readonly hashes: readonly string[] }
+/**
+ * What each program was stored as, by the store's `readCacheIdentity`. A job stores a program each time
+ * something starts it, and the libraries a process has loaded each time it stops: 100 MB for a compiler.
+ */
+const storedPrograms = new WeakMap<WasmContinuationProgram, WeakMap<object, { readonly [P in CasPartition]?: StoredProgram }>>()
+
 /** Store a compiled continuation program in CAS: a manifest linking the Wasm binary, what it is resumed with and the entries table. */
 export async function putWasmContinuationProgram(
   cas: ContentAddressedStore,
   program: WasmContinuationProgram,
   partition: CasPartition = 'public',
 ): Promise<string> {
-  const moduleBlob = await putBlobDag(cas, program.bytes, partition)
-  const moduleCasHash = moduleBlob.hash
-  const { hash: preparedCasHash } = await putBlobDag(cas, program.prepared, partition)
-  const entriesBlob = await putBlobDag(cas, utf8(canonicalJson(program.entries as unknown as JsonValue, CONTINUATION_ENTRIES_LIMITS)), partition)
+  const since = await cas.observeSweeps(), put = storedPrograms.get(program)?.get(since)?.[partition]
+  if (put !== undefined && cas.writtenAgain(since, put.hashes)) return put.ref
+  const hashes: string[] = []
+  const noting: Pick<ContentAddressedStore, 'put'> = {
+    put: async (...args) => {
+      const hash = await cas.put(...args)
+      hashes.push(hash)
+      return hash
+    },
+  }
+  const { hash: moduleCasHash } = await putBlobDag(noting, program.bytes, partition)
+  const { hash: preparedCasHash } = await putBlobDag(noting, program.prepared, partition)
+  const entriesBlob = await putBlobDag(noting, utf8(canonicalJson(program.entries as unknown as JsonValue, CONTINUATION_ENTRIES_LIMITS)), partition)
   const manifest: StoredContinuationManifest = {
     format: WASM_CONTINUATION_CAS_FORMAT,
     transform: program.format,
@@ -520,8 +537,12 @@ export async function putWasmContinuationProgram(
     maxCounterBytes: program.maxCounterBytes,
     ...(program.profile !== undefined ? { profile: program.profile } : {}),
   }
-  const hash = await cas.put(utf8(canonicalJson(manifest as unknown as JsonValue)), [moduleCasHash, preparedCasHash, entriesBlob.hash], partition)
-  return casRef(hash)
+  const ref = casRef(await noting.put(utf8(canonicalJson(manifest as unknown as JsonValue)), [moduleCasHash, preparedCasHash, entriesBlob.hash], partition))
+  // Where the store dropped something meanwhile its identity is another, and nothing finds this
+  freezeContinuationProgram(program)
+  const stores = storedPrograms.get(program) ?? new WeakMap<object, { readonly [P in CasPartition]?: StoredProgram }>()
+  storedPrograms.set(program, stores.set(since, { ...stores.get(since), [partition]: { ref, hashes } }))
+  return ref
 }
 
 /**
