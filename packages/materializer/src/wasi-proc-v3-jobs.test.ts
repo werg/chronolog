@@ -227,6 +227,27 @@ describe('a job in steps', () => {
     expect([perfCounters()['wasi-proc-v3.program-read'], perfCounters()['wasi-proc-v3.program-built']]).toEqual([1, 1])
   })
 
+  it.each(['/pkg/p', '/pkg/p/bin/p.wasm'])('loads the program of a child, %s, while its parent waits: what the step did before is not done again', async path => {
+    const child = wasm(`(module ${PRELUDE} (func (export "_start") (call $put (i32.const 1) (i32.const 64) (i32.const 6))) (func ${'(drop (i64.const 123456789012345678))'.repeat(120_000)}))`)
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+    const { ref } = await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': child }, tool: { bin: { p: 'bin/p.wasm' } } }, 'public')
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(`(module ${PRELUDE} ${CALLS} (data (i32.const 96) "${path}") (func (export "_start")
+      (drop (call $spawn (i32.const 96) (i32.const ${path.length}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+      (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))))`), { allowWasi: true, maxMemoryBytes: 4 << 20, polls: 'io+fuel', residency: true }), 'public')
+    const run = async (on: ContentAddressedStore) => {
+      clearSideBuilds()
+      resetPerfCounters()
+      const { output } = await executeWasiProcV3({ cas: on, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } },
+        descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 4 << 20, maxFuel: 10_000_000, program, packages: { p: ref } } })
+      return { output, pauses: perfCounters()['wasi-proc-v3.fault-pause'] ?? 0, restarts: perfCounters()['wasi-proc-v3.fault-restart'] ?? 0 }
+    }
+    const warm = await run(cas), cold = await run(new ContentAddressedStore({ store }))
+    expect(warm.output).toMatchObject({ status: 'exited', stdout: 'child ' })
+    expect(cold.output).toEqual(warm.output)
+    expect(cold.pauses).toBeGreaterThan(0)
+    expect(cold.restarts).toBe(0)
+  })
+
   it('keeps the descriptors that a single process has duplicated', async () => {
     const { step } = await job(`(module ${PRELUDE} ${CALLS}
       (import "wasi_ext" "dup2" (func $dup2 (param i32 i32) (result i32)))

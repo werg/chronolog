@@ -14,7 +14,7 @@ import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FOR
 
 const PAGE = 65_536
 
-const LOOP_PROGRAM = assemble(`(module
+const LOOP_SOURCE = `(module
   (memory (export "memory") 2 4)
   (data (i32.const 0) "\\2a\\00\\00\\00")
   (func (export "_start")
@@ -25,7 +25,8 @@ const LOOP_PROGRAM = assemble(`(module
       (i32.store (i32.const 4) (local.get $acc))
       (i32.store (i32.const 65536) (local.get $i))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
-      (br_if $l (i32.lt_u (local.get $i) (i32.const 400))))))`)
+      (br_if $l (i32.lt_u (local.get $i) (i32.const 400))))))`
+const LOOP_PROGRAM = assemble(LOOP_SOURCE)
 
 describe('a resident program goes over to the form without page checks', () => {
   afterEach(() => {
@@ -153,6 +154,29 @@ describe('a resident program goes over to the form without page checks', () => {
       promoted = perfCounters()['wasm-continuation.mid-step-promote'] ?? 0
     }
     expect(promoted).toBeGreaterThan(0)
+  })
+
+  it('goes on with its host calls in the form it went over to: they ask for no pages there', async () => {
+    const text = LOOP_SOURCE.replace('(memory', '(import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))\n  (memory')
+    const program = await compileWasmContinuation(assemble(text.replace(/\)\)$/u, ' (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16)))))')), { maxMemoryBytes: 4 * PAGE, allowWasi: true, polls: 'io+fuel', residency: true })
+    const written: number[] = []
+    const step = (quantumFuel: number, over: Partial<Parameters<typeof runContinuationParts>[1]> = {}, row?: Parameters<typeof runContinuationParts>[2]) => runContinuationParts(program, {
+      entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000_000, quantumFuel, borrowMemory: true, preferUnguardedWarm: true, loadMissing: () => null,
+      extraImports: { wasi_snapshot_preview1: { fd_write: (fd: number) => { written.push(fd); return 0 } } }, ...over,
+    }, row)
+    const begun = await step(1500)
+    if (begun.status !== 'suspended') return expect.unreachable()
+    const image = begun.memory.slice(), row = begun.row.slice()
+    row[9] = new Uint8Array(0)
+    const lazyMemory = { byteLength: image.byteLength, read: (page: number, out: Uint8Array): boolean => { out.set(image.subarray(page * 4096, (page + 1) * 4096)); return true } }
+    await expect.poll(async () => {
+      clearWarmContinuationInstances()
+      resetPerfCounters()
+      written.length = 0
+      expect((await step(500_000, { lazyMemory }, row)).status).toBe('returned')
+      expect(written).toEqual([1])
+      return perfCounters()['wasm-continuation.mid-step-promote']
+    }, { timeout: 20_000 }).toBe(1)
   })
 
   it('promotes mid-step on the exact same WebAssembly.Memory when all pages become resident during a long step', async () => {

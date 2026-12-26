@@ -18,7 +18,8 @@ import { librariesAway, librariesOf, type OpenLibrary } from './process-librarie
 import { placesOf, placesWithin } from './wasm-call-places.js'
 import { DYNAMIC_LINK_FUNCTIONS } from './wasm-dynamic-linking.js'
 import { canPause, pausable } from './wasm-paused-reads.js'
-import { CALL_STOPS, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
+import { WasmModuleRejectedError } from './wasm-reader.js'
+import { CALL_STOPS, emitPausingPart, PAUSE_MODULE, PAUSE_SLICE, type PausingPart, type PausingWork } from './wasm-pausing.js'
 import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals } from './wasm-stoppable-calls.js'
 
 /** Bytes of a program's memory, and where they lie. */
@@ -35,7 +36,7 @@ export type AwayMessage = { readonly used: bigint; readonly size: number } & (
   | { readonly t: 'returned' }
   | { readonly t: 'trapped'; readonly message: string; readonly depth: number; readonly growRefused: number; readonly outOfFrames: boolean }
 )
-type FromWorker = AwayMessage | { readonly t: 'ready' } | { readonly t: 'free' } | { readonly t: 'failed'; readonly message: string }
+type FromWorker = AwayMessage | { readonly t: 'emitted'; readonly part: PausingPart | null } | { readonly t: 'ready' } | { readonly t: 'free' } | { readonly t: 'failed'; readonly message: string }
 
 type ToWorker =
   /** `programs`: its own and then its libraries, each `opened` unless the worker has it. */
@@ -43,6 +44,8 @@ type ToWorker =
   | { readonly t: 'answer'; readonly result: Arg | undefined; readonly memory: readonly Placed[]; readonly charged: AwayCharge }
   | { readonly t: 'home' }
   | { readonly t: 'end' }
+  /** Functions of a program to emit, while it has no process. */
+  | { readonly t: 'emit'; readonly work: PausingWork }
 
 /** The fuel a call cost. `turn`: the process waited there, and after `before` of it began a new turn. */
 export interface AwayCharge { readonly before: bigint; readonly turn: boolean; readonly after: bigint }
@@ -120,6 +123,8 @@ export interface ProcessWorkers {
   heard(): Promise<void> | null
   /** Takes the process, or null when every worker has one. */
   take(start: AwayStart): AwayProcess | null
+  /** Emits a large program's functions in all workers the device has room for and here, in the order of the works. Null when it has none, or a part is refused. */
+  emit(works: readonly PausingWork[]): Promise<readonly PausingPart[] | null>
   close(): void
 }
 
@@ -132,6 +137,10 @@ export interface ProcessWorkersOptions {
 }
 
 const IDLE_MS = 30_000
+/** How many parts of a program a worker is given at a time: this thread may be late with the next. */
+const WORKS_AHEAD = 2
+/** The most workers that emit one program. More are hardly faster, and each takes a few hundred megabytes for a large one. */
+const MOST_EMITTING = 6
 
 interface HeldWorker {
   readonly endpoint: ReducerWorkerEndpoint
@@ -151,7 +160,7 @@ const nextTurn = (): Promise<void> => new Promise(resolve => {
 })
 
 export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options: ProcessWorkersOptions = {}): ProcessWorkers {
-  const cap = canPause() ? Math.min(options.most ?? Infinity, computePoolCap(options.environment) - 1) : 0
+  const room = Math.min(options.most ?? Infinity, computePoolCap(options.environment) - 1), cap = canPause() ? room : 0
   const idle: HeldWorker[] = [], every = new Set<HeldWorker>(), { idleMs = IDLE_MS } = options
   let starting = 0
   const drop = (worker: HeldWorker): void => {
@@ -163,8 +172,11 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
     worker.endpoint.setBusy?.(false)
     void Promise.resolve(worker.endpoint.terminate()).catch(() => undefined)
   }
+  /** Told of a worker that has nothing to do, instead of it resting. */
+  let wanted: ((worker: HeldWorker) => void) | null = null
   const rest = (worker: HeldWorker): void => {
     worker.serve = worker.fail = null
+    if (wanted !== null) { wanted(worker); return }
     worker.endpoint.setBusy?.(false)
     idle.push(worker)
     worker.idle = setTimeout(() => { drop(worker) }, idleMs)
@@ -202,7 +214,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       worker.endpoint.setBusy?.(true)
       worker.fail = error => { failed = error; told() }
       worker.serve = message => {
-        if (message.t === 'ready') return
+        if (message.t === 'ready' || message.t === 'emitted') return
         if (message.t === 'free') { rest(worker); return }
         if (message.t === 'failed') { failed = new Error(message.message); drop(worker); told(); return }
         waits = message.t === 'call' || message.t === 'cut' && message.waits
@@ -235,6 +247,55 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
           else if (!settled) drop(worker)
         },
       }
+    },
+    async emit(works) {
+      if (room <= 0 || wanted !== null) return null
+      const parts = new Array<PausingPart | undefined>(works.length).fill(undefined), left = works.map((_, i) => i).reverse()
+      let missing = works.length, refused = false, wake: (() => void) | null = null
+      const told = (): void => { const w = wake; wake = null; w?.() }
+      const done = (i: number, part: PausingPart | null): void => {
+        if (part === null) refused = true; else { parts[i] = part; missing-- }
+        told()
+      }
+      const employ = (worker: HeldWorker): void => {
+        clearTimeout(worker.idle)
+        worker.endpoint.setBusy?.(true)
+        const has: number[] = []
+        const more = (): void => {
+          while (has.length < WORKS_AHEAD && left.length > 0 && !refused) {
+            const i = left.pop()!
+            has.push(i)
+            worker.endpoint.postMessage({ t: 'emit', work: works[i]! } satisfies ToWorker)
+          }
+          if (has.length === 0) rest(worker)
+        }
+        // What a lost worker had is for the others
+        const lost = (): void => { left.push(...has.splice(0).reverse()); told() }
+        worker.fail = lost
+        worker.serve = message => {
+          if (message.t === 'emitted') { done(has.shift()!, message.part); more() }
+          else if (message.t === 'failed') { drop(worker); lost() }
+        }
+        more()
+      }
+      wanted = worker => { if (left.length > 0 && !refused) employ(worker); else { const w = wanted; wanted = null; rest(worker); wanted = w } }
+      try {
+        for (const worker of idle.splice(0, MOST_EMITTING)) employ(worker)
+        while (every.size < Math.min(room, MOST_EMITTING) && every.size < left.length) start()
+        while (missing > 0 && !refused) {
+          const i = left.pop()
+          if (i !== undefined) {
+            try { done(i, emitPausingPart(works[i]!)) } catch (error) {
+              if (!(error instanceof WasmModuleRejectedError)) throw error
+              done(i, null)
+            }
+            await nextTurn()
+          } else await new Promise<void>(resolve => { wake = resolve })
+        }
+      } finally { wanted = null }
+      if (refused) return null
+      perfCount('wasi-proc-v3.program-emitted-elsewhere')
+      return parts as PausingPart[]
     },
     close() { for (const worker of [...every]) drop(worker) },
   }
@@ -340,6 +401,14 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
 
   port.onMessage(raw => {
     const message = raw as ToWorker
+    if (message.t === 'emit') {
+      let part: PausingPart | null = null
+      try { part = emitPausingPart(message.work) } catch (error) {
+        if (!(error instanceof WasmModuleRejectedError)) { post({ t: 'failed', message: error instanceof Error ? error.message : String(error) }); return }
+      }
+      post({ t: 'emitted', part }, part === null ? [] : [part.code.buffer as ArrayBuffer, part.marks.buffer as ArrayBuffer])
+      return
+    }
     if (message.t !== 'start') { const h = hear; hear = null; h?.(message); return }
     run(message).then(() => { post({ t: 'free' }) }, (error: unknown) => { post({ t: 'failed', message: error instanceof Error ? error.message : String(error) }) })
   })

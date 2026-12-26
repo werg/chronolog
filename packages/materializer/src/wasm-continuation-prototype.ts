@@ -1503,6 +1503,8 @@ export async function runContinuationParts(
   }
   /** Fill each absent page of `first..last` this device holds; return the rest. */
   const fillHeld = (first: number, last: number): number[] => {
+    // It has gone over to the form without checks, which has every page and no map
+    if (activeLazy === undefined) return []
     const map = residentMap()
     const bytes = new Uint8Array(memory.buffer)
     const absent: number[] = []
@@ -1517,7 +1519,7 @@ export async function runContinuationParts(
         continue
       }
       const at = page * WASM_CONTINUATION_RESIDENT_PAGE
-      if (!activeLazy!.read(page, bytes.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) { absent.push(page); continue }
+      if (!activeLazy.read(page, bytes.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) { absent.push(page); continue }
       if (warmResident !== undefined) warmResident[page] = 1
       if (remainingAbsentCount > 0) remainingAbsentCount--
       absentPages[page] = 0
@@ -1560,7 +1562,7 @@ export async function runContinuationParts(
   const pausing = options.loadMissing !== undefined && canPause()
   let loading: Promise<void> | null = null
   const reads: PausedReads = {
-    memory: () => residency === undefined ? undefined : { view: residentDataView(new DataView(memory.buffer), residency), touch: residency.touch },
+    memory: () => residency === undefined || activeLazy === undefined ? undefined : { view: residentDataView(new DataView(memory.buffer), residency), touch: residency.touch },
     pauses: error => {
       // Below a call of the host's (a constructor in `dlopen`) no engine keeps the stack
       if (!pausing || nested > 0) return false

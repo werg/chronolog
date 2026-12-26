@@ -8,7 +8,7 @@ import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { F32, F64, I32, I64, V128, type NumericType } from './wasm-body-walk.js'
 import { isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
-import { compilePausing, pauseGlobal, pauseGlobalBits } from './wasm-pausing.js'
+import { compilePausing, compilePausingElsewhere, type EmitElsewhere, type PausingOptions, type PausingProgram, pauseGlobal, pauseGlobalBits } from './wasm-pausing.js'
 import {
   WASM_CONTINUATION_COMPILER, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_TRANSFORM,
   type ContinuationNumericType, type ContinuationProfile, type WasmContinuationProgram,
@@ -86,6 +86,17 @@ const NAMES: Readonly<Record<NumericType, ContinuationNumericType>> = { [I32]: '
  * the side modules it loads.
  */
 export function compileWasmContinuationSync(source: Uint8Array, options: WasmContinuationCompileOptions): WasmContinuationProgram {
+  const { lowered, pausing, made } = begin(source, options)
+  return made(compilePausing(lowered, pausing))
+}
+
+/** The same program. `elsewhere`: who emits most of a large one. */
+export async function compileWasmContinuation(source: Uint8Array, options: WasmContinuationCompileOptions, elsewhere?: EmitElsewhere): Promise<WasmContinuationProgram> {
+  const { lowered, pausing, made } = begin(source, options)
+  return made(elsewhere === undefined ? compilePausing(lowered, pausing) : await compilePausingElsewhere(lowered, pausing, elsewhere))
+}
+
+function begin(source: Uint8Array, options: WasmContinuationCompileOptions): { readonly lowered: Uint8Array; readonly pausing: PausingOptions; readonly made: (program: PausingProgram) => WasmContinuationProgram } {
   const raw = new Uint8Array(source)
   const { maxMemoryBytes, stackMemoryBytes, maxCounterBytes, allowWasi, side, polls, residency } = resolveContinuationCompileOptions(options)
   if (!Number.isSafeInteger(maxMemoryBytes) || maxMemoryBytes < PAGE || maxMemoryBytes % PAGE !== 0 ||
@@ -97,14 +108,15 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
   if (polls !== 'io' && polls !== 'io+fuel') throw new Error('WASM_CONTINUATION_POLLS_INVALID')
   if (typeof residency !== 'boolean') throw new Error('WASM_CONTINUATION_RESIDENCY_INVALID')
   const linking = side ? 'side' as const : isDynamicMain(raw) ? 'main' as const : undefined
-  const lowered = lowerWasmExceptions(side ? parseSideModule(raw).prepared : raw, linking ?? 'static')
-  const program = compilePausing(side ? lowerWasmThreads(lowered, 'side') : allowWasi ? lowerWasmThreads(lowered) : lowered, {
+  const plain = lowerWasmExceptions(side ? parseSideModule(raw).prepared : raw, linking ?? 'static')
+  const lowered = side ? lowerWasmThreads(plain, 'side') : allowWasi ? lowerWasmThreads(plain) : plain
+  const pausing: PausingOptions = {
     memoryMaxBytes: maxMemoryBytes, stackBytes: stackMemoryBytes,
     ...(allowWasi && !side ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
     ...(linking === undefined ? {} : { linking }),
     ...(residency ? { pages: 'checked' as const } : {}),
-  })
-  return {
+  }
+  return { lowered, pausing, made: program => ({
     format: residency ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM,
     sourceHash: hash(raw), moduleHash: hash(program.bytes), bytes: program.bytes, preparedHash: hash(program.source), prepared: program.source,
     maxMemoryBytes, stackMemoryBytes, maxCounterBytes,
@@ -114,14 +126,13 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     }),
     entries: [...program.entries].map(([name, { params, results }]) => ({ name, params: params.map(t => NAMES[t]), results: results.map(t => NAMES[t]) })),
     profile: { compiler: WASM_CONTINUATION_COMPILER, polls },
-  }
-}
-
-export async function compileWasmContinuation(source: Uint8Array, options: WasmContinuationCompileOptions): Promise<WasmContinuationProgram> {
-  return compileWasmContinuationSync(source, options)
+  }) }
 }
 
 /** Compile a side module for `main`: its limits and profile. */
-export function compileWasmContinuationSide(main: WasmContinuationProgram, source: Uint8Array): WasmContinuationProgram {
-  return compileWasmContinuationSync(source, sideCompileOptions(main))
+export function compileWasmContinuationSide(main: WasmContinuationProgram, source: Uint8Array): WasmContinuationProgram
+export function compileWasmContinuationSide(main: WasmContinuationProgram, source: Uint8Array, elsewhere: EmitElsewhere): Promise<WasmContinuationProgram>
+export function compileWasmContinuationSide(main: WasmContinuationProgram, source: Uint8Array, elsewhere?: EmitElsewhere): WasmContinuationProgram | Promise<WasmContinuationProgram> {
+  const options = sideCompileOptions(main)
+  return elsewhere === undefined ? compileWasmContinuationSync(source, options) : compileWasmContinuation(source, options, elsewhere)
 }

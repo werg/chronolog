@@ -955,12 +955,15 @@ walks many files repeats none of its work for them. The engine keeps the stack
 need no other build. The step starts again from its checkpoint, as before:
 
 - in an engine without these;
-- for a miss in any other call (a write into a stored file, `mmap`, the program of a child);
+- for a miss in any other call (a write into a stored file, `mmap`);
 - where a function of the host lies below the call on the stack: in a constructor that `dlopen` runs;
 - for content that nobody gives. What is not in this device's store the session asks the log for while
   the step waits (`fetchMissing`, on a reducer worker a host read; `wasi-proc-v3.fault-fetch` counts
   these). If it doesn't come, the step ends for it, the session asks once more, and the process stays
   before the step until somebody gives it.
+
+A program that starts another pauses in that call to find its file. What the new process's program lacks after that is
+loaded between two turns, while no process runs.
 
 A `dlopen` pauses likewise for each library whose build is not loaded or not compiled yet
 (`wasi-proc-v3.compile-pause` counts these), so a program that imports many libraries runs once.

@@ -343,13 +343,46 @@ class FloatValues {
 }
 
 /**
+ * The arrays of a walk, by instruction. A program has as many instructions as bytes for several arrays each: who drops one walk
+ * before the next (`next`) uses the same ones again.
+ */
+export class WalkArrays {
+  ops = new Uint8Array(0)
+  subs = new Uint8Array(0)
+  dead = new Uint8Array(0)
+  canonical = new Uint8Array(0)
+  cleanLocalGet = new Uint8Array(0)
+  how = new Uint8Array(0)
+  start = new Uint32Array(0)
+  charge = new Uint32Array(0)
+  base = new Uint32Array(0)
+  immediate = new Int32Array(0)
+  valueAt = new Int32Array(0)
+  local = new Int32Array(0)
+  offset = new Int32Array(0)
+  /** How much of them the walk before has written. */
+  used = 0
+  /** All zero, for up to `most` instructions. */
+  next(most: number): this {
+    if (this.ops.length <= most) {
+      const n = most + 1 + (this.ops.length > 0 ? most >>> 1 : 0)
+      for (const name of ['ops', 'subs', 'dead', 'canonical', 'cleanLocalGet', 'how'] as const) this[name] = new Uint8Array(n)
+      for (const name of ['start', 'charge', 'base'] as const) this[name] = new Uint32Array(n)
+      for (const name of ['immediate', 'valueAt', 'local', 'offset'] as const) this[name] = new Int32Array(n)
+    } else for (const array of [this.ops, this.subs, this.dead, this.canonical, this.cleanLocalGet, this.how, this.start, this.charge, this.base, this.immediate, this.valueAt, this.local, this.offset]) array.fill(0, 0, this.used)
+    this.used = most + 1
+    return this
+  }
+}
+
+/**
  * Walks one body. `stops(callee)` says whether a call of that function may stop (null: through the
  * table), `slices` whether the function itself has stops at its entry and its loops.
  */
 export function walkBody(
   module: WalkModule, type: FunctionType, body: Uint8Array,
   stops: (callee: number | null) => boolean, slices: { readonly entry: boolean; readonly loops: boolean },
-  checks: { readonly form: PageKnowledge; readonly prove: boolean } | null = null,
+  checks: { readonly form: PageKnowledge; readonly prove: boolean } | null = null, arrays = new WalkArrays(),
 ): BodyWalk {
   const r = new WasmReader(body)
   const locals: NumericType[] = [...type.params]
@@ -359,8 +392,7 @@ export function walkBody(
     for (let i = 0; i < n; i++) locals.push(t)
   }
   const most = body.length - r.pos + 1
-  const ops = new Uint8Array(most), subs = new Uint8Array(most), dead = new Uint8Array(most), canonical = new Uint8Array(most), cleanLocalGet = new Uint8Array(most)
-  const start = new Uint32Array(most + 1), charge = new Uint32Array(most), base = new Uint32Array(most), immediate = new Int32Array(most)
+  const { ops, subs, dead, canonical, cleanLocalGet, start, charge, base, immediate, valueAt } = arrays.next(most)
   const kept = new Map<number, boolean[]>(), resultsOf = new Map<number, readonly NumericType[]>()
   const regions = new Map<number, WalkRegion>(), elseOf = new Map<number, number>()
   const sites: StopSite[] = []
@@ -369,11 +401,9 @@ export function walkBody(
   // Every write of a floating-point local (the instruction its value comes from), and every use of what one is read for
   const localWrites: { readonly value: number; readonly producer: number }[] = []
   const localReads: { readonly at: number; readonly consumerOp: number; readonly consumerSub: number; readonly forceBits: boolean }[] = []
-  /** By instruction: which value of its local a `local.get` or `local.tee` of a floating-point one leaves. */
-  const valueAt = new Int32Array(floats.count > 0 ? most : 0)
   const siteValues: { readonly site: StopSite; readonly held: Int32Array }[] = []
 
-  const known = checks === null ? null : new KnownPages(body, locals, type.params.length, checks.form, checks.prove, most)
+  const known = checks === null ? null : new KnownPages(body, locals, type.params.length, checks.form, checks.prove, arrays)
 
   // The operand stack: the type and the instruction each value comes from
   const types: NumericType[] = [], from: number[] = []
@@ -438,6 +468,7 @@ export function walkBody(
     flags[height - base[at]!] = true
   }
 
+  // `valueAt`, by instruction: which value of its local a `local.get` or `local.tee` of a floating-point one leaves
   const root: WalkRegion = { at: -1, places: [], base: 0, params: NO_TYPES }
   regions.set(-1, root)
   const frames: Frame[] = [{ at: -1, op: 0x02, base: 0, params: NO_TYPES, results: type.results, region: root }]
@@ -693,6 +724,7 @@ export function walkBody(
   if (frames.length > 0) reject('function_body_unterminated')
   closeSegment(i)
   start[i] = r.pos
+  arrays.used = i + 1
   sites.sort((a, b) => a.number - b.number)
 
   // Helper: producers that never yield a NaN (so writing them into an arithmetic-only local cannot
@@ -778,8 +810,10 @@ const MOST_FACTS = 64, MOST_STRETCHES = 4
 
 /** Bytes `lo` to `hi` from a value lie on pages that are resident. `at`: the one check it comes from, while that can still be moved. */
 interface Stretch { readonly lo: number; readonly hi: number; readonly at: number; readonly epoch: number; readonly end: number }
-type Facts = Map<number, readonly Stretch[]>
-interface KnownState { readonly value: Int32Array; readonly plus: Int32Array; facts: Facts }
+type Facts = ReadonlyMap<number, readonly Stretch[]>
+const NO_FACTS: Facts = new Map()
+/** `own`: nothing else has these facts, so they may be written. */
+interface KnownState { readonly value: Int32Array; readonly plus: Int32Array; facts: Facts; own: boolean }
 
 /**
  * Follows which addresses have been checked. Every `i32` is a value (a number) plus an offset; what is known of a value
@@ -791,74 +825,85 @@ class KnownPages implements PageChecks {
   readonly how: Uint8Array
   readonly local: Int32Array
   readonly offset: Int32Array
-  /** The operands: value and offset, and the local it was read from while that has not been written since. */
-  readonly #value: number[] = []
-  readonly #plus: number[] = []
-  readonly #holder: number[] = []
-  readonly #version: number[] = []
-  readonly #versions: Uint32Array
+  /** The operands, four numbers each: value and offset, and the local it was read from while that has not been written since (its version), or -1. */
+  #stack = new Int32Array(256)
+  /** Where the next one goes. */
+  #top = 0
+  readonly #versions: Int32Array
   readonly #isWord: Uint8Array
   readonly #labels: { readonly op: number; state: KnownState | null; before: KnownState | null }[] = []
-  readonly #written: readonly (readonly number[])[]
+  readonly #body: Uint8Array
+  #written: readonly (readonly number[])[] | null = null
   #loop = 0
   /** Value 0 is zero: a constant is an offset to it. */
   #next = 1
   #epoch = 0
   #now: KnownState
+  /** States that nothing has any more. */
+  readonly #free: KnownState[] = []
 
-  constructor(body: Uint8Array, locals: readonly NumericType[], params: number, readonly form: PageKnowledge, readonly prove: boolean, most: number) {
-    this.how = new Uint8Array(most)
-    this.local = new Int32Array(most)
-    this.offset = new Int32Array(most)
-    this.#versions = new Uint32Array(locals.length)
+  constructor(body: Uint8Array, locals: readonly NumericType[], params: number, readonly form: PageKnowledge, readonly prove: boolean, { how, local, offset }: WalkArrays) {
+    this.how = how
+    this.local = local
+    this.offset = offset
+    this.#body = body
+    this.#versions = new Int32Array(locals.length)
     this.#isWord = Uint8Array.from(locals, t => t === I32 ? 1 : 0)
-    this.#written = writtenInLoops(body)
     const value = new Int32Array(locals.length)
     for (let i = 0; i < params; i++) value[i] = this.#next++
-    this.#now = { value, plus: new Int32Array(locals.length), facts: new Map() }
+    this.#now = { value, plus: new Int32Array(locals.length), facts: NO_FACTS, own: false }
   }
 
   // ---- operands
-  push(): void { this.#value.push(this.#next++); this.#plus.push(0); this.#holder.push(-1); this.#version.push(0) }
-  pop(): void { this.#value.pop(); this.#plus.pop(); this.#holder.pop(); this.#version.pop() }
-  #cut(height: number): void { this.#value.length = this.#plus.length = this.#holder.length = this.#version.length = height }
+  push(): void {
+    const at = this.#top
+    if (at + 4 > this.#stack.length) { const more = new Int32Array(this.#stack.length * 2); more.set(this.#stack); this.#stack = more }
+    const stack = this.#stack
+    stack[at] = this.#next++
+    stack[at + 1] = 0
+    stack[at + 2] = -1
+    stack[at + 3] = 0
+    this.#top = at + 4
+  }
+  pop(): void { this.#top -= 4 }
+  #cut(height: number): void { this.#top = height * 4 }
   read(local: number): void {
     if (this.#isWord[local] === 0) return
-    const top = this.#value.length - 1
-    this.#value[top] = this.#now.value[local]!
-    this.#plus[top] = this.#now.plus[local]!
-    this.#holder[top] = local
-    this.#version[top] = this.#versions[local]!
+    const top = this.#top - 4, stack = this.#stack, { value, plus } = this.#now
+    stack[top] = value[local]!
+    stack[top + 1] = plus[local]!
+    stack[top + 2] = local
+    stack[top + 3] = this.#versions[local]!
   }
   /** The top operand goes to this local. */
   write(local: number): void {
     this.#versions[local]!++
     if (this.#isWord[local] === 0) return
-    this.#now.value[local] = this.#value.at(-1)!
-    this.#now.plus[local] = this.#plus.at(-1)!
+    const top = this.#top - 4, stack = this.#stack, { value, plus } = this.#now
+    value[local] = stack[top]!
+    plus[local] = stack[top + 1]!
   }
-  constant(n: number): void { this.is({ value: 0, plus: n }) }
+  constant(n: number): void { this.#stack[this.#top - 4] = 0; this.#stack[this.#top - 3] = n }
   is(of: { readonly value: number; readonly plus: number } | null): void {
     if (of === null) return
-    this.#value[this.#value.length - 1] = of.value
-    this.#plus[this.#plus.length - 1] = of.plus
+    this.#stack[this.#top - 4] = of.value
+    this.#stack[this.#top - 3] = of.plus
   }
   /** What the two operands on top add up to, when one is a constant. */
   sum(minus: boolean): { readonly value: number; readonly plus: number } | null {
-    const n = this.#value.length, [a, b] = [n - 2, n - 1]
-    const of = (value: number, plus: number): { value: number; plus: number } => ({ value, plus: plus | 0 })
-    if (this.#value[b] === 0) return of(this.#value[a]!, minus ? this.#plus[a]! - this.#plus[b]! : this.#plus[a]! + this.#plus[b]!)
-    return !minus && this.#value[a] === 0 ? of(this.#value[b]!, this.#plus[a]! + this.#plus[b]!) : null
+    const stack = this.#stack, b = this.#top - 4, a = b - 4
+    if (stack[b] === 0) return { value: stack[a]!, plus: (minus ? stack[a + 1]! - stack[b + 1]! : stack[a + 1]! + stack[b + 1]!) | 0 }
+    return !minus && stack[a] === 0 ? { value: stack[b]!, plus: (stack[a + 1]! + stack[b + 1]!) | 0 } : null
   }
 
   // ---- checks
   /** An access through the operand `under` the top. Returns whether that has to be in its slot. */
   access(i: number, under: number, offset: number, size: number): boolean {
-    const at = this.#value.length - 1 - under, value = this.#value[at]!, from = this.#plus[at]! + offset
+    const stack = this.#stack, slot = this.#top - 4 - 4 * under, at = slot >>> 2, value = stack[slot]!, from = stack[slot + 1]! + offset
     const covered = offset < FAR && this.#covers(i, value, from, from + size)
     if (covered && !this.prove) { this.how[i] = PAGE_KNOWN; return false }
     if (!covered && offset < FAR) this.#learn(value, { lo: from, hi: from + COVERED, at: i, epoch: this.#epoch, end: from + size })
-    const holder = this.#holder[at]!, held = holder >= 0 && this.#versions[holder] === this.#version[at]
+    const holder = stack[slot + 2]!, held = holder >= 0 && this.#versions[holder] === stack[slot + 3]
     // The holder has the operand itself, whatever is known of the two
     this.how[i] = (held ? PAGE_AT_LOCAL : under === 0 ? PAGE_ON_TOP : PAGE_IN_SLOT) + (covered ? PAGE_PROVED : 0)
     this.local[i] = held ? holder : at
@@ -867,34 +912,41 @@ class KnownPages implements PageChecks {
   }
   /** `memory.copy`, `memory.fill` or `memory.init`: known when all of it is. */
   range(i: number, copy: boolean): void {
-    const n = this.#value.length, size = this.#value[n - 1] === 0 ? this.#plus[n - 1]! : -1
+    const stack = this.#stack, n = this.#top, size = stack[n - 4] === 0 ? stack[n - 3]! : -1
     this.how[i] = PAGE_RANGE
     if (size <= 0 || size >= FAR) return
-    const starts = copy ? [n - 3, n - 2] : [n - 3]
-    if (starts.every(at => this.#covers(-1, this.#value[at]!, this.#plus[at]!, this.#plus[at]! + size))) { this.how[i] = this.prove ? PAGE_RANGE + PAGE_PROVED : PAGE_KNOWN; return }
-    for (const at of starts) this.#learn(this.#value[at]!, { lo: this.#plus[at]!, hi: this.#plus[at]! + size, at: -1, epoch: 0, end: 0 })
+    const starts = copy ? [n - 12, n - 8] : [n - 12]
+    if (starts.every(at => this.#covers(-1, stack[at]!, stack[at + 1]!, stack[at + 1]! + size))) { this.how[i] = this.prove ? PAGE_RANGE + PAGE_PROVED : PAGE_KNOWN; return }
+    for (const at of starts) this.#learn(stack[at]!, { lo: stack[at + 1]!, hi: stack[at + 1]! + size, at: -1, epoch: 0, end: 0 })
+  }
+  /** The facts here, to be written. */
+  #facts(): Map<number, readonly Stretch[]> {
+    const now = this.#now
+    if (!now.own) { now.facts = new Map(now.facts); now.own = true }
+    return now.facts as Map<number, readonly Stretch[]>
   }
   #covers(i: number, value: number, lo: number, hi: number): boolean {
     const list = this.#now.facts.get(value)
     if (list === undefined) return false
-    for (const [j, s] of list.entries()) {
+    for (let j = 0; j < list.length; j++) {
+      const s = list[j]!
       if (lo >= s.lo && hi <= s.hi) {
-        if (hi > s.end && s.at >= 0) this.#now.facts.set(value, list.with(j, { ...s, end: hi }))
+        if (hi > s.end && s.at >= 0) this.#facts().set(value, list.with(j, { ...s, end: hi }))
         return true
       }
       // An earlier check in the same straight stretch of code can begin where this one would, if that still covers what it has to
       if (i >= 0 && s.at >= 0 && s.epoch === this.#epoch && lo < s.lo && Math.max(s.end, hi) <= lo + COVERED) {
         this.offset[s.at]! += lo - s.lo
-        this.#now.facts.set(value, list.with(j, { ...s, lo, hi: lo + COVERED, end: Math.max(s.end, hi) }))
+        this.#facts().set(value, list.with(j, { ...s, lo, hi: lo + COVERED, end: Math.max(s.end, hi) }))
         return true
       }
     }
     return false
   }
   #learn(value: number, stretch: Stretch): void {
-    const { facts } = this.#now, list = facts.get(value) ?? []
-    facts.delete(value)
-    facts.set(value, [stretch, ...list.filter(s => s.lo < stretch.lo || s.hi > stretch.hi)].slice(0, MOST_STRETCHES))
+    const facts = this.#facts(), list = facts.get(value)
+    if (list !== undefined) facts.delete(value)
+    facts.set(value, list === undefined ? [stretch] : [stretch, ...list.filter(s => s.lo < stretch.lo || s.hi > stretch.hi)].slice(0, MOST_STRETCHES))
     if (facts.size > MOST_FACTS) facts.delete(facts.keys().next().value!)
   }
 
@@ -904,13 +956,25 @@ class KnownPages implements PageChecks {
   site(): void {
     this.#epoch++
     if (this.form !== 'resumed') return
-    this.#now.facts = new Map()
-    this.#holder.fill(-1)
+    this.#now.facts = NO_FACTS
+    this.#now.own = false
+    for (let at = 2; at < this.#top; at += 4) this.#stack[at] = -1
   }
-  #copy(): KnownState { const { value, plus, facts } = this.#now; return { value: value.slice(), plus: plus.slice(), facts: new Map(facts) } }
+  /** The state here once more. The two have the same facts until one learns more. */
+  #copy(): KnownState {
+    const now = this.#now, { value, plus, facts } = now, n = value.length, free = this.#free.pop()
+    now.own = false
+    if (free === undefined) return { value: value.slice(), plus: plus.slice(), facts, own: false }
+    if (n > 32) { free.value.set(value); free.plus.set(plus) } else for (let i = 0; i < n; i++) { free.value[i] = value[i]!; free.plus[i] = plus[i]! }
+    free.facts = facts
+    free.own = false
+    return free
+  }
+  /** Goes on with `state`: nothing else has the one that was here. */
+  #goOn(state: KnownState): void { this.#free.push(this.#now); this.#now = state }
   open(op: number): void {
     this.#epoch++
-    if (op === 0x03) for (const local of this.#written[this.#loop++]!) { this.#now.value[local] = this.#next++; this.#now.plus[local] = 0 }
+    if (op === 0x03) for (const local of (this.#written ??= writtenInLoops(this.#body))[this.#loop++]!) { this.#now.value[local] = this.#next++; this.#now.plus[local] = 0 }
     this.#labels.push({ op, state: null, before: op === 0x04 ? this.#copy() : null })
   }
   /** A block in code that no way leads to. */
@@ -918,53 +982,64 @@ class KnownPages implements PageChecks {
   branch(label: number): void {
     this.#epoch++
     const target = this.#labels[this.#labels.length - 1 - label]!
-    if (target.op !== 0x03) target.state = this.#join(target.state)
+    if (target.op === 0x03) return
+    if (target.state === null) target.state = this.#copy(); else this.#join(target.state)
   }
   otherwise(isDead: boolean, height: number): void {
     this.#epoch++
-    const label = this.#labels.at(-1)!
-    if (!isDead) label.state = this.#join(label.state)
-    this.#now = label.before!
+    const label = this.#labels.at(-1)!, before = label.before!
     label.before = null
+    if (!isDead && label.state === null) { label.state = this.#now; this.#now = before } else {
+      if (!isDead) this.#join(label.state!)
+      this.#goOn(before)
+    }
     this.#cut(height)
   }
   close(isDead: boolean, height: number): void {
     this.#epoch++
     const label = this.#labels.pop()!
+    let { state } = label
     if (label.before !== null) {
       // An `if` without an `else` goes on from before it, too
-      const after = isDead ? null : this.#now
+      const after = this.#now
       this.#now = label.before
-      label.state = this.#join(label.state)
-      if (after !== null) { this.#now = after; label.state = this.#join(label.state) }
-      this.#now = label.state
-    } else if (label.state !== null) { if (!isDead) label.state = this.#join(label.state); this.#now = label.state }
+      if (state === null) state = label.before; else { this.#join(state); this.#free.push(label.before) }
+      this.#now = after
+    }
+    if (state !== null) { if (!isDead) this.#join(state); this.#goOn(state) }
     this.#cut(height)
   }
   /** `state` with the way that is here now as one more. */
-  #join(state: KnownState | null): KnownState {
-    if (state === null) return this.#copy()
-    const now = this.#now, facts: Facts = new Map()
-    for (const [value, list] of state.facts) {
-      const both = overlap(list, 0, now.facts.get(value), 0)
+  #join(state: KnownState): void {
+    const now = this.#now, { facts: there, own } = state, { facts: here } = now, { value: a, plus: p } = state, { value: b, plus: q } = now
+    // Most often what is known is the same: then the facts stay as they are
+    let facts: Map<number, readonly Stretch[]> | null = null, same = 0
+    if (here.size === 0) { if (there.size > 0) facts = new Map() } else for (const [value, list] of there) {
+      const both = overlap(list, 0, here.get(value), 0)
+      if (both === list && facts === null) { same++; continue }
+      if (facts === null) { facts = new Map(); for (const [v, l] of there) { if (same-- === 0) break; facts.set(v, l) } }
       if (both.length > 0) facts.set(value, both)
     }
-    for (let i = 0; i < state.value.length; i++) {
-      const a = state.value[i]!, b = now.value[i]!, p = state.plus[i]!, q = now.plus[i]!
-      if ((a === b && p === q) || this.#isWord[i] === 0) continue
-      const value = this.#next++, both = overlap(state.facts.get(a), p, now.facts.get(b), q)
-      if (both.length > 0) facts.set(value, both)
-      state.value[i] = value
-      state.plus[i] = 0
+    for (let i = 0; i < a.length; i++) {
+      if ((a[i] === b[i] && p[i] === q[i]) || this.#isWord[i] === 0) continue
+      const value = this.#next++, both = overlap(there.get(a[i]!), p[i]!, here.get(b[i]!), q[i]!)
+      if (both.length > 0) (facts ??= new Map(there)).set(value, both)
+      a[i] = value
+      p[i] = 0
     }
-    state.facts = facts
-    return state
+    state.own = facts !== null || own
+    if (facts !== null) state.facts = facts
   }
 }
 
+const NO_STRETCHES: readonly Stretch[] = []
 /** What both lists cover, from `p` and from `q` on. */
 function overlap(a: readonly Stretch[] | undefined, p: number, b: readonly Stretch[] | undefined, q: number): readonly Stretch[] {
-  if (a === undefined || b === undefined) return []
+  if (a === undefined || b === undefined) return NO_STRETCHES
+  if (a.length === 1 && b.length === 1) {
+    const s = a[0]!, t = b[0]!, lo = Math.max(s.lo - p, t.lo - q), hi = Math.min(s.hi - p, t.hi - q)
+    return lo >= hi ? NO_STRETCHES : lo === s.lo && hi === s.hi && s.at === -1 && s.epoch === 0 && s.end === 0 ? a : [{ lo, hi, at: -1, epoch: 0, end: 0 }]
+  }
   const out: Stretch[] = []
   for (const s of a) for (const t of b) {
     const lo = Math.max(s.lo - p, t.lo - q), hi = Math.min(s.hi - p, t.hi - q)
@@ -999,59 +1074,64 @@ function writtenInLoops(body: Uint8Array): readonly (readonly number[])[] {
 function findLive(walk: BodyWalk, body: Uint8Array): void {
   const { ops, dead, immediate, count, sites, locals, start } = walk
   const words = (locals.length + 31) >>> 5
-  const at = new Map(sites.map(site => [site.at, site]))
-  const heads = new Map<number, Uint32Array>()
-  // The opener of each `end`
-  const opener = new Int32Array(count).fill(-1)
-  { const open: number[] = []
-    for (let i = 0; i < count; i++) {
-      const op = ops[i]!
-      if (op === 0x02 || op === 0x03 || op === 0x04) open.push(i)
-      else if (op === 0x0b && open.length > 0) opener[i] = open.pop()!
-    }
+  // The loops by their numbers, which their `end`s come to first, and how deep the blocks lie
+  let loops = 0, depth = 0, deepest = 0
+  for (let i = 0; i < count; i++) {
+    const op = ops[i]!
+    if (dead[i] !== 0) continue
+    if (op === 0x02 || op === 0x03 || op === 0x04) { if (op === 0x03) loops++; deepest = Math.max(deepest, ++depth) } else if (op === 0x0b) depth--
   }
-  const none = new Uint32Array(words)
-  interface Label { readonly live: Uint32Array; readonly end: Uint32Array<ArrayBuffer>; other: Uint32Array | null }
+  const heads = new Uint32Array(loops * words)
+  /** Around the code, what is live at the end of each block, and at the `else` of an `if`. Lowest a function's own end. */
+  const ends = new Uint32Array((deepest + 2) * words), others = new Uint32Array((deepest + 2) * words)
+  const hasElse = new Uint8Array(deepest + 2), loopAt = new Int32Array(deepest + 2)
+  const live = new Uint32Array(words)
+  const opener = openersOf(walk)
   for (let again = true; again;) {
     again = false
-    const labels: Label[] = [{ live: none, end: none, other: null }]
-    const live = new Uint32Array(words)
-    const add = (other: Uint32Array): void => { for (let w = 0; w < words; w++) live[w]! |= other[w]! }
+    let loop = 0, top = 0, next = sites.length - 1
+    live.fill(0)
+    loopAt[0] = -1
+    /** Where a branch over so many blocks goes to. */
+    const add = (label: number): void => {
+      const at = loopAt[top - label]!, from = at < 0 ? ends : heads, base = (at < 0 ? top - label : at) * words
+      for (let w = 0; w < words; w++) live[w]! |= from[base + w]!
+    }
     for (let i = count - 2; i >= 0; i--) {
       const op = ops[i]!
       if (dead[i] !== 0) continue
       switch (op) {
         case 0x0b: {
-          const open = opener[i]!, end = live.slice()
-          let label: Uint32Array = end
-          if (ops[open] === 0x03) {
-            let head = heads.get(open)
-            if (head === undefined) heads.set(open, head = new Uint32Array(words))
-            label = head
-          }
-          labels.push({ live: label, end, other: null })
+          const base = ++top * words
+          for (let w = 0; w < words; w++) ends[base + w] = live[w]!
+          loopAt[top] = ops[opener[i]!] === 0x03 ? loop++ : -1
+          hasElse[top] = 0
           break
         }
         case 0x05: {
-          const label = labels.at(-1)!
-          label.other = live.slice()
-          live.set(label.end)
+          const base = top * words
+          for (let w = 0; w < words; w++) { others[base + w] = live[w]!; live[w] = ends[base + w]! }
+          hasElse[top] = 1
           break
         }
-        case 0x02: labels.pop(); break
-        case 0x04: { const label = labels.pop()!; add(label.other ?? label.end); break }
+        case 0x02: top--; break
+        case 0x04: {
+          const from = hasElse[top] !== 0 ? others : ends, base = top-- * words
+          for (let w = 0; w < words; w++) live[w]! |= from[base + w]!
+          break
+        }
         case 0x03: {
-          const { live: head } = labels.pop()!
-          for (let w = 0; w < words; w++) if (head[w] !== live[w]) { again = true; head[w] = live[w]! }
+          const base = loopAt[top--]! * words
+          for (let w = 0; w < words; w++) if (heads[base + w] !== live[w]) { again = true; heads[base + w] = live[w]! }
           break
         }
-        case 0x0c: live.set(labels[labels.length - 1 - immediate[i]!]!.live); break
-        case 0x0d: add(labels[labels.length - 1 - immediate[i]!]!.live); break
+        case 0x0c: live.fill(0); add(immediate[i]!); break
+        case 0x0d: add(immediate[i]!); break
         case 0x0e: {
           live.fill(0)
           const r = new WasmReader(body)
           r.pos = start[i]! + 1
-          for (let n = r.u32(); n >= 0; n--) add(labels[labels.length - 1 - r.u32()]!.live)
+          for (let n = r.u32(); n >= 0; n--) add(r.u32())
           break
         }
         case 0x0f: case 0x00: live.fill(0); break
@@ -1059,16 +1139,25 @@ function findLive(walk: BodyWalk, body: Uint8Array): void {
         case 0x20: { const x = immediate[i]!; live[x >>> 5]! |= 1 << (x & 31); break }
       }
       // A call: what is read after it (it reads no local itself). A loop: what its head needs.
-      const site = at.get(i)
-      if (site !== undefined) site.live = membersOf(live)
+      if (next >= 0 && sites[next]!.at === i) sites[next--]!.live = membersOf(live)
     }
-    const entry = at.get(-1)
-    if (entry !== undefined) entry.live = membersOf(live)
+    if (next >= 0) sites[next]!.live = membersOf(live)
   }
+}
+
+/** Of each `end`: the instruction that opened its block. */
+function openersOf({ ops, count }: BodyWalk): Int32Array {
+  const opener = new Int32Array(count).fill(-1), open: number[] = []
+  for (let i = 0; i < count; i++) {
+    const op = ops[i]!
+    if (op === 0x02 || op === 0x03 || op === 0x04) open.push(i)
+    else if (op === 0x0b && open.length > 0) opener[i] = open.pop()!
+  }
+  return opener
 }
 
 function membersOf(set: Uint32Array): number[] {
   const out: number[] = []
-  set.forEach((word, w) => { for (let bits = word; bits !== 0; bits &= bits - 1) out.push(w * 32 + 31 - Math.clz32(bits & -bits)) })
+  for (let w = 0; w < set.length; w++) for (let bits = set[w]!; bits !== 0; bits &= bits - 1) out.push(w * 32 + 31 - Math.clz32(bits & -bits))
   return out
 }

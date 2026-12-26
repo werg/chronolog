@@ -4336,6 +4336,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         }, builds, undefined)
         return { output, ...(workingSet === undefined ? {} : { workingSet }) }
       },
+      ...(options.workers !== undefined ? { workers: options.workers } : {}),
       ...(options.memory !== undefined ? { memory: options.memory } : {}),
       ...(options.fetchNodes !== undefined ? { fetchNodes: options.fetchNodes } : {}),
       ...(options.fetchMissing !== undefined ? { fetchMissing: options.fetchMissing } : {}),

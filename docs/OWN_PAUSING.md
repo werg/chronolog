@@ -256,13 +256,33 @@ of its module. `unpackFrames` refuses frames whose functions, sites and sizes do
 Emitting needs, for each function, the operand types at each site and the liveness of locals. Both come from
 one walk over the bytes with a stack of blocks, and a second walk back over the list of blocks. No tree of
 expressions is built and nothing is optimized: the engine does that. Cost is linear in the size of the body, but for the
-live sets, which are bit sets per block.
+live sets, which are bit sets per block. The walk's arrays are the same for all functions of a program, and what is known of
+pages at a branch is copied only where it then changes.
+
+### A large program in parts
+
+Each function is emitted by itself once the whole program has told which may stop (`findHeights`). So a program with more than 1 MiB
+of code is cut into parts of that size, and up to six workers of the run emit them, with the run's own thread
+(`compilePausingElsewhere`, `ProcessWorkers.emit`). A worker gets the program without its code and data, and the bodies of its part.
+
+The result is byte for byte that of one thread. One thing depends on the order of the functions: the numbers of the types that the pass adds,
+which go by first use. A part numbers its own and says where they stand, and the program puts its numbers there. As
+those may be longer, a part checks its limits with the longest there are. If any part is refused, one thread does it all again,
+so a program is refused for the same reason everywhere, or not at all.
+
+| ms, Clang and LLD in one program (88 MB), dgx, Node 24 | |
+| --- | --- |
+| before | 28,300 |
+| one thread | 20,700 |
+| and three workers | 8,200 to 8,800 |
+| and seven | 5,800 to 7,200 |
 
 It is plain TypeScript without Binaryen, whose 10 MB need not load where a program that can be stopped is built.
 
 ## Tests
 
-`wasm-pausing.test.ts` compares the first few random programs. `npx tsx bench/pausing/search.ts first count` compares as
+`wasm-pausing-parts.test.ts` compares a program emitted in parts with one that is not, and `process-workers.test.ts` does it on threads, also when some
+of them die. `wasm-pausing.test.ts` compares the first few random programs. `npx tsx bench/pausing/search.ts first count` compares as
 many as wanted (in every second one the host's function may have to wait): at 20 fuel limits, stopped at the places they pass, with all pages absent, with room for hardly a call on the engine's stack, and frame by
 frame.
 

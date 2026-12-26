@@ -16,7 +16,7 @@ import { PAUSE_MODULE } from './wasm-pausing.js'
  */
 const READING: Readonly<Record<string, readonly string[]>> = {
   wasi_snapshot_preview1: ['fd_pread', 'fd_read', 'fd_readdir', 'path_filestat_get', 'path_open', 'path_readlink'],
-  wasi_ext: ['path_stat'],
+  wasi_ext: ['path_stat', 'posix_spawn', 'proc_exec'],
   // Loads a library: it changes nothing before all it needs is read and compiled
   env: ['dlopen'],
 }

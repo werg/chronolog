@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { changedIn, createProcessWorkers, serveProcessWorker, touchedBy, type ProcessWorkers } from './process-workers.js'
+import type { ReducerWorkerEndpoint } from './reducer-host.js'
+import { compileWasmContinuation, compileWasmContinuationSync } from './wasm-continuation-compiler.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 // Processes that compute in workers give what they give without (docs/FASTER_PROGRAMS.md, "At the same time, with the same result").
@@ -112,16 +114,22 @@ function withLibrary(options: Parameters<typeof programText>[0]): Uint8Array {
   (memory (export`))
 }
 
+/** A worker on this thread. */
+function createLocal(late = () => 0): ReducerWorkerEndpoint & { fail(error: Error): void } {
+  let toHost: (message: unknown) => void = () => {}, toWorker: (message: unknown) => void = () => {}, gone = false, said = Promise.resolve(), fail: (error: Error) => void = () => {}
+  serveProcessWorker({
+    postMessage: message => { said = said.then(() => new Promise(resolve => { setTimeout(resolve, late()) })).then(() => { if (!gone) toHost(message) }) },
+    onMessage: listener => { toWorker = listener },
+  })
+  return {
+    postMessage: message => { queueMicrotask(() => { if (!gone) toWorker(message) }) }, onMessage: listener => { toHost = listener },
+    onError(listener) { fail = listener }, terminate() { gone = true }, fail: error => { fail(error) },
+  }
+}
+
 /** Workers on this thread. `late`: how much longer than what came before each thing they say takes. */
 function workersHere(most = 4, late = () => 0): ProcessWorkers {
-  return createProcessWorkers(() => {
-    let toHost: (message: unknown) => void = () => {}, toWorker: (message: unknown) => void = () => {}, gone = false, said = Promise.resolve()
-    serveProcessWorker({ postMessage: message => { said = said.then(() => new Promise(resolve => { setTimeout(resolve, late()) })).then(() => { if (!gone) toHost(message) }) }, onMessage: listener => { toWorker = listener } })
-    return {
-      postMessage: message => { queueMicrotask(() => { if (!gone) toWorker(message) }) }, onMessage: listener => { toHost = listener },
-      onError() {}, terminate() { gone = true },
-    }
-  }, { most, environment: { hardwareConcurrency: 16 } })
+  return createProcessWorkers(() => createLocal(late), { most, environment: { hardwareConcurrency: 16 } })
 }
 
 /** The same on threads. */
@@ -270,6 +278,33 @@ describe('processes in workers', () => {
     expect(there.away).toBeGreaterThan(3)
     expect(there.lost).toBe(0)
     expect(there.ms).toBeLessThan(here.ms)
+  })
+
+  it('emit a large program in parts, also when some of them die', { timeout: 60_000 }, async () => {
+    const compute = Array.from({ length: 4000 }, (_, i) => `(func $f${i} (param $a i32) (result i32) (loop $l ${`(i32.store offset=${i * 4} (local.get $a) (i32.load (local.get $a)))`.repeat(120)} (br_if $l (i32.load (local.get $a)))) (local.get $a))`)
+    const bytes = assemble(`(module (memory (export "memory") 1 1) ${compute.join('\n')} (func (export "_start") (drop (call $f7 (i32.const 0)))))`)
+    const options = { maxMemoryBytes: 1 << 24, polls: 'io+fuel' as const, residency: true }, whole = compileWasmContinuationSync(bytes, options)
+    let started = 0
+    const dying = createProcessWorkers(() => {
+      const dies = ++started > 1, real = createLocal()
+      return dies ? { ...real, postMessage() { setTimeout(() => { real.fail(new Error('gone')) }, 1) } } : real
+    }, { most: 3, environment: { hardwareConcurrency: 16 } })
+    for (const w of [workers(3), threads(), dying]) {
+      open.push(w)
+      resetPerfCounters()
+      const made = await compileWasmContinuation(bytes, options, works => { expect(works.length).toBeGreaterThan(1); return w.emit(works) })
+      expect([made.moduleHash, made.preparedHash]).toEqual([whole.moduleHash, whole.preparedHash])
+      expect(perfCounters()['wasi-proc-v3.program-emitted-elsewhere']).toBe(1)
+    }
+    expect(started).toBe(3)
+    // What a phone has
+    expect(await createProcessWorkers(() => expect.unreachable(), { environment: { hardwareConcurrency: 8, mobile: true } }).emit([])).toBeNull()
+    // And they take processes again
+    const ready = workers(3)
+    await compileWasmContinuation(bytes, options, works => ready.emit(works))
+    const text = program(), here = await run(text), there = await run(text, ready)
+    expect(there.result).toEqual(here.result)
+    expect(there.away).toBeGreaterThan(0)
   })
 
   it('a call takes the bytes it may touch along, and brings back what changed', () => {

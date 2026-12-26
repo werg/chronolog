@@ -1,5 +1,6 @@
 import { WASM_MERKLE_CHECKPOINT_FORMAT, WASM_PROCESS_FORMAT } from './wasm-checkpoint-parts.js'
 import { pushAll } from './push-all.js'
+import type { ProcessWorkers } from './process-workers.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { moduleRejection } from './wasm-compile-budget.js'
 import {
@@ -97,7 +98,7 @@ import {
   encodeReplayCheckpoint, readReplayCheckpoint, REPLAY_MAX_FUEL, REPLAY_MAX_STEPS, type ReplayCheckpoint, type ReplayStep,
 } from './wasm-replay-checkpoint.js'
 import { DynamicLinkError, isModuleRefusal, MAX_CACHED_LIBRARIES, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
-import { CALL_STOPS } from './wasm-pausing.js'
+import { CALL_STOPS, ELSEWHERE_BYTES } from './wasm-pausing.js'
 import {
   compileWasmContinuation, compileWasmContinuationSide, sideCompileOptions, type WasmContinuationCompileOptions,
 } from './wasm-continuation-compiler.js'
@@ -1178,7 +1179,7 @@ class StepSideBuilds {
   readonly #readPart: CasPartition | 'any'
   constructor(
     readonly builds: WasiProgramBuilds | undefined, readonly pinned: ReadonlyMap<string, string>,
-    readonly cas: ContentAddressedStore, readonly partition: CasPartition,
+    readonly cas: ContentAddressedStore, readonly partition: CasPartition, readonly workers: Pick<ProcessWorkers, 'emit'> | undefined,
   ) { this.#readPart = partition === 'public' ? 'public' : 'any' }
 
   /** Before the step's first attempt: the builds earlier steps took that this one may take too, so its `dlopen`s need not stop it. */
@@ -1196,22 +1197,36 @@ class StepSideBuilds {
       if (this.builds !== undefined || this.pinned.has(key)) {
         const answer = this.#answers.get(key)
         if (answer === undefined) {
-          throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, main, side.hash)) }, () => { this.#answers.set(key, null) })
+          throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, main, side.hash) ?? await this.#make(key, main, side)) }, () => { this.#answers.set(key, null) })
         }
         if (answer !== null) return answer
       }
       perfCount('wasm-continuation.side-build')
-      built = compileWasmContinuationSide(main, side.bytes)
-      sideBuilds.set(key, built)
-      unkept.add(key)
-      if (sideBuilds.size > MAX_CACHED_LIBRARIES) {
-        const oldest = sideBuilds.keys().next().value!
-        sideBuilds.delete(oldest)
-        unkept.delete(oldest)
-      }
+      built = this.#built(key, compileWasmContinuationSide(main, side.bytes))
     }
     if (unkept.has(key)) this.#made.set(key, built)
     return built
+  }
+
+  #built(key: string, program: WasmContinuationProgram): WasmContinuationProgram {
+    sideBuilds.set(key, program)
+    unkept.add(key)
+    if (sideBuilds.size > MAX_CACHED_LIBRARIES) {
+      const oldest = sideBuilds.keys().next().value!
+      sideBuilds.delete(oldest)
+      unkept.delete(oldest)
+    }
+    return program
+  }
+
+  /** While the step waits, and has workers: a large library's build is made in all of them. The `dlopen` takes it then, or has it refused. */
+  async #make(key: string, main: WasmContinuationProgram, side: SideModule): Promise<null> {
+    const { workers } = this
+    if (workers === undefined || side.bytes.length < ELSEWHERE_BYTES) return null
+    try { await precompileSideModule(this.#built(key, await compileWasmContinuationSide(main, side.bytes, works => workers.emit(works)))) } catch (error) {
+      if (!isModuleRefusal(error)) throw error
+    }
+    return null
   }
 
   async #find(key: string): Promise<string | undefined> {
@@ -4277,6 +4292,8 @@ interface ExecuteWasiProcV3QuantumOptions {
   /** The stored continuation program of the command whose program is the file `/pkg/<path>`: starting the file by its path starts that. */
   readonly programFile: (path: string) => string | undefined
   readonly programOf: (name: string) => QuantumProgram | null
+  /** Workers that this device has for the run. */
+  readonly workers?: Pick<ProcessWorkers, 'emit'>
   readonly cas: ContentAddressedStore
   readonly programRef: string
   readonly descriptorMaxFuel: number
@@ -4422,7 +4439,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   const attempts: QuantumAttempts = {
     lazyRestarts: 0,
     traps: new Map(),
-    sides: new StepSideBuilds(options.builds, options.pinnedBuilds ?? NO_PINS, cas, partition),
+    sides: new StepSideBuilds(options.builds, options.pinnedBuilds ?? NO_PINS, cas, partition, options.workers),
     loadMissing: error => {
       if (error instanceof PendingWasmCompileError) {
         // One that is never ready is for the loop below, which gives up at some point
@@ -5095,7 +5112,7 @@ async function startedProgram(options: ExecuteWasiProcV3QuantumOptions, { read, 
       if (source === null) return null
       perfCount('wasi-proc-v3.program-built')
       try {
-        program = await compileWasmContinuation(source, compile)
+        program = await compileWasmContinuation(source, compile, options.workers === undefined ? undefined : works => options.workers!.emit(works))
         await precompileWasmContinuation(program)
       } catch (error) {
         // One that would crash before its first instruction is none either
@@ -5453,20 +5470,25 @@ async function runStep(
       return
     }
     const child = started.pid, { replaces } = started
-    let made: Awaited<ReturnType<typeof startedProgram>> = null, given: QuantumProgram | null = null
-    try {
-      if ('command' in started.program) {
-        given = options.programOf(started.program.command)
-        if (given?.programRef !== undefined) made = { program: await readContinuationProgram(cas, given.programRef, readPart, true), ref: given.programRef }
-        else if (given !== null) made = await startedProgram(options, given)
-      } else if ('programRef' in started.program) made = { program: await readContinuationProgram(cas, started.program.programRef, readPart, true), ref: started.program.programRef }
-      else {
-        const { bytes } = started.program
-        made = await startedProgram(options, { read: () => bytes, maxMemoryBytes: options.descriptorMaxMemoryBytes })
-      }
-    } catch (error) {
-      if (!(error instanceof WasmModuleRejectedError)) throw error
+    const find = async (): Promise<{ readonly made: Awaited<ReturnType<typeof startedProgram>>; readonly given: QuantumProgram | null }> => {
+      const given = 'command' in started.program ? options.programOf(started.program.command) : null
+      const bytes = 'bytes' in started.program ? started.program.bytes : null
+      const from = bytes === null ? given : { read: () => bytes, maxMemoryBytes: options.descriptorMaxMemoryBytes }
+      const ref = 'programRef' in started.program ? started.program.programRef : given?.programRef
+      if (ref !== undefined) return { made: { program: await readContinuationProgram(cas, ref, readPart, true), ref }, given }
+      return { made: from === null ? null : await startedProgram(options, from), given }
     }
+    let found: Awaited<ReturnType<typeof find>> | null = null
+    while (found === null) {
+      try { found = await find() } catch (error) {
+        // Content of its program that is not in memory is loaded here: no process runs, and nothing they did is done again
+        const loading = error instanceof MissingDependencyError ? attempts.loadMissing(error) : null
+        if (loading !== null) await loading
+        else if (error instanceof WasmModuleRejectedError) found = { made: null, given: null }
+        else throw error
+      }
+    }
+    const { made, given } = found
     const start = made?.program.entries.find(e => e.name === '_start')
     if (made === null || start === undefined || coerceQuantumArgs(start, []) === undefined) {
       if (replaces === undefined) host!.refuseChild(child)

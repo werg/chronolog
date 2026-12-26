@@ -105,7 +105,7 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
   if (job.kind === 'side-build') {
     if (env.programBuilds === undefined) return { output: false }
     const { buildSideModuleAhead } = await import('./side-build-job.js')
-    return { output: await buildSideModuleAhead(env.cas, job.descriptor, job.file, job.partition, env.programBuilds) }
+    return { output: await buildSideModuleAhead(env.cas, job.descriptor, job.file, job.partition, env.programBuilds, env.processWorkers) }
   }
   const { warmWasiContinuationProgram } = await import('./wasi-proc-v3-quantum.js')
   return { output: await warmWasiContinuationProgram(env.cas, job.programRef, job.partition) !== null }
