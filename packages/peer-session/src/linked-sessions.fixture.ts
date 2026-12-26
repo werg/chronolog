@@ -9,6 +9,7 @@ import { memoryFrameLanePair, PeerFactLink, type PeerFactMessage } from './log-p
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { LogSessionOptions } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
+import { steppedClock } from './stepped-clock.fixture.js'
 
 /** Sessions of the voters of one log, and of others, on links that stay, as a mesh keeps them. What each message costs is counted. */
 const LIST: DomainProgram = {
@@ -21,7 +22,7 @@ export interface Device { readonly identity: Identity; readonly store: MemoryByt
 
 export async function linkedSessions(n: number, others = 0, linked: (a: number, b: number) => boolean = () => true, options: Pick<LogSessionOptions, 'validates' | 'tagsFrom'> & { readonly roots?: boolean } = {}, topics: readonly string[] = ['one', 'two']) {
   const { roots = false, ...sessionOptions } = options
-  const clock = { t: START }, owner = createLogIdentity(), k = Array.from({ length: n }, () => createLogIdentity()).sort((a, b) => (a.id < b.id ? -1 : 1)), ids = k.map(x => x.publicKeyHex)
+  const clock = steppedClock(START), owner = createLogIdentity(), k = Array.from({ length: n }, () => createLogIdentity()).sort((a, b) => (a.id < b.id ? -1 : 1)), ids = k.map(x => x.publicKeyHex)
   const extra = Array.from({ length: others }, () => createLogIdentity())
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t,
@@ -36,7 +37,7 @@ export async function linkedSessions(n: number, others = 0, linked: (a: number, 
   const sent: { readonly from: Identity; readonly to: Identity; readonly message: PeerFactMessage; readonly bytes: number }[] = []
   const open = async (identity: Identity, store = new MemoryBytesStore()): Promise<Device> => {
     const session = await LogSession.open({
-      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store, ...sessionOptions, now: () => clock.t, engine: loadCommitteeEngine,
+      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store, ...sessionOptions, now: clock.now, after: clock.after, engine: loadCommitteeEngine,
       initialBindings: genesis.domains.flatMap(d => d.topics.map(topic => ({ domain: d.domain, topic, programHash: LIST.hash, initialState: [] }))),
     })
     return { identity, store, session, stops: new Map() }

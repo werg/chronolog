@@ -12,6 +12,7 @@ import { buildLogGenesis, createLog, createLogIdentity, LogSession } from './log
 import type { DomainOptions } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
 import { giveVotes } from './votes.fixture.js'
+import { steppedClock } from './stepped-clock.fixture.js'
 
 /**
  * Domains that settle each topic by itself, in sessions (docs/FINALITY.md#histories-by-topic): four voters, one of whom may lie. All four
@@ -25,7 +26,7 @@ const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: 
 type Identity = ReturnType<typeof createLogIdentity>
 
 async function world(n = 4) {
-  const clock = { t: START }, owner = createLogIdentity(), k = Array.from({ length: n }, () => createLogIdentity()), ids = k.map(x => x.publicKeyHex)
+  const clock = steppedClock(START), owner = createLogIdentity(), k = Array.from({ length: n }, () => createLogIdentity()), ids = k.map(x => x.publicKeyHex)
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [{ ...DOMAIN, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
     initialAuthority: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'writer', `voter-${i}`)),
@@ -34,7 +35,7 @@ async function world(n = 4) {
   const open = (identity: Identity, store = new MemoryBytesStore(), engine = true) => LogSession.open({
     logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store,
     initialBindings: genesis.domains.flatMap(d => d.topics.map(topic => ({ domain: d.domain, topic, programHash: LIST.hash, initialState: [] }))),
-    now: () => clock.t, ...(engine ? { engine: loadCommitteeEngine } : {}),
+    now: clock.now, after: clock.after, ...(engine ? { engine: loadCommitteeEngine } : {}),
   })
   const stores = k.map(() => new MemoryBytesStore()), voters = await Promise.all(k.map((x, i) => open(x, stores[i])))
   for (const s of voters) await give(s, 'authority', entries)
