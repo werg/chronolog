@@ -10,6 +10,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- A run puts any number of files on the drive that have modes or modification times of their own, such as those `tar` unpacks: a `writeTree`'s list carries both (`[path, ref, size, mode?, mtimeNs?]`), and more than 64 other times go as a list too (`utimes { path, list }`). From about 600 files on, such a run was refused as `wasi:output_too_large`. (`chronolog/vfs` 9, `chronolog/proc-tree` 12)
+
 ## [0.6.0] - 2026-12-26
 
 Programs are compiled differently, so this goes out as 0.6.0 and not as a patch: compiled builds and checkpoints of 0.5 do not fit (`execution-agreement.test.ts`).

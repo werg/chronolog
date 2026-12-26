@@ -17,7 +17,7 @@ const VALID_CONCURRENCY = new Set(['conflict-fork', 'strict-cas', 'append-only',
 const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;
 /** Bytes copied per read when a file stored by reference moves into pages. */
 const REF_COPY_BYTES = 1024 * 1024;
-/** The most bytes a list of paths to delete has. */
+/** The most bytes a list of paths to delete, or of times, has. */
 const PATH_LIST_BYTES = 4 * 1024 * 1024;
 /** Where `applyFrom` holds back the entries it writes: path → `{ value, changed }`. No stored state can carry it. */
 const STAGED = Symbol('staged');
@@ -89,10 +89,11 @@ function pathDenial(policy, path, tx, ctx, action) {
 }
 
 /**
- * The paths below `path` that the blob `ref` lists for a `delete`: ASCII JSON `{ format, paths }`,
- * relative, normalized and strictly increasing. Null for any other content.
+ * What the blob `ref` lists in `name` of paths below `path`: ASCII JSON `{ format, [name]: rows }`, a row a path or
+ * an array that begins with one, the paths relative, normalized and strictly increasing. The rows with the whole
+ * paths, or null for any other content.
  */
-function listedPaths(ref, path) {
+function readList(ref, path, format, name) {
   if (typeof ref !== 'string' || !TREE_ROOT_REF.test(ref)) return null;
   const size = blobSize(ref);
   if (size === null || size > PATH_LIST_BYTES) return null;
@@ -101,13 +102,14 @@ function listedPaths(ref, path) {
   for (let at = 0; at < bytes.length; at += 8192) text += String.fromCharCode.apply(null, bytes.subarray(at, at + 8192));
   let list;
   try { list = JSON.parse(text); } catch { return null; }
-  if (list === null || typeof list !== 'object' || list.format !== 'chronolog-path-list/v1' || !Array.isArray(list.paths) || list.paths.length === 0) return null;
+  if (list === null || typeof list !== 'object' || list.format !== format || !Array.isArray(list[name]) || list[name].length === 0) return null;
   const base = path === '/' ? '/' : path + '/', found = [];
   let previous = '';
-  for (const relative of list.paths) {
+  for (const row of list[name]) {
+    const relative = Array.isArray(row) ? row[0] : row;
     if (typeof relative !== 'string' || !(previous < relative) || normalizePath(base + relative) !== base + relative) return null;
     previous = relative;
-    found.push(base + relative);
+    found.push(Array.isArray(row) ? [base + relative, ...row.slice(1)] : base + relative);
   }
   return found;
 }
@@ -633,8 +635,13 @@ export const vfsComponent = {
     }
 
     if (action === 'utimes') {
-      // Modification times beside the operation's own, many at once: { times: { path: nanoseconds } }
-      const times = input.times !== null && typeof input.times === 'object' ? Object.entries(input.times) : [];
+      // Modification times beside the operation's own, many at once: { times: { path: nanoseconds } }, or
+      // { path, list } with a blob that lists those of what is below `path`
+      const below = input.list === undefined ? null : normalizePath(input.path);
+      if (input.list !== undefined && !below) return { ok: false, code: 'vfs:invalid_path' };
+      const times = below ? readList(input.list, below, 'chronolog-time-list/v1', 'times')
+        : input.times !== null && typeof input.times === 'object' ? Object.entries(input.times) : [];
+      if (times === null || times.some(row => !Array.isArray(row) || row.length !== 2)) return { ok: false, code: 'vfs:invalid_list' };
       if (times.length === 0) return { ok: false, code: 'vfs:invalid_time' };
       for (const [raw, time] of times) {
         const path = normalizePath(raw);
@@ -712,7 +719,7 @@ export const vfsComponent = {
       // `paths` names the list of what goes below `path`, which itself stays
       const listed = input.paths !== undefined;
       if (!path || (path === '/' && !listed)) return { ok: false, code: 'vfs:invalid_path' };
-      const gone = listed ? listedPaths(input.paths, path) : [path];
+      const gone = listed ? readList(input.paths, path, 'chronolog-path-list/v1', 'paths') : [path];
       if (gone === null) return { ok: false, code: 'vfs:invalid_list' };
       const keys = new Set();
       for (const at of gone) {
@@ -845,7 +852,7 @@ export const vfsComponent = {
         { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the content list `tree` (chronolog-file-list/v1) below path', input: anyObj },
         { name: 'symlink', description: 'Create a symbolic link', input: anyObj },
         { name: 'chmod', description: 'Update POSIX mode bits (metadata only: projected to Git and guests, never enforced)', input: anyObj },
-        { name: 'utimes', description: 'Set modification times: { times: { path: nanoseconds as a decimal string } }', input: anyObj },
+        { name: 'utimes', description: 'Set modification times: { times: { path: nanoseconds as a decimal string } }, or { path, list } with a blob (chronolog-time-list/v1) of those below path', input: anyObj },
         { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },
         { name: 'delete', description: 'Remove a file or directory subtree; with `paths`, a blob (chronolog-path-list/v1), what it lists below path', input: anyObj },
         { name: 'resolveConflict', description: 'Resolve an auto-forked conflict file', input: anyObj },

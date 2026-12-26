@@ -30,14 +30,17 @@ export const DRIVE_INLINE_WRITE_BYTES = 16 * 1024
  * `writeTree`, however small they are.
  */
 export const DRIVE_INLINE_WRITE_FILES = 64
-/** The text of the content list a drive `writeTree` names: ASCII JSON `{ format, files: [[path, ref, size], ...] }`. */
+/** The text of the content list a drive `writeTree` names: ASCII JSON `{ format, files: [[path, ref, size, mode?, mtimeNs?], ...] }`. */
 export const DRIVE_FILE_LIST_FORMAT = 'chronolog-file-list/v1'
 /** The most files one `writeTree` list holds. */
 export const DRIVE_FILE_LIST_MAX_FILES = 65_536
 
+/** A file of a `writeTree`: its path, blob and size, then its mode where that is not 0o644, and its modification time where that is not the operation's. */
+export type DriveTreeFile = readonly [path: string, ref: string, size: number, mode?: number, mtimeNs?: string]
+
 /** A `chronolog-file-list/v1` blob: `files` sorted by path (as JS compares strings), as ASCII JSON. */
-export function driveFileList(files: readonly (readonly [string, string, number])[]): Uint8Array {
-  return asciiJson({ format: DRIVE_FILE_LIST_FORMAT, files })
+export function driveFileList(files: readonly DriveTreeFile[]): Uint8Array {
+  return asciiJson({ format: DRIVE_FILE_LIST_FORMAT, files: files as unknown as JsonValue })
 }
 
 function asciiJson(value: JsonValue): Uint8Array {
@@ -46,8 +49,8 @@ function asciiJson(value: JsonValue): Uint8Array {
 
 /** A drive command a run stages. */
 export interface DriveCommand { readonly command: string; readonly arguments: Record<string, JsonValue> }
-/** Files a `writeTree` puts below `path`: `[path relative to it, blob ref, size]`. */
-export interface DriveTree { readonly path: string; readonly files: [string, string, number][] }
+/** Files a `writeTree` puts below `path`, each by its path relative to it. */
+export interface DriveTree { readonly path: string; readonly files: DriveTreeFile[] }
 
 const MAX_DRIVE_FILE_LIST_BYTES = 4 * 1024 * 1024
 const byFirst = (a: readonly [string, ...unknown[]], b: readonly [string, ...unknown[]]): number => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
@@ -60,21 +63,22 @@ export function keepContent(contents: StagedContent[], { content }: StagedFile):
 /**
  * The commands that write a run's files (drive paths, sorted): inline (`writeFile { base64 }`)
  * while they fit DRIVE_INLINE_WRITE_BYTES, the rest by reference, their blobs pushed to `blobs`;
- * all by reference when there are more than DRIVE_INLINE_WRITE_FILES. Files by reference of mode
- * 0o644 (within one of `scopes`, drive paths, where there are any) go as one `writeTree` of the
+ * all by reference when there are more than DRIVE_INLINE_WRITE_FILES. Files by reference
+ * (within one of `scopes`, drive paths, where there are any) go as one `writeTree` of the
  * deepest directory above them all, so a run that writes a thousand files stages one command; a lone
- * file, or one of another mode, as `writeFile { casRef }`.
+ * file as `writeFile { casRef }`. A `writeTree` carries the time of a file that has its own (`treeTimed`);
+ * for a file of any other command that is left to the caller.
  * With `inlineBytes` 0 every file goes by reference.
  * A file stored in pages goes as them, holes and all (`writeFile { pageRoot }`).
  */
 export function stageDriveFiles(
-  contents: readonly (readonly [string, PagedFile, number])[], scopes: readonly string[] | undefined, blobs: StagedContent[], inlineBytes = DRIVE_INLINE_WRITE_BYTES,
+  contents: readonly (readonly [path: string, content: PagedFile, mode: number, mtimeNs?: string | undefined])[], scopes: readonly string[] | undefined, blobs: StagedContent[], inlineBytes = DRIVE_INLINE_WRITE_BYTES,
 ): { readonly trees: DriveTree[]; readonly writes: DriveCommand[] } {
   const writes: DriveCommand[] = []
-  const groups = new Map<string, [string, string, number][]>()
+  const groups = new Map<string, DriveTreeFile[]>()
   let inline = 0
   if (contents.length > DRIVE_INLINE_WRITE_FILES) inlineBytes = 0
-  for (const [path, content, mode] of contents) {
+  for (const [path, content, mode, mtimeNs] of contents) {
     const size = content.byteLength
     if (inlineBytes > 0 && inline + size <= inlineBytes) {
       inline += size
@@ -83,24 +87,25 @@ export function stageDriveFiles(
     }
     const staged = content.staged()
     keepContent(blobs, staged)
-    if (staged.pages || mode !== 0o644) {
-      writes.push({ command: 'writeFile', arguments: { path, [staged.pages ? 'pageRoot' : 'casRef']: staged.ref, mode } })
+    if (staged.pages) {
+      writes.push({ command: 'writeFile', arguments: { path, pageRoot: staged.ref, mode } })
       continue
     }
     const scope = scopes?.filter(r => r !== '/' && path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
     const key = scope ?? '/'
     const group = groups.get(key)
-    if (group === undefined) groups.set(key, [[path, staged.ref, size]])
-    else group.push([path, staged.ref, size])
+    const file: DriveTreeFile = mtimeNs !== undefined ? [path, staged.ref, size, mode, mtimeNs] : mode !== 0o644 ? [path, staged.ref, size, mode] : [path, staged.ref, size]
+    if (group === undefined) groups.set(key, [file])
+    else group.push(file)
   }
   const trees: DriveTree[] = []
   for (const group of groups.values()) {
     let dir = group[0]![0].slice(0, group[0]![0].lastIndexOf('/'))
     for (const [p] of group) while (dir !== '' && !p.startsWith(dir + '/')) dir = dir.slice(0, dir.lastIndexOf('/'))
     if (group.length === 1) {
-      for (const [path, ref] of group) writes.push({ command: 'writeFile', arguments: { path, casRef: ref, mode: 0o644 } })
+      for (const [path, ref, , mode = 0o644] of group) writes.push({ command: 'writeFile', arguments: { path, casRef: ref, mode } })
     } else {
-      trees.push({ path: dir || '/', files: group.map(([p, ref, size]) => [p.slice(dir.length + 1), ref, size]) })
+      trees.push({ path: dir || '/', files: group.map(([p, ...file]) => [p.slice(dir.length + 1), ...file]) })
     }
   }
   // Single writes in path order, as the files came.
@@ -196,6 +201,58 @@ export function outermostDeletes(commands: readonly DriveCommand[]): DriveComman
 /** The text of the list a drive `delete` names in `paths`: ASCII JSON `{ format, paths }`, relative to its `path` and sorted (as JS compares strings). */
 export const DRIVE_PATH_LIST_FORMAT = 'chronolog-path-list/v1'
 
+/** The text of the list a drive `utimes` names in `list`: ASCII JSON `{ format, times: [[path, mtimeNs], ...] }`, relative to its `path` and sorted so. */
+export const DRIVE_TIME_LIST_FORMAT = 'chronolog-time-list/v1'
+
+/**
+ * `paths` (drive paths) for lists that each name those below one directory: within one of `scopes` where there are any,
+ * else in all, or without `root` below one of the root's directories. `alone` are those that no list may name so.
+ */
+function underDirectories(paths: readonly string[], scopes: readonly string[] | undefined, root: boolean): { readonly lists: { readonly dir: string; readonly paths: string[] }[]; readonly alone: string[] } {
+  const groups = new Map<string, string[]>(), alone: string[] = []
+  for (const path of paths) {
+    const scope = scopes?.filter(r => r !== '/' && path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
+    // Without a scope, and where the root may not be named, those below one of its directories go together
+    const key = scope ?? (root ? '/' : path.slice(0, path.indexOf('/', 1) + 1))
+    const group = groups.get(key)
+    if (key === '') alone.push(path)
+    else if (group === undefined) groups.set(key, [path])
+    else group.push(path)
+  }
+  const lists: { dir: string; paths: string[] }[] = []
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      alone.push(group[0]!)
+      continue
+    }
+    let dir = group[0]!.slice(0, group[0]!.lastIndexOf('/'))
+    for (const p of group) while (dir !== '' && !p.startsWith(dir + '/')) dir = dir.slice(0, dir.lastIndexOf('/'))
+    lists.push({ dir, paths: group.sort() })
+  }
+  return { lists, alone }
+}
+
+/**
+ * The `utimes` that give files and directories (drive paths) their times: one that names them all, or where they
+ * are more than DRIVE_INLINE_WRITE_FILES one `utimes { path, list }` for each of `scopes`, the list pushed to `blobs`.
+ */
+export function timeCommands(times: ReadonlyMap<string, string>, scopes: readonly string[] | undefined, blobs: StagedContent[], root = false): DriveCommand[] {
+  const named = (paths: readonly string[]): DriveCommand[] =>
+    paths.length === 0 ? [] : [{ command: 'utimes', arguments: { times: Object.fromEntries([...paths].sort().map(p => [p, times.get(p)!])) } }]
+  if (times.size <= DRIVE_INLINE_WRITE_FILES) return named([...times.keys()])
+  const { lists, alone } = underDirectories([...times.keys()], scopes, root)
+  return [...lists.map(({ dir, paths }): DriveCommand => {
+    const list = asciiJson({ format: DRIVE_TIME_LIST_FORMAT, times: paths.map(p => [p.slice(dir.length + 1), times.get(p)!]) })
+    blobs.push(list)
+    return { command: 'utimes', arguments: { path: dir || '/', list: casRef(computeBlobDagHash(list)) } }
+  }), ...named(alone)]
+}
+
+/** The files whose times their `writeTree` of `trees` carries. */
+export function treeTimed(trees: readonly DriveTree[]): Set<string> {
+  return new Set(trees.flatMap(({ path, files }) => files.filter(file => file[4] !== undefined).map(([p]) => path === '/' ? `/${p}` : `${path}/${p}`)))
+}
+
 /**
  * `commands` of one phase with their `delete`s, where they are more than DRIVE_INLINE_WRITE_FILES, as
  * one `delete { path, paths }` for each of `scopes` (drive paths; without any, one in all): `path` is
@@ -205,26 +262,10 @@ export const DRIVE_PATH_LIST_FORMAT = 'chronolog-path-list/v1'
 export function listedDeletes(commands: readonly DriveCommand[], scopes: readonly string[] | undefined, blobs: StagedContent[], root = false): DriveCommand[] {
   const deletes = commands.filter(c => c.command === 'delete')
   if (deletes.length <= DRIVE_INLINE_WRITE_FILES) return [...commands]
-  const groups = new Map<string, string[]>()
-  const found: DriveCommand[] = []
-  for (const command of deletes) {
-    const path = command.arguments.path as string
-    const scope = scopes?.filter(r => r !== '/' && path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
-    // Without a scope, and where the root may not be named, those below one of its directories go together
-    const key = scope ?? (root ? '/' : path.slice(0, path.indexOf('/', 1) + 1))
-    const group = groups.get(key)
-    if (key === '') found.push(command)
-    else if (group === undefined) groups.set(key, [path])
-    else group.push(path)
-  }
-  for (const paths of groups.values()) {
-    if (paths.length === 1) {
-      found.push({ command: 'delete', arguments: { path: paths[0]! } })
-      continue
-    }
-    let dir = paths[0]!.slice(0, paths[0]!.lastIndexOf('/'))
-    for (const p of paths) while (dir !== '' && !p.startsWith(dir + '/')) dir = dir.slice(0, dir.lastIndexOf('/'))
-    const list = asciiJson({ format: DRIVE_PATH_LIST_FORMAT, paths: paths.map(p => p.slice(dir.length + 1)).sort() })
+  const { lists, alone } = underDirectories(deletes.map(c => c.arguments.path as string), scopes, root)
+  const found: DriveCommand[] = alone.map(path => ({ command: 'delete', arguments: { path } }))
+  for (const { dir, paths } of lists) {
+    const list = asciiJson({ format: DRIVE_PATH_LIST_FORMAT, paths: paths.map(p => p.slice(dir.length + 1)) })
     blobs.push(list)
     found.push({ command: 'delete', arguments: { path: dir || '/', paths: casRef(computeBlobDagHash(list)) } })
   }

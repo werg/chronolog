@@ -161,9 +161,6 @@ importers:
       '@chronolog/crypto':
         specifier: workspace:*
         version: link:../crypto
-      '@chronolog/protocol':
-        specifier: workspace:*
-        version: link:../protocol
       '@chronolog/state-tree':
         specifier: workspace:*
         version: link:../state-tree

@@ -1,8 +1,8 @@
 import binaryen from 'binaryen'
 import { afterEach, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, contentListText, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
@@ -99,8 +99,8 @@ it('keeps the descriptor that was there before the mode changed, and the one tha
   expect(await oneShot(wasm, {}, true)).toBe('00020')
 })
 
-/** What a one-shot run and a long-running job of the program put on the drive, each with what it printed. */
-async function bothKinds(wasm: Uint8Array) {
+/** What a one-shot run and a long-running job of the program put on the drive, each with what it printed. `stores` receives the store of each, `step` is what the job's step gets. */
+async function bothKinds(wasm: Uint8Array, stores: ContentAddressedStore[] = [], step: object = {}) {
   const all: { stdout: string; commands: unknown }[] = []
   for (const quantum of [false, true]) {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), limits = { maxMemoryBytes: 1 << 20, maxFuel: 100_000_000 }
@@ -108,16 +108,18 @@ async function bothKinds(wasm: Uint8Array) {
       ? await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm, { allowWasi: true, maxMemoryBytes: 1 << 20, stackMemoryBytes: 64 * 1024 }), 'public')
       : casRef((await putBlobDag(cas, wasm, 'public')).hash)
     const { output } = await executeWasiProcV3({
-      cas, partition: 'public', context: { ...await drive(cas) as object, clockMs: 5000 }, inputs: quantum ? { timeMs: 5000, quantum: { entry: '_start' } } : { args: ['t'], timeMs: 5000 },
+      cas, partition: 'public', context: { ...await drive(cas) as object, clockMs: 5000 }, inputs: quantum ? { timeMs: 5000, quantum: { entry: '_start', ...step } } : { args: ['t'], timeMs: 5000 },
       descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(quantum ? {} : { processes: WASI_PROC_V3_PROCESSES_V1 }), program, ...limits },
     })
     expect(output).toMatchObject({ exitCode: 0 })
+    stores.push(cas)
     all.push(output as unknown as { stdout: string; commands: unknown })
   }
   expect(all[1]!.stdout).toBe(all[0]!.stdout)
   return all.map(({ stdout, commands }) => ({ stdout, commands }))
 }
-const chmod = (at: number, length: number, mode: number) => code(`(call $chmod (i32.const 3) (i32.const ${at}) (i32.const ${length}) (i32.const ${mode}))`)
+const chmodAt = (at: number, length: number, mode: number) => `(call $chmod (i32.const 3) (i32.const ${at}) (i32.const ${length}) (i32.const ${mode}))`
+const chmod = (at: number, length: number, mode: number) => code(chmodAt(at, length, mode))
 
 it('stages the mode alone of a file that the run did not write', async () => {
   // 0444 is what /ro has; /rw cannot be opened to write (2) while it is 0555
@@ -151,6 +153,29 @@ it('has a file newer than what was built from it before, and the time a program 
       { command: 'writeFile', arguments: { path: '/rw' } },
       { command: 'utimes', arguments: { times: { '/ro': '5000000007', '/rw': expect.stringMatching(/^50000[0-9]{5}$/u) } } },
     ])
+  }
+})
+
+it('puts files and directories by the hundred on the drive with their own modes and times, as a program that unpacks an archive does', async () => {
+  // /t/f000 to /t/f699 get 0755 and 5 s and as many nanoseconds, /t/d000 to /t/d069 those times
+  const digits = [[139, 1], [138, 10], [137, 100]].map(([at, unit]) => `(i32.store8 (i32.const ${at}) (i32.add (i32.const 48) (i32.rem_u (i32.div_u (local.get $i) (i32.const ${unit})) (i32.const 10))))`).join(' ')
+  const fine = (call: string) => `(if ${call} (then (unreachable)))`, dir = `(call $mkdir (i32.const 3) (i32.const 130) (i32.const 10))`
+  const time = '(call $times (i32.const 3) (i32.const 0) (i32.const 130) (i32.const 10) (i64.const 0) (i64.add (i64.const 5000000000) (i64.extend_i32_u (local.get $i))) (i32.const 4))'
+  const each = (kind: string, count: number, body: string) => `(i32.store8 (i32.const 136) (i32.const ${kind.charCodeAt(0)})) (local.set $i (i32.const 0))
+    (loop $l ${digits} ${body} (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))`
+  const wasm = assemble(`(local $i i32) ${fine('(call $mkdir (i32.const 3) (i32.const 130) (i32.const 5))')} ${each('d', 70, fine(dir))}
+    ${each('f', 700, `${fine(open(130, 10, CREAT, WRITE))} ${fine('(call $close (i32.load (i32.const 32)))')} ${fine(time)} ${fine(chmodAt(130, 10, 0o755))}`)}
+    ${each('d', 70, fine(time))}`, 'chmod', `(import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32))) (data (i32.const 130) "mnt/t/")`)
+  // A path, its mode and its time count one each for what a step may change
+  const stores: ContentAddressedStore[] = [], runs = await bothKinds(wasm, stores, { paths: 2500 })
+  const name = (kind: string, i: number) => kind + String(i).padStart(3, '0'), at = (i: number) => String(5_000_000_000 + i)
+  for (const [i, { commands }] of runs.entries()) {
+    const cas = stores[i]!, staged = commands as { command: string; arguments: Record<string, string> }[]
+    const read = async (ref: unknown) => JSON.parse(decodeUtf8((await readBlobDag(cas, parseCasRef(ref as string), 'public'))!)) as { files: unknown[]; times: unknown[] }
+    expect(staged.filter(c => c.command !== 'mkdir').map(c => [c.command, c.arguments.path])).toEqual([['writeTree', '/t'], ['utimes', '/t']])
+    const { files } = await read(contentListText((await cas.get(parseCasRef(staged.find(c => c.command === 'writeTree')!.arguments.tree!), 'public'))!))
+    expect(files).toEqual(Array.from({ length: 700 }, (_, i) => [name('f', i), expect.any(String), 0, 0o755, at(i)]))
+    expect((await read(staged.at(-1)!.arguments.list)).times).toEqual(Array.from({ length: 70 }, (_, i) => [name('d', i), at(i)]))
   }
 })
 

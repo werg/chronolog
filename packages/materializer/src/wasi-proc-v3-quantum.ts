@@ -41,7 +41,7 @@ import {
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, DRIVE_INLINE_WRITE_FILES, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, countCommittedVfsBelow, getCommittedVfsChildren, getCommittedVfsEntry,
   isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
-  isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
+  isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot, type DriveTreeFile, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { BLOB_FILE_MAX_BYTES, PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredContent } from './paged-file.js'
 import { answering, type GuestCallError, GuestMemory, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
@@ -2493,13 +2493,13 @@ function buildQuantumWasiHost(init: {
   const phaseCommands = (blobs: StagedContent[], inlineBytes?: number): DriveCommand[] => {
     const cmds: DriveCommand[] = []
     // Each link's files that are still its own (not deleted, linked again or written since).
-    const lists = links.map(() => [] as [string, string, number][])
+    const lists = links.map(() => [] as DriveTreeFile[])
     for (const [p, link] of linked) {
       if (link.group >= phaseLinks && !quantumWritten.has(p)) lists[link.group]!.push([p.slice(links[link.group]!.length + 1), link.ref, link.size])
     }
     const linkTrees = lists.flatMap((files, group) => files.length > 0 ? [{ path: links[group]!, files }] : [])
     const scopes = init.vfsAllow?.map(stripMnt).filter((r): r is string => r !== null)
-    const written = [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([p, bytes]) => [p, bytes, modes.get(p) ?? newMode(bytes)] as const)
+    const written = [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([p, bytes]) => [p, bytes, modes.get(p) ?? newMode(bytes), quantumTimes.has(p) ? times.get(p) : undefined] as const)
     const { trees, writes } = stageDriveFiles(written, scopes, blobs, inlineBytes)
     for (const { files } of [...linkTrees, ...trees]) for (const [p, ref] of files) if (LIBRARY_RE.test(p)) libraries.add(ref)
     for (const { arguments: { path, casRef: ref } } of writes) if (typeof ref === 'string' && typeof path === 'string' && LIBRARY_RE.test(path)) libraries.add(ref)
@@ -2516,7 +2516,8 @@ function buildQuantumWasiHost(init: {
     pushAll(cmds, driveTreeCommands([...linkTrees, ...trees], blobs))
     pushAll(cmds, writes)
     for (const p of [...quantumModes].sort()) if (!quantumWritten.has(p) && !quantumDirs.has(p)) cmds.push({ command: 'chmod', arguments: { path: p, mode: modes.get(p)! } })
-    if (quantumTimes.size > 0) cmds.push({ command: 'utimes', arguments: { times: Object.fromEntries([...quantumTimes].sort().map(p => [p, times.get(p)!])) } })
+    const timed = treeTimed(trees)
+    pushAll(cmds, timeCommands(new Map([...quantumTimes].filter(p => !timed.has(p)).map(p => [p, times.get(p)!])), scopes, blobs))
     return inlineBytes === 0 ? listedDeletes(outermostDeletes(cmds), scopes, blobs) : cmds
   }
   /** Whether `commands` take less room with everything by reference: files inline, or many deletes. */

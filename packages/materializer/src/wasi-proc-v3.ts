@@ -34,7 +34,7 @@ import type { FetchMissing } from './derivation-job.js'
 import { loadedReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
-  missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, SHARED_DIRS, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
+  missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, SHARED_DIRS, stageDriveFiles, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
@@ -1886,8 +1886,11 @@ export class DemandVfs {
     return ERRNO_SUCCESS
   }
 
-  /** The commands for what the run did on the drive in its current phase; `blobs` receives the files recorded by reference. */
-  #phaseCommands(blobs: StagedContent[], byReference = false): DriveCommand[] {
+  /**
+   * The commands for what the run did on the drive in its current phase; `blobs` receives the files recorded by reference.
+   * With `times`, those yet to be told, the files of a `writeTree` take theirs along.
+   */
+  #phaseCommands(blobs: StagedContent[], byReference = false, times?: Map<string, string>): DriveCommand[] {
     const cmds: DriveCommand[] = []
     const deleted = new Set(this.#phaseDeleted.keys())
     // Of a directory made anew each file it had is named, or in the fewest commands the directory
@@ -1906,10 +1909,11 @@ export class DemandVfs {
       cmds.push({ command: 'symlink', arguments: { path: p, target: e.target ?? '' } })
     }
     // Files inline while they fit, the rest by reference, many as one writeTree (stageDriveFiles).
-    const files = entries.filter(([, n]) => n.kind === 'file').sort(byPath).map(([p, e]) => [p, e.file!, modeOf(e)] as const)
+    const files = entries.filter(([, n]) => n.kind === 'file').sort(byPath).map(([p, e]) => [p, e.file!, modeOf(e), times?.get(p)] as const)
     const { trees, writes } = stageDriveFiles(files, undefined, blobs, byReference ? 0 : undefined)
     // A writeTree makes the directories above its files: a mkdir of one of them, of its mode, is not staged.
     const made = driveTreeDirs(trees)
+    for (const path of treeTimed(trees)) times?.delete(path)
     const kept = cmds.filter(c => c.command !== 'mkdir' || c.arguments.mode !== 0o755 || !made.has(c.arguments.path as string))
     return [...(byReference ? listedDeletes(outermostDeletes(kept), undefined, blobs, true) : kept), ...driveTreeCommands(trees, blobs), ...writes]
   }
@@ -1936,23 +1940,14 @@ export class DemandVfs {
    * reference. `byReference`: with every file by reference, the fewest commands.
    */
   stagedVfsCommands(blobs: StagedContent[], byReference = false): readonly DriveCommand[] {
-    if (byReference) {
-      pushAll(blobs, this.#sealedByReferenceBlobs)
-      return [...this.#sealedByReference, ...this.#phaseCommands(blobs, true), ...this.#modeCommands(), ...this.#timeCommands()]
-    }
-    pushAll(blobs, this.#sealedBlobs)
-    return [...this.#sealed, ...this.#phaseCommands(blobs), ...this.#modeCommands(), ...this.#timeCommands()]
+    pushAll(blobs, byReference ? this.#sealedByReferenceBlobs : this.#sealedBlobs)
+    const times = new Map([...this.#times].map(([path, time]) => [path, String(time)]))
+    return [...(byReference ? this.#sealedByReference : this.#sealed), ...this.#phaseCommands(blobs, byReference, times), ...this.#modeCommands(), ...timeCommands(times, undefined, blobs, true)]
   }
 
   #modeCommands(): DriveCommand[] {
     // What the run wrote since is staged with its mode
     return [...this.#modes].filter(([path]) => !this.mntOverlay.has(path)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, mode]) => ({ command: 'chmod', arguments: { path, mode } }))
-  }
-
-  #timeCommands(): DriveCommand[] {
-    if (this.#times.size === 0) return []
-    const times = Object.fromEntries([...this.#times].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, time]) => [path, String(time)]))
-    return [{ command: 'utimes', arguments: { times } }]
   }
 
   /** Snapshot read sets (excluding paths created/modified purely inside overlay before any prior read). */
@@ -1987,7 +1982,7 @@ export function isInlineWasiProcV3Output(output: JsonValue): boolean {
   let inline = 0, files = 0
   for (const c of output.commands) {
     if (!isRecord(c) || !isRecord(c.arguments)) continue
-    if (c.command === 'writeTree' || c.command === 'delete' && c.arguments.paths !== undefined) return false
+    if (c.command === 'writeTree' || c.command === 'delete' && c.arguments.paths !== undefined || c.command === 'utimes' && c.arguments.list !== undefined) return false
     if (c.command !== 'writeFile') continue
     if (typeof c.arguments.base64 !== 'string') return false
     inline += base64ToBytes(c.arguments.base64).byteLength

@@ -591,6 +591,39 @@ it('deletes what a list names below a path, all of it or nothing', async () => {
   } finally { h.sandbox.dispose() }
 })
 
+it('gives the files of a list their modes and times, and what a list of times names those, all of it or nothing', async () => {
+  const h = await vfsHarness()
+  try {
+    const blob = async (text: string) => casRef((await putBlobDag(h.cas, utf8(text), 'public')).hash), x = await blob('x')
+    const tree = (...file: unknown[]) => putFileList(h.cas, [['a', x, 1], ['b', x, 1, ...file]] as unknown as Files)
+    expect(await h.run('writeTree', { path: '/d', tree: await tree(0o755, '5000000007') })).toMatchObject({ ok: true })
+    expect(await h.query('stat', { path: '/d/b' })).toMatchObject({ mode: 0o755, mtimeNs: '5000000007' })
+    expect(await h.query('stat', { path: '/d/a' })).not.toHaveProperty('mtimeNs')
+    const before = h.state()
+    for (const file of [['755'], [1.5], [0o644, 7], [0o644, '-7'], [0o644, '7', 1]]) {
+      expect(await h.run('writeTree', { path: '/d', tree: await tree(...file) }), JSON.stringify(file)).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
+    }
+    const list = (times: readonly unknown[]) => blob(JSON.stringify({ format: 'chronolog-time-list/v1', times }))
+    for (const times of [[], ['a'], [['a']], [['a', '1', '2']], [['b', '1'], ['a', '1']], [['../d', '1']]]) {
+      expect(await h.run('utimes', { path: '/d', list: await list(times) }), JSON.stringify(times)).toMatchObject({ ok: false, code: 'vfs:invalid_list' })
+    }
+    expect(await h.run('utimes', { path: '/d', list: await list([['a', '1'], ['none', '1']]) })).toMatchObject({ ok: false, code: 'vfs:not_found' })
+    expect(await h.run('utimes', { path: '/d', list: await list([['a', '-1']]) })).toMatchObject({ ok: false, code: 'vfs:invalid_time' })
+    expect(await h.run('utimes', { list: await list([['a', '1']]) })).toMatchObject({ ok: false, code: 'vfs:invalid_path' })
+    expect(h.state()).toEqual(before)
+    // Written again without a mode the file keeps its own, and has the operation's time
+    expect(await h.run('writeTree', { path: '/d', tree: await tree() })).toMatchObject({ ok: true })
+    expect(await h.query('stat', { path: '/d/b' })).toMatchObject({ mode: 0o755 })
+    expect(await h.query('stat', { path: '/d/b' })).not.toHaveProperty('mtimeNs')
+    expect(await h.run('utimes', { path: '/', list: await list([['d', '9'], ['d/a', '8']]) })).toMatchObject({ ok: true })
+    expect([await h.query('stat', { path: '/d' }), await h.query('stat', { path: '/d/a' })]).toMatchObject([{ mtimeNs: '9' }, { mtimeNs: '8' }])
+    const member = await vfsHarness({ cas: h.cas, state: h.state(), policy: { adminPaths: ['/d/a'] } })
+    try {
+      expect(await member.run('utimes', { path: '/', list: await list([['d/a', '8']]) })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
+    } finally { member.sandbox.dispose() }
+  } finally { h.sandbox.dispose() }
+})
+
 it('deletes 5,000 files a list names within the default fuel', async () => {
   const h = await vfsHarness({ maxFuel: 1_000_000 })
   try {
