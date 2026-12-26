@@ -2,7 +2,7 @@
 /**
  * Runs every case of `proofs/wasi/fixtures/cases.json` in the SP1 base guest, without proving, and
  * compares the journal with the engine's, or its refusal with the expected one. Programs with threads
- * are refused: only RISC Zero's reference image proves them. The other tests run the shared Rust code and the compiled
+ * or libraries are refused: only RISC Zero's reference image proves them. The other tests run the shared Rust code and the compiled
  * programs, but not the guest around them.
  *
  *   node tools/test-sp1-guest-cases.mjs <wasi-sp1-prover> [guest directory] [cases at a time]
@@ -25,7 +25,7 @@ const failed = []
 const queue = [...cases]
 await Promise.all(Array.from({ length: Number(jobs) }, async () => {
   for (let c = queue.shift(); c !== undefined; c = queue.shift()) {
-    const refused = c.name.startsWith('threads-') ? 'wasi_ext.thread_start' : c.refused
+    const refused = c.name.startsWith('threads-') ? 'wasi_ext.thread_start' : c.name.startsWith('libraries-') ? 'dynamic_linking' : c.refused
     const file = join(dir, `${c.name}.json`)
     writeFileSync(file, JSON.stringify({ ...c.input, module: module(c.input.module), executables: c.input.executables.map(e => ({ ...e, module: module(e.module) })) }))
     try {
