@@ -41,7 +41,7 @@ Tier 1 keeps 100% of Chronolog's invariants: `flowRulePermitsRead`, blind-host `
 - Bindings declare `config.exports` (`from`/`by`, `from`/`groupBy`, `from`/`order`/`last`, `query` + `by`/`order`/`last`, `fields` projection, `layout: 'record64'` for 64-byte state-tree `K_record` leaves, and `layout: 'balance16'` for 16-byte fixed-width `u96 LE || 0[4]` balance leaves).
 - **Unlocks SQLite and ordered maps:** SQLite topics (`chronolog/sql`) commit a single opaque `cas:sha256-...` hash; `query` exports project bounded query rows into `export/<topic>/<name>` in the state tree so individual rows can be proved via `shown` (both cross-domain and cross-log).
 - **Privacy membrane:** In private domains, `fields` isolates exported fields from private columns and neighbour keys.
-- **Zero hot-path drag:** Exports are materialized **only** when computing a state root (checkpoint / `show` / `stateBefore`), never on speculative folds, and cached by `ExportCache` keyed on `(topicStateRootHash, exportName)` so unchanged SQLite topics skip re-running export queries. Empty `export` maps are omitted from the state tree.
+- **Zero hot-path drag:** Exports are materialized **only** when computing a state root (checkpoint / `show` / `stateBefore`), never on speculative folds. One that comes from a topic's own state (`from`) is cached by that state, so an unchanged topic costs nothing. A `query` runs for each root: it may read other topics and rights, which can have changed though its own topic has not. Empty `export` maps are omitted from the state tree.
 
 ### 2.3 Asynchronous Cross-Domain & Cross-Log Outbox (`out`) + Auto-Courier
 

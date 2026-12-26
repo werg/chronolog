@@ -203,7 +203,7 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
     const expectedUrl = `https://chronolog-wasm.invalid/${bytesToHex(sha256Sync(big))}.wasm`
 
     // First compile: cache miss -> compiles via WebAssembly.compile and populates CacheStorage asynchronously
-    expect(answer(await compileWasm(big, 'code-cache'))).toBe(42)
+    expect(answer(await compileWasm(big, 'code-cache', { cacheCode: true }))).toBe(42)
     await flushMicrotasks()
     expect(streamingSpy).toHaveBeenCalledTimes(0)
     expect(stub.openCalls).toEqual([WASM_CODE_CACHE_NAME])
@@ -216,7 +216,7 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
     })
 
     // Second compile: cache hit -> compiles via WebAssembly.compileStreaming
-    expect(answer(await compileWasm(big, 'code-cache'))).toBe(42)
+    expect(answer(await compileWasm(big, 'code-cache', { cacheCode: true }))).toBe(42)
     expect(streamingSpy).toHaveBeenCalledTimes(1)
     expect(perfCounters()).toMatchObject({
       'wasm.compile.async': 2,
@@ -228,6 +228,21 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
     await clearWasmCodeCache()
     expect(stub.deleteCalls).toContain(WASM_CODE_CACHE_NAME)
     expect(stub.buckets.size).toBe(0)
+  })
+
+  it('stores a module only for a caller that says it is public', async () => {
+    const stub = createStubCaches()
+    Object.defineProperty(globalThis, 'caches', { value: stub.caches, configurable: true, writable: true })
+    Object.defineProperty(WebAssembly, 'compileStreaming', {
+      value: async (res: Response | PromiseLike<Response>) => WebAssembly.compile(await (await res).arrayBuffer()), configurable: true, writable: true,
+    })
+    const big = padded(WASM_CODE_CACHE_MIN_BYTES + 32)
+    expect(answer(await compileWasm(big, 'of-a-user'))).toBe(42)
+    await flushMicrotasks()
+    expect([stub.openCalls, stub.buckets.size]).toEqual([[], 0])
+    expect(answer(await compileWasm(big, 'built-in', { cacheCode: true }))).toBe(42)
+    await flushMicrotasks()
+    expect(stub.buckets.get(WASM_CODE_CACHE_NAME)?.store.size).toBe(1)
   })
 
   it('deletes a corrupted cache entry and falls back cleanly to WebAssembly.compile', async () => {
@@ -244,7 +259,7 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
     const cache = await stub.caches.open(WASM_CODE_CACHE_NAME)
     await cache.put(cacheUrl, new Response(new Uint8Array([0, 1, 2, 3]), { headers: { 'Content-Type': 'application/wasm' } }))
 
-    expect(answer(await compileWasm(big, 'corrupt'))).toBe(42)
+    expect(answer(await compileWasm(big, 'corrupt', { cacheCode: true }))).toBe(42)
     await flushMicrotasks()
     expect(streamingSpy).toHaveBeenCalledTimes(1)
     const bucket = stub.buckets.get(WASM_CODE_CACHE_NAME)!
@@ -261,20 +276,20 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
 
     // Small module (< WASM_CODE_CACHE_MIN_BYTES)
     const small = padded(WASM_CODE_CACHE_MIN_BYTES - 1)
-    expect(answer(await compileWasm(small, 'small'))).toBe(42)
+    expect(answer(await compileWasm(small, 'small', { cacheCode: true }))).toBe(42)
     expect(stub.openCalls).toHaveLength(0)
 
     // syncOnly bypasses CacheStorage even for large modules
     const big = padded(WASM_CODE_CACHE_MIN_BYTES)
     setSyncWasmCompiles(true)
-    expect(answer(await compileWasm(big, 'sync-only'))).toBe(42)
+    expect(answer(await compileWasm(big, 'sync-only', { cacheCode: true }))).toBe(42)
     expect(stub.openCalls).toHaveLength(0)
     expect(wasmCompileCounters.sync).toBe(1)
     setSyncWasmCompiles(false)
 
     // setWasmCodeCacheEnabled(false) bypasses CacheStorage
     setWasmCodeCacheEnabled(false)
-    expect(answer(await compileWasm(big, 'disabled'))).toBe(42)
+    expect(answer(await compileWasm(big, 'disabled', { cacheCode: true }))).toBe(42)
     expect(stub.openCalls).toHaveLength(0)
     expect(streamingSpy).toHaveBeenCalledTimes(0)
   })
@@ -293,7 +308,7 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
     for (let i = 0; i < count; i++) {
       const mod = paddedVariant(WASM_CODE_CACHE_MIN_BYTES, i + 1)
       urls.push(`https://chronolog-wasm.invalid/${bytesToHex(sha256Sync(mod))}.wasm`)
-      expect(answer(await compileWasm(mod, 'evict'))).toBe(42)
+      expect(answer(await compileWasm(mod, 'evict', { cacheCode: true }))).toBe(42)
       await flushMicrotasks()
     }
     const bucket = stub.buckets.get(WASM_CODE_CACHE_NAME)!
@@ -317,7 +332,7 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
       get() { throw new DOMException('Opaque origin', 'SecurityError') },
       configurable: true,
     })
-    expect(answer(await compileWasm(big, 'err-getter'))).toBe(42)
+    expect(answer(await compileWasm(big, 'err-getter', { cacheCode: true }))).toBe(42)
     await expect(clearWasmCodeCache()).resolves.toBeUndefined()
 
     // 2. caches.open rejects with SecurityError
@@ -326,7 +341,7 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
       configurable: true,
       writable: true,
     })
-    expect(answer(await compileWasm(big, 'err-open'))).toBe(42)
+    expect(answer(await compileWasm(big, 'err-open', { cacheCode: true }))).toBe(42)
 
     // 3. cache.match throws
     Object.defineProperty(globalThis, 'caches', {
@@ -341,7 +356,7 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
       configurable: true,
       writable: true,
     })
-    expect(answer(await compileWasm(big, 'err-match'))).toBe(42)
+    expect(answer(await compileWasm(big, 'err-match', { cacheCode: true }))).toBe(42)
 
     // 4. cache.put rejects with QuotaExceededError
     Object.defineProperty(globalThis, 'caches', {
@@ -356,7 +371,7 @@ describe('wasm-compile: persistent CacheStorage + compileStreaming code cache', 
       configurable: true,
       writable: true,
     })
-    expect(answer(await compileWasm(big, 'err-quota'))).toBe(42)
+    expect(answer(await compileWasm(big, 'err-quota', { cacheCode: true }))).toBe(42)
     await flushMicrotasks()
   })
 })

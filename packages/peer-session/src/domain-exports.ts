@@ -3,8 +3,8 @@
  * exports (`docs/STATE_TREE.md §5`, `docs/CROSS_DOMAIN.md §2.2`).
  *
  * Exports are computed lazily ONLY when a domain's state root is built (checkpoint / vote / show),
- * never during speculative folds, and unchanged SQLite/JSON topics hit the cache without re-running
- * export queries.
+ * never during speculative folds. What comes from a topic's own state (`from`) is cached by that state; a
+ * `query` runs each time, since it may read other topics.
  */
 import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor, SharedMap, TopicPage, TopicTree, type DomainRows } from '@chronolog/kernel'

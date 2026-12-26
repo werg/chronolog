@@ -36,6 +36,12 @@ const POSTS_PROGRAM = `export default {
   query(state) { return state },
 }`
 
+/** Its rows come from another topic. */
+const COUNTS_PROGRAM = `export default {
+  reduce(state) { return { ok: true, state } },
+  query(state, input, ctx) { return [{ id: 'posts', n: (ctx.topic('other')?.posts || []).length }] },
+}`
+
 const CONSUMER_PROGRAM = `export default {
   reduce(state, tx) {
     return { ok: true, state: { ...state, [tx.payload.key]: tx.shown || [] } }
@@ -49,7 +55,7 @@ afterEach(async () => {
 })
 
 describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, caching)', () => {
-  it('exports SQLite query rows with field projection, caches unchanged topics, and proves rows cross-log', async () => {
+  it('exports SQLite query rows with field projection, caches what comes from an unchanged state, and proves rows cross-log', async () => {
     const owner = createLogIdentity()
     const service = createLogIdentity()
     const host = new LogService({ identity: service, store: new MemoryBytesStore() })
@@ -58,7 +64,7 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
       creator: owner,
       finality: notaryPolicy(host.info().voterId, { quietMs: 200, intervalMs: 0 }),
       trustedIssuers: [service.publicKeyHex],
-      domains: [{ domain: 'app', privacy: { content: { group: TEAM } }, isDefaultDomain: true, topics: ['invoices', 'other'] }],
+      domains: [{ domain: 'app', privacy: { content: { group: TEAM } }, isDefaultDomain: true, topics: ['invoices', 'other', 'still', 'counts'] }],
       initialGroups: [groupEpoch(TEAM, key)],
     })
     const bank = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -91,6 +97,20 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
           fixed: { from: 'records', layout: 'record64' },
         },
       },
+    })).toMatchObject({ ok: true })
+    expect(await bank.session.bindTopic({
+      domain: 'app',
+      topic: 'still',
+      module: postsMod,
+      initialState: { posts: [{ title: 'unchanged', atMs: 1 }] },
+      config: { exports: { recent: { from: 'posts', order: 'atMs', last: 2, fields: ['title'] } } },
+    })).toMatchObject({ ok: true })
+    expect(await bank.session.bindTopic({
+      domain: 'app',
+      topic: 'counts',
+      module: 'cas:sha256-' + await bank.cas.put(utf8(COUNTS_PROGRAM), [], 'public'),
+      initialState: {},
+      config: { exports: { of: { query: null, by: 'id', fields: ['id', 'n'] } } },
     })).toMatchObject({ ok: true })
     await bank.sync()
 
@@ -149,14 +169,15 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
     const secretRow = (await shop.query<Record<string, Array<{ readonly rows: readonly { readonly found: unknown; readonly value: unknown }[] }>>>('orders', null))['s']![0]!
     expect(secretRow.rows[0]).toMatchObject({ found: false, value: null })
 
-    // Cache verification: write ONLY to `other` (leaving `invoices` SQLite state untouched),
-    // trigger a new checkpoint/root, and confirm `invoices` export hits the cache!
-    const beforeCache = bank.session.exportCacheStats()
+    // A write to `other` leaves the state of `still` as it was, so its export comes from the cache. That of
+    // `counts` is a query over `other`: it is asked again though its own topic has not changed.
+    expect(await bank.show('app', [{ path: ['export', 'counts', 'of', 'posts', 'n'], taker: null }])).not.toBeNull()
+    expect(await bank.session.readExport('app', 'counts', 'of')).toMatchObject({ posts: { n: 3 } })
+    const before = bank.session.exportCacheStats()
     await bank.write('other', 'add', { title: 'fourth', atMs: 40, secret: 'w' })
     await expect.poll(async () => { await bank.sync(); return bank.session.finality('app').finalCount }, { timeout: 30_000, interval: 100 }).toBe(6)
-    const shown2 = await bank.show('app', [{ path: ['export', 'invoices', 'byId', 'inv-1', 'amount'], taker: null }])
-    expect(shown2).not.toBeNull()
-    const afterCache = bank.session.exportCacheStats()
-    expect(afterCache.hits).toBeGreaterThan(beforeCache.hits)
+    expect(await bank.show('app', [{ path: ['export', 'still', 'recent', 0, 'title'], taker: null }])).not.toBeNull()
+    expect(bank.session.exportCacheStats().hits).toBeGreaterThan(before.hits)
+    expect(await bank.session.readExport('app', 'counts', 'of')).toMatchObject({ posts: { n: 4 } })
   }, 60_000)
 })
