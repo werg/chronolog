@@ -6,6 +6,11 @@ name: Process receipts
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Re-prove every fixture even when the committed receipt already matches'
+        type: boolean
+        default: false
   push:
     branches: [build/receipts] # always this one: a branch finds only its own cache
 
@@ -49,18 +54,53 @@ jobs:
           key: process-receipts-${{ hashFiles('proofs/wasi/Cargo.lock', 'proofs/wasi/scripts/rustc-reproducible.sh') }}
       - name: Write the requests and translate the programs
         id: requests
+        env:
+          FORCE_REPROVE: ${{ inputs.force == true && '1' || '0' }}
         run: |
+          set -euo pipefail
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          ref_image=$(sed -nE "s/^export const WASI_PROCESS_REFERENCE_IMAGE_ID = '([0-9a-f]{64})'$/\1/p" packages/materializer/src/wasi-process-proof-artifact.ts)
+          jet_translator=$(sed -nE "s/^export const WASI_PROCESS_JET_TRANSLATOR = '(sha256:[0-9a-f]{64})'$/\1/p" packages/materializer/src/wasi-process-proof-artifact.ts)
+          mkdir -p out/reused
+          to_prove=()
           for dir in proofs/wasi/fixtures/proofs/*/; do
             name="$(basename "$dir")" request="$PWD/out/$(basename "$dir").json"
             node --import tsx tools/wasi-process-proof.ts input "${name%-jet}" "$request"
+            jet=()
             if [[ "$name" == *-jet ]]; then
               read -r module memory < <(node -p "const r = JSON.parse(fs.readFileSync('$request')); r.module + ' ' + r.maxMemoryBytes")
               out/chronolog-wasi-prover jet-build "$module" "$memory" "out/jets/$name"
+              jet=(--jet "out/jets/$name")
             fi
-            out/chronolog-wasi-prover execute "$request" $([[ "$name" == *-jet ]] && echo --jet "out/jets/$name") | tail -n 1 | cut -c1-900
+            exec_line=$(out/chronolog-wasi-prover execute "$request" "${jet[@]}" | tail -n 1)
+            echo "${exec_line:0:900}"
+            reused=0
+            if [[ "$FORCE_REPROVE" != "1" && -f "$dir/receipt.bin" && -f "$dir/proof.json" && -f "$dir/journal.json" ]]; then
+              expected_ok=0
+              if [[ "$name" == *-jet ]]; then
+                cur_img=$(jq -er .imageId "out/jets/$name/jet.json" 2>/dev/null || echo "")
+                if [[ "$(jq -er '.image // ""' "$dir/proof.json")" == "$cur_img" && "$(jq -er '.jet.translator // ""' "$dir/proof.json")" == "$jet_translator" ]]; then
+                  expected_ok=1
+                fi
+              else
+                if [[ "$(jq -er '.image // ""' "$dir/proof.json")" == "$ref_image" ]]; then
+                  expected_ok=1
+                fi
+              fi
+              if [[ "$expected_ok" == "1" ]] && out/chronolog-wasi-prover verify "$dir/receipt.bin" "$dir/journal.json" "${jet[@]}" >/dev/null 2>&1; then
+                exec_journal="${exec_line#ok }"
+                if [[ "$exec_journal" == "$(tr -d '\r\n' < "$dir/journal.json")" ]]; then
+                  echo "Reusing verified unchanged receipt: $name"
+                  cp -a "$dir" "out/reused/$name"
+                  reused=1
+                fi
+              fi
+            fi
+            if [[ "$reused" == "0" ]]; then
+              to_prove+=("$name")
+            fi
           done
-          echo "receipts=$(ls proofs/wasi/fixtures/proofs | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "${to_prove[@]}" | jq -Rnc '[inputs | select(length > 0)]' | sed 's/^/receipts=/' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: guests
@@ -69,6 +109,7 @@ jobs:
 
   prove:
     needs: guests
+    if: ${{ needs.guests.outputs.receipts != '[]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
@@ -98,18 +139,24 @@ jobs:
           retention-days: 3
 
   collect:
-    needs: prove
+    needs: [guests, prove]
+    if: ${{ !cancelled() && needs.guests.result == 'success' && (needs.prove.result == 'success' || needs.prove.result == 'skipped') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v7
         with:
+          name: guests
+          path: out
+      - name: Seed unchanged reused receipts
+        run: |
+          mkdir -p tree/proofs/wasi/fixtures/proofs
+          if [ -d out/reused ]; then cp -a out/reused/. tree/proofs/wasi/fixtures/proofs/; fi
+      - uses: actions/download-artifact@v7
+        if: ${{ needs.prove.result == 'success' }}
+        with:
           pattern: receipt-*
           merge-multiple: true
           path: tree/proofs/wasi/fixtures/proofs
-      - uses: actions/download-artifact@v7
-        with:
-          name: guests
-          path: out
       - run: tar xf out/pins.tar -C tree && find tree -type f | xargs sha256sum
       - uses: actions/upload-artifact@v7
         with:

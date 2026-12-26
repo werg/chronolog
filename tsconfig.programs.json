@@ -5,6 +5,8 @@
   // DOM stays in lib because the TypeScript the bundled programs import needs TextEncoder and WebAssembly.
   "extends": "./tsconfig.scripts.json",
   "compilerOptions": {
+    "incremental": true,
+    "tsBuildInfoFile": "node_modules/.cache/tsc/programs.tsbuildinfo",
     "lib": ["ES2023", "ES2024.String", "DOM", "DOM.Iterable"],
     "types": []
   },
