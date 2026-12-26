@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.7.2] - 2026-12-26
+
+### Outer shell
+
 - **A device that doesn't vote hears that an entry is final also where that takes more than a minute** (`LogSession.askConfirm`). Voters forgot its question after 60 s, and topics close every 60 s and wait for what is late. Asking again now reaches a voter that has started again since.
 
 ### On-log modules
