@@ -82,6 +82,7 @@ fn decode_invocation(v: &Value, base_dir: &Path) -> (Invocation, Vec<u8>) {
         max_memory_bytes: v["maxMemoryBytes"].as_u64().unwrap(),
         program_limits: decode_limits(v.get("programLimits")),
         salt: parse_hex32(v["saltHex"].as_str().unwrap()),
+        purpose: parse_hex32(v["purposeHex"].as_str().unwrap()),
         package_inodes: v["packageInodes"].as_bool().unwrap(),
         queries_log: v["queriesLog"].as_bool().unwrap(),
         processes: v["processes"].as_str().map(str::to_string),

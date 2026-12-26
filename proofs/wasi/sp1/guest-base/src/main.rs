@@ -17,15 +17,15 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, cas_ref, domain_hasher, hex};
+use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, hex};
 use chronolog_wasi_proof_core::host::{
-    Executable, Instance, Launch, Limits, Process, Shared, Spawner, Stop, Turn, HOST_BYTES_PER_FUEL,
+    Instance, Launch, Process, Shared, Spawner, Stop, Turn, HOST_BYTES_PER_FUEL,
     HOST_CALL_FUEL, SIGXCPU,
 };
-use chronolog_wasi_proof_core::json::{js_cmp, parse as parse_json, Json};
+use chronolog_wasi_proof_core::json::{parse as parse_json, Json};
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
-use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity, IO_PROFILE};
+use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, End};
 use chronolog_wasm_compiler::ir::{ConstExpr, ValType};
 use chronolog_wasm_compiler::rv64im::{
@@ -306,9 +306,9 @@ fn parse_cas_ref_or_hex64(s: &str) -> Option<[u8; 32]> {
     parse_hex64(body)
 }
 
-/// Compute the exact byte length of the leading `CWPI3` invocation framing so an optional `SP1X`
+/// Compute the exact byte length of the leading `CWPI4` invocation framing so an optional `SP1X`
 /// trailer can be split cleanly before calling `Invocation::decode` (which rejects trailing bytes).
-fn cwpi3_prefix_len(bytes: &[u8]) -> Option<usize> {
+fn cwpi4_prefix_len(bytes: &[u8]) -> Option<usize> {
     struct Skip<'a> {
         b: &'a [u8],
         p: usize,
@@ -368,7 +368,7 @@ fn cwpi3_prefix_len(bytes: &[u8]) -> Option<usize> {
     }
 
     let mut r = Skip { b: bytes, p: 0 };
-    if r.take(5)? != b"CWPI3" {
+    if r.take(5)? != b"CWPI4" {
         return None;
     }
     r.skip_bytes()?; // module
@@ -381,6 +381,7 @@ fn cwpi3_prefix_len(bytes: &[u8]) -> Option<usize> {
     r.take(8)?; // max_fuel
     r.take(8)?; // max_memory_bytes
     r.take(32)?; // salt
+    r.take(32)?; // purpose
     r.flag()?; // package_inodes
     r.flag()?; // queries_log
     r.skip_pairs()?; // packages
@@ -749,7 +750,7 @@ fn alloc_fresh_zeroed_u64(len: usize) -> Vec<u64> {
     v
 }
 
-/// Read the `chronolog-wasi-proof-input/v2` witness blob directly into 8-byte-aligned words
+/// Read the `chronolog-wasi-proof-input/v3` witness blob directly into 8-byte-aligned words
 /// (zero second allocation / memcpy).
 fn read_witness_words() -> (Vec<u64>, usize) {
     let len = syscall_hint_len();
@@ -779,78 +780,7 @@ fn resolve_exe_hash(bundle: &BundleMetaView<'_>, module_field: &[u8]) -> [u8; 32
 /// executables (`CHMH || hash`) skip redundant SHA-256 hashing because their `module_hash` is
 /// already cryptographically bound in the ELF's `BundleMeta` (committed by the SP1 VK).
 fn mode_b_setup(mut inv: Invocation, bundle: &BundleMetaView<'_>) -> (Header, Shared, Launch, Vec<u8>) {
-    let pre_state = {
-        let mut executables: Vec<&Executable> = inv.executables.iter().collect();
-        executables.sort_by(|a, b| js_cmp(&a.package, &b.package).then_with(|| js_cmp(&a.bin, &b.bin)));
-        let mut writes = inv.writes.clone();
-        writes.sort_by(|a, b| js_cmp(a, b));
-        writes.dedup();
-        let str_list = |items: &[alloc::string::String]| -> Json {
-            Json::Array(items.iter().map(|s| Json::Str(s.clone())).collect())
-        };
-        let obj = |entries: Vec<(&str, Json)>| -> Json {
-            Json::Object(entries.into_iter().map(|(k, v)| (alloc::string::String::from(k), v)).collect())
-        };
-        let limits_json = |l: &Limits| -> Option<Json> {
-            if l.is_empty() { return None; }
-            let mut entries = Vec::new();
-            if let Some(f) = l.max_fuel { entries.push(("maxFuel", Json::Int(f as i64))); }
-            if let Some(m) = l.max_memory_bytes { entries.push(("maxMemoryBytes", Json::Int(m as i64))); }
-            Some(obj(entries))
-        };
-        let mut doc = obj(vec![
-            ("args", str_list(&inv.args)),
-            ("cwd", Json::Str(inv.cwd.clone())),
-            ("env", str_list(&inv.env_list())),
-            (
-                "executables",
-                Json::Array(
-                    executables
-                        .iter()
-                        .map(|e| {
-                            let mut entries = vec![
-                                ("bin", Json::Str(e.bin.clone())),
-                                ("env", Json::Object(e.env.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())),
-                            ];
-                            if let Some(l) = limits_json(&e.limits) {
-                                entries.push(("limits", l));
-                            }
-                            let hash = resolve_exe_hash(bundle, &e.module);
-                            entries.push(("module", Json::Str(cas_ref(&hash))));
-                            entries.push(("package", Json::Str(e.package.clone())));
-                            obj(entries)
-                        })
-                        .collect(),
-                ),
-            ),
-            ("intentId", Json::Str(inv.intent_id.clone())),
-            ("io", Json::Str(alloc::string::String::from(IO_PROFILE))),
-            ("maxFuel", Json::Int(inv.max_fuel as i64)),
-            ("maxMemoryBytes", Json::Int(inv.max_memory_bytes as i64)),
-            ("packageInodes", Json::Bool(inv.package_inodes)),
-            ("packages", Json::Object(inv.packages.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())),
-            ("queriesLog", Json::Bool(inv.queries_log)),
-            ("timeMs", Json::Int(inv.time_ms)),
-            ("writes", str_list(&writes)),
-        ]);
-        if let (Some(l), Json::Object(entries)) = (limits_json(&inv.program_limits), &mut doc) {
-            entries.push((alloc::string::String::from("programLimits"), l));
-        }
-        if let (Some(p), Json::Object(entries)) = (&inv.processes, &mut doc) {
-            entries.push((alloc::string::String::from("processes"), Json::Str(p.clone())));
-        }
-        let mut h = domain_hasher("chronolog-wasi-pre-state/v2");
-        h.update(inv.salt);
-        h.update(doc.canonical_string().as_bytes());
-        h.finalize().into()
-    };
-    let header = Header {
-        pre_state,
-        input: inv.input_digest(),
-        salt: inv.salt,
-        max_fuel: inv.max_fuel,
-        max_memory_bytes: inv.max_memory_bytes,
-    };
+    let header = inv.header_by(&|module| resolve_exe_hash(bundle, module));
     let names = inv.packages.iter().map(|(n, _)| n.clone()).collect();
     let mut sh = Shared::default();
     sh.time_ms = inv.time_ms;
@@ -1947,7 +1877,7 @@ pub extern "C" fn rust_main() -> ! {
 
     let (witness_words, witness_len) = read_witness_words();
     let input = unsafe { core::slice::from_raw_parts(witness_words.as_ptr() as *const u8, witness_len) };
-    let cwpi_len = cwpi3_prefix_len(input).expect("WASI_PROCESS_INPUT_INVALID");
+    let cwpi_len = cwpi4_prefix_len(input).expect("WASI_PROCESS_INPUT_INVALID");
     let (inv, module) = Invocation::decode(&input[..cwpi_len]).expect("WASI_PROCESS_INPUT_INVALID");
     let mut sp1_cas = if cwpi_len < input.len() {
         parse_sp1x_trailer(&input[cwpi_len..])

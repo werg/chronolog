@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Proofs of runs that stay hidden** (`runWasiProcessForProof({ salt, purpose })`, `openWasiProcessFields`, `verifyWasiProcessSealedProof`, `zk verify --purpose`). A run with a salt commits `chronolog-wasi-process-sealed/v1`: 13 commitments, for its program, its input, its output, how it ended and what it took among others. Its owner opens those they choose. Only RISC Zero's reference image proves such runs; SP1 proofs and jets are refused for them, because they would show parts of the run ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md), "Sealed runs"). The verdict says how far hiding is known: upstream's claim, with no written proof.
+- **Breaking:** a salt no longer gives a `chronolog-wasi-process-run/v3` journal with some salted digests. The witness is `CWPI4` and `chronolog-wasi-proof-input/v3` (`purposeHex`). Public runs keep their journal.
+
 ### On-log modules
 
 ## [0.7.2] - 2026-12-26

@@ -39,7 +39,7 @@ const failed: string[] = []
 const queue = [...cases]
 await Promise.all(Array.from({ length: Number(jobs) }, async () => {
   for (let c = queue.shift(); c !== undefined; c = queue.shift()) {
-    const refused = c.name.startsWith('threads-') ? 'wasi_ext.thread_start' : c.name.startsWith('libraries-') ? 'dynamic_linking' : c.refused
+    const refused = /[1-9a-f]/u.test(String(c.input.saltHex)) ? 'SP1_PROOFS_DO_NOT_HIDE' : c.name.startsWith('threads-') ? 'wasi_ext.thread_start' : c.name.startsWith('libraries-') ? 'dynamic_linking' : c.refused
     const file = join(dir, `${c.name}.json`)
     writeFileSync(file, JSON.stringify({
       ...c.input,

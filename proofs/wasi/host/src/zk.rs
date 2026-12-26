@@ -15,6 +15,10 @@ mod profile;
 /// memory low. Override with --po2.
 const DEFAULT_PO2: u32 = 20;
 
+/// `join.zkr`, the recursion program that makes one receipt of two. A receipt names its last program, and `lift` has one for each
+/// segment size: a sealed run's receipt always ends in a join, so that it doesn't say how small the run was.
+const JOIN: &str = "be90046f2f27635c10f4b440c21cec1ab9be7c0ceedbcb771be8e62a47b6ef4a";
+
 struct Target {
     elf: Vec<u8>,
     image: Digest,
@@ -84,6 +88,18 @@ pub fn verify_receipt(receipt: &Receipt, image: Digest, journal: &[u8]) -> Resul
         return Err("RECEIPT_JOURNAL_MISMATCH".into());
     }
     receipt.verify_with_context(&profile::context(), image).map_err(|e| format!("RECEIPT_INVALID: {e}"))
+}
+
+/// The segment size for a sealed run: the largest up to `po2` that cuts it into several, so that its proof ends in a join.
+fn sealed_po2(input: &[u8], target: &Target, po2: u32) -> Result<u32, String> {
+    if target.jet.is_some() {
+        return Err("SEALED_JET: a jet's image names its program; prove a sealed run on the reference image".into());
+    }
+    let cycles = default_executor().execute(env_for(input, Some(po2))?, &target.elf).map_err(|e| format!("EXECUTE: {e}"))?;
+    if cycles.segments.len() > 1 {
+        return Ok(po2);
+    }
+    (15..cycles.segments[0].po2.min(po2)).rev().next().ok_or_else(|| "SEALED_TOO_SHORT: the run fits the smallest segment".into())
 }
 
 /// The native reference run of the same request: the output to disclose, and a cross-check
@@ -161,6 +177,8 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             let out = Path::new(&args[1]);
             std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
             let po2 = flag(args, "--po2").map(|p| p.parse().map_err(|_| "--po2")).transpose()?.unwrap_or(DEFAULT_PO2);
+            let sealed = read_request(&args[0])?.0.salt != [0; 32];
+            let po2 = if sealed { sealed_po2(&input, &target, po2)? } else { po2 };
             let (made, stats) = match flag(args, "--receipt") {
                 Some(path) => (bincode::deserialize::<Receipt>(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| e.to_string())?, None),
                 None => {
@@ -171,6 +189,9 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             };
             let journal = made.journal.bytes.clone();
             verify_receipt(&made, target.image, &journal)?;
+            if sealed && !matches!(&made.inner, InnerReceipt::Succinct(s) if s.control_id.to_string() == JOIN) {
+                return Err("SEALED_LAST_STEP: the receipt doesn't end in a join and would say how long the run was".into());
+            }
             let receipt = bincode::serialize(&made).map_err(|e| e.to_string())?;
             std::fs::write(out.join("receipt.bin"), &receipt).map_err(|e| e.to_string())?;
             std::fs::write(out.join("journal.json"), &journal).map_err(|e| e.to_string())?;

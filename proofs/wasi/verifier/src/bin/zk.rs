@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--compiler-vk <hex>] [--step-vk <hex>] [--salt <hex>] [--print] [--portable]
+//! zk verify <bundle.json|-> --purpose <hex> [--print]     a sealed proof: what it is for, and the fields it opens
 //! zk image                                                 print the pinned RISC Zero reference image id
 //! zk sp1-image                                             print the pinned SP1 reference, aggregator & compiler VKs
 //! zk prove ...                                             refused: proving is owner-run, native
@@ -9,6 +10,7 @@
 //!
 //! `verify` supports:
 //! - `chronolog-wasi-process-proof/v2` (`risc0-wasi/v1` reference/jet and `sp1-rv64-wasi/v1` reference/aot)
+//! - `chronolog-wasi-process-sealed-proof/v1` (`risc0-wasi/v1` reference): the run stays hidden but for what is opened
 //! - `chronolog-wasi-process-batch-proof/v1` (`sp1-rv64-wasi/v1` recursive N-to-1 batch proofs)
 //! - `chronolog-wasi-sp1-compile-proof/v1` (`sp1-rv64-wasi/v1` proof-carrying Mode B compilation proofs)
 //! - `chronolog-wasi-process-chain-proof/v1` (`sp1-rv64-wasi/v1` recursive multi-quantum chain proofs)
@@ -140,6 +142,59 @@ fn check_disclosed(statement: &serde_json::Value, output: Option<&[u8]>, reads: 
         }
     }
     Ok(())
+}
+
+/// The value of a commitment's opening (`statement::seal` of the proof core), or `None` when it is not what was committed.
+fn opened(sealed: &serde_json::Value, opening: &serde_json::Value) -> Option<(String, Vec<u8>)> {
+    let field = opening["field"].as_str()?;
+    let (key, value) = (hex_bytes32(opening["key"].as_str()?)?, b64(opening["valueBase64"].as_str()?)?);
+    let digest = domain_hex("chronolog-wasi-seal/v1", &[key.as_slice(), &value].concat());
+    (sealed[field].as_str()? == digest).then(|| (field.to_string(), value))
+}
+
+fn verify_sealed(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let cert = &bundle["certificate"];
+    if cert["profile"] != "risc0-wasi/v1" {
+        return fail("only RISC Zero proofs of sealed runs are accepted: the other proofs do not hide");
+    }
+    let (receipt, journal) = match (check_blob(bundle, &cert["receiptRef"]), check_blob(bundle, &cert["journalRef"])) {
+        (Ok(Some(r)), Ok(Some(j))) => (r, j),
+        (Err(e), _) | (_, Err(e)) => return fail(&e),
+        _ => return fail("the certificate names no receipt or journal"),
+    };
+    let Ok(journal_text) = std::str::from_utf8(&journal) else { return fail("journal is not UTF-8") };
+    let statement: serde_json::Value = serde_json::from_str(journal_text).unwrap_or_default();
+    if statement["format"] != "chronolog-wasi-process-sealed/v1" {
+        return fail("the journal is not a sealed one");
+    }
+    let Some(purpose) = flag("--purpose") else {
+        return fail(&format!("pass --purpose with what you take a proof for; this one says {}", statement["purpose"].as_str().unwrap_or("?")));
+    };
+    if statement["purpose"].as_str() != Some(purpose.as_str()) {
+        return fail("the proof is for something else (--purpose)");
+    }
+    let mut shown: Vec<(String, Vec<u8>)> = Vec::new();
+    for opening in cert["openings"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        match opened(&statement["sealed"], opening) {
+            Some((field, value)) if shown.iter().all(|(f, _)| *f != field) => shown.push((field, value)),
+            _ => return fail(&format!("the opening of {} is not what the proof commits", opening["field"])),
+        }
+    }
+    if !check_risc0_receipt(&receipt, &journal, None, args.iter().any(|a| a == "--portable")) {
+        return fail("receipt does not verify");
+    }
+    println!("verified {journal_text}");
+    for (field, value) in &shown {
+        println!("opened {field} {}", serde_json::Value::from(String::from_utf8_lossy(value).into_owned()));
+    }
+    if args.iter().any(|a| a == "--print") {
+        match shown.iter().find(|(f, _)| f == "stdout") {
+            Some((_, text)) => print!("{}", String::from_utf8_lossy(text)),
+            None => return fail("the certificate doesn't open stdout"),
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn verify_batch(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
@@ -296,6 +351,9 @@ fn verify(args: &[String]) -> ExitCode {
     }
     let Ok(bundle) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return fail("not JSON") };
     let cert = &bundle["certificate"];
+    if cert["format"] == "chronolog-wasi-process-sealed-proof/v1" {
+        return verify_sealed(&bundle, args);
+    }
     if cert["format"] == "chronolog-wasi-process-batch-proof/v1" {
         return verify_batch(&bundle, args);
     }
@@ -405,8 +463,27 @@ fn main() -> ExitCode {
             ExitCode::from(69)
         }
         _ => {
-            eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--compiler-vk <hex>] [--step-vk <hex>] [--salt <hex>] [--print] [--portable] | zk image | zk sp1-image | zk prove (host only)");
+            eprintln!("usage: zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--compiler-vk <hex>] [--step-vk <hex>] [--purpose <hex>] [--salt <hex>] [--print] [--portable] | zk image | zk sp1-image | zk prove (host only)");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The opening of the TypeScript twin (`openWasiProcessFields`) for one value, and near misses of it.
+    #[test]
+    fn an_opening_is_what_was_committed_or_nothing() {
+        let salt = [0x11u8; 32];
+        let key = domain_hex("chronolog-wasi-seal-key/v1", &[salt.as_slice(), b"stdout"].concat());
+        let sealed = serde_json::json!({ "stdout": chronolog_wasi_proof_core::cas::hex(&chronolog_wasi_proof_core::statement::seal(&salt, "stdout", b"yes")), "stderr": "00".repeat(32) });
+        let open = |field: &str, key: &str, value: &str| opened(&sealed, &serde_json::json!({ "field": field, "key": key, "valueBase64": value }));
+        assert_eq!(open("stdout", &key, "eWVz"), Some(("stdout".into(), b"yes".to_vec())));
+        assert_eq!(open("stdout", &key, "bm8="), None);
+        assert_eq!(open("stderr", &key, "eWVz"), None);
+        assert_eq!(open("stdout", &"00".repeat(32), "eWVz"), None);
+        assert_eq!(open("nothing", &key, "eWVz"), None);
     }
 }

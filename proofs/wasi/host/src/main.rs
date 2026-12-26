@@ -16,7 +16,7 @@
 //! chronolog-wasi-prover verify <receipt> <journal> [--jet <dir>]          check a receipt natively   [zkvm]
 //! ```
 //!
-//! A request is a `chronolog-wasi-proof-input/v2` witness, as `runWasiProcessForProof` writes it:
+//! A request is a `chronolog-wasi-proof-input/v3` witness, as `runWasiProcessForProof` writes it:
 //! the normalized invocation, the package programs children may run, the committed drive
 //! entries, listings and page-file nodes the run opened, and the recorded log/SQL answers and
 //! account lookups. Modules are paths (relative to the request) or `base64:` inline bytes.
@@ -127,10 +127,10 @@ fn limits(v: &serde_json::Value) -> Result<Limits, String> {
     Ok(Limits { max_memory_bytes: field("maxMemoryBytes")?, max_fuel: field("maxFuel")? })
 }
 
-/// Decode a `chronolog-wasi-proof-input/v2` object (written by `runWasiProcessForProof`).
+/// Decode a `chronolog-wasi-proof-input/v3` object (written by `runWasiProcessForProof`).
 pub fn request_value(v: &serde_json::Value, base: &std::path::Path) -> Result<(Invocation, Vec<u8>), String> {
-    if v["format"].as_str() != Some("chronolog-wasi-proof-input/v2") {
-        return Err("request.format must be chronolog-wasi-proof-input/v2".into());
+    if v["format"].as_str() != Some("chronolog-wasi-proof-input/v3") {
+        return Err("request.format must be chronolog-wasi-proof-input/v3".into());
     }
     let module = module_bytes(v["module"].as_str().ok_or("request.module")?, base)?;
     let mut inv = Invocation::default();
@@ -143,6 +143,7 @@ pub fn request_value(v: &serde_json::Value, base: &std::path::Path) -> Result<(I
     inv.max_fuel = v["maxFuel"].as_u64().ok_or("request.maxFuel")?;
     inv.max_memory_bytes = v["maxMemoryBytes"].as_u64().ok_or("request.maxMemoryBytes")?;
     inv.salt = hex_decode(v["saltHex"].as_str().ok_or("request.saltHex")?)?.try_into().map_err(|_| "saltHex must be 32 bytes")?;
+    inv.purpose = hex_decode(v["purposeHex"].as_str().ok_or("request.purposeHex")?)?.try_into().map_err(|_| "purposeHex must be 32 bytes")?;
     inv.package_inodes = v["packageInodes"].as_bool().unwrap_or(false);
     inv.queries_log = v["queriesLog"].as_bool().unwrap_or(false);
     inv.packages = string_map(&v["packages"]);
@@ -272,9 +273,9 @@ mod tests {
             } else {
                 let s = &case["scenario"];
                 serde_json::json!({
-                    "format": "chronolog-wasi-proof-input/v2", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
+                    "format": "chronolog-wasi-proof-input/v3", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
                     "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
-                    "saltHex": "0".repeat(64),
+                    "saltHex": "0".repeat(64), "purposeHex": "0".repeat(64),
                 })
             };
             let (inv, module) = super::request_value(&input, &dir).unwrap();
@@ -291,6 +292,18 @@ mod tests {
                 }
                 (_, Some(_), Ok(_)) => failures.push(format!("{name}: reference proved an unprovable run")),
                 _ => failures.push(format!("{name}: fixture needs journal or unprovable")),
+            }
+            // The same run sealed: every field, on every kind of run.
+            if let (Some(digest), None) = (case["sealedSha256"].as_str(), case["refused"].as_str()) {
+                let mut input = input;
+                input["saltHex"] = "5a".repeat(32).into();
+                input["purposeHex"] = "a5".repeat(32).into();
+                let (inv, module) = super::request_value(&input, &dir).unwrap();
+                let journal = chronolog_wasi_proof_core::reference::run(inv, &module).unwrap().journal;
+                let got: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&journal).into();
+                if chronolog_wasi_proof_core::cas::hex(&got) != digest {
+                    failures.push(format!("{name}: sealed otherwise: {}", String::from_utf8_lossy(&journal)));
+                }
             }
         }
         assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));

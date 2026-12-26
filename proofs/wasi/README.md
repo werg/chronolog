@@ -31,7 +31,7 @@ $B verify out/receipt.bin out/journal.json --jet jets/m
 ```
 
 A request is the guest witness `runWasiProcessForProof()` records
-(`chronolog-wasi-proof-input/v2`): the normalized invocation, the package programs, the
+(`chronolog-wasi-proof-input/v3`): the normalized invocation, the package programs, the
 committed drive entries, listings and page-file nodes the run opened, and the recorded topic
 answers and account lookups. `node --import tsx tools/wasi-process-proof.ts input <case> out.json`
 writes a fixture case's witness; `certify out.json out bundle.json` turns `prove` output into a

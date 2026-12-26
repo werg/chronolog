@@ -84,6 +84,7 @@ fn request_value(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec<
         max_fuel: v["maxFuel"].as_u64().ok_or("request.maxFuel")?,
         max_memory_bytes: v["maxMemoryBytes"].as_u64().ok_or("request.maxMemoryBytes")?,
         salt: hex_decode(v["saltHex"].as_str().ok_or("request.saltHex")?)?.try_into().map_err(|_| "saltHex")?,
+        purpose: hex_decode(v["purposeHex"].as_str().ok_or("request.purposeHex")?)?.try_into().map_err(|_| "purposeHex")?,
         package_inodes: v["packageInodes"].as_bool().unwrap_or(false),
         queries_log: v["queriesLog"].as_bool().unwrap_or(false),
         processes: v["processes"].as_str().map(str::to_string),

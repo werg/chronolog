@@ -258,6 +258,11 @@ fn limits(v: &serde_json::Value) -> Result<Limits, String> {
 fn decode_request(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec<u8>), String> {
     let module = module_bytes(v["module"].as_str().ok_or("request.module")?, base)?;
     let salt_vec = hex::decode(v["saltHex"].as_str().ok_or("request.saltHex")?).map_err(|e| e.to_string())?;
+    let purpose_vec = hex::decode(v["purposeHex"].as_str().ok_or("request.purposeHex")?).map_err(|e| e.to_string())?;
+    // An SP1 receipt has no random rows: its openings are values of the run. What is to stay hidden is not proved here.
+    if salt_vec.iter().any(|b| *b != 0) {
+        return Err("SP1_PROOFS_DO_NOT_HIDE: a run with a salt is proved by RISC Zero".into());
+    }
     let mut inv = Invocation {
         args: v["args"]
             .as_array()
@@ -273,6 +278,7 @@ fn decode_request(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec
         max_fuel: v["maxFuel"].as_u64().ok_or("request.maxFuel")?,
         max_memory_bytes: v["maxMemoryBytes"].as_u64().ok_or("request.maxMemoryBytes")?,
         salt: salt_vec.try_into().map_err(|_| "saltHex length")?,
+        purpose: purpose_vec.try_into().map_err(|_| "purposeHex length")?,
         package_inodes: v["packageInodes"].as_bool().unwrap_or(false),
         queries_log: v["queriesLog"].as_bool().unwrap_or(false),
         packages: string_map(&v["packages"]),

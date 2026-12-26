@@ -13,14 +13,14 @@ import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonica
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
-import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
+import { type Case, caseSealedJournal, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
 import { WASI_PROCESS_ZK_COMMAND_SHA256 } from './receipt-verifier-artifact.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
 import { WASM_RULES_VERSION } from './wasm-rules.js'
 import {
-  adoptWasiProcessProof, checkProvedPrograms, parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
+  adoptWasiProcessProof, checkProvedPrograms, parseWasiProcessJournal, parseWasiProcessSealedJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
   type WasiProcessJetBuild, type WasiProcessProof, type WasiProcessRun,
 } from './wasi-process-proof.js'
 
@@ -44,7 +44,7 @@ function assembled(text: string): Uint8Array {
 describe('wasi-proc-v3 process proof statements', () => {
   it('covers every outcome and the drive, pipe, spawn and recorded-read profile', () => {
     const proven = cases.filter(c => c.journal !== undefined)
-    const outcomes = new Set(proven.map(c => parseWasiProcessJournal(c.journal!).outcome))
+    const outcomes = new Set(proven.filter(c => c.scenario.saltHex === undefined).map(c => parseWasiProcessJournal(c.journal!).outcome))
     expect([...outcomes].sort()).toEqual(['deadlock', 'exit', 'fuel_exhausted', 'module_rejected', 'stack_exhausted', 'trapped'])
     expect(cases.some(c => c.unprovable !== undefined)).toBe(true)
     const input = (name: string) => cases.find(c => c.name === name)!.input as { drive: { nodes: unknown[] }; executables: unknown[]; answers: unknown[]; users: unknown[] }
@@ -64,7 +64,9 @@ describe('wasi-proc-v3 process proof statements', () => {
       expect(result.journal).toBe(c.journal)
       expect(result.input).toEqual(c.input)
       if (c.output !== undefined) expect(result.output).toMatchObject(c.output)
-      expect(parseWasiProcessJournal(result.journal)).toEqual(result.statement)
+      if (c.scenario.saltHex === undefined) expect(parseWasiProcessJournal(result.journal)).toEqual(result.statement)
+      else expect(parseWasiProcessSealedJournal(result.journal)).toEqual(result.sealed!.statement)
+      expect(bytesToHex(sha256Sync(utf8(caseSealedJournal(result))))).toBe(c.sealedSha256)
       // The journal commits the read set the run observed; a replica checks it like a replay's.
       expect(result.statement.reads).toBe(wasiProcessReadsDigest(result.invocation.salt, result.observed))
     }, 60_000)

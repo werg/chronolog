@@ -1298,6 +1298,7 @@ fn request_value(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec<
         max_fuel: v["maxFuel"].as_u64().ok_or("request.maxFuel")?,
         max_memory_bytes: v["maxMemoryBytes"].as_u64().ok_or("request.maxMemoryBytes")?,
         salt: hex_decode(v["saltHex"].as_str().ok_or("request.saltHex")?)?.try_into().map_err(|_| "saltHex must be 32 bytes")?,
+        purpose: hex_decode(v["purposeHex"].as_str().ok_or("request.purposeHex")?)?.try_into().map_err(|_| "purposeHex must be 32 bytes")?,
         package_inodes: v["packageInodes"].as_bool().unwrap_or(false),
         queries_log: v["queriesLog"].as_bool().unwrap_or(false),
         processes: v["processes"].as_str().map(str::to_string),
@@ -1421,9 +1422,9 @@ fn rv64im_matches_all_cases_json() {
         } else {
             let s = &case["scenario"];
             serde_json::json!({
-                "format": "chronolog-wasi-proof-input/v2", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
+                "format": "chronolog-wasi-proof-input/v3", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
                 "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
-                "saltHex": "0".repeat(64),
+                "saltHex": "0".repeat(64), "purposeHex": "0".repeat(64),
             })
         };
         let (inv, module) = request_value(&input, &dir).unwrap();

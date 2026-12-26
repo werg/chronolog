@@ -34,9 +34,9 @@ Both proving engines commit the same journal, a fixed-order JSON object:
 | `postState` | `H("chronolog-wasi-post-state/v1", stableJson{commands, writes})`: the staged drive commands and topic writes a replica applies |
 | `fuel` | `limit` is the effective `maxFuel`; `used` is the root meter's consumption (the limit when exhausted, 0 when rejected) |
 
-`H(d, x)` is `SHA-256(u32be(len d) ‖ d ‖ 0x00 ‖ x)`. The salt is 32 bytes, zero for public
-inputs (derivations); a private salt hides low-entropy arguments, input and reads from the
-receipt. `stableJson` sorts keys in UTF-16 order and writes strings as `JSON.stringify` does.
+`H(d, x)` is `SHA-256(u32be(len d) ‖ d ‖ 0x00 ‖ x)`. The salt is 32 zero bytes here. A run with
+any other salt is hidden as a whole and has another journal ([Sealed runs](#sealed-runs)).
+`stableJson` sorts keys in UTF-16 order and writes strings as `JSON.stringify` does.
 
 A program that throws or catches is named, as `module` and in `executables`, by the plain Wasm that the
 runtime runs in its place: what `lowerWasmExceptions` makes of it (`wasiProcessProofModule`). Neither
@@ -75,7 +75,7 @@ staged commands and writes, which the reducer applies as it does for an executed
 
 `runWasiProcessForProof()` runs a process with the ordinary runtime and returns the journal its
 proof must commit, the observed read set and the witness the guest opens
-(`chronolog-wasi-proof-input/v2`):
+(`chronolog-wasi-proof-input/v3`):
 - the committed drive entries and listings the run observed;
 - every Merkle page-file node of the files it opened;
 - the recorded log and SQL answers;
@@ -231,6 +231,46 @@ STARK under the pinned recursion root, Poseidon2 only, no fake, composite or Gro
 
 No step takes a caller callback.
 
+## Sealed runs
+
+A run with a salt (32 random bytes, new for each run) is hidden. Its proof commits `chronolog-wasi-process-sealed/v1`
+(`wasi-process-sealed.ts`, `sealed_journal` in the proof core) instead of the journal above:
+
+```json
+{"format":"chronolog-wasi-process-sealed/v1","profile":"wasi-proc-v3","io":"posix/v1","rules":"…","purpose":"<32 bytes>","sealed":{"args":"…", … ,"stdout":"…"}}
+```
+
+It says that *some* program ran by these rules. Which one, on what, how it ended and what it took are 13 commitments:
+
+| Field | Value |
+|---|---|
+| `module`, `programs` | the program; the ones it may start, the packages and its own limits |
+| `args`, `environment`, `input` | arguments; working directory and environment; standard input |
+| `context`, `limits` | time, intent id, topics it may write and the like; the most fuel and memory it may use |
+| `outcome`, `fuel` | exit code, outcome and signal; the fuel used |
+| `stdout`, `stderr`, `effects` | the streams; staged commands, writes and the last working directory |
+| `reads` | what it read of the drive, the log and the accounts |
+
+- **Opening.** A field's commitment is `H("chronolog-wasi-seal/v1", key ‖ value)` with `key = H("chronolog-wasi-seal-key/v1", salt ‖ field)`.
+  An opening is the key and the value of one field (`openWasiProcessFields`). It shows nothing of the others. Whoever has the salt can open all of them, so the salt
+  stays with the run's owner. A salt used twice shows which fields of the two runs are equal.
+- **To show less than a field**, a program that everybody may know runs over the field and prints what may be known: its `module`, `stdout` and `outcome` are opened, its `input` is not.
+- **`purpose`** says what the proof is for, and a checker has to name the one it expects. A proof made for one use is refused for another. To accept a proof once only, a checker puts
+  something new into it, for example the digest of its own question.
+
+`verifyWasiProcessSealedProof()` checks the certificate, the purpose, each opening and last the receipt. What it returns has only the fields that were opened: a checker that needs another one refuses.
+
+**What hides, and how far that is known.** The verdict says it (`hiding`), and nothing falls back to something weaker:
+
+| Proof system | `WASI_PROCESS_PROOF_HIDING` | Why |
+|---|---|---|
+| RISC Zero, reference image | `upstream-claim` | its last proof has random rows (`risc0-circuit-recursion` 4.1.0, `witgen.rs`). Upstream says that it hides and that there is no written proof of that |
+| RISC Zero, jet | refused | the image is made for one program, and so names it |
+| SP1, compressed | refused | its provers put no random values into the trace. What the receipt opens are values of the run |
+
+A receipt also names its last recursion program. `chronolog-wasi-prover` cuts a sealed run into at least two segments, so that this is always the same one (`join`) and doesn't tell the size of a short run.
+Not hidden: that a run of these rules was proved, the purpose, and to whoever watches the prover, how long it took. The prover itself sees everything: a run stays hidden only from those it is not proved by.
+
 ## Adoption
 
 A `DerivationTable` with `proofs` takes a proven answer for a `wasi-proc-v3` derivation
@@ -253,7 +293,7 @@ Process receipts verify with Chronolog's one receipt verifier, the import-free l
 TypeScript runtime meters (`assets/receipt-verifier.wasm`, built from `proofs/wasi/verifier` by
 `tools/build-receipt-verifier.mjs`, its metered form and digests pinned in
 `receipt-verifier-artifact.ts`). Every log's registry names it as `risc0`. It takes only
-`chronolog-wasi-process-run/v3` journals. The reference image is compiled in
+`chronolog-wasi-process-run/v3` and `chronolog-wasi-process-sealed/v1` journals. The reference image is compiled in
 (`proofs/wasi/verifier/src/image-id.rs`, `chronolog_zk_verify`), and `chronolog_zk_verify_image`
 takes an explicitly named jet image. `tools/build-wasi-process-proof.mjs` pins a new reference image
 and rebuilds the checker with it. `tools/test-receipt-verifier.mjs` checks the committed receipts
