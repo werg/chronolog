@@ -22,7 +22,6 @@ import {
   compareTuples,
   compareValues,
   computeBucket,
-  computeHashKeyHex,
   encodeTuple,
   encodeValue,
   getRecordField,

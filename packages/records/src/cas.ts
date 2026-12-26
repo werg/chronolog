@@ -2002,7 +2002,7 @@ export class ContentAddressedStore {
       for (let at = 0; at < hashes.length; at += CAS_GET_MANY_CHUNK) {
         const chunk = hashes.slice(at, at + CAS_GET_MANY_CHUNK)
         const stored = await readBytesMany(this.#store, chunk.map(h => this.#key(from, h)))
-        const raws = opened ? await Promise.all(chunk.map((hash, i) => (stored[i] ? this.#readBodyAsync(stored[i], from, hash) : null))) : stored
+        const raws = opened ? await Promise.all(chunk.map(async (hash, i) => stored[i] ? this.#readBodyAsync(stored[i], from, hash) : null)) : stored
         if (epoch !== this.#sweepEpoch) return this.#readMany(requests, asStored)
         chunk.forEach((hash, i) => {
           const raw = raws[i]
