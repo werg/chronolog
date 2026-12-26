@@ -1018,6 +1018,12 @@ export interface LogApplicationStatus {
    */
   readonly missingKeys: readonly { readonly group: string; readonly epoch: string }[]
   /**
+   * Domains this device may read whose data is not here yet: a new device starts them from their checkpoint, which it reads beside
+   * `sync()`. Until then their topics answer as if nobody had written, so show that they load and not that they are empty. A domain
+   * without its key is under `missingKeys` instead. `caughtUp()` waits for them.
+   */
+  readonly arriving: readonly string[]
+  /**
    * The group keys this device owes members and could not deliver yet (`missingKeys` on the other
    * side): the service holds no lockbox of them, or did not answer. It looks again whenever the log or
    * the keys it holds change, and keeps trying while any is owed. Empty once each is delivered, on a
@@ -5749,6 +5755,7 @@ export class LogApplicationSession {
       canAuthor: this.session.outside === null && (this.session.authority === null || this.session.authority.writes(this.id) || (!this.session.authority.latest().registers.banned.has(this.id) && opensWrites(this.session.authority.latest().registers, ANYONE))),
       awaitingKeys: missingKeys.length > 0,
       missingKeys,
+      arriving: this.session.peerDomains().map(spec => spec.domain).filter(domain => this.session.heldForCheckpoint(domain) && this.#readable(domain)).sort(),
       owedKeys: this.#owedKeys.map(({ group, epoch, member }) => ({ group, epoch, principalHex: member.principalHex })),
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
       unsavedFolds: [...this.session.unsavedFolds].map(([domain, reason]) => ({ domain, reason })),
@@ -5937,7 +5944,7 @@ export class LogApplicationSession {
    * queries show it. A fold that lacks something stops there and is not waited for further:
    * `status` says what is missing. A domain held for its checkpoint is not waited for: its
    * checkpoint is read and installed in the background, and its data arrives from it (`caughtUp`
-   * waits for that too).
+   * waits for that too, and `status.arriving` names it until then).
    */
   async sync(): Promise<void> {
     await this.#askAnew()

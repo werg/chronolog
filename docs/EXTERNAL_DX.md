@@ -75,7 +75,8 @@ try {
 For a durable app, keep the identity, log ID and store across opens.
 After opening an existing log, await `caughtUp()` on the underlying
 `LogApplicationSession` before making decisions that depend on remote
-history. See [log templates](TEMPLATES.md) for installing and updating bindings.
+history. A page that shows what is there at once reads `status.arriving`: the
+domains it names answer as if they were empty until their data is here. See [log templates](TEMPLATES.md) for installing and updating bindings.
 
 ---
 

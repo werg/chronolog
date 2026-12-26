@@ -490,6 +490,10 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     // The read began with the boot answer; the domain waits for it, holding nothing yet
     expect(reads).toBeGreaterThan(0)
     expect(device.session.heldForCheckpoint('app')).toBe(true)
+    // An empty answer is not an empty topic yet, and the status says so until the data is here
+    expect(device.status.arriving).toEqual(['app'])
+    const arriving: (readonly string[])[] = []
+    device.onStatus(status => arriving.push(status.arriving))
     expect(device.session.checkpointBaseOf('app')).toBeUndefined()
     expect(device.session.holdsFacts('app')).toBe(false)
     // The log is current: the device writes, and the service takes the write
@@ -504,8 +508,11 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     expect(boots).not.toHaveBeenCalled()
     boots.mockRestore()
     expect(reads).toBe(readsBefore)
+    expect(device.status.arriving).toEqual(['app'])
     release()
     await device.caughtUp()
+    expect(device.status.arriving).toEqual([])
+    expect(arriving.at(-1)).toEqual([])
     expect([...device.checkpointNotes]).toEqual([])
     expect(device.session.heldForCheckpoint('app')).toBe(false)
     expect(device.session.checkpointBaseOf('app')).toBeDefined()
