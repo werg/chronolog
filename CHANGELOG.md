@@ -6,7 +6,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+Programs are compiled differently, so this goes out as 0.6.0 and not as a patch: compiled builds and checkpoints of 0.5 do not fit (`execution-agreement.test.ts`).
+
 ### Outer shell
+
+- **A program with a very large function no longer ends the process in V8 13.6 and 14.1 (Node 24 and 25).** The form that can be stopped wrote all frames of a function at one place, for which the optimizer took gigabytes. It now has several (`docs/OWN_PAUSING.md`, "A frame"): the optimizer needs a half to a tenth of the memory and makes up to a third less machine code. Kept and pinned builds are made again.
+- **Large programs are converted in several workers,** and a job converts its children's programs while it waits for them: Clang with LLD takes 6 to 9 seconds and not 28.
+- **`/usr/include`, `/usr/lib` and `/usr/share` show what the packages of a run with processes have there,** read-only, so that a compiler, pkg-config and CMake find installed libraries.
 
 ### On-log modules
 

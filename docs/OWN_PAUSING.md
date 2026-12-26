@@ -137,8 +137,8 @@ may call back into the program.
 ### 3. A stop is an exception
 
 Each call that may stop lies in a `try` of its own. The handler puts down the number of the place (the site) and goes to
-the end of the function, where the frame is written and the tag thrown on. In ordinary running the engine does nothing
-for it. One `try` around the body and a local with the number, as first planned, cost up to a fifth of a loop's time:
+where the frame is written and the tag thrown on: behind the innermost block or loop that has 32 sites to itself, else at the
+end of the function. In ordinary running the engine does nothing for it. One `try` around the body and a local with the number, as first planned, cost up to a fifth of a loop's time:
 the local takes a register around the loop. At a loop's head or an entry no exception is needed: the function that asks
 the host answers -1.
 
@@ -247,9 +247,24 @@ one. So a frame names a point in the canonical program and all it needs to go on
 program was stopped before, and does not change when the emitted code gets better. An interpreter could go on from it, a
 proof guest too.
 
-The code itself does not write that. It writes, at one place each, every value that any of its sites needs, and
-`packFrames` leaves what the site at hand needs. A handler for each set of live values came to 1.3 MB for SQLite, a third
-of its module. `unpackFrames` refuses frames whose functions, sites and sizes do not fit the calls between them.
+The code itself does not write that. Each place where frames are written writes every value that any of the sites that go there
+needs, and `packFrames` leaves what the site at hand needs. A handler for each set of live values came to 1.3 MB for SQLite, a
+third of its module.
+
+One place for the whole function is too few. Thousands of ways then meet in one block, with every local: each of them stays
+in a register or on the stack up to every call, and V8's optimizer took gigabytes. V8 13.6 and 14.1 ended the process on
+the shell of the OS, 14.6 did not. With a place for each neighbourhood of 32 sites the modules stay as large as they were:
+
+| V8 13.6 (Node 24), one function | sites | one place | | several | |
+| --- | --- | --- | --- | --- | --- |
+| the OS's shell | 5,535 | crash | | 481 MB | 3.3 MB of code |
+| | 3,730 | crash | | 257 MB | 1.9 MB |
+| | 1,286 | 308 MB | | 63 MB | 0.5 MB |
+| bison | | 1,160 MB | 1.2 MB of code | 177 MB | 1.1 MB |
+| SQLite | | 584 MB | 0.8 MB | 66 MB | 0.5 MB |
+| CPython's largest | 3,700 | 2,025 MB | 0.8 MB | 1,159 MB | 0.8 MB |
+
+CPython's makes its 3,700 calls in one straight line, where there is only one place. `unpackFrames` refuses frames whose functions, sites and sizes do not fit the calls between them.
 
 ## One pass
 

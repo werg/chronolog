@@ -275,3 +275,32 @@ export function nestedModule(cases: number): Uint8Array<ArrayBuffer> {
     ...section(7, [2, 3, 0x72, 0x75, 0x6e, 0, 1, 6, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 2, 0]),
   ].concat(section(10, [2].concat(sized(work), sized(run)))))
 }
+
+/**
+ * `run(x)`: `groups` blocks, loops and `if`s, some in others, with more than 30 calls each that may stop. Values wait under
+ * calls and under whole blocks, some of the `locals` are used in one block only and some in all, and there are ways out of several at once.
+ */
+export function manyStopsWat(groups: number, locals: number): string {
+  let turn = 0
+  const local = (n: number): string => `(local.get $v${n % locals})`
+  const calls = (n: number): string => Array.from({ length: n }, () => {
+    const i = turn++
+    return `(local.set $v${i % 5} (i32.add (i32.mul ${local(i * 7)} (i32.const 3)) (i32.xor ${local(i % 3)} (call $work (i32.and ${local(i + 1)} (i32.const 1))))))`
+  }).join('\n')
+  const group = (depth: number): string => {
+    const i = turn++, inner = depth === 0 ? '' : group(depth - 1), out = `(br_if $out (i32.eq ${local(i)} (i32.const ${i})))`
+    switch (i % 4) {
+      case 0: return `(local.set $v${i % locals} (i32.sub ${local(i + 2)} (block $b (result i32) ${calls(34)} (drop (br_if $b ${local(i)} (i32.and ${local(1)} (i32.const 8)))) ${inner} ${calls(3)} ${out} ${local(2)})))`
+      case 1: return `(local.set $n${depth} (i32.const 0)) (loop $l ${calls(20)} ${inner} ${out} ${calls(20)} (br_if $l (i32.lt_u (local.tee $n${depth} (i32.add (local.get $n${depth}) (i32.const 1))) (i32.const 2))))`
+      case 2: return `(if (i32.and ${local(3)} (i32.const 1)) (then ${calls(40)} ${inner}) (else ${inner === '' ? calls(35) : `(block ${calls(33)} ${out})`}))`
+      default: return `(local.set $v${i % locals} (i32.add ${local(i)} (loop $l (result i32) ${calls(33)} ${inner} ${local(i + 3)})))`
+    }
+  }
+  const body = Array.from({ length: groups }, (_, i) => group(i % 4)).join('\n')
+  return `(module (memory (export "memory") 1 1)
+    (func $work (param $n i32) (result i32) (loop $l (br_if $l (i32.ne (local.tee $n (i32.sub (local.get $n) (i32.const 1))) (i32.const -1)))) (i32.const 5))
+    (func (export "run") (param $x i32) (result i32) (local $n0 i32) (local $n1 i32) (local $n2 i32) (local $n3 i32) ${Array.from({ length: locals }, (_, i) => `(local $v${i} i32)`).join(' ')}
+      ${Array.from({ length: locals }, (_, i) => `(local.set $v${i} (i32.mul (local.get $x) (i32.const ${2 * i + 1})))`).join(' ')}
+      (block $out ${body})
+      ${Array.from({ length: locals }, (_, i) => `(i32.xor (local.get $v${i})`).join(' ')} (local.get $x) ${')'.repeat(locals)}))`
+}

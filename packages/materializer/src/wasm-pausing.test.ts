@@ -1,12 +1,16 @@
 /** The program of `compilePausing` against the canonical one: from start to end, at every fuel, and stopped anywhere. */
+import { spawnSync } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { setImmediate as breathe } from 'node:timers/promises'
 import { describe, expect, it } from 'vitest'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { assemble, PROGRAM, randomProgram } from './wasm-deep-calls-test-programs.js'
 import { compareCall, compareFrames, compareFuels, comparePages, compareStops, compareTight, Host, MOST, ofRun, OPTIONS, reference, TINY } from './wasm-pausing-compare.fixture.js'
 import { CALL_STOPS, compilePausing } from './wasm-pausing.js'
 import { tightenWasmModule } from './wasm-tight.js'
-import { nestedModule, randomModule } from './wasm-pausing-programs.fixture.js'
+import { manyStopsWat, nestedModule, randomModule } from './wasm-pausing-programs.fixture.js'
 import { PausingRunner, type PausingOutcome } from './wasm-pausing-run.fixture.js'
 
 /** Compares this many random programs, and lets the worker answer between them. `bench/pausing/search.ts` does the same with any number. */
@@ -288,6 +292,19 @@ describe('the pausing pass', () => {
     const { bytes: resumed } = compilePausing(bytes, OPTIONS).resumeModule()
     expect(resumed.length).toBeLessThan(200 * N)
     for (const x of [0, N - 5]) expect(compareCall(bytes, 'run', [x], 500_000n, 4)).toBe('returned')
+  }, 60_000)
+
+  it('writes the frames of a function with many stops in several places, each as the canonical module goes on', () => {
+    const bytes = assemble(manyStopsWat(7, 12))
+    for (const x of [0, 3, 1001]) expect(compareCall(bytes, 'run', [x], 1_000_000n, 40)).toBe('returned')
+  }, 60_000)
+
+  it('is a program that V8 optimizes where a function has thousands of stops', () => {
+    const at = join(ownedTempDir('pausing-many-stops-'), 'program.wasm')
+    writeFileSync(at, compilePausing(assemble(manyStopsWat(48, 60)), OPTIONS).bytes)
+    // V8 ends the process when its optimizer has used up its memory
+    const { status, signal } = spawnSync(process.execPath, ['--no-liftoff', '--no-wasm-lazy-compilation', '-e', 'new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]))', at])
+    expect([status, signal]).toEqual([0, null])
   }, 60_000)
 
   it('refuses a program one of whose functions no engine would take in the form that begins at a frame', () => {

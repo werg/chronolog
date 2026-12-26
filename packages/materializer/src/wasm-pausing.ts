@@ -597,6 +597,38 @@ const emitStore = (w: ByteWriter, t: NumericType, memarg: () => void): void => {
   memarg()
 }
 
+/**
+ * How many sites a block or loop has to itself before it gets a place of its own where their frames are written, behind it. All stops of a
+ * function in one place are a join with thousands of ways in and every local in it: an engine then keeps values that no one needs any more,
+ * moves each to its place at each call, and V8 13.6 takes gigabytes for it.
+ */
+const SITES_TOGETHER = 32
+
+/** The blocks and loops with a place of their own to write frames, by instruction, with their sites; and the sites left for the end of the function. */
+function writersOf({ ops, dead, regions, count, sites }: BodyWalk): { readonly writers: ReadonlyMap<number, readonly StopSite[]>; readonly rest: readonly StopSite[] } {
+  const writers = new Map<number, readonly StopSite[]>()
+  if (sites.length <= SITES_TOGETHER) return { writers, rest: sites }
+  const siteAt = new Map(sites.map(s => [s.at, s])), open: { readonly at: number; own: StopSite[] }[] = [{ at: -1, own: [] }]
+  const entry = siteAt.get(-1)
+  if (entry !== undefined) open[0]!.own.push(entry)
+  for (let i = 0; i < count - 1; i++) {
+    if (dead[i] !== 0) continue
+    const op = ops[i]!
+    if (op === 0x02 || op === 0x03 || op === 0x04) open.push({ at: i, own: [] })
+    const s = siteAt.get(i)
+    if (s !== undefined) open.at(-1)!.own.push(s)
+    if (op !== 0x0b) continue
+    const { at, own } = open.pop()!
+    // What an `if` or a block with parameters takes from the stack could not be reached from inside
+    if (own.length >= SITES_TOGETHER && ops[at] !== 0x04 && regions.get(at)!.params.length === 0) { writers.set(at, own); continue }
+    // The shorter list goes into the longer, so that many blocks one in the other cost no more
+    const around = open.at(-1)!, [longer, shorter] = around.own.length < own.length ? [own, around.own] : [around.own, own]
+    for (const s of shorter) longer.push(s)
+    around.own = longer
+  }
+  return { writers, rest: open[0]!.own }
+}
+
 /** `most`: the bytes of `code`, or in a part of a program at the most, whatever numbers its types get. */
 interface Emitted { readonly type: number; readonly locals: number; readonly code: ByteWriter; readonly most: number }
 
@@ -676,7 +708,7 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   }
   /** On the way to the frame: a NaN in it is canonical. */
   const clean = ({ unclean }: StopSite): void => { for (const [l, kind] of unclean) { w.get(local(l)); emitCanonicalize(kind); w.set(local(l)) } }
-  const askToStop = (at: StopSite, blocks = 0): void => { w.get(fuel).call(names.stop).tee(fuel).i64(0).op(0x53, 0x04, 0x40); clean(at); w.i32(at.number).op(0x0c).u32(open - SAVE + 1 + blocks).end() }
+  const askToStop = (at: StopSite, blocks = 0): void => { w.get(fuel).call(names.stop).tee(fuel).i64(0).op(0x53, 0x04, 0x40); clean(at); w.i32(at.number).op(0x0c).u32(open - save + 1 + blocks).end() }
 
   // ---- loops paid for at once
   /**
@@ -766,11 +798,16 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   // ---- blocks
   /** The block that ends with the number of a site on its stack when the function stops there: the frame is written after it. */
   const SAVE = 2
+  /** The innermost such block, by how many are open in it, and the one that each writer inside another covers. */
+  let save = SAVE
+  const covered: number[] = [], { writers, rest } = writersOf(walk)
   /** How many blocks are open in what is emitted, and that number inside each block of the source. */
   let open = 0
   const labels: number[] = []
   /** Of each block of the source that is open: whether it is a loop. */
   const loops: boolean[] = []
+  /** The instructions these began with. */
+  const constructs: number[] = []
   const branch = (label: number): number => open - labels[labels.length - 1 - label]!
 
   // ---- the resumed form's ways into the middle
@@ -852,10 +889,12 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   }
   const memarg = (offset: number): void => { w.u32(0x40).u32(names.frames).u32(offset) }
   const placeOf = (v: FrameValue): number => v.local >= 0 ? local(v.local) : slot(v.height, v.type)
-  const saveFrame = (): void => {
-    const { values, size } = plan.layout
-    w.global(names.framesEnd).set(frame())
+  /** Writes the frame for a stop at one of `sites`: at its place in it each value that one of them needs. */
+  const saveFrame = (sites: readonly StopSite[]): void => {
+    const { values, size } = plan.layout, live = new Set(sites.flatMap(s => s.live)), operands = new Set(sites.flatMap(s => s.operands.map((t, h) => h * 256 + t)))
+    w.set(site()).global(names.framesEnd).set(frame())
     for (const v of values) {
+      if (v.local >= 0 ? !live.has(v.local) : !operands.has(v.height * 256 + v.type)) continue
       w.get(frame()).get(placeOf(v))
       emitStore(w, v.type, () => memarg(v.at))
     }
@@ -985,9 +1024,16 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
         params.forEach((t, j) => { w.get(slot(base + j, t)) })
         if (op === 0x04) w.get(condition())
       }
+      if (writers.has(i)) {
+        w.op(0x02).bytes(body, from + 1, to).op(0x02, I32)
+        open += 2
+        covered.push(save)
+        save = open
+      }
       const asks = op === 0x03 ? siteAt.get(i) : undefined
       if (op === 0x03) outside.push(asks !== undefined && region.params.length === 0 ? { site: asks, cost: charge[i]! } : null)
       loops.push(op === 0x03)
+      constructs.push(i)
       if (op === 0x03 && outside.at(-1) !== null) { w.op(0x02).bytes(body, from + 1, to).op(0x03, 0x40, 0x02, 0x40); open += 3 }
       w.bytes(body, from, to)
       open++
@@ -1010,9 +1056,18 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
       w.op(op)
       if (op === 0x05) enterRegion(regions.get(i)!)
       else {
+        const begun = constructs.pop()!
         open--
         labels.pop()
         if (loops.pop() === true) { if (outside.at(-1) === null) outside.pop(); else askOutside() }
+        const written = writers.get(begun)
+        if (written !== undefined) {
+          w.op(0x0c).u32(1).end()
+          saveFrame(written)
+          w.end()
+          open -= 2
+          save = covered.pop()!
+        }
         if (paid?.end === i) { w.end(); open--; paid = null; ahead = true }
       }
       keepResults(i)
@@ -1054,7 +1109,7 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
         call()
         w.op(0x07).u32(names.tag)
         clean(s)
-        w.i32(s.number).op(0x0c).u32(open - SAVE + 1).end()
+        w.i32(s.number).op(0x0c).u32(open - save + 1).end()
       }
       if (op === 0x10 && (index < imported && !source.imports[index]!.guest || index === source.signal)) {
         settle()
@@ -1109,7 +1164,8 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
     keepResults(i)
   }
   leaveRegion()
-  if (pausable) { w.op(0x0c).u32(1).end().set(site()); saveFrame() }
+  // A form that goes on with a frame inside its own may be stopped there again, with any of its sites
+  if (pausable) { w.op(0x0c).u32(1).end(); saveFrame(resumed ? walk.sites : rest) }
   w.end()
   if (resumed) w.get(fuel).setGlobal(names.fuel); else w.get(fuel)
   w.end()

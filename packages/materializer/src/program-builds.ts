@@ -89,7 +89,7 @@ export const WASI_PROC_V3_BUILD_FORMAT = 'chronolog-build/wasi-proc-v3/v2' as co
  * another builder: bump it, or a device would take the builds it kept under the old one
  * (`wasi-proc-v3-builds.test.ts` pins a build's bytes).
  */
-export const WASI_PROC_V3_BUILDER = 'chronolog-wasi-proc-v3-builder/v6' as const
+export const WASI_PROC_V3_BUILDER = 'chronolog-wasi-proc-v3-builder/v7' as const
 export type WasiProcV3Lowering = 'static' | 'main' | 'side' | 'stopping'
 
 /**
