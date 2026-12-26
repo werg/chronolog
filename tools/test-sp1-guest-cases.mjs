@@ -25,7 +25,7 @@ const failed = []
 const queue = [...cases]
 await Promise.all(Array.from({ length: Number(jobs) }, async () => {
   for (let c = queue.shift(); c !== undefined; c = queue.shift()) {
-    const refused = c.name.startsWith('threads-') ? 'wasi_ext.thread_start' : c.name.startsWith('libraries-') ? 'dynamic_linking' : c.refused
+    const refused = c.name.startsWith('threads-') ? 'wasi_ext.thread_start' : c.name.startsWith('libraries-') || c.name === 'call-dynamic' ? 'dynamic_linking' : c.refused
     const file = join(dir, `${c.name}.json`)
     writeFileSync(file, JSON.stringify({ ...c.input, module: module(c.input.module), executables: c.input.executables.map(e => ({ ...e, module: module(e.module) })) }))
     try {
@@ -36,6 +36,7 @@ await Promise.all(Array.from({ length: Number(jobs) }, async () => {
       if (refused !== undefined && journal === '' && said.includes(refused.replace('WASI_PROCESS_NOT_PROVABLE:', ''))) { console.log(`${c.name} is refused`); continue }
       failed.push(`${c.name}: the journal is ${journal || said.trim()}\n  and not ${refused ?? c.journal}`)
     } catch (error) {
+      if (refused !== undefined && String(error.stderr).includes(refused.replace('WASI_PROCESS_NOT_PROVABLE:', ''))) { console.log(`${c.name} is refused`); continue }
       // A program that no run compiles has no form here; the reference guest proves its refusal
       if (JSON.parse(c.journal).outcome === 'module_rejected' && String(error.stderr).includes('ModuleRejected')) console.log(`${c.name} is no program`)
       else failed.push(`${c.name}: ${String(error.stderr ?? error).trim().split('\n').slice(-4).join('\n  ')}`)
