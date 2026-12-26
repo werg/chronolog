@@ -77,7 +77,7 @@ if (process.argv.includes('--check')) {
   try { memory.grow(1) } catch { grows = false }
   if (grows || memory.buffer.byteLength !== MEMORY) throw new Error(`MLDSA_WASM_MEMORY: ${memory.buffer.byteLength} bytes${grows ? ', and it can grow' : ''}`)
   await writeFile(wasmOut, bytes)
-  await writeFile(embeddedOut, packedSource(before(bytes), bytes))
+  await writeFile(embeddedOut, packedSource(before(bytes), bytes, await readFile(embeddedOut, 'utf8')))
   const src = await sourceDigest()
   const toolchain = /^channel\s*=\s*"([^"]+)"/m.exec(await readFile(join(root, 'rust-toolchain.toml'), 'utf8'))?.[1]
   const manifest = {

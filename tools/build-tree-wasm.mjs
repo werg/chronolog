@@ -74,7 +74,7 @@ if (process.argv.includes('--check')) {
     const exported = globalThis.WebAssembly.Module.exports(module).map(e => e.name)
     for (const e of exports) if (!exported.includes(e)) throw new Error(`TREE_WASM_EXPORT_MISSING: ${name}.wasm has no ${e}`)
     await writeFile(paths(name).wasm, bytes)
-    await writeFile(paths(name).source, packedSource(before(name, bytes), bytes))
+    await writeFile(paths(name).source, packedSource(before(name, bytes), bytes, await readFile(paths(name).source, 'utf8')))
     wasmSha256[name] = sha256(bytes)
     console.log(`${name}.wasm`, bytes.length, wasmSha256[name])
   }

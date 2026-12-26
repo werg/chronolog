@@ -6,8 +6,9 @@ const text = (bytes, base64) =>
   // An array join, not a + chain, whose depth ESLint's parser can't take. Pure, so a bundle that does not use it drops the text
   `{\n  size: ${bytes.length},\n  base64: /* @__PURE__ */ [\n${(base64.match(/.{1,120}/gu) ?? []).map(l => `    '${l}',`).join('\n')}\n  ].join(''),\n}\n`
 
-/** `before`, the source up to the value, and then the module. */
-export const packedSource = (before, bytes) => before + text(bytes, deflateRawSync(bytes, { level: 9 }).toString('base64'))
+/** `before`, the source up to the value, and then the module: `present`, the file as it is, if it says that already. */
+export const packedSource = (before, bytes, present = '') =>
+  packedMatches(present, before, bytes) ? present : before + text(bytes, deflateRawSync(bytes, { level: 9 }).toString('base64'))
 
 /** Whether `source` is what `packedSource` makes. Another zlib may pack the same bytes differently, so what counts is what comes out. */
 export function packedMatches(source, before, bytes) {

@@ -26,8 +26,7 @@ import { contentMaps, contentResourceHashes, sealedContentIds, type CasNode } fr
 import { ALLOWANCE_BYTES, EntryHistory, markPath, noRows, OnceMarks, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type OutboxRow, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
 import { type HistoryEnd, historyAfter, historyLength, outcomeRoot } from './domain-history.js'
 import type { ChainRow, LogRows } from './log-rows.js'
-import { changes, type Edit, type NewPart, type NotShown, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
-import { check } from '@chronolog/state-tree/check'
+import { changes, check, type Edit, type NewPart, type NotShown, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
 import { ContentPlaces } from './log-sealed-content.js'
 import type { StateNode, TopicNodes } from './topic-nodes.js'
 
