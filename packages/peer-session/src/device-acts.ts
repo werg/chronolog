@@ -259,8 +259,10 @@ export async function enrollKeyring(desk: DeviceActsDesk, keyring: LogPrincipalI
   } else if (onLog !== mine) {
     throw keyringError('KEYRING_WRAP_KEY_CONFLICT', 'the log holds another wrap key for this keyring')
   }
-  // Lockboxes this device delivered before may since have been lost by the host: ask it again
-  if ((await keyringLockboxes(desk, keyring)).missing > 0) {
+  // For a freshly created keyring the host cannot already hold lockboxes for it: skip the
+  // pre-delivery `listLockboxes` round-trip and deliver directly when this device holds keys to seal.
+  const needsDelivery = created ? hasDeliverableKeys(desk, keyring) : (await keyringLockboxes(desk, keyring)).missing > 0
+  if (needsDelivery) {
     // A delivery the host did not take is the same answer as keys still missing: enroll again
     await desk.deliverKeys(principalHex).catch((error: unknown) => {
       const cause = error instanceof Error ? error.message : String(error)
@@ -272,6 +274,19 @@ export async function enrollKeyring(desk: DeviceActsDesk, keyring: LogPrincipalI
     repaired ||= !created
   }
   return { created, repaired, sent: true, accountId: owner() }
+}
+
+/** Whether this device holds any epoch key for a group `keyring` is entitled to read. */
+function hasDeliverableKeys({ app }: DeviceActsDesk, keyring: LogPrincipalIdentity): boolean {
+  const at = app.session.authority?.latest()
+  if (at === undefined) throw keyringError('SESSION_NOT_SYNCED', 'the log authority is not loaded')
+  for (const [group, g] of at.registers.groups) {
+    if (!app.holdsGroup(group, keyring.id)) continue
+    for (const epoch of g.epochs.keys()) {
+      if (app.session.getGroupKey(group, epoch) !== null) return true
+    }
+  }
+  return false
 }
 
 /**
