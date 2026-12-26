@@ -47,8 +47,8 @@ export async function reserveSeat(
 }
 
 export async function seatHolder(
-  view: { query(topic: string, input?: unknown): Promise<unknown> },
+  view: { query<T = unknown>(topic: string, input: unknown): Promise<T> },
 ): Promise<string | null> {
-  const result = await view.query('seats', { query: 'sql', arguments: { sql: 'SELECT holder FROM seats', format: 'objects' } }) as SeatRowResult
+  const result = await view.query<SeatRowResult>('seats', { query: 'sql', arguments: { sql: 'SELECT holder FROM seats', format: 'objects' } })
   return result.rows[0]?.holder ?? null
 }

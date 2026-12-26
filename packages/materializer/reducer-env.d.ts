@@ -48,8 +48,44 @@ declare module 'chronolog:derive' {
     /** Answer `{ output, reads }` with the read set. Not part of any key. */
     readonly reads?: boolean
   }
+  export interface DeriveHttpRequest {
+    readonly id: string
+    readonly url?: string
+    readonly [key: string]: unknown
+  }
+  export interface DeriveOutput {
+    readonly rejected?: unknown
+    readonly status?: string
+    readonly cumulativeFuelUsed?: string
+    readonly quantumFuelUsed: number
+    readonly memoryRoot?: string
+    readonly checkpointRoot?: string | null
+    readonly stdout?: string
+    readonly stdoutBytes?: number
+    readonly stdoutDelta?: string
+    readonly stdoutDeltaBytes?: number
+    readonly stdoutDeltaRef?: string
+    readonly stderr?: string
+    readonly stderrBytes?: number
+    readonly frame?: unknown
+    readonly tty?: unknown
+    readonly openFds?: readonly unknown[]
+    readonly commands?: readonly unknown[]
+    readonly writes?: Readonly<Record<string, readonly unknown[]>>
+    readonly httpRequest?: DeriveHttpRequest | null
+    readonly waitReason?: string
+    readonly waitTimeoutMs: number
+    readonly processes?: readonly unknown[]
+    readonly leader?: unknown
+    readonly exitCode?: number
+    readonly signal?: number
+    readonly value?: unknown
+    readonly output?: unknown
+    readonly reads?: readonly unknown[]
+    readonly [key: string]: unknown
+  }
   /** The derivation's output (with `reads: true`, `{ output, reads }`): the same whether this replica ran it or took a claim. */
-  export function derive(request: DeriveRequest): ReturnType<typeof JSON.parse>
+  export function derive<T = DeriveOutput>(request: DeriveRequest): T
 }
 
 declare module 'chronolog:wasm' {
@@ -290,30 +326,62 @@ declare module 'chronolog/reducer' {
     | { readonly ok: true; readonly keep: true; readonly state?: undefined; readonly result?: unknown }
     | { readonly ok: true; readonly keep?: false; readonly state: TState; readonly result?: unknown; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly TopicCommands[]; readonly deadline?: number | readonly number[] }
     | { readonly ok: false; readonly code: string; readonly detail?: string }
-  export interface CommandSpec<TState = unknown, TArgs = Record<string, unknown>> {
+  /** Infer the TypeScript value shape accepted by an `InputSchema` literal. */
+  export type InputSchemaType<S> =
+    S extends { readonly const: infer C } ? C
+    : S extends { readonly enum: readonly (infer E)[] } ? E
+    : S extends { readonly type: 'string' } ? string
+    : S extends { readonly type: 'number' | 'integer' } ? number
+    : S extends { readonly type: 'boolean' } ? boolean
+    : S extends { readonly type: 'null' } ? null
+    : S extends { readonly type: 'array'; readonly items: infer I } ? readonly InputSchemaType<I>[]
+    : S extends { readonly type: 'array' } ? readonly unknown[]
+    : S extends { readonly type: 'object'; readonly properties: infer P extends Readonly<Record<string, InputSchema>> }
+      ? (S extends { readonly required: readonly (infer Req extends keyof P)[] }
+          ? { readonly [K in Req]: InputSchemaType<P[K]> } & { readonly [K in Exclude<keyof P, Req>]?: InputSchemaType<P[K]> }
+          : { readonly [K in keyof P]?: InputSchemaType<P[K]> })
+      : S extends { readonly type: 'object' } ? Record<string, unknown>
+      : Record<string, unknown>
+  export interface CommandSpec<TState = unknown, TArgs = Record<string, unknown>, TSchema extends InputSchema = InputSchema> {
     readonly description?: string
-    readonly input?: InputSchema
+    readonly input?: TSchema
     readonly requiredCapability?: string
     readonly requiredScope?: string
     readonly pre?: unknown
     readonly post?: unknown
     run(state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext): TState | ReducerOutcome<TState> | { readonly state: TState; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly TopicCommands[] }
   }
-  export interface QuerySpec<TState = unknown, TArgs = Record<string, unknown>, TOut = unknown> {
+  export interface QuerySpec<TState = unknown, TArgs = Record<string, unknown>, TOut = unknown, TSchema extends InputSchema = InputSchema> {
     readonly description?: string
-    readonly input?: InputSchema
+    readonly input?: TSchema
     readonly requiredCapability?: string
     readonly requiredScope?: string
     run(state: TState, args: TArgs, ctx: ReducerContext): TOut
   }
-  export interface DefineReducerSpec<TState = unknown> {
+  export type CommandHandler<TState = unknown, TArgs = Record<string, unknown>> =
+    | CommandSpec<TState, TArgs>
+    | ((state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext) => unknown)
+  export type QueryHandler<TState = unknown, TArgs = Record<string, unknown>, TOut = unknown> =
+    | QuerySpec<TState, TArgs, TOut>
+    | ((state: TState, args: TArgs, ctx: ReducerContext) => TOut)
+  export interface DefineReducerSpec<
+    TState = unknown,
+    TCommands extends Readonly<Record<string, CommandHandler<TState, never>>> = Readonly<Record<string, CommandHandler<TState, Record<string, unknown>>>>,
+    TQueries extends Readonly<Record<string, QueryHandler<TState, never, unknown>>> = Readonly<Record<string, QueryHandler<TState, Record<string, unknown>, unknown>>>,
+  > {
     readonly initialState?: TState
-    readonly commands?: Readonly<Record<string, CommandSpec<TState, Record<string, unknown>> | ((state: TState, args: Record<string, unknown>, tx: ReducerTx, ctx: ReducerContext) => unknown)>>
-    readonly queries?: Readonly<Record<string, QuerySpec<TState, Record<string, unknown>, unknown> | ((state: TState, args: Record<string, unknown>, ctx: ReducerContext) => unknown)>>
+    readonly commands?: TCommands
+    readonly queries?: TQueries
     readonly pre?: unknown
     readonly post?: unknown
   }
-  export interface BuiltReducer<TState = unknown> {
+  export interface BuiltReducer<
+    TState = unknown,
+    TCommands = Readonly<Record<string, unknown>>,
+    TQueries = Readonly<Record<string, unknown>>,
+  > {
+    readonly _commands?: TCommands
+    readonly _queries?: TQueries
     reduce(state: TState | null, tx: ReducerTx, ctx: ReducerContext): ReducerOutcome<TState>
     query(state: TState | null, envelope: unknown, ctx: ReducerContext): unknown
     describe(): {
@@ -321,7 +389,25 @@ declare module 'chronolog/reducer' {
       readonly queries: readonly { readonly name: string; readonly description: string; readonly input: InputSchema }[]
     }
   }
-  export function defineReducer<TState = Record<string, unknown>>(spec: DefineReducerSpec<TState>): BuiltReducer<TState>
+  export type ReducerCommandInput<H> =
+    H extends { readonly input: infer S extends InputSchema } ? InputSchemaType<S>
+    : H extends { run(state: never, args: infer A, tx: ReducerTx, ctx: ReducerContext): unknown } ? A
+    : H extends (state: never, args: infer A, tx: ReducerTx, ctx: ReducerContext) => unknown ? A
+    : Record<string, unknown>
+  export type ReducerQueryInput<H> =
+    H extends { readonly input: infer S extends InputSchema } ? InputSchemaType<S>
+    : H extends { run(state: never, args: infer A, ctx: ReducerContext): unknown } ? A
+    : H extends (state: never, args: infer A, ctx: ReducerContext) => unknown ? A
+    : Record<string, unknown>
+  export type ReducerQueryResult<H> =
+    H extends { run(state: never, args: never, ctx: ReducerContext): infer R } ? R
+    : H extends (state: never, args: never, ctx: ReducerContext) => infer R ? R
+    : unknown
+  export function defineReducer<
+    TState = Record<string, unknown>,
+    const TCommands extends Readonly<Record<string, CommandHandler<TState, never>>> = Readonly<Record<string, CommandHandler<TState, Record<string, unknown>>>>,
+    const TQueries extends Readonly<Record<string, QueryHandler<TState, never, unknown>>> = Readonly<Record<string, QueryHandler<TState, Record<string, unknown>, unknown>>>,
+  >(spec: DefineReducerSpec<TState, TCommands, TQueries>): BuiltReducer<TState, TCommands, TQueries>
   export function componentProgram(component: {
     reduce?(state: unknown, tx: ReducerTx, ctx: ReducerContext): unknown
     query?(state: unknown, input: unknown, ctx: ReducerContext): unknown
@@ -369,28 +455,48 @@ declare module 'chronolog/sql' {
 declare module 'chronolog/sqlite-helpers' {
   import type { SqliteDb, SqliteQueryResult } from 'chronolog:sqlite'
   import type { BuiltReducer, InputSchema, ReducerContext, ReducerTx } from 'chronolog/reducer'
-  export interface SqlCommandSpec {
-    readonly description?: string
-    readonly input?: InputSchema
-    readonly adminOnly?: boolean
-    run(db: SqliteDb, args: Record<string, unknown>, tx: ReducerTx, ctx: ReducerContext): unknown
+  export interface SqlReducerState {
+    readonly dbRoot: string | null
+    readonly initialized?: boolean
   }
-  export interface SqlQuerySpec {
+  export interface SqlCommandSpec<TArgs = Record<string, unknown>, TSchema extends InputSchema = InputSchema> {
     readonly description?: string
-    readonly input?: InputSchema
-    run(db: SqliteDb, args: Record<string, unknown>, ctx: ReducerContext): unknown
+    readonly input?: TSchema
+    readonly adminOnly?: boolean
+    run(db: SqliteDb, args: TArgs, tx: ReducerTx, ctx: ReducerContext): unknown
+  }
+  export interface SqlQuerySpec<TArgs = Record<string, unknown>, TOut = unknown, TSchema extends InputSchema = InputSchema> {
+    readonly description?: string
+    readonly input?: TSchema
+    run(db: SqliteDb, args: TArgs, ctx: ReducerContext): TOut
+  }
+  export type SqlCommandHandler<TArgs = Record<string, unknown>> =
+    | SqlCommandSpec<TArgs>
+    | ((db: SqliteDb, args: TArgs, tx: ReducerTx, ctx: ReducerContext) => unknown)
+  export type SqlQueryHandler<TArgs = Record<string, unknown>, TOut = unknown> =
+    | SqlQuerySpec<TArgs, TOut>
+    | ((db: SqliteDb, args: TArgs, ctx: ReducerContext) => TOut)
+  export interface DefineSqlSpec<
+    TCommands extends Readonly<Record<string, SqlCommandHandler<never>>> = Readonly<Record<string, SqlCommandHandler<Record<string, unknown>>>>,
+    TQueries extends Readonly<Record<string, SqlQueryHandler<never, unknown>>> = Readonly<Record<string, SqlQueryHandler<Record<string, unknown>, unknown>>>,
+  > {
+    readonly setup?: (db: SqliteDb) => void
+    readonly policies?: Readonly<Record<string, { readonly insert?: string; readonly update?: string; readonly delete?: string }>>
+    readonly allowPublicWrite?: boolean
+    readonly commands?: TCommands
+    readonly queries?: TQueries
   }
   export function rowsToObjects<T extends Record<string, unknown> = Record<string, unknown>>(res: SqliteQueryResult): T[]
   export function withDb<T>(dbRoot: string | null | undefined, fn: (db: SqliteDb) => T): T
   export function withDb<T>(dbRoot: string | null | undefined, fn: (db: SqliteDb) => T, options: { readonly commit: true }): { readonly value: T; readonly dbRoot: string }
-  export function defineSqlComponent(spec: {
-    readonly setup?: (db: SqliteDb) => void
-    readonly policies?: Readonly<Record<string, { readonly insert?: string; readonly update?: string; readonly delete?: string }>>
-    readonly allowPublicWrite?: boolean
-    readonly commands?: Readonly<Record<string, SqlCommandSpec | ((db: SqliteDb, args: Record<string, unknown>, tx: ReducerTx, ctx: ReducerContext) => unknown)>>
-    readonly queries?: Readonly<Record<string, SqlQuerySpec | ((db: SqliteDb, args: Record<string, unknown>, ctx: ReducerContext) => unknown)>>
-  }): BuiltReducer
-  export function defineSqlReducer(spec: Parameters<typeof defineSqlComponent>[0]): BuiltReducer
+  export function defineSqlComponent<
+    const TCommands extends Readonly<Record<string, SqlCommandHandler<never>>> = Readonly<Record<string, SqlCommandHandler<Record<string, unknown>>>>,
+    const TQueries extends Readonly<Record<string, SqlQueryHandler<never, unknown>>> = Readonly<Record<string, SqlQueryHandler<Record<string, unknown>, unknown>>>,
+  >(spec: DefineSqlSpec<TCommands, TQueries>): BuiltReducer<SqlReducerState, TCommands, TQueries>
+  export function defineSqlReducer<
+    const TCommands extends Readonly<Record<string, SqlCommandHandler<never>>> = Readonly<Record<string, SqlCommandHandler<Record<string, unknown>>>>,
+    const TQueries extends Readonly<Record<string, SqlQueryHandler<never, unknown>>> = Readonly<Record<string, SqlQueryHandler<Record<string, unknown>, unknown>>>,
+  >(spec: DefineSqlSpec<TCommands, TQueries>): BuiltReducer<SqlReducerState, TCommands, TQueries>
 }
 
 declare module 'chronolog/crdt' {
@@ -454,7 +560,13 @@ declare module 'chronolog/upgrade-planner' {
 
 declare module 'chronolog/quotas' {
   import type { BuiltReducer } from 'chronolog/reducer'
-  export function consumeTokenBucket(buckets: unknown, actor: string, nowMs: number, options?: { readonly capacity?: number; readonly refillPerSec?: number; readonly cost?: number; readonly maxBuckets?: number }): ReturnType<typeof JSON.parse>
+  export interface TokenBucketResult {
+    readonly ok: boolean
+    readonly remaining?: number
+    readonly retryAfterMs?: number
+    readonly buckets?: Record<string, unknown>
+  }
+  export function consumeTokenBucket(buckets: unknown, actor: string, nowMs: number, options?: { readonly capacity?: number; readonly refillPerSec?: number; readonly cost?: number; readonly maxBuckets?: number }): TokenBucketResult
   export function enforcePublicQuota(buckets: unknown, tx: unknown, ctx: unknown, config?: Record<string, unknown> & { readonly moderator?: string | null }): unknown
   export function moderateItem(hidden: unknown, itemId: string, hide: boolean, tx: unknown, ctx: unknown, reason?: string, options?: { readonly moderator?: string | null }): unknown
   export const tokenBucketQuotas: BuiltReducer

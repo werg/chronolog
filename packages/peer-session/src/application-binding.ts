@@ -1,7 +1,20 @@
 import type { LogApplicationSession, LogReadView, LogRevision, LogSubmission } from './log-application.js'
-import { applicationCommand, applicationQuery, defineApplication, describeApplication, type ApplicationDefinition, type ApplicationDescription } from './definition.js'
+import {
+  applicationCommand,
+  applicationQuery,
+  defineApplication,
+  describeApplication,
+  type ApplicationCommand,
+  type ApplicationDefinition,
+  type ApplicationDescription,
+  type ApplicationQuery,
+} from './definition.js'
 
 export type LogCommandOptions = Omit<LogSubmission, 'updates'>
+
+export type CommandInputOf<C> = C extends ApplicationCommand<infer I> ? I : unknown
+export type QueryInputOf<Q> = Q extends ApplicationQuery<infer I, unknown> ? I : unknown
+export type QueryResultOf<Q> = Q extends ApplicationQuery<unknown, infer R> ? R : unknown
 
 export interface BindableApplicationSession {
   readonly applicationId: string
@@ -11,17 +24,26 @@ export interface BindableApplicationSession {
   readView(): Promise<Pick<LogReadView, 'revision' | 'query'> & { release(): void | Promise<void> }>
 }
 
-export type BoundApplicationSession<S extends BindableApplicationSession = LogApplicationSession,
-  D extends ApplicationDefinition = ApplicationDefinition> = {
+export type BoundApplicationSession<
+  S extends BindableApplicationSession = LogApplicationSession,
+  D extends ApplicationDefinition = ApplicationDefinition,
+> = {
   readonly definition: D
   describe(): Promise<ApplicationDescription>
-  command(name: string, input?: unknown, options?: LogCommandOptions): ReturnType<S['submit']>
-  query(name: keyof D['queries'] & string, input?: unknown): Promise<{
+  command<K extends keyof D['commands'] & string>(
+    name: K,
+    input?: CommandInputOf<D['commands'][K]>,
+    options?: LogCommandOptions,
+  ): ReturnType<S['submit']>
+  query<K extends keyof D['queries'] & string>(
+    name: K,
+    input?: QueryInputOf<D['queries'][K]>,
+  ): Promise<{
     readonly applicationId: string
     readonly revision: LogRevision
-    readonly value: unknown
+    readonly value: QueryResultOf<D['queries'][K]>
   }>
-} & S
+} & Omit<S, 'command' | 'query' | 'describe' | 'definition'>
 
 /** Route named queries through one captured view and commands through the log's normal submit path. */
 export function bindApplicationSession<S extends BindableApplicationSession, D extends ApplicationDefinition>(session: S, definition: D): BoundApplicationSession<S, D> {
@@ -57,5 +79,5 @@ export function bindApplicationSession<S extends BindableApplicationSession, D e
     },
     // `'command' in session` says what reading it does
     has: (target, property) => property === 'definition' || property === 'command' || property === 'query' || property === 'describe' || Reflect.has(target, property),
-  }) as BoundApplicationSession<S, D>
+  }) as unknown as BoundApplicationSession<S, D>
 }

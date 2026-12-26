@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applicationDefinitionDigest, applicationInterfaceDigest, defineApplication, defineCommand, defineQuery } from './definition.js'
+import { applicationDefinitionDigest, applicationInterfaceDigest, defineApplication, defineCommand, defineQuery, typedQuery } from './definition.js'
 import { bindApplicationSession } from './application-binding.js'
 import { openMessages } from './log-ux.fixture.js'
 import { createApplicationBackend } from './application-backend.js'
@@ -27,12 +27,13 @@ describe('declarative application interfaces', () => {
     try {
       const bound = bindApplicationSession(session, defineApplication({ id: 'messages', version: '1',
         commands: { post: defineCommand({ description: 'Post', input: { type: 'string' }, topic: 'messages', command: 'say' }) },
-        queries: { all: defineQuery({ description: 'All', input: { type: 'null' }, topic: 'messages', query: 'messages' }) },
+        queries: { all: typedQuery<{ readonly events: readonly { readonly payload: unknown }[] }>()({ description: 'All', input: { type: 'null' }, topic: 'messages', query: 'messages' }) },
       }))
       await (await bound.command('post', 'bound')).materialized()
       expect((await bound.query('all')).value).toMatchObject({ events: [{ payload: 'bound' }] })
       expect(bound.revision).toEqual(session.revision)
-      await expect(bound.command('post', 9)).rejects.toThrow()
+      // Intentional invalid input to verify runtime schema validation on the bound command.
+      await expect(bound.command('post', 9 as unknown as string)).rejects.toThrow()
       const backend = createApplicationBackend(bound)
       expect((await backend.events.read()).events).toHaveLength(1)
       expect(await backend.queryFinal?.('messages', { query: 'messages', arguments: null }))

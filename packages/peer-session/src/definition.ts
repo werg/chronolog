@@ -94,6 +94,24 @@ export function defineQuery<const S extends ApplicationInputSchema, Result = unk
   return Object.freeze({ ...checkedRoute(options, options.query, 'query'), query: options.query })
 }
 
+/**
+ * Curried helper for declaring a query with an explicit `Result` type while inferring
+ * the input type from the `input` schema literal.
+ */
+export function typedQuery<Result>(): <const S extends ApplicationInputSchema>(options: {
+  readonly description: string
+  readonly input: S
+  readonly topic: string
+  readonly query: string
+}) => ApplicationQuery<ApplicationInput<S>, Result> {
+  return <const S extends ApplicationInputSchema>(options: {
+    readonly description: string
+    readonly input: S
+    readonly topic: string
+    readonly query: string
+  }): ApplicationQuery<ApplicationInput<S>, Result> => defineQuery<S, Result>(options)
+}
+
 /** Construct only the signed invocation; application meaning lives in the pinned program. */
 export function applicationCommand(command: ApplicationCommand<unknown>, value: unknown): TopicUpdate {
   return { topic: command.topic, input: { command: command.command, arguments: normalizeJsonValue(parseApplicationInput(command.input, value)) } }

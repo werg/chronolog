@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { bindApplicationSession, createLiveView, defineApplication } from '@chronolog/peer-session'
+import { bindApplicationSession, createLiveView, defineApplication, defineCommand, typedQuery } from '@chronolog/peer-session'
 import { openLocalLog } from './local-log.ts'
 
-const input = { type: 'integer' } as const
 const definition = defineApplication({
   id: 'counter',
   version: '1',
-  commands: { add: { topic: 'counter', command: 'add', description: 'Add a number', input } },
-  queries: { total: { topic: 'counter', query: 'total', description: 'Read the total', input: { type: 'null' } } },
+  commands: {
+    add: defineCommand({ topic: 'counter', command: 'add', description: 'Add a number', input: { type: 'integer' } }),
+  },
+  queries: {
+    total: typedQuery<number>()({ topic: 'counter', query: 'total', description: 'Read the total', input: { type: 'null' } }),
+  },
 })
 const source = `import { defineReducer } from 'chronolog/reducer'
 export default defineReducer({

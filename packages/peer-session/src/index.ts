@@ -111,7 +111,7 @@ export * from './log-session.js'
 export { publicNames, type PublicName } from './public-name.js'
 export { restoreLog, type LogHistorySource } from './log-restore.js'
 export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
-export type { BatchBound, BatchChanges, BatchLimits, BatchRow } from '@chronolog/materializer/batch-program'
+export type { BatchAdopted, BatchAdoptStep, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchLimits, BatchPlace, BatchPlaceToGoOn, BatchRefused, BatchRow, BatchStarted } from '@chronolog/materializer/batch-program'
 export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './authority-index.js'
@@ -213,6 +213,26 @@ export { applySigners, genesisSigners, type GenesisSigners, type SignersAssertio
 export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
 export type { GivenUp } from './contact-clock.js'
 export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
+export {
+  DEFAULT_MAX_ZK_PROOF_BYTES, DEFAULT_OPTIMISTIC_TIMING, MAX_ZK_PROOF_BYTES, OPTIMISTIC_FINALITY_PROFILE, PQ_STARK_PROOF_SYSTEMS, ZK_VALIDITY_FINALITY_PROFILE,
+  OptimisticFinalityVerifier, ZkValidityFinalityVerifier, isOptimisticPolicy, isSovereignFinalityPolicy, isZkValidityPolicy,
+  optimisticAssertionDigest, optimisticDisputeMessage, optimisticGenesisHead, optimisticPolicy, optimisticPolicyProblem, optimisticProposers,
+  resolveZkValidityRegistryEntry, signOptimisticAssertion, signOptimisticDispute, sovereignFinalityBinding, sovereignFinalityPolicyProblem,
+  verifyOptimisticAssertion, verifyOptimisticDispute, zkValidityPolicy, zkValidityPolicyProblem, zkValidityPublicInputsCommitment,
+  type OptimisticAssertion, type OptimisticAssertionBody, type OptimisticDispute, type OptimisticDisputeBody, type OptimisticFaultKind,
+  type OptimisticFinalitySnapshot, type OptimisticPolicy, type OptimisticPolicyOptions, type PqStarkProofSystem,
+  type SovereignFinalityBinding, type SovereignFinalityPolicy, type SovereignMember,
+  type ZkStarkProofChecker, type ZkValidityFinalitySnapshot, type ZkValidityPolicy, type ZkValidityPolicyOptions,
+  type ZkValidityProof, type ZkValidityPublicInputs,
+} from './finality-sovereign.js'
+export {
+  BACKUP_RESTORE_EQUIVOCATION_WARNING, IndexedDbStepJournal, MemoryStrictStepJournal, SeatKeyVault, StrictIndexedDbBytesStore, StrictMemoryBytesStore,
+  acquireSingleTabSeatLock, checkPersistentSeatStorage, createMemorySeatLockProvider, seatLockName,
+  type AcquireSingleTabSeatLockOptions, type IndexedDbStepJournalOpenOptions, type MemoryStrictStepJournalOpenOptions, type PersistentSeatStorageReport,
+  type ProtocolStepJournalLike, type SeatKeyVaultOpenOptions, type SeatLockProvider, type SeatStorageManagerLike, type SeatStorageWarning,
+  type SeatTabLockResult, type StrictIdbDatabaseLike, type StrictIdbFactoryLike, type StrictIdbObjectStoreLike, type StrictIdbOpenRequestLike,
+  type StrictIdbRequestLike, type StrictIdbTransactionLike,
+} from './browser-seat.js'
 // How an authority fact names a policy (`domain_finality`'s `verifier`)
 export { finalityBinding } from './domain-records.js'
 // The votes of this device's key on a domain, one chain
