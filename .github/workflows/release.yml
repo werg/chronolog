@@ -359,6 +359,8 @@ jobs:
 
   verify-registry:
     needs: publish-packages
+    # Said here, or GitHub skips it wherever `portable-tests` was skipped
+    if: ${{ !cancelled() && needs.publish-packages.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions: {}
     env:
@@ -427,6 +429,7 @@ jobs:
   # the run so an unrecorded release is visible and re-running this job records it.
   record-chronolog:
     needs: [publish-packages, verify-registry]
+    if: ${{ !cancelled() && needs.verify-registry.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
