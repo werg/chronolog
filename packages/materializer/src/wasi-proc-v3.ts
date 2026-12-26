@@ -69,7 +69,8 @@ import { compileForkBuild, exactForkBuild, openForkBuild } from './wasm-fork-bui
 import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, randomBlocks, randomBytes, readDevice, STDIO_DEVICE_FDS } from './wasi-devices.js'
 import { exportsToLibraries, librariesOf, linkStoppable, restoreLibraries, type OpenLibrary } from './process-libraries.js'
 import { CALL_STOPS, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
-import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals, type StoppableProgram } from './wasm-stoppable-calls.js'
+import { canPause, pausable, type PausedReads, pausingImports } from './wasm-paused-reads.js'
+import { type Ended, readGlobals, StoppableCalls, StoppableInstances, writeGlobals, type StoppableProgram } from './wasm-stoppable-calls.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -2356,6 +2357,8 @@ interface SharedProcState {
   readonly compiling: RunPrograms
   /** Where its processes may compute while others run. */
   readonly workers: ProcessWorkers | undefined
+  /** Loads what a call stopped for, so that the program waits in it; null where the run has to start again. */
+  readonly loadMissing: ((error: unknown) => Promise<void> | null) | undefined
   readonly instantiate: WasiProcV3Instantiate | undefined
   /** Of a run that is proved (`WasiProcV3Observer.wrapImports`): its programs then leave the exact fuel at a trap. */
   readonly wrapImports: WasiProcV3Observer['wrapImports']
@@ -2906,11 +2909,14 @@ function buildProcessHost(
       chargeHost(total)
       const unread = entry.content === undefined ? ERRNO_SUCCESS : ext.shared.read(entry.content)
       if (unread !== ERRNO_SUCCESS) return unread
+      // The position moves once all is read: the call is made again when some of the content has to be loaded first
+      let at = entry.offset
       for (const part of parts) {
-        if (entry.content !== undefined) entry.content.readInto(entry.offset, part)
-        else part.set(entry.data.subarray(entry.offset, entry.offset + part.byteLength))
-        entry.offset += part.byteLength
+        if (entry.content !== undefined) entry.content.readInto(at, part)
+        else part.set(entry.data.subarray(at, at + part.byteLength))
+        at += part.byteLength
       }
+      entry.offset = at
       dv().setUint32(nreadPtr >>> 0, total, true)
       return ERRNO_SUCCESS
     },
@@ -3543,6 +3549,8 @@ interface JobProcess {
   asked: { readonly call: AwayMessage & { readonly t: 'call' }; readonly cost: bigint } | null
   /** The calls it made there in this turn. */
   callsAway: number
+  /** Whether a call of its instance here can wait for what it lacks (`pausingImports`), and whether it is entered so that one may. */
+  pauses: 'no' | 'can' | 'may'
   /** The turns it has to use up here before it may go, and how many that is when it next comes home. */
   staysFor: number
   staysNext: number
@@ -3682,7 +3690,7 @@ function* runJob(
     })
     const host = buildProcessHost(shared, own, given, level, budget, state, turn)
     if (own.mod.stoppable === undefined || own.mod.dynamic) letOthersRun(host.imports, turn, () => { others(proc) })
-    const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, libraries: from?.libraries ?? new Map<string, OpenLibrary>(), frames: null, image: null, away: null, asked: null, callsAway: 0, staysFor: 0, staysNext: 4, tid: pid, threads: new Map(), entry: from?.entry ?? FIRST_THREAD }
+    const proc: JobProcess = { pid, program: own, launch: given, budget, state, turn, host, live: null, libraries: from?.libraries ?? new Map<string, OpenLibrary>(), frames: null, image: null, away: null, asked: null, callsAway: 0, pauses: 'no', staysFor: 0, staysNext: 4, tid: pid, threads: new Map(), entry: from?.entry ?? FIRST_THREAD }
     return proc
   }
 
@@ -3817,6 +3825,36 @@ function* runJob(
     return linker
   }
 
+  /** How the calls of `proc` wait for content that this device lacks, or for a library or program that is not compiled yet. */
+  const readsOf = (proc: JobProcess): PausedReads => {
+    let loading: Promise<void> | null = null
+    return {
+      memory: () => undefined,
+      pauses: error => {
+        // Below a call of the host's (a constructor in `dlopen`) no engine keeps the stack
+        if (proc.pauses !== 'may' || proc.turn.inside > 0) return false
+        loading = shared.loadMissing!(error)
+        return loading !== null
+      },
+      loaded: () => loading!,
+      mark: () => {
+        const counter = proc.host.runtime.fuelGlobal!, left = counter.value as bigint, fuel = shared.fuel.mark(), held = shared.held?.mark()
+        return () => { counter.value = left; fuel(); held?.() }
+      },
+    }
+  }
+
+  /** A turn in which the calls of `proc` may wait: nobody else runs meanwhile. */
+  const runPausing = function* (proc: JobProcess, from: Parameters<StoppableCalls['run']>[0]): Generator<JobWait, Ended> {
+    let ended: Ended | undefined, failed: { readonly error: unknown } | undefined
+    proc.pauses = 'may'
+    try {
+      yield proc.host.runtime.calls!.run(from, pausable).then(value => { ended = value }, (error: unknown) => { failed = { error } })
+    } finally { proc.pauses = 'can' }
+    if (failed !== undefined) throw failed.error
+    return ended!
+  }
+
   const instantiate = function* (proc: JobProcess): Generator<JobWait, NonNullable<JobProcess['live']>> {
     const { host, image, program: { mod } } = proc
     if (!mod.segmentsFit) throw new WasiGuestTrap()
@@ -3828,6 +3866,8 @@ function* runJob(
       const module = v3Module(mod, shared.compiling)
       if (mod.dynamic) imports = completeWasiImports(module, imports)
       if (shared.wrapImports !== undefined) imports = shared.wrapImports(imports, level === 0 && proc.pid === 1 && image === null)
+      proc.pauses = level === 0 && mod.stoppable !== undefined && shared.loadMissing !== undefined ? 'can' : 'no'
+      if (proc.pauses === 'can') imports = pausingImports(imports, readsOf(proc))
       exports = instantiateChecked(module, imports).exports
     } else {
       // Only a copy goes to the engine, so it cannot change what is hashed
@@ -4001,7 +4041,8 @@ function* runJob(
     turn.stop = null
     const from = frames === null ? { entry: start, args: proc.entry.args } : instances.frames.unpackFrames(frames, proc.entry.name)?.bytes
     if (from === undefined) throw new Error('WASI_PROC_V3_FRAMES')
-    const ended = runtime.calls!.runNow(from)
+    // What runs from inside a call of the host's cannot wait
+    const ended = proc.pauses === 'can' && stack.length === 0 ? yield* runPausing(proc, from) : runtime.calls!.runNow(from)
     host.syncFuelFromWasm()
     if (!('frames' in ended)) {
       // The return of `_start` ends the process, as that of the last thread does
@@ -4480,7 +4521,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       const faults = new FaultReadAhead(cas, readPart, treeRoot, effectivePackages)
       // What a run stops for says what this device holds, never what the run is. Content it lacked is
       // progress each time; a compile may be repeated when its module was dropped in between.
-      let lost = { hash: '', times: 0 }
+      let lost = { hash: '', times: 0 }, paused = '', compilePauses = 0
       for (let compiles = 0; compiles < MAX_STOPS;) {
         const fuel = new FuelMeter(maxFuel)
         // A proof's witness is what one attempt read: none goes on past a question then
@@ -4544,6 +4585,24 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           exactTraps: options.observer?.wrapImports !== undefined,
           compiling,
           workers,
+          // A proof's run is made without a wait, and what goes on past a question is made again anyway
+          loadMissing: !canPause() || options.observer !== undefined ? undefined : error => {
+            if (ahead.past) return null
+            if (error instanceof PendingWasmCompileError) {
+              if (compilePauses++ >= MAX_STOPS) return null
+              perfCount('wasi-proc-v3.compile-pause')
+              return error.compile()
+            }
+            // What was loaded and is missing again is for the loop, which gives up at some point
+            if (!(error instanceof MissingDependencyError) || error.hash === paused) return null
+            paused = error.hash
+            return loadWasiFault(cas, error, readPart, hydrated, options.fetchMissing).catch(() => false).then(loaded => {
+              // Why it could not be loaded is this device's matter and never the program's: the loop meets the failure itself
+              if (!loaded) throw error
+              void faults.after(error)
+              perfCount('wasi-proc-v3.fault-pause')
+            })
+          },
         }
         if (descriptor.processes === WASI_PROC_V3_PROCESSES_V1) {
           shared.held = new HeldMemory(descriptor.maxMemoryBytes + POSIX_HELD_MEMORY_BYTES, visit => { walkRun(shared, visit) }, bytes => { shared.charge(bytes) })

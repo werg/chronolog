@@ -909,7 +909,7 @@ function buildSlotImports(
     }
   }
   return canPause() ? pausingImports(out, {
-    pauses: error => slot.current!.reads.pauses(error), loaded: () => slot.current!.reads.loaded(), fuel: () => slot.current!.reads.fuel(), memory: () => slot.current!.reads.memory(),
+    pauses: error => slot.current!.reads.pauses(error), loaded: () => slot.current!.reads.loaded(), mark: () => slot.current!.reads.mark(), memory: () => slot.current!.reads.memory(),
   }) : out
 }
 
@@ -1592,7 +1592,10 @@ export async function runContinuationParts(
       return loading !== null
     },
     loaded: () => loading!,
-    fuel: () => fuelGlobal,
+    mark: () => {
+      const before = fuelGlobal.value as bigint
+      return () => { fuelGlobal.value = before }
+    },
   }
   const host: QuantumHost = {
     extraImports: options.extraImports, reads,

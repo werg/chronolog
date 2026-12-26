@@ -116,6 +116,23 @@ export class FuelMeter {
     const i = this.#recordings.lastIndexOf(recording as FuelChargeRun[])
     if (i >= 0) this.#recordings.splice(i, 1)
   }
+  /** What takes the meter back to where it is now, for a call that is made once more. Not where charges are recorded. */
+  mark(): () => void {
+    const remaining = this.#remaining, { wasmOps, jsTicks, sqlSteps, pageReads, pageWrites, casBytes, bytesHashed, sigVerifies } = this.usage()
+    return () => {
+      if (this.#recordings.length > 0) throw new Error('FUEL_MARK_RECORDED')
+      this.#remaining = remaining
+      this.#exhausted = this.#stuck
+      this.#wasmOps = wasmOps
+      this.#jsTicks = jsTicks
+      this.#sqlSteps = sqlSteps
+      this.#pageReads = pageReads
+      this.#pageWrites = pageWrites
+      this.#casBytes = casBytes
+      this.#bytesHashed = bytesHashed
+      this.#sigVerifies = sigVerifies
+    }
+  }
   /** Charge a recording's charges in order, as if the recorded computation ran again on this meter. */
   replay(recording: FuelRecording): void {
     for (let i = 0; i < recording.length; i++) {

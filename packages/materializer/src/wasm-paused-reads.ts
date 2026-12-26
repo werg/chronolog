@@ -64,8 +64,8 @@ export interface PausedReads {
   readonly memory: () => { readonly view: DataView; readonly touch: (at: number, length: number) => void } | undefined
   /** Ends when the call can be made again, or fails with what then ends the attempt. */
   readonly loaded: () => Promise<void>
-  /** The program's counter. */
-  readonly fuel: () => WebAssembly.Global
+  /** What gives back all that a call charges from here on. */
+  readonly mark: () => () => void
 }
 
 /** `imports` for a program entered through `pausable`, whose calls pause for what they lack. */
@@ -89,10 +89,10 @@ export function pausingImports(imports: WebAssembly.Imports, reads: PausedReads)
           }
         }
         if (!reading) return call!(...args)
-        const counter = reads.fuel(), before = counter.value as bigint
+        const back = reads.mark()
         try { return call!(...args) } catch (error) {
           if (error instanceof WasmContinuationPagesMissingError || !reads.pauses(error)) throw error
-          counter.value = before
+          back()
           return AGAIN
         }
       }]
