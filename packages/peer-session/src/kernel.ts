@@ -6,6 +6,8 @@ export {
   validateWasmModule,
   WASM_RULES_VERSION,
   lowerWasmExceptions,
+  lowerWasmThreads,
+  offersCall,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_DEPTH_GLOBAL_EXPORT,
   executeWasiProcV3,

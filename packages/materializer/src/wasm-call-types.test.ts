@@ -4,7 +4,8 @@ import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { createHash } from 'node:crypto'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
-import { offeredCalls, type CallHost } from './wasm-call-types.js'
+import { offeredCalls, offersCall, type CallHost } from './wasm-call-types.js'
+import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { isContinuationAdmitted } from './wasm-continuation-prototype.js'
 import { putWasmContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
@@ -74,4 +75,20 @@ it('refuses a resident program with a name that is no UTF-8, cold and warmed ahe
     })
     expect([warmed, output]).toEqual([warmed, { rejected: 'wasi:module_rejected' }])
   }
+})
+
+it('tells what a program with threads needs of the runtime, by its lowered form', () => {
+  const program = lowerWasmThreads(wasm(`(module
+    (import "env" "memory" (memory 1 4 shared))
+    (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+    (import "wasi_ext" "map_shared" (func (param i32 i32 i32 i32 i64) (result i32)))
+    (export "memory" (memory 0))
+    (func (export "wasi_thread_start") (param i32 i32) (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1))))
+    (func (export "_start") (drop (call $spawn (i32.const 0))) (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))))`))
+  const imports = WebAssembly.Module.imports(new WebAssembly.Module(program as BufferSource))
+  expect(imports.map(i => i.kind)).not.toContain('memory')
+  const names = imports.map(i => `${i.module}.${i.name}`)
+  expect(names).toEqual(expect.arrayContaining(['wasi_ext.thread_start', 'wasi_ext.futex_wait', 'wasi_ext.map_shared']))
+  expect(names.filter(name => !offersCall(name))).toEqual([])
+  for (const none of ['wasi_ext.mmap', 'wasi.thread-spawn', 'env.memory', 'wasi_ext.toString', 'wasi_ext', '']) expect(offersCall(none)).toBe(false)
 })

@@ -115,6 +115,12 @@ const ONLY: Readonly<Record<CallHost, ReadonlySet<string>>> = {
 /** Whether `module` is one whose calls this table has. */
 export const offersModule = (module: string): boolean => Object.hasOwn(CALLS, module)
 
+/** Whether a host has the call `name` (`module.name`): what a package needs of the runtime can be asked before it is installed. */
+export function offersCall(name: string): boolean {
+  const dot = name.indexOf('.')
+  return offersModule(name.slice(0, dot)) && Object.hasOwn(CALLS[name.slice(0, dot)]!, name.slice(dot + 1))
+}
+
 /** The calls `host` has, as `module.name` with their parameters. */
 export function offeredCalls(host: CallHost): readonly { readonly module: string; readonly name: string; readonly params: string }[] {
   const others = ONLY[host === 'one-shot' ? 'resident' : 'one-shot']

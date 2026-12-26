@@ -28,6 +28,8 @@ export {
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
+export { lowerWasmThreads } from './wasm-threads-lowering.js'
+export { offersCall } from './wasm-call-types.js'
 export * from './wasm-continuation-compiler.js'
 export { WASM_REPLAY_CHECKPOINT_FORMAT } from './wasm-replay-checkpoint.js'
 export { compileDeepCalls, type DeepCallModule, type DeepCallOptions } from './wasm-deep-calls.js'

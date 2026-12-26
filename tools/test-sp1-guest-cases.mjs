@@ -1,7 +1,8 @@
 /* global console, process, URL */
 /**
  * Runs every case of `proofs/wasi/fixtures/cases.json` in the SP1 base guest, without proving, and
- * compares the journal with the engine's, or its refusal with the expected one. The other tests run the shared Rust code and the compiled
+ * compares the journal with the engine's, or its refusal with the expected one. Programs with threads
+ * are refused: only RISC Zero's reference image proves them. The other tests run the shared Rust code and the compiled
  * programs, but not the guest around them.
  *
  *   node tools/test-sp1-guest-cases.mjs <wasi-sp1-prover> [guest directory] [cases at a time]
@@ -24,15 +25,16 @@ const failed = []
 const queue = [...cases]
 await Promise.all(Array.from({ length: Number(jobs) }, async () => {
   for (let c = queue.shift(); c !== undefined; c = queue.shift()) {
+    const refused = c.name.startsWith('threads-') ? 'wasi_ext.thread_start' : c.refused
     const file = join(dir, `${c.name}.json`)
     writeFileSync(file, JSON.stringify({ ...c.input, module: module(c.input.module), executables: c.input.executables.map(e => ({ ...e, module: module(e.module) })) }))
     try {
       const { stdout, stderr } = await promisify(execFile)(resolve(prover), ['execute', join(guests, 'wasi-sp1-base'), file], { maxBuffer: 1 << 28 })
       const said = `${stderr}\n${stdout}`
       const { journal, insns } = JSON.parse(stdout.trim().split('\n').at(-1) ?? '')
-      if (c.refused === undefined && journal === c.journal) { console.log(`${c.name} ${insns}`); continue }
-      if (c.refused !== undefined && journal === '' && said.includes(c.refused.replace('WASI_PROCESS_NOT_PROVABLE:', ''))) { console.log(`${c.name} is refused`); continue }
-      failed.push(`${c.name}: the journal is ${journal || said.trim()}\n  and not ${c.refused ?? c.journal}`)
+      if (refused === undefined && journal === c.journal) { console.log(`${c.name} ${insns}`); continue }
+      if (refused !== undefined && journal === '' && said.includes(refused.replace('WASI_PROCESS_NOT_PROVABLE:', ''))) { console.log(`${c.name} is refused`); continue }
+      failed.push(`${c.name}: the journal is ${journal || said.trim()}\n  and not ${refused ?? c.journal}`)
     } catch (error) {
       // A program that no run compiles has no form here; the reference guest proves its refusal
       if (JSON.parse(c.journal).outcome === 'module_rejected' && String(error.stderr).includes('ModuleRejected')) console.log(`${c.name} is no program`)
