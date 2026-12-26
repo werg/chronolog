@@ -43,10 +43,46 @@ fn a_function_that_may_take_an_engine_too_much_memory_is_not_proved() {
 }
 
 #[test]
-fn a_program_that_opens_libraries_is_not_proved() {
-    let import = |module: &[u8]| section(2, &[&[1, module.len() as u8][..], module, &[1, b'f', 0, 0]].concat());
-    assert_eq!(refusal(&module(&[import(b"env")], 1, &body(0, 0))), Some(Stop::Unsupported("dynamic_linking".into())));
-    assert_eq!(refusal(&module(&[import(b"other")], 1, &body(0, 0))), Some(Stop::ModuleRejected));
+fn dynamic_linking_admission_admits_valid_dl_and_rejects_forbidden_env() {
+    // A forbidden `env.f` import is rejected (not a known dynamic-linking host function).
+    let import = |module: &[u8], field: &[u8], ty_idx: u8| {
+        section(2, &[&[1, module.len() as u8][..], module, &[field.len() as u8], field, &[0, ty_idx]].concat())
+    };
+    assert_eq!(refusal(&module(&[import(b"env", b"f", 0)], 1, &body(0, 0))), Some(Stop::ModuleRejected));
+    assert_eq!(refusal(&module(&[import(b"other", b"f", 0)], 1, &body(0, 0))), Some(Stop::ModuleRejected));
+
+    // Valid dynamic main: imports `env.dlopen (i32, i32) -> i32`, exports `memory`, `__indirect_function_table`, `_start`.
+    let mut valid_dyn = b"\0asm\x01\0\0\0".to_vec();
+    valid_dyn.extend(section(1, &[2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]));
+    valid_dyn.extend(import(b"env", b"dlopen", 0));
+    valid_dyn.extend(section(3, &[1, 1]));
+    valid_dyn.extend(section(4, &[1, 0x70, 0, 1]));
+    valid_dyn.extend(section(5, &[1, 0, 1]));
+    let mut exports = vec![3u8];
+    exports.extend(&[6]); exports.extend(b"_start"); exports.extend(&[0, 1]);
+    exports.extend(&[6]); exports.extend(b"memory"); exports.extend(&[2, 0]);
+    exports.extend(&[25]); exports.extend(b"__indirect_function_table"); exports.extend(&[1, 0]);
+    valid_dyn.extend(section(7, &exports));
+    valid_dyn.extend(section(10, &[&[1][..], &leb(body(0, 0).len()), &body(0, 0)].concat()));
+    let admitted = admit(&valid_dyn, 1 << 20).expect("valid dynamic main must be admitted");
+    assert!(admitted.dynamic);
+
+    // Dynamic main missing `__indirect_function_table` export is rejected.
+    let mut missing_table = b"\0asm\x01\0\0\0".to_vec();
+    missing_table.extend(section(1, &[2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]));
+    missing_table.extend(import(b"env", b"dlopen", 0));
+    missing_table.extend(section(3, &[1, 1]));
+    missing_table.extend(section(5, &[1, 0, 1]));
+    let mut exp2 = vec![2u8];
+    exp2.extend(&[6]); exp2.extend(b"_start"); exp2.extend(&[0, 1]);
+    exp2.extend(&[6]); exp2.extend(b"memory"); exp2.extend(&[2, 0]);
+    missing_table.extend(section(7, &exp2));
+    missing_table.extend(section(10, &[&[1][..], &leb(body(0, 0).len()), &body(0, 0)].concat()));
+    assert_eq!(refusal(&missing_table), Some(Stop::ModuleRejected));
+
+    // Malformed dylink.0 side module is strictly refused by `admit_side_module`.
+    assert!(chronolog_wasi_proof_core::dylink::admit_side_module(b"not-wasm", 1 << 20).is_err());
+    assert!(chronolog_wasi_proof_core::dylink::admit_side_module(&valid_dyn, 1 << 20).is_err());
 }
 
 #[test]

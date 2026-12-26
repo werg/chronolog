@@ -92,7 +92,8 @@ export function wasiProcessProofModule(bytes: Uint8Array): { readonly bytes: Uin
     try { bytes = lower(bytes) } catch (error) { throw new Error(`WASI_PROCESS_NOT_PROVABLE:${what}`, { cause: error }) }
     lowerings.push(name)
   }
-  if (throwsOrCatches) by(WASM_EXCEPTION_LOWERING, lowerWasmExceptions, 'exceptions')
+  const dynamic = isDynamicMain(bytes)
+  if (throwsOrCatches || dynamic) by(WASM_EXCEPTION_LOWERING, b => lowerWasmExceptions(b, dynamic ? 'main' : 'static'), 'exceptions')
   if (threads) by(WASM_THREADS_LOWERING, lowerWasmThreads, 'threads')
   return lowerings.length === 0 ? { bytes } : { bytes, lowering: lowerings.join('+') }
 }
@@ -552,7 +553,6 @@ export async function runWasiProcessForProof(
     result = { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
   if (captured.violations.length > 0) throw new Error(`WASI_PROCESS_NOT_PROVABLE:${captured.violations[0]!}`)
-  if ([...programs.values()].some(p => isDynamicMain(p.bytes))) throw new Error('WASI_PROCESS_NOT_PROVABLE:dynamic_linking')
   if ([...programs.values()].some(p => startsWithFloat(p.bytes))) throw new Error('WASI_PROCESS_NOT_PROVABLE:start_float')
   // posix/v1 records every write inline: a run whose output the runtime records otherwise
   // (files by reference, or refused as too large) is not provable under it.

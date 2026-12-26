@@ -1,0 +1,15 @@
+;; Prints its process group and session, for groups-start.wat
+(module
+  (import "wasi_ext" "proc_group" (func $group (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func $say (param $n i32)
+    (i32.store8 (i32.const 512) (i32.add (i32.const 48) (i32.div_u (local.get $n) (i32.const 10))))
+    (i32.store8 (i32.const 513) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+    (i32.store8 (i32.const 514) (i32.const 32))
+    (i32.store (i32.const 0) (i32.const 512)) (i32.store (i32.const 4) (i32.const 3))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+  (func (export "_start")
+    (drop (call $group (i32.const 0) (i32.const 40)))
+    (call $say (i32.load (i32.const 40)))
+    (call $say (i32.load (i32.const 44)))))

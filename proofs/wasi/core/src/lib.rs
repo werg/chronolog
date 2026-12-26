@@ -19,6 +19,7 @@ extern crate std;
 
 pub mod admission;
 pub mod cas;
+pub mod dylink;
 pub mod host;
 pub mod json;
 pub mod meter;

@@ -1202,7 +1202,7 @@ impl Job {
                 }
                 return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(sig) }));
             }
-            Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
+            Turn::Start { exe, launch, mut table, max_fuel, group, pid_out } => {
                 let program = self.ctx.child(&self.sh, exe);
                 let program = self.sh.started(program, |p| p.header.segments_fit && p.header.start_func.is_some())?;
                 let ends = self.sh.pipe_ends(&table);
@@ -1212,6 +1212,9 @@ impl Job {
                         live.answer_pending(errno(refused), &[]);
                     }
                     Ok(child) => {
+                        if let Some(group) = group {
+                            self.sh.schedule.starts_in(child, group);
+                        }
                         self.sh.belongs_to(&mut table, child as i32);
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());

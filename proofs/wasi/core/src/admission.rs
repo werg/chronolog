@@ -28,34 +28,87 @@ pub struct Program {
     pub metered: Metered,
     /// Whether its segments lie within its memory and tables. One that has another crashes when it starts.
     pub segments_fit: bool,
+    /// Whether this program is a dynamically-linked main (`env.{dlopen,dlsym,dlclose,dlerror,dl_param_counts}`).
+    pub dynamic: bool,
+}
+
+/// Whether `bytes` is a dynamic main (imports any of `DL_FUNCTIONS` from `env`).
+pub fn is_dynamic_main(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || &bytes[0..8] != b"\0asm\x01\0\0\0" {
+        return false;
+    }
+    let Ok(secs) = sections(bytes) else { return false };
+    for (id, mut r) in secs {
+        if id != 2 {
+            continue;
+        }
+        let Ok(n) = r.u32() else { return false };
+        for _ in 0..n {
+            let (Ok(module), Ok(field), Ok(kind)) = (r.name(), r.name(), r.byte()) else { return false };
+            match kind {
+                0 => {
+                    if module == "env" && meter::dl_function_arity(field).is_some() {
+                        return true;
+                    }
+                    if r.u32().is_err() {
+                        return false;
+                    }
+                }
+                1 => {
+                    if r.byte().is_err() || minimum(&mut r).is_err() {
+                        return false;
+                    }
+                }
+                2 => {
+                    if minimum(&mut r).is_err() {
+                        return false;
+                    }
+                }
+                3 => {
+                    if r.skip(2).is_err() {
+                        return false;
+                    }
+                }
+                4 => {
+                    if r.byte().is_err() || r.u32().is_err() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    false
 }
 
 /// The program `bytes` run as, or how the run ends that would start it: `ModuleRejected`, or
 /// `Unsupported` for one the runtime may run and the guest does not.
 pub fn admit(bytes: &[u8], memory_max_bytes: u64) -> Result<Program, Stop> {
-    let metered = meter::instrument(bytes, memory_max_bytes, meter::validate).map_err(|_| refused(bytes))?;
+    let dynamic = is_dynamic_main(bytes);
+    let mode = if dynamic { meter::LinkingMode::Main } else { meter::LinkingMode::None };
+    let metered = meter::instrument_with(bytes, memory_max_bytes, mode, meter::validate).map_err(|_| refused(bytes))?;
     let module = Module::read(&metered.bytes).map_err(|Rejected(why)| Stop::Fault(format!("ADMISSION: {why}")))?;
     if module.too_complex {
         return Err(Stop::Unsupported("module_too_complex".into()));
     }
-    if module.over_limit || module.start_takes(&[I64]) || !module.calls_offered() {
+    if dynamic && !(module.has_memory_export && module.has_table_export) {
+        return Err(Stop::ModuleRejected);
+    }
+    if module.over_limit || module.start_takes(&[I64]) || !module.calls_offered(dynamic) {
         return Err(Stop::ModuleRejected);
     }
     if module.start_takes(&[F32, F64]) {
         return Err(Stop::Unsupported("start_float".into()));
     }
     let segments_fit = module.segments_fit;
-    Ok(Program { metered, segments_fit })
+    Ok(Program { metered, segments_fit, dynamic })
 }
 
-/// How a program ends that the metering refused. Engines know more of Wasm than the guest does, and
-/// the runtime links libraries: such a program is not proved to be refused.
+/// How a program ends that the metering refused. Engines know more of Wasm than the guest does:
+/// such a program is not proved to be refused.
 fn refused(bytes: &[u8]) -> Stop {
     if !meter::validate(bytes) && meter::validate_any(bytes) {
         return Stop::Unsupported("wasm_features".into());
-    }
-    if imports_env(bytes).unwrap_or(false) {
-        return Stop::Unsupported("dynamic_linking".into());
     }
     Stop::ModuleRejected
 }
@@ -203,34 +256,92 @@ pub(crate) fn sections(bytes: &[u8]) -> Result<Vec<(u8, Reader<'_>)>, Rejected> 
     Ok(out)
 }
 
-/// Whether a module imports a function of `env`, as a program that opens libraries does (`isDynamicMain`).
-fn imports_env(bytes: &[u8]) -> Result<bool, Rejected> {
-    for (id, mut r) in sections(bytes)? {
-        if id != 2 {
+/// Check compile budget & engine limits for a metered side module (`dylink.0`).
+pub fn check_side_limits(metered_bytes: &[u8]) -> Result<(), Stop> {
+    let mut r = Reader::new(metered_bytes);
+    r.skip(8).map_err(|_| Stop::ModuleRejected)?;
+    let mut types: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut func_types: Vec<u32> = Vec::new();
+    let mut imported_funcs: usize = 0;
+    let mut too_complex = false;
+    let mut over_limit = false;
+    while !r.done() {
+        let id = r.byte().map_err(|_| Stop::ModuleRejected)?;
+        let size = r.u32().map_err(|_| Stop::ModuleRejected)? as usize;
+        let start = r.pos;
+        r.skip(size).map_err(|_| Stop::ModuleRejected)?;
+        if !matches!(id, 1..=7 | 9..=11) {
             continue;
         }
-        for _ in 0..r.u32()? {
-            let module = r.name()?;
-            r.name()?;
-            match r.byte()? {
-                0 => {
-                    if module == "env" {
-                        return Ok(true);
-                    }
-                    r.u32()?;
+        let mut s = Reader::new(&metered_bytes[start..start + size]);
+        let n = s.u32().map_err(|_| Stop::ModuleRejected)?;
+        over_limit |= COUNTS.iter().any(|&(section, limit)| section == id && n > limit);
+        match id {
+            1 => {
+                for _ in 0..n {
+                    s.byte().map_err(|_| Stop::ModuleRejected)?;
+                    let ty = (
+                        s.vector().map_err(|_| Stop::ModuleRejected)?,
+                        s.vector().map_err(|_| Stop::ModuleRejected)?,
+                    );
+                    over_limit |= ty.0.len() > MAX_PARAMETERS || ty.1.len() > MAX_PARAMETERS;
+                    types.push(ty);
                 }
-                1 => {
-                    r.byte()?;
-                    minimum(&mut r)?;
-                }
-                2 => {
-                    minimum(&mut r)?;
-                }
-                _ => r.skip(2)?,
             }
+            2 => {
+                for _ in 0..n {
+                    s.name().map_err(|_| Stop::ModuleRejected)?;
+                    s.name().map_err(|_| Stop::ModuleRejected)?;
+                    match s.byte().map_err(|_| Stop::ModuleRejected)? {
+                        0 => {
+                            func_types.push(s.u32().map_err(|_| Stop::ModuleRejected)?);
+                            imported_funcs += 1;
+                        }
+                        1 => {
+                            s.byte().map_err(|_| Stop::ModuleRejected)?;
+                            minimum(&mut s).map_err(|_| Stop::ModuleRejected)?;
+                        }
+                        2 => {
+                            minimum(&mut s).map_err(|_| Stop::ModuleRejected)?;
+                        }
+                        3 => {
+                            s.skip(2).map_err(|_| Stop::ModuleRejected)?;
+                        }
+                        _ => return Err(Stop::ModuleRejected),
+                    }
+                }
+            }
+            3 => {
+                for _ in 0..n {
+                    func_types.push(s.u32().map_err(|_| Stop::ModuleRejected)?);
+                }
+            }
+            10 => {
+                for i in 0..n as usize {
+                    let fsize = s.u32().map_err(|_| Stop::ModuleRejected)?;
+                    let end = s.pos + fsize as usize;
+                    let ty = func_types.get(imported_funcs + i).and_then(|&t| types.get(t as usize));
+                    let mut locals = ty.map_or(0, |t| t.0.len() as u64);
+                    for _ in 0..s.u32().map_err(|_| Stop::ModuleRejected)? {
+                        locals += u64::from(s.u32().map_err(|_| Stop::ModuleRejected)?);
+                        s.byte().map_err(|_| Stop::ModuleRejected)?;
+                    }
+                    too_complex |= locals * ((end.saturating_sub(s.pos) / 2) as u64) > COMPILE_BUDGET
+                        && locals * constructs(&mut s, end).map_err(|_| Stop::ModuleRejected)? > COMPILE_BUDGET;
+                    over_limit |= fsize > MAX_FUNCTION_SIZE || locals > MAX_LOCALS;
+                    s.pos = end;
+                }
+            }
+            _ => {}
         }
     }
-    Ok(false)
+    if too_complex {
+        return Err(Stop::Unsupported("module_too_complex".into()));
+    }
+    if over_limit {
+        return Err(Stop::ModuleRejected);
+    }
+    Ok(())
 }
 
 /// The minimum of a memory's or a table's limits.
@@ -250,6 +361,8 @@ struct Module<'a> {
     functions: Vec<u32>,
     imports: Vec<(&'a str, &'a str)>,
     start: Option<u32>,
+    has_memory_export: bool,
+    has_table_export: bool,
     too_complex: bool,
     over_limit: bool,
     segments_fit: bool,
@@ -310,6 +423,10 @@ impl<'a> Module<'a> {
                         let (name, kind, index) = (r.name()?, r.byte()?, r.u32()?);
                         if kind == 0 && name == "_start" {
                             m.start = Some(index);
+                        } else if kind == 1 && name == "__indirect_function_table" {
+                            m.has_table_export = true;
+                        } else if kind == 2 && name == "memory" {
+                            m.has_memory_export = true;
                         }
                     }
                 }
@@ -375,9 +492,15 @@ impl<'a> Module<'a> {
     }
 
     /// Whether a one-shot run has every call the program imports, with its type (`assertCallsOffered`).
-    fn calls_offered(&self) -> bool {
+    fn calls_offered(&self, dynamic: bool) -> bool {
         self.imports.iter().zip(&self.functions).all(|(&(module, name), &ty)| {
-            let (Some(expected), Some((params, results))) = (call_params(module, name), self.types.get(ty as usize)) else { return false };
+            if dynamic && module == "env" {
+                return meter::dl_function_arity(name).is_some();
+            }
+            let Some(expected) = call_params(module, name) else {
+                return dynamic && module == "wasi_snapshot_preview1";
+            };
+            let Some((params, results)) = self.types.get(ty as usize) else { return false };
             let returned: &[u8] = if name == "proc_exit" { &[] } else { &[I32] };
             params.len() == expected.len()
                 && params.iter().zip(expected.bytes()).all(|(&t, e)| t == if e == b'I' { I64 } else { I32 })

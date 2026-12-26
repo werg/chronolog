@@ -10,7 +10,7 @@
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologProgramLimits } from '@chronolog/records'
@@ -37,7 +37,7 @@ export interface Scenario {
   readonly writes?: readonly string[]
   /** Committed drive files (tree paths, `/mnt` stripped); parent directories are added. */
   readonly drive?: {
-    readonly files: Readonly<Record<string, string>>
+    readonly files: Readonly<Record<string, string | Uint8Array>>
     /** Files stored by reference (vfs `writeFile { casRef }`): text, or text and the size the entry records. */
     readonly refs?: Readonly<Record<string, string | { readonly text: string; readonly size: number }>>
     readonly dirs?: readonly string[]
@@ -84,7 +84,7 @@ export async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<S
     ops.push({ type: 'set', key: utf8(dir), value: utf8(JSON.stringify({ kind: 'dir', ino: dir === '/' ? 1 : ino++, path: dir, mode: 0o755, version: 1, updatedAtMs: at })) })
   }
   for (const [path, text] of Object.entries(drive.files).sort(([a], [b]) => (a < b ? -1 : 1))) {
-    const bytes = utf8(text)
+    const bytes = typeof text === 'string' ? utf8(text) : text
     const pf = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: 4096, onMissingCas: onMissing })
     pf.writeFrom(0, bytes)
     const pageRoot = casRef(pf.commit())
@@ -157,7 +157,7 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
       const value = answers.get(canonicalJson([topic, query]))
       return value === undefined ? { error: 'not_found' } : { value }
     },
-    moduleName: (_ref, bytes) => paths.get(bytesToHex(sha256Sync(bytes))) ?? 'missing.wasm',
+    moduleName: (_ref, bytes) => paths.get(bytesToHex(sha256Sync(bytes))) ?? (bytes.length > 0 ? `base64:${bytesToBase64(bytes)}` : 'missing.wasm'),
   }
 }
 

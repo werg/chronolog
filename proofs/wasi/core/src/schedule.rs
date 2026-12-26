@@ -68,6 +68,9 @@ struct Thread {
 
 struct Scheduled {
     parent: u32,
+    /// Each named by the process that began it. A child is in its parent's.
+    session: u32,
+    group: u32,
     end: Option<ProcessEnd>,
     /// Those that live, by their IDs, of the same numbers as the PIDs. The first one's is the process's PID.
     threads: BTreeSet<u32>,
@@ -170,7 +173,8 @@ impl ProcessSchedule {
     }
 
     fn process(&mut self, pid: u32, parent: u32, memory: u64) {
-        self.procs.insert(pid, Scheduled { parent, end: None, threads: BTreeSet::new(), memory, ended_at: 0, ends: BTreeMap::new() });
+        let (session, group) = self.place_of(parent).unwrap_or((pid, pid));
+        self.procs.insert(pid, Scheduled { parent, session, group, end: None, threads: BTreeSet::new(), memory, ended_at: 0, ends: BTreeMap::new() });
     }
     fn thread_of(&mut self, pid: u32, tid: u32, state: State) {
         self.procs.get_mut(&pid).expect("process").threads.insert(tid);
@@ -195,6 +199,66 @@ impl ProcessSchedule {
     }
     pub fn parent_of(&self, pid: u32) -> Option<u32> {
         self.procs.get(&pid).map(|p| p.parent).filter(|&p| p != 0)
+    }
+    /// The session and process group of a process that lives or that nobody has asked about.
+    pub fn place_of(&self, pid: u32) -> Option<(u32, u32)> {
+        self.procs.get(&pid).map(|p| (p.session, p.group))
+    }
+    fn within(&self, session: u32, group: u32) -> bool {
+        self.procs.values().any(|p| p.end.is_none() && p.group == group && p.session == session)
+    }
+    /// `pid` begins a session and a process group of its own, or leads one already. Not one that leads a group alone: others may be in that.
+    pub fn setsid(&mut self, pid: u32) -> bool {
+        let p = self.procs.get_mut(&pid).expect("process");
+        if p.session != pid {
+            if p.group == pid {
+                return false;
+            }
+            (p.session, p.group) = (pid, pid);
+        }
+        true
+    }
+    /// `pid` puts `target`, itself or a child, into the process group `group`, or into one that this begins. `Err(true)`: there is no such process.
+    pub fn setpgid(&mut self, pid: u32, target: u32, group: u32) -> Result<(), bool> {
+        let session = self.procs[&pid].session;
+        let Some(p) = self.procs.get(&target).filter(|p| p.end.is_none() && (target == pid || p.parent == pid)) else { return Err(true) };
+        if p.session != session || p.session == target || (group != target && !self.within(session, group)) {
+            return Err(false);
+        }
+        self.procs.get_mut(&target).expect("process").group = group;
+        Ok(())
+    }
+    /// Whether `pid` may start a child in the process group `group` (`starts_in`).
+    pub fn may_start_in(&self, pid: u32, group: i32) -> bool {
+        group == 0 || group == -1 || (group > 0 && self.within(self.procs[&pid].session, group as u32))
+    }
+    /// `child` has just started: into the process group `group`, or one of its own (0), or a session of its own (-1).
+    pub fn starts_in(&mut self, child: u32, group: i32) {
+        let p = self.procs.get_mut(&child).expect("process");
+        p.group = if group > 0 { group as u32 } else { child };
+        if group == -1 {
+            p.session = child;
+        }
+    }
+    /// Whom a signal is for that `pid` sends to `to`, as `kill` has it: a process, the group of `pid` (0), all but `pid` and the first
+    /// (-1), or the group -`to`. Those that live, by PID and `pid` last, since it may end. `None` where nobody is, not even one that has
+    /// ended and nobody has asked about.
+    pub fn targets(&self, pid: u32, to: i32) -> Option<Vec<u32>> {
+        let group = if to == 0 { self.procs[&pid].group } else { to.unsigned_abs() };
+        let mut some = false;
+        let mut live = Vec::new();
+        for (&at, p) in &self.procs {
+            if if to > 0 { at == group } else if to == -1 { at != pid && at != 1 } else { p.group == group } {
+                some = true;
+                if p.end.is_none() && at != pid {
+                    live.push(at);
+                }
+            }
+        }
+        if some && (to > 0 && group == pid || to <= 0 && to != -1 && self.procs[&pid].group == group) {
+            live.push(pid);
+        }
+        some.then_some(live)
     }
     pub fn children_of(&self, pid: u32) -> usize {
         self.procs.values().filter(|p| p.parent == pid).count()
@@ -551,48 +615,13 @@ impl ProcessSchedule {
         woke
     }
 
-    /// End another live process with a fatal signal (not the currently running one).
+    /// Ends another process that lives, by a signal. Whether it did.
     pub fn kill_other(&mut self, pid: u32, signal: i32) -> bool {
-        if !self.live(pid) {
-            return false;
+        let lives = self.live(pid);
+        if lives {
+            self.end(pid, ProcessEnd { exit_code: 0, signal: Some(signal) });
         }
-        let ended = ProcessEnd { exit_code: 0, signal: Some(signal) };
-        let tids: Vec<u32> = self.procs[&pid].threads.iter().copied().collect();
-        for tid in &tids {
-            self.ready.retain(|other| other != tid);
-            self.waiting.retain(|other| other != tid);
-            self.threads.remove(tid);
-        }
-        let held: Vec<PipeEnd> = self.procs[&pid].ends.keys().copied().collect();
-        let mem = self.procs[&pid].memory;
-        self.memory = self.memory.saturating_sub(mem);
-        self.ends += 1;
-        let ended_at = self.ends;
-        let p = self.procs.get_mut(&pid).expect("process");
-        p.threads.clear();
-        p.ends.clear();
-        p.memory = 0;
-        p.end = Some(ended);
-        p.ended_at = ended_at;
-        let parent = p.parent;
-        for proc in self.procs.values_mut() {
-            if proc.parent == pid {
-                proc.parent = 0;
-            }
-        }
-        for (pipe, end) in held {
-            if let Some(pp) = self.pipes.get_mut(&pipe) {
-                match end {
-                    End::Read => { pp.readers.remove(&pid); }
-                    End::Write => { pp.writers.remove(&pid); }
-                }
-                self.changed(pipe);
-            }
-        }
-        if parent != 0 {
-            self.wake_all(|t| t.of == parent && matches!(t.state, State::Waiting(Wait::Child(c)) if c == pid || c == ANY_CHILD));
-        }
-        true
+        lives
     }
 
     pub fn may_write(&mut self, pid: u32, pipe: u32, bytes: u64, wait: bool) -> Result<usize, Blocked> {

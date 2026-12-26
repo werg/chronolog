@@ -1,5 +1,8 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.js'
 import { FuelMeter } from './fuel.js'
-import { readFileSync } from 'node:fs'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -146,7 +149,7 @@ describe('wasi-proc-v3 process proof statements', () => {
     }
   }, 60_000)
 
-  it('proves no run of a program whose exceptions cannot be lowered, or that loads modules', async () => {
+  it('proves no run of a program whose exceptions cannot be lowered, and proves dynamic linking with byte-identical Rust ZK reference parity', async () => {
     const st = await scenarioStore(scenario('pipe-no-package'))
     const run = async (source: string) => {
       const program = casRef((await putBlobDag(st.cas, wat(source), 'public')).hash)
@@ -154,8 +157,109 @@ describe('wasi-proc-v3 process proof statements', () => {
     }
     await expect(run('(module (import "env" "t" (tag $t)) (memory (export "memory") 1) (func (export "_start") (throw $t)))'))
       .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:exceptions')
-    await expect(run('(module (import "env" "dlopen" (func (param i32 i32) (result i32))) (memory (export "memory") 1) (table (export "__indirect_function_table") 1 funcref) (func (export "_start")))'))
-      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:dynamic_linking')
+
+    // Build a real LLVM dylink.0 side module (.so) and dynamic main that exercises
+    // dlopen -> deduplication -> dlsym -> call_indirect -> dl_param_counts -> dlclose -> dlerror
+    // and assert byte-identical journals, outputs, reads, and fuel against `chronolog-wasi-prover run`!
+    const sideRaw = assembled(`(module
+      (import "env" "memory" (memory 0))
+      (import "env" "__indirect_function_table" (table 0 funcref))
+      (import "env" "__memory_base" (global $mb i32))
+      (import "env" "__table_base" (global $tb i32))
+      (import "env" "main_base" (func $main_base (result i32)))
+      (data (global.get $mb) "\\07\\00\\00\\00")
+      (func (export "__wasm_call_ctors")
+        (i32.store (global.get $mb) (i32.add (i32.load (global.get $mb)) (i32.const 1))))
+      (func (export "add_and_bump") (param $a i32) (param $b i32) (result i32)
+        (i32.add (i32.add (i32.add (local.get $a) (local.get $b)) (call $main_base)) (i32.load (global.get $mb))))
+    )`)
+    const dylinkName = [...utf8('dylink.0')]
+    const dylinkBody = [dylinkName.length, ...dylinkName, 1, 4, 16, 2, 0, 0]
+    const sideSo = new Uint8Array([...sideRaw.subarray(0, 8), 0, dylinkBody.length, ...dylinkBody, ...sideRaw.subarray(8)])
+
+    const mainWasm = assembled(`(module
+      (import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))
+      (import "env" "dlsym" (func $dlsym (param i32 i32) (result i32)))
+      (import "env" "dlclose" (func $dlclose (param i32) (result i32)))
+      (import "env" "dlerror" (func $dlerror (result i32)))
+      (import "env" "dl_param_counts" (func $dl_param_counts (param i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+      (type $add_ty (func (param i32 i32) (result i32)))
+      (memory (export "memory") 1 4)
+      (table (export "__indirect_function_table") 1 funcref)
+      (global $heap (mut i32) (i32.const 4096))
+      (data (i32.const 16) "/mnt/libcalc.so\\00")
+      (data (i32.const 64) "add_and_bump\\00")
+      (data (i32.const 128) "/mnt/missing.so\\00")
+      (func (export "aligned_alloc") (param $align i32) (param $size i32) (result i32)
+        (local $ptr i32)
+        (local.set $ptr (i32.and (i32.add (global.get $heap) (i32.sub (local.get $align) (i32.const 1))) (i32.xor (i32.sub (local.get $align) (i32.const 1)) (i32.const -1))))
+        (global.set $heap (i32.add (local.get $ptr) (local.get $size)))
+        (local.get $ptr))
+      (func (export "main_base") (result i32) (i32.const 100))
+      (func (export "_start")
+        (local $h1 i32) (local $h2 i32) (local $slot i32) (local $sum i32) (local $n i32)
+        (local.set $h1 (call $dlopen (i32.const 16) (i32.const 258)))
+        (local.set $h2 (call $dlopen (i32.const 16) (i32.const 2)))
+        (local.set $slot (call $dlsym (local.get $h1) (i32.const 64)))
+        (local.set $sum (call_indirect (type $add_ty) (i32.const 19) (i32.const 23) (local.get $slot)))
+        (local.set $n (call $dl_param_counts (i32.const 0) (i32.const 4) (i32.const 512)))
+        ;; Verify handle dedup, symbol lookup, call_indirect, dl_param_counts, dlclose refcount, and dlerror
+        (if (i32.ne (local.get $h1) (i32.const 2)) (then (call $proc_exit (i32.const 10))))
+        (if (i32.ne (local.get $h2) (i32.const 2)) (then (call $proc_exit (i32.const 11))))
+        (if (i32.ne (local.get $slot) (i32.const 1)) (then (call $proc_exit (i32.const 12))))
+        (if (i32.ne (local.get $sum) (i32.const 150)) (then (call $proc_exit (i32.const 13))))
+        (if (i32.ne (local.get $n) (i32.const 2)) (then (call $proc_exit (i32.const 14))))
+        (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 255)) (then (call $proc_exit (i32.const 15))))
+        (if (i32.ne (i32.load8_u (i32.const 513)) (i32.const 2)) (then (call $proc_exit (i32.const 16))))
+        (if (i32.ne (call $dlclose (local.get $h1)) (i32.const 0)) (then (call $proc_exit (i32.const 17))))
+        (if (i32.ne (call $dlclose (local.get $h2)) (i32.const 0)) (then (call $proc_exit (i32.const 18))))
+        (if (i32.ne (call $dlclose (local.get $h1)) (i32.const 1)) (then (call $proc_exit (i32.const 19))))
+        (if (i32.eqz (call $dlerror)) (then (call $proc_exit (i32.const 20))))
+        (if (i32.ne (call $dlerror) (i32.const 0)) (then (call $proc_exit (i32.const 21))))
+        (if (i32.ne (call $dlopen (i32.const 128) (i32.const 2)) (i32.const 0)) (then (call $proc_exit (i32.const 22))))
+        (if (i32.eqz (call $dlerror)) (then (call $proc_exit (i32.const 23))))
+        (i32.store (i32.const 600) (i32.const 0x4b4f6c64)) ;; "dlOK"
+        (i32.store8 (i32.const 604) (i32.const 10))
+        (i32.store (i32.const 608) (i32.const 600))
+        (i32.store (i32.const 612) (i32.const 5))
+        (drop (call $fd_write (i32.const 1) (i32.const 608) (i32.const 1) (i32.const 616)))
+        (call $proc_exit (i32.const 0)))
+    )`)
+
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const treeRoot = await seedDrive(cas, { files: { '/libcalc.so': sideSo } })
+    const program = casRef((await putBlobDag(cas, mainWasm, 'public')).hash)
+    const dynRun = await runWasiProcessForProof({
+      cas,
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 20_000_000, maxMemoryBytes: 16 * 1024 * 1024 },
+      inputs: { args: ['dyn-parity'], cwd: '/mnt', timeMs: 1_765_584_000_000, intentId: '0'.repeat(64) },
+      context: { drive: { treeRoot } },
+      partition: 'public',
+    })
+    expect(dynRun.statement.outcome).toBe('exit')
+    expect(dynRun.output).toMatchObject({ exitCode: 0, stdout: 'dlOK\n' })
+    expect(Object.keys(dynRun.observed.entries)).toContain('/libcalc.so')
+    expect(Object.keys(dynRun.observed.entries)).toContain('/missing.so')
+
+    // Differential parity against native Rust ZK prover (`chronolog-wasi-prover run`)!
+    const proverCandidates = [
+      new URL('../../../proofs/wasi/target/debug/chronolog-wasi-prover', import.meta.url).pathname,
+      new URL('../../../proofs/wasi/target/release/chronolog-wasi-prover', import.meta.url).pathname,
+    ]
+    const proverBin = proverCandidates.find(p => existsSync(p))
+    if (proverBin !== undefined) {
+      const dir = ownedTempDir('chronolog-dylink-')
+      try {
+        const reqPath = join(dir, 'request.json')
+        writeFileSync(reqPath, JSON.stringify(dynRun.input))
+        const rustJournal = execFileSync(proverBin, ['run', reqPath], { encoding: 'utf8' }).trim()
+        expect(rustJournal).toBe(dynRun.journal)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
   })
 
   it('charges the exact fuel the runtime meter consumed, across query restarts', async () => {

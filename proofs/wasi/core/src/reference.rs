@@ -52,6 +52,9 @@ impl wasmi::errors::HostError for HostStop {}
 struct Program {
     module: Module,
     segments_fit: bool,
+    /// Whether this is a dynamically-linked main (`env.{dlopen,...}`).
+    dynamic: bool,
+    max_memory_bytes: u64,
     /// The runtime may have to run it whole (`may_run_whole`).
     whole: bool,
     forks: bool,
@@ -84,7 +87,15 @@ impl Ctx {
         }
         let forks = calls(&module, "fork");
         let whole = crate::admission::may_run_whole(bytes, child).unwrap_or(true);
-        Ok(Rc::new(Program { module, segments_fit: admitted.segments_fit, whole, forks, globals }))
+        Ok(Rc::new(Program {
+            module,
+            segments_fit: admitted.segments_fit,
+            dynamic: admitted.dynamic,
+            max_memory_bytes: memory,
+            whole,
+            forks,
+            globals,
+        }))
     }
     fn child(&self, sh: &Shared, exe: usize) -> Result<Rc<Program>, Stop> {
         let of = &sh.executables[exe];
@@ -169,6 +180,55 @@ struct Data {
     /// The program's `wasi_thread_start`.
     entry: Option<Func>,
     whole: bool,
+    /// Dynamic linker runtime for a `dylink.0` main program.
+    dylink: Option<crate::dylink::runtime::DynamicLinkRuntime>,
+}
+
+fn dl_call_dlopen(caller: Caller<'_, Data>, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
+    crate::dylink::runtime::call_dl(caller, "dlopen", params, results)
+}
+fn dl_call_dlsym(caller: Caller<'_, Data>, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
+    crate::dylink::runtime::call_dl(caller, "dlsym", params, results)
+}
+fn dl_call_dlclose(caller: Caller<'_, Data>, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
+    crate::dylink::runtime::call_dl(caller, "dlclose", params, results)
+}
+fn dl_call_dlerror(caller: Caller<'_, Data>, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
+    crate::dylink::runtime::call_dl(caller, "dlerror", params, results)
+}
+fn dl_call_dl_param_counts(caller: Caller<'_, Data>, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
+    crate::dylink::runtime::call_dl(caller, "dl_param_counts", params, results)
+}
+
+impl crate::dylink::runtime::DlStoreData for Data {
+    fn dl_take_state(&mut self) -> (Shared, Process, crate::dylink::runtime::DynamicLinkRuntime) {
+        (
+            self.shared.take().expect("shared"),
+            self.process.take().expect("process"),
+            self.dylink.take().expect("dylink"),
+        )
+    }
+    fn dl_put_state(&mut self, sh: Shared, proc: Process, dl: crate::dylink::runtime::DynamicLinkRuntime) {
+        self.shared = Some(sh);
+        self.process = Some(proc);
+        self.dylink = Some(dl);
+    }
+    fn dl_engine(&self) -> Engine {
+        self.ctx.engine.clone()
+    }
+    fn dl_make_host_error(stop: Stop) -> Error {
+        Error::host(HostStop::By(stop))
+    }
+    fn dl_dl_import_handler(name: &'static str) -> fn(Caller<'_, Self>, &[Val], &mut [Val]) -> Result<(), Error> {
+        match name {
+            "dlopen" => dl_call_dlopen,
+            "dlsym" => dl_call_dlsym,
+            "dlclose" => dl_call_dlclose,
+            "dlerror" => dl_call_dlerror,
+            "dl_param_counts" => dl_call_dl_param_counts,
+            _ => unreachable!("unknown dl function {name}"),
+        }
+    }
 }
 
 impl Data {
@@ -511,6 +571,7 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
             globals: Vec::new(),
             entry: None,
             whole: program.whole,
+            dylink: None,
         },
     );
     let mut linker = <Linker<Data>>::new(store.engine());
@@ -519,6 +580,31 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
         let ExternType::Func(ty) = import.ty() else {
             return Err(Stop::Fault(alloc::format!("LinkError: non-function import {module}.{field}")));
         };
+        if program.dynamic && module == "env" && crate::dylink::is_dl_import(field) {
+            let static_name = match field {
+                "dlopen" => "dlopen",
+                "dlsym" => "dlsym",
+                "dlclose" => "dlclose",
+                "dlerror" => "dlerror",
+                "dl_param_counts" => "dl_param_counts",
+                _ => unreachable!(),
+            };
+            linker
+                .func_new(module, field, ty.clone(), <Data as crate::dylink::runtime::DlStoreData>::dl_dl_import_handler(static_name))
+                .map_err(|e| Stop::Fault(alloc::format!("LINK: {e}")))?;
+            continue;
+        }
+        if program.dynamic && module == "wasi_snapshot_preview1" && crate::host::call_params(module, field).is_none() {
+            linker
+                .func_new(module, field, ty.clone(), |_caller: Caller<'_, Data>, _params: &[Val], results: &mut [Val]| {
+                    if let Some(slot) = results.first_mut() {
+                        *slot = Val::I32(52); // ERRNO_NOSYS (completeWasiImports)
+                    }
+                    Ok(())
+                })
+                .map_err(|e| Stop::Fault(alloc::format!("LINK: {e}")))?;
+            continue;
+        }
         let (m, f): (Arc<str>, Arc<str>) = (module.into(), field.into());
         linker
             .func_new(module, field, ty.clone(), move |mut caller: Caller<'_, Data>, params: &[Val], results: &mut [Val]| {
@@ -551,6 +637,26 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
     (store.data_mut().memory, store.data_mut().fuel) = (memory, fuel);
     if let Some(d) = depth {
         let _ = d.set(&mut store, Val::I32(0));
+    }
+    if program.dynamic {
+        let mem = memory.ok_or_else(|| Stop::ModuleRejected)?;
+        let table = instance.get_table(&store, "__indirect_function_table").ok_or_else(|| Stop::ModuleRejected)?;
+        let fuel_g = fuel.ok_or_else(|| Stop::Fault("LINK: missing fuel global".into()))?;
+        let depth_g = depth.ok_or_else(|| Stop::Fault("LINK: missing depth global".into()))?;
+        let grow_g = grow.ok_or_else(|| Stop::Fault("LINK: missing grow global".into()))?;
+        let exn_g = instance.get_global(&store, crate::dylink::WASM_EXCEPTION_GLOBAL);
+        let table_len = table.size(&store) as u32;
+        store.data_mut().dylink = Some(crate::dylink::runtime::DynamicLinkRuntime::new(
+            instance,
+            mem,
+            table,
+            fuel_g,
+            depth_g,
+            grow_g,
+            exn_g,
+            table_len,
+            program.max_memory_bytes,
+        ));
     }
     let function = |name| match instance.get_export(&store, name) {
         Some(Extern::Func(f)) => Some(f),
@@ -876,7 +982,7 @@ impl Job {
                 }
                 return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(sig) }));
             }
-            Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
+            Turn::Start { exe, launch, mut table, max_fuel, group, pid_out } => {
                 let program = self.ctx.child(&self.sh, exe);
                 let program = self.sh.started(program, |p| p.segments_fit && p.starts())?;
                 let ends = self.sh.pipe_ends(&table);
@@ -886,6 +992,9 @@ impl Job {
                         live.answer(errno(refused), Vec::new());
                     }
                     Ok(child) => {
+                        if let Some(group) = group {
+                            self.sh.schedule.starts_in(child, group);
+                        }
                         self.sh.belongs_to(&mut table, child as i32);
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());

@@ -174,6 +174,14 @@ pub struct DirItem {
     pub name: String,
     pub kind: NodeKind,
     pub ino: i64,
+    pub fifo: bool,
+}
+
+/// The bits of a mode that say what a file is, and what they are for a FIFO: an empty file with these.
+pub const MODE_TYPE: i64 = 0o170_000;
+pub const MODE_FIFO: i64 = 0o010_000;
+pub fn is_fifo(kind: NodeKind, mode: i64) -> bool {
+    kind == NodeKind::File && mode & MODE_TYPE == MODE_FIFO
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -889,7 +897,7 @@ impl Vfs {
 
     pub fn readdir(&mut self, raw: &str) -> Result<Option<Vec<DirItem>>, Stop> {
         let Some((ns, sub)) = self.place(raw)? else { return Ok(None) };
-        let item = |name: &str, kind: NodeKind, ino: i64| DirItem { name: String::from(name), kind, ino };
+        let item = |name: &str, kind: NodeKind, ino: i64| DirItem { name: String::from(name), kind, ino, fifo: false };
         Ok(match ns {
             Ns::Root if self.log_files => return Err(Stop::Unsupported(String::from("the log as files (/)"))),
             Ns::Root if self.posix => Some(alloc::vec![
@@ -916,7 +924,7 @@ impl Vfs {
                         let mut out: Vec<DirItem> = nodes
                             .iter()
                             .filter(|(p, _)| **p != sub && p.starts_with(&prefix) && !p[prefix.len()..].contains('/'))
-                            .map(|(p, n)| item(&p[prefix.len()..], n.kind, n.ino))
+                            .map(|(p, n)| DirItem { fifo: is_fifo(n.kind, n.mode), ..item(&p[prefix.len()..], n.kind, n.ino) })
                             .collect();
                         out.sort_by(|a, b| js_cmp(&a.name, &b.name));
                         Some(out)
@@ -980,7 +988,7 @@ impl Vfs {
                 if st.kind != NodeKind::Dir {
                     return Ok(None);
                 }
-                let mut by_name: BTreeMap<String, (NodeKind, i64)> = BTreeMap::new();
+                let mut by_name: BTreeMap<String, (NodeKind, i64, bool)> = BTreeMap::new();
                 if !self.mnt_deleted_anc(&sub) {
                     let mut names = self.prolly_children(&sub)?;
                     // The names the run's moves put there, after the committed ones
@@ -995,17 +1003,18 @@ impl Vfs {
                             continue;
                         }
                         if let Some(ce) = self.record_mnt_read(&child)? {
-                            by_name.insert(name.clone(), (NodeKind::from_entry(&ce.kind), ce.ino.unwrap_or(10)));
+                            let kind = NodeKind::from_entry(&ce.kind);
+                            by_name.insert(name.clone(), (kind, ce.ino.unwrap_or(10), is_fifo(kind, ce.mode.unwrap_or(0))));
                         }
                     }
                 }
                 let prefix = if sub == "/" { String::from("/") } else { alloc::format!("{sub}/") };
                 for (p, o) in &self.mnt_overlay {
                     if *p != sub && p.starts_with(&prefix) && !p[prefix.len()..].contains('/') {
-                        by_name.insert(String::from(&p[prefix.len()..]), (o.kind, o.ino));
+                        by_name.insert(String::from(&p[prefix.len()..]), (o.kind, o.ino, is_fifo(o.kind, o.mode)));
                     }
                 }
-                let mut out: Vec<DirItem> = by_name.into_iter().map(|(name, (kind, ino))| DirItem { name, kind, ino }).collect();
+                let mut out: Vec<DirItem> = by_name.into_iter().map(|(name, (kind, ino, fifo))| DirItem { name, kind, ino, fifo }).collect();
                 out.sort_by(|a, b| js_cmp(&a.name, &b.name));
                 Some(out)
             }
@@ -1022,6 +1031,7 @@ impl Vfs {
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
+        let mode = if is_fifo(st.kind, st.mode) { MODE_FIFO | mode } else { mode };
         let map = match ns {
             Ns::Tmp => &mut self.tmp_nodes,
             Ns::Nix => &mut self.nix_nodes,

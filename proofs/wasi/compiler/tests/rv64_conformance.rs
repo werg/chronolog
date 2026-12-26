@@ -1091,7 +1091,7 @@ impl Rv64Job {
                 }
                 return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(sig) }));
             }
-            Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
+            Turn::Start { exe, launch, mut table, max_fuel, group, pid_out } => {
                 let of = self.ctx.child(&self.sh, exe);
                 let (compiled, image) = self.sh.started(of, |(c, _)| c.header.segments_fit && c.header.start_func.is_some())?;
                 let ends = self.sh.pipe_ends(&table);
@@ -1101,6 +1101,9 @@ impl Rv64Job {
                         live.answer_pending(errno(refused), &[]);
                     }
                     Ok(child) => {
+                        if let Some(group) = group {
+                            self.sh.schedule.starts_in(child, group);
+                        }
                         self.sh.belongs_to(&mut table, child as i32);
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
@@ -1543,4 +1546,71 @@ fn rv64im_matches_ir_across_200_fuzzed_modules() {
         );
     }
     eprintln!("RV64IM vs IR differential fuzz: 200/200 byte-identical journals (total_rv64_cycles={total_cycles})");
+}
+
+#[test]
+fn rv64im_mode_b_aot_posix_ipc_and_fixtures_parity() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
+    let cases: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("cases.json")).unwrap()).unwrap();
+    let cases = cases.as_array().unwrap();
+    let cfg = Rv64Config { unaligned_memory: false };
+
+    // 1. Verify posix-shared-memory, posix-passing-forked, posix-passing-bytes in strict RV64IM Mode B AOT
+    // produce byte-identical journals to BOTH the TypeScript runtime (cases.json) and SP1 IR exec.
+    for target_name in ["posix-shared-memory", "posix-passing-forked", "posix-passing-bytes"] {
+        let case = cases
+            .iter()
+            .find(|c| c["name"].as_str() == Some(target_name))
+            .unwrap_or_else(|| panic!("missing case {target_name} in cases.json"));
+        let expected_journal = case["journal"].as_str().expect("expected journal").as_bytes();
+        let (inv_rv, wasm_rv) = request_value(&case["input"], &dir).unwrap();
+        let (inv_ir, wasm_ir) = request_value(&case["input"], &dir).unwrap();
+        let (rv_fin, cycles, helpers) = run_rv64(inv_rv, &wasm_rv, cfg).unwrap_or_else(|e| {
+            panic!("{target_name}: rv64im failed: {e}");
+        });
+        let ir_fin = chronolog_wasm_compiler::exec::run(inv_ir, &wasm_ir).unwrap();
+        assert_eq!(
+            rv_fin.journal, expected_journal,
+            "{target_name}: RV64IM journal != TS runtime:\n  TS  {}\n  RV  {}",
+            String::from_utf8_lossy(expected_journal),
+            String::from_utf8_lossy(&rv_fin.journal)
+        );
+        assert_eq!(
+            rv_fin.journal, ir_fin.journal,
+            "{target_name}: RV64IM journal != SP1 IR"
+        );
+        eprintln!("RV64IM Mode B AOT {target_name}: PASS (cycles={cycles}, helpers={helpers})");
+    }
+
+    // 2. Verify real C binary `posix_ipc_c.wasm` (fork + Unix socket + SCM_RIGHTS + MAP_SHARED + SIGUSR1)
+    // in strict RV64IM Mode B AOT matches SP1 IR bit-for-bit!
+    let wasm = std::fs::read(dir.join("posix_ipc_c.wasm")).expect("read posix_ipc_c.wasm");
+    let make_inv = || Invocation {
+        args: vec!["posix_ipc".to_string()],
+        env: vec![],
+        cwd: "/tmp".to_string(),
+        stdin: vec![],
+        time_ms: 1_765_584_000_000,
+        intent_id: "42".repeat(32),
+        max_fuel: 100_000_000,
+        max_memory_bytes: 16 * 1024 * 1024,
+        salt: [0x11; 32],
+        processes: Some("posix-processes-v1".to_string()),
+        ..Default::default()
+    };
+    let (rv_fin, cycles, helpers) = run_rv64(make_inv(), &wasm, cfg).expect("rv64im posix_ipc_c");
+    let ir_fin = chronolog_wasm_compiler::exec::run(make_inv(), &wasm).expect("ir posix_ipc_c");
+    assert!(
+        rv_fin.output.contains("C_POSIX_OK sig=10 shm=1379 msg=ACK:C_POSIX_IPC\\n"),
+        "unexpected posix_ipc_c output: {}",
+        rv_fin.output
+    );
+    assert_eq!(
+        rv_fin.journal, ir_fin.journal,
+        "posix_ipc_c.wasm: RV64IM journal != SP1 IR:\n  ir {}\n  rv {}",
+        String::from_utf8_lossy(&ir_fin.journal),
+        String::from_utf8_lossy(&rv_fin.journal)
+    );
+    eprintln!("RV64IM Mode B AOT posix_ipc_c.wasm: PASS (cycles={cycles}, helpers={helpers})");
 }

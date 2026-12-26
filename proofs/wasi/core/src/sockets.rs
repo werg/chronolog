@@ -32,6 +32,8 @@ pub const FILETYPE_SOCKET_STREAM: u8 = 6;
 pub enum EndpointKind {
     Read,
     Write,
+    /// A FIFO that is open to read and to write.
+    Both,
     Socket,
 }
 
@@ -70,6 +72,11 @@ pub struct Endpoint {
     /// The descriptors on their way to it, the first ones first, and how much has been read since there were any.
     pub passed: VecDeque<PassedWith>,
     pub taken: u64,
+    /// The path of the FIFO it is of, empty once that is removed.
+    pub fifo: Option<String>,
+    /// Nobody has had the FIFO's other side open since this one is, and so its end of the pipe is kept. The number of a
+    /// pipe that is written to by nobody once somebody has, for which `fifo_opened` waits.
+    pub alone: Option<u32>,
     /// How many descriptors each process has for it (0: one that is about to start). `refs` counts those on their way, too.
     pub holders: BTreeMap<i32, u32>,
 }
@@ -90,6 +97,13 @@ impl Endpoint {
             out.push((p, PipeSide::Write));
         }
         out
+    }
+
+    /// The ends that are kept for it while it is alone at its FIFO.
+    pub fn alone_ends(&self) -> Vec<PipeEnd> {
+        let Some(alone) = self.alone else { return Vec::new() };
+        let other = if self.kind == EndpointKind::Read { (self.reads.expect("reads"), PipeSide::Write) } else { (self.writes.expect("writes"), PipeSide::Read) };
+        alloc::vec![(alone, PipeSide::Write), other]
     }
 
     pub fn turned(&self, write: bool) -> bool {
@@ -161,9 +175,23 @@ impl Net {
         self.endpoints.insert(id, Endpoint {
             id, kind, domain: 0, sock_type: STREAM, refs: 1, reads, writes,
             address: None, bound: false, peer_address: None, lost: false,
-            peer: None, backlog: None, pending: Vec::new(), passed: VecDeque::new(), taken: 0, holders: BTreeMap::new(),
+            peer: None, backlog: None, pending: Vec::new(), passed: VecDeque::new(), taken: 0, fifo: None, alone: None, holders: BTreeMap::new(),
         });
         id
+    }
+
+    /// An endpoint of the FIFO at `path`, whose pipe is `pipe`.
+    pub fn create_fifo_end(&mut self, kind: EndpointKind, path: &str, pipe: u32) -> u32 {
+        let id = self.create_socket(0, STREAM, (kind != EndpointKind::Write).then_some(pipe), (kind != EndpointKind::Read).then_some(pipe));
+        let ep = self.endpoints.get_mut(&id).expect("endpoint");
+        ep.kind = kind;
+        ep.fifo = Some(String::from(path));
+        id
+    }
+
+    /// `LocalNetwork.fifo`: those of the FIFO at `path`.
+    pub fn fifo(&self, path: &str) -> Vec<u32> {
+        self.endpoints.values().filter(|ep| ep.fifo.as_deref() == Some(path)).map(|ep| ep.id).collect()
     }
 
     pub fn create_socket(&mut self, domain: i32, sock_type: i32, reads: Option<u32>, writes: Option<u32>) -> u32 {
@@ -172,7 +200,7 @@ impl Net {
         self.endpoints.insert(id, Endpoint {
             id, kind: EndpointKind::Socket, domain, sock_type, refs: 1, reads, writes,
             address: None, bound: false, peer_address: None, lost: false,
-            peer: None, backlog: None, pending: Vec::new(), passed: VecDeque::new(), taken: 0, holders: BTreeMap::new(),
+            peer: None, backlog: None, pending: Vec::new(), passed: VecDeque::new(), taken: 0, fifo: None, alone: None, holders: BTreeMap::new(),
         });
         id
     }
@@ -278,6 +306,7 @@ impl Net {
                     self.bound.remove(&place_of(ep.domain, ep.sock_type, address));
                 }
             }
+            ends.extend(ep.alone_ends());
             less.extend(ep.pending.iter().map(|&queued| (queued, true)));
             for fd in ep.passed.into_iter().flat_map(|batch| batch.fds) {
                 self.under_way -= 1;

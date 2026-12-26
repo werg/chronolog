@@ -76,6 +76,27 @@ const ALLOWED_PROC_IMPORTS: &[&str] = &[
     "spawn", "last_out_len", "read_last_out", "poll_event", "await_input",
     "tty_size", "present_frame", "zk_verify",
 ];
+/// Dynamic-linking host functions imported from `env` (`DL_FUNCTIONS` in `wasm-instrumentation.ts`):
+/// `(name, i32_param_count)`, each returning one `i32`.
+pub const DL_FUNCTIONS: &[(&str, usize)] = &[
+    ("dlopen", 2),
+    ("dlsym", 2),
+    ("dlclose", 1),
+    ("dlerror", 0),
+    ("dl_param_counts", 3),
+];
+
+pub fn dl_function_arity(name: &str) -> Option<usize> {
+    DL_FUNCTIONS.iter().find(|&&(n, _)| n == name).map(|&(_, arity)| arity)
+}
+
+/// How a module participates in LLVM `dylink.0` dynamic linking.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LinkingMode {
+    None,
+    Main,
+    Side,
+}
 
 const FLOAT32_NAN_OPS: &[u8] = &[0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0xb6];
 const FLOAT64_NAN_OPS: &[u8] = &[0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xbb];
@@ -520,6 +541,8 @@ struct FunctionMetering<'a> {
     memory_max_pages: i64,
     result_block_type: &'a [u8],
     parameter_weight: u64,
+    /// For `LinkingMode::Side`, defined globals (`idx >= imported_globals`) shift up by 3.
+    global_shift_from: Option<u32>,
 }
 
 #[allow(unused_assignments)]
@@ -612,7 +635,14 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
             segment.push(0x22);
             encode_u32(&mut segment, scratch_i32);
         }
-        segment.extend_from_slice(&body[start..r.pos]);
+        if let (Some(from), 0x23 | 0x24) = (m.global_shift_from, op) {
+            let mut gr = Reader::new(&body[start + 1..r.pos]);
+            let idx = gr.u32()?;
+            segment.push(op);
+            encode_u32(&mut segment, if idx >= from { idx + 3 } else { idx });
+        } else {
+            segment.extend_from_slice(&body[start..r.pos]);
+        }
         if op == 0x40 {
             grow_check_sequence(&mut segment, m.grow_global, scratch_i32, scratch_grow, m.memory_max_pages);
         }
@@ -680,6 +710,35 @@ pub struct Metered {
 /// `instrumentWasmModule(bytes, { allowWasiImports, allowProcImports, memoryMaxBytes })`.
 /// `validate` stands in for `WebAssembly.validate`.
 pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) -> bool) -> R<Metered> {
+    instrument_with(bytes, memory_max_bytes, LinkingMode::None, validate)
+}
+
+/// Shift exported global indices `>= from` up by 3 for a `LinkingMode::Side` module.
+fn shift_export_globals(body: &[u8], from: u32) -> R<Vec<u8>> {
+    let mut r = Reader::new(body);
+    let n = r.u32()?;
+    let mut out = Vec::with_capacity(body.len() + 8);
+    encode_u32(&mut out, n);
+    for _ in 0..n {
+        let name = r.vector()?;
+        let kind = r.byte()?;
+        let index = r.u32()?;
+        encode_u32(&mut out, name.len() as u32);
+        out.extend_from_slice(name);
+        out.push(kind);
+        encode_u32(&mut out, if kind == 3 && index >= from { index + 3 } else { index });
+    }
+    Ok(out)
+}
+
+/// `instrumentWasmModule(bytes, { allowWasiImports, allowProcImports, memoryMaxBytes, linking })`.
+pub fn instrument_with(
+    bytes: &[u8],
+    memory_max_bytes: u64,
+    linking: LinkingMode,
+    validate: impl Fn(&[u8]) -> bool,
+) -> R<Metered> {
+    let side = linking == LinkingMode::Side;
     let clamp_pages: u64 = memory_max_bytes / 65_536;
     if bytes.len() < 8 || bytes[0..4] != [0x00, 0x61, 0x73, 0x6d] {
         return rej("bad_magic");
@@ -707,6 +766,7 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
     let mut type_results: Vec<Vec<u8>> = Vec::new();
     let mut type_has_v128: Vec<bool> = Vec::new();
     let mut imported_funcs: u32 = 0;
+    let mut imported_globals: u32 = 0;
     let mut func_types: Vec<u32> = Vec::new();
     let mut defined_globals: u32 = 0;
     let mut has_tag_section = false;
@@ -715,6 +775,7 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
     let mut export_names: Vec<&str> = Vec::new();
     let mut code_bodies: Option<Vec<&[u8]>> = None;
     let mut memory_section: Option<Vec<u8>> = None;
+    let mut import_section: Option<Vec<u8>> = None;
 
     let memory_limits = |reader: &mut Reader, memories: &mut u32, max_out: &mut u64| -> R<Vec<u8>> {
         *memories += 1;
@@ -735,6 +796,22 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
         encode_u32(&mut out, lim.min);
         encode_u32(&mut out, max_pages as u32);
         Ok(out)
+    };
+
+    let append_side_counter_imports = |buf: &mut Vec<u8>| {
+        for &(name, ty) in &[
+            (WASM_FUEL_GLOBAL_EXPORT, 0x7eu8),
+            (WASM_DEPTH_GLOBAL_EXPORT, 0x7fu8),
+            (WASM_GROW_REFUSED_GLOBAL_EXPORT, 0x7fu8),
+        ] {
+            buf.push(3);
+            buf.extend_from_slice(b"env");
+            encode_u32(buf, name.len() as u32);
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0x03);
+            buf.push(ty);
+            buf.push(0x01);
+        }
     };
 
     for &(id, body) in &sections {
@@ -776,22 +853,58 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
             }
             2 => {
                 let n = s.u32()?;
+                let mut rewritten = if side {
+                    let mut v = Vec::with_capacity(body.len() + 96);
+                    encode_u32(&mut v, n + 3);
+                    Some(v)
+                } else {
+                    None
+                };
                 for _ in 0..n {
+                    let import_start = s.pos;
                     let module = s.name()?;
                     let field = s.name()?;
                     let kind = s.byte()?;
                     if kind == 4 {
                         return rej("tag_import_forbidden");
                     }
+                    if side && module == "env" && kind == 0x02 && field == "memory" {
+                        memory_limits(&mut s, &mut memories, &mut memory_max_bytes_out)?;
+                        if let Some(ref mut v) = rewritten {
+                            v.extend_from_slice(&body[import_start..s.pos]);
+                        }
+                        continue;
+                    }
+                    if side && module == "env" && kind == 0x01 && field == "__indirect_function_table" {
+                        if !is_ref(s.byte()?) {
+                            return rej("table_type");
+                        }
+                        read_limits(&mut s, true)?;
+                        if let Some(ref mut v) = rewritten {
+                            v.extend_from_slice(&body[import_start..s.pos]);
+                        }
+                        continue;
+                    }
+                    if side && (module == "env" || module == "GOT.mem" || module == "GOT.func") && kind == 0x03 {
+                        read_val_type(&mut s)?;
+                        s.byte()?;
+                        imported_globals += 1;
+                        if let Some(ref mut v) = rewritten {
+                            v.extend_from_slice(&body[import_start..s.pos]);
+                        }
+                        continue;
+                    }
                     let allowed_chronolog = module == "chronolog" && kind == 0 && ALLOWED_CHRONOLOG_IMPORTS.contains(&field);
                     let allowed_wasi = module == "wasi_snapshot_preview1" && kind == 0;
                     let allowed_ext = module == "wasi_ext" && kind == 0;
+                    let allowed_dl = linking != LinkingMode::None && module == "env" && kind == 0 && dl_function_arity(field).is_some();
+                    let allowed_side = side && module == "env" && kind == 0;
                     let allowed_proc = module == "chronolog_proc" && kind == 0 && ALLOWED_PROC_IMPORTS.contains(&field);
-                    if !allowed_chronolog && !allowed_wasi && !allowed_proc && !allowed_ext {
+                    if !allowed_chronolog && !allowed_wasi && !allowed_proc && !allowed_ext && !allowed_dl && !allowed_side {
                         return Err(Rejected(format!("import_forbidden:{module}.{field}")));
                     }
                     let ty = s.u32()? as usize;
-                    if type_has_v128.get(ty).copied() == Some(true) {
+                    if !allowed_side && type_has_v128.get(ty).copied() == Some(true) {
                         return rej("v128_boundary");
                     }
                     if allowed_ext {
@@ -809,8 +922,30 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
                             return Err(Rejected(format!("import_signature:{module}.{field}")));
                         }
                     }
+                    if allowed_dl {
+                        let arity = dl_function_arity(field).unwrap();
+                        let ok = match (type_param_bytes.get(ty), type_results.get(ty)) {
+                            (Some(params), Some(results)) => {
+                                params.len() == arity
+                                    && params.iter().all(|&t| t == 0x7f)
+                                    && results.len() == 1
+                                    && results[0] == 0x7f
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            return Err(Rejected(format!("import_signature:{module}.{field}")));
+                        }
+                    }
                     func_types.push(ty as u32);
                     imported_funcs += 1;
+                    if let Some(ref mut v) = rewritten {
+                        v.extend_from_slice(&body[import_start..s.pos]);
+                    }
+                }
+                if let Some(mut v) = rewritten {
+                    append_side_counter_imports(&mut v);
+                    import_section = Some(v);
                 }
             }
             3 => {
@@ -859,7 +994,7 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
                         return rej("tag_export_forbidden");
                     }
                     let index = s.u32()? as usize;
-                    if kind == 0 {
+                    if kind == 0 && !side {
                         if let Some(&ty) = func_types.get(index) {
                             if type_has_v128.get(ty as usize).copied() == Some(true) {
                                 return rej("v128_boundary");
@@ -902,9 +1037,9 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
         return rej("function_code_mismatch");
     }
 
-    let fuel_global = defined_globals;
-    let depth_global = defined_globals + 1;
-    let grow_global = defined_globals + 2;
+    let fuel_global = if side { imported_globals } else { defined_globals };
+    let depth_global = fuel_global + 1;
+    let grow_global = fuel_global + 2;
     let new_globals: [[u8; 5]; 3] = [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]];
     let export_entry = |name: &str, index: u32| -> Vec<u8> {
         let mut e = Vec::new();
@@ -979,8 +1114,16 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
             _ => u32::from(id) * 10,
         }
     };
-    let mut global_done = false;
-    let mut export_done = false;
+    let mut import_done = !side;
+    let mut global_done = side;
+    let mut export_done = side;
+    let side_imports_only: Vec<u8> = if side && import_section.is_none() {
+        let mut v = alloc::vec![3u8];
+        append_side_counter_imports(&mut v);
+        v
+    } else {
+        Vec::new()
+    };
     let globals_only: Vec<u8> = {
         let mut v = alloc::vec![3u8];
         for g in &new_globals {
@@ -995,7 +1138,11 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
         }
         v
     };
-    let emit_missing_before = |out: &mut Vec<u8>, id: u8, global_done: &mut bool, export_done: &mut bool| {
+    let emit_missing_before = |out: &mut Vec<u8>, id: u8, import_done: &mut bool, global_done: &mut bool, export_done: &mut bool| {
+        if !*import_done && rank(id) > 20 {
+            emit(out, 2, &[&side_imports_only]);
+            *import_done = true;
+        }
         if !*global_done && rank(id) > 60 {
             emit(out, 6, &[&globals_only]);
             *global_done = true;
@@ -1011,23 +1158,35 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
         if id == 0 {
             continue;
         }
-        emit_missing_before(&mut out, id, &mut global_done, &mut export_done);
+        emit_missing_before(&mut out, id, &mut import_done, &mut global_done, &mut export_done);
         if id == 1 && !extra_types.is_empty() {
             let entries: Vec<&[u8]> = extra_types.iter().map(|t| t.as_slice()).collect();
             let v = append_entries(body, &entries)?;
             emit(&mut out, 1, &[&v]);
             continue;
         }
-        if id == 6 {
+        if id == 2 {
+            if let Some(sec) = &import_section {
+                emit(&mut out, 2, &[sec]);
+                import_done = true;
+                continue;
+            }
+        }
+        if id == 6 && !side {
             let v = append_entries(body, &global_entries)?;
             emit(&mut out, 6, &[&v]);
             global_done = true;
             continue;
         }
         if id == 7 {
-            let v = append_entries(body, &export_entries)?;
-            emit(&mut out, 7, &[&v]);
-            export_done = true;
+            if side {
+                let shifted = shift_export_globals(body, imported_globals)?;
+                emit(&mut out, 7, &[&shifted]);
+            } else {
+                let v = append_entries(body, &export_entries)?;
+                emit(&mut out, 7, &[&v]);
+                export_done = true;
+            }
             continue;
         }
         if id == 5 {
@@ -1053,6 +1212,7 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
                             memory_max_pages: (memory_max_bytes_out / 65_536) as i64,
                             result_block_type: &block_types[i],
                             parameter_weight: type_param_weights[ty],
+                            global_shift_from: side.then_some(imported_globals),
                         },
                     )?;
                     encode_u32(&mut content, instrumented.len() as u32);
@@ -1064,7 +1224,7 @@ pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) 
         }
         emit(&mut out, id, &[body]);
     }
-    emit_missing_before(&mut out, 11, &mut global_done, &mut export_done);
+    emit_missing_before(&mut out, 11, &mut import_done, &mut global_done, &mut export_done);
     Ok(Metered { bytes: out, max_memory_bytes: memory_max_bytes_out })
 }
 

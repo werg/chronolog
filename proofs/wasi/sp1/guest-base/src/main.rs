@@ -1843,7 +1843,7 @@ impl NativeJob {
                 }
                 return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(sig) }));
             }
-            Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
+            Turn::Start { exe, launch, mut table, max_fuel, group, pid_out } => {
                 let bundle = unsafe { &*self.bundle };
                 let child_meta = find_module(bundle, &self.sh, exe);
                 let child_meta = self.sh.started(child_meta, |m| m.segments_fit && m.start_func.is_some())? as *const StampedModuleView<'static>;
@@ -1854,6 +1854,9 @@ impl NativeJob {
                         live.answer_pending(errno(refused), &[]);
                     }
                     Ok(child) => {
+                        if let Some(group) = group {
+                            self.sh.schedule.starts_in(child, group);
+                        }
                         self.sh.belongs_to(&mut table, child as i32);
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
