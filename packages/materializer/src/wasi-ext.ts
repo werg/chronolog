@@ -19,6 +19,8 @@ const FIRST_PORT = 49152, LAST_PORT = 65535
 const MAX_JOB_ENDPOINTS = 8192
 /** The descriptors that go in one message, as on Linux, and that may be on their way at once in a job. */
 const MAX_SCM_RIGHTS = 253, MAX_PASSED = 8192
+/** Beside how many descriptors came: others found no room. */
+const LOST = 0x8000_0000
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
 const UNIX = 1, INET = 2, STREAM = 1, DGRAM = 2
 const RECV_PEEK = 1, DONT_WAIT = 2
@@ -1426,7 +1428,7 @@ export class WasiExt<F extends FileDescription> {
       this.send(fd, ptr, len, flags, addressPtr, addressLen, fdsPtr, fdsCount, out),
     /** `flags`: 1 (`RECV_PEEK`), 2. At `out`: the bytes that came, the length of the sender's address and that of the whole datagram. */
     sock_recv: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, cap: number, out: number) => this.receive(fd, ptr, len, flags, addressPtr, cap, 0, 0, out, false),
-    /** The same with room for `fdsCap` descriptors, and at `out` then how many came. Those without room, or that the process may not have, are lost. */
+    /** The same with room for `fdsCap` descriptors, and at `out` then how many it got. Those without room, or that the process may not have, are lost, and the highest bit says so. */
     sock_recv_fds: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, cap: number, fdsPtr: number, fdsCap: number, out: number) =>
       this.receive(fd, ptr, len, flags, addressPtr, cap, fdsPtr, fdsCap, out, true),
   }
@@ -1459,7 +1461,7 @@ export class WasiExt<F extends FileDescription> {
     if (!this.valid(ptr, len) || !this.valid(addressPtr, cap) || !this.valid(fdsPtr, fdsCap * 4) || !this.valid(out, counts ? 16 : 12)) return FAULT
     const vectors = [this.host.memory().subarray(ptr >>> 0, (ptr >>> 0) + len)]
     let received = 0
-    const came = (fds: readonly Passed<unknown>[]): void => { received = this.take(fds, fdsPtr, fdsCap) }
+    const came = (fds: readonly Passed<unknown>[]): void => { received = this.take(fds, fdsPtr, fdsCap); if (received < fds.length) received += LOST }
     if (ep.type === DGRAM) {
       const rc = this.receiveDatagram(ep, fd, vectors, out, flags, (fds, from, length) => {
         came(fds)

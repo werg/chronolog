@@ -5,7 +5,8 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag } from '@chronolog/records'
 import { continuationBuildKey, type ProgramBuilds } from './program-builds.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
-import type { ContinuationEntry, WasmContinuationProgram } from './wasm-continuation-prototype.js'
+import { HostFaultError } from './sandbox-errors.js'
+import { WASM_CONTINUATION_COMPILER, type ContinuationEntry, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 import {
   buildContinuationProgram, continuationEntries, MAX_CONTINUATION_ENTRIES, putWasmContinuationProgram, WASM_CONTINUATION_CAS_FORMAT,
 } from './wasi-proc-v3-quantum.js'
@@ -53,6 +54,15 @@ describe('a stored continuation program', () => {
       stepIndex: 1, cumulativeFuelUsed: '12023', quantumFuelUsed: 12023, stdout: 'sum=0', stdoutDelta: 'sum=0', stderr: '', commands: [], remainingInbox: 0,
       usage: { wasmOps: 12023, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 16, casBytes: 65536, bytesHashed: 0, sigVerifies: 0 },
     })
+  })
+
+  it('of another compiler is no outcome but a fault of the device, which names both', async () => {
+    const program = await compileWasmContinuation(SOURCE, COMPILE), cas = store()
+    const ref = await putWasmContinuationProgram(cas, { ...program, profile: { ...program.profile!, compiler: 'chronolog-pausing-compiler/v4' } }, 'public')
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref, maxMemoryBytes: 1 << 20, maxFuel: 10_000_000 }
+    const run = executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })
+    await expect(run).rejects.toThrow(HostFaultError)
+    await expect(run).rejects.toThrow(`WASM_CONTINUATION_OTHER_COMPILER:chronolog-pausing-compiler/v4: this device has ${WASM_CONTINUATION_COMPILER}`)
   })
 
   it('is not hashed and written again while the store has it, and is where the store or its partition lacks it', async () => {

@@ -52,6 +52,7 @@ function program(body: (check: (what: string, is: Arg) => string) => string): Ui
 const send = (fd: Arg, from: number, length: number, fds: readonly Arg[] = [], flags = 0): string =>
   `(block (result i32) ${fds.map((sent, i) => put(FDS + 4 * i, sent)).join(' ')} ${call('sock_send_fds', fd, TEXT + from, length, flags, 0, 0, FDS, fds.length, GOT)})`
 const receive = (fd: Arg, length: number, flags = 0, room = 8): string => call('sock_recv_fds', fd, DATA, length, flags, 0, 0, CAME, room, GOT)
+const LOST = -(2 ** 31)
 const [bytes, descriptors] = [at(GOT), at(GOT + 12)]
 const byte = (i: number): string => `(i32.load8_u (i32.const ${DATA + i}))`
 const letter = (i: number): number => 97 + i
@@ -102,9 +103,9 @@ export const DESCRIPTOR_PASSING: readonly { readonly file: string; readonly name
     // Who reads past the second without asking for it closes it
     check(call('sock_recv', B, DATA, 1, 0, 0, 0, GOT), 0), check(read(R), 0), check(bytes, 0),
     check(call('fd_close', R), 0),
-    // Without room for it, it is lost as well
+    // Without room for it, it is lost as well, and the highest bit says so
     check(call('pipe', 100), 0), check(call('fd_fdstat_set_flags', R, 4), 0), check(send(A, 0, 1, [W, W]), 0), check(call('fd_close', W), 0),
-    check(receive(B, 1, 0, 1), 0), check(descriptors, 1), check(read(R), AGAIN), check(call('fd_close', at(CAME)), 0), check(read(R), 0), check(bytes, 0),
+    check(receive(B, 1, 0, 1), 0), check(descriptors, LOST + 1), check(read(R), AGAIN), check(call('fd_close', at(CAME)), 0), check(read(R), 0), check(bytes, 0),
     check(call('fd_close', R), 0),
     // A socket goes with what is on its way to it: here one that is itself on its way to another
     check(call('pipe', 100), 0), check(call('fd_fdstat_set_flags', R, 4), 0), check(call('sock_pair', STREAM, 132), 0),
@@ -155,7 +156,7 @@ export const DESCRIPTOR_PASSING: readonly { readonly file: string; readonly name
     put(148, 0), '(loop $on', check(call('sock_send_fds', A, TEXT, 1, 0, 0, 0, FDS, 253, GOT), 0), put(148, `(i32.add ${at(148)} (i32.const 1))`), `(br_if $on (i32.lt_u ${at(148)} (i32.const 32))))`,
     check(call('sock_send_fds', A, TEXT, 1, 0, 0, 0, FDS, 97, GOT), MFILE), check(call('sock_send_fds', A, TEXT, 1, 0, 0, 0, FDS, 96, GOT), 0),
     check(send(A, 0, 1, [R]), MFILE), check(send(A, 0, 1), 0),
-    check(receive(B, 1), 0), check(descriptors, 8), check(call('sock_send_fds', A, TEXT, 1, 0, 0, 0, FDS, 253, GOT), 0),
+    check(receive(B, 1), 0), check(descriptors, LOST + 8), check(call('sock_send_fds', A, TEXT, 1, 0, 0, 0, FDS, 253, GOT), 0),
     // To one that is gone, nothing goes
     check(call('fd_close', B), 0), check(send(A, 0, 1, [R]), 64),
   ].join('\n')) },

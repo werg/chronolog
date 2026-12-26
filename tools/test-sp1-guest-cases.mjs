@@ -25,7 +25,7 @@ const failed = []
 const queue = [...cases]
 await Promise.all(Array.from({ length: Number(jobs) }, async () => {
   for (let c = queue.shift(); c !== undefined; c = queue.shift()) {
-    const refused = c.name.startsWith('threads-') ? 'wasi_ext.thread_start' : c.name.startsWith('libraries-') || c.name === 'call-dynamic' ? 'dynamic_linking' : c.refused
+    const refused = c.name.startsWith('threads-') ? 'wasi_ext.thread_start' : c.name.startsWith('libraries-') ? 'dynamic_linking' : c.refused
     const file = join(dir, `${c.name}.json`)
     writeFileSync(file, JSON.stringify({ ...c.input, module: module(c.input.module), executables: c.input.executables.map(e => ({ ...e, module: module(e.module) })) }))
     try {

@@ -56,7 +56,7 @@ describe('a resident program goes over to the form without page checks', () => {
     let ckpt: string | undefined
     for (let step = 0; step < 6; step++) {
       // Let background compileUnguarded + local hydration settle between steps
-      if (step > 0) await new Promise(r => setTimeout(r, 30))
+      if (step > 0) await new Promise(r => setTimeout(r, step === 1 ? 1000 : 30))
       const res = await executeWasiProcV3({
         cas, descriptor, partition: 'public', context: {},
         inputs: { quantum: ckpt === undefined ? { entry: '_start', quantumFuel: 2500, save: true } : { entry: '_start', checkpointRoot: ckpt, quantumFuel: 2500, save: true } },
@@ -243,7 +243,7 @@ describe('a resident program goes over to the form without page checks', () => {
     const hashSteps: Record<string, unknown>[] = []
     let ckpt: string | undefined
     for (let step = 0; step < 5; step++) {
-      if (step > 0) await new Promise(r => setTimeout(r, 30))
+      if (step > 0) await new Promise(r => setTimeout(r, step === 1 ? 1000 : 30))
       const res = await executeWasiProcV3({
         cas, descriptor, partition: 'public', context: {},
         inputs: { quantum: ckpt === undefined ? { entry: '_start', quantumFuel: 2500, save: true } : { entry: '_start', checkpointRoot: ckpt, quantumFuel: 2500, save: true } },

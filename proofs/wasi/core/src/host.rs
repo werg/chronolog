@@ -252,6 +252,7 @@ pub enum FdKind {
 /// The descriptor by which a program's libc reaches every absolute path.
 const ROOT_FD: i32 = 3;
 const ALL_RIGHTS: u64 = 0x1fff_ffff;
+const RIGHT_FD_READ: u64 = 0x2;
 const RIGHT_FD_WRITE: u64 = 0x40;
 
 /// An open file description (`OpenFd`), shared by every descriptor that refers to it.
@@ -261,6 +262,8 @@ pub struct OpenFd {
     kind: FdKind,
     path: String,
     writable: bool,
+    /// Opened without the right to read: reads and maps are refused.
+    write_only: bool,
     append: bool,
     offset: i64,
     data: Rc<Vec<u8>>,
@@ -275,7 +278,7 @@ pub struct OpenFd {
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { refs: 1, kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), base: false, package_dir: None, file: 0, detached: false }
+        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: Rc::new(data), base: false, package_dir: None, file: 0, detached: false }
     }
     /// The root directory, which a program has open at 3 when it starts.
     fn root() -> OpenFd {
@@ -1285,6 +1288,8 @@ struct Room {
     ptr: i32,
     cap: i32,
     received: u32,
+    /// Some had no room.
+    lost: bool,
 }
 
 /// `GuestMemory.pieces`: the buffers listed at `ptr`, of which a call moves at most `most` bytes, and how
@@ -1851,7 +1856,9 @@ impl Process {
                     FdKind::File => FILETYPE_REGULAR_FILE,
                 };
                 let append = u16::from(e.append);
-                let rights = if e.kind == FdKind::File && !e.writable { ALL_RIGHTS & !RIGHT_FD_WRITE } else { ALL_RIGHTS };
+                let mut rights = ALL_RIGHTS;
+                if e.kind == FdKind::File && !e.writable { rights &= !RIGHT_FD_WRITE; }
+                if e.kind == FdKind::File && e.write_only { rights &= !RIGHT_FD_READ; }
                 let p = u64::from(u(1));
                 let mem = inst.memory();
                 set_u8(mem, p, ft)?;
@@ -1934,7 +1941,7 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "fd_pread") => {
                 let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File {
+                if sh.descs[i].kind != FdKind::File || sh.descs[i].write_only {
                     return Ok(ERRNO_BADF);
                 }
                 let offset = big(3);
@@ -2683,6 +2690,9 @@ impl Process {
         if !matches!(kind, FdKind::Stdin | FdKind::File | FdKind::Device) {
             return Ok(if at.is_none() && kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
         }
+        if sh.descs[i].write_only {
+            return Ok(ERRNO_BADF);
+        }
         let saved = sh.descs[i].offset;
         if let Some(o) = at {
             sh.descs[i].offset = o;
@@ -2941,16 +2951,17 @@ impl Process {
         if sealed && (trunc || rights & RIGHT_FD_WRITE != 0) {
             return Ok(ERRNO_ACCES);
         }
+        let reads = rights == 0 || rights & RIGHT_FD_READ != 0;
         if sh.posix_processes && vfs::is_fifo(st.kind, st.mode) {
             let writes = !sealed && (rights == 0 || rights & RIGHT_FD_WRITE != 0);
-            let rc = self.open_fifo(sh, &full, fd, rights & 2 != 0 || rights == 0, writes, fdflags & 4 != 0);
+            let rc = self.open_fifo(sh, &full, fd, reads, writes, fdflags & 4 != 0);
             if rc == ERRNO_SUCCESS {
                 self.next_fd = fd + 1;
                 set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             }
             return Ok(rc);
         }
-        if !trunc && (rights & 2) != 0 {
+        if !trunc && reads {
             sh.vfs.note_read(&full);
         }
         // Those who have the file open see what is written through this descriptor, and it sees what they write
@@ -2979,7 +2990,7 @@ impl Process {
         }
         let writable = !st.read_only && !sealed && (rights == 0 || rights & RIGHT_FD_WRITE != 0);
         let file = shared.map_or(sh.descs.len(), |i| sh.descs[i].file);
-        let desc = OpenFd { data, base, file, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
+        let desc = OpenFd { data, base, file, write_only: !reads, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
         self.install(sh, fd, desc);
         set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
         Ok(ERRNO_SUCCESS)
@@ -3511,6 +3522,7 @@ impl Process {
             set_u32(inst.memory(), u64::from(room.ptr as u32) + u64::from(room.received) * 4, slot as u32)?;
             room.received += 1;
         }
+        room.lost = (room.received as usize) < fds.len();
         Ok(())
     }
 
@@ -4084,7 +4096,7 @@ impl Process {
         }
         let sock_type = sh.nets[self.table.net].endpoints[&ep_id].sock_type;
         let vectors = [(u64::from(ptr as u32), len as u64)];
-        let mut room = Room { ptr: fds_ptr, cap: fds_cap, received: 0 };
+        let mut room = Room { ptr: fds_ptr, cap: fds_cap, received: 0, lost: false };
         if sock_type == sockets::DGRAM {
             let rc = self.recv_dgram(sh, inst, ep_id, fd, &vectors, out, flags, Some((addr_ptr, cap)), Some(&mut room))?;
             if rc != ERRNO_SUCCESS {
@@ -4101,7 +4113,7 @@ impl Process {
             set_u32(mem, u64::from(out as u32) + 8, got)?;
         }
         if counts {
-            set_u32(inst.memory(), u64::from(out as u32) + 12, room.received)?;
+            set_u32(inst.memory(), u64::from(out as u32) + 12, room.received | u32::from(room.lost) << 31)?;
         }
         Ok(ERRNO_SUCCESS)
     }
@@ -4130,7 +4142,7 @@ impl Process {
             Some(desc) => (SharedTarget::File { desc, file_id: sh.descs[desc].file }, sh.descs[desc].writable),
             None => {
                 if let Some(pm) = sh.all_maps.get(&pid) {
-                    if let Err(e) = pm.check_insert(addr, size, prot, true) {
+                    if let Err(e) = pm.check_insert(addr, size, false) {
                         return Ok(e);
                     }
                 }
@@ -4139,15 +4151,16 @@ impl Process {
                 (SharedTarget::Anon(idx), true)
             }
         };
+        let refused = file_desc.is_some_and(|desc| sh.descs[desc].write_only) || (prot & ProcessMaps::prot_write()) != 0 && !writable;
         if let Some(pm) = sh.all_maps.get(&pid) {
-            if let Err(e) = pm.check_insert(addr, size, prot, writable) {
+            if let Err(e) = pm.check_insert(addr, size, refused) {
                 return Ok(e);
             }
             if let Some(existing_addr) = pm.find_existing(target, off, size, prot) {
                 set_u32(inst.memory(), u64::from(addr), existing_addr)?;
                 return Ok(ProcessMaps::err_exist());
             }
-        } else if (prot & ProcessMaps::prot_write()) != 0 && !writable {
+        } else if refused {
             return Ok(ERRNO_ACCES);
         }
         let rc = sh.give_shared(pid, inst, Some(target))?;

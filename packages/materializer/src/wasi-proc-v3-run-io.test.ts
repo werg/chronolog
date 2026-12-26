@@ -119,6 +119,17 @@ describe('paths outside the drive', () => {
     expect((await run.resident()).output).toMatchObject({ status: 'exited', stdout: expected })
   })
 
+  it('reads no file through a descriptor that is open to write only, and says what each is open for, in both hosts', async () => {
+    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/posix-v1/access.wasm', import.meta.url)))
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), mounted = drive(cas, { '/f': utf8('hello') })
+    const run = await both(cas, bytes), expected = '00 64 08 00 08 02 00 00 66 00 74 00 00 00 00 02 00 74 00 00 08 '
+    const once = await run.once(mounted), resident = await run.resident(mounted)
+    expect(once.output).toMatchObject({ exitCode: 0, stdout: expected })
+    expect(resident.output).toMatchObject({ status: 'exited', stdout: expected })
+    // Opened without rights it was read, too
+    expect(Object.keys(resident.reads.entries)).toEqual(['/f'])
+  })
+
   it('opens a folder to read its names only: not to make, empty or read as a file, in both hosts', async () => {
     const paths = strings(['/tmp', '/mnt/bin', '/mnt/bin/hello'])
     const open = (i: number, oflags: number) =>

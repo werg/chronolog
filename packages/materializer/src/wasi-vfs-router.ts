@@ -212,12 +212,14 @@ export const isRoot = (files: ReadonlyMap<number, Opened>, fd: number): boolean 
 export const baseDirectory = (files: ReadonlyMap<number, Opened>, fd: number): { readonly path: string } | undefined =>
   isRoot(files, fd) ? ROOT : files.get(fd)?.kind === 'dir' ? files.get(fd) : undefined
 
-const ALL_RIGHTS = 0x1fff_ffffn, RIGHT_FD_WRITE = 0x40n
+const ALL_RIGHTS = 0x1fff_ffffn, RIGHT_FD_READ = 0x2n, RIGHT_FD_WRITE = 0x40n
+/** Whether `path_open` with these rights opens to read (`opensToWrite`): then it counts as read. */
+export const opensToRead = (rights: bigint): boolean => rights === 0n || (rights & RIGHT_FD_READ) !== 0n
 /** Whether `path_open` with these rights opens to write. Without any, it is a caller that does not use rights. */
 export const opensToWrite = (rights: bigint): boolean => rights === 0n || (rights & RIGHT_FD_WRITE) !== 0n
-/** The rights `fd_fdstat_get` tells of: every one, but a file opened to read has not the one to write. */
-export const descriptorRights = (entry: { readonly kind: string; readonly writable: boolean }): bigint =>
-  entry.kind === 'file' && !entry.writable ? ALL_RIGHTS & ~RIGHT_FD_WRITE : ALL_RIGHTS
+/** The rights `fd_fdstat_get` tells of: every one, but a file opened to read has not the one to write, nor the other way round. */
+export const descriptorRights = (entry: { readonly kind: string; readonly writable: boolean; readonly writeOnly?: true }): bigint =>
+  entry.kind !== 'file' ? ALL_RIGHTS : ALL_RIGHTS & ~(entry.writable ? 0n : RIGHT_FD_WRITE) & ~(entry.writeOnly ? RIGHT_FD_READ : 0n)
 
 /**
  * Shared `path_open` semantics for the unified Chronolog virtual mounts (`/src`, `/db`, `/www`,

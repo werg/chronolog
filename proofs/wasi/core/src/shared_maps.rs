@@ -180,14 +180,14 @@ impl ProcessMaps {
             .map(|m| m.addr)
     }
 
-    pub fn check_insert(&self, addr: u32, size: u32, prot: u32, writable: bool) -> Result<(), u32> {
+    pub fn check_insert(&self, addr: u32, size: u32, refused: bool) -> Result<(), u32> {
         if !self.within(u64::from(addr), u64::from(addr) + u64::from(size)).is_empty() {
             return Err(INVAL);
         }
         if self.maps.len() >= MAX_MAPS {
             return Err(NOMEM);
         }
-        if (prot & WRITE) != 0 && !writable {
+        if refused {
             return Err(ACCES);
         }
         Ok(())

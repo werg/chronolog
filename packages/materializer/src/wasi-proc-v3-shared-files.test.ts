@@ -55,7 +55,7 @@ const program = (file: string, body: string) => `(module
 
 /** `file` is open three times: twice to append and once to read. */
 const threeTimes = (file: string) => program(file, `
-    (local.set $a (call $open (i32.const 1) (i64.const 0x40) (i32.const 1)))
+    (local.set $a (call $open (i32.const 1) (i64.const 0x42) (i32.const 1)))
     (local.set $b (call $open (i32.const 0) (i64.const 0x42) (i32.const 1)))
     (local.set $r (call $open (i32.const 0) (i64.const 2) (i32.const 0)))
     (call $ok (call $write (local.get $a) (i32.const 96) (i32.const 4)))

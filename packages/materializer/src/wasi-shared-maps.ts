@@ -22,6 +22,7 @@ export interface SharedContent {
 export interface SharedFile {
   readonly kind: string
   readonly writable: boolean
+  readonly writeOnly?: true
   readonly content?: SharedContent
 }
 
@@ -75,7 +76,7 @@ export class SharedMaps<F extends SharedFile> {
     if (typeof shared === 'number') return shared
     const { content } = shared
     if (content === undefined || shared.kind !== 'file') return BADF
-    if ((prot & WRITE) !== 0 && !shared.writable) return ACCES
+    if (shared.writeOnly || ((prot & WRITE) !== 0 && !shared.writable)) return ACCES
     const same = [...this.maps.values()].find(map => map.shared.content === content && map.offset === offset && map.len >= size && (prot & READ_WRITE & ~map.prot) === 0)
     if (same !== undefined) {
       const memory = this.host.memory()

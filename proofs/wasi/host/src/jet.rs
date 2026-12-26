@@ -67,7 +67,7 @@ pub fn translator_pin(tools: &Toolchain) -> Result<(String, serde_json::Value), 
     Ok((format!("sha256:{}", hex(&Sha256::digest(text.as_bytes()))), doc))
 }
 
-const WASM2C_FLAGS: &[&str] = &["--disable-simd", "--module-name=jet"];
+const WASM2C_FLAGS: &[&str] = &["--disable-simd", "--enable-extended-const", "--module-name=jet"];
 
 fn c_type(t: wasmparser::ValType) -> Result<&'static str, String> {
     Ok(match t {

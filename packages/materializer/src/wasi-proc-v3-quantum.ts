@@ -54,7 +54,7 @@ import {
 } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
 import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
-import { baseDirectory, isRoot, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, isRoot, opensToRead, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
@@ -80,6 +80,7 @@ import {
   WASM_CONTINUATION_CHECKPOINT,
   WASM_CONTINUATION_RESIDENT_TRANSFORM,
   WasmContinuationExitSignal,
+  WASM_CONTINUATION_COMPILER,
   WasmThreadEnded,
   WasmContinuationFailure,
   WasmContinuationPagesMissingError,
@@ -179,6 +180,7 @@ interface StoredOpenFd {
   readonly path: string
   readonly offset: number
   readonly writable: boolean
+  readonly writeOnly?: true
   readonly append: boolean
   readonly dirty: boolean
   /** A file's content, which the checkpoint links. Without it the file is opened again where it is: a package's, or an unchanged Chronolog virtual one. */
@@ -1002,7 +1004,9 @@ async function readStoredContinuationProgram(
   const manifestHash = parseCasRef(programRef)
   const manifestNode = await cas.get(manifestHash, partition)
   if (manifestNode === null) throw new MissingDependencyError(manifestHash, 'cas')
-  const parsed = continuationManifest(manifestNode)
+  const parsed = continuationManifest(manifestNode), { compiler } = continuationProfile(parsed.profile)
+  // Another one's forms stop and go on differently. A device that has that one runs it: no outcome, so the step waits for an update.
+  if (compiler !== WASM_CONTINUATION_COMPILER) throw new HostFaultError(`WASM_CONTINUATION_OTHER_COMPILER:${compiler.slice(0, 64)}: this device has ${WASM_CONTINUATION_COMPILER}`)
   const moduleCasHash = parseCasRef(parsed.moduleRef!)
   const rest = await readProgramRest(cas, parsed, partition)
   if (allowPrecompiled && typeof parsed.moduleHash === 'string' && hasCompiledWasmContinuation(parsed.moduleHash)) {
@@ -1627,6 +1631,8 @@ interface QuantumFd {
   readonly control?: ControlFile
   offset: number
   readonly writable: boolean
+  /** Opened without the right to read: reads and maps are refused. */
+  readonly writeOnly?: true
   readonly append: boolean
   dirty: boolean
   detached?: boolean
@@ -2410,6 +2416,7 @@ function buildQuantumWasiHost(init: {
           ...(saved.control !== undefined ? { control: saved.control } : {}),
           offset: unsent ? saved.offset : 0,
           writable: saved.writable,
+          ...(saved.writeOnly && { writeOnly: true }),
           append: saved.append,
           dirty: saved.dirty,
           ...(saved.detached ? { detached: true } : {}),
@@ -2753,7 +2760,7 @@ function buildQuantumWasiHost(init: {
   const openFifo = (full: string, rights: bigint, fdflags: number, outFdPtr: number): number => {
     const fd = me.ext.table.openSlot(me.nextFd)
     if (fd < 0) return 33
-    const rc = me.ext.openFifo(full, fd, (rights & 2n) !== 0n || rights === 0n, opensToWrite(rights), (fdflags & 4) !== 0)
+    const rc = me.ext.openFifo(full, fd, opensToRead(rights), opensToWrite(rights), (fdflags & 4) !== 0)
     if (rc !== 0) return rc
     me.nextFd = fd + 1
     dv().setUint32(outFdPtr >>> 0, fd, true)
@@ -3215,6 +3222,7 @@ function buildQuantumWasiHost(init: {
         return 0
       }
       if (entry === undefined || (entry.kind !== 'file' && entry.kind !== 'chronolog')) return entry?.kind === 'dir' ? 31 : 8
+      if (entry.writeOnly) return 8
       const { parts, total } = me.guest.pieces(iovsPtr, iovsLen, Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeCall(total)
       const unread = entry.content === undefined ? 0 : me.ext.shared.read(entry.content)
@@ -3285,7 +3293,7 @@ function buildQuantumWasiHost(init: {
     fd_pread: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nreadPtr: number) => {
       if (me.ext.table.handles.has(fd) || isStdio(me.ext.table.files.get(fd))) return 70 // ESPIPE
       const entry = me.ext.table.files.get(fd)
-      if (entry === undefined || entry.kind !== 'file') return 8
+      if (entry === undefined || entry.kind !== 'file' || entry.writeOnly) return 8
       if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) return 28
       const saved = entry.offset
       entry.offset = Number(offset)
@@ -3397,7 +3405,7 @@ function buildQuantumWasiHost(init: {
         if (fd < 0) return 33
         me.nextFd = fd + 1
         me.ext.table.files.set(fd, {
-          kind: node.kind, path: full, data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false,
+          kind: node.kind, path: full, data: new Uint8Array(0), offset: 0, writable: false, ...(!opensToRead(rights) && { writeOnly: true }), append: false, dirty: false,
           ...(node.kind === 'file' ? { content: PagedFile.over(node.reader, pageStore), inPlace: true } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
@@ -3424,7 +3432,7 @@ function buildQuantumWasiHost(init: {
           tmpPut(inTmp, content!)
         }
         me.nextFd = fd + 1
-        me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && !sealed && opensToWrite(rights), append, dirty: false })
+        me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && !sealed && opensToWrite(rights), ...(!opensToRead(rights) && { writeOnly: true }), append, dirty: false })
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
       }
@@ -3438,7 +3446,7 @@ function buildQuantumWasiHost(init: {
         const held = opened.writable && opened.control === undefined ? openContent(full, trunc ? undefined : () => now) : undefined
         if (trunc) held?.truncate(0)
         me.ext.table.files.set(fd, {
-          kind: opened.kind, path: full, data: new Uint8Array(0), offset: 0, writable: opened.writable && opensToWrite(rights), append, dirty: false,
+          kind: opened.kind, path: full, data: new Uint8Array(0), offset: 0, writable: opened.writable && opensToWrite(rights), ...(!opensToRead(rights) && { writeOnly: true }), append, dirty: false,
           ...(opened.kind === 'file' ? { content: held ?? now } : {}),
           ...(held !== undefined || opened.content instanceof Uint8Array ? {} : { inPlace: true }),
           ...(opened.control ? { control: opened.control } : {}),
@@ -3474,7 +3482,7 @@ function buildQuantumWasiHost(init: {
       const sealed = keptFromWriting(existing)
       if (sealed && (trunc || (rights & 64n) !== 0n)) return 2 // EACCES
       if (isFifo(existing)) return openFifo(full, rights, fdflags, outFdPtr)
-      if (existing !== null && !trunc && (rights & 2n) !== 0n) readFiles.add(sub)
+      if (existing !== null && !trunc && opensToRead(rights)) readFiles.add(sub)
       const dirty = existing === null || trunc, now = () => dirty ? emptyFile() : driveFile(sub, existing)
       const content = kind === 'dir' ? undefined : openContent(full, trunc ? undefined : now) ?? now()
       if (dirty) {
@@ -3483,7 +3491,7 @@ function buildQuantumWasiHost(init: {
         deleted.delete(sub)
       }
       me.nextFd = fd + 1
-      me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && !sealed && opensToWrite(rights), append, dirty })
+      me.ext.table.files.set(fd, { kind, path: full, data: new Uint8Array(0), ...(content !== undefined ? { content } : {}), offset: 0, writable: kind === 'file' && !sealed && opensToWrite(rights), ...(!opensToRead(rights) && { writeOnly: true }), append, dirty })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     },
@@ -4227,7 +4235,7 @@ function buildQuantumWasiHost(init: {
         const first = entry.content && contents.get(entry.content)
         if (entry.content !== undefined && first === undefined) contents.set(entry.content, fd)
         openFds.push({
-          fd, path: entry.path, offset: entry.offset, writable: entry.writable, append: entry.append,
+          fd, path: entry.path, offset: entry.offset, writable: entry.writable, ...(entry.writeOnly && { writeOnly: true }), append: entry.append,
           dirty: entry.dirty,
           ...(first !== undefined ? { contentOf: first } : entry.content !== undefined && !entry.inPlace ? { content: saveContent(entry.content) } : {}),
           ...(entry.control !== undefined ? { control: entry.control } : {}),

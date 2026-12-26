@@ -143,7 +143,7 @@ it('starts a program through a link, and says when the link leads nowhere', asyn
 })
 
 it('has neither without the profile', async () => {
-  expect((await run([['symlink', 'f', 'tmp/l'], ['mkdir', 'nix/store'], ['lstat', 'tmp/l']], { posix: false })).stdout).toBe('52 28 44 00 ')
+  expect((await run([['symlink', 'f', 'tmp/l'], ['mkdir', 'nix/store'], ['lstat', 'tmp/l']], { posix: false })).stdout).toBe('52 69 44 00 ')
 })
 
 it('opens a descriptor again by its name below /dev/fd, and has none for a number that is not open', async () => {

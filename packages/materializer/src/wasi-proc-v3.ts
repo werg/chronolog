@@ -58,7 +58,7 @@ import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } fro
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
@@ -2197,6 +2197,8 @@ interface OpenFd {
   /** Where it is: a rename of it, or of a directory above it, moves it (`path_rename`). */
   path: string
   readonly writable: boolean
+  /** Opened without the right to read: reads and maps are refused. */
+  readonly writeOnly?: true
   append: boolean
   offset: number
   /** What standard input gives, or the answer of `/dev/chronolog`. */
@@ -2915,6 +2917,7 @@ function buildProcessHost(
       if (table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false)
       const entry = fds.get(fd)
       if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file' && entry.kind !== 'device')) return entry?.kind === 'dir' ? ERRNO_ISDIR : ERRNO_BADF
+      if (entry.writeOnly) return ERRNO_BADF
       if (isPlainDevice(entry.path)) {
         const { parts, total } = guest.pieces(iovsPtr, iovsLen, entry.path === '/dev/null' ? 0 : Infinity, pay)
         chargeHost(total, entry.path.endsWith('random') ? randomBlocks(total) : 0)
@@ -2938,7 +2941,7 @@ function buildProcessHost(
     },
     fd_pread: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nreadPtr: number) => {
       const entry = fds.get(fd)
-      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      if (entry === undefined || entry.kind !== 'file' || entry.writeOnly) return ERRNO_BADF
       if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_INVAL
       const saved = entry.offset
       entry.offset = Number(offset)
@@ -3086,7 +3089,7 @@ function buildProcessHost(
         if ((oflags & 8) !== 0) held?.truncate(0)
         procState.nextFd = fd + 1
         fds.set(fd, {
-          kind: opened.kind, path: full, writable: opened.writable && opensToWrite(rightsBase), append, offset: 0, data: new Uint8Array(0),
+          kind: opened.kind, path: full, writable: opened.writable && opensToWrite(rightsBase), ...(!opensToRead(rightsBase) && { writeOnly: true }), append, offset: 0, data: new Uint8Array(0),
           ...(opened.kind === 'file' ? { content: held ?? shared.vfs.file(opened.content) } : {}),
           ...(opened.control ? { control: opened.control } : {}),
         })
@@ -3127,13 +3130,13 @@ function buildProcessHost(
       const sealed = !st.readOnly && (st.mode & 0o200) === 0 && !shared.superuser
       if (sealed && (trunc || (rightsBase & 64n) !== 0n)) return ERRNO_ACCES
       if (posixProcesses && isFifo(st)) {
-        const rc = ext.openFifo(full, fd, (rightsBase & 2n) !== 0n || rightsBase === 0n, !sealed && opensToWrite(rightsBase), (fdflags & 4) !== 0)
+        const rc = ext.openFifo(full, fd, opensToRead(rightsBase), !sealed && opensToWrite(rightsBase), (fdflags & 4) !== 0)
         if (rc !== ERRNO_SUCCESS) return rc
         procState.nextFd = fd + 1
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return ERRNO_SUCCESS
       }
-      if (!trunc && (rightsBase & 2n) !== 0n) shared.vfs.noteRead(full)
+      if (!trunc && opensToRead(rightsBase)) shared.vfs.noteRead(full)
       // Those who have the file open see what is written through this descriptor, and it sees what they write
       const content = openAt(shared, full).next().value?.content ?? (trunc ? shared.vfs.file(new Uint8Array(0)) : shared.vfs.open(full))
       if (trunc) {
@@ -3142,7 +3145,7 @@ function buildProcessHost(
         if (rc !== ERRNO_SUCCESS) return rc
       }
       procState.nextFd = fd + 1
-      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly && !sealed && opensToWrite(rightsBase), append, offset: 0, data: new Uint8Array(0), content })
+      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly && !sealed && opensToWrite(rightsBase), ...(!opensToRead(rightsBase) && { writeOnly: true }), append, offset: 0, data: new Uint8Array(0), content })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return ERRNO_SUCCESS
     },
