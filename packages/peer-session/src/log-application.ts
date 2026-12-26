@@ -56,6 +56,7 @@ import { personOf, workerOf, worksForPersonOf } from './authority-members.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, approverKey, MAX_PROPOSAL_TTL_MS, trusting, voterName, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS, type RemovedKey } from './datalog-authority.js'
 import { authorityGenesisOf, defaultDomainOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
+import type { ShownBinding } from './shown-binding.js'
 import { openCell, sealCell } from './sealed-cell.js'
 import { commandsOf, commandTopics } from './log-session-derivations.js'
 import { ANYONE, closesMs, PAGE, voiceShard, type Says, type RoleDefinition, type SignerChange, accountSubject, fromOf, standsAlone } from '@chronolog/authority'
@@ -4277,6 +4278,21 @@ export class LogApplicationSession {
       if ((error as { code?: unknown }).code === 'SHOW_ROW_MISSING') return null
       throw error
     }
+  }
+  /**
+   * Which program runs `topic`, for somebody outside this log (docs/SHOWN.md §8): they check it with `checkBinding` by the log's id alone. Null while the log's signers have not
+   * signed the authority's newest state yet. Throws `UNKNOWN_TOPIC` if nothing is bound to that name; a topic that a command makes goes by its template (`account/*`).
+   */
+  async showBinding(topic: string): Promise<ShownBinding | null> {
+    const { BindingRefused, bindingRows, checkBinding, SHOWN_BINDING_FORMAT } = await import('./shown-binding.js'), registers = this.session.authority?.latest().registers
+    const bound = registers === undefined ? null : bindingRows(registers, topic)
+    if (bound === null) throw Object.assign(new Error(`UNKNOWN_TOPIC: nothing is bound to ${topic}`), { code: 'UNKNOWN_TOPIC' })
+    const shown = await this.show(AUTHORITY_DOMAIN, bound.rows)
+    if (shown === null) return null
+    const said: ShownBinding = { format: SHOWN_BINDING_FORMAT, topic, program: bound.program, shown }
+    // The signed state can be of a time before the last change, when another program was bound
+    try { checkBinding(said, { log: this.logId, topic }) } catch (error) { if (error instanceof BindingRefused) return null; throw error }
+    return said
   }
   async #showNewest(domain: string, rows: readonly ShowRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
     const { session } = this, { host } = session

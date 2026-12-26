@@ -424,3 +424,34 @@ A device checks the signatures of a word once and remembers it, whoever brings i
 | `shown:path` | The source doesn't count for that path, or nothing stands where something is to be taken |
 | `shown:proof` | The proof doesn't lead from the root to these rows |
 | `shown:taken` | The row was taken before |
+
+## 8. Which program a log runs
+
+A log can show anybody which program is bound to one of its topics. They need the log's id and nothing else: no account there, no service that they trust.
+
+```js
+import { checkBinding, decodeShownBinding, encodeShownBinding } from '@chronolog/peer-session/shown'
+
+// Somebody in the log. Null while its signers have not signed the last change yet
+const proof = encodeShownBinding(await app.showBinding('ledger'))          // about 7 KB
+
+// Anybody else. Throws `BindingRefused` with a `code`
+const bound = checkBinding(decodeShownBinding(proof), { log, topic: 'ledger', module, unchangedSinceMs, sealed: true })
+bound.program      // module, exportName, imports, builtins, config, interpreterRef
+```
+
+It is rows of the log's authority (§5, §6): the binding's topic, `programHash`, domain, `revision` and `sinceMs`, with the seal if there is one. The bytes that `programHash` is of
+come beside them, so the check covers the imports, the configuration and the interpreter too and not the module alone. The initial state is not in it.
+
+| Asked for | Means |
+|---|---|
+| `module`, `programHash` | this program and no other |
+| `unchangedSinceMs` | it ran nothing else since then. A binding that was changed and changed back is a newer one (`revision`, `sinceMs`) |
+| `throughMs` | the signers signed it for a time not before this one |
+| `sealed` | nobody can change it any more (`seal` of `bind`), so it also holds later than `throughMs` |
+
+- **What it doesn't say:** that the state in the log is what this program makes of the entries. The signers' word stands for that, as for every row, or a run that is done again
+  ([PROVEN_LOGS.md](PROVEN_LOGS.md)). And what the program does: for that somebody has to look at its module.
+- A topic that a command made (`account/ann`) is bound by its template: ask for `account/*`.
+- A binding that isn't sealed can be changed right after `throughMs`. `sealed: false` in the answer means that no seal was shown.
+

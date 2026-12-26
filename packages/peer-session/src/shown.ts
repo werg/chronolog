@@ -5,3 +5,4 @@
  */
 export * from '@chronolog/state-tree/shown'
 export { installTreeCheck, preloadTreeCheck } from '@chronolog/state-tree/check'
+export { type BindingRefusal, BindingRefused, type BoundThen, checkBinding, decodeShownBinding, encodeShownBinding, type ExpectedBinding, type ShownBinding } from './shown-binding.js'
