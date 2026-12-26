@@ -495,6 +495,10 @@ He found seven obstacles; with them the requirements are:
    - **An early point has no F.** The format has it, for a signer that wants to show at once what it has only listed. **No signer makes one today,** since closing takes half a second, and no log acts on one (SHOWN §1). Its root is over the state at the signer's last root with a cut and every later entry that its own votes list up to this one, with what they take over by `also`. A is empty too in the authority's own domain, and else a cut. That set is fixed for ever, so no later closed root contradicts it, and a member's device can check an early root too.
    - **An early point counts at the date of its vote.** A cut signed later can still be older: a removal is listed at 14:05:10 with an early root, and the next root is cut at 14:05:09, where the removed person is still in. So whoever follows keeps to the early one until F has reached its date.
    - It is this one signer's word: an entry in it can still be refused.
+   - **An early *word* is something else, and other logs do act on it** (`a1d0`, on the branch `seats`, SHOWN §1). It is one vote with a cut, given by *one* key that need not be on the list `roots`: the device that removes somebody, or one of the owner's proofs, such as a passkey. So a removal gets out although none of the signers is there. Only another log's authority takes it, and **it only takes away:** it puts people out and shortens their time. A pass, a message or a payment never rests on one.
+     - *A device's word* puts out whom that device may put out by the newest root of enough signers: anybody but the signers, if it may let people in there, and otherwise only devices of its own person.
+     - *A proof's word* can put out a signing device too. **It names whom** (changed 2026-12-24): a vote part `["out", [device id, …], device id or null]`, 1 to 64 devices in ascending order, then the one that takes the place of the signing device among them. It is shown with the vote, and `approved` covers it. Another log takes from such a word nothing but these names: somebody goes if all their devices there are named, a signing device is barred if it is named, and only the named one takes its place. *Why:* whoever holds the passkey sees names in the window and can't look through a state. A page that lies to that window could otherwise put out others by a state it made up.
+     - The next root of enough signers goes over all of it again. Whoever was put out wrongly comes back in by their own device then.
    - **Renewed only while somebody follows:** after each change of rights, with one vote for all that happens within a second or so, and once a day without one. A log that nobody goes by signs nothing for this.
    - Votes are never closed by votes, have no root of their own, and cannot be withdrawn.
    - Where a list asks for two signers, the second compares the first one's root with its own entries and gives the same F and A, or the two never add up.
@@ -688,6 +692,18 @@ It answers only whoever sends along the two slots they were once shown, and chec
 | Home's message comes late, twice, or after a newer one | No difference: each one says how things stand, not what changed |
 | The message comes and the answer does not | Asked again; after 5 seconds the pass ends. It comes back by itself at the next answer or visit |
 | Nothing comes at all | Ends when the last point is older than the asker allows (`max_age`) |
+
+**If none of Home's signers is there,** an early word carries the removal (§4.2): from the device that made it, or from a passkey or code of the owner. The page acts on it at once.
+
+**Open, and known** (`a1d0`): whoever a *stolen phone* let in elsewhere, by a root that Home never had, stays there until the next root of enough signers, an administrator's word there, or until somebody's word names them.
+
+**Somebody whose only phone is gone, with neither passkey nor code** (`a1d0`: built, not merged yet):
+1. Their Home makes a step after the waiting days, with nothing but the sign-in behind it. **No other log goes by that step,** or whoever decides on sign-ins could walk into every page.
+2. The new device shows the step to the other log all the same, as an early word. It gets a *request* there and no right. The request names the devices it calls lost.
+3. Somebody there who may let people in answers with one `approve_join`. It puts those devices out and gives the new one their place.
+4. The log goes by that Home again once somebody who governs it says so: `setSource(name, { logId, from: <that step> })`.
+
+*What it costs:* one person's answer in each log, where a passkey or code would have needed nobody. The recovery text should say so when a Home is made.
 
 **On a paranoid Home the host cannot do this**, whose rights are sealed from the host (§5.4). The host neither has the slots nor may say that somebody is gone. Instead:
 - The owner's device that removes somebody signs the new root in the same go, as a vote inside the page. Whoever follows from outside gets that vote and the audience's row in a box; the host passes it on without reading it.
@@ -949,6 +965,7 @@ A pass is `(question, holder, until, point)`. For each newer point the follower 
 | Unnamed, whatever `lost` says | **Nothing.** Nobody can say whose it was, so it lasts to its set time (main, 2026-12-23). A *new* proof is taken only under a point from after the loss |
 | The name was declared anew for another right or target, or is gone | The pass ends, named or not: whoever showed the old right has not shown this one. For passes without a name the follower therefore reads `caps` and `target` too |
 | No newer point within `max_age` | The pass ends |
+| An early word puts its holder out (§4.2) | Named: the pass ends at once, and comes back if the next root of enough signers still has them. Unnamed: it lasts to its set time, also that of a stolen phone |
 | The pass was made under an early point, and the closed one has another root | The pass ends, and is made again as below |
 
 **An unnamed pass ends at midnight UTC, for everybody.** Whoever proves after 22:00 gets the next midnight. No removal ends it sooner, and nothing extends it.
@@ -972,13 +989,13 @@ A pass is `(question, holder, until, point)`. For each newer point the follower 
 3. **Reading itself must not hang on an unnamed question.** There the visitor would have to wait for module, proof and upload: at 1 Mbit/s upwards 2.6 s for the bytes alone (c). Who may read goes by name.
 4. With "save data" set in the browser, or on a slow line, the page asks before it sends, and offers the way by name.
 
-**While something is not signed yet,** about 2 seconds (§4). The first line needs an early root, which no signer makes today (§4.2); without one it holds from the next point on:
+**While something is not signed yet,** about 2 seconds with a signer there (§4), and as long as it takes without one. The first line then needs an early word (§4.2). Other logs take those (branch `seats`). **The follower in Namlu does not yet,** and until it does, that line holds from the next point on. It has to go by the same rule: end the named passes of whoever the word puts out, give nobody anything, and look again at the next root of enough signers:
 
 | | `log_can` answers |
 |---|---|
 | A right was taken away | By name: no, at once. Always. Without a name: yes, to the set time |
-| A right was given | No, until it is closed. Yes, if the app's description says `"early": true` |
-| Both, in this order | As the last one says, by the two lines above |
+| A right was given | No, until it is closed. An early word gives none. *The one exception:* the named device takes the place of the one put out, with its rights and for no longer |
+| Both, in this order | No, until the next point: an early word can only take |
 
 `log_can_why('editors')` gives the reason, so that an app can say "You will be let in at 14:05" instead of "No".
 
