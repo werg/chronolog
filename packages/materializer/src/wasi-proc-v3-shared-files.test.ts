@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
+import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'

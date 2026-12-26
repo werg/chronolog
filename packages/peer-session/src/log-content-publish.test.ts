@@ -1,7 +1,7 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
-import { admitPrincipal, createLog, createLogIdentity, LogService, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { signHostRequest } from './datalog-authority.js'
 
 describe('content that waited for the service', () => {
@@ -249,3 +249,45 @@ it('a write that was accepted here and that the service refuses after the sync s
   await again.sync()
   expect((await (await again.operations.get('save'))!.inspect()).materialized).toMatchObject(refusal)
 }, 60_000)
+
+describe('the content store, which loads with its first use', () => {
+  const bytesOf = (text: string): Uint8Array => new TextEncoder().encode(text)
+  const page = async (visibility: 'public' | 'private') => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), group = 'a1'.repeat(32), key = generateEpochKey()
+    const genesis = await createLog(service, {
+      finality: 'none', creator: owner,
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'], ...(visibility === 'private' ? { privacy: { content: { group } } } : {}) }],
+      ...(visibility === 'private' ? { initialGroups: [groupEpoch(group, key)] } : {}),
+    })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    if (visibility === 'private') app.session.setGroupKey(group, key)
+    await app.sync()
+    return app
+  }
+
+  it('stores the bytes as they were when `put` was called, at the first call and at a later one', async () => {
+    const app = await page('private')
+    try {
+      for (const text of ['the first bytes', 'the later bytes']) {
+        const buffer = bytesOf(text)
+        const put = app.content.put(buffer, { visibility: 'private', deduplicate: true })
+        buffer.fill(0)
+        expect(new TextDecoder().decode((await app.content.get(await put))!)).toBe(text)
+      }
+    } finally { await app.close() }
+  })
+
+  it('is one store for calls made side by side, and refuses content once the session is closed', async () => {
+    const app = await page('public')
+    const [ref, store, same] = await Promise.all([app.content.put(bytesOf('kept'), { visibility: 'public' }), app.content.store(), app.content.store()])
+    expect(same).toBe(store)
+    expect(await store.has(ref)).toBe(true)
+    await app.close()
+    await expect(app.content.put(bytesOf('too late'), { visibility: 'public' })).rejects.toThrow('CONTENT_CLOSED')
+
+    const unused = await page('public')
+    await unused.close()
+    await expect(unused.content.put(bytesOf('too late'), { visibility: 'public' })).rejects.toThrow('CONTENT_CLOSED')
+  })
+})

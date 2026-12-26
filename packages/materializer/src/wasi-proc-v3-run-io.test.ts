@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
+import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import type { JsonValue } from '@chronolog/protocol'
 import {
   casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, putTreeDag,

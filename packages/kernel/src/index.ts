@@ -8,7 +8,6 @@ export { byStep, closingDigest, closingHolds, HISTORY_START, historyAfter, MAX_O
 export { ALLOWANCE_BYTES, guestLeft, MAX_WINDOW_MS, spend, spendGuest, type Allowance, type GuestLimits, type GuestSpent, type Spent } from './allowance.js'
 export * from './contracts.js'
 export * from './fuel.js'
-export * from './negentropy.js'
 export * from './domain-fold.js'
 export { SharedMap, SharedSet } from './shared-map.js'
 export { EntryHistory, type FoldedEntry, partOutcome, type PartOutcome } from './entry-history.js'

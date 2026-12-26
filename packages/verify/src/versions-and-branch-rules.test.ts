@@ -3,7 +3,7 @@ import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol'
+import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol/branch-policy'
 
 describe('Version, sandbox and branch rules (fast-check)', () => {
   it('a program gets each UTF-16 code unit, U+0000 and lone surrogates included', async () => {

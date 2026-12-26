@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, sha256Sync, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { auditSampled, JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
-import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
+import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { CAS_BLOB_CHUNK_BYTES, CAS_BLOB_FANOUT, casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, putPackageDag, putTreeDag, sha1Hex } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
 import {

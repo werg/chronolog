@@ -3,7 +3,7 @@
 import binaryen from 'binaryen'
 import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
+import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { DerivationTable, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
 import type { DeriveView } from './derive-bridge.js'

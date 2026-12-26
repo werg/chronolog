@@ -4,6 +4,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./export-data": "./src/export-data.ts",
+    "./branch-policy": "./src/branch-policy.ts",
     "./primitives": "./src/primitives.ts",
     "./mldsa65.wasm": "./wasm/mldsa65.wasm"
   },

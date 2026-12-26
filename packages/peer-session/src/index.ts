@@ -65,12 +65,7 @@ export {
   type KeyBoxSuite,
 } from './wrap-keys.js'
 export type { MerkleDbDiff } from '@chronolog/records'
-export {
-  splitSecret,
-  combineShares,
-  verifyMLDSA65Sync,
-  type ShamirShare,
-} from '@chronolog/crypto'
+export { verifyMLDSA65Sync } from '@chronolog/crypto'
 
 export {
   MemoryBytesStore,
@@ -230,17 +225,8 @@ export {
   type OutboxRow,
   type OutboxTarget,
 } from '@chronolog/kernel'
-export {
-  ackCrossLogOutbox,
-  ackDeliveredOutbox,
-  courierJitterMs,
-  deliverCrossLogOutbox,
-  deliverPendingOutbox,
-  hasPendingOutbox,
-  type OutboxAckResult,
-  type OutboxCourierOptions,
-  type OutboxCourierResult,
-  type OutboxScheduleInfo,
-} from './outbox-courier.js'
-export { ExportCache, materializeDomainExports, type ExportCacheStats } from './domain-exports.js'
-export { SqlJoinCache, type SqlJoinCacheStats, type SqlJoinResult, type SqlJoinSources } from './sql-join.js'
+// A session does all of this itself (`deliverOutbox`, `ackOutbox`, `readExport`, `sqlJoin`), and loads it when it is first needed
+export type { OutboxAckResult, OutboxCourierResult } from './outbox-courier.js'
+export type { OutboxCourierOptions, OutboxScheduleInfo } from './outbox-pending.js'
+export type { ExportCacheStats } from './domain-exports.js'
+export type { SqlJoinCacheStats, SqlJoinResult, SqlJoinSources } from './sql-join.js'

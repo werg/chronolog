@@ -1,7 +1,7 @@
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
+import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'

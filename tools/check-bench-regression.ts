@@ -30,10 +30,8 @@ import {
   vString,
 } from '@chronolog/datalog'
 import type { DelegationWorkloadInput, WorkloadGrant } from '@chronolog/datalog'
-import {
-  NegentropyReconciler,
-} from '@chronolog/kernel'
-import type { NegentropyItem } from '@chronolog/kernel'
+import { NegentropyReconciler } from '@chronolog/kernel/negentropy'
+import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import {
   genesisSigners,
   ANYONE,

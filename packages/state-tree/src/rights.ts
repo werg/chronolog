@@ -5,7 +5,7 @@
 import { endMs, onSignIn, rightPaths } from '@chronolog/authority/seats'
 import { checkAll, seated, type SeatBinding } from './check.js'
 import { WitnessError } from './module.js'
-import { seatHandleDigest, seatSubjectDigest } from './seats-witness.js'
+import { seatHandleDigest, seatSubjectDigest } from './witness.js'
 import type { Plain } from './value.js'
 
 /** What a person shows: their seat's number, the cohort that gives the right, until when they are in it (minutes), two slots of the seat, and the proof of the rows. */

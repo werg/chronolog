@@ -8,7 +8,8 @@
  */
 import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor, SharedMap, TopicPage, TopicTree, type DomainRows } from '@chronolog/kernel'
-import { materializeExportData, type ExportData, type TopicExportSpec } from '@chronolog/protocol'
+import type { ExportData, TopicExportSpec } from '@chronolog/protocol'
+import { materializeExportData } from '@chronolog/protocol/export-data'
 import { isBatch } from './batch-config.js'
 import type { LogProgram } from './log-programs.js'
 

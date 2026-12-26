@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { combineShares } from '@chronolog/crypto'
+import { combineShares } from '@chronolog/crypto/shamir'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,

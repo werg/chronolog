@@ -9,7 +9,7 @@ import { firstListsHash, goesOver, isListSettings, isSignerKey, isSignerList, is
 import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, equalBytes, hexToBytes, HostFaultError, NO_STEP, sameStep, utf8, type Blake3Key, type Path, type StepName } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, isSelfSource, isZkShownProof, keysBeside, onceMark, outboxPurposeContext, readHeadAndSeal, readShown, saltOnceMark, sealValues, shownGenesisValue, type EntryPart, type EarlyWord, type Given, type GivenZk, type HeldRoot, type KeyOf, type OnceMark, readVote, type SeatOpened, type ShownMay, type ShownPart, type ShownRows, type SourceOf, type WholeKey, type ZkShownProof } from '@chronolog/kernel'
 import { check, checkAll, type Answer } from './check.js'
-import { extractPrivatePathSalt } from './seats-witness.js'
+import { extractPrivatePathSalt } from './witness.js'
 import { checkRoot, opened, PathError, removedBy, rootsList, walkSteps, yesOf, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
 // What a domain keeps of a source

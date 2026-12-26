@@ -24,16 +24,8 @@ import {
 } from '@chronolog/authority/seats'
 import { bytesToHex, concatBytes, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { memberCommitment, vacantSeat } from '@chronolog/crypto'
-import {
-  extractSeatsListWitness,
-  seatHandleDigest,
-  seatRecords,
-  seatsMerkleSummary,
-  seatSubjectDigest,
-  showRight,
-  Tree,
-  type SeatsListWitness,
-} from '@chronolog/state-tree'
+import { seatHandleDigest, seatRecords, seatSubjectDigest, showRight, Tree } from '@chronolog/state-tree'
+import { extractSeatsListWitness, seatsMerkleSummary, type SeatsListWitness } from '@chronolog/state-tree/witnesses'
 import { checkRight, type HeldRight, type ShownRight } from '@chronolog/state-tree/rights'
 import { mldsaKeyPairFromSeed, signBytes, verifyBytes, type MlDsaKeyPair } from './device-keys.js'
 

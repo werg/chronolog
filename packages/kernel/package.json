@@ -2,7 +2,11 @@
   "name": "@chronolog/kernel",
   "version": "0.6.0",
   "type": "module",
-  "exports": "./src/index.ts",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./negentropy": "./src/negentropy.ts"
+  },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
     "@chronolog/crypto": "workspace:*",

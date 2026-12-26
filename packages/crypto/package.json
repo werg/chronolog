@@ -2,8 +2,10 @@
   "name": "@chronolog/crypto",
   "version": "0.6.0",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./shamir": "./src/shamir.ts",
     "./standards": "./src/standards.ts"
   },
   "dependencies": {

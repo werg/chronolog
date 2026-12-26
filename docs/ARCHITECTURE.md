@@ -249,7 +249,7 @@ Every symmetric key a page log distributes belongs to a **key group**. Its publi
 - Revoking a reader marks every group it held stale (`staleGroups`). A writer's next `group_epoch` heals the group, and the new key reaches only the remaining members. It says which departures its author knew (`left`): if there are others in the log before it, the group stays stale, and the next one starts a further epoch.
 - **Who is admitted reads the whole history.** Whoever admits somebody seals them the keys of every epoch, so a new member of a private domain can open everything written there since the log began, also what was written long before it was asked in. Nothing withholds part of it. If a newcomer must not read the past, start a new log for what comes and admit them there.
 - **A removal does not work backwards, and not at once.** Who is removed keeps what it has read, and can read what others write until one of them starts the new key. Any writer's open device does that by itself. A device that was offline then can't write in the domain until it has fetched the new key.
-- Content has two durability modes, `durability: 'peer-only' | 'mirrored'`, with an optional `attachmentId`. A platform installs its durable upload service through `content.store.attachRetention`; `mirrored` without one fails `CONTENT_MIRROR_UNAVAILABLE`.
+- Content has two durability modes, `durability: 'peer-only' | 'mirrored'`, with an optional `attachmentId`. A platform installs its durable upload service through `(await content.store()).attachRetention`; `mirrored` without one fails `CONTENT_MIRROR_UNAVAILABLE`.
 
 ### Cryptography
 

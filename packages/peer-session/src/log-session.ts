@@ -49,7 +49,7 @@ import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheck
 import { SessionFinality } from './log-session-finality.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF } from './program-registry.js'
 import { programRef } from './program-bodies.js'
-import { ExportCache, materializeDomainExports, type ExportCacheStats } from './domain-exports.js'
+import type { ExportCache, ExportCacheStats } from './domain-exports.js'
 
 /** A source of program bodies: a peer link (`PeerFactLink.fetchBody`). */
 /** A peer link as committee drivers use it (`LogSession.attachCommittee`), and for entries that were let go too soon. */
@@ -86,7 +86,8 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -11310,10 +11311,10 @@ export class LogSession {
   }
 
   /** Cache of materialized state-tree exports keyed by `(topicStateKey, exportName)`. */
-  readonly #exportCache = new ExportCache()
+  #exportCache: ExportCache | null = null
 
   /** Telemetry counters for state-tree export materialization cache hits/misses. */
-  exportCacheStats(): ExportCacheStats { return this.#exportCache.stats() }
+  exportCacheStats(): ExportCacheStats { return this.#exportCache?.stats() ?? { hits: 0, misses: 0, size: 0 } }
 
   /** Read a materialized state-tree export value for `domain/topic/exportName` (hitting `ExportCache`). */
   async readExport(domain: string, topic: string, exportName: string): Promise<unknown> {
@@ -11328,17 +11329,22 @@ export class LogSession {
   /** Materializes any declared state-tree exports for `engine` at root/checkpoint time. */
   async #rowsWithExports(domain: string, engine: DomainFoldEngine, positionMs: number): Promise<DomainRows> {
     const programs = this.#modulePrograms
-    if (programs === null) return engine.rows()
+    const rows = engine.rows()
+    if (programs === null || ![...rows.topics].some(topic => {
+      const hash = rows.programs.get(topic), program = hash === undefined ? undefined : programs.get(hash, domain)
+      return program !== undefined && !isBatch(program) && program.exports !== undefined
+    })) return rows
+    const { ExportCache, materializeDomainExports } = await import('./domain-exports.js')
     return materializeDomainExports(
       domain,
-      engine.rows(),
+      rows,
       hash => programs.get(hash, domain),
       async (topic, queryName, input) => {
         const envelope = queryName === null ? input : (input !== null && typeof input === 'object' && !Array.isArray(input) && 'query' in (input as Record<string, unknown>) ? input : { query: queryName, arguments: input ?? {} })
         const answer = await this.#answerOfModule(engine, domain, topic, envelope, positionMs)
         return answer?.value ?? null
       },
-      this.#exportCache,
+      this.#exportCache ??= new ExportCache(),
     )
   }
 

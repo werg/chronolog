@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, principalIdHexSync } from '@chronolog/canonical'
 import { generateSigningKeyPair, type JsonValue } from '@chronolog/protocol'
 import { standardSandbox } from './standard-sandbox.fixture.js'
-import { branchAdmissionFromMembers, branchAdmissionOf, branchAttestedAccount, branchAttestedGroups, type BranchAdmissionMemberLike } from '@chronolog/protocol'
+import { branchAdmissionFromMembers, branchAdmissionOf, branchAttestedAccount, branchAttestedGroups, type BranchAdmissionMemberLike } from '@chronolog/protocol/branch-policy'
 
 interface Context { topic(name: string): unknown; can(role: string, key: string): boolean }
 const attestedBranchGroups = (principal: { keys: string[] }, members: readonly BranchAdmissionMemberLike[]) => branchAttestedGroups(branchAdmissionFromMembers(members), principal)

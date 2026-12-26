@@ -24,22 +24,8 @@ import {
   normalizeJsonValue,
   type JsonValue,
 } from '@chronolog/protocol'
-import {
-  createEmptyProllyTreeSync,
-  getProllyEntrySync,
-  prollyValueHashesSync,
-  rangeProllyKeysSync,
-  getProllyRootInfoSync,
-  missingBesideSync,
-  missingRangeValuesSync,
-  mutateProllyTreeSync,
-  rangeProllyEntriesSync,
-  prollyValueLinks,
-  type ProllyKeyMode,
-  type ProllyMutation,
-  type ProllyRangeEntry,
-  type ProllySyncRangeOptions,
-} from '@chronolog/prolly'
+import { prollyValueLinks, type ProllyKeyMode, type ProllyMutation, type ProllyRangeEntry } from '@chronolog/prolly'
+import { createEmptyProllyTreeSync, getProllyEntrySync, prollyValueHashesSync, rangeProllyKeysSync, getProllyRootInfoSync, missingBesideSync, missingRangeValuesSync, mutateProllyTreeSync, rangeProllyEntriesSync, type ProllySyncRangeOptions } from '@chronolog/prolly/sync'
 import {
   casRef,
   openBlobDagSync,

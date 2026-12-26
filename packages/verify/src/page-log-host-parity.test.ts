@@ -21,10 +21,8 @@ import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { HostFaultError, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
-import {
-  branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal,
-  type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike, type JsonValue,
-} from '@chronolog/protocol'
+import type { JsonValue } from '@chronolog/protocol'
+import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol/branch-policy'
 import {
   CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PAGE_SIZE, MACHINE_PROFILE,
   putMachineDescriptor, QuickJsSandbox, seedStandardModules, type DeriveHost, type DeriveView, type ReducerSandbox,

@@ -1,5 +1,6 @@
 import { perfCount, bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
-import { decodeProllyNodeCached, getProllyValueNodeSync, rangeProllyKeysSync } from '@chronolog/prolly'
+import { decodeProllyNodeCached } from '@chronolog/prolly'
+import { getProllyValueNodeSync, rangeProllyKeysSync } from '@chronolog/prolly/sync'
 import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
   CasContentInvalidError, casRef, computeBlobDagHash, contentListNodes, MerklePageFile, openBlobDagSync, openContentList, parseCasRef,

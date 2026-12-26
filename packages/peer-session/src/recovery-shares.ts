@@ -7,7 +7,8 @@
  * Loaded when somebody names guardians, answers as one or recovers.
  */
 import { bytesToHex, hexToBytes, sha256Sync, principalOf, utf8 } from '@chronolog/canonical'
-import { combineShares, mlkemOpenBase, mlkemSealBase, splitSecret } from '@chronolog/crypto'
+import { mlkemOpenBase, mlkemSealBase } from '@chronolog/crypto'
+import { combineShares, splitSecret } from '@chronolog/crypto/shamir'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import type { StandingRecovery } from './authority-standing.js'
 import type { LogGuardian, LogGuardiansConfig, SealedRecoveryShare } from './datalog-authority.js'

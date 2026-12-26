@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { NegentropyReconciler, type NegentropyItem, type NegentropyMessage } from '@chronolog/kernel'
+import { NegentropyReconciler, type NegentropyItem, type NegentropyMessage } from '@chronolog/kernel/negentropy'
 import { expect, it } from 'vitest'
 
 // Facts whose author time is sealed take timestamp 0 in every Negentropy set (host-facing and peer

@@ -1,6 +1,7 @@
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeOutboxHead, encodeOutboxHead, OUTBOX_NO_END, outboxReceiverKey, outboxSenderAllowed, parseOutboxReceiverKey } from '@chronolog/kernel'
-import { materializeExportData, validateTopicExports } from '@chronolog/protocol'
+import { validateTopicExports } from '@chronolog/protocol'
+import { materializeExportData } from '@chronolog/protocol/export-data'
 import { MemoryBytesStore } from '@chronolog/records'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { DstCluster } from './dst.js'

@@ -37,7 +37,7 @@ import { hasWasmThreads, lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { FuelExhaustedError, FuelMeter, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import { WASM_RULES_VERSION } from './wasm-rules.js'
-import { getProllyEntrySync } from '@chronolog/prolly'
+import { getProllyEntrySync } from '@chronolog/prolly/sync'
 
 /**
  * Statements for `wasi-proc-v3` process proofs (`proofs/wasi`, docs/WASI_PROCESS_PROOFS.md).

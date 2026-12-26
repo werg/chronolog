@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, encodeCanonicalCbor, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
 import {
   NegentropyReconciler,
-} from './index.js'
+} from './negentropy.js'
 
 describe('kernel security & consensus regressions', () => {
   it('NegentropyReconciler preserves skip ranges across >256 items when diff is in the second split', () => {

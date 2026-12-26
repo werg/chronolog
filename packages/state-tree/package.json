@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./witnesses": "./src/seats-witness.ts",
     "./check": "./src/check.ts",
     "./rights": "./src/rights.ts",
     "./path-check": "./src/path-check.ts",

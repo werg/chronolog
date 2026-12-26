@@ -17,7 +17,7 @@ import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import { defaultReducerHost } from './reducer-host-default.js'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime } from './builtin-providers.js'
-import { LogBuiltinHints } from './log-builtin-hints.js'
+import type { LogBuiltinHints } from './log-builtin-hints.js'
 import type { TagRelay } from './log-session-tags.js'
 import type { TagMailer } from './tag-mail.js'
 import { LOG_VOTES_TOPIC, LogSignals, logSignalDomain, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
@@ -26,16 +26,15 @@ import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogP
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest, OutboxTarget } from '@chronolog/kernel'
-import { SOURCE_TOPICS, decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS, MAX_SHOWN_ROWS, outboxPurposeContext, outboxReceiverKey } from '@chronolog/kernel'
-import { assertKnownOptions, blake3Sync, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type Path, type PrincipalId, type Step, type StepName } from '@chronolog/canonical'
+import { SOURCE_TOPICS, decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type Path, type PrincipalId, type Step, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
-import { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, preloadStateTree } from '@chronolog/state-tree'
+import { preloadStateTree } from '@chronolog/state-tree'
 import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
 import { heardOf } from './authority-sources.js'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
 import { grantsHeld } from './grants-held.js'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
-import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { ContentProgress } from './log-content-progress.js'
@@ -43,8 +42,9 @@ import { ContentBrokenError, contentRootOf, isPrivateContentReference, type Blob
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
-import { SqlJoinCache, type SqlJoinCacheStats, type SqlJoinResult, type SqlJoinSources } from './sql-join.js'
-import { ackCrossLogOutbox, ackDeliveredOutbox, deliverCrossLogOutbox, deliverPendingOutbox, hasPendingOutbox, type OutboxAckResult, type OutboxCourierOptions, type OutboxCourierResult } from './outbox-courier.js'
+import type { SqlJoinCache, SqlJoinCacheStats, SqlJoinResult, SqlJoinSources } from './sql-join.js'
+import type { OutboxAckResult, OutboxCourierResult } from './outbox-courier.js'
+import { hasPendingOutbox, type OutboxCourierOptions } from './outbox-pending.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import type { DeviceActsDesk } from './device-acts.js'
 import { takenOver, type ConfirmNeeds, type TakenOver } from './device-confirm.js'
@@ -1451,6 +1451,9 @@ export interface LogContentPutOptions extends ContentPutOptions {
   readonly domain?: string
 }
 
+/** The content store and where it finds what this device lacks: what a session uses once it stores or reads content. */
+const contentCode = () => Promise.all([import('./content.js'), import('./content-mirror.js')])
+
 /** Content of a log: put here and on the log service (ciphertext for private content), read from either. */
 export interface LogContent {
   put(input: ContentPutInput, options?: LogContentPutOptions): Promise<BlobReference>
@@ -1469,7 +1472,8 @@ export interface LogContent {
   isPinned(target: BlobReference | string): Promise<boolean>
   /** Content put here and not yet on the log service (retried on every sync). */
   readonly unpublished: number
-  readonly store: ApplicationContent
+  /** The content store of this device. Its code loads after the session opened, or with its first use. */
+  store(): Promise<ApplicationContent>
 }
 
 const NO_ONE: ReadonlySet<PrincipalId> = new Set()
@@ -1577,7 +1581,8 @@ export class LogApplicationSession {
   #outboxDueAt = Number.POSITIVE_INFINITY
   #outboxRunning = false
   #lastOutboxError: string | null = null
-  readonly #sqlJoinCache = new SqlJoinCache()
+  /** Made with the first join. */
+  #sqlJoinCache: SqlJoinCache | null = null
   /** Why this device's last checkpoint of a domain went out without a picture, by domain. */
   readonly pictureGaps = new Map<string, readonly PictureGap[]>()
 
@@ -1590,7 +1595,11 @@ export class LogApplicationSession {
   }
   readonly #unsubscribe: () => void
   readonly content: LogContent
-  readonly #contentStore: ApplicationContent
+  /** Made by its first use (`#contentStore`). */
+  #contentMade: ApplicationContent | null = null
+  #contentMaking: Promise<ApplicationContent> | null = null
+  #contentClosed = false
+  readonly #makeContent: () => Promise<ApplicationContent>
   readonly #unpublished = new Set<string>()
   readonly #openOptions: OpenLogApplicationOptions
   readonly #attests: boolean | 'deferred'
@@ -1601,47 +1610,49 @@ export class LogApplicationSession {
     options: OpenLogApplicationOptions,
     cas: ContentAddressedStore,
     sandbox: ReducerSandbox,
-    contentKey: Awaited<ReturnType<typeof importSigningPrivateKey>>,
-    lazy: { readonly ApplicationContent: typeof ApplicationContent; readonly casMirrorContentSource: typeof casMirrorContentSourceFn },
   ) {
     this.session = session
     session.checkEntries = options.checkpoints?.checkEntries ?? CHECK_ENTRIES
     this.#attests = attests
-    const { ApplicationContent: Content, casMirrorContentSource } = lazy
     const defaultGroup = (): string | undefined => {
       const label = domainLabel(options.genesis.domains.find(d => d.isDefaultDomain && domainLabel(d) !== 'public'))
         ?? domainLabel(options.genesis.domains.find(d => domainLabel(d) !== 'public'))
       return label ?? this.session.authority?.latest().registers.groups.keys().next().value
     }
-    this.#contentStore = new Content({
-      store: options.store,
-      cas,
-      identity: { publicKey: options.identity.publicKeyHex, privateKey: contentKey },
-      storageId: `log:${options.genesis.logId}`,
-      authority: {
-        applicationId: options.genesis.logId,
-        // A log with public domains is readable by anyone (a signed-out visitor reads its public
-        // content, a public checkpoint among it); private content still needs the group's key.
-        // While starting from checkpoints the authority is not pulled yet: the group key the boot
-        // answer's lockbox gave is what opens a private bundle
-        isReader: pk => this.isReader(pk) || this.#readingCheckpoints > 0 || options.genesis.domains.some(d => domainLabel(d) === 'public'),
-        currentEpoch: group => {
-          const g = group ?? defaultGroup()
-          return g === undefined ? null : this.session.authority?.latest().registers.groups.get(g)?.currentEpoch ?? null
-        },
-        epochKey: (epoch, group) => {
-          const g = group ?? defaultGroup()
-          return g === undefined ? null : this.session.getGroupKey(g, epoch)?.key ?? null
-        },
-      },
-    })
     const logId = options.genesis.logId
-    this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(hashes => this.session.host !== null
-      ? this.session.requestContent(hashes)
-      : options.host != null
-        ? this.session.askable(hashes).then(names => options.host!.getContent(logId, names, { encodings: ['deflate-raw'] }))
-        : Promise.resolve({ nodes: [], absent: [...hashes] }), logId)]))
-    const store = this.#contentStore
+    this.#makeContent = async () => {
+      const [[{ ApplicationContent: Content }, { casMirrorContentSource }], contentKey] = await Promise.all([contentCode(), importSigningPrivateKey(options.identity.signingSeed, false)])
+      const content = new Content({
+        store: options.store,
+        cas,
+        identity: { publicKey: options.identity.publicKeyHex, privateKey: contentKey },
+        storageId: `log:${options.genesis.logId}`,
+        authority: {
+          applicationId: options.genesis.logId,
+          // A log with public domains is readable by anyone (a signed-out visitor reads its public
+          // content, a public checkpoint among it); private content still needs the group's key.
+          // While starting from checkpoints the authority is not pulled yet: the group key the boot
+          // answer's lockbox gave is what opens a private bundle
+          isReader: pk => this.isReader(pk) || this.#readingCheckpoints > 0 || options.genesis.domains.some(d => domainLabel(d) === 'public'),
+          currentEpoch: group => {
+            const g = group ?? defaultGroup()
+            return g === undefined ? null : this.session.authority?.latest().registers.groups.get(g)?.currentEpoch ?? null
+          },
+          epochKey: (epoch, group) => {
+            const g = group ?? defaultGroup()
+            return g === undefined ? null : this.session.getGroupKey(g, epoch)?.key ?? null
+          },
+        },
+      })
+      content.attachSource('log', casMirrorContentSource([logContentMirror(hashes => this.session.host !== null
+        ? this.session.requestContent(hashes)
+        : options.host != null
+          ? this.session.askable(hashes).then(names => options.host!.getContent(logId, names, { encodings: ['deflate-raw'] }))
+          : Promise.resolve({ nodes: [], absent: [...hashes] }), logId)]))
+      return content
+    }
+    // Directly once it is there: a caller may use its buffer again as soon as `put` returned
+    const inStore = <T>(work: (store: ApplicationContent) => Promise<T>): Promise<T> => this.#contentMade === null ? this.#contentStore().then(work) : work(this.#contentMade)
     const publish = async (root: string): Promise<void> => {
       this.#unpublished.add(root)
       try {
@@ -1683,7 +1694,8 @@ export class LogApplicationSession {
         const resolved = putOptions?.visibility === undefined && putOptions?.domain !== undefined
           ? { ...putOptions, visibility: visibilityFor(putOptions.domain) }
           : putOptions
-        const ref = await store.put(input, resolved)
+        const bytes = this.#contentMade === null && input instanceof Uint8Array ? input.slice() : input
+        const ref = await inStore(store => store.put(bytes, resolved))
         if (putOptions?.publish === 'background') {
           void publish(rootOf(ref))
         } else {
@@ -1715,7 +1727,7 @@ export class LogApplicationSession {
             throw error
           }
         }
-        const local = await store.get(target, { ...(getOptions ?? {}), localOnly: true })
+        const local = await inStore(store => store.get(target, { ...(getOptions ?? {}), localOnly: true }))
         if (local !== null || getOptions?.localOnly) return local
         // Fetch the content's nodes (and everything they link) from the log service, then read here;
         // a public blob's reference declares its size, so its progress has a total
@@ -1726,33 +1738,33 @@ export class LogApplicationSession {
           getOptions?.signal?.throwIfAborted()
           // The content store can have another source. A transport failure
           // is not evidence that the object is absent.
-          const recovered = await store.get(target, getOptions ?? {}).catch((other: unknown) => {
+          const recovered = await inStore(store => store.get(target, getOptions ?? {})).catch((other: unknown) => {
             // What the log answered says more than that this device lacks the content
             throw other instanceof ContentBrokenError || (error instanceof Error && error.message.startsWith('CONTENT_MISSING:')) ? other : error
           })
           if (recovered !== null || (error instanceof Error && error.message.startsWith('CONTENT_MISSING:'))) return recovered
           throw error
         }
-        return store.get(target, getOptions ?? {})
+        return inStore(store => store.get(target, getOptions ?? {}))
       },
       // Whether the log holds it: its root node alone answers, never what the root links
       has: async target => {
-        if (await store.has(target)) return true
+        if (await inStore(store => store.has(target))) return true
         try {
           await whenNamed(() => this.session.fetchContent([rootOf(target)], undefined, { links: false, isPublic: typeof target === 'object' }))
         } catch (error) {
           if (!(error instanceof Error && error.message.startsWith('CONTENT_MISSING:'))) throw error
         }
         // A private manifest is read here to answer; a public blob's root is enough
-        return isPrivateContentReference(target) ? store.has(target) : (await cas.get(rootOf(target), 'public')) !== null
+        return isPrivateContentReference(target) ? inStore(store => store.has(target)) : (await cas.get(rootOf(target), 'public')) !== null
       },
-      pin: target => store.pin(target),
-      unpin: target => store.unpin(target),
-      isPinned: target => store.isPinned(target),
+      pin: target => inStore(store => store.pin(target)),
+      unpin: target => inStore(store => store.unpin(target)),
+      isPinned: target => inStore(store => store.isPinned(target)),
       get unpublished() {
         return publishCount()
       },
-      store,
+      store: () => this.#contentStore(),
     }
     const publishCount = () => this.#unpublished.size
     this.session.setPrivateContentBridge({
@@ -1849,6 +1861,16 @@ export class LogApplicationSession {
     this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopGivenUp(); stopChecked(); stopUnsaved() }
   }
 
+  #contentStore(): Promise<ApplicationContent> {
+    if (this.#contentMaking !== null) return this.#contentMaking
+    if (this.#contentClosed) return Promise.reject(new Error('CONTENT_CLOSED'))
+    const making = this.#makeContent().then(content => this.#contentMade = content)
+    this.#contentMaking = making
+    // Its code could not be loaded: the next use asks for it again
+    making.catch(() => { if (this.#contentMaking === making) this.#contentMaking = null })
+    return making
+  }
+
   /** Open the application session: restore the device state, then boot and sync in the background. */
   static async open(options: OpenLogApplicationOptions): Promise<LogApplicationSession> {
     assertOpenLogApplicationOptions(options)
@@ -1860,13 +1882,12 @@ export class LogApplicationSession {
     if (options.cas === undefined) cas.markPartial()
     // Beside those that follow, and nothing waits for it (`#meshed`)
     if (options.peers !== undefined) import('./log-peer-mesh.js').catch(() => undefined)
-    // Loaded on open: the package's passive entries never pull in the reducer runtime or content store.
+    // Loaded on open: the package's passive entries never pull in the reducer runtime.
     // bench/checks/page-size.check.ts counts these (`ON_OPEN`)
-    const [, , { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
+    const [, , { LogBuiltinHints: Hints }, { machineProvider }] = await Promise.all([
       import('@chronolog/materializer/reducer-host-local'),
       Promise.all([preloadMLDSA65(), preloadStateTree()]),
-      import('./content.js'),
-      import('./content-mirror.js'),
+      import('./log-builtin-hints.js'),
       import('./machine-provider.js'),
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
@@ -1922,10 +1943,7 @@ export class LogApplicationSession {
     if (options.lockboxes !== undefined) await session.ingestPeerLockboxes(options.lockboxes)
     // Own-only signing affects authoring. Replay keeps its separate publication policy.
     const attest = derive?.attest === 'own' ? true : derive?.attest ?? false
-    const app = new LogApplicationSession(session, attest, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
-      ApplicationContent: Content,
-      casMirrorContentSource,
-    })
+    const app = new LogApplicationSession(session, attest, options, cas, sandbox)
     prefetchReporter.report = error => {
       const message = error instanceof Error ? error.message : String(error)
       if (app.#closed || app.#lastPrefetchError === message) return
@@ -1937,7 +1955,7 @@ export class LogApplicationSession {
     await app.#chooseHosts()
     // It may be about to join: what that takes comes beside the rest
     if (options.host != null && session.authority?.latest().registers.wrapKeys.has(session.identity.id) !== true) void import('./log-entrance.js').catch(() => undefined)
-    hints = app.#hints = new LogBuiltinHints({
+    hints = app.#hints = new Hints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
       ...(derive !== undefined ? { derive } : {}),
       ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
@@ -1964,6 +1982,8 @@ export class LogApplicationSession {
       app.#startSignalLoop()
     }
     if (options.peers !== undefined) app.#withPeers(options.peers)
+    // A page that loses its connection later can still store content. Nothing waits for this
+    contentCode().catch(() => undefined)
     return app
   }
 
@@ -2200,7 +2220,8 @@ export class LogApplicationSession {
       },
       sqlJoin: async <T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []): Promise<SqlJoinResult<T>> => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        const { executeReadOnlySqlJoin } = await import('./sql-join.js')
+        const { executeReadOnlySqlJoin, SqlJoinCache } = await import('./sql-join.js')
+        if (released || this.#closed) throw new Error('READ_VIEW_RELEASED')
         return executeReadOnlySqlJoin<T>(
           this.cas,
           snapshot,
@@ -2208,7 +2229,7 @@ export class LogApplicationSession {
           sources,
           sql,
           params,
-          this.#sqlJoinCache,
+          this.#sqlJoinCache ??= new SqlJoinCache(),
         )
       },
       topicLastOpId: (topic: string): string | null => {
@@ -2514,7 +2535,7 @@ export class LogApplicationSession {
     }
     let resolvedShown: ShownWithKeys | undefined = submission.shown
     if (submission.refs !== undefined && submission.refs.length > 0) {
-      resolvedShown = await this.#resolveRefs(submission.refs, resolvedShown)
+      resolvedShown = await (await import('./log-refs.js')).resolveRefs(this, submission.refs, resolvedShown)
     }
     let authored: Awaited<ReturnType<LogSession['authorCommand']>>
     try {
@@ -2853,7 +2874,7 @@ export class LogApplicationSession {
 
   /** Telemetry counters for the session's `SqlJoinCache` (hits, misses, cached DB handles). */
   sqlJoinCacheStats(): SqlJoinCacheStats {
-    return this.#sqlJoinCache.stats()
+    return this.#sqlJoinCache?.stats() ?? { hits: 0, misses: 0, size: 0 }
   }
 
   /** A single-topic write: the reducer gets `input` as `tx.payload`, `command` as `tx.intent`. */
@@ -4166,129 +4187,19 @@ export class LogApplicationSession {
     return { relation: 'source', name, rule: said }
   }
 
-  /** Resolve `LogSubmission.refs` into compact `ShownWithKeys`, grouping open refs per `(sourceApp, domain, as)` and packing ZK refs via `showZk`. */
-  async #resolveRefs(refs: readonly LogRef[], base?: ShownWithKeys): Promise<ShownWithKeys> {
-    const groups = new Map<string, { readonly source: LogApplicationSession; readonly domain: string; readonly self: boolean; readonly as?: string; neighbours: boolean; readonly rows: ShowRow[] }>()
-    const zkRefs: Array<{ readonly source: LogApplicationSession; readonly ref: LogRef; readonly self: boolean }> = []
-    for (const ref of refs) {
-      const source = ref.log ?? this, self = ref.log === undefined && ref.as === undefined
-      if (ref.zk !== undefined) {
-        zkRefs.push({ source, ref, self })
-        continue
-      }
-      const key = `${source.logId}\0${ref.domain}\0${self ? 'self' : ref.as ?? ''}`
-      let group = groups.get(key)
-      if (group === undefined) {
-        group = { source, domain: ref.domain, self, ...(ref.as === undefined ? {} : { as: ref.as }), neighbours: ref.neighbours === true, rows: [] }
-        groups.set(key, group)
-      } else if (ref.neighbours === true) {
-        group.neighbours = true
-      }
-      if (ref.fields === '*') {
-        const hasOnce = ref.once !== undefined && ref.once !== null
-        if (ref.once !== undefined && ref.once !== null) group.rows.push({ path: ref.path, taker: ref.once })
-        const expanded = await this.#expandWildcardPaths(source, ref.domain, ref.path, MAX_SHOWN_ROWS - (hasOnce ? 1 : 0))
-        for (const leafPath of expanded) group.rows.push({ path: leafPath, taker: null })
-      } else if (ref.fields !== undefined && ref.fields.length > 0) {
-        if (ref.once !== undefined && ref.once !== null) group.rows.push({ path: ref.path, taker: ref.once })
-        for (const field of ref.fields) group.rows.push({ path: [...ref.path, field], taker: null })
-      } else {
-        group.rows.push({ path: ref.path, taker: ref.once ?? null })
-      }
-    }
-    const allRows = [...base?.rows ?? []]
-    const allKeys = [...base?.keys ?? []]
-    for (const group of groups.values()) {
-      const built = await group.source.show(group.domain, group.rows, {
-        ...(group.self ? { self: true } : group.as !== undefined ? { as: group.as } : {}),
-        ...(group.neighbours ? { neighbours: true } : {}),
-      })
-      if (built === null) throw Object.assign(new Error(`REF_UNAVAILABLE:${group.domain}`), { code: 'REF_UNAVAILABLE' })
-      allRows.push(...built.rows)
-      allKeys.push(...built.keys)
-    }
-    for (const { source, ref, self } of zkRefs) {
-      const zk = ref.zk!
-      const built = await source.showZk(ref.domain, {
-        anchorPath: ref.path,
-        statement: zk.statement,
-        stark: zk.stark,
-        ...(zk.verifier === undefined ? {} : { verifier: zk.verifier }),
-        ...(ref.once === undefined ? {} : { taker: ref.once }),
-      }, self ? { self: true } : ref.as !== undefined ? { as: ref.as } : undefined)
-      if (built === null) throw Object.assign(new Error(`REF_UNAVAILABLE:${ref.domain}`), { code: 'REF_UNAVAILABLE' })
-      allRows.push(...built.rows)
-      allKeys.push(...built.keys)
-    }
-    // Deduplicate whole keys by scheme + key bytes
-    const seen = new Set<string>()
-    const uniqueKeys = allKeys.filter(k => {
-      const id = `${k[0]}:${bytesToHex(k[1])}`
-      if (seen.has(id)) return false
-      seen.add(id)
-      return true
-    })
-    return { rows: allRows, keys: uniqueKeys }
-  }
-
-  /** Recursively expand `fields: '*'` under `basePath` into leaf paths (enforcing `maxLeaves`). */
-  async #expandWildcardPaths(source: LogApplicationSession, domain: string, basePath: Path, maxLeaves: number = MAX_SHOWN_ROWS): Promise<readonly Path[]> {
-    const walk = (root: unknown, steps: readonly Step[]): unknown => {
-      let cur: unknown = root
-      for (const step of steps) {
-        if (cur === null || cur === undefined) return undefined
-        if (Array.isArray(cur) && typeof step === 'number') cur = cur[step]
-        else if (cur instanceof Map) cur = cur.get(step)
-        else if (typeof cur === 'object' && !(cur instanceof Uint8Array)) cur = (cur as Record<string, unknown>)[String(step)]
-        else return undefined
-      }
-      return cur
-    }
-    let target: unknown
-    const engine = source.session.settledEngine(domain) ?? source.session.getEngine(domain)
-    if (basePath[0] === 'topic' && typeof basePath[1] === 'string') {
-      target = walk(engine.getTopicState(basePath[1]), basePath.slice(2))
-    } else if (basePath[0] === 'export' && typeof basePath[1] === 'string' && typeof basePath[2] === 'string') {
-      const exported = await source.session.readExport(domain, basePath[1], basePath[2])
-      target = walk(exported, basePath.slice(3))
-    } else if (basePath[0] === 'out' && typeof basePath[1] === 'string' && typeof basePath[2] === 'string') {
-      const row = engine.outboxRows().get(basePath[1])?.get(basePath[2])
-      target = row === undefined ? undefined : walk({ entry: row.entry, source: row.source, author: row.author, payload: row.payload, ends: row.ends }, basePath.slice(3))
-    }
-    const leaves: Path[] = []
-    const collect = (val: unknown, prefix: Path): void => {
-      if (val !== null && typeof val === 'object' && !Array.isArray(val) && !(val instanceof Uint8Array)) {
-        const entries = val instanceof Map ? [...val.entries()] : Object.entries(val as Record<string, unknown>)
-        if (entries.length === 0) {
-          if (leaves.length >= maxLeaves) throw Object.assign(new Error(`REF_WILDCARD_TOO_WIDE: fields '*' under ${basePath.join('/')} exceeds ${maxLeaves} leaves`), { code: 'REF_WILDCARD_TOO_WIDE' })
-          leaves.push(prefix)
-          return
-        }
-        for (const [k, v] of entries) {
-          collect(v, [...prefix, typeof k === 'number' || typeof k === 'string' || k instanceof Uint8Array ? k : String(k)])
-        }
-        return
-      }
-      if (leaves.length >= maxLeaves) throw Object.assign(new Error(`REF_WILDCARD_TOO_WIDE: fields '*' under ${basePath.join('/')} exceeds ${maxLeaves} leaves`), { code: 'REF_WILDCARD_TOO_WIDE' })
-      leaves.push(prefix)
-    }
-    if (target !== undefined) collect(target, basePath)
-    return leaves.length > 0 ? leaves : [basePath]
-  }
-
   /**
    * Deliver pending sibling-domain outbox rows readable and writable by this device (`docs/CROSS_DOMAIN.md §2.3`).
    */
-  deliverOutbox(options?: { readonly onlyOwn?: boolean; readonly maxBatch?: number }): Promise<OutboxCourierResult> {
-    return deliverPendingOutbox(this, options)
+  async deliverOutbox(options?: { readonly onlyOwn?: boolean; readonly maxBatch?: number }): Promise<OutboxCourierResult> {
+    return (await import('./outbox-courier.js')).deliverPendingOutbox(this, options)
   }
 
   /**
    * Prune delivered sibling-domain outbox rows from their sending domains by showing the receiving
    * domain's final `once` mark back via `ackOutbox`.
    */
-  ackOutbox(): Promise<OutboxAckResult> {
-    return ackDeliveredOutbox(this)
+  async ackOutbox(): Promise<OutboxAckResult> {
+    return (await import('./outbox-courier.js')).ackDeliveredOutbox(this)
   }
 
   /**
@@ -4302,10 +4213,10 @@ export class LogApplicationSession {
     let acked = 0
     for (;;) {
       await this.sync()
-      const del = await deliverPendingOutbox(this)
+      const del = await this.deliverOutbox()
       delivered += del.delivered
       if (wantAck) {
-        const ack = await ackDeliveredOutbox(this)
+        const ack = await this.ackOutbox()
         acked += ack.acked
       }
       const plan = hasPendingOutbox(this, { ack: wantAck })
@@ -4325,32 +4236,7 @@ export class LogApplicationSession {
    * without revealing `input.key` or the exact balance. Returns `null` if no signed root covers it yet.
    */
   async proveBalanceRef(input: ProveBalanceRefInput): Promise<LogRef | null> {
-    const source = input.log ?? this
-    const self = input.log === undefined && input.as === undefined
-    const showOpts = self ? { self: true } : input.as !== undefined ? { as: input.as } : undefined
-    const proved = await source.show(input.domain, [{ path: [...input.path, input.key], taker: null }], showOpts)
-    if (proved === null || proved.rows.length === 0 || !(proved.rows[0]!.proof instanceof Uint8Array)) return null
-    const mapWitness = extractMapPathWitness(proved.rows[0]!.proof, input.path, input.key)
-    const purpose = typeof input.purpose === 'string' ? blake3Sync(utf8(input.purpose)) : input.purpose
-    const { loadZkSeat, proveBalance } = await import('@chronolog/zk-seat')
-    const runtime = await loadZkSeat()
-    const bundle = await proveBalance({
-      mapWitness,
-      leastBalance: typeof input.least === 'bigint' ? input.least : BigInt(Math.trunc(input.least)),
-      purpose,
-      ...(input.paddedDepth === undefined ? {} : { paddedDepth: input.paddedDepth }),
-    }, runtime)
-    return {
-      domain: input.domain,
-      path: input.path,
-      ...(input.log === undefined ? {} : { log: input.log }),
-      ...(input.as === undefined ? {} : { as: input.as }),
-      zk: {
-        statement: bundle.statement,
-        stark: bundle.proof,
-        ...(input.verifier === undefined ? {} : { verifier: input.verifier }),
-      },
-    }
+    return (await import('./log-refs.js')).proveBalanceRef(this, input)
   }
 
   /**
@@ -4359,40 +4245,7 @@ export class LogApplicationSession {
    * `(taker, [log, domain], ['out', receiver])` so it collides identically with open `applyOutbox`.
    */
   async proveOutboxRef(input: ProveOutboxRefInput): Promise<LogRef | null> {
-    const source = input.log ?? this
-    const self = input.log === undefined && input.as === undefined
-    const showOpts = self ? { self: true } : input.as !== undefined ? { as: input.as } : undefined
-    const receiverKey = typeof input.receiver === 'string' ? input.receiver : outboxReceiverKey(input.receiver)
-    const takerPath: Path = typeof input.taker === 'string' ? ['topic', input.taker] : input.taker
-    const proved = await source.show(input.domain, [{ path: ['out', receiverKey, input.rowId, 'head'], taker: null }], showOpts)
-    if (proved === null || proved.rows.length === 0 || !(proved.rows[0]!.proof instanceof Uint8Array)) return null
-    const mapWitness = extractMapMessageWitness(proved.rows[0]!.proof, ['out', receiverKey], input.rowId)
-    const context = outboxPurposeContext(takerPath, { log: hexToBytes(source.logId), domain: input.domain, map: ['out', receiverKey] })
-    const purpose = typeof input.purpose === 'string' ? blake3Sync(utf8(input.purpose)) : input.purpose
-    const { loadZkSeat, proveMapMessage } = await import('@chronolog/zk-seat')
-    const runtime = await loadZkSeat()
-    const bundle = await proveMapMessage({
-      mapWitness,
-      context,
-      validAtMinute: input.validAtMinute ?? Math.floor(Date.now() / 60_000),
-      leastAmount: input.leastAmount === undefined ? 0n : (typeof input.leastAmount === 'bigint' ? input.leastAmount : BigInt(Math.trunc(input.leastAmount))),
-      msgKind: input.kind ?? 0,
-      to: input.to ?? 0,
-      purpose,
-      ...(input.paddedDepth === undefined ? {} : { paddedDepth: input.paddedDepth }),
-    }, runtime)
-    return {
-      domain: input.domain,
-      path: ['out', receiverKey],
-      once: takerPath,
-      ...(input.log === undefined ? {} : { log: input.log }),
-      ...(input.as === undefined ? {} : { as: input.as }),
-      zk: {
-        statement: bundle.statement,
-        stark: bundle.proof,
-        ...(input.verifier === undefined ? {} : { verifier: input.verifier }),
-      },
-    }
+    return (await import('./log-refs.js')).proveOutboxRef(this, input)
   }
 
   /**
@@ -4400,20 +4253,7 @@ export class LogApplicationSession {
    * of `domain`, automatically extracting `anchorWitness` and private `anchorSalt` (`docs/CROSS_DOMAIN.md §4`).
    */
   async showZk(domain: string, input: ShowZkInput, options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
-    const open = await this.show(domain, [{ path: input.anchorPath, taker: null }], options)
-    if (open === null || open.rows.length === 0) return null
-    const base = open.rows[0]!
-    if (!(base.proof instanceof Uint8Array)) return null
-    const anchorWitness = base.proof
-    const anchorSalt = extractAnchorSalt(anchorWitness)
-    return {
-      rows: [{
-        ...base,
-        rows: [{ path: input.anchorPath, taker: input.taker ?? null }],
-        proof: ['zk', input.verifier ?? 'zk-shown', input.statement, input.stark, input.anchorPath, anchorWitness, anchorSalt],
-      }],
-      keys: open.keys,
-    }
+    return (await import('./log-refs.js')).showZk(this, domain, input, options)
   }
 
   /**
@@ -5137,7 +4977,7 @@ export class LogApplicationSession {
         // Drain the wave before leaving checkpoint read scope, even on failure. Inspect in the order
         // they are named so the bundle and the first diagnostic are independent of network timing.
         const wave = await Promise.allSettled(refs.slice(i, i + partConcurrency).map(ref => localOnly
-          ? this.#contentStore.get(ref as BlobReference, { localOnly: true }).catch(() => null)
+          ? this.#contentStore().then(store => store.get(ref as BlobReference, { localOnly: true })).catch(() => null)
           : this.content.get(ref as BlobReference)))
         for (const part of wave) {
           if (part.status === 'rejected') throw part.reason
@@ -6966,9 +6806,9 @@ export class LogApplicationSession {
   }
 
   /** Keep a part of `domain`'s checkpoint here. Convergent under the group's key: devices that make the same checkpoint make the same content. */
-  #putCheckpointPart(domain: string, part: Uint8Array, mediaType: string): Promise<BlobReference> {
+  async #putCheckpointPart(domain: string, part: Uint8Array, mediaType: string): Promise<BlobReference> {
     const spec = this.session.domains.find(d => d.domain === domain), group = spec === undefined ? 'public' : domainLabel(spec)
-    return this.#contentStore.put(part, { mediaType, ...(group === 'public' ? { visibility: 'public' } : { visibility: 'private', group, deduplicate: true }) })
+    return (await this.#contentStore()).put(part, { mediaType, ...(group === 'public' ? { visibility: 'public' } : { visibility: 'private', group, deduplicate: true }) })
   }
 
   /** How many withdrawn facts each domain's last published checkpoint left out. */
@@ -7159,6 +6999,7 @@ export class LogApplicationSession {
     for (const there of this.#beside.keys()) {
       await this.#hearReleases(there)
       if (!this.#closed && !there.#closed && this.#outboxCourier !== null) {
+        const { ackCrossLogOutbox, deliverCrossLogOutbox } = await import('./outbox-courier.js')
         const res = await deliverCrossLogOutbox(there, this).catch(() => ({ delivered: 0, batches: 0 }))
         if (res.delivered > 0) this.#hearSoon()
         if (this.#outboxCourier.ack !== false) {
@@ -7192,9 +7033,9 @@ export class LogApplicationSession {
     const prevErr = this.#lastOutboxError
     try {
       const plan = hasPendingOutbox(this, this.#outboxCourier)
-      if (plan.ownDue) await deliverPendingOutbox(this, { onlyOwn: true })
-      else if (plan.otherDelayMs !== null) await deliverPendingOutbox(this)
-      if (plan.ackDue && this.#outboxCourier.ack !== false) await ackDeliveredOutbox(this)
+      if (plan.ownDue) await this.deliverOutbox({ onlyOwn: true })
+      else if (plan.otherDelayMs !== null) await this.deliverOutbox()
+      if (plan.ackDue && this.#outboxCourier.ack !== false) await this.ackOutbox()
       this.#lastOutboxError = null
     } catch (err) {
       this.#lastOutboxError = err instanceof Error ? err.message : String(err)
@@ -7849,7 +7690,7 @@ export class LogApplicationSession {
     if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
     if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
     if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)
-    this.#sqlJoinCache.close()
+    this.#sqlJoinCache?.close()
     for (const { stop } of [...this.#beside.values()]) stop()
     // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
     const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)
@@ -7863,7 +7704,8 @@ export class LogApplicationSession {
     // The log session ends with the page: its writes made durable, its foreign subscriptions ended
     // at their services, and every later call on it refused (`LogSession.close`)
     await this.session.close()
-    await this.#contentStore.close()
+    this.#contentClosed = true
+    await (await this.#contentMaking?.catch(() => null))?.close()
     this.#sandbox.dispose()
     this.#emitStatus()
   }

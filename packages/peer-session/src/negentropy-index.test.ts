@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { NegentropyReconciler, type NegentropyItem, type NegentropyMessage } from '@chronolog/kernel'
+import { NegentropyReconciler, type NegentropyItem, type NegentropyMessage } from '@chronolog/kernel/negentropy'
 import { describe, expect, it } from 'vitest'
 import { NegentropyIndex, type NegentropyIndexStore } from './negentropy-index.js'
 

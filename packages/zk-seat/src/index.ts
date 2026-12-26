@@ -10,7 +10,8 @@ import type * as NodeFiles from 'node:fs/promises'
 import { encodeUnnamed, MINUTE, NO_END, type UnnamedSeat } from '@chronolog/authority/seats'
 import { blake3Key, blake3Keyed, blake3Sync, compileWasm, concatBytes, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { memberLasting, memberTag } from '@chronolog/crypto'
-import { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, extractPrivatePathSalt, extractRecordListWitness, extractSeatsListWitness, scopeOf, seatsMerkleSummary, Tree, type MapMessageWitness, type MapPathWitness, type RecordListWitness, type SeatsListWitness } from '@chronolog/state-tree'
+import { extractPrivatePathSalt, scopeOf, Tree } from '@chronolog/state-tree'
+import { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, extractRecordListWitness, extractSeatsListWitness, seatsMerkleSummary, type MapMessageWitness, type MapPathWitness, type RecordListWitness, type SeatsListWitness } from '@chronolog/state-tree/witnesses'
 
 export const STATEMENT_BYTES = 171
 export const NOT_ASKED = 0xffff_ffff

@@ -1,14 +1,4 @@
-import {
-  assertNegentropyItem,
-  assertNegentropyMessage,
-  compareBounds,
-  negentropyFingerprintOfSum,
-  negentropyIdValue,
-  type NegentropyBound,
-  type NegentropyItem,
-  type NegentropyMessage,
-  type NegentropyRange,
-} from '@chronolog/kernel'
+import { assertNegentropyItem, assertNegentropyMessage, compareBounds, negentropyFingerprintOfSum, negentropyIdValue, type NegentropyBound, type NegentropyItem, type NegentropyMessage, type NegentropyRange } from '@chronolog/kernel/negentropy'
 
 /**
  * A persistent Negentropy index: the `(timestamp, id)` items of one set in a B+tree whose nodes

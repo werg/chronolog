@@ -16,7 +16,6 @@ import type { CasNode, CasPartition } from '@chronolog/records'
 import {
   buildProllyTree,
   createEmptyProllyTree,
-  createEmptyProllyTreeSync,
   decodeProllyNode,
   decodeProllyProof,
   deleteProllyEntry,
@@ -25,13 +24,11 @@ import {
   encodeProllyKey,
   encodeProllyProof,
   getProllyEntry,
-  getProllyEntrySync,
   getProllyRootInfo,
   getProllyValueHash,
   hasProllyEntry,
   isProllyMissingNodeError,
   mutateProllyTree,
-  mutateProllyTreeSync,
   ProllyMissingNodeError,
   proveAbsence,
   proveInclusion,
@@ -39,11 +36,11 @@ import {
   prollyTreeRoot,
   prollyValueLinks,
   rangeProllyEntries,
-  rangeProllyEntriesSync,
   setProllyEntry,
   validateChunkerConfig,
   verifyProllyProof,
 } from './index.js'
+import { createEmptyProllyTreeSync, getProllyEntrySync, mutateProllyTreeSync, rangeProllyEntriesSync } from './sync.js'
 import type {
   ProllyAbsenceProof,
   ProllyChunkerConfig,

@@ -1,11 +1,11 @@
 /** Changing where a log is kept (`hosts`): what a page loads when somebody does it. */
 import { principalOf } from '@chronolog/canonical'
-import { NOTHING_HELD } from '@chronolog/kernel'
+import { NOTHING_HELD } from '@chronolog/kernel/negentropy'
 import { AUTHORITY_DOMAIN, signHostRequest, type AuthorityAssertion } from './datalog-authority.js'
 import { votesDomain } from './entry-log.js'
 import { isHostAddress, type LogHost } from './log-hosts.js'
 import { LogKeys } from './log-keys.js'
-import { compareCopies, sendCopy } from './log-restore.js'
+import { compareCopies, sendCopy } from './log-copies.js'
 import type { CopySize, LogServiceApi } from './log-service-runtime.js'
 import { infoInTime } from './log-host-choice.js'
 import type { LogSession } from './log-session.js'

@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./sync": "./src/sync.ts",
     "./proof": "./src/proof.ts"
   },
   "dependencies": {

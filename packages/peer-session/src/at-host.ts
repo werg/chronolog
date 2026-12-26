@@ -1,5 +1,5 @@
 import type { LogServiceApi } from './log-service-runtime.js'
-import type { HostLacks } from './log-restore.js'
+import type { HostLacks } from './log-copies.js'
 import type { SignedHostRequest } from './datalog-authority.js'
 import type { BootResponse } from './log-session-types.js'
 import type { ChainEnd } from './sequence-runtime.js'
