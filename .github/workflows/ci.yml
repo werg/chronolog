@@ -15,8 +15,8 @@ concurrency:
 
 jobs:
   fast-js:
-    # A release runs the same files on Linux and Windows (release.yml)
-    if: ${{ !startsWith(github.event.head_commit.message || '', 'release(') }}
+    # A release runs the same files on Linux and Windows (release.yml) or reuses the parent's green CI
+    if: ${{ !(startsWith(github.event.head_commit.message || '', 'release(') || startsWith(github.event.head_commit.message || '', 'release:')) }}
     name: fast-js (${{ matrix.shard }}/4)
     strategy:
       fail-fast: false
@@ -40,6 +40,7 @@ jobs:
       - run: pnpm test:fast --shard=${{ matrix.shard }}/4
 
   protocols:
+    if: ${{ !(startsWith(github.event.head_commit.message || '', 'release(') || startsWith(github.event.head_commit.message || '', 'release:')) }}
     name: Consensus engines (Rust)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -58,6 +59,19 @@ jobs:
         run: |
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
+      - name: Cache Rust protocol builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            protocols/target
+            rust/core/target
+            rust/zk-seat/target
+          key: cargo-protocols-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
+          restore-keys: |
+            cargo-protocols-${{ runner.os }}-
       - run: node tools/protocol-cargo.ts clippy --locked --manifest-path protocols/Cargo.toml --all-targets -- -D warnings
       - run: node tools/protocol-cargo.ts clippy --locked --manifest-path rust/core/Cargo.toml --all-targets -- -D warnings
       # The committed WebAssembly is what these sources give on this kind of machine (tools/lib/built-on.ts)
@@ -70,6 +84,7 @@ jobs:
   # Performance budgets (`pnpm bench:check`, bench/checks/budgets.ts) in a job of their own: a
   # failure in another job's step never skips them
   bench-check:
+    if: ${{ !(startsWith(github.event.head_commit.message || '', 'release(') || startsWith(github.event.head_commit.message || '', 'release:')) }}
     name: Performance budgets
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -100,8 +115,28 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Cache ESLint and TypeScript incremental state
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules/.cache/eslint
+            node_modules/.cache/tsc
+          key: lint-tsc-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'eslint.config.*', 'tsconfig*.json') }}-${{ github.sha }}
+          restore-keys: |
+            lint-tsc-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'eslint.config.*', 'tsconfig*.json') }}-
+            lint-tsc-${{ runner.os }}-
       - run: pnpm check:commit
       - run: pnpm build
+      - name: Cache Cargo downloads for package provenance
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-fetch-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
+          restore-keys: |
+            cargo-fetch-${{ runner.os }}-
       - name: Install pinned Rust toolchain and fetch protocol crates
         shell: bash
         run: |

@@ -26,8 +26,12 @@ permissions:
 jobs:
   release-plan:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       publish: ${{ steps.version.outputs.changed }}
+      skip_portable_tests: ${{ steps.version.outputs.skip_portable_tests }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -37,6 +41,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           manifests=(
@@ -69,7 +74,32 @@ jobs:
           version=$(jq -er .version packages/peer-session/package.json)
           status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/@chronolog%2fpeer-session/$version")
           if [[ "$status" == 404 ]]; then changed=true; fi
-          if [[ "$changed" == true ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+          if [[ "$changed" == true ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+            # If this commit only bumps versions/changelog on top of a parent whose
+            # Quality and tests workflow already passed on main, skip the redundant
+            # 8-shard portable-tests matrix (preflight, version.test.ts and full
+            # package-evidence still run).
+            diff_files=$(git diff --name-only "$BEFORE..$GITHUB_SHA" || true)
+            if [[ -n "$diff_files" ]]; then
+              pure_bump=true
+              while IFS= read -r f; do
+                [[ -z "$f" ]] && continue
+                case "$f" in
+                  package.json|packages/*/package.json|packages/protocol/src/version.ts|CHANGELOG.md) ;;
+                  *) pure_bump=false; break ;;
+                esac
+              done <<< "$diff_files"
+              if [[ "$pure_bump" == true ]]; then
+                parent_ok=$(gh api "/repos/${{ github.repository }}/actions/workflows/ci.yml/runs?branch=main&head_sha=$BEFORE&status=completed&per_page=5" \
+                  --jq '[.workflow_runs[] | select(.conclusion == "success")] | length' 2>/dev/null || echo 0)
+                if [[ "$parent_ok" -gt 0 ]]; then
+                  echo "Pure version-bump commit on green parent $BEFORE: skipping redundant portable-tests matrix."
+                  echo 'skip_portable_tests=true' >> "$GITHUB_OUTPUT"
+                fi
+              fi
+            fi
+          fi
 
   # Fast 45s gate before launching the sharded test & package matrix: catches
   # CHRONOLOG_VERSION drift, lint, typecheck, or compiled std-program drift immediately.
@@ -90,6 +120,16 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Restore ESLint and TypeScript incremental cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules/.cache/eslint
+            node_modules/.cache/tsc
+          key: lint-tsc-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'eslint.config.*', 'tsconfig*.json') }}-${{ github.sha }}
+          restore-keys: |
+            lint-tsc-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'eslint.config.*', 'tsconfig*.json') }}-
+            lint-tsc-${{ runner.os }}-
       - run: pnpm check:commit
       - run: npx vitest run packages/protocol/src/version.test.ts
 
@@ -98,7 +138,7 @@ jobs:
   # determinism while cutting wall-clock time from ~37 min to ~9–10 min.
   portable-tests:
     needs: [release-plan, preflight]
-    if: needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.canary)
+    if: (needs.release-plan.outputs.publish == 'true' && needs.release-plan.outputs.skip_portable_tests != 'true') || (github.event_name == 'workflow_dispatch' && !inputs.canary)
     strategy:
       fail-fast: false
       matrix:
@@ -145,6 +185,16 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Cache Cargo downloads for package provenance
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-fetch-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'protocols/Cargo.lock', 'rust/core/Cargo.lock', 'rust/zk-seat/Cargo.lock') }}
+          restore-keys: |
+            cargo-fetch-${{ runner.os }}-
       - name: Install pinned Rust toolchain and fetch protocol crates
         shell: bash
         run: |
@@ -198,7 +248,14 @@ jobs:
 
   publish-packages:
     needs: [release-plan, preflight, portable-tests, package-evidence]
-    if: (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog' && github.ref == 'refs/heads/main'
+    if: >-
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.package-evidence.result == 'success' &&
+      (needs.portable-tests.result == 'success' || (needs.portable-tests.result == 'skipped' && needs.release-plan.outputs.skip_portable_tests == 'true')) &&
+      (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish)) &&
+      github.repository == 'werg/chronolog' &&
+      github.ref == 'refs/heads/main'
     environment: release
     outputs:
       peer_session_version: ${{ steps.publish.outputs.peer_session_version }}

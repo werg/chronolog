@@ -8,6 +8,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A page that loses its connection right after it opened can still write.** The code for a first write came with that write; it comes beside the opening now. Code that failed to load is asked for again with the next use, where it stayed missing until the page was opened anew.
+
+### On-log modules
+
+## [0.7.0] - 2026-12-26
+
+### Outer shell
+
 - **Domains and logs exchange verified data in one way** (docs/CROSS_DOMAIN.md).
   - A write shows rows of another domain of the same log: `write(…, { refs: [{ domain, path, fields }] })`. The program reads them with `ctx.shownRow` and `ctx.shownZk`. A domain can say which others it accepts (`domainRefs`).
   - A binding declares `exports`: rows of a topic, or of a query over its database, that lie in the state and can be shown one by one. The other columns stay hidden.
