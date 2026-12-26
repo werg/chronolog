@@ -2,7 +2,7 @@ import { encodeCanonicalCbor } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 
-import { DatalogEnginePoisonedError, DatalogParseError, IncrementalDatalogViews, MAX_PARSE_DEPTH, SafetyError, StratificationError, analyzeProgram, commitAuthorityToProlly, compareValues, decodeValue, delegationWorkloadFacts, delegationWorkloadProgram, encodeValue, evaluateProgram, parseProgram, proveAuthorityCan, vBool, vBytes, vFloat, vInt, vNull, vRecord, vString, valuesEqual, verifyAuthorityCanProof, encodeTuple } from './index.js'
+import { DatalogEnginePoisonedError, DatalogParseError, IncrementalDatalogViews, MAX_PARSE_DEPTH, SafetyError, StratificationError, analyzeProgram, answerCan, commitAuthorityToProlly, compareValues, decodeValue, delegationWorkloadFacts, delegationWorkloadProgram, encodeValue, evaluateProgram, parseProgram, proveAuthorityCan, vBool, vBytes, vFloat, vInt, vNull, vRecord, vString, valuesEqual, verifyAuthorityCanProof, encodeTuple } from './index.js'
 import type { DatalogValue, DelegationWorkloadInput } from './index.js'
 
 describe('@chronolog/datalog values', () => {
@@ -187,7 +187,7 @@ describe('authority proofs', () => {
       analyzed,
       commit,
       { principal: vString('bob'), action: vString('write'), resource: vString('doc1') },
-      { evaluator: refRes },
+      { evaluator: { queryCan: (...asked) => answerCan(refRes, ...asked) } },
     )
     expect(allowProof.allowed).toBe(true)
     expect(allowProof.supportingFactProofs.length).toBeGreaterThanOrEqual(3)

@@ -233,8 +233,8 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 37 KB of Chronolog and its worker with 668 KB (gzip). The interpreter of programs
-comes as a session opens, 725 KB with the start. `page-size.check.ts` holds all three to a limit and fails
+A page's tab starts with 37 KB of Chronolog and its worker with 667 KB (gzip). The interpreter of programs
+comes as a session opens, 723 KB with the start. `page-size.check.ts` holds all three to a limit and fails
 when something meant for later is in the first two:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
