@@ -3810,7 +3810,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"7ba2017ad87f78c14f6980f458e8cf706e666c0e0372695d2a3e06a314093672\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"94216fe17403c3341a66c807d253383af1dc94f2165aaa233eefae6706ad5606\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":57078}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"7ba2017ad87f78c14f6980f458e8cf706e666c0e0372695d2a3e06a314093672\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"89f388a37bf9f0b8d54ff08681364913252afd3f89fbb3d0cb3c53454fbcc520\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":71331}}"
  },
  {
   "name": "log-as-files",
@@ -9104,5 +9104,55 @@
    "users": []
   },
   "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-e103b6958eb8831cd2a8de6669e8fe0ac85029234cb469ab972a26a54d540c7d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"5eb4ab2cae1cf62db3434ee1059dd56add59ee4b92015ec5f526bf706e142c37\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fbefa819767a873eba5e141c36f14c4fd25fbb32921d2c37691cf2f5d1e8668b\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":5409}}"
+ },
+ {
+  "name": "devices",
+  "scenario": {
+   "module": "wat/devices.wasm",
+   "args": [
+    "devices"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/devices.wasm",
+   "args": [
+    "devices"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-842168fbfd67ef19dd81027024d0a4dbd0be3505120e4af36d387b3439c78573",
+     "bin": "devices",
+     "module": "wat/devices.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-842168fbfd67ef19dd81027024d0a4dbd0be3505120e4af36d387b3439c78573\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"834c38efad1c956a36f36466117981cd0814374e28871df02513a712b9985798\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"896cb22708d58f2da6d4591326e6b00ebdbb8676d63c91b701d2a988bf1bf49c\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":839}}"
  }
 ]

@@ -1,5 +1,6 @@
 // A long-running job (docs/WASI_PROCESSES.md, "A long-running job"): its processes take turns within a step and between steps,
 // and what they do is the same however the steps are cut and wherever each of them is kept.
+import { readFile } from 'node:fs/promises'
 import binaryen from 'binaryen'
 import { afterEach, describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
@@ -514,4 +515,27 @@ it('begins a program with the root directory at 3 where its parent has closed th
     descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: 'posix-processes-v1', program: await put(wasm(parent)), packages: { what: await put(wasm(packages.what)) }, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000_000 },
   })
   expect(output).toMatchObject({ exitCode: 0, stdout })
+})
+
+it('has the devices of a one-shot run, however the steps are cut', async () => {
+  const wat = await readFile(new URL('../../../proofs/wasi/fixtures/wat/devices.wat', import.meta.url), 'utf8')
+  const devices = await job(wat.replace(/^;;.*$/gmu, '')), whole = await runAll(devices, 100_000_000)
+  expect(whole).toMatchObject([{ status: 'exited', exitCode: 0, stdout: 'ok' }])
+  for (const memory of ['warm', 'cold'] as const) expect((await runAll(devices, 150, memory)).at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok' })
+})
+
+it('starts a program with as many file actions as a parent with many descriptors has, and refuses more than 4,096', async () => {
+  const wat = (body: string) => `(module ${PRELUDE}
+    (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+    (data (i32.const 96) "/pkg/what")
+    (func $start (param $count i32)
+      (call $num (call $spawn (i32.const 96) (i32.const 9) (i32.const 0) (i32.const 0) (i32.const 4096) (local.get $count) (i32.const 32))))
+    (func (export "_start") (local $at i32) ${body}))`
+  // Every action is dup2(1, 1)
+  const many = await job(wat(`(local.set $at (i32.const 4096))
+    (loop $on (i32.store (local.get $at) (i32.const 1)) (i32.store offset=4 (local.get $at) (i32.const 1)) (i32.store offset=8 (local.get $at) (i32.const 1))
+      (br_if $on (i32.lt_u (local.tee $at (i32.add (local.get $at) (i32.const 12))) (i32.const 60000))))
+    (call $start (i32.const 4000)) (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
+    (call $start (i32.const 4097))`), { packages: { what: wat('(call $num (i32.const 7))') } })
+  expect((await runAll(many, 100_000_000)).at(-1)).toMatchObject({ status: 'exited', stdout: '07 00 28 ' })
 })

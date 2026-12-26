@@ -8,6 +8,8 @@ const ACCES = 2, ADDRINUSE = 3, AFNOSUPPORT = 5, AGAIN = 6, BADF = 8, CHILD = 12
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
 const NOMEM = 48, NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, OPNOTSUPP = 58, DESTADDRREQ = 17, NOTTY = 59, PERM = 63, PIPE = 64
 const MAX_FDS = 1024
+/** Room to close, move and open every descriptor. */
+const MAX_SPAWN_ACTIONS = 4 * MAX_FDS
 /** Connections that may wait at a socket (Linux's `somaxconn`), and the bytes of an address. */
 const MAX_BACKLOG = 4096, MAX_ADDRESS = 256
 /** The ports given to who names none: Linux's go from 32768 to 60999, these from here up and around. */
@@ -623,7 +625,7 @@ export class WasiExt<F extends FileDescription> {
     if (started !== undefined) { this.put(out!, started.pid); return 0 }
     this.host.charge()
     const limits = this.host.spawnLimits ?? SPAWN_LIMITS
-    if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > limits.argBytes || count < 0 || count > 256) return INVAL
+    if (pathLen < 1 || pathLen > MAX_CWD_BYTES || len < 0 || len > limits.argBytes || count < 0 || count > MAX_SPAWN_ACTIONS) return INVAL
     if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || (!replaces && !this.valid(out, 4))) return FAULT
     if (!replaces && (schedule.childrenOf(this.table.pid) >= limits.children || schedule.nextPid >= PID_MAX)) return AGAIN
     this.host.charge(pathLen + len + count * 12)

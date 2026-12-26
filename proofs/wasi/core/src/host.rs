@@ -982,7 +982,7 @@ fn ext_text(mem: &[u8], ptr: i32, len: i32) -> Option<String> {
     decode_utf8(read_mem(mem, ptr as u32, len as u32).ok()?).map(String::from)
 }
 
-/// `deterministicRandomBytes(intentId, counter, len)`.
+/// `randomBytes` of the intent, from its block `counter` on.
 pub fn deterministic_random_bytes(intent_id: &str, counter: u64, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let mut block = counter;
@@ -1352,13 +1352,7 @@ impl Process {
                 let n = u(1);
                 read_mem(inst.memory(), u(0), n)?;
                 sh.charge_call(inst, u64::from(n), u64::from(n).div_ceil(32))?;
-                // A process that another started draws its own bytes: with its parent's it would pick the names its parent picks
-                let seed = match self.table.pid {
-                    1 => sh.intent_id.clone(),
-                    pid => alloc::format!("{}\0fork\0{pid}", sh.intent_id),
-                };
-                let bytes = deterministic_random_bytes(&seed, self.rng_counter, n as usize);
-                self.rng_counter += 1;
+                let bytes = self.random(sh, n as usize);
                 set_bytes(inst.memory(), &bytes, u64::from(u(0)))?;
                 Ok(ERRNO_SUCCESS)
             }
@@ -1504,6 +1498,10 @@ impl Process {
             ("wasi_snapshot_preview1", "fd_seek") => {
                 sh.charge_host(inst, 0)?;
                 let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
+                if sh.descs[i].kind == FdKind::Device {
+                    set_u64(inst.memory(), u64::from(u(3)), 0)?;
+                    return Ok(ERRNO_SUCCESS);
+                }
                 if sh.descs[i].kind != FdKind::File {
                     return Ok(ERRNO_BADF);
                 }
@@ -1525,7 +1523,7 @@ impl Process {
             ("wasi_snapshot_preview1", "fd_tell") => {
                 sh.charge_host(inst, 0)?;
                 let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File {
+                if !matches!(sh.descs[i].kind, FdKind::File | FdKind::Device) {
                     return Ok(ERRNO_BADF);
                 }
                 let offset = sh.descs[i].offset as u64;
@@ -1956,6 +1954,17 @@ impl Process {
         }
     }
 
+    /// The process's next random bytes. One that another started draws its own: with its parent's it would pick the names
+    /// its parent picks.
+    fn random(&mut self, sh: &Shared, len: usize) -> Vec<u8> {
+        let bytes = match self.table.pid {
+            1 => deterministic_random_bytes(&sh.intent_id, self.rng_counter, len),
+            pid => deterministic_random_bytes(&alloc::format!("{}\0fork\0{pid}", sh.intent_id), self.rng_counter, len),
+        };
+        self.rng_counter += len.div_ceil(32) as u64;
+        bytes
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fd_read(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, iovs: u32, iovs_len: u32, nread: u32, at: Option<i64>) -> HostResult {
         let Some(&i) = self.table.files.get(&fd) else { return Ok(ERRNO_BADF) };
@@ -1969,19 +1978,32 @@ impl Process {
         }
         let result = (|| {
             let d = &sh.descs[i];
-            let zeros = kind == FdKind::Device && d.path != "/dev/null";
-            let most = if zeros { u64::MAX } else { (d.size() as i64).saturating_sub(d.offset).max(0) as u64 };
+            if kind == FdKind::Device {
+                let (none, draws) = (d.path == "/dev/null", d.path.ends_with("random"));
+                let (parts, total) = pieces(sh, inst, iovs, iovs_len, if none { 0 } else { u64::MAX })?;
+                sh.charge_call(inst, total, if draws { total.div_ceil(32) } else { 0 })?;
+                let bytes = if draws { self.random(sh, total as usize) } else { Vec::new() };
+                let (mem, mut at) = (inst.memory(), 0);
+                for part in parts {
+                    if draws {
+                        let len = part.len();
+                        mem[part].copy_from_slice(&bytes[at..at + len]);
+                        at += len;
+                    } else {
+                        mem[part].fill(0);
+                    }
+                }
+                set_u32(mem, u64::from(nread), total as u32)?;
+                return Ok(ERRNO_SUCCESS);
+            }
+            let most = (d.size() as i64).saturating_sub(d.offset).max(0) as u64;
             let (parts, total) = pieces(sh, inst, iovs, iovs_len, most)?;
             sh.charge_host(inst, total)?;
             let mem = inst.memory();
             for part in parts {
                 let d = &mut sh.descs[i];
                 let (from, len) = (d.offset as usize, part.len());
-                if zeros {
-                    mem[part].fill(0);
-                } else {
-                    mem[part].copy_from_slice(&d.data[from..from + len]);
-                }
+                mem[part].copy_from_slice(&d.data[from..from + len]);
                 d.offset += len as i64;
             }
             set_u32(mem, u64::from(nread), total as u32)?;
@@ -2408,7 +2430,7 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn posix_spawn(&mut self, sh: &mut Shared, inst: &mut dyn Instance, path_ptr: i32, path_len: i32, argv: i32, len: i32, actions: i32, count: i32, out: Option<i32>) -> HostResult {
         sh.charge_host(inst, 0)?;
-        if !(1..=4096).contains(&path_len) || !(0..=65536).contains(&len) || !(0..=256).contains(&count) {
+        if !(1..=4096).contains(&path_len) || !(0..=65536).contains(&len) || !(0..=4096).contains(&count) {
             return Ok(ERRNO_INVAL);
         }
         {

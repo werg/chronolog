@@ -9,6 +9,7 @@ import {
   DEFAULT_MAX_JOB_MEMORY_BYTES, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, workNs,
   type OutsideWait, type PipeEnd, type ProcessEnd, type ProcessScheduleState,
 } from './process-schedule.js'
+import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, randomBlocks, randomBytes, readDevice } from './wasi-devices.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow,
@@ -169,7 +170,7 @@ export interface ProcInboxDelivery {
   readonly timestampMs?: number
 }
 
-type BuiltinFd = 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'chronolog'
+type BuiltinFd = 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'chronolog' | 'device'
 interface StoredOpenFd {
   readonly builtin?: BuiltinFd
   readonly fd: number
@@ -1595,6 +1596,8 @@ export const PROC_TMP_FORMAT = 'chronolog-proc-tmp/v2'
 const TMP_MANIFEST_LIMITS = { maxBytes: 1024 * 1024, maxNodes: 65_536, maxDepth: 32 }
 /** `/tmp`'s inode, as in a one-shot run; its entries count from `TMP_FIRST_INO`, apart from the drive's and the packages'. */
 const TMP_ROOT_INO = 2
+const DEV_DIR_INO = 20
+const TTY_INO = 30
 const TMP_FIRST_INO = 2 ** 30
 /** A file of `/tmp`, and what it counts toward the cap. */
 interface TmpFile { readonly file: PagedFile; readonly stored: number; readonly ino: number }
@@ -2474,8 +2477,8 @@ function buildQuantumWasiHost(init: {
 
   /** What is at `full`, to resolve a path: undefined where the step may not look, which is taken as named. */
   const kindAt = (full: string): string | null | undefined => {
-    if (full === '/') return 'dir'
-    if (full === CHRONOLOG_DEVICE) return 'device'
+    if (full === '/' || full === '/dev') return 'dir'
+    if (deviceInode(full) !== undefined) return 'device'
     const pkg = pkgSub(full), inTmp = tmpSub(full)
     if (pkg !== null) return init.packages.stat(pkg)?.kind ?? null
     if (inTmp !== null) return tmpStat(inTmp)?.kind ?? null
@@ -2746,16 +2749,27 @@ function buildQuantumWasiHost(init: {
   }
   me = processes.get(1) ?? [...processes.values()][0]!
 
+  /** The inode of a character device: those of a one-shot run, and the terminal. */
+  const deviceInode = (path: string): number | undefined =>
+    path === '/dev/tty' && tty !== undefined ? TTY_INO : path.startsWith('/dev/') && Object.hasOwn(DEVICE_INODES, path.slice(5)) ? DEVICE_INODES[path.slice(5)] : undefined
+  const deviceStat = (outPtr: number, ino: number, extended: boolean): number => {
+    const p = outPtr >>> 0
+    u8().fill(0, p, p + 64)
+    dv().setBigUint64(p + 8, BigInt(ino), true)
+    dv().setUint8(p + 16, 2)
+    if (extended) writePosixMode(dv(), outPtr, { kind: 'device' })
+    return 0
+  }
+  /** The process's next random bytes. Each process has its own. */
+  const random = (length: number): Uint8Array => {
+    const bytes = randomBytes(`${init.intentId}\0${me.pid === 1 ? '' : `${me.pid}:`}`, me.rngCounter, length)
+    me.rngCounter += randomBlocks(length)
+    return bytes
+  }
   const fdStat = (fd: number, outPtr: number, extended = false) => {
     if (me.ext.table.handles.has(fd)) return me.ext.filestat(fd, outPtr, extended)
-    if (isStdio(me.ext.table.files.get(fd)) || me.ext.table.files.get(fd)?.kind === 'chronolog') {
-      const p = outPtr >>> 0
-      u8().fill(0, p, p + 64)
-      dv().setUint8(p + 16, 2)
-      if (extended) writePosixMode(dv(), outPtr, { kind: 'device' })
-      return 0
-    }
     const entry = me.ext.table.files.get(fd)
+    if (isStdio(entry) || entry?.kind === 'chronolog' || entry?.kind === 'device') return deviceStat(outPtr, entry!.kind === 'device' ? deviceInode(entry!.path)! : 0, extended)
     if (entry === undefined) return 8
     const pkg = pkgSub(entry.path)
     const node = pkg === null ? null : init.packages.stat(pkg)
@@ -2779,12 +2793,10 @@ function buildQuantumWasiHost(init: {
   const pathStat = (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number, extended = false) => {
     const full = resolveRel(dirFd, pathPtr, pathLen)
     if (typeof full === 'number') return full
-    if (full === CHRONOLOG_DEVICE) {
-      u8().fill(0, outPtr >>> 0, (outPtr >>> 0) + 64)
-      dv().setUint8((outPtr >>> 0) + 16, 2)
-      if (extended) writePosixMode(dv(), outPtr, { kind: 'device' })
-      return 0
-    }
+    const own = namedDescriptor(full)
+    if (own !== undefined) return me.ext.table.files.has(own) || me.ext.table.handles.has(own) ? fdStat(own, outPtr, extended) : 44
+    const device = deviceInode(full)
+    if (device !== undefined) return deviceStat(outPtr, device, extended)
     const pkg = pkgSub(full)
     if (pkg !== null) {
       const node = init.packages.stat(pkg)
@@ -2809,9 +2821,9 @@ function buildQuantumWasiHost(init: {
     }
     const sub = stripMnt(full)
     if (sub === null) {
-      if (full !== '/') return 44
+      if (full !== '/' && full !== '/dev') return 44
       if (extended) writePosixMode(dv(), outPtr, { kind: 'dir', readOnly: true })
-      writeFilestat(outPtr, ROOT_DIR)
+      writeFilestat(outPtr, full === '/' ? ROOT_DIR : { kind: 'dir', path: full, ino: DEV_DIR_INO })
       return 0
     }
     if (!allowed(full)) return ERRNO_NOTCAPABLE
@@ -2869,15 +2881,7 @@ function buildQuantumWasiHost(init: {
       const n = bufLen >>> 0
       me.guest.range(bufPtr, n)
       chargeCall(n, Math.ceil(n / 32))
-      const out = new Uint8Array(n)
-      let off = 0
-      while (off < n) {
-        const d = sha256Sync(utf8(`${init.intentId}\0${me.pid === 1 ? '' : `${me.pid}:`}${me.rngCounter++}`))
-        const take = Math.min(d.byteLength, n - off)
-        out.set(d.subarray(0, take), off)
-        off += take
-      }
-      u8().set(out, bufPtr >>> 0)
+      u8().set(random(n), bufPtr >>> 0)
       return 0
     },
     fd_prestat_get: (fd: number, outPtr: number) => {
@@ -2906,7 +2910,7 @@ function buildQuantumWasiHost(init: {
         return 0
       }
       if (entry === undefined) return 8
-      view.setUint8(p, entry.kind === 'file' ? 4 : entry.kind === 'chronolog' ? 2 : 3)
+      view.setUint8(p, entry.kind === 'file' ? 4 : entry.kind === 'chronolog' || entry.kind === 'device' ? 2 : 3)
       view.setUint16(p + 2, entry.append ? 1 : 0, true)
       const rights = descriptorRights(entry)
       view.setBigUint64(p + 8, rights, true)
@@ -2971,6 +2975,12 @@ function buildQuantumWasiHost(init: {
         entry.offset = 0
         delete entry.http
       }
+      if (entry?.kind === 'device') {
+        const { parts, total } = me.guest.pieces(iovsPtr, iovsLen, entry.path === '/dev/null' ? 0 : Infinity, pay)
+        chargeCall(total, entry.path.endsWith('random') ? randomBlocks(total) : 0)
+        dv().setUint32(nreadPtr >>> 0, readDevice(entry.path, parts, random), true)
+        return 0
+      }
       if (entry === undefined || (entry.kind !== 'file' && entry.kind !== 'chronolog')) return entry?.kind === 'dir' ? 31 : 8
       const { parts, total } = me.guest.pieces(iovsPtr, iovsLen, Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeCall(total)
@@ -3006,7 +3016,8 @@ function buildQuantumWasiHost(init: {
         if (rc !== 0) return rc
       } else {
         chargeCall(total)
-        for (const part of parts) {
+        if (entry.path === '/dev/full' && total > 0) return ERRNO_NOSPC
+        for (const part of entry.kind === 'device' ? [] : parts) {
           if (entry.kind === 'chronolog') chronologDeviceWrite(entry, part, deviceAnswer)
           else emit(entry.kind === 'stderr' ? 'stderr' : 'stdout', part.slice())
         }
@@ -3023,6 +3034,10 @@ function buildQuantumWasiHost(init: {
     },
     fd_seek: (fd: number, delta: bigint, whence: number, outPtr: number) => {
       const entry = me.ext.table.files.get(fd)
+      if (entry?.kind === 'device') {
+        dv().setBigUint64(outPtr >>> 0, 0n, true)
+        return 0
+      }
       if (entry === undefined || entry.kind !== 'file') return 8
       const d = Number(delta)
       const next = whence === 0 ? d : whence === 1 ? entry.offset + d : fdSize(entry) + d
@@ -3087,7 +3102,7 @@ function buildQuantumWasiHost(init: {
     },
     fd_tell: (fd: number, outPtr: number) => {
       const entry = me.ext.table.files.get(fd)
-      if (entry === undefined || entry.kind !== 'file') return 8
+      if (entry === undefined || (entry.kind !== 'file' && entry.kind !== 'device')) return 8
       dv().setBigUint64(outPtr >>> 0, BigInt(entry.offset), true)
       return 0
     },
@@ -3109,13 +3124,22 @@ function buildQuantumWasiHost(init: {
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
       }
-      if (full === CHRONOLOG_DEVICE) {
+      const own = namedDescriptor(full)
+      if (own !== undefined) {
+        const fd = me.ext.table.openSlot(me.nextFd)
+        if (fd < 0) return 33
+        if (me.ext.table.dup2(own, fd) !== 0) return 44
+        me.nextFd = fd + 1
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return 0
+      }
+      if (full === CHRONOLOG_DEVICE || isPlainDevice(full)) {
         // A character device: every open is a new description, with nothing to create or truncate.
         if (oflags & 2) return 54 // ENOTDIR
         if ((oflags & 5) === 5) return 20 // EEXIST
         const fd = me.ext.table.openSlot(me.nextFd)
         if (fd < 0) return 33
-        me.ext.table.files.set(fd, { kind: 'chronolog', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
+        me.ext.table.files.set(fd, { kind: full === CHRONOLOG_DEVICE ? 'chronolog' : 'device', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
         me.nextFd = fd + 1
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
@@ -3189,7 +3213,7 @@ function buildQuantumWasiHost(init: {
         // Outside the drive and the packages only the root directory exists, and nothing can be
         // created: a missing path is ENOENT, as a search path a program probes expects. The root
         // opens as a one-shot run opens it, as a read-only directory.
-        if (full !== '/') return creat ? 69 : 44
+        if (full !== '/' && full !== '/dev') return creat ? 69 : 44
         if (creat && exclusive) return 20
         if (creat || trunc) return 31 // EISDIR
         const fd = me.ext.table.openSlot(me.nextFd)
@@ -3437,7 +3461,7 @@ function buildQuantumWasiHost(init: {
       if (entry.kind !== 'dir' && entry.kind !== 'preopen') return 54
       if (cookie < 0n) return 28
       const sub = stripMnt(entry.path)
-      const items = new Map<string, VfsEntry>()
+      const items = new Map<string, { readonly kind: VfsEntry['kind'] | 'device'; readonly path?: string; readonly ino?: number }>()
       if (inTmp !== null) {
         if (tmpStat(inTmp)?.kind !== 'dir') return 44
         const prefix = inTmp === '/' ? '/' : inTmp + '/'
@@ -3452,7 +3476,10 @@ function buildQuantumWasiHost(init: {
         const listed = chronologFs.readdir(entry.path)
         if (listed === null) return 44
         for (const item of listed) items.set(item.name, { kind: item.kind, path: item.name, ino: item.ino })
+      } else if (entry.path === '/dev') {
+        for (const name of [...DEVICE_NAMES, ...tty === undefined ? [] : ['tty']].sort()) items.set(name, { kind: 'device', ino: deviceInode(`/dev/${name}`)! })
       } else if (sub === null) {
+        items.set('dev', { kind: 'dir', ino: DEV_DIR_INO })
         items.set('mnt', { kind: 'dir', path: '/', ino: 1 })
         if (pkgMounted) items.set('pkg', { kind: 'dir', path: '/', ino: 3 })
         items.set('tmp', { kind: 'dir', path: '/', ino: TMP_ROOT_INO })

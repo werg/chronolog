@@ -484,6 +484,8 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   `ELOOP`. (Without the field `path_symlink` is `ENOSYS`, and a drive's link is not followed.)
 - **`/dev/fd/<n>`**, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` open the process's own descriptor again,
   pipes included, as a shell's `<(command)` needs.
+- **`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom`** are in every run, also a long-running one, which
+  adds `/dev/tty`. The random ones draw from the run's own bytes, as `random_get` does.
 - **Descriptor numbers.** A new descriptor gets the lowest number that is free, as POSIX has it. 3 stays the
   root directory's, also when a program closed it. In the other runs `path_open` counts upwards.
 - **Hard links.** There are none, on the drive or in `/tmp`, in any run: `path_link` is `EPERM`, as on a file system

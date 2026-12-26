@@ -38,7 +38,17 @@ const INLINE_WRITE_BYTES: usize = 16 * 1024;
 const INLINE_WRITE_FILES: usize = 64;
 
 /// The devices, each with its inode (`DEVICE_INODES`).
-pub const DEVICES: [(&str, i64); 7] = [("chronolog", 27), ("full", 21), ("null", 22), ("stderr", 23), ("stdin", 24), ("stdout", 25), ("zero", 26)];
+pub const DEVICES: [(&str, i64); 9] = [
+    ("chronolog", 27),
+    ("full", 21),
+    ("null", 22),
+    ("random", 28),
+    ("stderr", 23),
+    ("stdin", 24),
+    ("stdout", 25),
+    ("urandom", 29),
+    ("zero", 26),
+];
 
 /// A committed drive entry (`VfsEntry`), field for field; `None` is an absent JSON member.
 #[derive(Clone, Debug, Default, PartialEq)]

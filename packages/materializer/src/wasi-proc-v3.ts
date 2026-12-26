@@ -65,6 +65,7 @@ import { outOfFrames, WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.j
 import { COPY_PAGE, copyImage, imageOf, writtenPages, type ProcessImage } from './process-image.js'
 import { AwayLostError, changedIn, comesHomeAt, madeAtHome, type AwayMessage, type AwayProcess, type ProcessWorkers } from './process-workers.js'
 import { compileForkBuild, exactForkBuild, openForkBuild } from './wasm-fork-build.js'
+import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, randomBlocks, randomBytes, readDevice, STDIO_DEVICE_FDS } from './wasi-devices.js'
 import { exportsToLibraries, librariesOf, linkStoppable, restoreLibraries, type OpenLibrary } from './process-libraries.js'
 import { CALL_STOPS, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
 import { readGlobals, StoppableCalls, StoppableInstances, writeGlobals, type StoppableProgram } from './wasm-stoppable-calls.js'
@@ -250,14 +251,6 @@ const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
 const ERRNO_ROFS = 69
 const ERRNO_XDEV = 75
-
-// Per-invocation character devices. No host device paths or ambient entropy.
-const DEVICE_INODES: Readonly<Record<string, number>> = { chronolog: 27, full: 21, null: 22, stderr: 23, stdin: 24, stdout: 25, zero: 26 }
-const DEVICE_NAMES = Object.keys(DEVICE_INODES).sort()
-const STDIO_DEVICE_FDS = new Map([['/dev/stdin', 0], ['/dev/stdout', 1], ['/dev/stderr', 2]])
-/** The descriptor `/dev/fd/<n>` or a standard stream's name stands for, else undefined. */
-const namedDescriptor = (path: string): number | undefined =>
-  STDIO_DEVICE_FDS.get(path) ?? (/^\/dev\/fd\/(?:0|[1-9][0-9]{0,4})$/u.test(path) ? Number(path.slice(8)) : undefined)
 
 const FILETYPE_CHARACTER_DEVICE = 2
 const FILETYPE_DIRECTORY = 3
@@ -2383,19 +2376,6 @@ interface SharedProcState {
  */
 const ownEngine = (mod: CompiledV3Module): boolean => mod.stoppable !== undefined
 
-function deterministicRandomBytes(intentId: string, counter: number, len: number): Uint8Array {
-  const out = new Uint8Array(len)
-  let off = 0
-  let block = counter
-  while (off < len) {
-    const digest = sha256Sync(utf8(`${intentId}\0${block++}`))
-    const take = Math.min(digest.byteLength, len - off)
-    out.set(digest.subarray(0, take), off)
-    off += take
-  }
-  return out
-}
-
 /** What a run wrote, as text: undefined when it is not UTF-8. */
 function recordedText(bytes: Uint8Array): string | undefined {
   try { return decodeUtf8(bytes) } catch (error) {
@@ -2522,6 +2502,12 @@ function buildProcessHost(
   const chargeHost = (bytes = 0, items = 0): void => { pay(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0) + listFuel(items)) }
 
   const guest = new GuestMemory()
+  /** A forked process draws its own bytes: with its parent's it would pick the names its parent picks. */
+  const random = (length: number): Uint8Array => {
+    const bytes = randomBytes(table.pid === 1 ? `${shared.intentId}\0` : `${shared.intentId}\0fork\0${table.pid}\0`, procState.rngCounter, length)
+    procState.rngCounter += randomBlocks(length)
+    return bytes
+  }
   const dv = (): DataView => guest.view()
   const u8 = (): Uint8Array => guest.bytes()
   const readMem = (ptr: number, len: number): Uint8Array => guest.range(ptr, len)
@@ -2802,9 +2788,7 @@ function buildProcessHost(
       const n = bufLen >>> 0
       guest.range(bufPtr, n)
       chargeHost(n, Math.ceil(n / 32))
-      // A forked process draws its own bytes: with its parent's it would pick the names its parent picks.
-      const bytes = deterministicRandomBytes(table.pid === 1 ? shared.intentId : `${shared.intentId}\0fork\0${table.pid}`, procState.rngCounter++, n)
-      u8().set(bytes, bufPtr >>> 0)
+      u8().set(random(n), bufPtr >>> 0)
       return ERRNO_SUCCESS
     },
     fd_prestat_get: (fd: number, outPtr: number) => {
@@ -2867,12 +2851,16 @@ function buildProcessHost(
       if (table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false)
       const entry = fds.get(fd)
       if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file' && entry.kind !== 'device')) return entry?.kind === 'dir' ? ERRNO_ISDIR : ERRNO_BADF
-      const zeros = entry.kind === 'device' && entry.path !== '/dev/null' && entry.path !== CHRONOLOG_DEVICE
-      const { parts, total } = guest.pieces(iovsPtr, iovsLen, zeros ? Infinity : Math.max(0, fdSize(entry) - entry.offset), pay)
+      if (isPlainDevice(entry.path)) {
+        const { parts, total } = guest.pieces(iovsPtr, iovsLen, entry.path === '/dev/null' ? 0 : Infinity, pay)
+        chargeHost(total, entry.path.endsWith('random') ? randomBlocks(total) : 0)
+        dv().setUint32(nreadPtr >>> 0, readDevice(entry.path, parts, random), true)
+        return ERRNO_SUCCESS
+      }
+      const { parts, total } = guest.pieces(iovsPtr, iovsLen, Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeHost(total)
       for (const part of parts) {
-        if (zeros) part.fill(0)
-        else if (entry.content !== undefined) entry.content.readInto(entry.offset, part)
+        if (entry.content !== undefined) entry.content.readInto(entry.offset, part)
         else part.set(entry.data.subarray(entry.offset, entry.offset + part.byteLength))
         entry.offset += part.byteLength
       }
@@ -2930,6 +2918,10 @@ function buildProcessHost(
     fd_seek: (fd: number, delta: bigint, whence: number, outPtr: number) => {
       chargeHost()
       const entry = fds.get(fd)
+      if (entry !== undefined && isPlainDevice(entry.path)) {
+        dv().setBigUint64(outPtr >>> 0, 0n, true)
+        return ERRNO_SUCCESS
+      }
       if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
       const d = Number(delta)
       const next = whence === 0 ? d : whence === 1 ? entry.offset + d : whence === 2 ? fdSize(entry) + d : -1
@@ -2941,7 +2933,7 @@ function buildProcessHost(
     fd_tell: (fd: number, outPtr: number) => {
       chargeHost()
       const entry = fds.get(fd)
-      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      if (entry === undefined || (entry.kind !== 'file' && !isPlainDevice(entry.path))) return ERRNO_BADF
       dv().setBigUint64(outPtr >>> 0, BigInt(entry.offset), true)
       return ERRNO_SUCCESS
     },
