@@ -1,6 +1,6 @@
 # One state tree for every domain
 
-Status: 2026-12-23. The state of every domain is such a tree: its root is what checkpoints name, and its parts are what devices store and load (§3, §4). The exports in §5 are design. It is the first step of
+Status: 2026-12-23. The state of every domain is such a tree: its root is what checkpoints name, and its parts are what devices store and load (§3, §4). The exports in §5 are built (`config.exports` of a binding). It is the first step of
 [What one log can believe about another](PROVEN_LOGS.md), and useful without the rest: smaller checkpoints,
 pages that open by loading only what they show, and short paths to single values. The layout is the joint
 recommendation of this design and the study of fast proofs in chronolog-ledger.
@@ -304,7 +304,7 @@ A checkpoint is a header with the root of a domain's state at its final cut, sig
 
 | Limit | What they notice | What they do |
 |---|---|---|
-| **Maps have no order** | Nothing in reducers and queries: they see the same objects as today. Only questions *about a log from outside*, and loading part of a topic. "All payments in June", "names from A to C" or "the newest 20" of a map cannot be shown to be complete | Declare an export, below. Or take the whole map. Asked anyway, the answer is an error that says so: `ANSWER_NO_ORDER: payments is a map. Ask for all of it, or export it by a field` |
+| **Maps have no order** | Nothing in reducers and queries: they see the same objects as today. Only questions *about a log from outside*, and loading part of a topic. "All payments in June", "names from A to C" or "the newest 20" of a map cannot be shown to be complete | Declare an export, below. Or take the whole map. |
 | **A database in a page is one value** | Chat, notes, inventory and sessions keep their rows in SQLite, and their state is only the database's root hash. A path ends there: no message can be shown by a path | Declare an export from a query, below. The database's own nodes stay as they are |
 | Taking from the front of a list, or inserting, renumbers the rest | `posts.slice(-300)`, as on the Commons wall: every write changes every page of that topic (109 KB instead of 21 KB, §7). No error | Append, or use an object keyed by id. The development tools warn when a long array keeps being renumbered |
 | The kernel looks for what changed | Nothing on small pages. A topic of many MB makes the moments when a root is needed slower, not each write | Split large topics, as today |
@@ -314,24 +314,24 @@ A checkpoint is a header with the root of a domain's state at its final cut, sig
 | The count is visible | Whoever gets a path learns how many entries that map or list has | Do not show a path into a map whose size is a secret; publish an export |
 | The tree is a WebAssembly module | 210 KB (67 KB compressed) where trees are made, 68 KB (23 KB) for a page that only checks paths | Such a page imports `@chronolog/state-tree/check` |
 
-**Exports give order back.** An author names them next to the program. The kernel fills them whenever it makes a
-root, from the topic's state or from one of the program's own queries, so no reducer code is needed:
+**Exports give order back.** An author names them in the binding's `config.exports`. They are filled whenever a
+root is made, from the topic's state or from one of the program's own queries, so no reducer code is needed:
 
 ```js
-export default {
-  exports: {
-    paymentsByMonth: { from: 'payments', by: 'month', fields: ['to', 'amount'] },   // a map of months, each a map
-    newestPosts:     { from: 'posts', order: 'atMs', last: 100, fields: ['title'] }, // a list, in order
-    release:         { query: 'latestRelease', by: 'channel' }                      // from a topic that keeps a database
-  },
-  reduce(state, tx, ctx) { /* … */ }
-};
+await app.bindTopic({
+  topic: 'shop', module, initialState,
+  config: { exports: {
+    paymentsByMonth: { from: 'payments', groupBy: 'month', fields: ['to', 'amount'] }, // a map of months, each a map
+    newestPosts:     { from: 'posts', order: 'atMs', last: 100, fields: ['title'] },   // a list, in order
+    release:         { query: 'latestRelease', by: 'channel' }                         // from a topic that keeps a database
+  } }
+})
 ```
 
-- `by` answers "all of June": a whole inner map, provably complete. `order` answers "the newest 20": a stretch
+- `by` keys the rows by a field. `groupBy` answers "all of June": a whole inner map, provably complete. `order` answers "the newest 20": a stretch
   of a list.
 - `fields` picks what outsiders see. A path into an export shows nothing of the topic behind it.
-- An `order` export is rewritten from the first changed place on, so it has a limit (10,000 rows proposed).
+- An `order` export is rewritten from the first changed place on, so it has a limit (10,000 rows).
 - An export has to exist before the question. A question nobody planned for gets the whole map or the error.
 - A `query` export runs that query once for each root that somebody signs. It has a limit on rows, as an `order` export does.
 - That the rows are the right ones is part of what the rules say, so it is as *valid* as the root is.

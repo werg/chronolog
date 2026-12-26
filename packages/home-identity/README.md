@@ -19,6 +19,7 @@ External consumers import it directly via `@chronolog/peer-session/home-identity
   - Construction & persistence: `MembershipRoll.create`, `MembershipRoll.fromPersisted`, `MembershipRoll.fromLog`, `exportState`, `release`.
   - Lifecycle: `admitMember`, `renewMembership`, `addDevice`, `rotateChangingSecret`, `rotateLastingSecret`, `revokeMember`, `publishWeeklySnapshot`, `signPoint`.
   - Proofs & witnesses: `openNamedRight`, `exportPublicSeatsBundle`, `openZkSeatWitness`, `getMember`, `findMemberByAccount`.
+- `exportPublicSeatsBundle` gives a `PublicSeatsBundle`: the signed point and every seat, without account or device ids. It is the same for everybody, and a device takes its witness from it (`openZkSeatWitnessFromPublicSeats`, or `publicSeatsBundle` of `mintZkFacetCredential`), so fetching it tells nobody which seat is asking.
 - Standalone verification & witness helpers: `verifyRollLogEntry`, `verifyRollLog`, `verifyRollPoint`, `verifyNamedRight`, `openZkSeatWitnessFromPublicSeats`, `memberUnnamedSeat`, `audienceCohortMask`.
 - Built-in cohorts and audiences: `COHORT_VERIFIED_HUMAN`, `COHORT_CURRENT_MEMBER`, `COHORT_STANDING`, `COHORT_AGENT`; `AUDIENCE_ADMITTED`, `AUDIENCE_CURRENT_MEMBER`, `AUDIENCE_STANDING`; `MINUTE`, `NO_END`.
 
@@ -31,6 +32,14 @@ External consumers import it directly via `@chronolog/peer-session/home-identity
 - Capability attenuation & vault helpers: `FULL_FACET_CAPS`, `READ_ONLY_FACET_CAPS`, `hashFacetCaps`, `facetCapsAttenuate`, `exportHomeVaultState`, `importHomeVaultState`, `rotateVaultChangingSecret`, `rotateVaultLastingSecret`.
 - Delegated agent chains: `signFacetAgentDelegation`, `verifyFacetAgentDelegationLink`.
 - Security tiers: `'vault_prover'` (standing device holding `s_lasting`) vs `'daily_delegated'` (restricted device that receives sealed seasonal `ZkFacetCredential` envelopes and never holds `s_lasting`).
+
+### Adding and removing a holder of the vault
+
+The secrets of a seat (`RollSecrets`) live in a `HomeVaultState`. The package doesn't send it to anybody: the Home keeps it where only vault devices can read it.
+
+- **Add a device:** `home.addDevice(device, true)` makes a `vault_prover`, and `home.addDevice(device)` a `daily_delegated` device. Then `home.grantDeviceFacet({ deviceId, facetId, role })`. Only a standing device gets `role: 'prover'`. For named sign-in the Roll has to list the device too (`roll.addDevice(seat, keyIdHex)`). A device keeps its tier until it is revoked and added again.
+- **Remove a `daily_delegated` device:** `home.revokeDevice(deviceId)` ends its grants and drops what was sealed to it. `rotateVaultChangingSecret(vault)` and `roll.rotateChangingSecret(seat, newChangingDigest, keyIdHex)` take it off the seat, and pseudonym marks stay as they are. A credential it already holds lasts to `seasonEndMs`: `home.createZkDeviceRevocation` makes a proof that ends it earlier for a relying party, which checks it with `verifyZkDeviceRevocation` and answers `isDeviceRevoked` of `verifySignInWithHome` from then on.
+- **Remove a `vault_prover`:** `home.revokeDevice(deviceId)` as well. It held `s_lasting`, so rotate both: `rotateVaultLastingSecret(vault)` and `roll.rotateLastingSecret(seat, newChangingDigest, newLastingDigest, keyIdHex)`. Pseudonym marks change.
 
 ### Sign in with Home (`signin-with-home.ts`)
 

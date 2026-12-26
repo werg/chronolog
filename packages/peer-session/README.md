@@ -45,6 +45,9 @@ const joined = await new LogEntrance({ host, logId, identity }).join(how, seat)
 if (joined.genesis !== null) app = await LogApplicationSession.open({ ...joined, identity, host, store })
 ```
 
+A device that opens a private log first and calls `app.join()` then passes `deferInitialSync: true` to `open`. The first
+sync would only be refused.
+
 More in [the authority model](../../docs/AUTHORITY_MODEL.md), chapter 11.
 
 **A page can begin without a service.** `createLog` asks the service for its keys and its time. Without a connection, build the
@@ -285,6 +288,9 @@ Multi-domain logs share one `authority` domain (instant revocation, one `LogId`,
 
 ## Entrypoints
 
+The main entry also reads content lists and blobs (`contentListNodes`, `contentResourceHashes`, `openContentList`,
+`readBlobDag`), so a page needs no `/kernel` for them. The content store of an open session is `await app.content.store()`.
+
 | Subpath | Purpose |
 | --- | --- |
 | `/browser`, `/worker` | Browser storage, tab ownership, log RPC and worker services |
@@ -300,7 +306,7 @@ Multi-domain logs share one `authority` domain (instant revocation, one `LogId`,
 | `/approval-window` | Standalone approval-window entrypoint (`serveApprovals`, `readAuthority`, `readMerge`, `checkedRows`, `visible`) |
 | `/short-number` | Four-digit ZRTP-style short authentication string exchange (`NumberCommitment`, `NumberAnswer`, `NumberOpening`, `NumberError`) for out-of-band device verification |
 | `/passkey` | Ask for or make a passkey, and derive, lock and unlock with it for a named purpose |
-| `/entrance` | Join a log, or come back to it with helpers, before a page is open: `LogEntrance`, `RecoveryNumbers`. A session loads it when it needs it |
+| `/entrance` | Join a log, or come back to it with helpers, before a page is open: `LogEntrance`, `RecoveryNumbers`, guardians (`createGuardians`, `openRecoveryShare`, `deriveRecoveryKeyring`). A session loads it when it needs it |
 | `/proofs` | Explicit proof/receipt verifier helpers (`installReceiptVerifierModule`, `RECEIPT_VERIFIER_CAS_REF`, `SP1_RECEIPT_VERIFIER_CAS_REF`, `ReceiptProof`, `ReceiptLimits`) |
 | `/committee` | A committee member's seat (`joinCommittee`, `createCommitteeEngine`) and the journal of what a key signed (`ProtocolStepJournal`) |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |

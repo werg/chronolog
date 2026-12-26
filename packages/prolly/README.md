@@ -7,4 +7,5 @@ Zero external dependencies. Runs identically in Node.js, browsers, and edge runt
 ## Exports
 
 - `@chronolog/prolly`: Prolly tree construction, lookup, mutation, and structural diffing over `ContentAddressedStore` or any key-value backing.
+- `@chronolog/prolly/sync`: the same trees over a store that answers synchronously.
 - `@chronolog/prolly/proof`: Pure-JS selective-disclosure inclusion and absence proof generation and verification.

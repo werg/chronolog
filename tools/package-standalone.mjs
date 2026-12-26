@@ -28,13 +28,18 @@ export const STANDALONE_SPECS = {
     entries: {
       index: 'packages/protocol/src/index.ts',
       primitives: 'packages/protocol/src/primitives.ts',
+      'export-data': 'packages/protocol/src/export-data.ts',
+      'branch-policy': 'packages/protocol/src/branch-policy.ts',
     },
-    portableEntries: ['index', 'primitives'],
+    portableEntries: ['index', 'primitives', 'export-data', 'branch-policy'],
     keywords: ['chronolog', 'cbor', 'ml-dsa-65', 'post-quantum', 'protocol'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { generateSigningKeyPair, signMLDSA65, verifyMLDSA65, canonicalJson } from '@chronolog/protocol'
+        import { branchWriteAllowed } from '@chronolog/protocol/branch-policy'
+        import { materializeExportData } from '@chronolog/protocol/export-data'
+        assert.deepEqual([typeof branchWriteAllowed, typeof materializeExportData], ['function', 'function'])
         const kp = await generateSigningKeyPair()
         const msg = new TextEncoder().encode(canonicalJson({ b: 2, a: 1 }))
         const sig = await signMLDSA65(kp.privateKey, msg)
@@ -53,13 +58,15 @@ export const STANDALONE_SPECS = {
     entries: {
       index: 'packages/crypto/src/index.ts',
       standards: 'packages/crypto/src/standards.ts',
+      shamir: 'packages/crypto/src/shamir.ts',
     },
-    portableEntries: ['index', 'standards'],
+    portableEntries: ['index', 'standards', 'shamir'],
     keywords: ['chronolog', 'ml-kem-768', 'hpke', 'post-quantum', 'crypto'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { generateMlKemKeyPair, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
+        import { splitSecret, combineShares } from '@chronolog/crypto/shamir'
         const kp = await generateMlKemKeyPair()
         const pt = new TextEncoder().encode('sovereign-secret')
         const info = new TextEncoder().encode('smoke')
@@ -67,6 +74,7 @@ export const STANDALONE_SPECS = {
         const sealed = await hpkeSealBase(kp.publicKey, pt, info, aad)
         const opened = await hpkeOpenBase(kp.secretKey, kp.publicKey, sealed.encapsulatedKey, sealed.ciphertext, info, aad)
         assert.equal(new TextDecoder().decode(opened), 'sovereign-secret')
+        assert.deepEqual(combineShares(splitSecret(pt, 2, 3).slice(1)), pt)
       `)
     },
   },
@@ -111,14 +119,17 @@ export const STANDALONE_SPECS = {
     entries: {
       index: 'packages/prolly/src/index.ts',
       proof: 'packages/prolly/src/proof.ts',
+      sync: 'packages/prolly/src/sync.ts',
     },
-    portableEntries: ['index', 'proof'],
+    portableEntries: ['index', 'proof', 'sync'],
     keywords: ['chronolog', 'prolly-tree', 'merkle-search-tree', 'proofs'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import * as prolly from '@chronolog/prolly'
         import * as proof from '@chronolog/prolly/proof'
+        import * as sync from '@chronolog/prolly/sync'
+        assert.equal(typeof sync.mutateProllyTreeSync, 'function')
         assert.equal(typeof prolly.buildProllyTree, 'function')
         assert.equal(typeof proof.verifyProllyProof, 'function')
       `)
@@ -157,13 +168,16 @@ export const STANDALONE_SPECS = {
     readmePath: 'packages/kernel/README.md',
     entries: {
       index: 'packages/kernel/src/index.ts',
+      negentropy: 'packages/kernel/src/negentropy.ts',
     },
-    portableEntries: ['index'],
+    portableEntries: ['index', 'negentropy'],
     keywords: ['chronolog', 'negentropy', 'fuel', 'crdt', 'wasm'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { SovereignFuelMeter, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+        import { NegentropyReconciler } from '@chronolog/kernel/negentropy'
+        assert.equal(typeof NegentropyReconciler, 'function')
         const meter = new SovereignFuelMeter({ budget: 1000, schedule: DEFAULT_COST_SCHEDULE })
         assert.equal(meter.remaining, 1000)
       `)

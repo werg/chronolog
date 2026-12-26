@@ -366,6 +366,11 @@ The bytes decide the module's behaviour however it was compiled, so none of this
 outcome, a fuel count or a receipt: `setSyncWasmCompiles(true)` puts every compile back on the
 synchronous path, and the tests compare both paths' outputs, fuel and reads.
 
+Where the host has `CacheStorage`, Chronolog's own modules of 64 KiB or more are kept there and
+compiled from there, so that the browser can keep their compiled form (`compileWasm(…, { cacheCode: true })`, the cache `chronolog-wasm-code-v1`, at
+most 48 of them), so a page that is opened again doesn't compile them anew. A program of a log is
+never kept so. `wipeBrowserProfile` clears the cache.
+
 ## Queries, writes, receiving and persistence during a long call
 
 What follows holds for a page log (`LogSession`, `LogApplicationSession`) on a worker host with a

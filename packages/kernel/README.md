@@ -6,4 +6,5 @@ Zero native C/C++ builds. Runs in Node.js, browsers, and edge runtimes.
 
 ## Exports
 
-- `@chronolog/kernel`: Kernel domain folds, codecs, fuel metering, Negentropy sync, and crypto suite registry.
+- `@chronolog/kernel`: Kernel domain folds, codecs, fuel metering, and crypto suite registry.
+- `@chronolog/kernel/negentropy`: Negentropy set reconciliation.
