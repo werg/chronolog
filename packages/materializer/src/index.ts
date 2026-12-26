@@ -10,6 +10,7 @@ export {
 export * from './machine-derivation.js'
 export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export * from './wasi-proc-v3.js'
+export { describeWasiProcV3Writes } from './wasi-proc-v3-writes.js'
 export * from './wasi-proc-v3-quantum.js'
 export { putWasiProcV3Derivation, type WasiProcV3Run } from './wasi-proc-v3-derivation.js'
 export * from './wasi-process-proof.js'

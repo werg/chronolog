@@ -7,7 +7,9 @@ import { casRef, ContentAddressedStore, contentListNodes, MemoryBytesStore, pars
 import { HostFaultError, MissingDependencyError, QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { seedStandardModules } from './std-modules.js'
-import { driveFileList, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
+import { deriveReadEntry } from './wasi-proc-v3.js'
+import { describeWasiProcV3Writes } from './wasi-proc-v3-writes.js'
+import { DRIVE_PATH_LIST_FORMAT, driveFileList, getCommittedVfsEntry, loadWasiFault, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 
 const LOG = 'a'.repeat(64)
 
@@ -818,4 +820,61 @@ it('one command that writes many files fits in the fuel of one fact', async () =
   expect(await applySent(h, commands, 1)).toMatchObject({ ok: true })
   expect(await h.query<unknown[]>('readdir', { path: '/tree/d7' })).toHaveLength(50)
   h.sandbox.dispose()
+})
+
+describe('what a run left on the drive, worked out from its commands (`describeWasiProcV3Writes`)', () => {
+  const dirs = ['/a', '/a/b', '/c', '/c/b'], files = dirs.flatMap(d => [`${d}/x`, `${d}/y`]), all = ['/', '/new', ...dirs, ...files]
+  type Command = { readonly command: string; readonly arguments: Record<string, JsonValue> }
+
+  /** The drive a topic holds at `context`, asked for each path. */
+  async function drive(cas: ContentAddressedStore, context: { readonly drive: JsonValue }) {
+    const { treeRoot } = context.drive as { treeRoot: string }, hydrated = new Set<string>(), found: Record<string, unknown> = {}
+    for (const path of all) for (;;) {
+      try {
+        found[path] = deriveReadEntry(getCommittedVfsEntry(cas, parseCasRef(treeRoot), path, 'any', hash => { throw new MissingDependencyError(hash, 'cas') }))
+        break
+      } catch (error) {
+        if (!(error instanceof MissingDependencyError) || !await loadWasiFault(cas, error, 'any', hydrated)) throw error
+      }
+    }
+    return { ...found, '/': { kind: 'dir', contentRef: null, size: 0 } }
+  }
+
+  it.each(Array.from({ length: 12 }, (_, i) => i + 1))('is what the drive then holds, for commands picked at random (seed %i)', async seed => {
+    let at = seed * 7919
+    const pick = <T>(from: readonly T[]): T => { at = (at * 48271) % 2147483647; return from[at % from.length]! }
+    const h = await vfsHarness({ maxFuel: 10_000_000 })
+    const inline = (path: string, more = {}): Command => ({ command: 'writeFile', arguments: { path, base64: bytesToBase64(utf8('w'.repeat(pick([0, 1, 5000, 9000])) + pick(['p', 'q']))), ...more } })
+    for (const { command, arguments: args } of [inline('/a/x', { pageSize: 16384 }), inline('/a/b/y'), inline('/c/x')]) expect((await h.run(command, args)).ok).toBe(true)
+    const stored = async () => { const bytes = utf8(pick(['one', 'two, longer'])); return [casRef((await putBlobDag(h.cas, bytes, 'public')).hash), bytes.length] as const }
+    const make: (() => Promise<Command> | Command)[] = [
+      () => inline(pick(files)),
+      async () => ({ command: 'writeFile', arguments: { path: pick(files), casRef: (await stored())[0] } }),
+      () => ({ command: 'move', arguments: { from: pick(all.slice(2)), to: pick(all.slice(1)), ...pick([{}, { overwrite: true }]) } }),
+      () => ({ command: 'delete', arguments: { path: pick(all.slice(2)) } }),
+      async () => ({ command: 'delete', arguments: { path: '/', paths: casRef((await putBlobDag(h.cas, utf8(JSON.stringify({ format: DRIVE_PATH_LIST_FORMAT, paths: ['a/x', 'c/b'] })), 'public')).hash) } }),
+      () => ({ command: 'mkdir', arguments: { path: pick(['/new', ...dirs]) } }),
+      () => ({ command: 'symlink', arguments: { path: pick(files), target: pick(['../x', '/c']) } }),
+      async () => { const dir = pick(dirs); return { command: 'writeTree', arguments: { path: dir, tree: await putFileList(h.cas, [['x', ...await stored()], ['z/y', ...await stored()]]) } } },
+      () => ({ command: 'chmod', arguments: { path: pick(files), mode: 0o755 } }),
+    ]
+    for (let round = 0; round < 4; round++) {
+      const context = { drive: h.state()! }, commands: Command[] = []
+      while (commands.length < 12) {
+        const next = await pick(make)()
+        // What the drive refuses is no part of a run that applied
+        if ((await h.run(next.command, next.arguments)).ok) commands.push(next)
+      }
+      expect(await describeWasiProcV3Writes(h.cas, 'any', context, { commands }, all), JSON.stringify(commands)).toEqual(await drive(h.cas, { drive: h.state()! }))
+    }
+  }, 60_000)
+
+  it('names content that is missing, and refuses a command it does not know', async () => {
+    const h = await vfsHarness(), nowhere = casRef('d'.repeat(64)), written = (args: Record<string, JsonValue>, command = 'writeFile') =>
+      describeWasiProcV3Writes(h.cas, 'any', { drive: null }, { commands: [{ command, arguments: { path: '/x', ...args } }] }, ['/x'])
+    await expect(written({ casRef: nowhere })).rejects.toMatchObject({ hash: 'd'.repeat(64) })
+    await expect(written({ pageRoot: nowhere })).rejects.toMatchObject({ hash: 'd'.repeat(64) })
+    await expect(written({}, 'append')).rejects.toMatchObject({ code: 'WASI_PROC_V3_WRITES_INVALID' })
+    await expect(written({})).rejects.toMatchObject({ code: 'WASI_PROC_V3_WRITES_INVALID' })
+  })
 })

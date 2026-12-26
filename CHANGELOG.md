@@ -9,8 +9,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - **Proofs of runs that stay hidden** (`runWasiProcessForProof({ salt, purpose })`, `openWasiProcessFields`, `verifyWasiProcessSealedProof`, `zk verify --purpose`). A run with a salt commits `chronolog-wasi-process-sealed/v1`: 13 commitments, for its program, its input, its output, how it ended and what it took among others. Its owner opens those they choose. Only RISC Zero's reference image proves such runs; SP1 proofs and jets are refused for them, because they would show parts of the run ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md), "Sealed runs"). The verdict says how far hiding is known: upstream's claim, with no written proof.
-- **A log shows which program it runs to anybody who has its id** (`app.showBinding(topic)`, `checkBinding` from `@chronolog/peer-session/shown`): module, imports, configuration and interpreter, since when they are the same, and whether a seal keeps them so ([SHOWN.md](docs/SHOWN.md) §8).
 - **Breaking:** a salt no longer gives a `chronolog-wasi-process-run/v3` journal with some salted digests. The witness is `CWPI4` and `chronolog-wasi-proof-input/v3` (`purposeHex`). Public runs keep their journal.
+- **What a run left on the drive, from its commands alone** (`describeWasiProcV3Writes`, with `describeWasiProcV3Reads` from `@chronolog/peer-session/kernel`): the entry at any path, by content, as a later run's read set names it. So whoever has two recorded runs can say whether one read what the other wrote, without the log.
 
 ### On-log modules
 
