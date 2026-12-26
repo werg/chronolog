@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/zk-seat",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "description": "Zero-knowledge Plonky3 BLAKE3 STARK prover and verifier for Chronolog seats and keyless ZK pseudonyms.",
   "sideEffects": false,

@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/home-identity",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "description": "Chronolog Home faceted identity, keyless ZK pseudonyms, device delegation matrix, Membership Roll, and Sign in with Home protocol.",
   "sideEffects": false,
