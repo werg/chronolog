@@ -286,19 +286,19 @@ for a module that imports it; the `posix/v1` host refuses the call, so a run tha
 Cycle counts are exact. Times are upper bounds, since the computers ran other jobs too; those that name
 no computer are from one with 16 threads and 30 GB.
 
-**posix/v1 runs** (statement v2), with the reference image `0714944f…` and jets of the translator
-`8516a383…`. Proved on 2026-12-25 with `r0vm` 3.1.0 on 4 threads of an x86-64 computer, without a
+**posix/v1 runs** (statement v2), with the reference image `9f1d6665…` and jets of the translator
+`1e71c1ba…`. Proved on 2026-12-26 with `r0vm` 3.1.0 on 4 threads of an x86-64 computer, without a
 graphics card and beside other work. Rows without a time were only executed.
 
 | Run | Fuel used | Engine | User / total cycles | Segments | In all |
 | --- | ---: | --- | ---: | --- | ---: |
-| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,079 | reference | 1,179,255 / 2,097,152 | 4 (po2 19) | |
-| | | jet | 270,576 / 524,288 | 1 (po2 19) | 3 min 21 s |
-| `drive-cat` (121 KB Rust `tool` module) | 14,032 | reference | 50,329,990 / 57,671,680 | 55 (po2 20) | |
-| | | jet | 869,177 / 1,572,864 | 2 (po2 20) | |
-| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,449 | reference | 2,753,925 / 4,325,376 | 9 (po2 19) | 26 min 17 s |
-| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 16,744 | reference | 50,725,121 / 57,671,680 | 55 (po2 20) | |
-| | | jet | 839,268 / 1,572,864 | 3 (po2 19) | 15 min 04 s |
+| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,079 | reference | 1,186,802 / 2,097,152 | 4 (po2 19) | |
+| | | jet | 270,843 / 524,288 | 1 (po2 19) | 3 min 01 s |
+| `drive-cat` (121 KB Rust `tool` module) | 14,032 | reference | 50,479,252 / 57,671,680 | 55 (po2 20) | |
+| | | jet | 869,917 / 1,572,864 | 2 (po2 20) | |
+| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,449 | reference | 2,773,529 / 4,456,448 | 9 (po2 19) | 34 min 35 s |
+| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 16,744 | reference | 50,873,664 / 57,933,824 | 56 (po2 20) | |
+| | | jet | 839,524 / 1,572,864 | 3 (po2 19) | 10 min 20 s |
 
 Nearly all of the time is the proof of the segments, and it grows with the total cycles. An ARM computer
 with 6 free cores took between a quarter and a sixth of these times for an earlier guest. Peak memory was 4.8 GB at
@@ -337,28 +337,30 @@ Mode B builds eliminate manual `trustedJetImages` via on-log ML-DSA-65 `chronolo
 (`chronolog-wasi-sp1-vk/v1`) claims (`signWasiSp1VkAttestation` / `wasiSp1VkClaimNote`),
 automatically indexed from log entries by `DerivationClaimIndex` and wired directly into `LogSession`
 alongside single and recursive batch proof notes (`wasiProcessProofClaimNote`,
-`wasiProcessBatchProofClaimNote`). Proved on `dgx` NVIDIA GB10 (`sm_121`, CUDA 13):
+`wasiProcessBatchProofClaimNote`). Proved on 2026-12-26 on an ARM computer with 8 cores and no graphics
+card, beside other work; peak memory was 15 GB, and 37 to 47 GB for the runs above 10 million instructions:
 
-| Run | Fuel used | Compile + stamp | RV64IM insns (SHA syscalls) | SP1 gas | Setup (warm) | Compressed GPU prove | Receipt size (`CGZ1`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `notes` (1.4 KB module, Mode B) | 1,104 | 0.99 ms | 328,494 (362) | 425,350 | 216 ms | 12.79 s | 815,933 B |
-| `notes-ref` (1.4 KB module, universal `wasi-sp1-ref`, zero allowlist) | 1,104 | 0 ms | 823,056 (500) | 1,088,653 | 424 ms | 16.48 s | 821,432 B |
-| `filter-upper` (11.7 KB module) | 2,520 | 2.14 ms | 121,774 (62) | 152,943 | 191 ms | 17.82 s | 799,585 B |
-| `drive-cat` (121 KB Rust `tool`) | 18,159 | 7.79 ms | 499,378 (636) | 722,577 | 261 ms | 21.96 s | 804,438 B |
-| `drive-mv-dir` (121 KB Rust `tool` directory rename) | 21,714 | 9.08 ms | 419,658 (366) | 572,268 | 167 ms | 7.16 s | 813,158 B |
-| `pipe` (121 KB multi-process pipe + `waitpid`) | 18,459 | 7.64 ms | 419,169 (72) | 542,865 | 249 ms | 7.38 s | 806,059 B |
-| `pipeline` (drive read, pipe, `/pkg` child, `waitpid`, drive write) | 1,474 | 0.62 ms | 398,329 (370) | 488,412 | 87 ms | 7.61 s | 820,318 B |
-| `call-fork` (O(state) `fork()` + `waitpid`, zero replay) | 71 | 0.29 ms | 550,711 (60) | 552,053 | 131 ms | 7.90 s | 826,684 B |
-| `fuel-limits` (3-module bundle, `SIGXCPU` budget) | 1,750 | 0.40 ms | 1,042,523 (80) | 954,980 | 112 ms | 7.86 s | 796,855 B |
-| `cxx-exceptions` (42 KB lowered C++ EH; 176.2 s on RISC Zero GPU) | 7,599 | 4.26 ms | 148,202 (62) | 184,156 | 253 ms | 6.90 s | 813,642 B |
-| `inflate-smoke` (provable `chronolog_proc.inflate_raw`) | 1,795 | 0.64 ms | 299,474 (160) | 376,734 | 88 ms | 6.01 s | 805,460 B |
-| `zk-verify-smoke` (provable recursive `chronolog_proc.zk_verify` of `notes`) | 20,000,201 | 1.27 ms | 8,448,129 (25,602) | 17,371,815 | 170 ms | 8.73 s | 804,749 B |
-| `compile-notes` (proof-carrying Mode B compilation of `notes.wasm`) | — | — | 29,581,083 (48,912) | 44,201,130 | 1.52 s | 259.76 s | 801,146 B |
-| `chain-3` (recursive 3-step quantum chain `ramRoot_0 -> ramRoot_3`) | 7,500 | — | 499,524 (98) | 468,183 | 132 ms | 3.51 s | 784,641 B |
-| `batch-3` (recursive `wasi-sp1-aggregator` folding `notes` + `pipeline` + `call-fork`) | — | — | 285,841 (18) | 280,515 | 132 ms | 3.63 s | 800,776 B |
+| Run | Fuel used | RV64IM insns (SHA syscalls) | SP1 gas | In all | Receipt size (`CGZ1`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `notes` (1.4 KB module, Mode B) | 1,079 | 337,583 (362) | 436,051 | 1 min 54 s | 814,696 B |
+| `notes-ref` (1.4 KB module, universal `wasi-sp1-ref`, zero allowlist) | 1,079 | 840,702 (500) | 1,105,008 | 2 min 42 s | 794,358 B |
+| `filter-upper` (11.7 KB module) | 2,427 | 126,771 (62) | 159,559 | 2 min 24 s | 818,190 B |
+| `drive-cat` (121 KB Rust `tool`) | 14,032 | 508,974 (636) | 733,555 | 2 min 18 s | 801,914 B |
+| `drive-mv-dir` (121 KB Rust `tool` directory rename) | 16,744 | 430,164 (366) | 583,995 | 2 min 14 s | 802,957 B |
+| `pipe` (121 KB multi-process pipe + `waitpid`) | 35,440 | 432,591 (72) | 553,383 | 2 min 18 s | 822,184 B |
+| `pipeline` (drive read, pipe, `/pkg` child, `waitpid`, drive write) | 1,449 | 411,994 (370) | 503,242 | 1 min 47 s | 794,562 B |
+| `call-fork` (O(state) `fork()` + `waitpid`, zero replay) | 1,030 | 558,756 (60) | 562,690 | 1 min 48 s | 811,717 B |
+| `fuel-limits` (3-module bundle, `SIGXCPU` budget) | 250,861 | 1,067,335 (80) | 977,311 | 2 min 16 s | 799,066 B |
+| `cxx-exceptions` (42 KB lowered C++ EH) | 6,574 | 153,331 (62) | 190,870 | 2 min 03 s | 809,668 B |
+| `inflate-smoke` (provable `chronolog_proc.inflate_raw`) | 123 | 304,944 (160) | 383,316 | 2 min 01 s | 812,312 B |
+| `zk-verify-smoke` (provable recursive `chronolog_proc.zk_verify` of `notes`) | 20,000,201 | 36,538,942 (25,562) | 42,960,429 | 15 min 58 s | 809,343 B |
+| `zk-verify-neg` (one good receipt, a corrupted and a cut one) | 60,000,263 | 72,862,227 (51,022) | 85,652,995 | 30 min 02 s | 810,739 B |
+| `compile-notes` (proof-carrying Mode B compilation of `notes.wasm`) | — | 34,038,622 (51,850) | 49,680,973 | 16 min 28 s | 815,900 B |
+| `chain-3` (recursive 3-step quantum chain `ramRoot_0 -> ramRoot_3`) | — | — | — | 2 min 46 s | 809,759 B |
+| `batch-3` (recursive `wasi-sp1-aggregator` folding `notes` + `pipeline` + `call-fork`) | — | — | — | 2 min 57 s | 798,110 B |
 
-All 15 committed SP1 receipts live in `proofs/wasi/fixtures/proofs-sp1/` in deterministic `CGZ1`
-framing (`CGZ1 || u32_le(rawLen) || raw_deflate || u32_le(adler32)`, ~784–826 KiB vs 1,272,546 B
+All 20 committed SP1 receipts live in `proofs/wasi/fixtures/proofs-sp1/` in deterministic `CGZ1`
+framing (`CGZ1 || u32_le(rawLen) || raw_deflate || u32_le(adler32)`, 794–823 KB vs 1,272,546 B
 raw, fitting within a single 1 MiB CAS leaf and the 1 MiB in-OS `chronolog_proc.zk_verify` buffer).
 They are verified by the pinned import-free `wasm32` checker `sp1-receipt-verifier-metered.wasm`
 (`592 KB` raw, `849 KB` metered, built by `tools/build-sp1-receipt-verifier.mjs`) in
@@ -512,6 +514,8 @@ Chromium, and Cloudflare `workerd`).
    `checkpointRoot_i -> checkpointRoot_{i+1}`, and `stepIndex` continuity).
 
 ### Measured NVIDIA GB10 GPU Performance (`wasi-sp1-prover --gpu`)
+
+Measured with earlier guests, whose instruction counts were up to 13% lower.
 
 | Workload | Guest | RV64IM Insns | SP1 Gas | GB10 GPU Prove | Receipt (`CGZ1`) |
 | --- | --- | ---: | ---: | ---: | ---: |
