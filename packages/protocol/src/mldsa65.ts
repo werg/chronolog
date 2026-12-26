@@ -71,7 +71,7 @@ export function preloadMLDSA65(): Promise<void> {
   if (loaded !== null) return Promise.resolve()
   preloading ??= (async () => {
     try {
-      const module = installed ?? await compileWasm(await unpackAhead(MLDSA65_WASM), 'mldsa65')
+      const module = installed ?? await compileWasm(await unpackAhead(MLDSA65_WASM), 'mldsa65', { cacheCode: true })
       loaded ??= instantiate(module)
     } catch (error) {
       throw hostFault(error)

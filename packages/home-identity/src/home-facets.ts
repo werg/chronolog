@@ -507,10 +507,10 @@ export class HomeIdentity {
     }
   }
 
-  /** Register a physical device once in Home. */
+  /** Register a physical device once in Home (re-activating replaces a prior revoked record). */
   addDevice(device: DeviceIdentity, standing = false, atMs = Date.now()): HomeDeviceRecord {
-    const existing = this.#devices.find(d => d.deviceId === device.deviceId)
-    if (existing && !existing.revokedAtMs) return existing
+    const existingIndex = this.#devices.findIndex(d => d.deviceId === device.deviceId)
+    if (existingIndex >= 0 && !this.#devices[existingIndex]!.revokedAtMs) return this.#devices[existingIndex]!
     const rec: HomeDeviceRecord = {
       deviceId: device.deviceId,
       label: device.label,
@@ -520,7 +520,8 @@ export class HomeIdentity {
       standing,
       addedAtMs: atMs,
     }
-    this.#devices.push(rec)
+    if (existingIndex >= 0) this.#devices[existingIndex] = rec
+    else this.#devices.push(rec)
     return rec
   }
 
@@ -570,6 +571,9 @@ export class HomeIdentity {
   }): DeviceFacetGrantRecord {
     const dev = this.#devices.find(d => d.deviceId === params.deviceId && !d.revokedAtMs)
     if (!dev) throw new Error(`HOME_GRANT: unknown or revoked device ${params.deviceId}`)
+    if (params.role === 'prover' && !dev.standing) {
+      throw new Error(`HOME_GRANT: non-standing device ${params.deviceId} cannot be granted prover role`)
+    }
     const facet = this.#facets.find(f => f.facetId === params.facetId)
     if (!facet) throw new Error(`HOME_GRANT: unknown facet ${params.facetId}`)
     const caps = params.caps ?? facet.defaultCaps
@@ -645,7 +649,7 @@ export class HomeIdentity {
    */
   async mintZkFacetCredential(params: {
     readonly facetId: string
-    readonly targetDevice: { readonly deviceId: string; readonly facetKeyPair: MlDsaKeyPair }
+    readonly targetDevice: { readonly deviceId: string; readonly facetKeyPair: Pick<MlDsaKeyPair, 'publicKey' | 'keyIdHex'> }
     readonly place: string
     readonly season: string
     readonly seasonEndMs: number
@@ -737,7 +741,7 @@ export class HomeIdentity {
   async sealDelegationForDevice(params: {
     readonly facetId: string
     readonly targetDeviceId: string
-    readonly targetDeviceFacetKey: MlDsaKeyPair
+    readonly targetDeviceFacetKey: Pick<MlDsaKeyPair, 'publicKey' | 'keyIdHex'>
     readonly place: string
     readonly season: string
     readonly seasonEndMs: number

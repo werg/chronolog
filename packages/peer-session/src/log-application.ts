@@ -4782,13 +4782,20 @@ export class LogApplicationSession {
    * On the requesting device, once at least the threshold of guardians answered: take the guarded
    * identity (`LogEntrance.completeRecovery`), then every key sealed to the keyring its shares derive. No other
    * member needs to be online. `role`: the page role the device holds now (`pageRoleOf`).
+   * Optional `onKeyring` runs in-memory after keys are adopted and synced, before the keyring is wiped.
    */
-  async completeRecovery(): Promise<{ readonly role: string | null; readonly keys: number }> {
+  async completeRecovery(options?: { readonly onKeyring?: (keyring: LogPrincipalIdentity) => Promise<void> | void }): Promise<{ readonly role: string | null; readonly keys: number }> {
     const keyring = await this.#atSomeHost(async () => (await this.session.entrance()).completeRecovery())
-    await this.#boot()
-    const keys = await this.session.adoptGroupKeys(keyring)
-    await this.sync()
-    return { role: pageRoleOf(this.#authorityGenesis, this.session.authority!.latest().registers, this.id), keys }
+    try {
+      await this.#boot()
+      const keys = await this.session.adoptGroupKeys(keyring)
+      await this.sync()
+      if (options?.onKeyring) await options.onKeyring(keyring)
+      return { role: pageRoleOf(this.#authorityGenesis, this.session.authority!.latest().registers, this.id), keys }
+    } finally {
+      keyring.signingSeed.fill(0)
+      keyring.wrapSecretKey.fill(0)
+    }
   }
 
   /** Boot from the host once, for a device that is not a member yet. */

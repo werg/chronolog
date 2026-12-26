@@ -46,9 +46,10 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       atMs: now,
     })
 
-    // Admit verified human with active 30-day membership
+    // Admit verified human with active 30-day membership (and Roll-attested handle)
     roll.admitMember({
       accountId: home.accountId,
+      handle: home.handle,
       homeLogId: home.homeLogId,
       deviceKeyIdHex: laptop.homeSigning.keyIdHex,
       changingDigest,

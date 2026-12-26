@@ -416,9 +416,14 @@ export class MembershipRoll {
     for (const entry of entries) {
       roll.#applyActionNoLog(entry.action, entry.atMs)
       const pt = roll.latestPoint
-      if (pt.authorityRootHex !== entry.authorityRootHex || pt.seatsRootHex !== entry.seatsRootHex) {
+      if (
+        pt.authorityRootHex !== entry.authorityRootHex
+        || pt.seatsRootHex !== entry.seatsRootHex
+        || pt.epoch !== entry.epoch
+        || pt.seatsCount !== entry.seatsCount
+      ) {
         roll.release()
-        throw new Error(`ROLL_LOG_STATE_MISMATCH: seq ${entry.seq} root mismatch`)
+        throw new Error(`ROLL_LOG_STATE_MISMATCH: seq ${entry.seq} state mismatch`)
       }
       roll.#log.push(entry)
     }
@@ -757,6 +762,9 @@ export class MembershipRoll {
   #applyActionNoLog(action: RollLogAction, atMs: number): void {
     switch (action.kind) {
       case 'admit': {
+        if (action.seat !== this.#members.length) {
+          throw new Error(`ROLL_LOG_STATE_MISMATCH: admit seat ${action.seat} !== expected ${this.#members.length}`)
+        }
         this.#epoch += 1
         this.#placeMs = Math.max(atMs, this.#placeMs + 1)
         const fact = nextFactHash(this.rollLogId, this.#epoch, `admit:${action.seat}:${action.accountId}`)

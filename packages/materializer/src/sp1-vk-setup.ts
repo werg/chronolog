@@ -82,7 +82,7 @@ async function getSp1VkSetupModule(): Promise<WebAssembly.Module> {
   loadingModule ??= (async () => {
     try {
       const bytes = await loadSp1VkSetupBytes()
-      const mod = await compileWasm(bytes, 'sp1-vk-setup')
+      const mod = await compileWasm(bytes, 'sp1-vk-setup', { cacheCode: true })
       validateSp1VkSetupModule(mod)
       compiledModule = mod
       return mod

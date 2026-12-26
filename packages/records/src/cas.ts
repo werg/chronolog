@@ -995,20 +995,25 @@ export class ContentAddressedStore {
     if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
     if (this.#scope !== null && !this.retention.supported && node.partition === 'private') throw new Error('CAS_SCOPE_REQUIRES_ATOMIC_STORE')
     for (const hashes of this.#writeRecords) hashes.add(node.hash)
-    let joint = this.#joinable
-    if (joint === null || joint.publication !== publication || joint.partition !== node.partition || joint.nodes.length >= 126) {
-      const nodes: WriteNode[] = []
-      this.#writeTail = this.#writeTail.then(() => {
-        if (this.#joinable?.nodes === nodes) this.#joinable = null
-      })
-      joint = this.#joinable = { publication, partition: node.partition, nodes, written: this.#persistNodes(nodes, publication) }
-    }
-    joint.nodes.push(node)
+    if (publication !== undefined) publication.pending++
     try {
-      await joint.written
-    } catch (error) {
-      if (joint.nodes.length === 1) throw error
-      await this.#persistNodes([node], publication)
+      let joint = this.#joinable
+      if (joint === null || joint.publication !== publication || joint.partition !== node.partition || joint.nodes.length >= 126) {
+        const nodes: WriteNode[] = []
+        this.#writeTail = this.#writeTail.then(() => {
+          if (this.#joinable?.nodes === nodes) this.#joinable = null
+        })
+        joint = this.#joinable = { publication, partition: node.partition, nodes, written: this.#persistNodes(nodes, publication) }
+      }
+      joint.nodes.push(node)
+      try {
+        await joint.written
+      } catch (error) {
+        if (joint.nodes.length === 1) throw error
+        await this.#persistNodes([node], publication)
+      }
+    } finally {
+      if (publication !== undefined) publication.pending--
     }
   }
 

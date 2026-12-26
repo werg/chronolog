@@ -12,6 +12,8 @@
  *      delegation chain (depth 0..8) + live ML-DSA-65 signature by the agent key!
  */
 import { bytesToHex, encodeCanonicalCbor, hexToBytes, principalIdSync } from '@chronolog/canonical'
+import { preloadStateTree } from '@chronolog/state-tree'
+import { preloadTreeCheck } from '@chronolog/state-tree/check'
 import {
   facetPurposeHash,
   facetScopeHash,
@@ -314,6 +316,7 @@ export async function verifyZkFacetCredential(
     readonly runtime?: ZkSeatRuntime
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  await preloadStateTree()
   const nowMs = expected.nowMs ?? Date.now()
   if (credential.version !== 1) return { ok: false, reason: 'unsupported_version' }
   if (credential.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
@@ -415,9 +418,14 @@ export async function verifyZkDeviceRevocation(
     readonly place: string
     readonly audience?: string
     readonly minRollEpoch?: number
+    readonly nowMs?: number
+    readonly maxRollAgeMs?: number
+    readonly maxSeasonDurationMs?: number
     readonly runtime?: ZkSeatRuntime
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  await preloadStateTree()
+  const nowMs = expected.nowMs ?? Date.now()
   const audience = expected.audience ?? AUDIENCE_CURRENT_MEMBER
   if (revocation.version !== 1) return { ok: false, reason: 'unsupported_version' }
   if (revocation.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
@@ -432,8 +440,28 @@ export async function verifyZkDeviceRevocation(
   if (expected.minRollEpoch !== undefined && revocation.rollPoint.epoch < expected.minRollEpoch) {
     return { ok: false, reason: 'roll_epoch_too_old' }
   }
+  if (!Number.isFinite(revocation.seasonEndMs) || revocation.seasonEndMs <= nowMs) {
+    return { ok: false, reason: 'season_expired' }
+  }
+  const maxSeasonDurationMs = expected.maxSeasonDurationMs ?? DEFAULT_MAX_SEASON_DURATION_MS
+  if (revocation.seasonEndMs - nowMs > maxSeasonDurationMs) {
+    return { ok: false, reason: 'season_duration_exceeded' }
+  }
   if (!verifyRollPoint(revocation.rollPoint, expected.trustedRollSignerPublicKeyHex)) {
     return { ok: false, reason: 'invalid_roll_signature' }
+  }
+  const maxRollAgeMs = expected.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS
+  if (!Number.isFinite(revocation.rollPoint.atMs) || revocation.rollPoint.atMs > nowMs + CLOCK_SKEW_MS) {
+    return { ok: false, reason: 'roll_point_in_future' }
+  }
+  if (nowMs - revocation.rollPoint.atMs > maxRollAgeMs) {
+    return { ok: false, reason: 'roll_point_stale' }
+  }
+  if (!Number.isInteger(revocation.validAtMinute) || revocation.validAtMinute < 0) {
+    return { ok: false, reason: 'membership_proof_stale' }
+  }
+  if (nowMs - revocation.validAtMinute * MINUTE > maxRollAgeMs + CLOCK_SKEW_MS) {
+    return { ok: false, reason: 'membership_proof_stale' }
   }
   const seatsRootBytes = tryHexToBytes(revocation.rollPoint.seatsRootHex)
   const markBytes = tryHexToBytes(revocation.markHex)
@@ -485,6 +513,7 @@ export async function verifySignInWithHome(
   assertion: HomeSignInAssertion,
   options: VerifySignInOptions = {},
 ): Promise<{ readonly ok: true; readonly identity: VerifiedHomeIdentity } | { readonly ok: false; readonly reason: string }> {
+  await Promise.all([preloadStateTree(), preloadTreeCheck()])
   const nowMs = options.nowMs ?? Date.now()
   if (!Number.isFinite(challenge.expiresAtMs) || challenge.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' }
   if (assertion.protocol !== SIGNIN_PROTOCOL) return { ok: false, reason: 'unsupported_protocol' }
@@ -550,9 +579,9 @@ export async function verifySignInWithHome(
         subjectId: assertion.accountId,
         responsibleId: assertion.accountId,
         responsibleAuthMode: 'chronolog_named',
-        handle: assertion.handle,
+        handle: handleAttested ? assertion.handle : null,
         handleAttested,
-        displayLabel: assertion.handle ? `@${assertion.handle}` : null,
+        displayLabel: handleAttested && assertion.handle ? `@${assertion.handle}` : null,
         seat: assertion.seatProof.seat,
         markHex: null,
         facetSlot: null,

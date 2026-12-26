@@ -129,7 +129,7 @@ async function fileWasmModule(): Promise<WebAssembly.Module | undefined> {
   try { url = new URL('../wasm/sqlite-cas.wasm', import.meta.url) } catch { return undefined }
   if (url.protocol !== 'file:') return undefined
   const { readFile } = await import(['node:fs', 'promises'].join('/')) as { readFile: (path: URL) => Promise<Uint8Array<ArrayBuffer>> }
-  return compileWasm(await readFile(url), 'sqlite-cas')
+  return compileWasm(await readFile(url), 'sqlite-cas', { cacheCode: true })
 }
 
 export async function createSqliteCasDriver(options: CreateSqliteCasDriverOptions = {}): Promise<SqliteBuiltinDriver> {

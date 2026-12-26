@@ -4,6 +4,8 @@
  * a function is called, so it is safe on the page and in Workers.
  */
 
+import { clearWasmCodeCache } from '@chronolog/canonical'
+
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u
 
 /** Identity store: signer, wrap keys, device binding (`BrowserMetadataStore`). */
@@ -95,6 +97,7 @@ export async function wipeBrowserProfile(profileId: string, options: { readonly 
     for (const key of doomed) options.viewStorage.removeItem(key)
   }
   for (const name of names) await deleteDatabase(name)
+  await clearWasmCodeCache()
 }
 
 const PICTURES = 'pictures'

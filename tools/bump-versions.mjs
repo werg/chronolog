@@ -1,5 +1,5 @@
 /**
- * Coordinated version bumper for Chronolog's package manifests (11 publishable, plus the private authority one),
+ * Coordinated version bumper for Chronolog's coordinated package manifests,
  * `CHRONOLOG_VERSION`, and `CHANGELOG.md` (Outer Shell vs On-Log split).
  *
  * Usage:
@@ -93,6 +93,8 @@ if (isMain) {
     : Object.keys(ALL_MANIFESTS)
 
   let rootNext = null
+  const rootPkg = JSON.parse(await readFile(join(root, ALL_MANIFESTS.root), 'utf8'))
+  const coordinatedTarget = !values.only ? nextVersion(rootPkg.version, spec) : null
   for (const key of selectedKeys) {
     const relPath = ALL_MANIFESTS[key]
     if (!relPath) throw new Error(`UNKNOWN_PACKAGE_KEY:${key} (available: ${Object.keys(ALL_MANIFESTS).join(', ')})`)
@@ -100,7 +102,7 @@ if (isMain) {
     const raw = await readFile(fullPath, 'utf8')
     const pkg = JSON.parse(raw)
     const prev = pkg.version
-    const next = nextVersion(prev, spec)
+    const next = coordinatedTarget ?? nextVersion(prev, spec)
     pkg.version = next
     if (!values['dry-run']) {
       await writeFile(fullPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')

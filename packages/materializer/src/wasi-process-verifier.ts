@@ -52,7 +52,7 @@ export function wasiProcessReceiptVerifier(profile: WasiProcessProofProfile = 'r
       }
       const bytes = await unpackAhead(packed)
       if (bytesToHex(sha256Sync(bytes)) !== expectedSha256) throw new Error('its bytes are not the pinned ones')
-      return ready[profile] ??= createReceiptVerifier(await compileWasm(bytes, label))
+      return ready[profile] ??= createReceiptVerifier(await compileWasm(bytes, label, { cacheCode: true }))
     } catch (cause) {
       throw new HostFaultError('the verifier of process proofs did not load', { cause })
     } finally {

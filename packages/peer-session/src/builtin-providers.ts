@@ -52,7 +52,7 @@ export async function fetchWasmModule(url: string | URL, context: BuiltinLoadCon
     for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength }
   }
   context.progress({ phase: 'compiling', loadedBytes: bytes.byteLength, totalBytes: bytes.byteLength })
-  return compileWasm(bytes, 'builtin-provider')
+  return compileWasm(bytes, 'builtin-provider', { cacheCode: true })
 }
 
 /** The `chronolog:sqlite` provider: SQLite-CAS, loaded when a program first needs it (or a hint asks). */

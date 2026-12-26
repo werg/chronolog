@@ -8,7 +8,7 @@
  */
 import type * as NodeFiles from 'node:fs/promises'
 import { encodeUnnamed, MINUTE, NO_END, type UnnamedSeat } from '@chronolog/authority/seats'
-import { blake3Key, blake3Keyed, blake3Sync, compileWasm, concatBytes, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, compileWasm, concatBytes, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { memberLasting, memberTag } from '@chronolog/crypto'
 import { extractPrivatePathSalt, scopeOf, Tree } from '@chronolog/state-tree'
 import { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, extractRecordListWitness, extractSeatsListWitness, seatsMerkleSummary, type MapMessageWitness, type MapPathWitness, type RecordListWitness, type SeatsListWitness } from '@chronolog/state-tree/witnesses'
@@ -358,6 +358,10 @@ function isWasmBinary(bytes: Uint8Array): boolean {
   return bytes.length >= 4 && bytes[0] === 0x00 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d
 }
 
+function isVerifiedZkSeatWasm(bytes: Uint8Array): boolean {
+  return isWasmBinary(bytes) && bytesToHex(sha256Sync(bytes)) === ZK_SHOWN_WASM_SHA256
+}
+
 async function defaultWasmSource(): Promise<WebAssembly.Module | Uint8Array> {
   if (installedModule) return installedModule
   const candidates = [
@@ -373,7 +377,8 @@ async function defaultWasmSource(): Promise<WebAssembly.Module | Uint8Array> {
     for (const url of candidates) {
       try {
         const bytes = new Uint8Array(await fs.readFile(url))
-        if (isWasmBinary(bytes)) return bytes
+        if (isVerifiedZkSeatWasm(bytes)) return bytes
+        if (isWasmBinary(bytes)) lastErr = new Error('ZK_SEAT_WASM_HASH_MISMATCH: zk-seat.wasm bytes do not match pinned ZK_SHOWN_WASM_SHA256')
       } catch (err) {
         lastErr = err
       }
@@ -386,7 +391,8 @@ async function defaultWasmSource(): Promise<WebAssembly.Module | Uint8Array> {
       const res = await fetch(url)
       if (!res.ok) continue
       const bytes = new Uint8Array(await res.arrayBuffer())
-      if (isWasmBinary(bytes)) return bytes
+      if (isVerifiedZkSeatWasm(bytes)) return bytes
+      if (isWasmBinary(bytes)) lastErr = new Error('ZK_SEAT_WASM_HASH_MISMATCH: zk-seat.wasm bytes do not match pinned ZK_SHOWN_WASM_SHA256')
     } catch (err) {
       lastErr = err
     }
@@ -401,9 +407,9 @@ export async function loadZkSeat(source?: WebAssembly.Module | Uint8Array | Arra
   const load = async (): Promise<ZkSeatRuntime> => {
     const raw = source ?? await defaultWasmSource()
     const mod = raw instanceof Uint8Array
-      ? await compileWasm(raw, 'zk-seat')
+      ? await compileWasm(raw, 'zk-seat', { cacheCode: true })
       : raw instanceof ArrayBuffer
-        ? await compileWasm(new Uint8Array(raw), 'zk-seat')
+        ? await compileWasm(new Uint8Array(raw), 'zk-seat', { cacheCode: true })
         : raw
 
     const mem: { current: WebAssembly.Memory | null } = { current: null }
