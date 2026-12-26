@@ -14,6 +14,7 @@ import { groupsOf } from './member-groups.js'
 import { loadCommitteeEngine } from './native.js'
 import { CALL_MS, VOTING_PERIODS } from './periods.js'
 import { said } from './votes.fixture.js'
+import { steppedClock } from './stepped-clock.fixture.js'
 
 /** Really it takes more than a hundred voters for two groups. */
 vi.mock('./group-size.js', async original => ({ ...await original<typeof GroupSize>(), piecesOf: (there: number) => ({ pieces: there >= 14 ? 2 : 1, liars: 1 }) }))
@@ -27,7 +28,7 @@ const { periodMs: HOUR, noticeMs } = VOTING_PERIODS, NEXT = Math.ceil(1_766_400_
 
 describe('a log whose voters are enough for two groups', () => {
   it('draws them by itself once three draws came before it, and each group decides its topics alone', async () => {
-    const clock = { t: NEXT - HOUR / 2 }, owner = createLogIdentity({ signingSeed: new Uint8Array(32).fill(99), wrapSeed: new Uint8Array(64).fill(99) })
+    const clock = steppedClock(NEXT - HOUR / 2), owner = createLogIdentity({ signingSeed: new Uint8Array(32).fill(99), wrapSeed: new Uint8Array(64).fill(99) })
     const k = Array.from({ length: 16 }, (_, i) => createLogIdentity({ signingSeed: new Uint8Array(32).fill(i + 1), wrapSeed: new Uint8Array(64).fill(i + 1) }))
     const settles = (more: object): SettlementPolicy => ({ signers: { keys: k.map(x => x.id), present: { oneLiarIn: 16, groups: 2 } }, ...more })
     const { genesis, entries: first } = buildLogGenesis({
@@ -37,7 +38,7 @@ describe('a log whose voters are enough for two groups', () => {
     })
     const admitted = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t - 500, assertions: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'voter', `person-${i}`)) })
     const sessions = await Promise.all(k.map(identity => LogSession.open({
-      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store: new MemoryBytesStore(), now: () => clock.t, engine: loadCommitteeEngine,
+      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store: new MemoryBytesStore(), now: clock.now, after: clock.after, engine: loadCommitteeEngine,
       initialBindings: TOPICS.map(topic => ({ domain: 'notes', topic, programHash: LIST.hash, initialState: [] })),
     })))
     for (const s of sessions) await give(s, AUTHORITY_DOMAIN, [...first, admitted])

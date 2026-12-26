@@ -8,6 +8,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A device that doesn't vote hears that an entry is final also where that takes more than a minute** (`LogSession.askConfirm`). Voters forgot its question after 60 s, and topics close every 60 s and wait for what is late. Asking again now reaches a voter that has started again since.
+
+### On-log modules
+
+## [0.7.1] - 2026-12-26
+
+### Outer shell
+
 - **A page that loses its connection right after it opened can still write.** The code for a first write came with that write; it comes beside the opening now. Code that failed to load is asked for again with the next use, where it stayed missing until the page was opened anew.
 
 ### On-log modules

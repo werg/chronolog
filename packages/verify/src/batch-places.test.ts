@@ -8,6 +8,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { chase, config, genesis as rows, give as pays, pay } from '../../materializer/src/batch-program.test-support.js'
 import { give, held } from '../../peer-session/src/entries.fixture.js'
 import { loadCommitteeEngine } from '../../peer-session/src/native.js'
+import { steppedClock } from '../../peer-session/src/stepped-clock.fixture.js'
 import { giveVotes } from '../../peer-session/src/votes.fixture.js'
 
 const DOMAIN = 'bank', TOPICS = ['t0', 't1', 't2', 't3', 't4', 't5'], START = 1_766_400_000_000, HOUR = 3_600_000
@@ -20,7 +21,7 @@ const own = config({ split: BigInt(TOPICS.length) })
 
 /** Four voters, and somebody who may only read the log. The program is bound before anything else. */
 async function world() {
-  const clock = { t: START + 10 * 60_000 }, owner = createLogIdentity(), k = Array.from({ length: 4 }, () => createLogIdentity()), guest = createLogIdentity(), ids = k.map(x => x.publicKeyHex)
+  const clock = steppedClock(START + 10 * 60_000), owner = createLogIdentity(), k = Array.from({ length: 4 }, () => createLogIdentity()), guest = createLogIdentity(), ids = k.map(x => x.publicKeyHex)
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 0 }),
     domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel: 10_000_000, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
@@ -28,7 +29,7 @@ async function world() {
   })
   const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
   const open = (identity: typeof owner) => LogSession.open({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t, store: new MemoryBytesStore(), engine: loadCommitteeEngine,
+    logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: clock.now, after: clock.after, store: new MemoryBytesStore(), engine: loadCommitteeEngine,
   })
   const [writer, reader, ...voters] = await Promise.all([owner, guest, ...k].map(open)) as [LogSession, LogSession, ...LogSession[]], all = [writer, reader, ...voters]
   for (const s of all) await give(s, 'authority', entries)

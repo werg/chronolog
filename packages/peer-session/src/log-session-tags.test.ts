@@ -181,9 +181,10 @@ describe('votes by tag between devices', () => {
       ends.set(`${phone.id}/${v.id}`, p2v); ends.set(`${v.id}/${phone.id}`, v2p)
       links.get(phone.id)!.push(p2v); links.get(v.id)!.push(v2p)
     }
-    for (const identity of allIds) {
+    const stores = new Map(allIds.map(p => [p.id, new MemoryBytesStore()]))
+    const start = (identity: LogPrincipalIdentity): void => {
       tags.set(identity.id, new SessionTags({
-        logId: LOG, identity, store: new MemoryBytesStore(), now: () => clock.t, wrapKeyOf: id => wrap.get(id),
+        logId: LOG, identity, store: stores.get(identity.id)!, now: () => clock.t, wrapKeyOf: id => wrap.get(id),
         groups: domain => (domain === PAY && voterSet.has(identity.id) ? { open: [{ voters: group.voters, enough: 7 }], all: [{ voters: group.voters, enough: 7 }] } : null),
         tagsFrom: 4, voters: () => voterSet, member: id => memberSet.has(id),
         groupFor: domain => (domain === PAY ? group : null),
@@ -193,6 +194,7 @@ describe('votes by tag between devices', () => {
         domains: () => [PAY], vote: () => undefined, bytes: () => undefined, links: () => links.get(identity.id)!, relay: () => null, here: () => undefined,
       }))
     }
+    for (const identity of allIds) start(identity)
     const settle = async (): Promise<void> => {
       for (let round = 0; round < 10; round++) {
         await new Promise(r => setTimeout(r, 5))
@@ -218,7 +220,8 @@ describe('votes by tag between devices', () => {
     tags.get(askedVoters[2]!)!.notifyConfirm(PAY)
     await settle()
     expect(phoneTags.confirmed(PAY, fact1)).toBe('accepted')
-    // Once it progresses to 'final', phone confirms 'final' with zero signed votes
+    // Once it progresses to 'final', phone confirms 'final' with zero signed votes. Topics close once a minute and wait for what is late, so that can be more than a minute after it asked
+    clock.t += 62_000
     statusByVoter.set(`${askedVoters[2]!}/${fact1}`, 'final')
     tags.get(askedVoters[2]!)!.notifyConfirm(PAY)
     await settle()
@@ -234,5 +237,16 @@ describe('votes by tag between devices', () => {
     expect(phoneTags.confirmed(PAY, fact2)).toBe('final')
     expect(confirms.filter(c => c.reply === null)).toHaveLength(liars + 1)
     expect(confirms.filter(c => c.reply !== null)).toHaveLength(liars + 1)
+    // Voters that start again have forgotten who asked: asking again tells them
+    const fact3 = '33'.repeat(32)
+    expect(phoneTags.askConfirm(PAY, fact3)).toBe(true)
+    await settle()
+    for (const v of voters) start(v)
+    for (const v of askedVoters) { statusByVoter.set(`${v}/${fact3}`, 'final'); tags.get(v)!.notifyConfirm(PAY) }
+    await settle()
+    expect(phoneTags.confirmed(PAY, fact3)).toBeUndefined()
+    expect(phoneTags.askConfirm(PAY, fact3)).toBe(true)
+    await settle()
+    expect(phoneTags.confirmed(PAY, fact3)).toBe('final')
   })
 })
