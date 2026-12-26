@@ -1,0 +1,17 @@
+{
+  "name": "@chronolog/zk-seat",
+  "version": "0.5.0",
+  "type": "module",
+  "description": "Zero-knowledge Plonky3 BLAKE3 STARK prover and verifier for Chronolog seats and keyless ZK pseudonyms.",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./wasm": "./assets/zk-seat.wasm"
+  },
+  "dependencies": {
+    "@chronolog/authority": "workspace:*",
+    "@chronolog/canonical": "workspace:*",
+    "@chronolog/crypto": "workspace:*",
+    "@chronolog/state-tree": "workspace:*"
+  }
+}

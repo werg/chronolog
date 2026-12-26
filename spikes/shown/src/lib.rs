@@ -45,7 +45,7 @@ fn os_rng() -> StdRng {
 #[derive(Clone, Copy, Debug)]
 pub struct Params { pub log_blowup: usize, pub queries: usize, pub work: usize }
 /// At least 100 bits proven for every shape here (`shown sec`). The only setting a checker takes, for all sizes; others are for measuring.
-pub const PARAMS: Params = Params { log_blowup: 4, queries: 45, work: 16 };
+pub const PARAMS: Params = Params { log_blowup: 4, queries: 46, work: 16 };
 impl Params {
     /// The steps of a table, a power of two. A column has as many random values as the table has rows, 8 a step. What a proof shows of it takes
     /// two for each place it opens and for each of the 4 parts of its two points, by the library's own count (`check_hiding_budget`).
@@ -59,8 +59,11 @@ pub fn fri(params: Params) -> FriParameters<ExtensionMmcs<Val, Ch, Mmcs>> {
     }
 }
 pub fn config(params: Params, shape: Shape, public: &Public) -> Config {
-    // shape and purpose go first, so a proof of one shape or for one purpose is none of another
-    config_from(params, format!("chronolog/shown/v0 {shape:?} ").into_bytes(), &public.purpose)
+    // shape and purpose go first, so a proof of one shape or for one purpose is none of another.
+    // For seat shapes, context[28..32] is replaced by seat_u32_le inside TAG, so bind those 4 bytes in the transcript too.
+    let mut start = format!("chronolog/shown/v1 {shape:?} ").into_bytes();
+    if shape.seat() { start.extend_from_slice(&public.context[28..32]); }
+    config_from(params, start, &public.purpose)
 }
 fn config_from(params: Params, mut start: Vec<u8>, purpose: &[u8; 32]) -> Config {
     let mmcs = Mmcs::new(FH::new(Blake3), Cmp::new(Blake3), 3, os_rng());

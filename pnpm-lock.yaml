@@ -150,6 +150,27 @@ importers:
         specifier: workspace:*
         version: link:../records
 
+  packages/home-identity:
+    dependencies:
+      '@chronolog/authority':
+        specifier: workspace:*
+        version: link:../authority
+      '@chronolog/canonical':
+        specifier: workspace:*
+        version: link:../canonical
+      '@chronolog/crypto':
+        specifier: workspace:*
+        version: link:../crypto
+      '@chronolog/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@chronolog/state-tree':
+        specifier: workspace:*
+        version: link:../state-tree
+      '@chronolog/zk-seat':
+        specifier: workspace:*
+        version: link:../zk-seat
+
   packages/kernel:
     dependencies:
       '@chronolog/canonical':
@@ -242,6 +263,9 @@ importers:
       '@chronolog/derivations':
         specifier: workspace:*
         version: link:../derivations
+      '@chronolog/home-identity':
+        specifier: workspace:*
+        version: link:../home-identity
       '@chronolog/kernel':
         specifier: workspace:*
         version: link:../kernel
@@ -263,6 +287,9 @@ importers:
       '@chronolog/transport-webrtc':
         specifier: workspace:*
         version: link:../transport-webrtc
+      '@chronolog/zk-seat':
+        specifier: workspace:*
+        version: link:../zk-seat
       chronolog-db:
         specifier: workspace:*
         version: link:../sqlite-cas
@@ -380,6 +407,21 @@ importers:
       tla-ts:
         specifier: 0.0.10
         version: 0.0.10
+
+  packages/zk-seat:
+    dependencies:
+      '@chronolog/authority':
+        specifier: workspace:*
+        version: link:../authority
+      '@chronolog/canonical':
+        specifier: workspace:*
+        version: link:../canonical
+      '@chronolog/crypto':
+        specifier: workspace:*
+        version: link:../crypto
+      '@chronolog/state-tree':
+        specifier: workspace:*
+        version: link:../state-tree
 
 packages:
 

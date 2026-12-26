@@ -13,10 +13,10 @@ pub fn bytes(w: &Words) -> [u8; 32] {
 
 /// Where half of a step's 64 bytes comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Half { Witness, Held, Context, Zero, Fed }
+pub enum Half { Witness, Held, Other, Context, ContextSeat, Zero, Fed }
 /// Where a step's digest goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum To { Nowhere, Left, Right, Turn, Root, Mark }
+pub enum To { Nowhere, Left, Right, SaveOther, Turn, Root, Mark }
 /// What the 64 bytes are, if the proof says something about them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Is { Plain, Seat, Head, First, Last, Check }
@@ -30,8 +30,8 @@ pub enum Shape {
     /// "I have a seat in this list, in one of these cohorts, until at least T, with a secret from before T1, and am a member since T2 or longer. My mark is M."
     /// A seat in the list is two digests: that of the record this proof opens, and that of what is shown by name (home/seat.mjs).
     Seat { depth: usize },
-    /// The same seat and the same words, but the mark comes from the person's secret that never changes. So the same bill has the same mark after a
-    /// device was removed. Whoever only knows the secret that stays, such as the removed device, cannot say this.
+    /// The same seat and the same words, but the mark comes from the person's secret that never changes. So the same bill or pseudonym has the same mark after a
+    /// device was removed. Proves knowledge of both the current changing secret and the lasting secret, so a removed device cannot prove under a new root.
     Lasting { depth: usize },
     /// "One message of this block (of a private log) is of this kind, for this receiver, over at least N, not before T. Its mark is M."
     Message { depth: usize },
@@ -66,18 +66,25 @@ impl Shape {
         // what a record's digest does: it goes into its blind, or right into the path
         let up = if self.private() { To::Right } else { To::Turn };
         match self {
-            Shape::Seat { .. } | Shape::Lasting { .. } => {
-                out.push(s(&keys::TAG, 64, Held, Context, To::Mark, Is::Plain));
-                // `held` is the secret that the mark comes from; of the other one the commitment is made here as well, or it is only named
-                if matches!(self, Shape::Lasting { .. }) {
-                    out.push(s(&crate::seat::LASTING, 32, Held, Zero, To::Right, Is::Plain));
-                    out.push(s(&keys::COMMITMENT, 64, Witness, Fed, To::Left, Is::Plain));
-                } else {
-                    out.push(s(&keys::COMMITMENT, 64, Held, Witness, To::Left, Is::Plain));
-                }
+            Shape::Seat { .. } => {
+                // `held` is `s_changing`; `other` witness is `lasting(s_lasting)`
+                out.push(s(&crate::seat::CHANGING, 32, Held, Zero, To::Left, Is::Plain));
+                out.push(s(&keys::COMMITMENT, 64, Fed, Witness, To::Left, Is::Plain));
                 out.push(s(&crate::seat::SELF, 64, Fed, Witness, To::Left, Is::Seat));
                 out.push(s(&keys::RECORD, 64, Fed, Witness, up, Is::Plain));
                 path(&mut out);
+                // TAG runs after path so the seat number accumulated from path turns is embedded in context[28..32]
+                out.push(s(&keys::TAG, 64, Held, ContextSeat, To::Mark, Is::Plain));
+            }
+            Shape::Lasting { .. } => {
+                // `held` is `s_lasting`; `other` witness is `s_changing` (so a removed device with stale `s_changing` fails)
+                out.push(s(&crate::seat::CHANGING, 32, Witness, Zero, To::SaveOther, Is::Plain));
+                out.push(s(&crate::seat::LASTING, 32, Held, Zero, To::Right, Is::Plain));
+                out.push(s(&keys::COMMITMENT, 64, Other, Fed, To::Left, Is::Plain));
+                out.push(s(&crate::seat::SELF, 64, Fed, Witness, To::Left, Is::Seat));
+                out.push(s(&keys::RECORD, 64, Fed, Witness, up, Is::Plain));
+                path(&mut out);
+                out.push(s(&keys::TAG, 64, Held, ContextSeat, To::Mark, Is::Plain));
             }
             Shape::Message { .. } => {
                 out.push(s(&keys::RECORD, 64, Witness, Witness, up, Is::Head));
@@ -128,7 +135,8 @@ impl Public {
     /// A checker's first question: does this make sense for the shape?
     pub fn fits(&self, shape: Shape) -> bool {
         let none = Public::default();
-        self.least < 1 << 96 && shape.depth() >= 1 && shape.depth() <= 48 && match shape {
+        let max_depth = if shape.seat() { 32 } else { 48 };
+        self.least < 1 << 96 && shape.depth() >= 1 && shape.depth() <= max_depth && match shape {
             Shape::Seat { .. } | Shape::Lasting { .. } => self.cohorts != 0 && (self.least, self.kind, self.to) == (0, 0, 0),
             Shape::Message { .. } => (self.cohorts, self.before, self.member) == (0, 0, 0),
             // `least` of 0 would say nothing, and would allow a last entry before the first

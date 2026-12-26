@@ -22,6 +22,7 @@ fn seat_with(cohorts: u64, timed: u64, until: u32, since: u32) -> (Shape, Public
     let (shape, mut public, mut secret) = sample("seat", D, true);
     let (open, root) = deep_seat(seat(&secret.held, &noise(7), cohorts, timed, until, since, NOW - 300 * DAY), D, 9, 100);
     public.root = root;
+    public.mark = seat_mark(&secret.held, &public.context, 9);
     secret.places = vec![open];
     (shape, public, secret)
 }
@@ -66,8 +67,12 @@ fn a_seat_of_somebody_else_or_of_another_place() {
     let (shape, public, secret) = sample("seat", D, true);
     let with = |f: &dyn Fn(&mut Public, &mut Secret)| { let (mut p, mut s) = (public.clone(), secret.clone()); f(&mut p, &mut s); good(shape, &p, &s) };
     assert!(!with(&|_, s| s.held = noise(50)), "without the secret");
-    assert!(!with(&|p, s| { s.held = noise(50); p.mark = mark(&s.held, &p.context) }), "with a secret and a mark of one's own");
+    assert!(!with(&|p, s| { s.held = noise(50); p.mark = seat_mark(&s.held, &p.context, s.places[0].number as u32) }), "with a secret and a mark of one's own");
     assert!(!with(&|p, _| p.mark = noise(51)), "another mark");
+    // Stealing someone's secrets and putting them into another seat number must NOT forge their mark!
+    let stolen_seat_num = secret.places[0].number ^ 1;
+    let (stolen_open, stolen_root) = deep_seat(seat(&secret.held, &noise(7), 0b1001, 0b100000, NOW + 30 * DAY, NOW - DAY, NOW - 300 * DAY), D, stolen_seat_num, 100);
+    assert!(!with(&|p, s| { p.root = stolen_root; s.places = vec![stolen_open.clone()] }), "same secret in another seat cannot forge the victim's mark");
     assert!(with(&|p, _| p.member = NOW - 300 * DAY), "a member since that very minute");
     assert!(with(&|p, _| p.member = u32::MAX), "not asked");
     assert!(!with(&|p, _| p.member = NOW - 300 * DAY - 1), "not a member for that long");
@@ -92,17 +97,18 @@ fn a_mark_that_stays() {
     let with = |f: &dyn Fn(&mut Public, &mut Secret)| { let (mut p, mut s) = (public.clone(), secret.clone()); f(&mut p, &mut s); good(shape, &p, &s) };
     // a device is removed: the seat gets another secret, and the one that stays is the same
     let after = noise(70);
-    let (open, root) = deep_seat(seat(&after, &stays, 0b1000, 0, 0, NOW - 1, NOW - 300 * DAY), D, 9, 100);
+    let num = secret.places[0].number;
+    let (open, root) = deep_seat(seat(&after, &stays, 0b1000, 0, 0, NOW - 1, NOW - 300 * DAY), D, num, 100);
     assert!(with(&|p, s| { p.root = root; s.places = vec![open.clone()]; s.other = after }), "the same mark under another secret");
     assert!(!with(&|p, s| { p.root = root; s.places = vec![open.clone()]; s.other = before }), "the removed device: it knows the secret that stays and the old one");
     assert!(!with(&|p, s| { p.root = root; s.places = vec![open.clone()]; s.other = after; p.mark[0] ^= 1 }), "another mark, to pay twice");
-    assert!(!with(&|p, s| { p.root = root; s.places = vec![open.clone()]; s.other = after; s.held = noise(71); p.mark = mark(&s.held, &p.context) }), "a mark from another secret");
+    assert!(!with(&|p, s| { p.root = root; s.places = vec![open.clone()]; s.other = after; s.held = noise(71); p.mark = seat_mark(&s.held, &p.context, num as u32) }), "a mark from another secret");
     // the secret that changes makes no lasting mark, and the one that stays none of the other kind
-    assert!(!with(&|p, s| { s.held = before; s.other = stays; p.mark = mark(&before, &p.context) }), "the two secrets exchanged");
+    assert!(!with(&|p, s| { s.held = before; s.other = stays; p.mark = seat_mark(&before, &p.context, num as u32) }), "the two secrets exchanged");
     let plain = Shape::Seat { depth: D };
     assert!(!good(plain, &public, &Secret { other: lasting(&stays), ..secret.clone() }), "the lasting mark as an ordinary one");
     assert!(!good(plain, &public, &secret), "nor with the secret that changes in its place");
-    assert!(good(plain, &Public { mark: mark(&before, &public.context), ..public.clone() }, &Secret { held: before, other: lasting(&stays), ..secret.clone() }), "the same seat gives an ordinary mark too");
+    assert!(good(plain, &Public { mark: seat_mark(&before, &public.context, num as u32), ..public.clone() }, &Secret { held: before, other: lasting(&stays), ..secret.clone() }), "the same seat gives an ordinary mark too");
     // the right itself is asked as ever
     assert!(!with(&|p, _| p.cohorts = 0b10), "another cohort");
     assert!(!with(&|p, _| p.before = NOW - DAY), "a secret from that very minute");

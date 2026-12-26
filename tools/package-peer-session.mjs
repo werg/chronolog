@@ -177,7 +177,7 @@ const inputs = [...new Set([
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
   'packages/protocol/wasm/mldsa65.wasm', 'packages/state-tree/wasm/tree.wasm', 'packages/state-tree/wasm/tree-check.wasm', 'packages/materializer/wasm/engine.wasm', 'protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml',
-  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/receipt-verifier-metered.wasm', 'packages/materializer/assets/sp1-receipt-verifier-metered.wasm',
+  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/receipt-verifier-metered.wasm', 'packages/materializer/assets/sp1-receipt-verifier-metered.wasm', 'packages/zk-seat/assets/zk-seat.wasm',
   'tools/package-peer-session.mjs', 'tools/lib/session-entries.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'tools/lib/cargo-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
@@ -213,6 +213,7 @@ files.set('wasm/tree-check.wasm', await readFile(join(root, 'packages/state-tree
 files.set('wasm/manifest.json', sqliteManifestBytes);
 // The Raft/Malachite reactor: read only for a device that takes a committee seat (`loadCommitteeEngine`)
 files.set('wasm/engine.wasm', await readFile(join(root, 'packages/materializer/wasm/engine.wasm')));
+files.set('wasm/zk-seat.wasm', await readFile(join(root, 'packages/zk-seat/assets/zk-seat.wasm')));
 files.set('LICENSE', await readFile(join(root, 'LICENSE')));
 const readme = await readFile(join(root, 'packages/peer-session/README.md'), 'utf8');
 const readmeBase = `https://github.com/werg/chronolog/blob/${source}/packages/peer-session/`;
@@ -231,6 +232,7 @@ const exportsMap = {
   './state-tree.wasm': './wasm/state-tree.wasm',
   './tree-check.wasm': './wasm/tree-check.wasm',
   './engine.wasm': './wasm/engine.wasm',
+  './zk-seat.wasm': './wasm/zk-seat.wasm',
   './sqlite-cas-manifest.json': './wasm/manifest.json',
   './reducer-env': { types: './reducer-env.d.ts' },
 };

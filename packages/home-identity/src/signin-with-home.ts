@@ -1,0 +1,585 @@
+/**
+ * Unified "Sign in with Home" Protocol (`chronolog/home-signin/v1`).
+ *
+ * Expands Tendriller's Home system into a universal, statelessly verifiable authentication
+ * protocol for Namlu Spaces, Postgres Proxy, Workers, CAS, Push, Tendriller pages, and third-party sites.
+ *
+ * Three assertion modes, all verified offline against Namlu's signed Chronolog Membership Roll:
+ *   1. `named`: Compact ~1.5 KB state-tree seat path proof (`verifyNamedRight`) + device ML-DSA-65 sig.
+ *   2. `zk_pseudonym`: Keyless ZK pseudonym `M` proven by Plonky3 BLAKE3 STARK (`ZkFacetCredential`)
+ *      + live ML-DSA-65 signature by the device's unlinkable derived facet key!
+ *   3. `agent`: Either a `named` or `zk_pseudonym` parent credential + attenuated ML-DSA-65 agent
+ *      delegation chain (depth 0..8) + live ML-DSA-65 signature by the agent key!
+ */
+import { bytesToHex, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
+import {
+  facetPurposeHash,
+  facetScopeHash,
+  markToUuid,
+  MINUTE,
+  verifySeatProof,
+  type ZkSeatRuntime,
+} from '@chronolog/zk-seat'
+import { mldsaKeyId, signBytes, verifyBytes, type MlDsaKeyPair } from './device-keys.js'
+import {
+  facetCapsAttenuate,
+  hashFacetCaps,
+  verifyFacetAgentDelegationLink,
+  type FacetCaps,
+  type SignedFacetAgentDelegation,
+  type ZkDeviceRevocationProof,
+  type ZkFacetCredential,
+} from './home-facets.js'
+import {
+  AUDIENCE_CURRENT_MEMBER,
+  audienceCohortMask,
+  verifyNamedRight,
+  verifyRollPoint,
+  type NamedSeatProofPayload,
+  type RollPoint,
+} from './membership-roll.js'
+
+export const SIGNIN_PROTOCOL = 'chronolog/home-signin/v1'
+const CHALLENGE_SIGN_DOMAIN = 'chronolog/home-signin-challenge/v1:'
+export const MAX_AGENT_DEPTH = 8
+
+export interface HomeSignInChallenge {
+  readonly protocol: typeof SIGNIN_PROTOCOL
+  readonly place: string
+  readonly audience: string
+  readonly nonce: string
+  readonly issuedAtMs: number
+  readonly expiresAtMs: number
+  readonly allowNamed: boolean
+  readonly allowZkPseudonym: boolean
+  readonly maxPseudonymsPerHuman: number
+  readonly trustedRollSignerPublicKeyHex: string
+  readonly rollLogId: string
+  readonly minRollEpoch?: number
+}
+
+export interface NamedSignInAssertion {
+  readonly kind: 'named'
+  readonly protocol: typeof SIGNIN_PROTOCOL
+  readonly challengeNonce: string
+  readonly place: string
+  readonly audience: string
+  readonly accountId: string
+  readonly handle: string | null
+  readonly rollPoint: RollPoint
+  readonly seatProof: NamedSeatProofPayload
+  readonly devicePublicKeyHex: string
+  readonly deviceKeyIdHex: string
+  readonly caps: FacetCaps
+  readonly signatureHex: string
+}
+
+export interface ZkPseudonymSignInAssertion {
+  readonly kind: 'zk_pseudonym'
+  readonly protocol: typeof SIGNIN_PROTOCOL
+  readonly challengeNonce: string
+  readonly displayLabel?: string
+  readonly credential: ZkFacetCredential
+  readonly signatureHex: string
+}
+
+export interface AgentFacetSignInAssertion {
+  readonly kind: 'agent'
+  readonly protocol: typeof SIGNIN_PROTOCOL
+  readonly challengeNonce: string
+  readonly parent: NamedSignInAssertion | ZkPseudonymSignInAssertion
+  readonly chain: readonly SignedFacetAgentDelegation[]
+  readonly agentPublicKeyHex: string
+  readonly agentKeyIdHex: string
+  readonly signatureHex: string
+}
+
+export type HomeSignInAssertion =
+  | NamedSignInAssertion
+  | ZkPseudonymSignInAssertion
+  | AgentFacetSignInAssertion
+
+export interface VerifiedHomeIdentity {
+  readonly authMode: 'chronolog_named' | 'chronolog_zk_pseudonym' | 'chronolog_agent'
+  readonly actorKind: 'human' | 'agent'
+  /** For named: human accountId; for zk_pseudonym: unlinkable UUIDv8 derived from `markHex`; for agent: agent UUIDv8 from keyId. */
+  readonly subjectId: string
+  /** For human: same as subjectId; for agent: responsible human's subjectId (accountId or pseudonym UUIDv8!). */
+  readonly responsibleId: string
+  readonly responsibleAuthMode: 'chronolog_named' | 'chronolog_zk_pseudonym'
+  readonly handle: string | null
+  readonly displayLabel: string | null
+  readonly seat: number | null
+  readonly markHex: string | null
+  readonly facetSlot: number | null
+  readonly deviceKeyIdHex: string
+  readonly agentKeyIdHex: string | null
+  readonly spawnDepth: number
+  readonly caps: FacetCaps
+  readonly membershipValidUntilMs: number
+  readonly rollEpoch: number
+  readonly rollRootHex: string
+}
+
+export interface VerifySignInOptions {
+  readonly nowMs?: number
+  readonly isDeviceRevoked?: (markHex: string, deviceKeyIdHex: string) => boolean | Promise<boolean>
+  readonly isMarkBarred?: (place: string, markHex: string) => boolean | Promise<boolean>
+  readonly runtime?: ZkSeatRuntime
+}
+
+export function createSignInChallenge(params: {
+  readonly place: string
+  readonly audience?: string
+  readonly rollLogId: string
+  readonly trustedRollSignerPublicKeyHex: string
+  readonly allowNamed?: boolean
+  readonly allowZkPseudonym?: boolean
+  readonly maxPseudonymsPerHuman?: number
+  readonly minRollEpoch?: number
+  readonly ttlMs?: number
+  readonly nowMs?: number
+}): HomeSignInChallenge {
+  const nowMs = params.nowMs ?? Date.now()
+  const nonce = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(24)))
+  return {
+    protocol: SIGNIN_PROTOCOL,
+    place: params.place,
+    audience: params.audience ?? AUDIENCE_CURRENT_MEMBER,
+    nonce,
+    issuedAtMs: nowMs,
+    expiresAtMs: nowMs + (params.ttlMs ?? 5 * 60_000),
+    allowNamed: params.allowNamed ?? true,
+    allowZkPseudonym: params.allowZkPseudonym ?? true,
+    maxPseudonymsPerHuman: params.maxPseudonymsPerHuman ?? 1,
+    trustedRollSignerPublicKeyHex: params.trustedRollSignerPublicKeyHex,
+    rollLogId: params.rollLogId,
+    ...(params.minRollEpoch !== undefined ? { minRollEpoch: params.minRollEpoch } : {}),
+  }
+}
+
+function namedChallengeBytes(place: string, audience: string, nonce: string, accountId: string, deviceKeyIdHex: string, capsHash: string): Uint8Array {
+  return encodeCanonicalCbor(['named', place, audience, nonce, accountId, deviceKeyIdHex, capsHash])
+}
+
+function zkChallengeBytes(place: string, audience: string, nonce: string, markHex: string, deviceKeyIdHex: string, capsHash: string): Uint8Array {
+  return encodeCanonicalCbor(['zk_pseudonym', place, audience, nonce, markHex, deviceKeyIdHex, capsHash])
+}
+
+function agentChallengeBytes(place: string, audience: string, nonce: string, agentKeyIdHex: string, lastSigHex: string): Uint8Array {
+  return encodeCanonicalCbor(['agent', place, audience, nonce, agentKeyIdHex, lastSigHex])
+}
+
+/** Sign a Named "Sign in with Home" assertion using a Home device key + compact ~1.5 KB seat proof. */
+export function signNamedSignIn(params: {
+  readonly challenge: HomeSignInChallenge
+  readonly accountId: string
+  readonly handle: string | null
+  readonly rollPoint: RollPoint
+  readonly seatProof: NamedSeatProofPayload
+  readonly deviceKey: MlDsaKeyPair
+  readonly caps: FacetCaps
+}): NamedSignInAssertion {
+  const capsHash = hashFacetCaps(params.caps)
+  const payload = namedChallengeBytes(
+    params.challenge.place,
+    params.challenge.audience,
+    params.challenge.nonce,
+    params.accountId,
+    params.deviceKey.keyIdHex,
+    capsHash,
+  )
+  const sig = signBytes(params.deviceKey, CHALLENGE_SIGN_DOMAIN, payload)
+  return {
+    kind: 'named',
+    protocol: SIGNIN_PROTOCOL,
+    challengeNonce: params.challenge.nonce,
+    place: params.challenge.place,
+    audience: params.challenge.audience,
+    accountId: params.accountId,
+    handle: params.handle,
+    rollPoint: params.rollPoint,
+    seatProof: params.seatProof,
+    devicePublicKeyHex: bytesToHex(params.deviceKey.publicKey),
+    deviceKeyIdHex: params.deviceKey.keyIdHex,
+    caps: params.caps,
+    signatureHex: bytesToHex(sig),
+  }
+}
+
+/** Sign a Keyless ZK Pseudonym "Sign in with Home" assertion using a device's derived facet key + ZkFacetCredential. */
+export function signZkPseudonymSignIn(params: {
+  readonly challenge: HomeSignInChallenge
+  readonly credential: ZkFacetCredential
+  readonly deviceFacetKey: MlDsaKeyPair
+  readonly displayLabel?: string
+}): ZkPseudonymSignInAssertion {
+  if (params.deviceFacetKey.keyIdHex !== params.credential.deviceFacetKeyIdHex) {
+    throw new Error('HOME_SIGNIN: deviceFacetKey does not match credential binding')
+  }
+  const payload = zkChallengeBytes(
+    params.challenge.place,
+    params.challenge.audience,
+    params.challenge.nonce,
+    params.credential.markHex,
+    params.deviceFacetKey.keyIdHex,
+    params.credential.capsHash,
+  )
+  const sig = signBytes(params.deviceFacetKey, CHALLENGE_SIGN_DOMAIN, payload)
+  return {
+    kind: 'zk_pseudonym',
+    protocol: SIGNIN_PROTOCOL,
+    challengeNonce: params.challenge.nonce,
+    ...(params.displayLabel !== undefined ? { displayLabel: params.displayLabel } : {}),
+    credential: params.credential,
+    signatureHex: bytesToHex(sig),
+  }
+}
+
+/** Sign an Agent Facet "Sign in with Home" assertion backed by a Named OR ZK Pseudonym parent credential. */
+export function signAgentFacetSignIn(params: {
+  readonly challenge: HomeSignInChallenge
+  readonly parent: NamedSignInAssertion | ZkPseudonymSignInAssertion
+  readonly chain: readonly SignedFacetAgentDelegation[]
+  readonly agentKey: MlDsaKeyPair
+}): AgentFacetSignInAssertion {
+  if (params.chain.length === 0 || params.chain.length > MAX_AGENT_DEPTH) {
+    throw new Error(`HOME_SIGNIN: agent delegation chain must have 1..${MAX_AGENT_DEPTH} links`)
+  }
+  const lastLink = params.chain[params.chain.length - 1]!
+  if (lastLink.agentKeyIdHex !== params.agentKey.keyIdHex) {
+    throw new Error('HOME_SIGNIN: agentKey does not match terminal delegation link')
+  }
+  const payload = agentChallengeBytes(
+    params.challenge.place,
+    params.challenge.audience,
+    params.challenge.nonce,
+    params.agentKey.keyIdHex,
+    lastLink.signatureHex,
+  )
+  const sig = signBytes(params.agentKey, CHALLENGE_SIGN_DOMAIN, payload)
+  return {
+    kind: 'agent',
+    protocol: SIGNIN_PROTOCOL,
+    challengeNonce: params.challenge.nonce,
+    parent: params.parent,
+    chain: params.chain,
+    agentPublicKeyHex: bytesToHex(params.agentKey.publicKey),
+    agentKeyIdHex: params.agentKey.keyIdHex,
+    signatureHex: bytesToHex(sig),
+  }
+}
+
+/** Verify a standalone `ZkFacetCredential` (Plonky3 STARK proof + Roll signature + expiry). */
+export async function verifyZkFacetCredential(
+  credential: ZkFacetCredential,
+  expected: {
+    readonly rollLogId: string
+    readonly trustedRollSignerPublicKeyHex: string
+    readonly place: string
+    readonly audience: string
+    readonly maxPseudonymsPerHuman: number
+    readonly nowMs?: number
+    readonly minRollEpoch?: number
+    readonly runtime?: ZkSeatRuntime
+  },
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const nowMs = expected.nowMs ?? Date.now()
+  if (credential.version !== 1) return { ok: false, reason: 'unsupported_version' }
+  if (credential.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
+  if (credential.audience !== expected.audience) return { ok: false, reason: 'audience_mismatch' }
+  if (credential.rollPoint.rollLogId !== expected.rollLogId) return { ok: false, reason: 'roll_mismatch' }
+  if (expected.minRollEpoch !== undefined && credential.rollPoint.epoch < expected.minRollEpoch) {
+    return { ok: false, reason: 'roll_epoch_too_old' }
+  }
+  if (!Number.isInteger(credential.facetSlot) || credential.facetSlot < 0 || credential.facetSlot >= expected.maxPseudonymsPerHuman) {
+    return { ok: false, reason: 'facet_slot_out_of_bounds' }
+  }
+  if (credential.seasonEndMs <= nowMs) return { ok: false, reason: 'season_expired' }
+  if (credential.capsHash !== hashFacetCaps(credential.caps)) return { ok: false, reason: 'caps_hash_mismatch' }
+  if (!verifyRollPoint(credential.rollPoint, expected.trustedRollSignerPublicKeyHex)) {
+    return { ok: false, reason: 'invalid_roll_signature' }
+  }
+  const pubBytes = hexToBytes(credential.deviceFacetPublicKeyHex)
+  if (bytesToHex(mldsaKeyId(pubBytes)) !== credential.deviceFacetKeyIdHex) {
+    return { ok: false, reason: 'device_key_id_mismatch' }
+  }
+  const markBytes = hexToBytes(credential.markHex)
+  if (markToUuid(markBytes) !== credential.pseudonymUuid) {
+    return { ok: false, reason: 'pseudonym_uuid_mismatch' }
+  }
+  // Ensure the proof proved membership validity at or after `nowMs` (or within 5 min clock skew for active session)
+  const nowMin = Math.floor(nowMs / MINUTE)
+  if (credential.validAtMinute + 5 < nowMin && credential.validAtMinute * MINUTE < credential.rollPoint.atMs - 7 * 86_400_000) {
+    return { ok: false, reason: 'membership_proof_stale' }
+  }
+
+  const scope = facetScopeHash(expected.rollLogId, expected.place, credential.facetSlot)
+  const purpose = facetPurposeHash({
+    action: 'bind_device',
+    place: expected.place,
+    facetSlot: credential.facetSlot,
+    devicePublicKeyHash: credential.deviceFacetKeyIdHex,
+    capsHash: credential.capsHash,
+    seasonEndMs: credential.seasonEndMs,
+  })
+
+  const verified = await verifySeatProof(
+    {
+      mode: 'lasting',
+      depth: credential.rollPoint.seatsDepth,
+      seatsRoot: hexToBytes(credential.rollPoint.seatsRootHex),
+      mark: markBytes,
+      scope,
+      cohortsMask: audienceCohortMask(expected.audience),
+      validAtMinute: credential.validAtMinute,
+      secretBeforeMinute: credential.secretBeforeMinute,
+      memberSinceMaxMinute: credential.memberSinceMaxMinute,
+      purpose,
+    },
+    hexToBytes(credential.proofHex),
+    expected.runtime,
+  )
+  return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_proof' }
+}
+
+/** Verify an anonymous mid-season per-device revocation proof (`ZkDeviceRevocationProof`). */
+export async function verifyZkDeviceRevocation(
+  revocation: ZkDeviceRevocationProof,
+  expected: {
+    readonly rollLogId: string
+    readonly trustedRollSignerPublicKeyHex: string
+    readonly place: string
+    readonly audience?: string
+    readonly minRollEpoch?: number
+    readonly runtime?: ZkSeatRuntime
+  },
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const audience = expected.audience ?? AUDIENCE_CURRENT_MEMBER
+  if (revocation.version !== 1) return { ok: false, reason: 'unsupported_version' }
+  if (revocation.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
+  if (revocation.audience !== audience) return { ok: false, reason: 'audience_mismatch' }
+  if (revocation.rollPoint.rollLogId !== expected.rollLogId) return { ok: false, reason: 'roll_mismatch' }
+  if (expected.minRollEpoch !== undefined && revocation.rollPoint.epoch < expected.minRollEpoch) {
+    return { ok: false, reason: 'roll_epoch_too_old' }
+  }
+  if (!verifyRollPoint(revocation.rollPoint, expected.trustedRollSignerPublicKeyHex)) {
+    return { ok: false, reason: 'invalid_roll_signature' }
+  }
+  const scope = facetScopeHash(expected.rollLogId, expected.place, revocation.facetSlot)
+  const purpose = facetPurposeHash({
+    action: 'revoke_device',
+    place: expected.place,
+    facetSlot: revocation.facetSlot,
+    devicePublicKeyHash: revocation.targetDeviceKeyIdHex,
+    capsHash: '0'.repeat(64),
+    seasonEndMs: revocation.seasonEndMs,
+    targetDeviceKeyHash: revocation.targetDeviceKeyIdHex,
+  })
+  const verified = await verifySeatProof(
+    {
+      mode: 'lasting',
+      depth: revocation.rollPoint.seatsDepth,
+      seatsRoot: hexToBytes(revocation.rollPoint.seatsRootHex),
+      mark: hexToBytes(revocation.markHex),
+      scope,
+      cohortsMask: audienceCohortMask(audience),
+      validAtMinute: revocation.validAtMinute,
+      secretBeforeMinute: revocation.secretBeforeMinute,
+      memberSinceMaxMinute: revocation.memberSinceMaxMinute,
+      purpose,
+    },
+    hexToBytes(revocation.proofHex),
+    expected.runtime,
+  )
+  return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_revocation_proof' }
+}
+
+/**
+ * Statelessly verify a "Sign in with Home" assertion against a challenge and Namlu's Roll signer key.
+ */
+export async function verifySignInWithHome(
+  challenge: HomeSignInChallenge,
+  assertion: HomeSignInAssertion,
+  options: VerifySignInOptions = {},
+): Promise<{ readonly ok: true; readonly identity: VerifiedHomeIdentity } | { readonly ok: false; readonly reason: string }> {
+  const nowMs = options.nowMs ?? Date.now()
+  if (challenge.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' }
+  if (assertion.protocol !== SIGNIN_PROTOCOL) return { ok: false, reason: 'unsupported_protocol' }
+  if (assertion.challengeNonce !== challenge.nonce) return { ok: false, reason: 'nonce_mismatch' }
+
+  if (assertion.kind === 'named') {
+    if (!challenge.allowNamed) return { ok: false, reason: 'named_not_allowed' }
+    if (assertion.place !== challenge.place || assertion.audience !== challenge.audience) {
+      return { ok: false, reason: 'challenge_mismatch' }
+    }
+    if (assertion.rollPoint.rollLogId !== challenge.rollLogId) return { ok: false, reason: 'roll_mismatch' }
+    if (challenge.minRollEpoch !== undefined && assertion.rollPoint.epoch < challenge.minRollEpoch) {
+      return { ok: false, reason: 'roll_epoch_too_old' }
+    }
+    const pub = hexToBytes(assertion.devicePublicKeyHex)
+    if (bytesToHex(mldsaKeyId(pub)) !== assertion.deviceKeyIdHex) return { ok: false, reason: 'device_key_id_mismatch' }
+    const held = verifyNamedRight(
+      assertion.rollPoint,
+      { audience: challenge.audience, deviceKeyIdHex: assertion.deviceKeyIdHex, atMs: nowMs },
+      assertion.seatProof,
+      challenge.trustedRollSignerPublicKeyHex,
+    )
+    if (!held) return { ok: false, reason: 'named_seat_proof_invalid' }
+    const payload = namedChallengeBytes(
+      challenge.place,
+      challenge.audience,
+      challenge.nonce,
+      assertion.accountId,
+      assertion.deviceKeyIdHex,
+      hashFacetCaps(assertion.caps),
+    )
+    if (!verifyBytes(pub, CHALLENGE_SIGN_DOMAIN, payload, hexToBytes(assertion.signatureHex))) {
+      return { ok: false, reason: 'invalid_device_signature' }
+    }
+    return {
+      ok: true,
+      identity: {
+        authMode: 'chronolog_named',
+        actorKind: 'human',
+        subjectId: assertion.accountId,
+        responsibleId: assertion.accountId,
+        responsibleAuthMode: 'chronolog_named',
+        handle: assertion.handle,
+        displayLabel: assertion.handle ? `@${assertion.handle}` : null,
+        seat: assertion.seatProof.seat,
+        markHex: null,
+        facetSlot: null,
+        deviceKeyIdHex: assertion.deviceKeyIdHex,
+        agentKeyIdHex: null,
+        spawnDepth: 0,
+        caps: assertion.caps,
+        membershipValidUntilMs: held.until,
+        rollEpoch: assertion.rollPoint.epoch,
+        rollRootHex: assertion.rollPoint.authorityRootHex,
+      },
+    }
+  }
+
+  if (assertion.kind === 'zk_pseudonym') {
+    if (!challenge.allowZkPseudonym) return { ok: false, reason: 'zk_pseudonym_not_allowed' }
+    const cred = assertion.credential
+    const check = await verifyZkFacetCredential(cred, {
+      rollLogId: challenge.rollLogId,
+      trustedRollSignerPublicKeyHex: challenge.trustedRollSignerPublicKeyHex,
+      place: challenge.place,
+      audience: challenge.audience,
+      maxPseudonymsPerHuman: challenge.maxPseudonymsPerHuman,
+      nowMs,
+      ...(challenge.minRollEpoch !== undefined ? { minRollEpoch: challenge.minRollEpoch } : {}),
+      ...(options.runtime !== undefined ? { runtime: options.runtime } : {}),
+    })
+    if (!check.ok) return check
+
+    if (options.isMarkBarred && await options.isMarkBarred(challenge.place, cred.markHex)) {
+      return { ok: false, reason: 'pseudonym_barred' }
+    }
+    if (options.isDeviceRevoked && await options.isDeviceRevoked(cred.markHex, cred.deviceFacetKeyIdHex)) {
+      return { ok: false, reason: 'facet_device_revoked' }
+    }
+
+    const payload = zkChallengeBytes(
+      challenge.place,
+      challenge.audience,
+      challenge.nonce,
+      cred.markHex,
+      cred.deviceFacetKeyIdHex,
+      cred.capsHash,
+    )
+    if (!verifyBytes(hexToBytes(cred.deviceFacetPublicKeyHex), CHALLENGE_SIGN_DOMAIN, payload, hexToBytes(assertion.signatureHex))) {
+      return { ok: false, reason: 'invalid_device_signature' }
+    }
+
+    return {
+      ok: true,
+      identity: {
+        authMode: 'chronolog_zk_pseudonym',
+        actorKind: 'human',
+        subjectId: cred.pseudonymUuid,
+        responsibleId: cred.pseudonymUuid,
+        responsibleAuthMode: 'chronolog_zk_pseudonym',
+        handle: null,
+        displayLabel: assertion.displayLabel ?? `anon_${cred.markHex.slice(0, 8)}`,
+        seat: null,
+        markHex: cred.markHex,
+        facetSlot: cred.facetSlot,
+        deviceKeyIdHex: cred.deviceFacetKeyIdHex,
+        agentKeyIdHex: null,
+        spawnDepth: 0,
+        caps: cred.caps,
+        membershipValidUntilMs: cred.seasonEndMs,
+        rollEpoch: cred.rollPoint.epoch,
+        rollRootHex: cred.rollPoint.seatsRootHex,
+      },
+    }
+  }
+
+  // Agent facet assertion: verify parent credential + monotonically attenuated delegation chain + live agent signature
+  if (assertion.chain.length === 0 || assertion.chain.length > MAX_AGENT_DEPTH) {
+    return { ok: false, reason: 'invalid_agent_chain_length' }
+  }
+  const parentVerified = await verifySignInWithHome(challenge, assertion.parent, options)
+  if (!parentVerified.ok) return { ok: false, reason: `parent_${parentVerified.reason}` }
+
+  const parentId = parentVerified.identity
+  let expectedIssuerKeyId = parentId.deviceKeyIdHex
+  let currentCaps = parentId.caps
+  let expectedDepth = 0
+
+  for (const link of assertion.chain) {
+    if (link.place !== challenge.place) return { ok: false, reason: 'agent_delegation_place_mismatch' }
+    if (link.depth !== expectedDepth) return { ok: false, reason: 'agent_delegation_depth_mismatch' }
+    if (expectedDepth === 0 && link.parentKind !== 'human_facet') return { ok: false, reason: 'agent_root_must_be_human' }
+    if (expectedDepth > 0 && link.parentKind !== 'agent') return { ok: false, reason: 'agent_child_parent_kind_mismatch' }
+    if (link.issuerKeyIdHex !== expectedIssuerKeyId) return { ok: false, reason: 'agent_chain_broken' }
+    if (!verifyFacetAgentDelegationLink(link, nowMs)) return { ok: false, reason: 'agent_delegation_invalid' }
+    if (!facetCapsAttenuate(currentCaps, link.caps)) return { ok: false, reason: 'agent_caps_escalation' }
+    expectedIssuerKeyId = link.agentKeyIdHex
+    currentCaps = link.caps
+    expectedDepth += 1
+  }
+
+  const lastLink = assertion.chain[assertion.chain.length - 1]!
+  const agentPub = hexToBytes(assertion.agentPublicKeyHex)
+  if (bytesToHex(mldsaKeyId(agentPub)) !== assertion.agentKeyIdHex || assertion.agentKeyIdHex !== lastLink.agentKeyIdHex) {
+    return { ok: false, reason: 'agent_key_mismatch' }
+  }
+  const agentPayload = agentChallengeBytes(
+    challenge.place,
+    challenge.audience,
+    challenge.nonce,
+    assertion.agentKeyIdHex,
+    lastLink.signatureHex,
+  )
+  if (!verifyBytes(agentPub, CHALLENGE_SIGN_DOMAIN, agentPayload, hexToBytes(assertion.signatureHex))) {
+    return { ok: false, reason: 'invalid_agent_signature' }
+  }
+
+  return {
+    ok: true,
+    identity: {
+      authMode: 'chronolog_agent',
+      actorKind: 'agent',
+      subjectId: markToUuid(hexToBytes(assertion.agentKeyIdHex)),
+      responsibleId: parentId.subjectId,
+      responsibleAuthMode: parentId.responsibleAuthMode,
+      handle: null,
+      displayLabel: lastLink.label,
+      seat: parentId.seat,
+      markHex: parentId.markHex,
+      facetSlot: parentId.facetSlot,
+      deviceKeyIdHex: parentId.deviceKeyIdHex,
+      agentKeyIdHex: assertion.agentKeyIdHex,
+      spawnDepth: assertion.chain.length - 1,
+      caps: currentCaps,
+      membershipValidUntilMs: Math.min(parentId.membershipValidUntilMs, lastLink.expiresAtMs),
+      rollEpoch: parentId.rollEpoch,
+      rollRootHex: parentId.rollRootHex,
+    },
+  }
+}

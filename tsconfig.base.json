@@ -184,6 +184,12 @@
       "@chronolog/authority/signers": [
         "./packages/authority/src/signers.ts"
       ],
+      "@chronolog/zk-seat": [
+        "./packages/zk-seat/src/index.ts"
+      ],
+      "@chronolog/home-identity": [
+        "./packages/home-identity/src/index.ts"
+      ],
       "@chronolog/peer-session": [
         "./packages/peer-session/src/index.ts"
       ],

@@ -35,7 +35,7 @@ pub fn sample(kind: &str, depth: usize, private: bool) -> (Shape, Public, Secret
             let other = noise(7);
             let (now, stays) = if last { (&other, &held) } else { (&held, &other) };
             let (open, root) = deep_seat(seat(now, stays, 0b1001, 0b100000, NOW + 30 * DAY, NOW - DAY, NOW - 300 * DAY), depth, number, 100);
-            let public = Public { root, mark: mark(&held, &context), context, cohorts: 0b1000, at: NOW, before: NOW, member: NOW - 30 * DAY, ..Default::default() };
+            let public = Public { root, mark: seat_mark(&held, &context, number as u32), context, cohorts: 0b1000, at: NOW, before: NOW, member: NOW - 30 * DAY, ..Default::default() };
             (if last { Shape::Lasting { depth } } else { Shape::Seat { depth } }, public, Secret { held, places: vec![open], named: noise(6), other: if last { other } else { lasting(&other) } })
         }
         "message" => {

@@ -18,7 +18,10 @@ const M: usize = 4 * ST; // 16 message words, 2 limbs each
 const MB: usize = M + 32; // bits of m[0] and m[1]
 const DIR: usize = MB + 64;
 const HELD: usize = DIR + 1; // 32 bytes used in several steps: a member's secret, a message's salt
-const NOTE: usize = HELD + 16; // two words of a record that the check needs: an end or a date, "since", and "member since"
+const OTHER: usize = HELD + 16; // 32 bytes saved across steps: `changing(s_changing)` in Shape::Lasting
+const SEAT_LO: usize = OTHER + 16; // low 16 bits of the seat number accumulated from path turns
+const SEAT_HI: usize = SEAT_LO + 1; // high 16 bits of the seat number accumulated from path turns
+const NOTE: usize = SEAT_HI + 1; // two words of a record that the check needs: an end or a date, "since", and "member since"
 const TIMED: usize = NOTE + 6; // whether a cohort with an end is counted
 const INVERSE: usize = TIMED + 1; // of the number of cohorts that fit
 const BORROW: usize = INVERSE + 1;
@@ -36,10 +39,12 @@ const fn r3(s: usize, i: usize) -> usize { s * ST + 144 + 32 * i }
 const P_LAST: usize = 1;
 const P_KEY: usize = 2; // 16 limbs
 const P_LEN: usize = 18;
-const P_SEL: usize = 19;
+const P_TURN_LO: usize = 19;
+const P_TURN_HI: usize = 20;
+const P_SEL: usize = 21;
 #[derive(Clone, Copy)]
 #[repr(usize)]
-enum Sel { Held, Context, Zero, Left, Right, Turn, Root, Mark, Seat, Seat3, Seat5, Seat6, Seat7, Head, First, Last, Check }
+enum Sel { Held, Other, Context, ContextSeat, Zero, Left, Right, SaveOther, Turn, Root, Mark, Seat, Seat3, Seat5, Seat6, Seat7, Head, First, Last, Check }
 const SELS: usize = Sel::Check as usize + 1;
 
 pub struct ShownAir<F> { shape: Shape, periodic: Vec<Vec<F>> }
@@ -62,9 +67,25 @@ impl<F: Field> ShownAir<F> {
         let mut periodic = vec![every(0), every(7)];
         for i in 0..8 { for k in 0..2 { periodic.push(step(&|s| s.key[i] >> (16 * k) & 0xffff)); } }
         periodic.push(step(&|s| s.len));
+        // Power-of-two weights for accumulating seat number from Merkle path DIR turns (row 7 of each To::Turn step)
+        let mut turn_lo = vec![F::ZERO; plan.len() * 8];
+        let mut turn_hi = vec![F::ZERO; plan.len() * 8];
+        if shape.seat() {
+            let mut bit = 0usize;
+            for (si, s) in plan.iter().enumerate() {
+                if s.to == To::Turn {
+                    if bit < 16 { turn_lo[si * 8 + 7] = F::from_u32(1u32 << bit); }
+                    else if bit < 32 { turn_hi[si * 8 + 7] = F::from_u32(1u32 << (bit - 16)); }
+                    bit += 1;
+                }
+            }
+        }
+        periodic.push(turn_lo);
+        periodic.push(turn_hi);
         periodic.extend([
-            on(0, &|s| s.left == Half::Held), on(0, &|s| s.right == Half::Context), on(0, &|s| s.right == Half::Zero),
-            on(7, &|s| s.to == To::Left), on(7, &|s| s.to == To::Right), on(7, &|s| s.to == To::Turn),
+            on(0, &|s| s.left == Half::Held), on(0, &|s| s.left == Half::Other),
+            on(0, &|s| s.right == Half::Context), on(0, &|s| s.right == Half::ContextSeat), on(0, &|s| s.right == Half::Zero),
+            on(7, &|s| s.to == To::Left), on(7, &|s| s.to == To::Right), on(7, &|s| s.to == To::SaveOther), on(7, &|s| s.to == To::Turn),
             on(7, &|s| s.to == To::Root), on(7, &|s| s.to == To::Mark),
             on(0, &|s| s.is == Is::Seat), on(3, &|s| s.is == Is::Seat), on(5, &|s| s.is == Is::Seat), on(6, &|s| s.is == Is::Seat), on(7, &|s| s.is == Is::Seat),
             on(0, &|s| s.is == Is::Head), on(0, &|s| s.is == Is::First), on(0, &|s| s.is == Is::Last), on(0, &|s| s.is == Is::Check),
@@ -188,7 +209,16 @@ impl<AB: AirBuilder> Air<AB> for ShownAir<AB::F> where AB::F: Field {
                 let (lc, rc) = (2 * i + k, 16 + 2 * i + k);
                 b.when(sel(Sel::Held)).assert_eq(l[M + lc], l[HELD + lc]);
                 b.when_transition().assert_eq(n[HELD + lc], l[HELD + lc]);
+                b.when(sel(Sel::Other)).assert_eq(l[M + lc], l[OTHER + lc]);
+                b.when_transition().assert_eq(n[OTHER + lc], l[OTHER + lc]);
+                b.when(sel(Sel::SaveOther)).assert_eq(l[OTHER + lc], h);
                 b.when(sel(Sel::Context)).assert_eq(l[M + rc], pv[at::CONTEXT + lc].clone());
+                if i < 7 {
+                    b.when(sel(Sel::ContextSeat)).assert_eq(l[M + rc], pv[at::CONTEXT + lc].clone());
+                } else {
+                    let seat_limb = if k == 0 { l[SEAT_LO] } else { l[SEAT_HI] };
+                    b.when(sel(Sel::ContextSeat)).assert_eq(l[M + rc], seat_limb);
+                }
                 b.when(sel(Sel::Zero)).assert_zero(l[M + rc]);
                 b.when(sel(Sel::Left)).assert_eq(n[M + lc], h);
                 b.when(sel(Sel::Right)).assert_eq(n[M + rc], h);
@@ -200,6 +230,12 @@ impl<AB: AirBuilder> Air<AB> for ShownAir<AB::F> where AB::F: Field {
                 b.when(sel(Sel::Mark)).assert_eq(h, pv[at::MARK + lc].clone());
             }
         }
+
+        // Seat number reconstructed from Merkle path turns (bits 0..depth).
+        b.when_first_row().assert_zero(l[SEAT_LO]);
+        b.when_first_row().assert_zero(l[SEAT_HI]);
+        b.when_transition().assert_eq(n[SEAT_LO], l[SEAT_LO].into() + l[DIR].into() * per[P_TURN_LO].clone());
+        b.when_transition().assert_eq(n[SEAT_HI], l[SEAT_HI].into() + l[DIR].into() * per[P_TURN_HI].clone());
 
         // ---- What the records say ----
         let word = |w: usize, k: usize| -> AB::Expr { l[M + 2 * w + k].into() }; // on row 0
@@ -348,7 +384,7 @@ pub fn trace_in<F: PrimeField64>(steps: usize, shape: Shape, public: &Public, se
         carries[i + 1] = (sums[i] + carries[i] - limb(least, i) - d) >> 16;
     }
 
-    let (mut fed, mut place, mut level) = ([0u32; 8], 0usize, 0usize);
+    let (mut fed, mut other_saved, mut place, mut level) = ([0u32; 8], [0u32; 8], 0usize, 0usize);
     for (step, block) in plan.iter().zip(vals.chunks_mut(8 * WIDTH)) {
         let open = secret.places.get(place);
         // where this step stands: in the path, or before it
@@ -356,16 +392,29 @@ pub fn trace_in<F: PrimeField64>(steps: usize, shape: Shape, public: &Public, se
         let turned = inner && open.is_some_and(|o| o.number >> level & 1 == 1);
         let (left, right): (Words, Words) = match step.is {
             Is::Check => (half(&check.map(u32::to_le_bytes).concat()[..32]), [0; 8]),
-                        Is::Seat => (fed, half(&open.unwrap().record[32..])),
+            Is::Seat => (fed, half(&open.unwrap().record[32..])),
             Is::Head | Is::First | Is::Last => { let r = &open.unwrap().record; (half(&r[..32]), half(&r[32..])) }
             Is::Plain if inner => {
                 let beside = words(&open.unwrap().beside[level]);
                 if turned { (beside, fed) } else { (fed, beside) }
             }
-            Is::Plain if step.key == words(&chronolog_tree::keys::COMMITMENT) => if step.left == Half::Held { (held, words(&secret.other)) } else { (words(&secret.other), fed) },
+            Is::Plain if step.key == words(&crate::seat::CHANGING) && step.left == Half::Witness => (words(&secret.other), [0; 8]),
+            Is::Plain if step.key == words(&chronolog_tree::keys::COMMITMENT) => {
+                if step.left == Half::Other { (other_saved, fed) } else { (fed, words(&secret.other)) }
+            }
             Is::Plain => (
-                match step.left { Half::Held => held, Half::Fed => fed, Half::Witness if step.right == Half::Fed => words(&open.unwrap().salt.unwrap()), _ => [0; 8] },
-                match step.right { Half::Context => words(&public.context), Half::Fed => fed, Half::Witness => words(&secret.named), _ => [0; 8] },
+                match step.left { Half::Held => held, Half::Other => other_saved, Half::Fed => fed, Half::Witness if step.right == Half::Fed => words(&open.unwrap().salt.unwrap()), _ => [0; 8] },
+                match step.right {
+                    Half::Context => words(&public.context),
+                    Half::ContextSeat => {
+                        let mut ctx = public.context;
+                        ctx[28..32].copy_from_slice(&(secret.places[0].number as u32).to_le_bytes());
+                        words(&ctx)
+                    }
+                    Half::Fed => fed,
+                    Half::Witness => words(&secret.named),
+                    _ => [0; 8],
+                },
             ),
         };
         let mut m: [u32; 16] = core::array::from_fn(|i| if i < 8 { left[i] } else { right[i - 8] });
@@ -403,6 +452,7 @@ pub fn trace_in<F: PrimeField64>(steps: usize, shape: Shape, public: &Public, se
                 if step.to == To::Turn { row[DIR] = F::from_bool(open.is_some_and(|o| o.number >> next & 1 == 1)); }
             }
         }
+        if step.to == To::SaveOther { other_saved = fed; }
         if step.to == To::Mark { mark = bytes(&fed); }
         if inner { level += 1; }
         if step.to == To::Root { root = bytes(&fed); place += 1; level = 0; }
@@ -410,10 +460,21 @@ pub fn trace_in<F: PrimeField64>(steps: usize, shape: Shape, public: &Public, se
 
     // the columns beside the hash
     let (mut fit, mut sum) = (F::ZERO, [F::ZERO; 6]);
+    let (mut seat_lo, mut seat_hi, mut turn_bit) = (0u32, 0u32, 0usize);
     let cohorts: Vec<F> = (0..64).map(|i| F::from_bool(public.cohorts >> i & 1 == 1)).collect();
     for (r, row) in vals.chunks_mut(WIDTH).enumerate() {
         let step = &plan[r / 8];
         for i in 0..8 { put32(row, HELD + 2 * i, held[i]); }
+        for i in 0..8 { put32(row, OTHER + 2 * i, other_saved[i]); }
+        row[SEAT_LO] = F::from_u32(seat_lo);
+        row[SEAT_HI] = F::from_u32(seat_hi);
+        if shape.seat() && r % 8 == 7 && step.to == To::Turn {
+            if secret.places[0].number >> turn_bit & 1 == 1 {
+                if turn_bit < 16 { seat_lo += 1u32 << turn_bit; }
+                else if turn_bit < 32 { seat_hi += 1u32 << (turn_bit - 16); }
+            }
+            turn_bit += 1;
+        }
         put32(row, NOTE, note[0]);
         put32(row, NOTE + 2, note[1]);
         put32(row, NOTE + 4, note[2]);
@@ -449,9 +510,10 @@ pub fn free(shape: Shape, step: usize, row: usize, col: usize, bit: bool) -> boo
     if bit && (row == 7 && (spare(2) || spare(3)) || col == DIR && !turns) { return true; }
     let limb = |s: usize| (r0(s, 0)..r1(s, 0)).contains(&col) || (r2(s, 0)..r3(s, 0)).contains(&col);
     let idle = match shape {
-        Shape::Seat { .. } | Shape::Lasting { .. } => false,
-        Shape::Message { .. } => (NOTE + 2..=INVERSE).contains(&col) || (BORROW + 1..BORROW + 3).contains(&col),
-        Shape::Total { .. } => (HELD..HELD + 16).contains(&col) || (NOTE + 2..=INVERSE).contains(&col) || (BORROW + 1..BORROW + 3).contains(&col),
+        Shape::Lasting { .. } => false,
+        Shape::Seat { .. } => (OTHER..OTHER + 16).contains(&col),
+        Shape::Message { .. } => (OTHER..OTHER + 16).contains(&col) || (NOTE + 2..=INVERSE).contains(&col) || (BORROW + 1..BORROW + 3).contains(&col),
+        Shape::Total { .. } => (HELD..OTHER + 16).contains(&col) || (NOTE + 2..=INVERSE).contains(&col) || (BORROW + 1..BORROW + 3).contains(&col),
     };
     row == 7 && (limb(2) || limb(3)) || idle
 }

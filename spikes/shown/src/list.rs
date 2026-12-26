@@ -2,11 +2,21 @@
 use crate::circuit::Opened;
 use chronolog_tree::{hash, keys, layout};
 
+/// What stands for a person's secret that changes when a device is removed.
+pub fn changing(secret: &[u8; 32]) -> [u8; 32] { hash::bytes(&crate::seat::CHANGING, secret) }
 /// What stands for a person's secret that never changes, so that whoever is shown one half of a commitment learns nothing of the other.
 pub fn lasting(secret: &[u8; 32]) -> [u8; 32] { hash::bytes(&crate::seat::LASTING, secret) }
 /// Of both secrets of a person: the one that changes when a device is removed, and the one that stays.
-pub fn commitment(secret: &[u8; 32], stays: &[u8; 32]) -> [u8; 32] { hash::pair(&keys::COMMITMENT, secret, &lasting(stays)) }
+/// Matches `memberCommitment(memberChanging(secret), memberLasting(stays))` in `@chronolog/crypto`.
+pub fn commitment(secret: &[u8; 32], stays: &[u8; 32]) -> [u8; 32] { hash::pair(&keys::COMMITMENT, &changing(secret), &lasting(stays)) }
+/// Plain mark (used by `Shape::Message`).
 pub fn mark(secret: &[u8; 32], context: &[u8; 32]) -> [u8; 32] { hash::pair(&keys::TAG, secret, context) }
+/// Seat-bound mark matching `memberTag(secret, context, seat)` in `@chronolog/crypto`: embeds `seat` (u32 LE) in the last 4 bytes of `context`.
+pub fn seat_mark(secret: &[u8; 32], context: &[u8; 32], seat: u32) -> [u8; 32] {
+    let mut place = *context;
+    place[28..32].copy_from_slice(&seat.to_le_bytes());
+    hash::pair(&keys::TAG, secret, &place)
+}
 
 fn record(first: [u8; 32], rest: [&[u8]; 5]) -> [u8; 64] {
     let mut out = [0; 64];

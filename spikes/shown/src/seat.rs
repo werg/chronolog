@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 type Digest = [u8; 32];
 fn key(name: &str) -> Digest { *blake3::hash(format!("chronolog/state-tree/v1/{name}").as_bytes()).as_bytes() }
 macro_rules! uses { ($($name:ident = $text:literal),*) => { $(pub static $name: LazyLock<Digest> = LazyLock::new(|| key($text));)* } }
-uses!(SELF = "seat-self", SEED = "seat-seed", SALT = "seat-salt", COHORT = "seat-cohort", DEVICE = "seat-device", EMPTY = "seat-empty", INNER = "seat-inner", VACANT = "vacant", LASTING = "lasting");
+uses!(SELF = "seat-self", SEED = "seat-seed", SALT = "seat-salt", COHORT = "seat-cohort", DEVICE = "seat-device", EMPTY = "seat-empty", INNER = "seat-inner", VACANT = "vacant", CHANGING = "changing", LASTING = "lasting");
 pub const NO_END: u32 = u32::MAX;
 /// The fewest slots a seat has; twice as many whenever they do not suffice.
 pub const SLOTS: usize = 4;
