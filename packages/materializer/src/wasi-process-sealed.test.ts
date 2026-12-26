@@ -7,6 +7,7 @@ import {
   openWasiProcessFields, parseWasiProcessSealedJournal, putWasiProcessSealedProof, readWasiProcessOpenings, runWasiProcessForProof, verifyWasiProcessSealedProof,
   WASI_PROCESS_SEALED_FIELDS, type WasiProcessRun,
 } from './wasi-process-proof.js'
+import { WASI_PROCESS_JET_TRANSLATOR } from './wasi-process-proof-artifact.js'
 
 const cases = JSON.parse(readFileSync(new URL('../../../proofs/wasi/fixtures/cases.json', import.meta.url), 'utf8')) as Case[]
 const count: Scenario = cases.find(c => c.name === 'filter-count')!.scenario
@@ -61,6 +62,24 @@ describe('sealed process runs', () => {
     await refuse({ openings: [{ ...openings[0]!, valueBase64: '' }] }, 'WASI_PROCESS_OPENING_MISMATCH')
     // All of it is in order but the receipt
     await refuse({}, 'WASI_PROCESS_PROOF_INVALID')
+  })
+
+  it('takes a translated program only if the run opens what its image says: the program and its memory', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), run = await sealed(), purpose = new Uint8Array(32).fill(0x22), { statement, values } = run.sealed!
+    const open = (...fields: Parameters<typeof openWasiProcessFields>[2]) => openWasiProcessFields(new Uint8Array(32).fill(0x11), values, fields)
+    const jet = { format: 'chronolog-wasi-jet-build/v2' as const, modules: [run.statement.module], maxMemoryBytes: count.maxMemoryBytes, translator: WASI_PROCESS_JET_TRANSLATOR, imageId: 'ab'.repeat(32) }
+    const put = (o: object) => putWasiProcessSealedProof(cas, { receipt: new Uint8Array([1, 0, 0, 0]), journal: run.journal, openings: open('module', 'limits', 'stdout'), jet, ...o })
+    const trusted = { purpose, trustedJetImages: new Set([jet.imageId]) }, proof = await put({})
+    expect(statement.purpose).toBe('22'.repeat(32))
+    // All of it is in order but the receipt
+    await expect(verifyWasiProcessSealedProof(cas, proof, trusted)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    await expect(verifyWasiProcessSealedProof(cas, proof, { purpose })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+    await expect(verifyWasiProcessSealedProof(cas, { ...proof, image: 'cd'.repeat(32) }, trusted)).rejects.toThrow('WASI_PROCESS_IMAGE_MISMATCH')
+    for (const openings of [open('module', 'stdout'), open('limits', 'stdout')]) {
+      await expect(put({ openings })).rejects.toThrow('WASI_PROCESS_JET_MISMATCH')
+      await expect(verifyWasiProcessSealedProof(cas, { ...proof, openings }, trusted)).rejects.toThrow('WASI_PROCESS_JET_MISMATCH')
+    }
+    for (const other of [{ modules: [`cas:sha256-${'0'.repeat(64)}`] }, { maxMemoryBytes: jet.maxMemoryBytes + 65536 }]) await expect(put({ jet: { ...jet, ...other } })).rejects.toThrow('WASI_PROCESS_JET_MISMATCH')
   })
 
   it('has no purpose without a salt, and no functions that only SP1 proves with one', async () => {

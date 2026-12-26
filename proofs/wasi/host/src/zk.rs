@@ -91,9 +91,9 @@ pub fn verify_receipt(receipt: &Receipt, image: Digest, journal: &[u8]) -> Resul
 }
 
 /// The segment size for a sealed run: the largest up to `po2` that cuts it into several, so that its proof ends in a join.
-fn sealed_po2(input: &[u8], target: &Target, po2: u32) -> Result<u32, String> {
-    if target.jet.is_some() {
-        return Err("SEALED_JET: a jet's image names its program; prove a sealed run on the reference image".into());
+fn sealed_po2(input: &[u8], target: &Target, po2: u32, public_program: bool) -> Result<u32, String> {
+    if target.jet.is_some() && !public_program {
+        return Err("SEALED_JET: a jet's image names its program. Prove a sealed run on the reference image, or say --public-program if its checker is to know the program and its limits".into());
     }
     let cycles = default_executor().execute(env_for(input, Some(po2))?, &target.elf).map_err(|e| format!("EXECUTE: {e}"))?;
     if cycles.segments.len() > 1 {
@@ -178,7 +178,7 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
             let po2 = flag(args, "--po2").map(|p| p.parse().map_err(|_| "--po2")).transpose()?.unwrap_or(DEFAULT_PO2);
             let sealed = read_request(&args[0])?.0.salt != [0; 32];
-            let po2 = if sealed { sealed_po2(&input, &target, po2)? } else { po2 };
+            let po2 = if sealed { sealed_po2(&input, &target, po2, args.iter().any(|a| a == "--public-program"))? } else { po2 };
             let (made, stats) = match flag(args, "--receipt") {
                 Some(path) => (bincode::deserialize::<Receipt>(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| e.to_string())?, None),
                 None => {

@@ -7,7 +7,7 @@ extern crate alloc;
 
 mod entry;
 mod source;
-mod value;
+pub mod value;
 mod who;
 mod word;
 
@@ -299,6 +299,14 @@ pub fn take_with(
                 zk: Some(given_zk),
             })
         }
+    }
+}
+
+/// The rows of a part that names no source, under the root that it names. For a program that is given the root by whoever has its signers' word: nothing here reads one.
+pub fn under_root(part: &Item) -> Result<(Id, Vec<Row>), Error> {
+    match form(part).ok_or(Refused::Form)? {
+        (Source::Nobody, root, _, rows, ProofPart::Open(proof)) if rows.iter().all(|r| r.taker.is_none()) => Ok((root, read_rows(&root, &rows, proof)?.0)),
+        _ => Err(Refused::Source.into()),
     }
 }
 

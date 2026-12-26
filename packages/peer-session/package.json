@@ -42,6 +42,8 @@
     "./tree-check.wasm": "./wasm/tree-check.wasm",
     "./engine.wasm": "./wasm/engine.wasm",
     "./zk-seat.wasm": "./wasm/zk-seat.wasm",
+    "./bound-code.wasm": "./wasm/bound-code.wasm",
+    "./bound-code-signatures.wasm": "./wasm/bound-code-signatures.wasm",
     "./receipt-verifier-metered.wasm": "./wasm/receipt-verifier-metered.wasm",
     "./sp1-receipt-verifier-metered.wasm": "./wasm/sp1-receipt-verifier-metered.wasm"
   },

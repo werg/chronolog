@@ -839,8 +839,10 @@ export interface WasiProcessSealedProof {
   readonly format: typeof WASI_PROCESS_SEALED_PROOF_FORMAT
   readonly profile: 'risc0-wasi/v1'
   readonly verifierRef: string
-  /** The reference image, which runs any program. A jet's image would name the program. */
+  /** The reference image, which runs any program, or that of `jet`. */
   readonly image: string
+  /** A translated program (`engine: 'jet'` of a run that isn't hidden). Its image names the program, so `module` and `limits` are among the openings. */
+  readonly jet?: WasiProcessJetBuild
   readonly receiptRef: string
   readonly journalRef: string
   readonly openings: readonly WasiProcessOpening[]
@@ -851,21 +853,32 @@ export async function putWasiProcessSealedProof(cas: ContentAddressedStore, inpu
   readonly receipt: Uint8Array
   readonly journal: string
   readonly openings: readonly WasiProcessOpening[]
+  readonly jet?: WasiProcessJetBuild
 }): Promise<WasiProcessSealedProof> {
-  readWasiProcessOpenings(parseWasiProcessSealedJournal(input.journal), input.openings)
+  const opened = readWasiProcessOpenings(parseWasiProcessSealedJournal(input.journal), input.openings), { jet } = input
+  if (jet !== undefined && !sealedRunFitsJet(jet, opened)) throw new Error('WASI_PROCESS_JET_MISMATCH')
   const blob = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
   return {
-    format: WASI_PROCESS_SEALED_PROOF_FORMAT, profile: 'risc0-wasi/v1', verifierRef: RECEIPT_VERIFIER_CAS_REF, image: WASI_PROCESS_REFERENCE_IMAGE_ID,
-    receiptRef: await blob(input.receipt), journalRef: await blob(utf8(input.journal)), openings: input.openings,
+    format: WASI_PROCESS_SEALED_PROOF_FORMAT, profile: 'risc0-wasi/v1', verifierRef: RECEIPT_VERIFIER_CAS_REF, image: jet?.imageId ?? WASI_PROCESS_REFERENCE_IMAGE_ID,
+    ...(jet === undefined ? {} : { jet }), receiptRef: await blob(input.receipt), journalRef: await blob(utf8(input.journal)), openings: input.openings,
   }
+}
+
+/** Whether a sealed run says itself what the jet's image says of it: the program and its memory. A jet for a run that hides either gives it away. */
+function sealedRunFitsJet(jet: WasiProcessJetBuild, opened: Partial<Record<WasiProcessSealedField, Uint8Array>>): boolean {
+  if (opened.module === undefined || opened.limits === undefined) return false
+  const module = JSON.parse(decodeUtf8(opened.module)) as string, limits = JSON.parse(decodeUtf8(opened.limits)) as { maxMemoryBytes: number }
+  return jet.format === 'chronolog-wasi-jet-build/v2' && jet.translator === WASI_PROCESS_JET_TRANSLATOR && jet.modules.includes(module) && jet.maxMemoryBytes === limits.maxMemoryBytes && HEX64.test(jet.imageId)
 }
 
 export interface VerifyWasiProcessSealedProofOptions {
   /** What the checker takes a proof for. A proof for something else, or for nothing named, is refused. */
   readonly purpose: Uint8Array
+  /** Images of translated programs that the checker trusts, as for a run that isn't hidden. */
+  readonly trustedJetImages?: ReadonlySet<string>
   readonly fuel?: FuelMeter
 }
-const VERIFY_WASI_PROCESS_SEALED_PROOF_OPTIONS = optionKeys<VerifyWasiProcessSealedProofOptions>()(['purpose', 'fuel'])
+const VERIFY_WASI_PROCESS_SEALED_PROOF_OPTIONS = optionKeys<VerifyWasiProcessSealedProofOptions>()(['purpose', 'trustedJetImages', 'fuel'])
 
 export interface WasiProcessSealedVerdict {
   readonly statement: WasiProcessSealedStatement
@@ -882,14 +895,17 @@ export async function verifyWasiProcessSealedProof(
   if (proof.format !== WASI_PROCESS_SEALED_PROOF_FORMAT) throw new Error('WASI_PROCESS_PROOF_FORMAT')
   if (proof.profile !== 'risc0-wasi/v1') throw new Error('WASI_PROCESS_PROOF_DOES_NOT_HIDE')
   if (proof.verifierRef !== RECEIPT_VERIFIER_CAS_REF || !Array.isArray(proof.openings)) throw new Error('WASI_PROCESS_PROOF_FORMAT')
-  if (proof.image !== WASI_PROCESS_REFERENCE_IMAGE_ID) throw new Error('WASI_PROCESS_IMAGE_MISMATCH')
+  const { jet } = proof
+  if (proof.image !== (jet === undefined ? WASI_PROCESS_REFERENCE_IMAGE_ID : jet.imageId)) throw new Error('WASI_PROCESS_IMAGE_MISMATCH')
+  if (jet !== undefined && options.trustedJetImages?.has(jet.imageId) !== true) throw new Error('WASI_PROCESS_JET_UNTRUSTED')
   const fuel = options.fuel ?? new FuelMeter(8_000_000)
   const journal = await readProofBlob(cas, proof.journalRef, 32768, fuel)
   const statement = parseWasiProcessSealedJournal(journal)
   if (statement.purpose !== bytesToHex(options.purpose)) throw new Error('WASI_PROCESS_PURPOSE_MISMATCH')
   const opened = readWasiProcessOpenings(statement, proof.openings)
+  if (jet !== undefined && !sealedRunFitsJet(jet, opened)) throw new Error('WASI_PROCESS_JET_MISMATCH')
   const receipt = await readProofBlob(cas, proof.receiptRef, WASI_PROCESS_MAX_RECEIPT_BYTES[proof.profile], fuel)
-  await verifyWasiProcessReceipt({ receipt, journal }, { profile: proof.profile, fuel })
+  await verifyWasiProcessReceipt({ receipt, journal, ...(jet === undefined ? {} : { image: hexToBytes(jet.imageId) }) }, { profile: proof.profile, fuel })
   return { statement, opened, hiding: WASI_PROCESS_PROOF_HIDING[proof.profile] }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--compiler-vk <hex>] [--step-vk <hex>] [--salt <hex>] [--print] [--portable]
-//! zk verify <bundle.json|-> --purpose <hex> [--print]     a sealed proof: what it is for, and the fields it opens
+//! zk verify <bundle.json|-> --purpose <hex> [--jet-image <hex>] [--print]     a sealed proof: what it is for, and the fields it opens
 //! zk image                                                 print the pinned RISC Zero reference image id
 //! zk sp1-image                                             print the pinned SP1 reference, aggregator & compiler VKs
 //! zk prove ...                                             refused: proving is owner-run, native
@@ -152,6 +152,12 @@ fn opened(sealed: &serde_json::Value, opening: &serde_json::Value) -> Option<(St
     (sealed[field].as_str()? == digest).then(|| (field.to_string(), value))
 }
 
+fn opens_jet(jet: &serde_json::Value, shown: &[(String, Vec<u8>)]) -> bool {
+    let value = |field: &str| shown.iter().find(|(f, _)| f == field).and_then(|(_, v)| serde_json::from_slice::<serde_json::Value>(v).ok());
+    let (Some(module), Some(limits)) = (value("module"), value("limits")) else { return false };
+    jet["modules"].as_array().is_some_and(|m| m.contains(&module)) && limits["maxMemoryBytes"].is_u64() && jet["maxMemoryBytes"] == limits["maxMemoryBytes"]
+}
+
 fn verify_sealed(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let cert = &bundle["certificate"];
@@ -181,7 +187,17 @@ fn verify_sealed(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
             _ => return fail(&format!("the opening of {} is not what the proof commits", opening["field"])),
         }
     }
-    if !check_risc0_receipt(&receipt, &journal, None, args.iter().any(|a| a == "--portable")) {
+    // A jet's image names its program and the program's memory, so the run has to open both, and they have to be the jet's
+    let image = match (&cert["jet"], flag("--jet-image")) {
+        (serde_json::Value::Null, None) => None,
+        (serde_json::Value::Null, Some(_)) => return fail("the proof is by the reference image (--jet-image)"),
+        (jet, None) => return fail(&format!("jet proof: pass --jet-image {} once you trust its build record (rebuild the jet to check)", jet["imageId"].as_str().unwrap_or("?"))),
+        (jet, Some(h)) => match chronolog_wasi_verifier::image_from_hex(&h) {
+            Some(words) if jet["imageId"].as_str() == Some(h.as_str()) && opens_jet(jet, &shown) => Some(words),
+            _ => return fail("the jet build record does not name the program, memory limit and image that this proof opens"),
+        },
+    };
+    if !check_risc0_receipt(&receipt, &journal, image, args.iter().any(|a| a == "--portable")) {
         return fail("receipt does not verify");
     }
     println!("verified {journal_text}");
@@ -479,6 +495,12 @@ mod tests {
         let salt = [0x11u8; 32];
         let key = domain_hex("chronolog-wasi-seal-key/v1", &[salt.as_slice(), b"stdout"].concat());
         let sealed = serde_json::json!({ "stdout": chronolog_wasi_proof_core::cas::hex(&chronolog_wasi_proof_core::statement::seal(&salt, "stdout", b"yes")), "stderr": "00".repeat(32) });
+        let (jet, limits) = (serde_json::json!({ "modules": ["cas:a"], "maxMemoryBytes": 65536 }), |n: u32| ("limits".to_string(), format!("{{\"maxMemoryBytes\":{n}}}").into_bytes()));
+        let module = |name: &str| ("module".to_string(), format!("{name:?}").into_bytes());
+        assert!(super::opens_jet(&jet, &[module("cas:a"), limits(65536)]));
+        for hides in [vec![module("cas:a")], vec![limits(65536)], vec![module("cas:b"), limits(65536)], vec![module("cas:a"), limits(131072)]] {
+            assert!(!super::opens_jet(&jet, &hides));
+        }
         let open = |field: &str, key: &str, value: &str| opened(&sealed, &serde_json::json!({ "field": field, "key": key, "valueBase64": value }));
         assert_eq!(open("stdout", &key, "eWVz"), Some(("stdout".into(), b"yes".to_vec())));
         assert_eq!(open("stdout", &key, "bm8="), None);

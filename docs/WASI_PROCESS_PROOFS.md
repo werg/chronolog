@@ -265,7 +265,7 @@ It says that *some* program ran by these rules. Which one, on what, how it ended
 | Proof system | `WASI_PROCESS_PROOF_HIDING` | Why |
 |---|---|---|
 | RISC Zero, reference image | `upstream-claim` | its last proof has random rows (`risc0-circuit-recursion` 4.1.0, `witgen.rs`). Upstream says that it hides and that there is no written proof of that |
-| RISC Zero, jet | refused | the image is made for one program, and so names it |
+| RISC Zero, jet | `upstream-claim`, if the run opens `module` and `limits` | the image is made for one program with one memory, and so names both. A run that doesn't open them is refused (`WASI_PROCESS_JET_MISMATCH`; the prover wants `--public-program`) |
 | SP1, compressed | refused | its provers put no random values into the trace. What the receipt opens are values of the run |
 
 A receipt also names its last recursion program. `chronolog-wasi-prover` cuts a sealed run into at least two segments, so that this is always the same one (`join`) and doesn't tell the size of a short run.
