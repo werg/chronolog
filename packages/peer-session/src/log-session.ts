@@ -4727,8 +4727,8 @@ export class LogSession {
     const parts = this.#states.parts(domain)
     return {
       get: async (hash, _partition, options) => (await parts.read([hash]))[0] ?? cas.get(hash, 'public', options),
-      getTransferBodies: async (asked, encoding) => {
-        const nodes = await parts.read(asked), others = asked.filter((_, i) => nodes[i] === null), bodies = others.length === 0 ? [] : [...await cas.getTransferBodies(others, encoding)]
+      getTransferBodies: async (asked, encoding, options) => {
+        const nodes = await parts.read(asked), others = asked.filter((_, i) => nodes[i] === null), bodies = others.length === 0 ? [] : [...await cas.getTransferBodies(others, encoding, options)]
         return nodes.map(node => {
           if (node === null) return bodies.shift()!
           const body = encodeCasNode(node.bytes, node.links)
@@ -4838,7 +4838,7 @@ export class LogSession {
       const order = [...hashes].reverse()
       for (let at = 0; at < order.length; at += PUBLICATION_READS) {
         const slice = order.slice(at, at + PUBLICATION_READS)
-        const bodies = await cas.getTransferBodies(slice, 'deflate-raw')
+        const bodies = await cas.getTransferBodies(slice, 'deflate-raw', { unread: true })
         for (const [index, hash] of slice.entries()) {
           const outcome = bodies[index]!
           if (!outcome.ok) throw outcome.error
@@ -4891,7 +4891,7 @@ export class LogSession {
     let plainBytes = 0
     for (let at = 0; at < order.length; at += PUBLICATION_READS) {
       const slice = order.slice(at, at + PUBLICATION_READS)
-      const bodies = await cas.getTransferBodies(slice, 'deflate-raw')
+      const bodies = await cas.getTransferBodies(slice, 'deflate-raw', { unread: true })
       for (let i = 0; i < slice.length; i++) {
         const outcome = bodies[i]!
         if (!outcome.ok || outcome.value === null) return { kind: 'separate' }

@@ -2075,8 +2075,11 @@ export class ContentAddressedStore {
    * a time). Each hash has its own outcome, the value `getTransferBody` gives or the error it
    * throws, so a node that fails affects no other. A batch read that fails is read again one key
    * at a time, so each key's failure stays its own.
+   *
+   * `unread`: a compressed body goes as the store has it, neither inflated nor hashed. For a
+   * receiver that checks each node itself (`putManyVerified`), as a host does.
    */
-  async getTransferBodies(hashes: readonly string[], compression: CasCompression, options: { readonly links?: boolean } = {}): Promise<readonly TransferOutcome[]> {
+  async getTransferBodies(hashes: readonly string[], compression: CasCompression, options: { readonly links?: boolean; readonly unread?: boolean } = {}): Promise<readonly TransferOutcome[]> {
     for (const hash of hashes) assertHashHex(hash)
     if (compression === 'none') return Promise.all(hashes.map(hash => settle(() => this.getTransferBody(hash, 'none', { links: true }), options)))
     // A small node this store holds in memory is read as `getRaw` reads it; the rest from the store
@@ -2099,6 +2102,8 @@ export class ContentAddressedStore {
     for (const value of stored.values()) value.catch(() => {})
     return Promise.all(hashes.map(hash => settle(async () => {
       const raw = await stored.get(hash)
+      const plainByteLength = options.unread === true && options.links !== true && raw != null ? compressedCasBodyPlainLength(raw) : null
+      if (plainByteLength !== null) return { body: copyBytes(raw!), plainByteLength }
       const got = raw === undefined || epoch !== this.#sweepEpoch
         ? await this.#getTransferPublic(hash) : await this.#transferFromStored(hash, raw)
       return transferOf(got, options.links === true)
