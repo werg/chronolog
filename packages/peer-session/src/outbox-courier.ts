@@ -12,11 +12,13 @@
  * - Lazy GC: `ackDeliveredOutbox` / `ackCrossLogOutbox` prove the receiver's `once` mark back to
  *   the sender via `ackOutbox`, pruning delivered rows so `out` stays small (< 1,000 open rows).
  */
-import { blake3Sync, hexToBytes, utf8 } from '@chronolog/canonical'
-import { ACK_OUTBOX, APPLY_OUTBOX, MAX_OUTBOX_DELIVER_BATCH, markName, markPath, onceMark, parseOutboxReceiverKey, type OutboxRow } from '@chronolog/kernel'
+import { blake3Sync, bytesToHex, utf8 } from '@chronolog/canonical'
+import { ACK_OUTBOX, APPLY_OUTBOX, MAX_OUTBOX_DELIVER_BATCH, MAX_OUTBOX_PER_PART, MAX_SHOWN_ROWS, markPath, parseOutboxReceiverKey, type OutboxRow } from '@chronolog/kernel'
 import { preloadStateTree } from '@chronolog/state-tree'
 import type { LogApplicationSession } from './log-application.js'
 import type { ShowRow } from './show-rows.js'
+
+const MAX_OUTBOX_ACK_BATCH = Math.min(MAX_OUTBOX_PER_PART, MAX_SHOWN_ROWS)
 
 export interface OutboxCourierResult {
   /** Number of outbox rows delivered across domains or logs. */
@@ -46,6 +48,10 @@ export interface OutboxScheduleInfo {
   readonly otherDelayMs: number | null
   /** At least one delivered row has a final `once` mark in the receiver and can be pruned via `ackOutbox`. */
   readonly ackDue: boolean
+  /** Total undelivered settled sibling-domain outbox rows readable by this device. */
+  readonly pendingCount: number
+  /** Total delivered settled sibling-domain outbox rows ready to prune via `ackOutbox`. */
+  readonly ackCount: number
 }
 
 /** Deterministic per-(device, row) jitter in `[minMs, maxMs]` to prevent multi-member stampedes. */
@@ -54,16 +60,6 @@ export function courierJitterMs(deviceId: string, rowId: string, minMs = 1_000, 
   const h = blake3Sync(utf8(`${deviceId}\0${rowId}`))
   const v = ((h[0]! << 8) | h[1]!) / 65_535
   return Math.round(minMs + v * (maxMs - minMs))
-}
-
-/** Compute the canonical `OnceMarks` name for an outbox row delivered to `targetTopic`. */
-export function outboxOnceMarkName(logId: string, sourceDomain: string, receiverKey: string, rowId: string, targetTopic: string, ends: number | null): string {
-  const logBytes = hexToBytes(logId)
-  return markName({
-    place: `${logId}/${sourceDomain}`,
-    mark: onceMark(['topic', targetTopic], { log: logBytes, domain: sourceDomain, map: ['out', receiverKey], key: rowId }),
-    ends,
-  })
 }
 
 /**
@@ -77,6 +73,8 @@ export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCour
   let ownDue = false
   let otherDelayMs: number | null = null
   let ackDue = false
+  let pendingCount = 0
+  let ackCount = 0
 
   for (const spec of app.genesis.domains) {
     const sourceDomain = spec.domain
@@ -99,9 +97,13 @@ export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCour
         const mNames = app.session.outboxOnceMarkNames(sourceDomain, receiverKey, row, target.topic)
         const deliveredMark = mNames.find(m => targetMarks.peek(m) !== null)
         if (deliveredMark !== undefined) {
-          if (wantAck && !ackDue && settledMarks?.peek(deliveredMark) != null) ackDue = true
+          if (wantAck && settledMarks?.peek(deliveredMark) != null) {
+            ackDue = true
+            ackCount++
+          }
           continue
         }
+        pendingCount++
         if (row.author === app.id) {
           ownDue = true
         } else {
@@ -111,7 +113,7 @@ export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCour
       }
     }
   }
-  return { ownDue, otherDelayMs, ackDue }
+  return { ownDue, otherDelayMs, ackDue, pendingCount, ackCount }
 }
 
 /**
@@ -158,7 +160,7 @@ export async function deliverPendingOutbox(
         for (const row of chunk) {
           showRows.push({ path: ['out', receiverKey, row.id], taker: ['topic', target.topic] })
           showRows.push({ path: ['out', receiverKey, row.id, 'source'], taker: null })
-          showRows.push({ path: ['out', receiverKey, row.id, 'payload'], taker: null })
+          showRows.push({ path: ['out', receiverKey, row.id, 'head'], taker: null })
         }
         const shown = await app.show(sourceDomain, showRows, { self: true })
         if (shown === null) break
@@ -210,15 +212,18 @@ export async function ackDeliveredOutbox(app: LogApplicationSession): Promise<Ou
       }
 
       for (const [sourceTopic, entries] of bySourceTopic) {
-        const showRows: ShowRow[] = entries.map(({ markName: mName }) => ({ path: ['once', ...markPath(mName)], taker: null }))
-        const shown = await app.show(target.domain, showRows, { self: true })
-        if (shown === null) continue
-        const op = await app.submit({
-          updates: [{ topic: sourceTopic, command: ACK_OUTBOX, input: { items: entries.map(({ row }) => ({ receiver: receiverKey, id: row.id })) } }],
-          shown,
-        })
-        const res = await op.materialized()
-        if (res.outcome === 'accepted') acked += entries.length
+        for (let i = 0; i < entries.length; i += MAX_OUTBOX_ACK_BATCH) {
+          const chunk = entries.slice(i, i + MAX_OUTBOX_ACK_BATCH)
+          const showRows: ShowRow[] = chunk.map(({ markName: mName }) => ({ path: ['once', ...markPath(mName)], taker: null }))
+          const shown = await app.show(target.domain, showRows, { self: true })
+          if (shown === null) break
+          const op = await app.submit({
+            updates: [{ topic: sourceTopic, command: ACK_OUTBOX, input: { items: chunk.map(({ row }) => ({ receiver: receiverKey, id: row.id })) } }],
+            shown,
+          })
+          const res = await op.materialized()
+          if (res.outcome === 'accepted') acked += chunk.length
+        }
       }
     }
   }
@@ -233,8 +238,12 @@ function findSourceName(app: LogApplicationSession, targetDomain: string, source
   for (const [key, rule] of regs.domainSources) {
     if (!key.endsWith(suffix)) continue
     const of = rule['of']
-    if (Array.isArray(of) && of.length === 2 && of[0] === sourceLogId && of[1] === sourceDomain) {
-      return key.slice(0, -suffix.length)
+    if (Array.isArray(of) && of.length === 2) {
+      const rawLog: unknown = of[0]
+      const logHex = rawLog instanceof Uint8Array ? bytesToHex(rawLog) : rawLog
+      if (logHex === sourceLogId && of[1] === sourceDomain) {
+        return key.slice(0, -suffix.length)
+      }
     }
   }
   return undefined
@@ -285,7 +294,7 @@ export async function deliverCrossLogOutbox(
         for (const row of chunk) {
           showRows.push({ path: ['out', receiverKey, row.id], taker: ['topic', target.topic] })
           showRows.push({ path: ['out', receiverKey, row.id, 'source'], taker: null })
-          showRows.push({ path: ['out', receiverKey, row.id, 'payload'], taker: null })
+          showRows.push({ path: ['out', receiverKey, row.id, 'head'], taker: null })
         }
         const shown = await fromApp.show(sourceDomain, showRows, asName !== undefined ? { as: asName } : undefined)
         if (shown === null) break
@@ -338,15 +347,18 @@ export async function ackCrossLogOutbox(fromApp: LogApplicationSession, toApp: L
 
       const asName = findSourceName(fromApp, sourceDomain, toApp.logId, target.domain)
       for (const [sourceTopic, entries] of bySourceTopic) {
-        const showRows: ShowRow[] = entries.map(({ markName: mName }) => ({ path: ['once', ...markPath(mName)], taker: null }))
-        const shown = await toApp.show(target.domain, showRows, asName !== undefined ? { as: asName } : undefined)
-        if (shown === null) continue
-        const op = await fromApp.submit({
-          updates: [{ topic: sourceTopic, command: ACK_OUTBOX, input: { items: entries.map(({ row }) => ({ receiver: receiverKey, id: row.id })) } }],
-          shown,
-        })
-        const res = await op.materialized()
-        if (res.outcome === 'accepted') acked += entries.length
+        for (let i = 0; i < entries.length; i += MAX_OUTBOX_ACK_BATCH) {
+          const chunk = entries.slice(i, i + MAX_OUTBOX_ACK_BATCH)
+          const showRows: ShowRow[] = chunk.map(({ markName: mName }) => ({ path: ['once', ...markPath(mName)], taker: null }))
+          const shown = await toApp.show(target.domain, showRows, asName !== undefined ? { as: asName } : undefined)
+          if (shown === null) break
+          const op = await fromApp.submit({
+            updates: [{ topic: sourceTopic, command: ACK_OUTBOX, input: { items: chunk.map(({ row }) => ({ receiver: receiverKey, id: row.id })) } }],
+            shown,
+          })
+          const res = await op.materialized()
+          if (res.outcome === 'accepted') acked += chunk.length
+        }
       }
     }
   }

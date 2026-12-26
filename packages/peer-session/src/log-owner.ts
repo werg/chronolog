@@ -909,7 +909,8 @@ export interface RemoteLogApplication {
   leftOut(factId: string, domain?: string): Promise<ReturnType<LogApplicationSession['leftOut']>>
   ordererToFollow(domain?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
   followOrderer(domain?: string): Promise<void>
-  write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once'>): Promise<RemoteLogOperation>
+  write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once' | 'authorTimeMs' | 'target' | 'refs' | 'shown'>): Promise<RemoteLogOperation>
+  sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>>
   readonly operations: {
     get(operationId: string): Promise<RemoteLogOperation | null>
     retry(operationId: string): Promise<RemoteLogOperation | null>
@@ -1550,7 +1551,23 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     ordererToFollow: domain => call('orderer.toFollow', domain),
     followOrderer: async domain => { await call('orderer.follow', domain) },
     write: async (topic, command, input, writeOptions) =>
-      submit({ updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}), ...(writeOptions?.once !== undefined ? { once: writeOptions.once } : {}) }),
+      submit({
+        updates: [{ topic, command, input }],
+        ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}),
+        ...(writeOptions?.once !== undefined ? { once: writeOptions.once } : {}),
+        ...(writeOptions?.authorTimeMs !== undefined ? { authorTimeMs: writeOptions.authorTimeMs } : {}),
+        ...(writeOptions?.target !== undefined ? { target: writeOptions.target } : {}),
+        ...(writeOptions?.refs !== undefined ? { refs: writeOptions.refs } : {}),
+        ...(writeOptions?.shown !== undefined ? { shown: writeOptions.shown } : {}),
+      }),
+    sqlJoin: async <T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []): Promise<SqlJoinResult<T>> => {
+      const view = await openView()
+      try {
+        return await view.sqlJoin<T>(sources, sql, params)
+      } finally {
+        view.release()
+      }
+    },
     operations: {
       get: async operationId => operation(await call('operation.get', operationId)),
       retry: async operationId => operation(await call('operation.retry', operationId)),

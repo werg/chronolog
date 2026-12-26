@@ -221,17 +221,26 @@ export { finalityBinding } from './domain-records.js'
 export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation, type MigrationProgramSpec } from './binding-sync.js'
 export type { FollowedLine, SaidRelease } from './release-lines.js'
 export {
+  ACK_OUTBOX,
+  APPLY_OUTBOX,
+  outboxPurposeContext,
+  outboxReceiverKey,
+  parseOutboxReceiverKey,
+  type OutboxEmission,
+  type OutboxRow,
+  type OutboxTarget,
+} from '@chronolog/kernel'
+export {
   ackCrossLogOutbox,
   ackDeliveredOutbox,
   courierJitterMs,
   deliverCrossLogOutbox,
   deliverPendingOutbox,
   hasPendingOutbox,
-  outboxOnceMarkName,
   type OutboxAckResult,
   type OutboxCourierOptions,
   type OutboxCourierResult,
   type OutboxScheduleInfo,
 } from './outbox-courier.js'
 export { ExportCache, materializeDomainExports, type ExportCacheStats } from './domain-exports.js'
-export type { SqlJoinResult, SqlJoinSources } from './sql-join.js'
+export { SqlJoinCache, type SqlJoinCacheStats, type SqlJoinResult, type SqlJoinSources } from './sql-join.js'

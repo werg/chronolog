@@ -3,13 +3,12 @@ import { encodeUnnamed, NO_END } from '@chronolog/authority/seats'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
 import { APPLY_OUTBOX, outboxPurposeContext, outboxReceiverKey, type ShownRows, type ZkShownProof } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { extractMapMessageWitness, extractMapPathWitness, Tree } from '@chronolog/state-tree'
-import { encodeSeatStatement, extractSeatsListWitness, isZkSeatLoaded, loadZkSeat, proveBalance, proveMapMessage, proveSeat, ZK_SHOWN_VERIFIER_REF } from '@chronolog/zk-seat'
+import { extractMapMessageWitness, Tree } from '@chronolog/state-tree'
+import { encodeSeatStatement, extractSeatsListWitness, isZkSeatLoaded, loadZkSeat, proveMapMessage, proveSeat, ZK_SHOWN_VERIFIER_REF } from '@chronolog/zk-seat'
 import { afterEach, describe, expect, it } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, groupEpoch, LogService } from './log-session.js'
-import { ackDeliveredOutbox } from './outbox-courier.js'
 import { STANDARD_REGISTRY, ZK_SHOWN_VERIFIER_NAME } from './program-registry.js'
 
 const BALLOT_PROGRAM = `export default {
@@ -156,7 +155,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
       lastingSecret: aliceLasting,
       scope,
       cohortsMask: 1n,
-      validAtMinute: 100,
+      validAtMinute: Math.floor(Date.now() / 60_000),
       purpose,
     }, zkRuntime)
     expect(bundle.proof.length).toBeGreaterThan(100_000)
@@ -405,32 +404,27 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     })
     expect((await badCtxOp.materialized()).rejectionCode).toBe('shown:proof')
 
-    // 2b. Valid `Shape::MapMessage` claim with canonical outbox context SUCCEEDS!
-    const bundleA = await proveMapMessage({
-      mapWitness: mapWitnessA,
-      context: canonicalCtx,
-      validAtMinute: Math.floor(Date.now() / 60_000),
+    // 2b. Valid `Shape::MapMessage` claim via 1-call high-level `app.proveOutboxRef` + `app.write(..., { refs })`!
+    const refA = (await app.proveOutboxRef({
+      domain: 'vault',
+      receiver: { domain: 'market', topic: 'claims' },
+      rowId: rowA.id,
+      taker: 'claims',
       leastAmount: 400n,
-      msgKind: 7,
+      kind: 7,
       to: 55,
       purpose,
-    }, zkRuntime)
-    const okZkA = await app.submit({
-      updates: [{ topic: 'claims', command: 'claimZk', input: {} }],
-      refs: [{
-        domain: 'vault',
-        path: ['out', recvKey],
-        once: ['topic', 'claims'],
-        zk: { statement: bundleA.statement, stark: bundleA.proof },
-      }],
-    })
+    }))!
+    expect(refA).not.toBeNull()
+    const expectedMarkA = bytesToHex(refA.zk!.statement.slice(35, 67))
+    const okZkA = await app.write('claims', 'claimZk', {}, { refs: [refA] })
     expect((await okZkA.materialized()).outcome).toBe('accepted')
 
     // 2c. DUAL-BLIND COLLISION (ZK -> Open): trying to deliver the SAME `rowA` openly via `APPLY_OUTBOX` MUST fail with `shown:taken`!
     const openShownA = (await app.show('vault', [
       { path: ['out', recvKey, rowA.id], taker: ['topic', 'claims'] },
       { path: ['out', recvKey, rowA.id, 'source'], taker: null },
-      { path: ['out', recvKey, rowA.id, 'payload'], taker: null },
+      { path: ['out', recvKey, rowA.id, 'head'], taker: null },
     ], { self: true }))!
     const collideOpenA = await app.submit({
       updates: [{ topic: 'claims', command: APPLY_OUTBOX, input: { items: [{ id: rowA.id, payload: rowA.payload }] } }],
@@ -443,7 +437,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     const openShownB = (await app.show('vault', [
       { path: ['out', recvKey, rowB.id], taker: ['topic', 'claims'] },
       { path: ['out', recvKey, rowB.id, 'source'], taker: null },
-      { path: ['out', recvKey, rowB.id, 'payload'], taker: null },
+      { path: ['out', recvKey, rowB.id, 'head'], taker: null },
     ], { self: true }))!
     const okOpenB = await app.submit({
       updates: [{ topic: 'claims', command: APPLY_OUTBOX, input: { items: [{ id: rowB.id, payload: rowB.payload }] } }],
@@ -474,44 +468,38 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     })
     expect((await collideZkB.materialized()).rejectionCode).toBe('shown:taken')
 
-    // 4. Real Plonky3 STARK `Shape::Balance` (`kind=5`) proving Alice's private balance (250,000) >= 100,000!
+    // 4. Real Plonky3 STARK `Shape::Balance` (`kind=5`) via 1-call `app.proveBalanceRef` + `app.write(..., { refs })`!
     const balPath = ['export', 'balances', 'byAccount'] as const
-    const provedAlice = (await app.show('vault', [{ path: [...balPath, 'alice'], taker: null }], { self: true }))!
-    const aliceBalWitness = extractMapPathWitness(provedAlice.rows[0]!.proof as Uint8Array, [...balPath], 'alice')
-    const balPurpose = blake3Sync(utf8('chronolog/tier-balance/v1'))
-    const balBundle = await proveBalance({
-      mapWitness: aliceBalWitness,
-      leastBalance: 100_000n,
-      purpose: balPurpose,
-    }, zkRuntime)
+    const balRef = (await app.proveBalanceRef({
+      domain: 'vault',
+      path: [...balPath],
+      key: 'alice',
+      least: 100_000n,
+      purpose: 'chronolog/tier-balance/v1',
+    }))!
+    expect(balRef).not.toBeNull()
 
-    const okBal = await app.submit({
-      updates: [{ topic: 'tier', command: 'qualify', input: { label: 'gold' } }],
-      refs: [{
-        domain: 'vault',
-        path: [...balPath],
-        zk: { statement: balBundle.statement, stark: balBundle.proof },
-      }],
-    })
+    const okBal = await app.write('tier', 'qualify', { label: 'gold' }, { refs: [balRef] })
     expect((await okBal.materialized()).outcome).toBe('accepted')
 
     // Tampering `leastBalance` upward in the statement MUST be refused (`shown:proof`)!
-    const inflatedStmt = balBundle.statement.slice()
+    const inflatedStmt = balRef.zk!.statement.slice()
     inflatedStmt[121] = (inflatedStmt[121]! ^ 0x04) // bump threshold above 250,000
-    const badBal = await app.submit({
-      updates: [{ topic: 'tier', command: 'qualify', input: { label: 'platinum' } }],
+    const badBal = await app.write('tier', 'qualify', { label: 'platinum' }, {
       refs: [{
         domain: 'vault',
         path: [...balPath],
-        zk: { statement: inflatedStmt, stark: balBundle.proof },
+        zk: { statement: inflatedStmt, stark: balRef.zk!.stark },
       }],
     })
     expect((await badBal.materialized()).rejectionCode).toBe('shown:proof')
 
-    // 5. Ack GC prunes BOTH the ZK-claimed `rowA` AND the openly delivered `rowB` from `vault`!
+    // 5. Outbox status telemetry + `app.drainOutbox()` GC-prunes BOTH ZK-claimed `rowA` and open-delivered `rowB`!
     await expect.poll(async () => { await app.sync(); return app.session.finality('market').finalCount }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(3)
-    const ackRes = await ackDeliveredOutbox(app)
-    expect(ackRes.acked).toBe(2)
+    expect(app.status.outbox).toEqual({ pending: 0, ackDue: 2, lastError: null })
+    const drained = await app.drainOutbox({ ack: true })
+    expect(drained.acked).toBe(2)
+    expect(app.status.outbox).toEqual({ pending: 0, ackDue: 0, lastError: null })
     expect(app.session.getEngine('vault').outboxRows().size).toBe(0)
 
     // 6. Blind public-only replica (zero `vault` group keys!) verifies both `claims` and `tier` identically!
@@ -521,7 +509,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     open.push(pubReader)
     await pubReader.sync()
     expect(await pubReader.query('claims', null)).toEqual({
-      zkClaims: [{ mark: bytesToHex(bundleA.mark), least: '400', kind: 7, to: 55 }],
+      zkClaims: [{ mark: expectedMarkA, least: '400', kind: 7, to: 55 }],
       openClaims: [{ voucher: 'B' }],
     })
     expect(await pubReader.query('tier', null)).toEqual({

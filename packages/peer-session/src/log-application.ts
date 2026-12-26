@@ -25,11 +25,11 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest } from '@chronolog/kernel'
-import { SOURCE_TOPICS, decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type Path, type PrincipalId, type StepName } from '@chronolog/canonical'
+import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest, OutboxTarget } from '@chronolog/kernel'
+import { SOURCE_TOPICS, decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS, MAX_SHOWN_ROWS, outboxPurposeContext, outboxReceiverKey } from '@chronolog/kernel'
+import { assertKnownOptions, blake3Sync, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type Path, type PrincipalId, type Step, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
-import { extractAnchorSalt, preloadStateTree } from '@chronolog/state-tree'
+import { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, preloadStateTree } from '@chronolog/state-tree'
 import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
 import { heardOf } from './authority-sources.js'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
@@ -43,7 +43,7 @@ import { ContentBrokenError, contentRootOf, isPrivateContentReference, type Blob
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
-import type { SqlJoinResult, SqlJoinSources } from './sql-join.js'
+import { SqlJoinCache, type SqlJoinCacheStats, type SqlJoinResult, type SqlJoinSources } from './sql-join.js'
 import { ackCrossLogOutbox, ackDeliveredOutbox, deliverCrossLogOutbox, deliverPendingOutbox, hasPendingOutbox, type OutboxAckResult, type OutboxCourierOptions, type OutboxCourierResult } from './outbox-courier.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import type { DeviceActsDesk } from './device-acts.js'
@@ -339,8 +339,11 @@ export interface LogRef {
   readonly as?: string
   /** Path in the source domain (e.g. `['topic', 'payments', id]` or `['export', 'invoices', 'byId', id]`). */
   readonly path: Path
-  /** Optional child field names to auto-expand under `path`, sharing one Merkle witness. */
-  readonly fields?: readonly string[]
+  /**
+   * Optional child field names to auto-expand under `path`, sharing one Merkle witness.
+   * Pass `'*'` to automatically expand all scalar leaf fields of an object at `path` (bounded by `MAX_SHOWN_ROWS`).
+   */
+  readonly fields?: readonly string[] | '*'
   /** Consume-once taker path in the reading domain (e.g. `['topic', 'orders']`). */
   readonly once?: Path | null
   /** Allow showing neighbour keys for absence proofs in private domains. */
@@ -354,9 +357,9 @@ export interface LogRef {
 }
 
 export interface ShowZkInput {
-  /** Anchor path in the source domain whose container holds the proved list (e.g. `['export', 'seats', 'rows']`). */
+  /** Anchor path in the source domain whose container holds the proved list or map (e.g. `['export', 'seats', 'rows']` or `['out', receiverKey]`). */
   readonly anchorPath: Path
-  /** 171-byte encoded Plonky3 statement (`encodeSeatStatement`, `encodeMessageStatement`, `encodeTotalStatement`). */
+  /** 171-byte encoded Plonky3 statement (`encodeSeatStatement`, `encodeMessageStatement`, `encodeTotalStatement`, `encodeMapMessageStatement`, `encodeBalanceStatement`). */
   readonly statement: Uint8Array
   /** Plonky3 BLAKE3 STARK proof bytes. */
   readonly stark: Uint8Array
@@ -364,6 +367,58 @@ export interface ShowZkInput {
   readonly verifier?: string
   /** Optional consume-once taker path in the reading domain (e.g. `['topic', 'ballots']`). */
   readonly taker?: Path | null
+}
+
+/** High-level input for `app.proveBalanceRef()` (`Shape::Balance`, `kind=5`). */
+export interface ProveBalanceRefInput {
+  /** Source domain containing the private `layout: 'balance16'` / 16-byte balance map. */
+  readonly domain: string
+  /** Path to the balance map (e.g. `['export', 'balances', 'byAccount']`). */
+  readonly path: Path
+  /** Hidden account/key inside `path` whose balance is proved `>= least`. */
+  readonly key: Step
+  /** Minimum threshold proved in zero knowledge (`> 0`). */
+  readonly least: bigint | number
+  /** 32-byte purpose digest or UTF-8 purpose string (hashed with BLAKE3). */
+  readonly purpose: string | Uint8Array
+  /** Optional padded map depth `1..=55` (defaults to `Math.max(8, realDepth)`). */
+  readonly paddedDepth?: number
+  /** Optional external log session when proving from another log. */
+  readonly log?: LogApplicationSession
+  /** Optional named source when proving from another log. */
+  readonly as?: string
+  /** Proof registry verifier name (defaults to `'zk-shown'`). */
+  readonly verifier?: string
+}
+
+/** High-level input for `app.proveOutboxRef()` (`Shape::MapMessage`, `kind=4`, dual-blind nullifier). */
+export interface ProveOutboxRefInput {
+  /** Private source domain that emitted the outbox row. */
+  readonly domain: string
+  /** Receiver key string (`self:<domain>/<topic>`) or structured `OutboxTarget`. */
+  readonly receiver: string | OutboxTarget
+  /** Outbox row ID (`effectId` hex) to claim in zero knowledge. */
+  readonly rowId: string
+  /** Receiving topic name (normalized to `['topic', name]`) or full taker `Path`. */
+  readonly taker: string | Path
+  /** Minimum `amount` predicate (defaults to `0n`). */
+  readonly leastAmount?: bigint | number
+  /** Validity timestamp in whole minutes (defaults to `Math.floor(Date.now() / 60_000)`). */
+  readonly validAtMinute?: number
+  /** Expected `kind` predicate (defaults to `0`). */
+  readonly kind?: number
+  /** Expected `to` receiver number predicate (defaults to `0`). */
+  readonly to?: number
+  /** 32-byte purpose digest or UTF-8 purpose string (hashed with BLAKE3). */
+  readonly purpose: string | Uint8Array
+  /** Optional padded map depth `1..=52` (defaults to `Math.max(8, outRealDepth)`). */
+  readonly paddedDepth?: number
+  /** Optional external log session when proving from another log. */
+  readonly log?: LogApplicationSession
+  /** Optional named source when proving from another log. */
+  readonly as?: string
+  /** Proof registry verifier name (defaults to `'zk-shown'`). */
+  readonly verifier?: string
 }
 
 export interface LogSubmission {
@@ -927,6 +982,8 @@ export interface LogApplicationStatus {
   readonly signalStream: boolean
   /** Writes of this device the log does not have yet: not sent, or refused as late or past a guest limit and about to be written again. */
   readonly pendingOperations: number
+  /** Intra-log outbox courier diagnostics (pending deliveries, rows ready for ack GC, and last courier error). */
+  readonly outbox: { readonly pending: number; readonly ackDue: number; readonly lastError: string | null }
   readonly lastSyncAtMs: number | null
   readonly syncError: string | null
   /**
@@ -1519,6 +1576,8 @@ export class LogApplicationSession {
   #outboxTimer: ReturnType<typeof setTimeout> | null = null
   #outboxDueAt = Number.POSITIVE_INFINITY
   #outboxRunning = false
+  #lastOutboxError: string | null = null
+  readonly #sqlJoinCache = new SqlJoinCache()
   /** Why this device's last checkpoint of a domain went out without a picture, by domain. */
   readonly pictureGaps = new Map<string, readonly PictureGap[]>()
 
@@ -2149,6 +2208,7 @@ export class LogApplicationSession {
           sources,
           sql,
           params,
+          this.#sqlJoinCache,
         )
       },
       topicLastOpId: (topic: string): string | null => {
@@ -2774,14 +2834,45 @@ export class LogApplicationSession {
     }
   }
 
+  /**
+   * One-shot read-only SQLite join across committed domains (`docs/CROSS_DOMAIN.md §3.1`),
+   * automatically opening and releasing a pinned `readView()` and reusing `SqlJoinCache`.
+   */
+  async sqlJoin<T = Record<string, unknown>>(
+    sources: SqlJoinSources,
+    sql: string,
+    params: readonly JsonValue[] = [],
+  ): Promise<SqlJoinResult<T>> {
+    const view = await this.readView()
+    try {
+      return await view.sqlJoin<T>(sources, sql, params)
+    } finally {
+      view.release()
+    }
+  }
+
+  /** Telemetry counters for the session's `SqlJoinCache` (hits, misses, cached DB handles). */
+  sqlJoinCacheStats(): SqlJoinCacheStats {
+    return this.#sqlJoinCache.stats()
+  }
+
   /** A single-topic write: the reducer gets `input` as `tx.payload`, `command` as `tx.intent`. */
-  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string; readonly once?: LogSubmission['once']; readonly authorTimeMs?: number; readonly target?: 'log' | 'family' } = {}): Promise<LogOperation> {
+  write(topic: string, command: string, input: unknown, options: {
+    readonly operationId?: string
+    readonly once?: LogSubmission['once']
+    readonly authorTimeMs?: number
+    readonly target?: 'log' | 'family'
+    readonly refs?: readonly LogRef[]
+    readonly shown?: ShownWithKeys
+  } = {}): Promise<LogOperation> {
     return this.submit({
       updates: [{ topic, command, input }],
       ...(options.operationId !== undefined ? { operationId: options.operationId } : {}),
       ...(options.once !== undefined ? { once: options.once } : {}),
       ...(options.authorTimeMs !== undefined ? { authorTimeMs: options.authorTimeMs } : {}),
       ...(options.target !== undefined ? { target: options.target } : {}),
+      ...(options.refs !== undefined ? { refs: options.refs } : {}),
+      ...(options.shown !== undefined ? { shown: options.shown } : {}),
     })
   }
 
@@ -4093,7 +4184,12 @@ export class LogApplicationSession {
       } else if (ref.neighbours === true) {
         group.neighbours = true
       }
-      if (ref.fields !== undefined && ref.fields.length > 0) {
+      if (ref.fields === '*') {
+        const hasOnce = ref.once !== undefined && ref.once !== null
+        if (ref.once !== undefined && ref.once !== null) group.rows.push({ path: ref.path, taker: ref.once })
+        const expanded = await this.#expandWildcardPaths(source, ref.domain, ref.path, MAX_SHOWN_ROWS - (hasOnce ? 1 : 0))
+        for (const leafPath of expanded) group.rows.push({ path: leafPath, taker: null })
+      } else if (ref.fields !== undefined && ref.fields.length > 0) {
         if (ref.once !== undefined && ref.once !== null) group.rows.push({ path: ref.path, taker: ref.once })
         for (const field of ref.fields) group.rows.push({ path: [...ref.path, field], taker: null })
       } else {
@@ -4135,6 +4231,51 @@ export class LogApplicationSession {
     return { rows: allRows, keys: uniqueKeys }
   }
 
+  /** Recursively expand `fields: '*'` under `basePath` into leaf paths (enforcing `maxLeaves`). */
+  async #expandWildcardPaths(source: LogApplicationSession, domain: string, basePath: Path, maxLeaves: number = MAX_SHOWN_ROWS): Promise<readonly Path[]> {
+    const walk = (root: unknown, steps: readonly Step[]): unknown => {
+      let cur: unknown = root
+      for (const step of steps) {
+        if (cur === null || cur === undefined) return undefined
+        if (Array.isArray(cur) && typeof step === 'number') cur = cur[step]
+        else if (cur instanceof Map) cur = cur.get(step)
+        else if (typeof cur === 'object' && !(cur instanceof Uint8Array)) cur = (cur as Record<string, unknown>)[String(step)]
+        else return undefined
+      }
+      return cur
+    }
+    let target: unknown
+    const engine = source.session.settledEngine(domain) ?? source.session.getEngine(domain)
+    if (basePath[0] === 'topic' && typeof basePath[1] === 'string') {
+      target = walk(engine.getTopicState(basePath[1]), basePath.slice(2))
+    } else if (basePath[0] === 'export' && typeof basePath[1] === 'string' && typeof basePath[2] === 'string') {
+      const exported = await source.session.readExport(domain, basePath[1], basePath[2])
+      target = walk(exported, basePath.slice(3))
+    } else if (basePath[0] === 'out' && typeof basePath[1] === 'string' && typeof basePath[2] === 'string') {
+      const row = engine.outboxRows().get(basePath[1])?.get(basePath[2])
+      target = row === undefined ? undefined : walk({ entry: row.entry, source: row.source, author: row.author, payload: row.payload, ends: row.ends }, basePath.slice(3))
+    }
+    const leaves: Path[] = []
+    const collect = (val: unknown, prefix: Path): void => {
+      if (val !== null && typeof val === 'object' && !Array.isArray(val) && !(val instanceof Uint8Array)) {
+        const entries = val instanceof Map ? [...val.entries()] : Object.entries(val as Record<string, unknown>)
+        if (entries.length === 0) {
+          if (leaves.length >= maxLeaves) throw Object.assign(new Error(`REF_WILDCARD_TOO_WIDE: fields '*' under ${basePath.join('/')} exceeds ${maxLeaves} leaves`), { code: 'REF_WILDCARD_TOO_WIDE' })
+          leaves.push(prefix)
+          return
+        }
+        for (const [k, v] of entries) {
+          collect(v, [...prefix, typeof k === 'number' || typeof k === 'string' || k instanceof Uint8Array ? k : String(k)])
+        }
+        return
+      }
+      if (leaves.length >= maxLeaves) throw Object.assign(new Error(`REF_WILDCARD_TOO_WIDE: fields '*' under ${basePath.join('/')} exceeds ${maxLeaves} leaves`), { code: 'REF_WILDCARD_TOO_WIDE' })
+      leaves.push(prefix)
+    }
+    if (target !== undefined) collect(target, basePath)
+    return leaves.length > 0 ? leaves : [basePath]
+  }
+
   /**
    * Deliver pending sibling-domain outbox rows readable and writable by this device (`docs/CROSS_DOMAIN.md §2.3`).
    */
@@ -4148,6 +4289,110 @@ export class LogApplicationSession {
    */
   ackOutbox(): Promise<OutboxAckResult> {
     return ackDeliveredOutbox(this)
+  }
+
+  /**
+   * Deterministically sync, deliver all pending sibling outbox rows, and (when `ack !== false`)
+   * wait for receiver finality and prune them via `ackOutbox`. Handy for tests, scripts, and CLIs.
+   */
+  async drainOutbox(options: { readonly ack?: boolean; readonly timeoutMs?: number } = {}): Promise<{ readonly delivered: number; readonly acked: number }> {
+    const deadline = Date.now() + (options.timeoutMs ?? 15_000)
+    const wantAck = options.ack !== false
+    let delivered = 0
+    let acked = 0
+    for (;;) {
+      await this.sync()
+      const del = await deliverPendingOutbox(this)
+      delivered += del.delivered
+      if (wantAck) {
+        const ack = await ackDeliveredOutbox(this)
+        acked += ack.acked
+      }
+      const plan = hasPendingOutbox(this, { ack: wantAck })
+      const remainingOpen = wantAck
+        ? this.genesis.domains.some(d => (this.session.settledEngine(d.domain)?.outboxRows().size ?? 0) > 0)
+        : false
+      if (plan.pendingCount === 0 && (!wantAck || (plan.ackCount === 0 && !remainingOpen))) break
+      if (Date.now() >= deadline) break
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    return { delivered, acked }
+  }
+
+  /**
+   * High-level builder for a `Shape::Balance` (`kind=5`) ZK `LogRef`: proves that the private
+   * 16-byte fixed-width balance at `[...input.path, input.key]` in `input.domain` is `>= input.least`
+   * without revealing `input.key` or the exact balance. Returns `null` if no signed root covers it yet.
+   */
+  async proveBalanceRef(input: ProveBalanceRefInput): Promise<LogRef | null> {
+    const source = input.log ?? this
+    const self = input.log === undefined && input.as === undefined
+    const showOpts = self ? { self: true } : input.as !== undefined ? { as: input.as } : undefined
+    const proved = await source.show(input.domain, [{ path: [...input.path, input.key], taker: null }], showOpts)
+    if (proved === null || proved.rows.length === 0 || !(proved.rows[0]!.proof instanceof Uint8Array)) return null
+    const mapWitness = extractMapPathWitness(proved.rows[0]!.proof, input.path, input.key)
+    const purpose = typeof input.purpose === 'string' ? blake3Sync(utf8(input.purpose)) : input.purpose
+    const { loadZkSeat, proveBalance } = await import('@chronolog/zk-seat')
+    const runtime = await loadZkSeat()
+    const bundle = await proveBalance({
+      mapWitness,
+      leastBalance: typeof input.least === 'bigint' ? input.least : BigInt(Math.trunc(input.least)),
+      purpose,
+      ...(input.paddedDepth === undefined ? {} : { paddedDepth: input.paddedDepth }),
+    }, runtime)
+    return {
+      domain: input.domain,
+      path: input.path,
+      ...(input.log === undefined ? {} : { log: input.log }),
+      ...(input.as === undefined ? {} : { as: input.as }),
+      zk: {
+        statement: bundle.statement,
+        stark: bundle.proof,
+        ...(input.verifier === undefined ? {} : { verifier: input.verifier }),
+      },
+    }
+  }
+
+  /**
+   * High-level builder for a `Shape::MapMessage` (`kind=4`) ZK `LogRef`: proves membership of a
+   * private outbox row (`out/<receiver>/<rowId>`) and binds its dual-blind nullifier `mark` to
+   * `(taker, [log, domain], ['out', receiver])` so it collides identically with open `applyOutbox`.
+   */
+  async proveOutboxRef(input: ProveOutboxRefInput): Promise<LogRef | null> {
+    const source = input.log ?? this
+    const self = input.log === undefined && input.as === undefined
+    const showOpts = self ? { self: true } : input.as !== undefined ? { as: input.as } : undefined
+    const receiverKey = typeof input.receiver === 'string' ? input.receiver : outboxReceiverKey(input.receiver)
+    const takerPath: Path = typeof input.taker === 'string' ? ['topic', input.taker] : input.taker
+    const proved = await source.show(input.domain, [{ path: ['out', receiverKey, input.rowId, 'head'], taker: null }], showOpts)
+    if (proved === null || proved.rows.length === 0 || !(proved.rows[0]!.proof instanceof Uint8Array)) return null
+    const mapWitness = extractMapMessageWitness(proved.rows[0]!.proof, ['out', receiverKey], input.rowId)
+    const context = outboxPurposeContext(takerPath, { log: hexToBytes(source.logId), domain: input.domain, map: ['out', receiverKey] })
+    const purpose = typeof input.purpose === 'string' ? blake3Sync(utf8(input.purpose)) : input.purpose
+    const { loadZkSeat, proveMapMessage } = await import('@chronolog/zk-seat')
+    const runtime = await loadZkSeat()
+    const bundle = await proveMapMessage({
+      mapWitness,
+      context,
+      validAtMinute: input.validAtMinute ?? Math.floor(Date.now() / 60_000),
+      leastAmount: input.leastAmount === undefined ? 0n : (typeof input.leastAmount === 'bigint' ? input.leastAmount : BigInt(Math.trunc(input.leastAmount))),
+      msgKind: input.kind ?? 0,
+      to: input.to ?? 0,
+      purpose,
+      ...(input.paddedDepth === undefined ? {} : { paddedDepth: input.paddedDepth }),
+    }, runtime)
+    return {
+      domain: input.domain,
+      path: ['out', receiverKey],
+      once: takerPath,
+      ...(input.log === undefined ? {} : { log: input.log }),
+      ...(input.as === undefined ? {} : { as: input.as }),
+      zk: {
+        statement: bundle.statement,
+        stark: bundle.proof,
+        ...(input.verifier === undefined ? {} : { verifier: input.verifier }),
+      },
+    }
   }
 
   /**
@@ -5638,6 +5883,7 @@ export class LogApplicationSession {
 
   get status(): LogApplicationStatus {
     const missingKeys = this.#missingKeys()
+    const outboxPlan = this.#closed ? null : hasPendingOutbox(this, this.#outboxCourier ?? undefined)
     return {
       phase: this.#closed ? 'closed' : 'ready',
       database: 'ready',
@@ -5646,6 +5892,7 @@ export class LogApplicationSession {
       links: this.#mesh?.list().length ?? 0,
       signalStream: this.#pushed,
       pendingOperations: this.session.pendingCount + this.session.rewritesDue,
+      outbox: { pending: outboxPlan?.pendingCount ?? 0, ackDue: outboxPlan?.ackCount ?? 0, lastError: this.#lastOutboxError },
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
       standing: this.session.outside,
@@ -6942,13 +7189,18 @@ export class LogApplicationSession {
   async #runOutboxPass(): Promise<void> {
     if (this.#closed || this.#outboxCourier === null || this.#outboxRunning) return
     this.#outboxRunning = true
+    const prevErr = this.#lastOutboxError
     try {
       const plan = hasPendingOutbox(this, this.#outboxCourier)
-      if (plan.ownDue) await deliverPendingOutbox(this, { onlyOwn: true }).catch(() => undefined)
-      else if (plan.otherDelayMs !== null) await deliverPendingOutbox(this).catch(() => undefined)
-      if (plan.ackDue && this.#outboxCourier.ack !== false) await ackDeliveredOutbox(this).catch(() => undefined)
+      if (plan.ownDue) await deliverPendingOutbox(this, { onlyOwn: true })
+      else if (plan.otherDelayMs !== null) await deliverPendingOutbox(this)
+      if (plan.ackDue && this.#outboxCourier.ack !== false) await ackDeliveredOutbox(this)
+      this.#lastOutboxError = null
+    } catch (err) {
+      this.#lastOutboxError = err instanceof Error ? err.message : String(err)
     } finally {
       this.#outboxRunning = false
+      if (this.#lastOutboxError !== prevErr) this.#emitStatus()
       if (!this.#closed) this.#scheduleOutbox()
     }
   }
@@ -7597,6 +7849,7 @@ export class LogApplicationSession {
     if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
     if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
     if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)
+    this.#sqlJoinCache.close()
     for (const { stop } of [...this.#beside.values()]) stop()
     // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
     const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)

@@ -513,12 +513,16 @@ function decodeZkStmt(statement: Uint8Array): Omit<GivenZk, 'verifier' | 'anchor
   }
 }
 
+/** Maximum lag (ms) allowed between a time-checked ZK statement's `validAtMinute` and an entry's timestamp `at`. */
+const MAX_ZK_VALID_AT_LAG_MS = 10 * 60_000
+
 /** Verify a `proof: ['zk', ...]` shown part: binds `statement.listRoot` to signed `root`, runs the pinned STARK verifier, and derives nullifier `once` mark. */
 function readZkShown(
   shown: ShownRows,
   zkProof: ZkShownProof,
   held: HeldRoot | null,
   source: SourceOf | null,
+  at: number | null,
   may: ShownMay,
 ): { readonly given: Given; readonly takes: readonly OnceMark[] } {
   const [, verifier, statement, stark, anchorPath, anchorWitness, anchorSalt] = zkProof
@@ -526,6 +530,10 @@ function readZkShown(
   const taker = shown.rows[0]?.taker ?? null
   if (taker !== null && source === null) throw new ShownError('shown:source', 'only a row of a named log can be taken')
   const { isPrivate, ...decoded } = decodeZkStmt(statement)
+  const isTimeCheckedShape = decoded.shape === 'seat' || decoded.shape === 'lasting' || decoded.shape === 'message' || decoded.shape === 'map_message'
+  if (isTimeCheckedShape && at !== null && decoded.validAtMinute * 60_000 + MAX_ZK_VALID_AT_LAG_MS < at) {
+    throw new ShownError('shown:old', 'zk statement validAtMinute is older than the entry timestamp')
+  }
   const isMapShape = decoded.shape === 'map_message' || decoded.shape === 'balance'
 
   // 1. Cryptographically bind `statement.listRoot` to the signed state `root` via `anchorWitness`.
@@ -667,7 +675,7 @@ export function takeShown(
   const { of, root } = shown
   if (of === null) {
     if (isZkShownProof(shown.proof)) {
-      const { given, takes } = readZkShown(shown, shown.proof, null, null, may)
+      const { given, takes } = readZkShown(shown, shown.proof, null, null, at, may)
       return { given, record: null, takes }
     }
     // Without a source nobody could tell whether it was taken before
@@ -684,7 +692,7 @@ export function takeShown(
     const held = selfWord(ctx.signers as LogSigners, domain, root, shown.word)
     if (at !== null && held.throughMs > at + MAX_AHEAD_MS) throw new ShownError('shown:early', 'this root is of a time to come')
     if (isZkShownProof(shown.proof)) {
-      const { given, takes } = readZkShown(shown, shown.proof, held, [ctx.log, domain], may)
+      const { given, takes } = readZkShown(shown, shown.proof, held, [ctx.log, domain], at, may)
       return { given, record: null, takes }
     }
     const read = readRows(shown, held)
@@ -697,7 +705,7 @@ export function takeShown(
     const { throughMs, authorityMs, weight } = said
     const held: HeldRoot = { root: said.root, throughMs, authorityMs, step: plainStep(said.through.at(-1)!), weight }
     if (isZkShownProof(shown.proof)) {
-      const { given, takes } = readZkShown(shown, shown.proof, held, of, may)
+      const { given, takes } = readZkShown(shown, shown.proof, held, of, at, may)
       return { given, record: null, takes }
     }
     const read = readRows(shown, held)
@@ -711,7 +719,7 @@ export function takeShown(
   const { record: next, held, settled } = said === null ? { record, held: heldRoot(record, root), settled: false } : takeWord(record, said, at, may.barred)
   if (isZkShownProof(shown.proof)) {
     if (next.ended === null) fitsRule(next, [{ path: shown.proof[4], taker: null }], at)
-    const { given, takes } = readZkShown(shown, shown.proof, held, source, may)
+    const { given, takes } = readZkShown(shown, shown.proof, held, source, at, may)
     return { given, record: next, takes: next.ended === null ? takes : [], ...(may.early && settled ? { settled } : {}) }
   }
   if (next.ended === null) fitsRule(next, shown.rows, at)

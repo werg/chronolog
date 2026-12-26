@@ -20,6 +20,8 @@ log, a device that opens it, and `soon`, which asks until there is an answer. §
 
 Code: `packages/kernel/src/shown.ts` (the form), `packages/state-tree/src/shown.ts` (the check), `packages/peer-session/src/show-rows.ts` (making one), `rust/core/shown` (the check in Rust).
 
+> **Sibling domains, outbox, and ZK `shown`:** For showing rows between domains of the **same** log (`of: ['self', domain]`, zero `source/<name>` serialization, `write(..., { refs })` with `fields: '*'`), declarative state-tree `exports` (`record64` / `balance16`), asynchronous `outbox` + `takesOutboxFrom`, cross-domain `query()` / `sqlJoin()`, and Plonky3 BLAKE3 STARK `proof: ['zk', ...]` (`proveBalanceRef`, `proveOutboxRef`), see [docs/CROSS_DOMAIN.md](CROSS_DOMAIN.md).
+
 ## 1. People from another log
 
 People can be in a page because of what they are somewhere else: in their Home, or in their team's log.

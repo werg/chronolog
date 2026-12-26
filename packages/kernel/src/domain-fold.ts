@@ -3,13 +3,13 @@ import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView } from './topic-view.js'
-import { bytesToHex, CanonicalError, equalBytes, hexToBytes, setOwn, templateOf, type PrincipalId } from '@chronolog/canonical'
+import { blake3Sync, bytesToHex, CanonicalError, equalBytes, hexToBytes, setOwn, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import type { FactLabel } from './codec.js'
 import { effectId, onceMark, onceRefusal, requestMark, type EntryRequest } from './entry.js'
 import { isSelfSource, isZkShownProof, type Given, type ShownRows } from './shown.js'
-import { ACK_OUTBOX, APPLY_OUTBOX, encodeOutboxHead, MAX_OUTBOX_PER_PART, outboxReceiverKey, outboxSenderAllowed, parseOutboxReceiverKey, type OutboxEmission, type OutboxRow } from './outbox.js'
+import { ACK_OUTBOX, APPLY_OUTBOX, encodeOutboxHead, MAX_OUTBOX_DELIVER_BATCH, MAX_OUTBOX_PER_PART, outboxReceiverKey, outboxSenderAllowed, parseOutboxReceiverKey, type OutboxEmission, type OutboxRow } from './outbox.js'
 import { EntryHistory, partOutcome } from './entry-history.js'
 import { markName, OnceMarks, type OnceMark } from './once-marks.js'
 import { commandIdOf, writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
@@ -2381,6 +2381,22 @@ export class DomainFoldEngine {
             // The log bound the topic to this program: a device that does not have it cannot decide
             if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${progHash ?? 'unbound'}` })
             if (prog.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${topic}`)
+            // Resolve `g.of` (self-source, self-introducing `[Uint8Array, domain]`, or named `source/<name>`)
+            const resolveGivenSource = (of: Given['of']): { readonly scope: string; readonly domain: string } | null => {
+              if (isSelfSource(of)) return { scope: 'self', domain: of[1] }
+              if (Array.isArray(of) && of[0] instanceof Uint8Array && typeof of[1] === 'string') {
+                return { scope: bytesToHex(of[0]), domain: of[1] }
+              }
+              if (typeof of === 'string') {
+                const rec = getStagedState(SOURCE_TOPICS + of) as { readonly rule?: { readonly of?: readonly [unknown, unknown] } } | undefined
+                const ruleOf = rec?.rule?.of
+                if (Array.isArray(ruleOf) && ruleOf.length === 2 && typeof ruleOf[1] === 'string') {
+                  const logHex = ruleOf[0] instanceof Uint8Array ? bytesToHex(ruleOf[0]) : typeof ruleOf[0] === 'string' ? ruleOf[0] : null
+                  if (logHex !== null) return { scope: logHex, domain: ruleOf[1] }
+                }
+              }
+              return null
+            }
             // Fold-validated GC ack for delivered outbox rows (`ackOutbox`): verifies receiver's `once` mark in `given`
             if (command === ACK_OUTBOX) {
               const items = (input as { readonly items?: unknown } | null)?.items
@@ -2393,17 +2409,23 @@ export class DomainFoldEngine {
                 if (target === null) throw new ProgramRejectedError('OUTBOX_ACK_INVALID', topic)
                 note(outKey(receiver))
                 const existingRow = this.#at.out.get(receiver)?.get(id)
-                const privMarks = existingRow !== undefined && this.#privateOutboxMarks !== undefined
-                  ? this.#privateOutboxMarks(receiver, id, existingRow, target.topic, ownLog)
-                  : []
-                const expectedMarks = privMarks.length > 0
-                  ? privMarks.map(bytesToHex)
-                  : [bytesToHex(onceMark(['topic', target.topic], { log: ownLog, domain: this.domain, map: ['out', receiver], key: id }))]
+                let expectedMarks: readonly string[]
+                if (this.label !== 'public') {
+                  if (existingRow === undefined || this.#privateOutboxMarks === undefined) {
+                    throw new ProgramRejectedError('OUTBOX_ACK_UNVERIFIED', topic)
+                  }
+                  const privMarks = this.#privateOutboxMarks(receiver, id, existingRow, target.topic, ownLog)
+                  if (privMarks.length === 0) throw new ProgramRejectedError('OUTBOX_ACK_UNVERIFIED', topic)
+                  expectedMarks = privMarks.map(bytesToHex)
+                } else {
+                  expectedMarks = [bytesToHex(onceMark(['topic', target.topic], { log: ownLog, domain: this.domain, map: ['out', receiver], key: id }))]
+                }
                 const expectedPlace = `${bytesToHex(ownLog)}/${this.domain}`
                 const verified = given.some(g => {
-                  const matchesTarget = target.logId === undefined
-                    ? isSelfSource(g.of) && g.of[1] === target.domain
-                    : Array.isArray(g.of) && g.of[0] instanceof Uint8Array && bytesToHex(g.of[0]) === target.logId && g.of[1] === target.domain
+                  const resolved = resolveGivenSource(g.of)
+                  const matchesTarget = resolved !== null
+                    && resolved.domain === target.domain
+                    && (target.logId === undefined ? resolved.scope === 'self' : resolved.scope === target.logId)
                   if (!matchesTarget) return false
                   return g.rows.some(r =>
                     r.found === 'value'
@@ -2422,25 +2444,62 @@ export class DomainFoldEngine {
               stagedOutcomes.push(outcome)
               continue
             }
-            // Fold-validated outbox delivery (`applyOutbox`): requires verified `shown` rows under `out/` with `taker` and `takesOutboxFrom`
+            // Fold-validated outbox delivery (`applyOutbox`): requires verified `shown` rows under `out/`
+            // matching this `(log, domain, topic)`, allowed by `takesOutboxFrom`, with 64-byte `head`
+            // payload digest bound 1-to-1 to `input.items`.
             if (command === APPLY_OUTBOX) {
-              let verifiedDeliveries = 0
+              const rawItems = (input as { readonly items?: unknown } | null)?.items
+              if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > MAX_OUTBOX_DELIVER_BATCH) {
+                throw new ProgramRejectedError(`OUTBOX_UNVERIFIED:${topic}`)
+              }
+              const verifiedById = new Map<string, Uint8Array>()
               for (const g of given) {
-                const scope = isSelfSource(g.of) ? 'self' : (Array.isArray(g.of) && g.of[0] instanceof Uint8Array ? bytesToHex(g.of[0]) : null)
-                const sourceDomain = isSelfSource(g.of) ? g.of[1] : (Array.isArray(g.of) && typeof g.of[1] === 'string' ? g.of[1] : null)
+                const resolved = resolveGivenSource(g.of)
+                const scope = resolved?.scope ?? null
+                const sourceDomain = resolved?.domain ?? null
                 for (const r of g.rows) {
                   if (r.taken === null || r.taken.length !== 2 || r.taken[0] !== 'topic' || r.taken[1] !== topic) continue
                   if (r.path.length !== 3 || r.path[0] !== 'out' || typeof r.path[1] !== 'string' || typeof r.path[2] !== 'string') continue
                   if (scope === null || sourceDomain === null) throw new ProgramRejectedError(`OUTBOX_NOT_TAKEN:${topic}`)
+                  const target = parseOutboxReceiverKey(r.path[1])
+                  if (
+                    target === null
+                    || target.domain !== this.domain
+                    || target.topic !== topic
+                    || (scope === 'self' ? target.logId !== undefined : target.logId !== this.logId)
+                  ) {
+                    throw new ProgramRejectedError(`OUTBOX_TARGET_MISMATCH:${topic}`, r.path[1])
+                  }
                   const srcRow = g.rows.find(s => s.path.length === 4 && s.path[0] === 'out' && s.path[1] === r.path[1] && s.path[2] === r.path[2] && s.path[3] === 'source')
                   const srcTopic = typeof srcRow?.value === 'string' ? srcRow.value : ''
                   if (!outboxSenderAllowed(prog.takesOutboxFrom, scope, sourceDomain, srcTopic)) {
                     throw new ProgramRejectedError(`OUTBOX_NOT_TAKEN:${topic}`, `from ${scope}:${sourceDomain}/${srcTopic}`)
                   }
-                  verifiedDeliveries++
+                  const headRow = g.rows.find(s => s.path.length === 4 && s.path[0] === 'out' && s.path[1] === r.path[1] && s.path[2] === r.path[2] && s.path[3] === 'head')
+                  if (headRow?.found !== 'record' || !(headRow.value instanceof Uint8Array) || headRow.value.length !== 64) {
+                    throw new ProgramRejectedError(`OUTBOX_HEAD_MISSING:${topic}`, r.path[2])
+                  }
+                  verifiedById.set(r.path[2], headRow.value.subarray(0, 32))
                 }
               }
-              if (verifiedDeliveries === 0) throw new ProgramRejectedError(`OUTBOX_UNVERIFIED:${topic}`)
+              if (verifiedById.size === 0) throw new ProgramRejectedError(`OUTBOX_UNVERIFIED:${topic}`)
+              if (verifiedById.size !== rawItems.length) {
+                throw new ProgramRejectedError(`OUTBOX_UNVERIFIED:${topic}`, `${verifiedById.size} verified vs ${rawItems.length} items`)
+              }
+              const seenIds = new Set<string>()
+              for (const rawItem of rawItems) {
+                const item = rawItem as { readonly id?: unknown; readonly payload?: unknown } | null
+                if (item === null || typeof item !== 'object' || typeof item.id !== 'string' || seenIds.has(item.id)) {
+                  throw new ProgramRejectedError(`OUTBOX_PAYLOAD_MISMATCH:${topic}`)
+                }
+                seenIds.add(item.id)
+                const expectedDigest = verifiedById.get(item.id)
+                if (expectedDigest === undefined) throw new ProgramRejectedError(`OUTBOX_PAYLOAD_MISMATCH:${topic}`, item.id)
+                const actualDigest = blake3Sync(encodeKernelCbor(item.payload ?? null))
+                if (!equalBytes(actualDigest, expectedDigest)) {
+                  throw new ProgramRejectedError(`OUTBOX_PAYLOAD_MISMATCH:${topic}`, item.id)
+                }
+              }
             }
             meter.charge('jsTicks', 5)
             asked = undefined

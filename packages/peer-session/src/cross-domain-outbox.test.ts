@@ -117,10 +117,21 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
     const badShown = (await app.show('team', [
       { path: ['out', pubRecvKey, badRow.id], taker: ['topic', 'inbox'] },
       { path: ['out', pubRecvKey, badRow.id, 'source'], taker: null },
-      { path: ['out', pubRecvKey, badRow.id, 'payload'], taker: null },
+      { path: ['out', pubRecvKey, badRow.id, 'head'], taker: null },
     ], { self: true }))!
     const badOp = await app.submit({ updates: [{ topic: 'inbox', command: APPLY_OUTBOX, input: { items: [{ id: badRow.id, payload: badRow.payload }] } }], shown: badShown })
     expect((await badOp.materialized()).rejectionCode).toContain('OUTBOX_NOT_TAKEN:inbox')
+
+    // Misrouted target: showing `exec/audit`'s outbox row to `public_fulfill/inbox` MUST fail (`OUTBOX_TARGET_MISMATCH:inbox`)!
+    const execRecvKeyEarly = outboxReceiverKey({ domain: 'exec', topic: 'audit' })
+    const execRow = [...app.session.settledEngine('team')!.outboxRows().get(execRecvKeyEarly)!.values()][0]!
+    const misroutedShown = (await app.show('team', [
+      { path: ['out', execRecvKeyEarly, execRow.id], taker: ['topic', 'inbox'] },
+      { path: ['out', execRecvKeyEarly, execRow.id, 'source'], taker: null },
+      { path: ['out', execRecvKeyEarly, execRow.id, 'head'], taker: null },
+    ], { self: true }))!
+    const misroutedOp = await app.submit({ updates: [{ topic: 'inbox', command: APPLY_OUTBOX, input: { items: [{ id: execRow.id, payload: execRow.payload }] } }], shown: misroutedShown })
+    expect((await misroutedOp.materialized()).rejectionCode).toContain('OUTBOX_TARGET_MISMATCH:inbox')
 
     // Now test the legit courier delivery for `billing` rows (batched!)
     // First test that `ackOutbox` BEFORE delivery MUST fail (`OUTBOX_ACK_UNVERIFIED`)
@@ -132,9 +143,24 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
     const batchShowRows = billingPubRows.flatMap(r => [
       { path: ['out', pubRecvKey, r.id], taker: ['topic', 'inbox'] as const },
       { path: ['out', pubRecvKey, r.id, 'source'], taker: null },
-      { path: ['out', pubRecvKey, r.id, 'payload'], taker: null },
+      { path: ['out', pubRecvKey, r.id, 'head'], taker: null },
     ])
     const batchShown = (await app.show('team', batchShowRows, { self: true }))!
+
+    // Forged payload with valid `shown` rows MUST fail (`OUTBOX_PAYLOAD_MISMATCH:inbox`)!
+    const forgedPayloadOp = await app.submit({
+      updates: [{ topic: 'inbox', command: APPLY_OUTBOX, input: { items: billingPubRows.map((r, idx) => ({ id: r.id, payload: idx === 0 ? { orderId: 999, paid: true } : r.payload })) } }],
+      shown: batchShown,
+    })
+    expect((await forgedPayloadOp.materialized()).rejectionCode).toContain('OUTBOX_PAYLOAD_MISMATCH:inbox')
+
+    // Extra smuggled item MUST fail (`OUTBOX_UNVERIFIED:inbox`)!
+    const smuggledOp = await app.submit({
+      updates: [{ topic: 'inbox', command: APPLY_OUTBOX, input: { items: [...billingPubRows.map(r => ({ id: r.id, payload: r.payload })), { id: 'smuggled', payload: { evil: true } }] } }],
+      shown: batchShown,
+    })
+    expect((await smuggledOp.materialized()).rejectionCode).toContain('OUTBOX_UNVERIFIED:inbox')
+
     const delivOp = await app.submit({
       updates: [{ topic: 'inbox', command: APPLY_OUTBOX, input: { items: billingPubRows.map(r => ({ id: r.id, payload: r.payload })) } }],
       shown: batchShown,

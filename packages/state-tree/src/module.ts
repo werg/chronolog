@@ -170,7 +170,7 @@ export class TreeModule<E extends CheckExports = CheckExports> {
  */
 let installedTreeModule: WebAssembly.Module | undefined
 
-export function lazily<T extends { readonly lost: boolean }>(name: string, wasm: PackedBytes, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void } {
+export function lazily<T extends { readonly lost: boolean }>(name: string, wasm: PackedBytes, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void; readonly isLoaded: () => boolean } {
   let compiled: WebAssembly.Module | undefined
   let loaded: T | undefined
   const installed = (): WebAssembly.Module | undefined => compiled ?? (name === 'tree-check' ? installedTreeModule : undefined)
@@ -181,7 +181,7 @@ export function lazily<T extends { readonly lost: boolean }>(name: string, wasm:
     },
     preload: async () => {
       if (installed() !== undefined) return
-      const ready = await compileWasm(await unpackAhead(wasm), name)
+      const ready = await compileWasm(await unpackAhead(wasm), name, { cacheCode: true })
       loaded ??= make(compiled ??= ready)
     },
     // A runtime that refuses to compile WebAssembly hands over the module it was built with, before the first use.
@@ -190,5 +190,6 @@ export function lazily<T extends { readonly lost: boolean }>(name: string, wasm:
       compiled ??= module
       if (name === 'tree') installedTreeModule ??= module
     },
+    isLoaded: () => installed() !== undefined,
   }
 }

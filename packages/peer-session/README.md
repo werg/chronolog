@@ -255,6 +255,34 @@ button.onclick = async () => {
 - A passkey belongs to an origin. A window that holds it can hand a page of another origin what `derive` gives for that origin, and the page
   goes on with `passkeySecret(bytes)`.
 
+## Cross-domain & cross-log communication
+
+Multi-domain logs share one `authority` domain (instant revocation, one `LogId`, one session) while keeping independent state trees, privacy labels, and finality lanes. See [docs/CROSS_DOMAIN.md](../../docs/CROSS_DOMAIN.md) for the full contract.
+
+- **Read-only cross-domain `query()`:** inside a reducer's `query(state, input, ctx)`, call `ctx.domain('ledger').query('invoices', id)` (governed by `flowRulePermitsRead`; never exposed inside `reduce()`).
+- **Cross-domain SQLite joins:** query committed SQLite topics across domains in `mode: 'readonly'` (backed by an automatic `SqlJoinCache` per session):
+  ```ts
+  const { rows } = await app.sqlJoin(
+    { ord: ['public', 'orders'], bill: ['team', 'billing'] },
+    'SELECT ord.orders.id, bill.invoices.total FROM ord.orders JOIN bill.invoices ON ord.orders.id = bill.invoices.order_id',
+  )
+  ```
+- **Verified sibling writes (`write(..., { refs })` & `fields: '*'`):** pass `refs` to `app.write()` or `app.submit()`; use `fields: '*'` to prove all scalar fields of an object row in one Merkle witness and read it back via `ctx.shownRow({ domain, prefix })`:
+  ```ts
+  await app.write('orders', 'fulfill', { orderId }, {
+    refs: [{ domain: 'ledger', path: ['topic', 'payments', orderId], fields: '*', once: ['topic', 'orders'] }],
+  })
+  ```
+- **Asynchronous outbox (`outbox` + `takesOutboxFrom`):** a reducer returns `outbox: [{ to: { domain, topic }, slot, payload, amount?, kind?, receiver?, ends? }]`. The receiver binds `config: { takesOutboxFrom: ['self:team/billing'] }`, handles `tx.intent === 'applyOutbox'` (whose `tx.payload.items` are cryptographically bound to each row's 64-byte `head` digest), and the session's automatic `outboxCourier` delivers and GC-acks rows (use `app.drainOutbox()` in tests/scripts and inspect `app.status.outbox`).
+- **Zero-knowledge `shown` proofs (`proveBalanceRef` / `proveOutboxRef`):** prove a private `layout: 'balance16'` threshold or claim a private outbox message without revealing the account or row ID (sharing the exact same dual-blind `once` mark as open `applyOutbox`):
+  ```ts
+  const balRef = await app.proveBalanceRef({
+    domain: 'vault', path: ['export', 'balances', 'byAccount'], key: 'alice',
+    least: 100_000n, purpose: 'tier-gold/v1',
+  })
+  await app.write('tier', 'qualify', { label: 'gold' }, { refs: [balRef!] })
+  ```
+
 ## Entrypoints
 
 | Subpath | Purpose |

@@ -83,7 +83,7 @@ import { reportFault } from './report-fault.js'
 import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, principalOf, type PrincipalId, hexToBytes, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
-import { deriveMapPlaceKey, extractPrivatePathSalt, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
+import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
@@ -7935,6 +7935,9 @@ export class LogSession {
     }
   }
 
+  /** Memoized dual-blind salt-derived `once` marks keyed by `(domain, receiver, id, head, targetTopic, epochs)`. */
+  readonly #privateOutboxMarkCache = new Map<string, readonly Uint8Array[]>()
+
   /**
    * Compute candidate dual-blind salt-derived `once` marks (`BLAKE3_KEYED(K_TAG, rowSalt || context)`)
    * for a private domain's outbox row `out/<receiver>/<id>` (empty for public domains).
@@ -7949,6 +7952,10 @@ export class LogSession {
   ): readonly Uint8Array[] {
     const epochs = this.#states.epochs(domain)
     if (epochs === null) return []
+    const cacheKey = `${domain}\0${receiver}\0${id}\0${bytesToHex(row.head)}\0${targetTopic}\0${epochs.join(',')}`
+    const cached = this.#privateOutboxMarkCache.get(cacheKey)
+    if (cached !== undefined) return cached
+    if (!isStateTreeLoaded()) return []
     const context = outboxPurposeContext(['topic', targetTopic], { log: ownLog, domain, map: ['out', receiver] })
     const out: Uint8Array[] = []
     for (const epoch of epochs) {
@@ -7971,6 +7978,10 @@ export class LogSession {
         t0.release()
       }
     }
+    if (this.#privateOutboxMarkCache.size >= 1024) {
+      this.#privateOutboxMarkCache.delete(this.#privateOutboxMarkCache.keys().next().value!)
+    }
+    this.#privateOutboxMarkCache.set(cacheKey, out)
     return out
   }
 
@@ -11304,11 +11315,22 @@ export class LogSession {
   /** Telemetry counters for state-tree export materialization cache hits/misses. */
   exportCacheStats(): ExportCacheStats { return this.#exportCache.stats() }
 
+  /** Read a materialized state-tree export value for `domain/topic/exportName` (hitting `ExportCache`). */
+  async readExport(domain: string, topic: string, exportName: string): Promise<unknown> {
+    const engine = this.settledEngine(domain) ?? this.getEngine(domain)
+    const rows = await this.#rowsWithExports(domain, engine, Number.MAX_SAFE_INTEGER)
+    const data = rows.exports.get(topic)?.get(exportName)
+    if (data === undefined) return undefined
+    if (data.layout === 'value') return data.value
+    return data.kind === 'list' ? data.records : Object.fromEntries(data.records)
+  }
+
   /** Materializes any declared state-tree exports for `engine` at root/checkpoint time. */
   async #rowsWithExports(domain: string, engine: DomainFoldEngine, positionMs: number): Promise<DomainRows> {
     const programs = this.#modulePrograms
     if (programs === null) return engine.rows()
     return materializeDomainExports(
+      domain,
       engine.rows(),
       hash => programs.get(hash, domain),
       async (topic, queryName, input) => {

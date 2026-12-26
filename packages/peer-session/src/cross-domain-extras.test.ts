@@ -264,6 +264,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     const bobRec = makeRec(bobUnnamed, 'bob-named')
 
     await app.write('payments', 'put', { id: 'p1', val: { order: 'o1', amount: 99 } })
+    await app.write('payments', 'put', { id: 'p2', val: { order: 'o2', amount: 145, currency: 'EUR' } })
     await app.write('notes', 'put', { id: 'n1', val: { text: 'disallowed' } })
     await app.write('members', 'set', { records: [bytesToHex(aliceRec), bytesToHex(bobRec)] })
 
@@ -275,6 +276,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
         app.session.finality('roster').finalCount,
       )
     }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(1)
+    await expect.poll(async () => { await app.sync(); return app.session.finality('ledger').finalCount }, { timeout: 30_000, interval: 100 }).toBe(2)
 
     // 1) `ctx.shownRow` reconstructs `{ order: 'o1', amount: 99 }` from `submit({ refs })`!
     const okOrder = await app.submit({
@@ -282,7 +284,16 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       refs: [{ domain: 'ledger', path: ['topic', 'payments', 'p1'], fields: ['order', 'amount'], once: ['topic', 'orders'] }],
     })
     expect((await okOrder.materialized()).outcome).toBe('accepted')
-    expect(await app.query('orders', null)).toEqual({ o1: { order: 'o1', amount: 99 } })
+
+    // 1b) `app.write(..., { refs })` + `fields: '*'` auto-expands every scalar field of `p2` in one witness!
+    const okWild = await app.write('orders', 'confirm', { orderId: 'o2', payId: 'p2' }, {
+      refs: [{ domain: 'ledger', path: ['topic', 'payments', 'p2'], fields: '*', once: ['topic', 'orders'] }],
+    })
+    expect((await okWild.materialized()).outcome).toBe('accepted')
+    expect(await app.query('orders', null)).toEqual({
+      o1: { order: 'o1', amount: 99 },
+      o2: { order: 'o2', amount: 145, currency: 'EUR' },
+    })
 
     // 2) `domainRefs` allowlist refuses `of: ['self', 'other']` with `shown:source`!
     const blocked = await app.submit({
@@ -415,6 +426,26 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     } finally {
       view.release()
     }
+
+    // `app.sqlJoin()` shorthand hits `SqlJoinCache` when snapshots haven't changed!
+    const beforeCache = app.sqlJoinCacheStats()
+    const cachedJoin = await app.sqlJoin<{ id: string; sku: string; cents: number }>(
+      { ord: ['pub', 'orders'], bill: ['team', 'billing'] },
+      'SELECT o.id, o.sku, b.cents FROM ord.items o JOIN bill.invoices b ON o.id = b.order_id WHERE o.id = ?',
+      ['o-2'],
+    )
+    expect(cachedJoin.rows).toEqual([{ id: 'o-2', sku: 'gadget', cents: 2900 }])
+    expect(app.sqlJoinCacheStats().hits).toBe(beforeCache.hits + 1)
+
+    // Mutating a source invalidates its `dbRoot` cache key automatically!
+    await app.write('billing', 'bill', { orderId: 'o-2', cents: 3100 })
+    const refreshedJoin = await app.sqlJoin<{ id: string; cents: number }>(
+      { ord: ['pub', 'orders'], bill: ['team', 'billing'] },
+      'SELECT o.id, b.cents FROM ord.items o JOIN bill.invoices b ON o.id = b.order_id WHERE o.id = ?',
+      ['o-2'],
+    )
+    expect(refreshedJoin.rows).toEqual([{ id: 'o-2', cents: 3100 }])
+    expect(app.sqlJoinCacheStats().misses).toBeGreaterThan(beforeCache.misses)
   }, 60_000)
 
   it('generates and verifies real Plonky3 BLAKE3 STARK proofs for Shape::Message and Shape::Total over zk-seat.wasm', async () => {

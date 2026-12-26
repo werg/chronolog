@@ -2996,13 +2996,13 @@ export class LogService {
               if (!Array.isArray(ids) || ids.length === 0) continue
 
               const dst = await getTargetTree(target.domain)
-              const pending: Array<{ readonly id: string; readonly source: string; readonly payload: unknown; readonly entry: string; readonly ends: number | null }> = []
+              const pending: Array<{ readonly id: string; readonly source: string; readonly payload: unknown; readonly entry: unknown; readonly ends: number | null }> = []
               for (const id of ids) {
                 const source = await src.readAt(['out', receiverKey, id, 'source'])
                 const payload = await src.readAt(['out', receiverKey, id, 'payload'])
-                const rawEntry = await src.readAt(['out', receiverKey, id, 'entry'])
+                const rawEntry = await src.readAt(['out', receiverKey, id, 'entry'], 'whole')
                 const ends = await src.readAt(['out', receiverKey, id, 'ends'])
-                const entry = typeof rawEntry === 'string' ? rawEntry : rawEntry instanceof Uint8Array ? bytesToHex(rawEntry) : ''
+                const entry = rawEntry instanceof Uint8Array ? bytesToHex(rawEntry) : (rawEntry ?? '')
                 if (typeof source !== 'string') continue
                 const endsMs = typeof ends === 'number' ? ends : null
                 if (dst !== null) {
@@ -3028,8 +3028,8 @@ export class LogService {
                   const basePath: Path = ['out', receiverKey, row.id]
                   rows.push({ path: basePath, taker: ['topic', target.topic] })
                   rows.push({ path: [...basePath, 'source'], taker: null })
-                  rows.push({ path: [...basePath, 'payload'], taker: null })
-                  proofPaths.push(basePath, [...basePath, 'ends'], [...basePath, 'source'], [...basePath, 'payload'])
+                  rows.push({ path: [...basePath, 'head'], taker: null })
+                  proofPaths.push(basePath, [...basePath, 'ends'], [...basePath, 'source'], [...basePath, 'head'])
                 }
                 const proof = await src.prove(proofPaths)
                 const shown: ShownRows = { of: ['self', sourceDomain], root: src.root, word, rows, proof }

@@ -161,17 +161,24 @@ const own = (bytes: Uint8Array): WasmBytes =>
 
 /**
  * Compile `bytes` without blocking this thread. `site` names the caller in the counters
- * (`wasm.compile.async:<site>`). In browsers with `CacheStorage` and `WebAssembly.compileStreaming`,
- * modules at or above `WASM_CODE_CACHE_MIN_BYTES` are cached by content SHA-256 and compiled from
- * the cached `Response` so engines reuse persisted native compiled code across reloads.
+ * (`wasm.compile.async:<site>`). When `options.cacheCode` is true (public built-in runtime modules
+ * only — NEVER private-CAS user/WASI modules) and the host has `CacheStorage` +
+ * `WebAssembly.compileStreaming`, modules at or above `WASM_CODE_CACHE_MIN_BYTES` are cached by
+ * content SHA-256 and compiled from the cached `Response` so engines reuse persisted native
+ * compiled code across reloads.
  */
-export async function compileWasm(bytes: Uint8Array, site: string): Promise<WebAssembly.Module> {
+export async function compileWasm(
+  bytes: Uint8Array,
+  site: string,
+  options?: { readonly cacheCode?: boolean },
+): Promise<WebAssembly.Module> {
   if (syncOnly) return compileWasmSync(bytes, site)
   wasmCompileCounters.async++
   perfCount('wasm.compile.async')
   perfCount(`wasm.compile.async:${site}`)
   if (
-    codeCacheEnabled
+    options?.cacheCode === true
+    && codeCacheEnabled
     && bytes.byteLength >= WASM_CODE_CACHE_MIN_BYTES
     && typeof WebAssembly.compileStreaming === 'function'
   ) {

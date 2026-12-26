@@ -77,12 +77,13 @@ export class ExportCache {
  * Zero-cost fast path: when no topic declares exports, returns `rows` untouched.
  */
 export async function materializeDomainExports(
+  domain: string,
   rows: DomainRows,
   programOf: (hash: string) => LogProgram | undefined,
   runQuery: (topic: string, queryName: string | null, input: unknown) => Promise<unknown>,
   cache: ExportCache,
 ): Promise<DomainRows> {
-  const work: Array<{ readonly topic: string; readonly specs: Readonly<Record<string, TopicExportSpec>> }> = []
+  const work: Array<{ readonly topic: string; readonly hash: string; readonly specs: Readonly<Record<string, TopicExportSpec>> }> = []
   for (const topic of rows.topics) {
     const raw = rows.states.raw(topic)
     if (raw instanceof TopicTree) continue
@@ -90,28 +91,33 @@ export async function materializeDomainExports(
     if (hash === undefined) continue
     const program = programOf(hash)
     if (program === undefined || isBatch(program) || program.exports === undefined) continue
-    work.push({ topic, specs: program.exports })
+    work.push({ topic, hash, specs: program.exports })
   }
   if (work.length === 0) return rows
 
   const exportsMap = new SharedMap<ReadonlyMap<string, ExportData>>()
-  for (const { topic, specs } of work) {
+  for (const { topic, hash, specs } of work) {
     const raw = rows.states.raw(topic)
     if (raw instanceof TopicPage && !raw.resident) await raw.hydrate()
     const state = rows.states.get(topic)
     const stateKey = cache.stateKey(state)
     const topicExports = new Map<string, ExportData>()
     for (const [exportName, spec] of Object.entries(specs)) {
-      const cached = cache.get(stateKey, `${topic}\0${exportName}`)
-      if (cached !== undefined) {
-        topicExports.set(exportName, cached)
-        continue
+      // Query-backed exports may read other topics (`ctx.topic(...)`) or authority state, so they
+      // cannot safely reuse a single-topic state cache across mutations elsewhere in the domain.
+      const cacheScope = `${domain}\0${topic}\0${hash}\0${exportName}`
+      if (spec.query === undefined) {
+        const cached = cache.get(stateKey, cacheScope)
+        if (cached !== undefined) {
+          topicExports.set(exportName, cached)
+          continue
+        }
       }
       const source = spec.query !== undefined
         ? await runQuery(topic, spec.query, spec.input ?? null)
         : state
       const materialized = materializeExportData(spec, source)
-      cache.set(stateKey, `${topic}\0${exportName}`, materialized)
+      if (spec.query === undefined) cache.set(stateKey, cacheScope, materialized)
       topicExports.set(exportName, materialized)
     }
     if (topicExports.size > 0) exportsMap.set(topic, topicExports)

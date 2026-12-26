@@ -20,6 +20,8 @@ export const TREE_FORMAT = 'chronolog/state-tree/v1'
 const host = /* @__PURE__ */ lazily('tree', TREE_WASM, module => new TreeModule<TreeExports>(module))
 /** Loads the module before its first use, without blocking. */
 export const preloadStateTree = (): Promise<void> => host.preload()
+/** Whether `tree.wasm` is already compiled or installed in this process. */
+export const isStateTreeLoaded = (): boolean => host.isLoaded()
 /** Takes `tree.wasm` ready compiled, for a runtime that compiles none itself (workerd). */
 export const installStateTree = (module: WebAssembly.Module): void => host.install(module)
 /** Nodes in use, over all trees. */
