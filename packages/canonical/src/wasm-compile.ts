@@ -16,10 +16,19 @@
  * Compiling is deterministic: the same bytes give a module with the same behaviour however they
  * were compiled, so nothing here changes an outcome, a fuel count or a receipt.
  */
+import { bytesToHex } from './bytes.js'
 import { perfCount } from './perf.js'
+import { sha256Sync } from './sync-hash.js'
 
 /** Module bytes past which a synchronous compile counts as `wasm.compile.sync-large` (64 KiB). */
 export const WASM_SYNC_COMPILE_LIMIT = 64 * 1024
+
+/** Minimum Wasm module size eligible for persistent `CacheStorage` native code caching (64 KiB). */
+export const WASM_CODE_CACHE_MIN_BYTES = 64 * 1024
+/** Maximum number of Wasm modules kept in the persistent `CacheStorage` code cache. */
+export const WASM_CODE_CACHE_MAX_ENTRIES = 48
+/** `CacheStorage` bucket holding Wasm modules compiled via `WebAssembly.compileStreaming`. */
+export const WASM_CODE_CACHE_NAME = 'chronolog-wasm-code-v1'
 
 /** Process-wide counts (`resetWasmCompileCounters` in tests); also in `perfCounters()`. */
 export const wasmCompileCounters = {
@@ -35,6 +44,9 @@ export function resetWasmCompileCounters(): void {
 }
 
 let syncOnly = false
+let codeCacheEnabled = true
+let openedStorage: CacheStorage | null = null
+let openedCachePromise: Promise<Cache | null> | null = null
 
 /**
  * Tests: compile every module synchronously (`compileWasm` compiles on this thread, and no caller
@@ -42,6 +54,97 @@ let syncOnly = false
  * and receipts with the async path. Off by default.
  */
 export function setSyncWasmCompiles(on: boolean): void { syncOnly = on }
+
+/**
+ * Enable or disable the persistent browser `CacheStorage` + `WebAssembly.compileStreaming` native
+ * code cache used by `compileWasm` for modules `>= WASM_CODE_CACHE_MIN_BYTES`. Enabled by default.
+ */
+export function setWasmCodeCacheEnabled(enabled: boolean): void { codeCacheEnabled = enabled }
+
+/** Clear the persistent `CacheStorage` Wasm native code cache (no-op when `CacheStorage` is absent). */
+export async function clearWasmCodeCache(): Promise<void> {
+  openedStorage = null
+  openedCachePromise = null
+  try {
+    const storage = (globalThis as { readonly caches?: CacheStorage }).caches
+    if (storage !== undefined && typeof storage.delete === 'function') {
+      await storage.delete(WASM_CODE_CACHE_NAME)
+    }
+  } catch {
+    // Opaque-origin SecurityError or unavailable CacheStorage
+  }
+}
+
+function openWasmCodeCache(): Promise<Cache | null> | null {
+  let storage: CacheStorage | undefined
+  try {
+    storage = (globalThis as { readonly caches?: CacheStorage }).caches
+  } catch {
+    return null
+  }
+  if (storage === undefined || typeof storage.open !== 'function') return null
+  if (openedStorage !== storage || openedCachePromise === null) {
+    openedStorage = storage
+    const current = Promise.resolve()
+      .then(() => storage.open(WASM_CODE_CACHE_NAME))
+      .catch(() => {
+        if (openedCachePromise === current) openedCachePromise = null
+        return null
+      })
+    openedCachePromise = current
+  }
+  return openedCachePromise
+}
+
+async function storeInWasmCodeCache(cache: Cache, url: string, bytes: WasmBytes): Promise<void> {
+  try {
+    const response = new Response(bytes.slice(), {
+      headers: { 'Content-Type': 'application/wasm' },
+    })
+    await cache.put(url, response)
+    if (typeof cache.keys === 'function') {
+      const keys = await cache.keys()
+      if (keys.length > WASM_CODE_CACHE_MAX_ENTRIES) {
+        const excess = keys.length - WASM_CODE_CACHE_MAX_ENTRIES
+        for (let i = 0; i < excess; i++) {
+          const oldest = keys[i]
+          if (oldest !== undefined) await cache.delete(oldest)
+        }
+      }
+    }
+  } catch {
+    // QuotaExceededError, opaque-origin SecurityError, or unavailable CacheStorage
+  }
+}
+
+async function compileWasmWithCodeCache(cache: Cache, bytes: Uint8Array): Promise<WebAssembly.Module> {
+  const cacheUrl = `https://chronolog-wasm.invalid/${bytesToHex(sha256Sync(bytes))}.wasm`
+  let cached: Response | undefined
+  try {
+    cached = await cache.match(cacheUrl)
+  } catch {
+    return WebAssembly.compile(own(bytes))
+  }
+  if (cached !== undefined) {
+    try {
+      const module = await WebAssembly.compileStreaming(cached)
+      perfCount('wasm.compile.code-cache-hit')
+      return module
+    } catch {
+      try {
+        void Promise.resolve(cache.delete(cacheUrl)).catch(() => undefined)
+      } catch {
+        // Ignore CacheStorage cleanup errors
+      }
+      return WebAssembly.compile(own(bytes))
+    }
+  }
+  perfCount('wasm.compile.code-cache-miss')
+  const owned = own(bytes)
+  const module = await WebAssembly.compile(owned)
+  void storeInWasmCodeCache(cache, cacheUrl, owned)
+  return module
+}
 
 /**
  * Whether a caller that can stop and compile asynchronously before going on (a run that restarts
@@ -58,13 +161,28 @@ const own = (bytes: Uint8Array): WasmBytes =>
 
 /**
  * Compile `bytes` without blocking this thread. `site` names the caller in the counters
- * (`wasm.compile.async:<site>`).
+ * (`wasm.compile.async:<site>`). In browsers with `CacheStorage` and `WebAssembly.compileStreaming`,
+ * modules at or above `WASM_CODE_CACHE_MIN_BYTES` are cached by content SHA-256 and compiled from
+ * the cached `Response` so engines reuse persisted native compiled code across reloads.
  */
 export async function compileWasm(bytes: Uint8Array, site: string): Promise<WebAssembly.Module> {
   if (syncOnly) return compileWasmSync(bytes, site)
   wasmCompileCounters.async++
   perfCount('wasm.compile.async')
   perfCount(`wasm.compile.async:${site}`)
+  if (
+    codeCacheEnabled
+    && bytes.byteLength >= WASM_CODE_CACHE_MIN_BYTES
+    && typeof WebAssembly.compileStreaming === 'function'
+  ) {
+    const cachePromise = openWasmCodeCache()
+    if (cachePromise !== null) {
+      const cache = await cachePromise
+      if (cache !== null) {
+        return compileWasmWithCodeCache(cache, bytes)
+      }
+    }
+  }
   return WebAssembly.compile(own(bytes))
 }
 
