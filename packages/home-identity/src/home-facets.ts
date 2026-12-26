@@ -13,7 +13,7 @@
  *     mints seasonal ZK Facet Delegation Proofs binding `(M, pk_{device, facet}, caps, seasonEnd)`
  *     and seals them via ML-KEM-768 HPKE exclusively to that device!
  */
-import { bytesToHex, concatBytes, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, encodeCanonicalCbor, hexToBytes, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { memberChanging, memberLasting, memberTag } from '@chronolog/crypto'
 import {
   facetPurposeHash,
@@ -39,6 +39,8 @@ import {
 import {
   AUDIENCE_CURRENT_MEMBER,
   audienceCohortMask,
+  openZkSeatWitnessFromPublicSeats,
+  type PublicSeatsBundle,
   type RollPoint,
 } from './membership-roll.js'
 
@@ -278,16 +280,117 @@ export function signFacetAgentDelegation(params: {
 /** Verify a single signed facet agent delegation link. */
 export function verifyFacetAgentDelegationLink(d: SignedFacetAgentDelegation, nowMs: number): boolean {
   if (d.version !== 1) return false
-  if (d.expiresAtMs <= nowMs) return false
+  if (!Number.isFinite(d.expiresAtMs) || d.expiresAtMs <= nowMs) return false
   if (d.capsHash !== hashFacetCaps(d.caps)) return false
-  const { signatureHex, ...unsigned } = d
-  return verifyBytes(hexToBytes(d.issuerPublicKeyHex), AGENT_DELEGATION_DOMAIN, agentDelegationBytes(unsigned), hexToBytes(signatureHex))
+  try {
+    const issuerPub = hexToBytes(d.issuerPublicKeyHex)
+    if (bytesToHex(principalIdSync(issuerPub)) !== d.issuerKeyIdHex) return false
+    const agentPub = hexToBytes(d.agentPublicKeyHex)
+    if (bytesToHex(principalIdSync(agentPub)) !== d.agentKeyIdHex) return false
+    const sig = hexToBytes(d.signatureHex)
+    const { signatureHex: _, ...unsigned } = d
+    return verifyBytes(issuerPub, AGENT_DELEGATION_DOMAIN, agentDelegationBytes(unsigned), sig)
+  } catch {
+    return false
+  }
 }
 
 export interface RollSecrets {
   readonly seat: number
   readonly changingSecret: Uint8Array
   readonly lastingSecret: Uint8Array
+}
+
+/**
+ * Vault-only secret state kept strictly inside Home's encrypted `vault` group + guardian recovery.
+ * Daily-driver `'delegated'` devices NEVER receive or decrypt `HomeVaultState`!
+ */
+export interface HomeVaultState {
+  readonly version: 1
+  readonly rollLogId: string
+  readonly seat: number
+  readonly changingSecretHex: string
+  readonly lastingSecretHex: string
+  readonly rotatedAtMs: number
+  readonly lastingGeneration: number
+}
+
+export type DeviceSecurityTier = 'vault_prover' | 'daily_delegated' | 'revoked'
+
+/** Serialize raw RollSecrets into a vault-group-storable HomeVaultState. */
+export function exportHomeVaultState(
+  rollLogId: string,
+  secrets: RollSecrets,
+  opts?: { readonly rotatedAtMs?: number; readonly lastingGeneration?: number },
+): HomeVaultState {
+  return {
+    version: 1,
+    rollLogId,
+    seat: secrets.seat,
+    changingSecretHex: bytesToHex(secrets.changingSecret),
+    lastingSecretHex: bytesToHex(secrets.lastingSecret),
+    rotatedAtMs: opts?.rotatedAtMs ?? Date.now(),
+    lastingGeneration: opts?.lastingGeneration ?? 1,
+  }
+}
+
+/** Reconstruct raw RollSecrets from a decrypted HomeVaultState (vault/prover devices only). */
+export function importHomeVaultState(vault: HomeVaultState): RollSecrets {
+  if (vault.version !== 1) throw new Error('HOME_VAULT: unsupported vault state version')
+  return {
+    seat: vault.seat,
+    changingSecret: hexToBytes(vault.changingSecretHex),
+    lastingSecret: hexToBytes(vault.lastingSecretHex),
+  }
+}
+
+/**
+ * Rotate ONLY `s_changing` (daily device lost/stolen).
+ * Preserves `s_lasting` so all deterministic ZK pseudonym marks `M` continue seamlessly!
+ */
+export function rotateVaultChangingSecret(vault: HomeVaultState, atMs = Date.now()): {
+  readonly vault: HomeVaultState
+  readonly secrets: RollSecrets
+  readonly newChangingDigest: Uint8Array
+} {
+  const nextChanging = globalThis.crypto.getRandomValues(new Uint8Array(32))
+  const nextVault: HomeVaultState = {
+    ...vault,
+    changingSecretHex: bytesToHex(nextChanging),
+    rotatedAtMs: atMs,
+  }
+  return {
+    vault: nextVault,
+    secrets: importHomeVaultState(nextVault),
+    newChangingDigest: memberChanging(nextChanging),
+  }
+}
+
+/**
+ * Emergency vault rotation: rotate BOTH `s_changing` AND `s_lasting` (prover/vault device compromised).
+ * Retires compromised `s_lasting` linkability; increments `lastingGeneration` and yields new marks `M'`.
+ */
+export function rotateVaultLastingSecret(vault: HomeVaultState, atMs = Date.now()): {
+  readonly vault: HomeVaultState
+  readonly secrets: RollSecrets
+  readonly newChangingDigest: Uint8Array
+  readonly newLastingDigest: Uint8Array
+} {
+  const nextChanging = globalThis.crypto.getRandomValues(new Uint8Array(32))
+  const nextLasting = globalThis.crypto.getRandomValues(new Uint8Array(32))
+  const nextVault: HomeVaultState = {
+    ...vault,
+    changingSecretHex: bytesToHex(nextChanging),
+    lastingSecretHex: bytesToHex(nextLasting),
+    rotatedAtMs: atMs,
+    lastingGeneration: vault.lastingGeneration + 1,
+  }
+  return {
+    vault: nextVault,
+    secrets: importHomeVaultState(nextVault),
+    newChangingDigest: memberChanging(nextChanging),
+    newLastingDigest: memberLasting(nextLasting),
+  }
 }
 
 export interface HomeIdentityState {
@@ -496,6 +599,36 @@ export class HomeIdentity {
     return this.#facets.find(f => f.facetId === facetId)
   }
 
+  /** Classify a device's trust boundary in the Faceted Device Delegation Matrix. */
+  deviceSecurityTier(deviceId: string): DeviceSecurityTier {
+    const dev = this.#devices.find(d => d.deviceId === deviceId)
+    if (!dev || dev.revokedAtMs) return 'revoked'
+    return dev.standing ? 'vault_prover' : 'daily_delegated'
+  }
+
+  /** Whether a device is permitted to hold `s_lasting` and prove directly for `facetId`. */
+  canDeviceProveDirectly(deviceId: string, facetId: string, nowMs = Date.now()): boolean {
+    if (this.deviceSecurityTier(deviceId) !== 'vault_prover') return false
+    const grant = this.getActiveGrant(deviceId, facetId, nowMs)
+    return grant?.role === 'prover'
+  }
+
+  /** List all active facets a device is allowed to sign in with, plus its role and caps. */
+  listAuthorizedFacetsForDevice(deviceId: string, nowMs = Date.now()): Array<{
+    readonly facet: HomeFacetRecord
+    readonly grant: DeviceFacetGrantRecord
+    readonly securityTier: DeviceSecurityTier
+  }> {
+    const tier = this.deviceSecurityTier(deviceId)
+    if (tier === 'revoked') return []
+    const out: Array<{ readonly facet: HomeFacetRecord; readonly grant: DeviceFacetGrantRecord; readonly securityTier: DeviceSecurityTier }> = []
+    for (const facet of this.#facets) {
+      const grant = this.getActiveGrant(deviceId, facet.facetId, nowMs)
+      if (grant) out.push({ facet, grant, securityTier: tier })
+    }
+    return out
+  }
+
   /** Compute the deterministic ZK pseudonym mark & UUIDv8 for a facet in a given place (prover-only). */
   computeFacetMark(facetId: string, place: string, secrets: RollSecrets): { readonly mark: Uint8Array; readonly markHex: string; readonly pseudonymUuid: string } {
     const facet = this.getFacet(facetId)
@@ -508,6 +641,7 @@ export class HomeIdentity {
   /**
    * Mint a seasonal ZK Facet Credential for ANY authorized device (either self as `'prover'`
    * or a restricted `'delegated'` device via its derived `deviceFacetPublicKey`).
+   * Supports zero-leak local witness derivation directly from a verified `publicSeatsBundle`!
    */
   async mintZkFacetCredential(params: {
     readonly facetId: string
@@ -516,9 +650,11 @@ export class HomeIdentity {
     readonly season: string
     readonly seasonEndMs: number
     readonly audience?: string
-    readonly rollPoint: RollPoint
-    readonly unnamed: UnnamedSeat
-    readonly listWitness: SeatsListWitness
+    readonly rollPoint?: RollPoint
+    readonly unnamed?: UnnamedSeat
+    readonly listWitness?: SeatsListWitness
+    readonly publicSeatsBundle?: PublicSeatsBundle
+    readonly trustedRollSignerPublicKeyHex?: string
     readonly secrets: RollSecrets
     readonly validAtMs?: number
     readonly runtime?: ZkSeatRuntime
@@ -528,6 +664,19 @@ export class HomeIdentity {
     if (!facet || facet.kind !== 'zk_pseudonym') throw new Error(`HOME_FACET: ${params.facetId} is not a zk_pseudonym facet`)
     const grant = this.getActiveGrant(params.targetDevice.deviceId, params.facetId, nowMs)
     if (!grant) throw new Error(`HOME_GRANT: device ${params.targetDevice.deviceId} is not authorized for facet ${params.facetId}`)
+
+    let resolved: { readonly point: RollPoint; readonly unnamed: UnnamedSeat; readonly listWitness: SeatsListWitness }
+    if (params.publicSeatsBundle) {
+      if (!params.trustedRollSignerPublicKeyHex) {
+        throw new Error('HOME_PROVE: trustedRollSignerPublicKeyHex is required when using publicSeatsBundle')
+      }
+      resolved = openZkSeatWitnessFromPublicSeats(params.publicSeatsBundle, params.secrets.seat, params.trustedRollSignerPublicKeyHex)
+    } else {
+      resolved = { point: params.rollPoint!, unnamed: params.unnamed!, listWitness: params.listWitness! }
+    }
+    if (!resolved.point || !resolved.unnamed || !resolved.listWitness) {
+      throw new Error('HOME_PROVE: either publicSeatsBundle or (rollPoint, unnamed, listWitness) is required')
+    }
 
     const audience = params.audience ?? AUDIENCE_CURRENT_MEMBER
     const scope = facetScopeHash(this.rollLogId, params.place, facet.slot)
@@ -546,8 +695,8 @@ export class HomeIdentity {
       {
         mode: 'lasting',
         seat: params.secrets.seat,
-        unnamed: params.unnamed,
-        listWitness: params.listWitness,
+        unnamed: resolved.unnamed,
+        listWitness: resolved.listWitness,
         changingSecret: params.secrets.changingSecret,
         lastingSecret: params.secrets.lastingSecret,
         scope,
@@ -562,7 +711,7 @@ export class HomeIdentity {
 
     return {
       version: 1,
-      rollPoint: params.rollPoint,
+      rollPoint: resolved.point,
       audience,
       place: params.place,
       facetSlot: facet.slot,
@@ -593,9 +742,11 @@ export class HomeIdentity {
     readonly season: string
     readonly seasonEndMs: number
     readonly audience?: string
-    readonly rollPoint: RollPoint
-    readonly unnamed: UnnamedSeat
-    readonly listWitness: SeatsListWitness
+    readonly rollPoint?: RollPoint
+    readonly unnamed?: UnnamedSeat
+    readonly listWitness?: SeatsListWitness
+    readonly publicSeatsBundle?: PublicSeatsBundle
+    readonly trustedRollSignerPublicKeyHex?: string
     readonly secrets: RollSecrets
     readonly validAtMs?: number
     readonly runtime?: ZkSeatRuntime
@@ -612,9 +763,11 @@ export class HomeIdentity {
       season: params.season,
       seasonEndMs: params.seasonEndMs,
       ...(params.audience !== undefined ? { audience: params.audience } : {}),
-      rollPoint: params.rollPoint,
-      unnamed: params.unnamed,
-      listWitness: params.listWitness,
+      ...(params.rollPoint !== undefined ? { rollPoint: params.rollPoint } : {}),
+      ...(params.unnamed !== undefined ? { unnamed: params.unnamed } : {}),
+      ...(params.listWitness !== undefined ? { listWitness: params.listWitness } : {}),
+      ...(params.publicSeatsBundle !== undefined ? { publicSeatsBundle: params.publicSeatsBundle } : {}),
+      ...(params.trustedRollSignerPublicKeyHex !== undefined ? { trustedRollSignerPublicKeyHex: params.trustedRollSignerPublicKeyHex } : {}),
       secrets: params.secrets,
       ...(params.validAtMs !== undefined ? { validAtMs: params.validAtMs } : {}),
       ...(params.runtime !== undefined ? { runtime: params.runtime } : {}),
@@ -664,9 +817,11 @@ export class HomeIdentity {
     readonly seasonEndMs: number
     readonly targetDeviceKeyIdHex: string
     readonly audience?: string
-    readonly rollPoint: RollPoint
-    readonly unnamed: UnnamedSeat
-    readonly listWitness: SeatsListWitness
+    readonly rollPoint?: RollPoint
+    readonly unnamed?: UnnamedSeat
+    readonly listWitness?: SeatsListWitness
+    readonly publicSeatsBundle?: PublicSeatsBundle
+    readonly trustedRollSignerPublicKeyHex?: string
     readonly rotatedSecrets: RollSecrets
     readonly validAtMs?: number
     readonly runtime?: ZkSeatRuntime
@@ -674,6 +829,18 @@ export class HomeIdentity {
     const nowMs = params.validAtMs ?? Date.now()
     const facet = this.getFacet(params.facetId)
     if (!facet || facet.kind !== 'zk_pseudonym') throw new Error(`HOME_FACET: ${params.facetId} is not a zk_pseudonym facet`)
+    let resolved: { readonly point: RollPoint; readonly unnamed: UnnamedSeat; readonly listWitness: SeatsListWitness }
+    if (params.publicSeatsBundle) {
+      if (!params.trustedRollSignerPublicKeyHex) {
+        throw new Error('HOME_REVOKE: trustedRollSignerPublicKeyHex is required when using publicSeatsBundle')
+      }
+      resolved = openZkSeatWitnessFromPublicSeats(params.publicSeatsBundle, params.rotatedSecrets.seat, params.trustedRollSignerPublicKeyHex)
+    } else {
+      resolved = { point: params.rollPoint!, unnamed: params.unnamed!, listWitness: params.listWitness! }
+    }
+    if (!resolved.point || !resolved.unnamed || !resolved.listWitness) {
+      throw new Error('HOME_REVOKE: either publicSeatsBundle or (rollPoint, unnamed, listWitness) is required')
+    }
     const audience = params.audience ?? AUDIENCE_CURRENT_MEMBER
     const scope = facetScopeHash(this.rollLogId, params.place, facet.slot)
     const purpose = facetPurposeHash({
@@ -690,8 +857,8 @@ export class HomeIdentity {
       {
         mode: 'lasting',
         seat: params.rotatedSecrets.seat,
-        unnamed: params.unnamed,
-        listWitness: params.listWitness,
+        unnamed: resolved.unnamed,
+        listWitness: resolved.listWitness,
         changingSecret: params.rotatedSecrets.changingSecret,
         lastingSecret: params.rotatedSecrets.lastingSecret,
         scope,
@@ -705,7 +872,7 @@ export class HomeIdentity {
     )
     return {
       version: 1,
-      rollPoint: params.rollPoint,
+      rollPoint: resolved.point,
       audience,
       place: params.place,
       facetSlot: facet.slot,

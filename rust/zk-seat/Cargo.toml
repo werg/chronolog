@@ -1,10 +1,10 @@
 [package]
-name = "shown"
-version = "0.0.0"
+name = "chronolog-zk-seat"
+version = "0.5.1"
 edition = "2024"
 publish = false
 license = "MIT"
-description = "Prototype: hidden proofs over the records of docs/PROOFS_BY_DESIGN.md. Not reviewed; nothing may rely on it."
+description = "Plonky3 BLAKE3 STARK prover and verifier for Chronolog seats and keyless ZK pseudonyms."
 
 [lib]
 crate-type = ["rlib", "cdylib"]
@@ -26,7 +26,7 @@ p3-merkle-tree = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b6
 p3-symmetric = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
 p3-uni-stark = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
 blake3 = { version = "=1.8.9", default-features = false }
-chronolog-tree = { path = "../../rust/core/tree" }
+chronolog-tree = { path = "../core/tree" }
 rand = { version = "0.10.1", default-features = false, features = ["std", "std_rng"] }
 getrandom = "0.4"
 postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }

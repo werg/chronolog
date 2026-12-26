@@ -2,10 +2,10 @@
 //! `mutations` changes single cells of a good table. Run at full speed: `cargo test --profile forge`.
 use p3_field::PrimeCharacteristicRing;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use shown::list::*;
-use shown::plan::*;
-use shown::sample::{DAY, NOW, deep, deep_seat, noise, sample};
-use shown::*;
+use chronolog_zk_seat::list::*;
+use chronolog_zk_seat::plan::*;
+use chronolog_zk_seat::sample::{DAY, NOW, deep, deep_seat, noise, sample};
+use chronolog_zk_seat::*;
 
 const D: usize = 6;
 /// The table asked directly; in release also by a proof, and both have to agree.

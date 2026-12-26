@@ -11,7 +11,7 @@
  *   3. `agent`: Either a `named` or `zk_pseudonym` parent credential + attenuated ML-DSA-65 agent
  *      delegation chain (depth 0..8) + live ML-DSA-65 signature by the agent key!
  */
-import { bytesToHex, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, hexToBytes, principalIdSync } from '@chronolog/canonical'
 import {
   facetPurposeHash,
   facetScopeHash,
@@ -20,7 +20,7 @@ import {
   verifySeatProof,
   type ZkSeatRuntime,
 } from '@chronolog/zk-seat'
-import { mldsaKeyId, signBytes, verifyBytes, type MlDsaKeyPair } from './device-keys.js'
+import { signBytes, verifyBytes, type MlDsaKeyPair } from './device-keys.js'
 import {
   facetCapsAttenuate,
   hashFacetCaps,
@@ -42,6 +42,18 @@ import {
 export const SIGNIN_PROTOCOL = 'chronolog/home-signin/v1'
 const CHALLENGE_SIGN_DOMAIN = 'chronolog/home-signin-challenge/v1:'
 export const MAX_AGENT_DEPTH = 8
+export const DEFAULT_MAX_ROLL_AGE_MS = 7 * 86_400_000
+export const DEFAULT_MAX_SEASON_DURATION_MS = 31 * 86_400_000
+const CLOCK_SKEW_MS = 5 * MINUTE
+
+function tryHexToBytes(hex: string): Uint8Array | null {
+  if (typeof hex !== 'string') return null
+  try {
+    return hexToBytes(hex)
+  } catch {
+    return null
+  }
+}
 
 export interface HomeSignInChallenge {
   readonly protocol: typeof SIGNIN_PROTOCOL
@@ -56,6 +68,8 @@ export interface HomeSignInChallenge {
   readonly trustedRollSignerPublicKeyHex: string
   readonly rollLogId: string
   readonly minRollEpoch?: number
+  readonly maxRollAgeMs?: number
+  readonly maxSeasonDurationMs?: number
 }
 
 export interface NamedSignInAssertion {
@@ -108,6 +122,7 @@ export interface VerifiedHomeIdentity {
   readonly responsibleId: string
   readonly responsibleAuthMode: 'chronolog_named' | 'chronolog_zk_pseudonym'
   readonly handle: string | null
+  readonly handleAttested?: boolean
   readonly displayLabel: string | null
   readonly seat: number | null
   readonly markHex: string | null
@@ -137,6 +152,8 @@ export function createSignInChallenge(params: {
   readonly allowZkPseudonym?: boolean
   readonly maxPseudonymsPerHuman?: number
   readonly minRollEpoch?: number
+  readonly maxRollAgeMs?: number
+  readonly maxSeasonDurationMs?: number
   readonly ttlMs?: number
   readonly nowMs?: number
 }): HomeSignInChallenge {
@@ -155,11 +172,21 @@ export function createSignInChallenge(params: {
     trustedRollSignerPublicKeyHex: params.trustedRollSignerPublicKeyHex,
     rollLogId: params.rollLogId,
     ...(params.minRollEpoch !== undefined ? { minRollEpoch: params.minRollEpoch } : {}),
+    ...(params.maxRollAgeMs !== undefined ? { maxRollAgeMs: params.maxRollAgeMs } : {}),
+    ...(params.maxSeasonDurationMs !== undefined ? { maxSeasonDurationMs: params.maxSeasonDurationMs } : {}),
   }
 }
 
-function namedChallengeBytes(place: string, audience: string, nonce: string, accountId: string, deviceKeyIdHex: string, capsHash: string): Uint8Array {
-  return encodeCanonicalCbor(['named', place, audience, nonce, accountId, deviceKeyIdHex, capsHash])
+function namedChallengeBytes(
+  place: string,
+  audience: string,
+  nonce: string,
+  accountId: string,
+  handle: string | null,
+  deviceKeyIdHex: string,
+  capsHash: string,
+): Uint8Array {
+  return encodeCanonicalCbor(['named', place, audience, nonce, accountId, handle, deviceKeyIdHex, capsHash])
 }
 
 function zkChallengeBytes(place: string, audience: string, nonce: string, markHex: string, deviceKeyIdHex: string, capsHash: string): Uint8Array {
@@ -186,6 +213,7 @@ export function signNamedSignIn(params: {
     params.challenge.audience,
     params.challenge.nonce,
     params.accountId,
+    params.handle,
     params.deviceKey.keyIdHex,
     capsHash,
   )
@@ -281,6 +309,8 @@ export async function verifyZkFacetCredential(
     readonly maxPseudonymsPerHuman: number
     readonly nowMs?: number
     readonly minRollEpoch?: number
+    readonly maxRollAgeMs?: number
+    readonly maxSeasonDurationMs?: number
     readonly runtime?: ZkSeatRuntime
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
@@ -288,6 +318,12 @@ export async function verifyZkFacetCredential(
   if (credential.version !== 1) return { ok: false, reason: 'unsupported_version' }
   if (credential.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
   if (credential.audience !== expected.audience) return { ok: false, reason: 'audience_mismatch' }
+  let cohortsMask: bigint
+  try {
+    cohortsMask = audienceCohortMask(expected.audience)
+  } catch {
+    return { ok: false, reason: 'unknown_audience' }
+  }
   if (credential.rollPoint.rollLogId !== expected.rollLogId) return { ok: false, reason: 'roll_mismatch' }
   if (expected.minRollEpoch !== undefined && credential.rollPoint.epoch < expected.minRollEpoch) {
     return { ok: false, reason: 'roll_epoch_too_old' }
@@ -295,23 +331,46 @@ export async function verifyZkFacetCredential(
   if (!Number.isInteger(credential.facetSlot) || credential.facetSlot < 0 || credential.facetSlot >= expected.maxPseudonymsPerHuman) {
     return { ok: false, reason: 'facet_slot_out_of_bounds' }
   }
-  if (credential.seasonEndMs <= nowMs) return { ok: false, reason: 'season_expired' }
+  if (!Number.isFinite(credential.seasonEndMs) || credential.seasonEndMs <= nowMs) {
+    return { ok: false, reason: 'season_expired' }
+  }
+  const maxSeasonDurationMs = expected.maxSeasonDurationMs ?? DEFAULT_MAX_SEASON_DURATION_MS
+  if (credential.seasonEndMs - nowMs > maxSeasonDurationMs) {
+    return { ok: false, reason: 'season_duration_exceeded' }
+  }
   if (credential.capsHash !== hashFacetCaps(credential.caps)) return { ok: false, reason: 'caps_hash_mismatch' }
   if (!verifyRollPoint(credential.rollPoint, expected.trustedRollSignerPublicKeyHex)) {
     return { ok: false, reason: 'invalid_roll_signature' }
   }
-  const pubBytes = hexToBytes(credential.deviceFacetPublicKeyHex)
-  if (bytesToHex(mldsaKeyId(pubBytes)) !== credential.deviceFacetKeyIdHex) {
+  const maxRollAgeMs = expected.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS
+  if (!Number.isFinite(credential.rollPoint.atMs) || credential.rollPoint.atMs > nowMs + CLOCK_SKEW_MS) {
+    return { ok: false, reason: 'roll_point_in_future' }
+  }
+  if (nowMs - credential.rollPoint.atMs > maxRollAgeMs) {
+    return { ok: false, reason: 'roll_point_stale' }
+  }
+  if (!Number.isInteger(credential.validAtMinute) || credential.validAtMinute < 0) {
+    return { ok: false, reason: 'membership_proof_stale' }
+  }
+  const validAtMs = credential.validAtMinute * MINUTE
+  if (nowMs - validAtMs > maxRollAgeMs + CLOCK_SKEW_MS) {
+    return { ok: false, reason: 'membership_proof_stale' }
+  }
+
+  const pubBytes = tryHexToBytes(credential.deviceFacetPublicKeyHex)
+  if (!pubBytes) return { ok: false, reason: 'malformed_hex' }
+  if (bytesToHex(principalIdSync(pubBytes)) !== credential.deviceFacetKeyIdHex) {
     return { ok: false, reason: 'device_key_id_mismatch' }
   }
-  const markBytes = hexToBytes(credential.markHex)
+  const markBytes = tryHexToBytes(credential.markHex)
+  if (!markBytes || markBytes.length !== 32) return { ok: false, reason: 'malformed_hex' }
   if (markToUuid(markBytes) !== credential.pseudonymUuid) {
     return { ok: false, reason: 'pseudonym_uuid_mismatch' }
   }
-  // Ensure the proof proved membership validity at or after `nowMs` (or within 5 min clock skew for active session)
-  const nowMin = Math.floor(nowMs / MINUTE)
-  if (credential.validAtMinute + 5 < nowMin && credential.validAtMinute * MINUTE < credential.rollPoint.atMs - 7 * 86_400_000) {
-    return { ok: false, reason: 'membership_proof_stale' }
+  const seatsRootBytes = tryHexToBytes(credential.rollPoint.seatsRootHex)
+  const proofBytes = tryHexToBytes(credential.proofHex)
+  if (!seatsRootBytes || seatsRootBytes.length !== 32 || !proofBytes) {
+    return { ok: false, reason: 'malformed_hex' }
   }
 
   const scope = facetScopeHash(expected.rollLogId, expected.place, credential.facetSlot)
@@ -324,23 +383,27 @@ export async function verifyZkFacetCredential(
     seasonEndMs: credential.seasonEndMs,
   })
 
-  const verified = await verifySeatProof(
-    {
-      mode: 'lasting',
-      depth: credential.rollPoint.seatsDepth,
-      seatsRoot: hexToBytes(credential.rollPoint.seatsRootHex),
-      mark: markBytes,
-      scope,
-      cohortsMask: audienceCohortMask(expected.audience),
-      validAtMinute: credential.validAtMinute,
-      secretBeforeMinute: credential.secretBeforeMinute,
-      memberSinceMaxMinute: credential.memberSinceMaxMinute,
-      purpose,
-    },
-    hexToBytes(credential.proofHex),
-    expected.runtime,
-  )
-  return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_proof' }
+  try {
+    const verified = await verifySeatProof(
+      {
+        mode: 'lasting',
+        depth: credential.rollPoint.seatsDepth,
+        seatsRoot: seatsRootBytes,
+        mark: markBytes,
+        scope,
+        cohortsMask,
+        validAtMinute: credential.validAtMinute,
+        secretBeforeMinute: credential.secretBeforeMinute,
+        memberSinceMaxMinute: credential.memberSinceMaxMinute,
+        purpose,
+      },
+      proofBytes,
+      expected.runtime,
+    )
+    return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_proof' }
+  } catch {
+    return { ok: false, reason: 'invalid_zk_proof' }
+  }
 }
 
 /** Verify an anonymous mid-season per-device revocation proof (`ZkDeviceRevocationProof`). */
@@ -359,12 +422,27 @@ export async function verifyZkDeviceRevocation(
   if (revocation.version !== 1) return { ok: false, reason: 'unsupported_version' }
   if (revocation.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
   if (revocation.audience !== audience) return { ok: false, reason: 'audience_mismatch' }
+  let cohortsMask: bigint
+  try {
+    cohortsMask = audienceCohortMask(audience)
+  } catch {
+    return { ok: false, reason: 'unknown_audience' }
+  }
   if (revocation.rollPoint.rollLogId !== expected.rollLogId) return { ok: false, reason: 'roll_mismatch' }
   if (expected.minRollEpoch !== undefined && revocation.rollPoint.epoch < expected.minRollEpoch) {
     return { ok: false, reason: 'roll_epoch_too_old' }
   }
   if (!verifyRollPoint(revocation.rollPoint, expected.trustedRollSignerPublicKeyHex)) {
     return { ok: false, reason: 'invalid_roll_signature' }
+  }
+  const seatsRootBytes = tryHexToBytes(revocation.rollPoint.seatsRootHex)
+  const markBytes = tryHexToBytes(revocation.markHex)
+  const proofBytes = tryHexToBytes(revocation.proofHex)
+  if (!seatsRootBytes || seatsRootBytes.length !== 32 || !markBytes || markBytes.length !== 32 || !proofBytes) {
+    return { ok: false, reason: 'malformed_hex' }
+  }
+  if (!Number.isInteger(revocation.facetSlot) || revocation.facetSlot < 0) {
+    return { ok: false, reason: 'facet_slot_out_of_bounds' }
   }
   const scope = facetScopeHash(expected.rollLogId, expected.place, revocation.facetSlot)
   const purpose = facetPurposeHash({
@@ -376,23 +454,27 @@ export async function verifyZkDeviceRevocation(
     seasonEndMs: revocation.seasonEndMs,
     targetDeviceKeyHash: revocation.targetDeviceKeyIdHex,
   })
-  const verified = await verifySeatProof(
-    {
-      mode: 'lasting',
-      depth: revocation.rollPoint.seatsDepth,
-      seatsRoot: hexToBytes(revocation.rollPoint.seatsRootHex),
-      mark: hexToBytes(revocation.markHex),
-      scope,
-      cohortsMask: audienceCohortMask(audience),
-      validAtMinute: revocation.validAtMinute,
-      secretBeforeMinute: revocation.secretBeforeMinute,
-      memberSinceMaxMinute: revocation.memberSinceMaxMinute,
-      purpose,
-    },
-    hexToBytes(revocation.proofHex),
-    expected.runtime,
-  )
-  return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_revocation_proof' }
+  try {
+    const verified = await verifySeatProof(
+      {
+        mode: 'lasting',
+        depth: revocation.rollPoint.seatsDepth,
+        seatsRoot: seatsRootBytes,
+        mark: markBytes,
+        scope,
+        cohortsMask,
+        validAtMinute: revocation.validAtMinute,
+        secretBeforeMinute: revocation.secretBeforeMinute,
+        memberSinceMaxMinute: revocation.memberSinceMaxMinute,
+        purpose,
+      },
+      proofBytes,
+      expected.runtime,
+    )
+    return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_revocation_proof' }
+  } catch {
+    return { ok: false, reason: 'invalid_zk_revocation_proof' }
+  }
 }
 
 /**
@@ -404,7 +486,7 @@ export async function verifySignInWithHome(
   options: VerifySignInOptions = {},
 ): Promise<{ readonly ok: true; readonly identity: VerifiedHomeIdentity } | { readonly ok: false; readonly reason: string }> {
   const nowMs = options.nowMs ?? Date.now()
-  if (challenge.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' }
+  if (!Number.isFinite(challenge.expiresAtMs) || challenge.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' }
   if (assertion.protocol !== SIGNIN_PROTOCOL) return { ok: false, reason: 'unsupported_protocol' }
   if (assertion.challengeNonce !== challenge.nonce) return { ok: false, reason: 'nonce_mismatch' }
 
@@ -417,11 +499,33 @@ export async function verifySignInWithHome(
     if (challenge.minRollEpoch !== undefined && assertion.rollPoint.epoch < challenge.minRollEpoch) {
       return { ok: false, reason: 'roll_epoch_too_old' }
     }
-    const pub = hexToBytes(assertion.devicePublicKeyHex)
-    if (bytesToHex(mldsaKeyId(pub)) !== assertion.deviceKeyIdHex) return { ok: false, reason: 'device_key_id_mismatch' }
+    const maxRollAgeMs = challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS
+    if (!Number.isFinite(assertion.rollPoint.atMs) || assertion.rollPoint.atMs > nowMs + CLOCK_SKEW_MS) {
+      return { ok: false, reason: 'roll_point_in_future' }
+    }
+    if (nowMs - assertion.rollPoint.atMs > maxRollAgeMs) {
+      return { ok: false, reason: 'roll_point_stale' }
+    }
+    const pub = tryHexToBytes(assertion.devicePublicKeyHex)
+    const sig = tryHexToBytes(assertion.signatureHex)
+    if (!pub || !sig) return { ok: false, reason: 'malformed_hex' }
+    if (bytesToHex(principalIdSync(pub)) !== assertion.deviceKeyIdHex) return { ok: false, reason: 'device_key_id_mismatch' }
+    if (assertion.seatProof.accountId !== assertion.accountId) {
+      return { ok: false, reason: 'named_account_binding_invalid' }
+    }
+    const handleAttested = assertion.seatProof.handleAttested === true
+    if (handleAttested && (typeof assertion.handle !== 'string' || assertion.handle.length === 0 || assertion.seatProof.handle !== assertion.handle)) {
+      return { ok: false, reason: 'named_seat_proof_invalid' }
+    }
     const held = verifyNamedRight(
       assertion.rollPoint,
-      { audience: challenge.audience, deviceKeyIdHex: assertion.deviceKeyIdHex, atMs: nowMs },
+      {
+        audience: challenge.audience,
+        deviceKeyIdHex: assertion.deviceKeyIdHex,
+        accountId: assertion.accountId,
+        ...(handleAttested ? { handle: assertion.handle } : {}),
+        atMs: nowMs,
+      },
       assertion.seatProof,
       challenge.trustedRollSignerPublicKeyHex,
     )
@@ -431,10 +535,11 @@ export async function verifySignInWithHome(
       challenge.audience,
       challenge.nonce,
       assertion.accountId,
+      assertion.handle,
       assertion.deviceKeyIdHex,
       hashFacetCaps(assertion.caps),
     )
-    if (!verifyBytes(pub, CHALLENGE_SIGN_DOMAIN, payload, hexToBytes(assertion.signatureHex))) {
+    if (!verifyBytes(pub, CHALLENGE_SIGN_DOMAIN, payload, sig)) {
       return { ok: false, reason: 'invalid_device_signature' }
     }
     return {
@@ -446,6 +551,7 @@ export async function verifySignInWithHome(
         responsibleId: assertion.accountId,
         responsibleAuthMode: 'chronolog_named',
         handle: assertion.handle,
+        handleAttested,
         displayLabel: assertion.handle ? `@${assertion.handle}` : null,
         seat: assertion.seatProof.seat,
         markHex: null,
@@ -472,6 +578,8 @@ export async function verifySignInWithHome(
       maxPseudonymsPerHuman: challenge.maxPseudonymsPerHuman,
       nowMs,
       ...(challenge.minRollEpoch !== undefined ? { minRollEpoch: challenge.minRollEpoch } : {}),
+      ...(challenge.maxRollAgeMs !== undefined ? { maxRollAgeMs: challenge.maxRollAgeMs } : {}),
+      ...(challenge.maxSeasonDurationMs !== undefined ? { maxSeasonDurationMs: challenge.maxSeasonDurationMs } : {}),
       ...(options.runtime !== undefined ? { runtime: options.runtime } : {}),
     })
     if (!check.ok) return check
@@ -491,7 +599,10 @@ export async function verifySignInWithHome(
       cred.deviceFacetKeyIdHex,
       cred.capsHash,
     )
-    if (!verifyBytes(hexToBytes(cred.deviceFacetPublicKeyHex), CHALLENGE_SIGN_DOMAIN, payload, hexToBytes(assertion.signatureHex))) {
+    const devicePub = tryHexToBytes(cred.deviceFacetPublicKeyHex)
+    const sig = tryHexToBytes(assertion.signatureHex)
+    if (!devicePub || !sig) return { ok: false, reason: 'malformed_hex' }
+    if (!verifyBytes(devicePub, CHALLENGE_SIGN_DOMAIN, payload, sig)) {
       return { ok: false, reason: 'invalid_device_signature' }
     }
 
@@ -530,8 +641,10 @@ export async function verifySignInWithHome(
   let expectedIssuerKeyId = parentId.deviceKeyIdHex
   let currentCaps = parentId.caps
   let expectedDepth = 0
+  let minValidUntilMs = parentId.membershipValidUntilMs
 
   for (const link of assertion.chain) {
+    if (!currentCaps.actFor) return { ok: false, reason: 'agent_delegation_not_permitted' }
     if (link.place !== challenge.place) return { ok: false, reason: 'agent_delegation_place_mismatch' }
     if (link.depth !== expectedDepth) return { ok: false, reason: 'agent_delegation_depth_mismatch' }
     if (expectedDepth === 0 && link.parentKind !== 'human_facet') return { ok: false, reason: 'agent_root_must_be_human' }
@@ -541,12 +654,18 @@ export async function verifySignInWithHome(
     if (!facetCapsAttenuate(currentCaps, link.caps)) return { ok: false, reason: 'agent_caps_escalation' }
     expectedIssuerKeyId = link.agentKeyIdHex
     currentCaps = link.caps
+    minValidUntilMs = Math.min(minValidUntilMs, link.expiresAtMs)
     expectedDepth += 1
   }
 
   const lastLink = assertion.chain[assertion.chain.length - 1]!
-  const agentPub = hexToBytes(assertion.agentPublicKeyHex)
-  if (bytesToHex(mldsaKeyId(agentPub)) !== assertion.agentKeyIdHex || assertion.agentKeyIdHex !== lastLink.agentKeyIdHex) {
+  const agentPub = tryHexToBytes(assertion.agentPublicKeyHex)
+  const agentSig = tryHexToBytes(assertion.signatureHex)
+  const agentKeyIdBytes = tryHexToBytes(assertion.agentKeyIdHex)
+  if (!agentPub || !agentSig || !agentKeyIdBytes || agentKeyIdBytes.length !== 32) {
+    return { ok: false, reason: 'malformed_hex' }
+  }
+  if (bytesToHex(principalIdSync(agentPub)) !== assertion.agentKeyIdHex || assertion.agentKeyIdHex !== lastLink.agentKeyIdHex) {
     return { ok: false, reason: 'agent_key_mismatch' }
   }
   const agentPayload = agentChallengeBytes(
@@ -556,7 +675,7 @@ export async function verifySignInWithHome(
     assertion.agentKeyIdHex,
     lastLink.signatureHex,
   )
-  if (!verifyBytes(agentPub, CHALLENGE_SIGN_DOMAIN, agentPayload, hexToBytes(assertion.signatureHex))) {
+  if (!verifyBytes(agentPub, CHALLENGE_SIGN_DOMAIN, agentPayload, agentSig)) {
     return { ok: false, reason: 'invalid_agent_signature' }
   }
 
@@ -565,7 +684,7 @@ export async function verifySignInWithHome(
     identity: {
       authMode: 'chronolog_agent',
       actorKind: 'agent',
-      subjectId: markToUuid(hexToBytes(assertion.agentKeyIdHex)),
+      subjectId: markToUuid(agentKeyIdBytes),
       responsibleId: parentId.subjectId,
       responsibleAuthMode: parentId.responsibleAuthMode,
       handle: null,
@@ -577,7 +696,7 @@ export async function verifySignInWithHome(
       agentKeyIdHex: assertion.agentKeyIdHex,
       spawnDepth: assertion.chain.length - 1,
       caps: currentCaps,
-      membershipValidUntilMs: Math.min(parentId.membershipValidUntilMs, lastLink.expiresAtMs),
+      membershipValidUntilMs: minValidUntilMs,
       rollEpoch: parentId.rollEpoch,
       rollRootHex: parentId.rollRootHex,
     },

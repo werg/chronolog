@@ -8,7 +8,7 @@
 import { rightPaths } from '@chronolog/authority/seats'
 import { changes, type Edit } from './changes.js'
 import { type PlaceKey, putEdits, type TreeExports } from './exports.js'
-import { type Answer, lazily, type NotShown, pathLimits, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
+import { type Answer, lazily, type NotShown, pathLimits, type SeatBinding, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
 import { StateParts } from './parts.js'
 import type { ShownRight } from './rights.js'
 import { TREE_WASM } from './tree-wasm.js'
@@ -239,12 +239,19 @@ export function checkWhole(root: Uint8Array, path: Path, proof: Uint8Array, valu
   }
 }
 
-/** What a log knows of one person: the fact that last wrote the seat, the ids of their devices' keys, and their cohorts with ends in minutes. */
+/** What a log knows of one person: the fact that last wrote the seat, the ids of their devices' keys, their cohorts with ends in minutes, and optional committed subject/handle digests. */
 export interface Seated {
   readonly fact: Uint8Array
   readonly seat: number
   readonly devices: readonly Uint8Array[]
   readonly cohorts: readonly (readonly [number: number, until: number])[]
+  readonly subject?: Uint8Array
+  readonly handle?: Uint8Array
+}
+
+export interface ShowSeatOptions {
+  readonly subject?: boolean
+  readonly handle?: boolean
 }
 
 const compare = (a: Uint8Array, b: Uint8Array): number => {
@@ -253,10 +260,16 @@ const compare = (a: Uint8Array, b: Uint8Array): number => {
 }
 function putSeated(args: Bytes, person: Seated): Bytes {
   if (person.fact.length !== 32 || person.devices.some(d => d.length !== 32)) throw new Error('SEAT_RECORD: ids have 32 bytes')
+  if (person.subject !== undefined && person.subject.length !== 32) throw new Error('SEAT_RECORD: subject digest has 32 bytes')
+  if (person.handle !== undefined && person.handle.length !== 32) throw new Error('SEAT_RECORD: handle digest has 32 bytes')
   args.put(person.fact).u32(person.seat).u32(person.devices.length)
   for (const device of [...person.devices].sort(compare)) args.put(device)
   args.u32(person.cohorts.length)
   for (const [number, until] of [...person.cohorts].sort((a, b) => a[0] - b[0])) args.u32(number).u32(until)
+  const flags = (person.subject !== undefined ? 1 : 0) | (person.handle !== undefined ? 2 : 0)
+  args.byte(flags)
+  if (person.subject !== undefined) args.put(person.subject)
+  if (person.handle !== undefined) args.put(person.handle)
   return args
 }
 
@@ -271,25 +284,27 @@ export function seatRecords(people: readonly (Seated & { readonly unnamed: Uint8
   return people.map((_, i) => out.slice(64 * i, 64 * (i + 1)))
 }
 
-/** The two slots of a seat that show one of its devices and one of its cohorts, or null if it has not both. */
-export function showSeat(person: Seated, device: Uint8Array, cohort: number): Uint8Array | null {
+/** The opened slots of a seat that show one of its devices, one of its cohorts, and optional committed subject/handle digests, or null if any requested slot is absent. */
+export function showSeat(person: Seated, device: Uint8Array, cohort: number, options?: ShowSeatOptions): Uint8Array | null {
   if (device.length !== 32) throw new Error('SEAT_RECORD: ids have 32 bytes')
+  const flags = (options?.subject ? 1 : 0) | (options?.handle ? 2 : 0)
   const module = host.load()
-  return module.call(putSeated(new Bytes().put(device).u32(cohort), person), (e, size) => e.show_seat(size)) === 1 ? module.output() : null
+  return module.call(putSeated(new Bytes().put(device).u32(cohort).byte(flags), person), (e, size) => e.show_seat(size)) === 1 ? module.output() : null
 }
 
-/** What `person` shows of a right they have through `cohort`, from the tree of the log's authority (`checkRight`), or null if their seat has not both. */
-export function showRight(tree: Tree, audience: string, person: Seated, device: Uint8Array, cohort: number): ShownRight | null {
-  const slots = showSeat(person, device, cohort)
+/** What `person` shows of a right they have through `cohort`, from the tree of the log's authority (`checkRight`), or null if their seat lacks any requested slot. */
+export function showRight(tree: Tree, audience: string, person: Seated, device: Uint8Array, cohort: number, options?: ShowSeatOptions): ShownRight | null {
+  const slots = showSeat(person, device, cohort, options)
   if (slots === null) return null
   const proof = tree.record(t => { for (const path of rightPaths(audience, person.seat, cohort)) t.get(path) })
   return { seat: person.seat, cohort, until: person.cohorts.find(c => c[0] === cohort)![1], slots, proof }
 }
 
-export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeKeyError, WitnessError, type WitnessLimits }
+export { type Answer, changes, type Edit, type NotShown, pathLimits, type SeatBinding, TreeKeyError, WitnessError, type WitnessLimits }
 /** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
 export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }, states?: boolean): StateParts => new StateParts(host.load(), keys, states)
 
+export { extractSeatsListWitness, seatHandleDigest, seatSubjectDigest, seatsMerkleSummary, type SeatsListWitness } from './seats-witness.js'
 export { valuesIn } from './values-in.js'
 export type { PlaceKey } from './exports.js'
 export type { NewPart, PartLink, PartPlace, PartsTree, StateParts, WholeAnswer } from './parts.js'

@@ -7,7 +7,7 @@ use p3_air::BaseAir;
 use p3_field::PrimeCharacteristicRing;
 use p3_field::coset::TwoAdicMultiplicativeCoset;
 use p3_uni_stark::{ConjecturedSecurity, OpeningShape, ProvenSecurity, StarkSecurityParams};
-use shown::*;
+use chronolog_zk_seat::*;
 use std::time::Instant;
 
 fn peak_mb() -> f64 {
@@ -21,9 +21,9 @@ fn peak_mb() -> f64 {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a[0].as_str() {
-        "vectors" => { print!("{}", shown::seat::vectors()); return; }
+        "vectors" => { print!("{}", chronolog_zk_seat::seat::vectors()); return; }
         "bulk" => {
-            for what in 0..3 { for n in [1000, 10_000, 100_000] { println!("{n} seats, {}: {:.1} ms", ["only the unnamed half", "4 slots anew", "8 slots anew"][what as usize], shown::seat::bulk(n, what)); } }
+            for what in 0..3 { for n in [1000, 10_000, 100_000] { println!("{n} seats, {}: {:.1} ms", ["only the unnamed half", "4 slots anew", "8 slots anew"][what as usize], chronolog_zk_seat::seat::bulk(n, what)); } }
             return;
         }
         "purse" => { purse(&a); return; }
@@ -32,14 +32,14 @@ fn main() {
     let depth: usize = a[2].parse().unwrap();
     let private = a.get(3).is_none_or(|x| x == "private");
     let runs: usize = a.get(4).map_or(9, |x| x.parse().unwrap());
-    let (shape, public, secret) = shown::sample::sample(&a[1], depth, private);
+    let (shape, public, secret) = chronolog_zk_seat::sample::sample(&a[1], depth, private);
     let n = |i: usize, or: usize| a.get(i).map_or(or, |x| x.parse().unwrap());
     let params = Params { log_blowup: n(5, PARAMS.log_blowup), queries: n(6, PARAMS.queries), work: n(7, PARAMS.work) };
     if a[0] == "sec" {
         let air = ShownAir::<Val>::new(shape, params.steps(shape));
         let rows = 8 * params.steps(shape);
         let lg = rows.ilog2() as usize;
-        let hf = shown::fri(params);
+        let hf = chronolog_zk_seat::fri(params);
         let combo = 1 + usize::from(!BaseAir::<Val>::main_next_row_columns(&air).is_empty());
         let p = StarkSecurityParams::from_air::<Val, Ch, _>(hf.security_regime(), &air, AirLayout::from_air::<Val>(&air),
             TwoAdicMultiplicativeCoset::new(Val::ONE, lg).unwrap(), 123, 128, combo, OpeningShape::hiding(4), hf.grinding_sites());
@@ -66,16 +66,16 @@ fn main() {
 
 /// shown purse <coins> <seats> <small> <large> <log blowup> <places> <work> <runs>
 fn purse(a: &[String]) {
-    use shown::purse::*;
+    use chronolog_zk_seat::purse::*;
     let n = |i: usize| a[i].parse::<usize>().unwrap();
     let form = Form { coins: n(1), seats: n(2), small: n(3), large: n(4) };
     let params = Params { log_blowup: n(5), queries: n(6), work: n(7) };
     let (public, secret) = sample(form);
     let air = PurseAir::<Val>::new(form, &public);
-    let hf = shown::fri(params);
+    let hf = chronolog_zk_seat::fri(params);
     let p = StarkSecurityParams::from_air::<Val, Ch, _>(hf.security_regime(), &air, AirLayout::from_air::<Val>(&air),
-        TwoAdicMultiplicativeCoset::new(Val::ONE, (shown::thin::ROWS * form.steps()).ilog2() as usize).unwrap(), 123, 128, 2, OpeningShape::hiding(4), hf.grinding_sites());
-    let bits = ProvenSecurity::compute_from_proof((shown::thin::ROWS * form.steps()).ilog2() as usize + 1, &p).security_bits();
+        TwoAdicMultiplicativeCoset::new(Val::ONE, (chronolog_zk_seat::thin::ROWS * form.steps()).ilog2() as usize).unwrap(), 123, 128, 2, OpeningShape::hiding(4), hf.grinding_sites());
+    let bits = ProvenSecurity::compute_from_proof((chronolog_zk_seat::thin::ROWS * form.steps()).ilog2() as usize + 1, &p).security_bits();
     let runs = n(8);
     if runs > 0 { assert_eq!(broken(form, &public, &table(form, &public, &secret)), Vec::<usize>::new(), "rows that an honest table breaks"); }
     let (mut ps, mut vs, mut size) = (vec![0.], vec![0.], 0);

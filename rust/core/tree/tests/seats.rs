@@ -23,7 +23,7 @@ fn seats_have_the_bytes_of_the_vectors() {
         devices.sort_unstable();
         let mut cohorts: Vec<(u32, u32)> = v["cohorts"].as_array().unwrap().iter().map(|c| (c[0].as_u64().unwrap() as u32, c[1].as_u64().unwrap() as u32)).collect();
         cohorts.sort_unstable();
-        let person = Person { fact: digest(&v["fact"]), seat: v["seat"].as_u64().unwrap() as u32, devices, cohorts };
+        let person = Person { fact: digest(&v["fact"]), seat: v["seat"].as_u64().unwrap() as u32, devices, cohorts, subject: None, handle: None };
         assert_eq!(person.slots().unwrap().root(), digest(&v["shown"]));
         let both = person.record(&hex(&v["unnamed"]).try_into().unwrap()).unwrap();
         assert_eq!(both.to_vec(), hex(&v["record"]));
@@ -52,6 +52,9 @@ fn the_half_without_a_name_has_the_bytes_of_the_vectors() {
     assert_eq!(uses.len(), all["keys"].as_object().unwrap().len());
     for (name, key) in uses {
         assert_eq!((digest(&all["keys"][name]), *blake3::hash(format!("chronolog/state-tree/v1/{name}").as_bytes()).as_bytes()), (key, key), "{name}");
+    }
+    for (name, key) in [("seat-subject", keys::SEAT_SUBJECT), ("seat-handle", keys::SEAT_HANDLE)] {
+        assert_eq!(*blake3::hash(format!("chronolog/state-tree/v1/{name}").as_bytes()).as_bytes(), key, "{name}");
     }
     let list = |name: &str| all[name].as_array().filter(|a| a.len() > 1).unwrap().clone();
     for v in list("secrets") {

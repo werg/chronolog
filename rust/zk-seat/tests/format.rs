@@ -1,8 +1,8 @@
 //! The prototype's lists are Chronolog's state tree, bit for bit, and its table gives the same digests.
 use chronolog_tree::{Edit, Key, Keys, StateKeys, Store, What, hash, keys, layout};
-use shown::list::*;
-use shown::sample::{noise, sample, NOW};
-use shown::{Val, trace};
+use chronolog_zk_seat::list::*;
+use chronolog_zk_seat::sample::{noise, sample, NOW};
+use chronolog_zk_seat::{Val, trace};
 
 fn in_the_tree(records: &[[u8; 64]], state_key: Option<&[u8; 32]>) -> [u8; 32] {
     let key = state_key.map(Key::root);
@@ -51,7 +51,7 @@ fn the_table_comes_to_the_same_root_and_mark() {
 #[test]
 #[cfg(not(debug_assertions))]
 fn bytes_in_proof_out() {
-    use shown::ffi::*;
+    use chronolog_zk_seat::ffi::*;
     for (kind, private) in [(0, 0), (1, 1), (2, 0), (2, 1), (3, 0)] {
         let size = shown_sample(kind, 6, private);
         let input = unsafe { std::slice::from_raw_parts(shown_at(), size) }.to_vec();

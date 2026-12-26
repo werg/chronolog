@@ -3,17 +3,24 @@ import { hexToBytes } from '@chronolog/canonical'
 import { memberChanging } from '@chronolog/crypto'
 import {
   AUDIENCE_CURRENT_MEMBER,
+  bytesToHex,
   createDeviceIdentity,
   createSignInChallenge,
   deriveFacetDeviceKey,
+  exportHomeVaultState,
   FULL_FACET_CAPS,
   HomeIdentity,
+  importHomeVaultState,
   MembershipRoll,
+  openZkSeatWitnessFromPublicSeats,
   READ_ONLY_FACET_CAPS,
+  rotateVaultChangingSecret,
+  rotateVaultLastingSecret,
   signAgentFacetSignIn,
   signFacetAgentDelegation,
   signNamedSignIn,
   signZkPseudonymSignIn,
+  verifyRollLog,
   verifySignInWithHome,
   verifyZkDeviceRevocation,
   type FacetCaps,
@@ -423,6 +430,196 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     )
     expect(laptopAfterBar.ok).toBe(false)
     if (!laptopAfterBar.ok) expect(laptopAfterBar.reason).toBe('pseudonym_barred')
+
+    roll.release()
+  }, 30_000)
+
+  it('replays signed Roll log deterministically, builds zero-leak local witnesses from PublicSeatsBundle, and supports emergency s_lasting rotation', async () => {
+    const now = Date.now()
+    const season = '2026-W52'
+    const seasonEndMs = now + 28 * DAY
+    const place = 'space:zero-leak'
+
+    const roll = MembershipRoll.create('roll-log-audit')
+    const vaultDev = createDeviceIdentity('ColdVault')
+    const dailyLaptop = createDeviceIdentity('DailyLaptop')
+    const bobDev = createDeviceIdentity('BobVault')
+
+    const alice = HomeIdentity.create({
+      homeLogId: 'home-alice-vault',
+      accountId: '44444444-4444-4444-8444-444444444444',
+      rollLogId: roll.rollLogId,
+      seat: 0,
+      handle: 'alice',
+      primaryDevice: vaultDev,
+      atMs: now,
+    })
+    const bob = HomeIdentity.create({
+      homeLogId: 'home-bob-vault',
+      accountId: '55555555-5555-4555-8555-555555555555',
+      rollLogId: roll.rollLogId,
+      seat: 1,
+      handle: 'bob',
+      primaryDevice: bobDev,
+      atMs: now,
+    })
+
+    roll.admitMember({
+      accountId: alice.home.accountId,
+      homeLogId: alice.home.homeLogId,
+      deviceKeyIdHex: vaultDev.homeSigning.keyIdHex,
+      changingDigest: alice.changingDigest,
+      lastingDigest: alice.lastingDigest,
+      paidUntilMs: now + 60 * DAY,
+      standing: true,
+      atMs: now,
+    })
+    roll.admitMember({
+      accountId: bob.home.accountId,
+      homeLogId: bob.home.homeLogId,
+      deviceKeyIdHex: bobDev.homeSigning.keyIdHex,
+      changingDigest: bob.changingDigest,
+      lastingDigest: bob.lastingDigest,
+      paidUntilMs: now + 60 * DAY,
+      standing: true,
+      atMs: now + 1000,
+    })
+
+    // 1. Signed Roll Log audit + deterministic replay + tamper detection
+    const logCheck = verifyRollLog(roll.log, roll.signerPublicKeyHex)
+    expect(logCheck.ok).toBe(true)
+    const replayed = MembershipRoll.fromLog(roll.log, { trustedSignerPublicKeyHex: roll.signerPublicKeyHex })
+    expect(replayed.latestPoint.authorityRootHex).toBe(roll.latestPoint.authorityRootHex)
+    expect(replayed.latestPoint.seatsRootHex).toBe(roll.latestPoint.seatsRootHex)
+    replayed.release()
+
+    // Tampering with a single entry breaks verification!
+    const tampered = roll.log.map((e, idx) => (idx === 0 ? { ...e, epoch: 999 } : e))
+    expect(verifyRollLog(tampered, roll.signerPublicKeyHex).ok).toBe(false)
+
+    // 2. Cold-Vault vs Daily-Driver separation
+    alice.home.addDevice(dailyLaptop, false, now)
+    expect(alice.home.deviceSecurityTier(vaultDev.deviceId)).toBe('vault_prover')
+    expect(alice.home.deviceSecurityTier(dailyLaptop.deviceId)).toBe('daily_delegated')
+    const facet = alice.home.createZkPseudonymFacet({ facetId: 'civic', label: 'Civic', slot: 0, atMs: now })
+    alice.home.grantDeviceFacet({ deviceId: vaultDev.deviceId, facetId: facet.facetId, role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
+    alice.home.grantDeviceFacet({ deviceId: dailyLaptop.deviceId, facetId: facet.facetId, role: 'delegated', caps: FULL_FACET_CAPS, atMs: now })
+    expect(alice.home.canDeviceProveDirectly(vaultDev.deviceId, facet.facetId, now)).toBe(true)
+    expect(alice.home.canDeviceProveDirectly(dailyLaptop.deviceId, facet.facetId, now)).toBe(false)
+
+    // 3. Zero-leak PublicSeatsBundle -> local witness derivation + proving!
+    const pubBundle = roll.exportPublicSeatsBundle()
+    // Ensure ZERO PII leaked into public bundle
+    expect(JSON.stringify(pubBundle)).not.toContain(alice.home.accountId)
+    expect(JSON.stringify(pubBundle)).not.toContain(alice.home.homeLogId)
+
+    const localWit = openZkSeatWitnessFromPublicSeats(pubBundle, 0, roll.signerPublicKeyHex)
+    expect(bytesToHex(localWit.listWitness.root)).toBe(roll.latestPoint.seatsRootHex)
+
+    // Tampered bundle is refused!
+    const tamperedBundle = {
+      ...pubBundle,
+      seats: pubBundle.seats.map((s, i) => (i === 0 ? { ...s, record64Hex: '00'.repeat(64) } : s)),
+    }
+    expect(() => openZkSeatWitnessFromPublicSeats(tamperedBundle, 0, roll.signerPublicKeyHex)).toThrow(/PUBLIC_SEATS_INVALID/)
+
+    // Mint credential directly from PublicSeatsBundle (no server witness fetch!)
+    const vaultState0 = exportHomeVaultState(roll.rollLogId, alice.secrets, { rotatedAtMs: now })
+    const dailyKey = deriveFacetDeviceKey(dailyLaptop.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season })
+    const sealed = await alice.home.sealDelegationForDevice({
+      facetId: facet.facetId,
+      targetDeviceId: dailyLaptop.deviceId,
+      targetDeviceFacetKey: dailyKey,
+      place,
+      season,
+      seasonEndMs,
+      publicSeatsBundle: pubBundle,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      secrets: importHomeVaultState(vaultState0),
+      validAtMs: now,
+    })
+
+    const ch = createSignInChallenge({
+      place,
+      audience: AUDIENCE_CURRENT_MEMBER,
+      rollLogId: roll.rollLogId,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      nowMs: now,
+    })
+    const opened = (await alice.home.openDelegatedFacet(dailyLaptop, facet.facetId, place, season))!
+    const ok1 = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: opened.bundle.credential, deviceFacetKey: opened.facetKeyPair }), { nowMs: now })
+    expect(ok1.ok).toBe(true)
+
+    // 4. Normal s_changing rotation preserves mark M
+    const rotChg = rotateVaultChangingSecret(vaultState0, now + 5000)
+    roll.rotateChangingSecret(0, rotChg.newChangingDigest, undefined, now + 5000)
+    const pubBundle2 = roll.exportPublicSeatsBundle()
+    const credAfterChg = await alice.home.mintZkFacetCredential({
+      facetId: facet.facetId,
+      targetDevice: { deviceId: vaultDev.deviceId, facetKeyPair: deriveFacetDeviceKey(vaultDev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season }) },
+      place,
+      season,
+      seasonEndMs,
+      publicSeatsBundle: pubBundle2,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      secrets: rotChg.secrets,
+      validAtMs: now + 5000,
+    })
+    expect(credAfterChg.markHex).toBe(sealed.credential.markHex)
+
+    // 5. Emergency s_lasting rotation (vault compromise): retires old mark M and yields fresh unlinkable M'!
+    const rotLast = rotateVaultLastingSecret(rotChg.vault, now + 10_000)
+    expect(rotLast.vault.lastingGeneration).toBe(2)
+    roll.rotateLastingSecret(0, rotLast.newChangingDigest, rotLast.newLastingDigest, undefined, now + 10_000)
+    const pubBundle3 = roll.exportPublicSeatsBundle()
+
+    // Old secrets CANNOT produce a valid STARK proof against the new Roll root (verifier MUST reject)!
+    const vaultKey = deriveFacetDeviceKey(vaultDev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season })
+    const forgedCred = await alice.home.mintZkFacetCredential({
+      facetId: facet.facetId,
+      targetDevice: { deviceId: vaultDev.deviceId, facetKeyPair: vaultKey },
+      place,
+      season,
+      seasonEndMs,
+      publicSeatsBundle: pubBundle3,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      secrets: rotChg.secrets, // stale s_lasting!
+      validAtMs: now + 10_000,
+    })
+    const ch3 = createSignInChallenge({
+      place,
+      audience: AUDIENCE_CURRENT_MEMBER,
+      rollLogId: roll.rollLogId,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      nowMs: now + 10_000,
+    })
+    const forgedCheck = await verifySignInWithHome(
+      ch3,
+      signZkPseudonymSignIn({ challenge: ch3, credential: forgedCred, deviceFacetKey: vaultKey }),
+      { nowMs: now + 10_000 },
+    )
+    expect(forgedCheck.ok).toBe(false)
+
+    // New secrets succeed and produce a brand new unlinkable mark M'!
+    const credFresh = await alice.home.mintZkFacetCredential({
+      facetId: facet.facetId,
+      targetDevice: { deviceId: vaultDev.deviceId, facetKeyPair: vaultKey },
+      place,
+      season,
+      seasonEndMs,
+      publicSeatsBundle: pubBundle3,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      secrets: rotLast.secrets,
+      validAtMs: now + 10_000,
+    })
+    const freshCheck = await verifySignInWithHome(
+      ch3,
+      signZkPseudonymSignIn({ challenge: ch3, credential: credFresh, deviceFacetKey: vaultKey }),
+      { nowMs: now + 10_000 },
+    )
+    expect(freshCheck.ok).toBe(true)
+    expect(credFresh.markHex).not.toBe(sealed.credential.markHex)
+    expect(verifyRollLog(roll.log, roll.signerPublicKeyHex).ok).toBe(true)
 
     roll.release()
   }, 30_000)

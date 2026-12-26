@@ -2,10 +2,10 @@
 //! Run at full speed: `cargo test --profile forge --test purse`.
 use p3_field::PrimeCharacteristicRing;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use shown::Val;
-use shown::purse::*;
-use shown::sample::noise;
-use shown::thin::ROWS;
+use chronolog_zk_seat::Val;
+use chronolog_zk_seat::purse::*;
+use chronolog_zk_seat::sample::noise;
+use chronolog_zk_seat::thin::ROWS;
 
 const F: Form = Form { coins: 5, seats: 4, small: 1, large: 2 };
 fn good(p: &Public, s: &Secret) -> bool {

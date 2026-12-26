@@ -1,7 +1,7 @@
 import { encodeLeft, AUDIENCE, type AudienceRow, encodeUnnamed, NO_END, parseAudience, SEATS } from '@chronolog/authority/seats'
 import { describe, expect, it } from 'vitest'
 import vectors from '../vectors/seats-v1.json' with { type: 'json' }
-import { type Seated, seatRecords, showRight, showSeat, Tree } from './index.js'
+import { type Seated, seatHandleDigest, seatRecords, seatSubjectDigest, showRight, showSeat, Tree } from './index.js'
 import { checkRight, type ShownRight } from './rights.js'
 
 const id = (n: number): Uint8Array => new Uint8Array(32).fill(n)
@@ -69,5 +69,41 @@ describe('a right shown by name', () => {
     expect(() => checkRight(root, { ...ask, audience: 'nobody' }, mine)).toThrow(/STATE_TREE/u)
     expect(() => checkRight(root.map(b => b ^ 1), ask, mine)).toThrow(/STATE_TREE/u)
     tree.release()
+  })
+
+  it('commits subject and optional handle digests into the seat slot tree under one authority root', () => {
+    const aliceSubject = seatSubjectDigest('11111111-1111-4111-8111-111111111111')
+    const bobSubject = seatSubjectDigest('22222222-2222-4222-8222-222222222222')
+    const aliceHandle = seatHandleDigest('alice')
+    const bobHandle = seatHandleDigest('bob')
+    const boundPeople: readonly Seated[] = [
+      { fact: id(210), seat: 0, devices: [id(11)], cohorts: [[7, NO_END]], subject: aliceSubject, handle: aliceHandle },
+      { fact: id(211), seat: 1, devices: [id(12)], cohorts: [[7, NO_END]], subject: bobSubject },
+    ]
+    const audience = parseAudience({ caps: ['write'], target: 'page', cohorts: { 7: NO_END }, bits: {}, lost: 5_000, left: encodeLeft({ since: 5_000, seats: [] }) })
+    const base = Tree.of({ [AUDIENCE]: { writers: audience }, [SEATS]: boundPeople.map(() => 0) })
+    const tree = base.with(seatRecords(boundPeople.map(p => ({ ...p, unnamed }))).map((record, i) => ({ path: [SEATS, i], record }))) as Tree
+    base.release()
+    try {
+      const root = tree.root
+      const alice3 = showRight(tree, 'writers', boundPeople[0]!, id(11), 7, { subject: true })!
+      const alice4 = showRight(tree, 'writers', boundPeople[0]!, id(11), 7, { subject: true, handle: true })!
+      const bob3 = showRight(tree, 'writers', boundPeople[1]!, id(12), 7, { subject: true })!
+      expect(showRight(tree, 'writers', boundPeople[1]!, id(12), 7, { subject: true, handle: true })).toBeNull()
+
+      expect(checkRight(root, { audience: 'writers', device: id(11), at: NOW * MIN, subject: aliceSubject }, alice3)).toEqual({ until: Number.MAX_SAFE_INTEGER, lost: 5_000, confirmed: true })
+      expect(checkRight(root, { audience: 'writers', device: id(11), at: NOW * MIN, subject: aliceSubject, handle: aliceHandle }, alice4)).toEqual({ until: Number.MAX_SAFE_INTEGER, lost: 5_000, confirmed: true })
+      expect(checkRight(root, { audience: 'writers', device: id(12), at: NOW * MIN, subject: bobSubject }, bob3)).toEqual({ until: Number.MAX_SAFE_INTEGER, lost: 5_000, confirmed: true })
+
+      // Wrong subject, wrong handle, or cross-seat splicing is refused
+      expect(() => checkRight(root, { audience: 'writers', device: id(11), at: NOW * MIN, subject: bobSubject }, alice3)).toThrow(/STATE_TREE/u)
+      expect(() => checkRight(root, { audience: 'writers', device: id(11), at: NOW * MIN, subject: aliceSubject, handle: bobHandle }, alice4)).toThrow(/STATE_TREE/u)
+      expect(() => checkRight(root, { audience: 'writers', device: id(12), at: NOW * MIN, subject: aliceSubject }, { ...bob3, slots: alice3.slots })).toThrow(/STATE_TREE/u)
+      // 3-slot proof cannot satisfy a 4-slot (subject + handle) ask or a 2-slot ask
+      expect(() => checkRight(root, { audience: 'writers', device: id(11), at: NOW * MIN, subject: aliceSubject, handle: aliceHandle }, alice3)).toThrow(/STATE_TREE/u)
+      expect(() => checkRight(root, { audience: 'writers', device: id(11), at: NOW * MIN }, alice3)).toThrow(/STATE_TREE/u)
+    } finally {
+      tree.release()
+    }
   })
 })

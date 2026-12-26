@@ -8,7 +8,8 @@ export async function cargoNotices(root, manifest, target) {
   const metadata = JSON.parse(execFileSync(process.execPath, ['tools/protocol-cargo.mjs', 'metadata', '--offline', '--locked',
     '--format-version', '1', '--manifest-path', manifest, '--filter-platform', target], { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }))
   const nodes = new Map(metadata.resolve.nodes.map(node => [node.id, node]))
-  const included = new Set(), queue = [metadata.resolve.root]
+  const roots = metadata.resolve.root ? [metadata.resolve.root] : (metadata.workspace_members ?? [])
+  const included = new Set(), queue = [...roots]
   for (let cursor = 0; cursor < queue.length; cursor++) {
     const id = queue[cursor]
     if (included.has(id)) continue

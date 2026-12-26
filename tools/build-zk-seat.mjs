@@ -1,0 +1,92 @@
+#!/usr/bin/env node
+// Builds packages/zk-seat/assets/zk-seat.wasm from rust/zk-seat with the pinned toolchain
+// (rust-toolchain.toml via tools/protocol-cargo.mjs) and writes its manifest
+// (packages/zk-seat/assets/zk-seat.manifest.json). `--check` rebuilds nothing: it fails when
+// rust/zk-seat (or rust/core/tree) sources or the committed wasm no longer match the manifest.
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import process from 'node:process'
+import console from 'node:console'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { builtHere, NOT_TO_COMMIT } from './lib/built-on.mjs'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const crate = join(root, 'rust/zk-seat')
+const wasmOut = join(root, 'packages/zk-seat/assets/zk-seat.wasm')
+const manifestPath = join(root, 'packages/zk-seat/assets/zk-seat.manifest.json')
+const TARGET = 'wasm32-wasip1'
+const FLAGS = '-C target-feature=+simd128'
+const EXPORTS = ['memory', 'shown_room', 'shown_at', 'shown_prove', 'shown_check']
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
+
+async function listRustSources(dir, prefix) {
+  const entries = await readdir(dir, { recursive: true })
+  return entries
+    .filter(f => f.endsWith('.rs'))
+    .map(f => `${prefix}/${f.replaceAll('\\', '/')}`)
+}
+
+async function sourceDigest() {
+  const files = [
+    'rust/zk-seat/Cargo.toml',
+    'rust/zk-seat/Cargo.lock',
+    'rust/core/tree/Cargo.toml',
+    ...(await listRustSources(join(crate, 'src'), 'rust/zk-seat/src')),
+    ...(await listRustSources(join(root, 'rust/core/tree/src'), 'rust/core/tree/src')),
+  ].sort()
+  const h = createHash('sha256').update(`${TARGET}\0${FLAGS}\0`)
+  for (const f of files) {
+    h.update(`${f}\0`).update((await readFile(join(root, f), 'utf8')).replaceAll('\r\n', '\n')).update('\0')
+  }
+  h.update((await readFile(join(root, 'rust-toolchain.toml'), 'utf8')).replaceAll('\r\n', '\n'))
+  return { files, sha256: h.digest('hex') }
+}
+
+if (process.argv.includes('--check')) {
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  const src = await sourceDigest()
+  const bytes = await readFile(wasmOut)
+  const problems = []
+  if (manifest.sourceSha256 !== src.sha256) problems.push('rust/zk-seat or rust/core/tree sources changed since zk-seat.wasm was built')
+  if (manifest.wasmSha256 !== sha256(bytes)) problems.push('zk-seat.wasm does not match its manifest')
+  if (problems.length > 0) {
+    console.error(`ZK_SEAT_WASM_STALE: ${problems.join('; ')}. Run: node tools/build-zk-seat.mjs`)
+    process.exit(1)
+  }
+  console.log('zk-seat.wasm is up to date', manifest.wasmSha256)
+} else {
+  const flags = `${FLAGS} --remap-path-prefix=${root}=/chronolog --remap-path-prefix=${process.env.CARGO_HOME ?? join(process.env.HOME ?? '', '.cargo')}=/cargo`
+  const result = spawnSync(process.execPath, [
+    'tools/protocol-cargo.mjs', 'build', '--locked', '--release', '--lib',
+    '--manifest-path', 'rust/zk-seat/Cargo.toml',
+    '--target', TARGET, '--features', 'wasm-simd',
+  ], { cwd: root, stdio: 'inherit', env: { ...process.env, RUSTFLAGS: flags } })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error('ZK_SEAT_WASM_BUILD_FAILED')
+  const builtPath = join(process.env.CARGO_TARGET_DIR ?? join(crate, 'target'), `${TARGET}/release/chronolog_zk_seat.wasm`)
+  const bytes = await readFile(builtPath)
+  const module = new globalThis.WebAssembly.Module(bytes)
+  const exported = new Set(globalThis.WebAssembly.Module.exports(module).map(e => e.name))
+  for (const name of EXPORTS) {
+    if (!exported.has(name)) throw new Error(`ZK_SEAT_WASM_EXPORT_MISSING: zk-seat.wasm has no ${name}`)
+  }
+  await mkdir(dirname(wasmOut), { recursive: true })
+  await writeFile(wasmOut, bytes)
+  const src = await sourceDigest()
+  const toolchain = /^channel\s*=\s*"([^"]+)"/m.exec(await readFile(join(root, 'rust-toolchain.toml'), 'utf8'))?.[1]
+  const manifest = {
+    format: 'chronolog-zk-seat-wasm/v1',
+    toolchain,
+    target: TARGET,
+    flags: FLAGS,
+    features: ['wasm-simd'],
+    sources: src.files,
+    sourceSha256: src.sha256,
+    wasmSha256: sha256(bytes),
+  }
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+  console.log('zk-seat.wasm', bytes.length, manifest.wasmSha256)
+  if (!builtHere) console.warn(NOT_TO_COMMIT)
+}

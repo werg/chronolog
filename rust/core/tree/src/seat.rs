@@ -12,13 +12,16 @@ pub const NO_END: u32 = u32::MAX;
 pub const SLOTS: usize = 4;
 pub const MAX_STEPS: usize = 11;
 
-/// What a log knows of one person: the fact that last wrote the seat, their devices in ascending order, their cohorts by number.
+/// What a log knows of one person: the fact that last wrote the seat, their devices in ascending order, their cohorts by number,
+/// and optional salted subject (e.g. accountId) and handle digests committed under the same slot root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Person {
     pub fact: Digest,
     pub seat: u32,
     pub devices: Vec<Digest>,
     pub cohorts: Vec<(u32, u32)>,
+    pub subject: Option<Digest>,
+    pub handle: Option<Digest>,
 }
 
 /// One slot as somebody shows it: its salt, its place among the slots, and the digests beside its way up.
@@ -50,19 +53,31 @@ fn device_slot(salt: &Digest, device: &Digest) -> Digest {
 fn cohort_slot(salt: &Digest, cohort: u32, until: u32) -> Digest {
     node(&keys::SEAT_COHORT, &block(salt, &[cohort, until]))
 }
+fn subject_slot(salt: &Digest, subject: &Digest) -> Digest {
+    pair(&keys::SEAT_SUBJECT, salt, subject)
+}
+fn handle_slot(salt: &Digest, handle: &Digest) -> Digest {
+    pair(&keys::SEAT_HANDLE, salt, handle)
+}
 
-/// A seat's slots, devices first, then cohorts, then empty ones up to a power of two; sorted by digest, so that a place says nothing.
+/// A seat's slots, devices first, then cohorts, then optional subject and handle, then empty ones up to a power of two; sorted by digest, so that a place says nothing.
 pub struct Slots {
     /// digest, salt and number before sorting
     all: Vec<(Digest, Digest, u32)>,
     devices: u32,
+    subject_at: Option<u32>,
+    handle_at: Option<u32>,
 }
 
 impl Person {
     /// `None` for a person who is written down wrongly: devices or cohorts twice or out of order, or more of them than slots.
     pub fn slots(&self) -> Option<Slots> {
         let ordered = self.devices.windows(2).all(|two| two[0] < two[1]) && self.cohorts.windows(2).all(|two| two[0].0 < two[1].0);
-        let count = (self.devices.len() + self.cohorts.len()).max(SLOTS).next_power_of_two();
+        let base = self.devices.len() + self.cohorts.len();
+        let subject_at = self.subject.map(|_| base);
+        let handle_at = self.handle.map(|_| base + usize::from(self.subject.is_some()));
+        let used = base + usize::from(self.subject.is_some()) + usize::from(self.handle.is_some());
+        let count = used.max(SLOTS).next_power_of_two();
         if !ordered || count > 1 << (MAX_STEPS - 1) {
             return None;
         }
@@ -70,16 +85,27 @@ impl Person {
         let mut all: Vec<_> = (0..count)
             .map(|i| {
                 let salt = salt(&seed, i as u32);
-                let digest = match (self.devices.get(i), self.cohorts.get(i.wrapping_sub(self.devices.len()))) {
-                    (Some(device), _) => device_slot(&salt, device),
-                    (None, Some(&(cohort, until))) => cohort_slot(&salt, cohort, until),
-                    (None, None) => node(&keys::SEAT_EMPTY, &block(&salt, &[])),
+                let digest = if let Some(device) = self.devices.get(i) {
+                    device_slot(&salt, device)
+                } else if let Some(&(cohort, until)) = self.cohorts.get(i.wrapping_sub(self.devices.len())) {
+                    cohort_slot(&salt, cohort, until)
+                } else if subject_at == Some(i) {
+                    subject_slot(&salt, self.subject.as_ref().unwrap())
+                } else if handle_at == Some(i) {
+                    handle_slot(&salt, self.handle.as_ref().unwrap())
+                } else {
+                    node(&keys::SEAT_EMPTY, &block(&salt, &[]))
                 };
                 (digest, salt, i as u32)
             })
             .collect();
         all.sort_unstable();
-        Some(Slots { all, devices: self.devices.len() as u32 })
+        Some(Slots {
+            all,
+            devices: self.devices.len() as u32,
+            subject_at: subject_at.map(|n| n as u32),
+            handle_at: handle_at.map(|n| n as u32),
+        })
     }
 
     /// The 64 bytes that stand in the list for this person, with `unnamed` as the record behind the half without a name.
@@ -96,6 +122,23 @@ impl Person {
         let cohort = self.cohorts.binary_search_by_key(&cohort, |c| c.0).ok()? as u32;
         let slots = self.slots()?;
         Some((slots.open(device), slots.open(slots.devices + cohort)))
+    }
+
+    /// What this person's device shows for one of its cohorts together with its optional committed subject and/or handle slots.
+    pub fn show_bound(&self, device: &Digest, cohort: u32, with_subject: bool, with_handle: bool) -> Option<Vec<Opened>> {
+        let device = self.devices.binary_search(device).ok()? as u32;
+        let cohort = self.cohorts.binary_search_by_key(&cohort, |c| c.0).ok()? as u32;
+        let slots = self.slots()?;
+        let mut out = Vec::with_capacity(2 + usize::from(with_subject) + usize::from(with_handle));
+        out.push(slots.open(device));
+        out.push(slots.open(slots.devices + cohort));
+        if with_subject {
+            out.push(slots.open(slots.subject_at?));
+        }
+        if with_handle {
+            out.push(slots.open(slots.handle_at?));
+        }
+        Some(out)
     }
 }
 
@@ -137,6 +180,55 @@ pub fn in_slots(root: &Digest, slots: &(Opened, Opened), device: &Digest, cohort
         && up(cohort_slot(&slots.1.salt, cohort, until), &slots.1)
 }
 
+/// Whether `device` stands under this root of slots with `cohort` until `until`, and any requested `subject` and/or `handle` digest.
+/// Slot order is fixed by the caller's ask (`[device, cohort, subject?, handle?]`) and each kind uses its own hash key.
+pub fn in_slots_bound(
+    root: &Digest,
+    slots: &[Opened],
+    device: &Digest,
+    cohort: u32,
+    until: u32,
+    subject: Option<&Digest>,
+    handle: Option<&Digest>,
+) -> bool {
+    let expected = 2 + usize::from(subject.is_some()) + usize::from(handle.is_some());
+    if slots.len() != expected {
+        return false;
+    }
+    let steps = slots[0].beside.len();
+    if !(2..MAX_STEPS).contains(&steps) || !slots.iter().all(|s| s.beside.len() == steps) {
+        return false;
+    }
+    let up = |digest, slot: &Opened| climb(&keys::SEAT_INNER, digest, slot.at, &slot.beside) == Some(*root);
+    if !up(device_slot(&slots[0].salt, device), &slots[0]) || !up(cohort_slot(&slots[1].salt, cohort, until), &slots[1]) {
+        return false;
+    }
+    let mut idx = 2;
+    if let Some(subj) = subject {
+        if !up(subject_slot(&slots[idx].salt, subj), &slots[idx]) {
+            return false;
+        }
+        idx += 1;
+    }
+    if let Some(h) = handle {
+        if !up(handle_slot(&slots[idx].salt, h), &slots[idx]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Opened slots of one seat as bytes: how many steps (1), then for each the place (4), the salt and the digests beside its way (32 each).
+pub fn slots_slice_bytes(slots: &[Opened]) -> Vec<u8> {
+    let mut out = alloc::vec![slots[0].beside.len() as u8];
+    for slot in slots {
+        out.extend(slot.at.to_le_bytes());
+        out.extend(slot.salt);
+        out.extend(slot.beside.iter().flatten());
+    }
+    out
+}
+
 /// Two opened slots of one seat as bytes: how many steps (1), then for each the place (4), the salt and the digests beside its way (32 each).
 pub fn slots_bytes(slots: &(Opened, Opened)) -> Vec<u8> {
     let mut out = alloc::vec![slots.0.beside.len() as u8];
@@ -147,11 +239,12 @@ pub fn slots_bytes(slots: &(Opened, Opened)) -> Vec<u8> {
     }
     out
 }
-/// `None` for bytes that are not exactly two slots.
-pub fn read_slots(bytes: &[u8]) -> Option<(Opened, Opened)> {
+
+/// `None` for bytes that are not exactly `count` slots.
+pub fn read_slots_n(bytes: &[u8], count: usize) -> Option<Vec<Opened>> {
     let (&steps, rest) = bytes.split_first()?;
     let (steps, size) = (steps as usize, 36 + 32 * steps as usize);
-    if !(2..MAX_STEPS).contains(&steps) || rest.len() != 2 * size {
+    if count == 0 || !(2..MAX_STEPS).contains(&steps) || rest.len() != count * size {
         return None;
     }
     let slot = |bytes: &[u8]| Opened {
@@ -159,7 +252,15 @@ pub fn read_slots(bytes: &[u8]) -> Option<(Opened, Opened)> {
         salt: bytes[4..36].try_into().unwrap(),
         beside: bytes[36..].chunks_exact(32).map(|digest| digest.try_into().unwrap()).collect(),
     };
-    Some((slot(&rest[..size]), slot(&rest[size..])))
+    Some((0..count).map(|i| slot(&rest[i * size..(i + 1) * size])).collect())
+}
+
+/// `None` for bytes that are not exactly two slots.
+pub fn read_slots(bytes: &[u8]) -> Option<(Opened, Opened)> {
+    let mut slots = read_slots_n(bytes, 2)?;
+    let second = slots.pop()?;
+    let first = slots.pop()?;
+    Some((first, second))
 }
 
 /// Evidence for a right by name: the seat's place in the list, the half without a name as a digest, the root of its slots, and two of them.
@@ -246,7 +347,14 @@ mod tests {
     fn person(seat: u32, devices: u32, cohorts: u32) -> Person {
         let mut devices: Vec<_> = (0..devices).map(|n| id(seat * 100 + n)).collect();
         devices.sort_unstable();
-        Person { fact: id(9_000 + seat), seat, devices, cohorts: (0..cohorts).map(|n| (n * 3, if n == 1 { 29_800_000 } else { NO_END })).collect() }
+        Person {
+            fact: id(9_000 + seat),
+            seat,
+            devices,
+            cohorts: (0..cohorts).map(|n| (n * 3, if n == 1 { 29_800_000 } else { NO_END })).collect(),
+            subject: None,
+            handle: None,
+        }
     }
 
     #[test]
@@ -304,5 +412,49 @@ mod tests {
         assert!(Person { cohorts: alloc::vec![(4, 1), (4, 2)], ..good.clone() }.slots().is_none());
         assert!(Person { cohorts: (0..1023).map(|n| (n, NO_END)).collect(), ..good.clone() }.slots().is_none());
         assert_eq!(Person { cohorts: (0..1022).map(|n| (n, NO_END)).collect(), ..good }.slots().unwrap().all.len(), 1024);
+    }
+
+    #[test]
+    fn subject_and_handle_slots_are_bound_and_domain_separated() {
+        let subj_a = id(50_001);
+        let subj_b = id(50_002);
+        let handle_a = id(60_001);
+        let handle_b = id(60_002);
+        let mut a = person(0, 2, 2);
+        a.subject = Some(subj_a);
+        a.handle = Some(handle_a);
+        let mut b = person(1, 1, 2);
+        b.subject = Some(subj_b);
+
+        let root_a = a.slots().unwrap().root();
+        let root_b = b.slots().unwrap().root();
+        let dev_a = a.devices[0];
+        let dev_b = b.devices[0];
+
+        // 3 slots: device + cohort + subject
+        let slots3 = a.show_bound(&dev_a, 0, true, false).unwrap();
+        let bytes3 = slots_slice_bytes(&slots3);
+        assert_eq!(read_slots_n(&bytes3, 3).as_ref(), Some(&slots3));
+        assert_eq!(read_slots_n(&bytes3, 2), None);
+        assert!(in_slots_bound(&root_a, &slots3, &dev_a, 0, NO_END, Some(&subj_a), None));
+        assert!(!in_slots_bound(&root_a, &slots3, &dev_a, 0, NO_END, Some(&subj_b), None));
+        // Swapping device and subject slots fails because SEAT_DEVICE != SEAT_SUBJECT
+        assert!(!in_slots_bound(&root_a, &[slots3[2].clone(), slots3[1].clone(), slots3[0].clone()], &subj_a, 0, NO_END, Some(&dev_a), None));
+
+        // 4 slots: device + cohort + subject + handle
+        let slots4 = a.show_bound(&dev_a, 0, true, true).unwrap();
+        let bytes4 = slots_slice_bytes(&slots4);
+        assert_eq!(read_slots_n(&bytes4, 4).as_ref(), Some(&slots4));
+        assert!(in_slots_bound(&root_a, &slots4, &dev_a, 0, NO_END, Some(&subj_a), Some(&handle_a)));
+        assert!(!in_slots_bound(&root_a, &slots4, &dev_a, 0, NO_END, Some(&subj_a), Some(&handle_b)));
+        // Swapping subject and handle slots fails because SEAT_SUBJECT != SEAT_HANDLE
+        assert!(!in_slots_bound(&root_a, &[slots4[0].clone(), slots4[1].clone(), slots4[3].clone(), slots4[2].clone()], &dev_a, 0, NO_END, Some(&handle_a), Some(&subj_a)));
+
+        // Seat without handle refuses show_bound(..., with_handle = true)
+        assert!(b.show_bound(&dev_b, 0, true, true).is_none());
+        let b_slots3 = b.show_bound(&dev_b, 0, true, false).unwrap();
+        assert!(in_slots_bound(&root_b, &b_slots3, &dev_b, 0, NO_END, Some(&subj_b), None));
+        // Mixing seat A's subject slot into seat B fails
+        assert!(!in_slots_bound(&root_b, &[b_slots3[0].clone(), b_slots3[1].clone(), slots3[2].clone()], &dev_b, 0, NO_END, Some(&subj_a), None));
     }
 }

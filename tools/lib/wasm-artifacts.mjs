@@ -1,0 +1,169 @@
+#!/usr/bin/env node
+// Single source of truth for every WebAssembly / manifest artifact bundled into
+// `@chronolog/peer-session`, its canonical workspace source path, its tarball
+// export path, and the Cargo manifest + target used for offline license notices
+// (`tools/lib/cargo-notices.mjs`) and CI crate prefetching (`--fetch`).
+import { execFileSync } from 'node:child_process'
+import { resolve } from 'node:path'
+import process from 'node:process'
+import { fileURLToPath } from 'node:url'
+import { cargoNotices } from './cargo-notices.mjs'
+
+/**
+ * @typedef {object} WasmArtifact
+ * @property {string} id
+ * @property {string} workspacePath
+ * @property {string} tarballPath
+ * @property {string} exportPath
+ * @property {string} [cargoManifest]
+ * @property {string} [cargoLock]
+ * @property {string} [target]
+ * @property {readonly string[]} [extraInputs]
+ */
+
+/** @type {readonly WasmArtifact[]} */
+export const WASM_ARTIFACTS = [
+  {
+    id: 'sqlite-cas.wasm',
+    workspacePath: 'packages/sqlite-cas/wasm/sqlite-cas.wasm',
+    tarballPath: 'wasm/sqlite-cas.wasm',
+    exportPath: './sqlite-cas.wasm',
+  },
+  {
+    id: 'sqlite-cas-manifest.json',
+    workspacePath: 'packages/sqlite-cas/wasm/manifest.json',
+    tarballPath: 'wasm/manifest.json',
+    exportPath: './sqlite-cas-manifest.json',
+  },
+  {
+    id: 'mldsa65.wasm',
+    workspacePath: 'packages/protocol/wasm/mldsa65.wasm',
+    tarballPath: 'wasm/mldsa65.wasm',
+    exportPath: './mldsa65.wasm',
+    cargoManifest: 'rust/mldsa-wasm/Cargo.toml',
+    cargoLock: 'rust/mldsa-wasm/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
+  {
+    id: 'state-tree.wasm',
+    workspacePath: 'packages/state-tree/wasm/tree.wasm',
+    tarballPath: 'wasm/state-tree.wasm',
+    exportPath: './state-tree.wasm',
+    cargoManifest: 'rust/core/Cargo.toml',
+    cargoLock: 'rust/core/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
+  {
+    id: 'tree-check.wasm',
+    workspacePath: 'packages/state-tree/wasm/tree-check.wasm',
+    tarballPath: 'wasm/tree-check.wasm',
+    exportPath: './tree-check.wasm',
+    cargoManifest: 'rust/core/Cargo.toml',
+    cargoLock: 'rust/core/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
+  {
+    id: 'engine.wasm',
+    workspacePath: 'packages/materializer/wasm/engine.wasm',
+    tarballPath: 'wasm/engine.wasm',
+    exportPath: './engine.wasm',
+    cargoManifest: 'protocols/Cargo.toml',
+    cargoLock: 'protocols/Cargo.lock',
+    extraInputs: ['protocols/abi/Cargo.toml'],
+    target: 'wasm32-wasip1',
+  },
+  {
+    id: 'zk-seat.wasm',
+    workspacePath: 'packages/zk-seat/assets/zk-seat.wasm',
+    tarballPath: 'wasm/zk-seat.wasm',
+    exportPath: './zk-seat.wasm',
+    cargoManifest: 'rust/zk-seat/Cargo.toml',
+    cargoLock: 'rust/zk-seat/Cargo.lock',
+    target: 'wasm32-wasip1',
+  },
+  {
+    id: 'receipt-verifier-metered.wasm',
+    workspacePath: 'packages/materializer/assets/receipt-verifier-metered.wasm',
+    tarballPath: 'wasm/receipt-verifier-metered.wasm',
+    exportPath: './receipt-verifier-metered.wasm',
+    cargoManifest: 'proofs/wasi/Cargo.toml',
+    cargoLock: 'proofs/wasi/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
+  {
+    id: 'sp1-receipt-verifier-metered.wasm',
+    workspacePath: 'packages/materializer/assets/sp1-receipt-verifier-metered.wasm',
+    tarballPath: 'wasm/sp1-receipt-verifier-metered.wasm',
+    exportPath: './sp1-receipt-verifier-metered.wasm',
+    cargoManifest: 'proofs/wasi/sp1/verifier/Cargo.toml',
+    cargoLock: 'proofs/wasi/sp1/verifier/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
+]
+
+/** Deduplicated Cargo manifests + targets backing bundled WASM artifacts. */
+export const WASM_CARGO_MANIFESTS = (() => {
+  /** @type {Map<string, { readonly manifest: string; readonly lock: string; readonly target: string }>} */
+  const seen = new Map()
+  for (const artifact of WASM_ARTIFACTS) {
+    if (!artifact.cargoManifest || !artifact.target) continue
+    const key = `${artifact.cargoManifest}\0${artifact.target}`
+    if (!seen.has(key)) {
+      seen.set(key, {
+        manifest: artifact.cargoManifest,
+        lock: artifact.cargoLock ?? artifact.cargoManifest.replace(/Cargo\.toml$/u, 'Cargo.lock'),
+        target: artifact.target,
+      })
+    }
+  }
+  return [...seen.values()]
+})()
+
+/** Repository-relative input files for provenance tracking of all bundled WASM artifacts. */
+export function wasmArtifactInputs() {
+  /** @type {Set<string>} */
+  const set = new Set(['tools/lib/wasm-artifacts.mjs'])
+  for (const artifact of WASM_ARTIFACTS) {
+    set.add(artifact.workspacePath)
+    if (artifact.cargoManifest) set.add(artifact.cargoManifest)
+    if (artifact.cargoLock) set.add(artifact.cargoLock)
+    for (const extra of artifact.extraInputs ?? []) set.add(extra)
+  }
+  return [...set].sort()
+}
+
+/** Package `exports` entries for all bundled WASM / manifest subpaths. */
+export function wasmExportMap() {
+  return Object.fromEntries(WASM_ARTIFACTS.map(artifact => [artifact.exportPath, `./${artifact.tarballPath}`]))
+}
+
+/** Collect third-party Cargo notices for every Rust crate compiled into a bundled WASM artifact. */
+export async function wasmCargoNotices(root) {
+  const parts = []
+  for (const { manifest, target } of WASM_CARGO_MANIFESTS) {
+    parts.push(await cargoNotices(root, manifest, target))
+  }
+  return parts.join('\n')
+}
+
+const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+if (isMain) {
+  const root = resolve(import.meta.dirname, '../..')
+  if (process.argv.includes('--fetch')) {
+    const manifests = [...new Set(WASM_CARGO_MANIFESTS.map(m => m.manifest))]
+    for (const manifest of manifests) {
+      process.stdout.write(`Fetching locked Cargo crates for ${manifest}...\n`)
+      execFileSync(process.execPath, ['tools/protocol-cargo.mjs', 'fetch', '--locked', '--manifest-path', manifest], {
+        cwd: root,
+        stdio: 'inherit',
+      })
+    }
+  } else if (process.argv.includes('--list-manifests')) {
+    for (const manifest of [...new Set(WASM_CARGO_MANIFESTS.map(m => m.manifest))]) {
+      process.stdout.write(`${manifest}\n`)
+    }
+  } else {
+    process.stderr.write('Usage: node tools/lib/wasm-artifacts.mjs [--fetch | --list-manifests]\n')
+    process.exit(1)
+  }
+}

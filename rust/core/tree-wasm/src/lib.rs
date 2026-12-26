@@ -167,19 +167,52 @@ pub extern "C" fn seated(size: usize) -> i32 {
     )
 }
 
+/// `record (64) ‖ device (32) ‖ cohort (4) ‖ end (4) ‖ flags (1) ‖ [subject (32)] ‖ [handle (32)] ‖ slots`.
+/// Gives 1 if the seat commits to this device, cohort until then, and every requested subject/handle digest; 0 if not.
+#[no_mangle]
+pub extern "C" fn seated_bound(size: usize) -> i32 {
+    call(
+        size,
+        |args| {
+            let record = args.take(64)?;
+            let device: [u8; 32] = args.take(32)?.try_into().unwrap();
+            let cohort = args.size()? as u32;
+            let until = args.size()? as u32;
+            let flags = args.take(1)?[0];
+            if flags & !3 != 0 {
+                return Err(Error::Edit("unknown seat binding flags"));
+            }
+            let subject: Option<[u8; 32]> = if flags & 1 != 0 { Some(args.take(32)?.try_into().unwrap()) } else { None };
+            let handle: Option<[u8; 32]> = if flags & 2 != 0 { Some(args.take(32)?.try_into().unwrap()) } else { None };
+            Ok((record, device, cohort, until, subject, handle, args.rest()))
+        },
+        |_, (record, device, cohort, until, subject, handle, slots), _| {
+            let expected = 2 + usize::from(subject.is_some()) + usize::from(handle.is_some());
+            let slots = seat::read_slots_n(slots, expected).ok_or(Error::Witness("these are not the asked slots of a seat"))?;
+            Ok(seat::in_slots_bound(&record[32..].try_into().unwrap(), &slots, &device, cohort, until, subject.as_ref(), handle.as_ref()) as i32)
+        },
+    )
+}
+
 #[cfg(feature = "change")]
 mod change {
     use super::*;
     use chronolog_tree::seat::Person;
 
     impl<'a> Args<'a> {
-        /// `fact (32) ‖ seat (4) ‖ count (4) ‖ devices (32 each) ‖ count (4) ‖ cohorts (number, end: 4 each)`, both in ascending order.
+        /// `fact (32) ‖ seat (4) ‖ count (4) ‖ devices (32 each) ‖ count (4) ‖ cohorts (number, end: 4 each) ‖ flags (1) ‖ [subject (32)] ‖ [handle (32)]`, devices and cohorts in ascending order.
         fn person(&mut self) -> Result<Person> {
             let (fact, seat) = (self.take(32)?.try_into().unwrap(), self.size()? as u32);
             let some = |count: usize| if count > 1 << 10 { Err(Error::Edit("a seat with more than 1,024 slots")) } else { Ok(count) };
             let devices = (0..some(self.size()?)?).map(|_| Ok(self.take(32)?.try_into().unwrap())).collect::<Result<_>>()?;
             let cohorts = (0..some(self.size()?)?).map(|_| Ok((self.size()? as u32, self.size()? as u32))).collect::<Result<_>>()?;
-            Ok(Person { fact, seat, devices, cohorts })
+            let flags = self.take(1)?[0];
+            if flags & !3 != 0 {
+                return Err(Error::Edit("unknown seat binding flags"));
+            }
+            let subject = if flags & 1 != 0 { Some(self.take(32)?.try_into().unwrap()) } else { None };
+            let handle = if flags & 2 != 0 { Some(self.take(32)?.try_into().unwrap()) } else { None };
+            Ok(Person { fact, seat, devices, cohorts, subject, handle })
         }
     }
     const WRONG: Error = Error::Edit("a seat with a device or cohort twice, out of order, or with more than 1,024 slots");
@@ -204,15 +237,32 @@ mod change {
             },
         )
     }
-    /// `device (32) ‖ cohort (4) ‖ person`: the two slots that show it. Gives 0 if the seat has not both.
+    /// `device (32) ‖ cohort (4) ‖ include_flags (1) ‖ person`: the slots that show it. Gives 0 if the seat lacks any requested slot.
     #[no_mangle]
     pub extern "C" fn show_seat(size: usize) -> i32 {
-        call(size, |args| Ok((args.take(32)?.try_into().unwrap(), args.size()? as u32, args.person()?)), |_, (device, cohort, person), out| {
-            person.slots().ok_or(WRONG)?;
-            let Some(slots) = person.show(&device, cohort) else { return Ok(0) };
-            *out = seat::slots_bytes(&slots);
-            Ok(1)
-        })
+        call(
+            size,
+            |args| {
+                let device: [u8; 32] = args.take(32)?.try_into().unwrap();
+                let cohort = args.size()? as u32;
+                let flags = args.take(1)?[0];
+                if flags & !3 != 0 {
+                    return Err(Error::Edit("unknown seat binding flags"));
+                }
+                Ok((device, cohort, flags, args.person()?))
+            },
+            |_, (device, cohort, flags, person), out| {
+                person.slots().ok_or(WRONG)?;
+                if flags == 0 {
+                    let Some(slots) = person.show(&device, cohort) else { return Ok(0) };
+                    *out = seat::slots_bytes(&slots);
+                } else {
+                    let Some(slots) = person.show_bound(&device, cohort, flags & 1 != 0, flags & 2 != 0) else { return Ok(0) };
+                    *out = seat::slots_slice_bytes(&slots);
+                }
+                Ok(1)
+            },
+        )
     }
 
     pub(super) type Change<'a> = (Vec<Vec<u8>>, What<'a>);

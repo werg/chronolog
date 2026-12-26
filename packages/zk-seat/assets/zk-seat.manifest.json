@@ -1,0 +1,40 @@
+{
+  "format": "chronolog-zk-seat-wasm/v1",
+  "toolchain": "1.94.1",
+  "target": "wasm32-wasip1",
+  "flags": "-C target-feature=+simd128",
+  "features": [
+    "wasm-simd"
+  ],
+  "sources": [
+    "rust/core/tree/Cargo.toml",
+    "rust/core/tree/src/allowance.rs",
+    "rust/core/tree/src/cbor.rs",
+    "rust/core/tree/src/dense.rs",
+    "rust/core/tree/src/hash.rs",
+    "rust/core/tree/src/keys.rs",
+    "rust/core/tree/src/layout.rs",
+    "rust/core/tree/src/lib.rs",
+    "rust/core/tree/src/nodes.rs",
+    "rust/core/tree/src/nodes/differ.rs",
+    "rust/core/tree/src/nodes/tests.rs",
+    "rust/core/tree/src/nodes/whole.rs",
+    "rust/core/tree/src/seat.rs",
+    "rust/core/tree/src/store.rs",
+    "rust/core/tree/src/witness.rs",
+    "rust/zk-seat/Cargo.lock",
+    "rust/zk-seat/Cargo.toml",
+    "rust/zk-seat/src/circuit.rs",
+    "rust/zk-seat/src/ffi.rs",
+    "rust/zk-seat/src/lib.rs",
+    "rust/zk-seat/src/list.rs",
+    "rust/zk-seat/src/main.rs",
+    "rust/zk-seat/src/plan.rs",
+    "rust/zk-seat/src/purse.rs",
+    "rust/zk-seat/src/sample.rs",
+    "rust/zk-seat/src/seat.rs",
+    "rust/zk-seat/src/thin.rs"
+  ],
+  "sourceSha256": "0a64befd1db52d0aedfbcc1e43ede57ffcefb762e0360bad37eb8912a56f0243",
+  "wasmSha256": "94689873ef61791ace9bbce050af4f9192908254da18b931d2fe2c069ffab9c3"
+}

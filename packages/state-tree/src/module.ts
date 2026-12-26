@@ -49,6 +49,13 @@ export interface CheckExports {
   release(tree: number): void
   nodes(): number
   seated(size: number): number
+  seated_bound(size: number): number
+}
+
+/** Optional subject and/or handle digests verified alongside a seat's device and cohort slots. */
+export interface SeatBinding {
+  readonly subject?: Uint8Array
+  readonly handle?: Uint8Array
 }
 
 /** What `get` calls the kinds from 3 on. */
@@ -140,10 +147,20 @@ export class TreeModule<E extends CheckExports = CheckExports> {
     }
   }
 
-  /** Whether the seat with this record has the device (its key's id) and the cohort until `until` (minutes), as `slots` shows. */
-  seated(record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array): boolean {
+  /** Whether the seat with this record has the device (its key's id), the cohort until `until` (minutes), and any requested subject/handle binding, as `slots` shows. */
+  seated(record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array, bound?: SeatBinding): boolean {
     if (record.length !== 64 || device.length !== 32) throw new Error('SEAT_RECORD: a record has 64 bytes, and a key id 32')
-    return this.call(new Bytes().put(record).put(device).u32(cohort).u32(until).put(slots), (e, size) => e.seated(size)) === 1
+    if (bound?.subject === undefined && bound?.handle === undefined) {
+      return this.call(new Bytes().put(record).put(device).u32(cohort).u32(until).put(slots), (e, size) => e.seated(size)) === 1
+    }
+    if (bound.subject !== undefined && bound.subject.length !== 32) throw new Error('SEAT_RECORD: a subject digest has 32 bytes')
+    if (bound.handle !== undefined && bound.handle.length !== 32) throw new Error('SEAT_RECORD: a handle digest has 32 bytes')
+    const flags = (bound.subject !== undefined ? 1 : 0) | (bound.handle !== undefined ? 2 : 0)
+    const args = new Bytes().put(record).put(device).u32(cohort).u32(until).byte(flags)
+    if (bound.subject !== undefined) args.put(bound.subject)
+    if (bound.handle !== undefined) args.put(bound.handle)
+    args.put(slots)
+    return this.call(args, (e, size) => e.seated_bound(size)) === 1
   }
 }
 

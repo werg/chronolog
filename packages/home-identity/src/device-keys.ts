@@ -8,7 +8,7 @@
  * Result: one device key to enroll/manage/revoke in Home, zero cross-facet public-key correlation on the wire,
  * and NO separate long-lived pseudonym keypair.
  */
-import { bytesToHex, concatBytes, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, encodeCanonicalCbor, hexToBytes, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   generateMlKemKeyPair,
   hkdfSha256,
@@ -51,22 +51,16 @@ export interface SealedEnvelope {
   readonly ciphertextHex: string
 }
 
-const PRINCIPAL_PREFIX = /* @__PURE__ */ utf8('chronolog/principal/v2')
 const HOME_SIGN_INFO = /* @__PURE__ */ utf8('chronolog/home-device/sign/v1')
 const HOME_WRAP_INFO = /* @__PURE__ */ utf8('chronolog/home-device/wrap/v1')
 const FACET_KEY_INFO = /* @__PURE__ */ utf8('chronolog/facet-device-key/v1')
 const DELEGATION_SEAL_INFO = /* @__PURE__ */ utf8('chronolog/facet-delegation-seal/v1')
 
-/** Compute Chronolog's normative 32-byte principalId for an ML-DSA-65 public key. */
-export function mldsaKeyId(publicKey: Uint8Array): Uint8Array {
-  return sha256Sync(concatBytes(PRINCIPAL_PREFIX, encodeCanonicalCbor(['ml-dsa-65', publicKey])))
-}
-
 /** Construct an ML-DSA-65 keypair and its Chronolog keyId from a 32-byte seed. */
 export function mldsaKeyPairFromSeed(seed: Uint8Array): MlDsaKeyPair {
   if (seed.length !== 32) throw new Error('HOME_DEVICE: ML-DSA-65 seed must be 32 bytes')
   const publicKey = mldsa65PublicKeyFromSeedSync(seed)
-  const keyId = mldsaKeyId(publicKey)
+  const keyId = principalIdSync(publicKey)
   return {
     seed: seed.slice(),
     publicKey,

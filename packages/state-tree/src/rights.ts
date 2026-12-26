@@ -3,8 +3,9 @@
  * it that the holder of a key may do what an audience of that log is about. The rows are in packages/authority/src/seats.ts.
  */
 import { endMs, onSignIn, rightPaths } from '@chronolog/authority/seats'
-import { checkAll, seated } from './check.js'
+import { checkAll, seated, type SeatBinding } from './check.js'
 import { WitnessError } from './module.js'
+import { seatHandleDigest, seatSubjectDigest } from './seats-witness.js'
 import type { Plain } from './value.js'
 
 /** What a person shows: their seat's number, the cohort that gives the right, until when they are in it (minutes), two slots of the seat, and the proof of the rows. */
@@ -32,17 +33,32 @@ export interface HeldRight {
  * signed point, `audience` and `device` from whoever asks. That the person holds the key they show separately, by a signature over what they want.
  * Throws a `WitnessError` for a proof that shows something else, or nothing.
  */
-export function checkRight(root: Uint8Array, ask: { readonly audience: string; readonly device: Uint8Array; readonly at: number }, shown: ShownRight): HeldRight | null {
+export function checkRight(
+  root: Uint8Array,
+  ask: {
+    readonly audience: string
+    readonly device: Uint8Array
+    readonly at: number
+    readonly subject?: Uint8Array
+    readonly handle?: Uint8Array
+  },
+  shown: ShownRight,
+): HeldRight | null {
   const [lost, cohort, seat] = checkAll(root, rightPaths(ask.audience, shown.seat, shown.cohort), shown.proof)
   const place = whole(lost!)
   if (place === null) throw new WitnessError(`the log has no audience ${JSON.stringify(ask.audience)}`)
   const until = whole(cohort!)
   if (until === null || seat?.found !== 'record') return null
-  const { bytes } = seat, has = (device: Uint8Array): boolean => seated(bytes, device, shown.cohort, shown.until, shown.slots), confirmed = has(ask.device)
+  const bound: SeatBinding | undefined = (ask.subject !== undefined || ask.handle !== undefined)
+    ? { ...(ask.subject !== undefined ? { subject: ask.subject } : {}), ...(ask.handle !== undefined ? { handle: ask.handle } : {}) }
+    : undefined
+  const { bytes } = seat, has = (device: Uint8Array): boolean => seated(bytes, device, shown.cohort, shown.until, shown.slots, bound), confirmed = has(ask.device)
   if (!confirmed && !has(onSignIn(ask.device))) throw new WitnessError('the seat has not this key and this cohort')
   const end = Math.min(endMs(until), endMs(shown.until))
   return end >= ask.at ? { until: end, lost: place, confirmed } : null
 }
+
+export { seatHandleDigest, seatSubjectDigest }
 
 function whole(answer: { readonly found: unknown; readonly value?: Plain }): number | null {
   if (answer.found === false) return null
