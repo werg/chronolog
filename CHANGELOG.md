@@ -24,6 +24,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **An entry is decoded once.** Each step of a write (check, fold, store, send) read the same bytes anew, about fifteen times.
 - **Processes pass descriptors to each other over Unix sockets** (`SCM_RIGHTS`): `wasi_ext.sock_send_fds` and `sock_recv_fds` are `sock_send` and `sock_recv` with descriptors of files, pipes and sockets. They come with the bytes they were sent with, stay open while they are on their way and lie in a checkpoint (docs/WASI_PROCESSES.md).
 - **More runs can be proven**: those with sockets, shared memory, file modes and times, and POSIX processes with their signals (`processes: 'posix-processes-v1'`). Only a drive entry with a time that a program set before is refused. All guests are new, so a receipt of 0.6 doesn't verify.
+- **A process step in a worker can store any amount.** One that wrote more than 64 MiB (the first start of a large compiler) ended with `CAS_TRANSFER_TOO_LARGE`. What a step wrote now comes to the page's thread once and compressed, where it came twice and was compressed there again; what a worker reads goes to it as it is stored, and its cache is as large as the page's.
 - **Queries of a log with several domains run in a worker again.** Since a query may read another domain (`ctx.domain`), each one ran on the page's own thread, whether it did or not. Now only one that asks for another domain does.
 - A page's bundler no longer stops at `node:fs/promises` in `@chronolog/zk-seat`.
 

@@ -289,7 +289,8 @@ quarantined at the session and the next job runs canonical (`page-log-host-parit
 ## CAS, missing data and writes
 
 The worker's CAS is a `ContentAddressedStore` over a remote `BytesStore` whose reads are answered
-by the session CAS (`getRaw`: staged, cached or persisted), so every node the session can read the
+by the session CAS (`getStoredMany`: staged, cached or persisted, a public node as it is stored; the
+worker's store inflates and checks it), so every node the session can read the
 worker can fault in, and nothing else. The sandbox's existing demand-paging loop is unchanged: a
 synchronous miss ends the attempt, `ensureLoaded` fetches the node (and its read-ahead) from the
 session, and the call restarts with a fresh budget. A node the session does not hold either ends
@@ -298,7 +299,8 @@ pulls it from peers or mirrors and rematerializes.
 
 Writes (`putSync` from reducers, SQLite pages, `chronolog:cas.put`) are recorded and replayed into
 the invocation's session CAS with `putSync` before the result is returned, so they land in the
-caller's staged batch as they did in process, and the worker keeps them cached for the next call.
+caller's staged batch as they did in process, and the worker keeps them cached for the next call. A job's
+go with its durable writes, compressed on the worker.
 
 ## Execution state
 

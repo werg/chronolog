@@ -7,10 +7,10 @@
  */
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { perfCount, perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { kernelComputeTasks, lazyRecord, runComputeTask, WorkerJetRegistry, type ComputeTask } from '@chronolog/kernel'
+import { detectEnvironment, kernelComputeTasks, lazyRecord, runComputeTask, WorkerJetRegistry, type ComputeTask } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
-import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
+import { ContentAddressedStore, DEFAULT_CAS_CACHE_BYTES, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
 import { BuiltinRuntime, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
 import type { DeriveHost } from './derive-bridge.js'
 import type { DerivationJobEnv } from './derivation-job.js'
@@ -34,7 +34,7 @@ export interface ServeReducerWorkerOptions {
   readonly loadSqliteDriver?: (module: WebAssembly.Module | null) => Promise<SqliteBuiltinDriver>
   /** Where the processes of a WASI run may compute while others do. */
   readonly processWorkers?: ProcessWorkers
-  /** Byte bound of each worker CAS cache (default 48 MiB). */
+  /** Byte bound of each worker CAS cache (default: the session's own, `DEFAULT_CAS_CACHE_BYTES`, and 24 MiB on a phone). */
   readonly cacheBytes?: number
   /**
    * Serve the host's in-process endpoint (`inProcessReducerEndpoint`): messages are not cloned,
@@ -250,7 +250,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       gets.set(rid, resolve)
       post({ t: 'get', rid, id: current, keys })
     }))
-    cas = new WorkerCas(store, options.cacheBytes ?? 24 * 1024 * 1024)
+    cas = new WorkerCas(store, options.cacheBytes ?? (detectEnvironment().mobile === true ? 24 * 1024 * 1024 : DEFAULT_CAS_CACHE_BYTES))
     cas.markPartial()
     stores.set(cid, cas)
     while (stores.size > MAX_CAS) stores.delete(stores.keys().next().value!)
@@ -395,12 +395,15 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       error = toWireError(cause)
     } finally {
       cas.recorder = null
-      cas.backing.durable = null
-      // Keep what the call wrote cached for the next one (the store itself persists nothing).
+      if (!job) cas.backing.durable = null
+      // Keep what the call wrote cached for the next one (the store itself persists nothing). A job's goes with its
+      // durable writes, compressed here and not on the session's thread
       await cas.flushBatch(batch).catch(() => cas.rollbackBatch(batch))
+      cas.backing.durable = null
     }
     const perf = perfCounters()
     resetPerfCounters()
+    for (const { partition, hash } of durable) recorded.delete(`${partition}:${hash}`)
     const puts = [...recorded.values()]
     const report = jets.take()
     post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], ...lastTopics(id), ...takeWorkingSets(id), perf, ...(report === undefined ? {} : { jets: report }) },

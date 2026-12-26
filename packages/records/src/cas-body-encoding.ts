@@ -136,6 +136,24 @@ export function compressedCasBodyPlainLength(bytes: Uint8Array): number | null {
   return isCompressedCasBody(bytes) ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4) : null
 }
 
+/**
+ * `items` in their order, in batches that `putManyVerified` takes: for what this device's own workers stored, which is as
+ * much as a run writes.
+ */
+export function* casTransferBatches<T extends { readonly bytes: Uint8Array }>(items: readonly T[], maxBytes = CAS_TRANSFER_MAX_INFLATED_BYTES): Generator<readonly T[]> {
+  let from = 0, bytes = 0
+  for (const [at, item] of items.entries()) {
+    const plain = compressedCasBodyPlainLength(item.bytes) ?? item.bytes.byteLength
+    if (at > from && bytes + plain > maxBytes) {
+      yield items.slice(from, at)
+      from = at
+      bytes = 0
+    }
+    bytes += plain
+  }
+  if (from < items.length) yield items.slice(from)
+}
+
 /** The encoding a stored or received body uses, or null when it is neither form. */
 export function casBodyEncoding(bytes: Uint8Array): CasBodyEncoding | null {
   if (bytes.byteLength > 0 && bytes[0] === 0x82) return 'identity'
