@@ -185,7 +185,8 @@ describe('SharedMaps', () => {
   it('merges what two maps of one content changed, each its part, and copies only what others changed', () => {
     const { procs: [a, b], file, charged } = processes(2) as { procs: [ReturnType<typeof processes>['procs'][0], ReturnType<typeof processes>['procs'][0]] } & ReturnType<typeof processes>
     const it = file(new Uint8Array(20_000).fill(1))
-    expect([a.maps.map(0, 20_000, 3, it, 0), a.maps.map(24_576, 20_000, 3, it, 0), b.maps.map(4096, 8192, 1, it, 8192)]).toEqual([0, 0, 0])
+    // The second shows more of it, so it is one of its own
+    expect([a.maps.map(0, 20_000, 3, it, 0), a.maps.map(24_576, 24_576, 3, it, 0), b.maps.map(4096, 8192, 1, it, 8192)]).toEqual([0, 0, 0])
     a.memory[5] = 2
     a.memory[24_576 + 9000] = 3
     expect(a.maps.give()).toBe(0)
@@ -199,6 +200,21 @@ describe('SharedMaps', () => {
     a.memory[20_001] = 9
     expect(a.maps.give()).toBe(0)
     expect(it.content.byteLength).toBe(20_000)
+  })
+
+  it('says where a process shows a part of a file already, if it may do there what it asks for', () => {
+    const { procs: [a, b], file } = processes(2), it = file(new Uint8Array(20_000)), EXIST = 20
+    const where = () => new DataView(a!.memory.buffer).getUint32(24_576, true)
+    expect(a!.maps.map(4096, 12_288, 3, it, 4096)).toBe(0)
+    for (const [len, prot] of [[12_288, 3], [5000, 1]] as const) {
+      a!.memory.fill(0, 24_576, 24_580)
+      expect([a!.maps.map(24_576, len, prot, it, 4096), where(), a!.maps.maps.size]).toEqual([EXIST, 4096, 1])
+    }
+    // Another process, another place in the file, more of it, another file
+    expect([b!.maps.map(24_576, 12_288, 3, it, 4096), a!.maps.map(24_576, 4096, 3, it, 0), a!.maps.map(32_768, 16_000, 3, it, 4096), a!.maps.map(53_248, 4096, 3, file(new Uint8Array(9000)), 4096)]).toEqual([0, 0, 0, 0])
+    // One that may only read is no answer for who writes
+    const read = file(new Uint8Array(4096))
+    expect([a!.maps.map(57_344, 4096, 1, read, 0), a!.maps.map(61_440, 4096, 3, read, 0)]).toEqual([0, 0])
   })
 
   it('says when there is no room for what was written', () => {

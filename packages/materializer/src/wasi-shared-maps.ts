@@ -7,7 +7,7 @@
  * Which bytes a process changed is found by comparing them with the content, 4 KiB at a time. What others changed is noted with
  * the map (`behind`), so a map that nobody writes to costs nothing.
  */
-const ACCES = 2, BADF = 8, FAULT = 21, INVAL = 28, NOMEM = 48
+const ACCES = 2, BADF = 8, EXIST = 20, FAULT = 21, INVAL = 28, NOMEM = 48
 export const MAP_BLOCK = 4096
 /** Linux's `vm.max_map_count`. */
 export const MAX_MAPS = 65_530
@@ -60,7 +60,11 @@ export class SharedMaps<F extends SharedFile> {
 
   constructor(readonly maps: Map<number, SharedMap<F>>, private readonly host: SharedMapsHost<F>) {}
 
-  /** Maps `len` bytes of the open file, or with `file` undefined new memory, at `addr`, which is the program's own. */
+  /**
+   * Maps `len` bytes of the open file, or with `file` undefined new memory, at `addr`, which is the program's own. Where the process
+   * shows this part of the file already, and may do there what it asks for, it hears `EXIST`, and the word at `addr` says where: what
+   * it writes by one of its addresses it has to read by the other at once, and two copies would agree only at its next turn.
+   */
   map(addr: number, len: number, prot: number, file: F | undefined, offset: number): number {
     const size = wholeBlocks(len)
     if (addr % MAP_BLOCK !== 0 || len <= 0 || (prot & ~7) !== 0 || offset % MAP_BLOCK !== 0) return INVAL
@@ -72,6 +76,12 @@ export class SharedMaps<F extends SharedFile> {
     const { content } = shared
     if (content === undefined || shared.kind !== 'file') return BADF
     if ((prot & WRITE) !== 0 && !shared.writable) return ACCES
+    const same = [...this.maps.values()].find(map => map.shared.content === content && map.offset === offset && map.len >= size && (prot & READ_WRITE & ~map.prot) === 0)
+    if (same !== undefined) {
+      const memory = this.host.memory()
+      new DataView(memory.buffer, memory.byteOffset + addr, 4).setUint32(0, same.addr, true)
+      return EXIST
+    }
     const rc = this.give(content)
     if (rc !== 0) return rc
     this.maps.set(addr, { addr, len: size, prot: prot & READ_WRITE, offset, shared, region: this.#region(content), behind: [offset, offset + size] })

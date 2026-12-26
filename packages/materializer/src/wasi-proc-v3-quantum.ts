@@ -3192,10 +3192,12 @@ function buildQuantumWasiHost(init: {
         return (wasi.fd_write as (fd: number, iovs: number, count: number, out: number) => number)(fd, iovsPtr, iovsLen, nwrittenPtr)
       } finally { entry.offset = saved }
     },
-    // The drive keeps no times a process can set.
     // The resident filesystem has no hard links or symbolic links, like the one-shot runtime.
     path_link: () => 63, // EPERM: a drive holds no two names of one file
     path_symlink: () => 52,
+    fd_advise: () => 0,
+    // The sockets of a job are `wasi_ext`'s, and so are its signals
+    sock_accept: () => 52, sock_recv: () => 52, sock_send: () => 52, sock_shutdown: () => 52, proc_raise: () => 52,
     fd_filestat_set_size: (fd: number, size: bigint) => {
       const entry = me.ext.table.files.get(fd)
       if (entry === undefined || entry.kind !== 'file') return 8
