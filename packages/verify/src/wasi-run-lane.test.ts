@@ -136,8 +136,8 @@ describe('warm run lane lifetime', () => {
 
   it('propagates a storage failure instead of reporting a missing node', async () => {
     const failure = new Error('CAS storage offline')
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    cas.getRawMany = async () => { throw failure }
+    const store = new MemoryBytesStore(), offline = async (): Promise<never> => { throw failure }
+    const cas = new ContentAddressedStore({ store: Object.assign(store, { get: offline, getMany: offline }) })
     const lane = createWasiRunLane(() => {
       let receive!: (message: unknown) => void
       return {
