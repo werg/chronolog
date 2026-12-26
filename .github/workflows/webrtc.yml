@@ -31,7 +31,7 @@ jobs:
         run: |
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --no-self-update
-          node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
+          node tools/lib/wasm-artifacts.mjs --fetch
       - name: Build clean public session artifacts
         id: session_artifacts
         run: |

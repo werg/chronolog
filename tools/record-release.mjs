@@ -9,30 +9,26 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
+import { PUBLISHABLE_PACKAGES } from './lib/packages.mjs'
 
-const PACKAGES = [
-  'peer-session', 'pack', 'protocol', 'crypto', 'records', 'prolly',
-  'datalog', 'kernel', 'chronolog-db', 'materializer', 'derivations',
-]
-const nameOf = id => (id === 'chronolog-db' ? id : '@chronolog/' + id)
 const sha256 = data => createHash('sha256').update(data).digest('hex')
 
 export function buildNpmManifest(root, commit) {
   let version, tree
-  const artifacts = PACKAGES.map(id => {
-    const dir = join(root, id === 'pack' || id === 'peer-session' ? id : 'standalone/' + (id === 'chronolog-db' ? 'sqlite-cas' : id))
+  const artifacts = PUBLISHABLE_PACKAGES.map(entry => {
+    const dir = join(root, /** @type {string} */ (entry.evidenceDir))
     const files = readdirSync(dir).filter(file => file.endsWith('.tgz'))
-    if (files.length !== 1) throw new Error(`Expected one archive for ${id}, found ${files.length}`)
+    if (files.length !== 1) throw new Error(`Expected one archive for ${entry.name}, found ${files.length}`)
     const bytes = readFileSync(join(dir, files[0]))
     const readJson = file => JSON.parse(execFileSync('tar', ['-xzOf', '-', 'package/' + file], { input: bytes, maxBuffer: 8 << 20 }).toString('utf8'))
     const pkg = readJson('package.json')
     const proof = readJson('provenance.json')
     version ??= pkg.version
     tree ??= proof.sourceTree
-    if (pkg.name !== nameOf(id) || pkg.version !== version || proof.source !== commit ||
+    if (pkg.name !== entry.name || pkg.version !== version || proof.source !== commit ||
         proof.repository !== 'werg/chronolog' || proof.dirty !== false ||
         !/^[a-f0-9]{40}$/u.test(tree) || proof.sourceTree !== tree) {
-      throw new Error(`Provenance mismatch for ${id}`)
+      throw new Error(`Provenance mismatch for ${entry.name}`)
     }
     return { name: pkg.name, sha256: sha256(bytes) }
   })

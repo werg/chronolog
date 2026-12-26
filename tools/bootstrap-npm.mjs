@@ -14,6 +14,7 @@
 // First: this run's temporary files (its tools' included) live in an owned run directory
 import './lib/contain-tmp.mjs'
 import { execNpmSync } from './lib/npm-cli.mjs'
+import { PUBLISHABLE_PACKAGES } from './lib/packages.mjs'
 import { execFileSync } from 'node:child_process'
 import { readdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -32,25 +33,13 @@ const { values } = parseArgs({
 
 const buildFlags = values['allow-dirty'] ? ['--allow-dirty'] : ['--release']
 if (!values['skip-build']) {
-  process.stdout.write('Building all 11 package archives...\n')
+  process.stdout.write(`Building all ${PUBLISHABLE_PACKAGES.length} package archives...\n`)
   execFileSync(process.execPath, ['tools/package-peer-session.mjs', ...buildFlags, '--output', 'artifacts/peer-session'], { cwd: root, stdio: 'inherit' })
   execFileSync(process.execPath, ['tools/package-pack.mjs', ...buildFlags, '--output', 'artifacts/pack'], { cwd: root, stdio: 'inherit' })
   execFileSync(process.execPath, ['tools/package-standalone.mjs', '--all', ...buildFlags, '--output', 'artifacts/standalone'], { cwd: root, stdio: 'inherit' })
 }
 
-const dirs = [
-  'artifacts/peer-session',
-  'artifacts/standalone/protocol',
-  'artifacts/standalone/crypto',
-  'artifacts/standalone/records',
-  'artifacts/standalone/prolly',
-  'artifacts/standalone/datalog',
-  'artifacts/standalone/kernel',
-  'artifacts/standalone/sqlite-cas',
-  'artifacts/standalone/materializer',
-  'artifacts/standalone/derivations',
-  'artifacts/pack',
-]
+const dirs = PUBLISHABLE_PACKAGES.map(pkg => /** @type {string} */ (pkg.artifactDir))
 
 const newlyPublished = []
 for (const relDir of dirs) {
@@ -88,5 +77,5 @@ if (newlyPublished.length > 0) {
     process.stdout.write(`  https://www.npmjs.com/package/${name}/access\n`)
   }
 } else {
-  process.stdout.write('\nAll 12 packages are already published at their current manifest versions.\n')
+  process.stdout.write(`\nAll ${PUBLISHABLE_PACKAGES.length} packages are already published at their current manifest versions.\n`)
 }

@@ -22,6 +22,35 @@
 - [Batch programs](BATCH_PROGRAMS.md): a WebAssembly module that keeps its own state tree and decides a whole batch of facts at once, such as a ledger.
 - [Reducer worker](KERNEL_WORKER.md): running reducers off the session thread so a long call doesn't stall sync, storage or queries.
 
+## Authority, domains and identity
+
+- [One authority model](AUTHORITY_MODEL.md): principals, capabilities, roles, grants, dominance, handles and the one shared evaluator (`can`, `capsOf`, `holders`, `checkGrant`), including authority-gated cross-log `source` assertions.
+- [Sovereign domains](SOVEREIGN_DOMAINS.md): per-domain ordering, finality, privacy, authority rule sets and jetted evaluation declared in the log's authority domain.
+- [Cross-domain and cross-log communication](CROSS_DOMAIN.md): shared-genesis multi-domain logs vs. separate logs, read-only cross-domain `query()`, state-tree `exports`, sibling `shown`, `outbox` auto-delivery, and ZK `shown` proofs.
+- [Independent owners](OWNER_SPACES.md): how logs separate authenticated application owners and how domains partition topics, privacy labels and finality lanes inside one log.
+- [What comes next in a topic](WHAT_COMES_NEXT.md): the signer voting rules for per-topic histories (`topic-histories.ts`, `place-histories.ts`, `place-voter.ts`), their models and tests.
+
+## WASI processes, threads and continuations
+
+- [Deterministic WASI processes](WASI_PROCESSES.md): running WASI Preview 1 programs (`wasi-proc-v3`) deterministically inside reducers and standalone derivations, resident jobs, checkpoints and clocks.
+- [Threads](THREADS.md): deterministic `wasm32-wasip1-threads` execution across one-shot runs, long-running jobs, dynamically loaded libraries and proofs.
+- [Dynamic linking in WASI processes](WASI_DYNAMIC_LINKING.md): `dlopen`, `dlsym`, `dlclose`, `dylink.0` side modules (`.so`) and `dl_param_counts` for interpreters like CPython.
+- [Chronolog Wasm execution rules (`chronolog-wasm-rules/v2`)](WASM_RULES.md): normative admission, fixed-width 128-bit SIMD, fuel accounting, call-depth cap, NaN canonicalization and proof-journal binding.
+- [Faster programs](FASTER_PROGRAMS.md): how Chronolog compiles and runs Wasm faster across workers, registers, loops and noted checkpoints.
+- [Pausing, metering and page checks in one pass](OWN_PAUSING.md): the single-pass compiler (`wasm-pausing.ts`) for pausable programs, side libraries and `fork`.
+- [HTTP waits in the process tree](PROC_HTTP.md): how resident guests request external HTTPS observations (`chronolog_proc.await_http`) released only by the owning account.
+- [Programs whose calls nest deeply](WASM_DEEP_CALLS.md): build-time `compileDeepCalls` transformation for compilers and proof checkers needing deeper stacks than `WASM_MAX_CALL_DEPTH`.
+- [Load once, start from there (`WASM_IMAGES`)](WASM_IMAGES.md): self-imaging Wasm modules (`guests/self-image`) that pre-load libraries once as ordinary `wasi-cas-v1` derivations.
+- [Verified finite computation prefixes](CONTINUATION_CHAINS.md): `ContinuationChain` bounded replay and independent verification over `DerivationTable`.
+- [Portable Wasm continuation experiments](WASM_CONTINUATIONS.md): experimental automatic suspension inside guest control flow and Linux userspace boundaries.
+- [Shared work accounting for continuation experiments](WASM_SHARED_WORK.md): separating hard transition caps from soft pause allowances in multi-instance Wasm machines.
+- [Reentrant native scheduling work](NATIVE_INTERRUPT_WORK.md): interrupt-safe accounting across kernel → user → kernel continuation boundaries.
+
+## Proofs and verification
+
+- [Proofs by design](PROOFS_BY_DESIGN.md): state shapes that make BLAKE3 and zero-knowledge proofs cheap — seats, cohorts, audiences, anonymous passes and lost-device recovery.
+- [Verification architecture](VERIFICATION.md): how Chronolog and its applications are checked, from model checking and property tests to machine-checked proofs.
+
 ## Reference
 
 - [CRDT contract](CRDT_CONTRACT.md): the formal invariants every replica must uphold, covering ordering, state roots, encryption partitions, reducers, SQLite, key groups, admission, seals and snapshot verification.
@@ -33,7 +62,6 @@
 - [The signed entry](ENTRY_FORMAT.md): the one signed form of everything in a log, its hashes, id, seal and vectors.
 - [Post-quantum signing at scale](PQC_AT_SCALE.md): measured ML-DSA-65 costs, what a page signs, and what keeps signing cheap for pages of tens of members.
 - [Performance](PERFORMANCE.md): the sync protocol, the cost of replay, and the benchmark harness. Its measurements predate the post-quantum cutover.
-- [Verification architecture](VERIFICATION.md): how Chronolog and its applications are checked, from model checking and property tests to machine-checked proofs.
 
 ## Design proposals and work in progress
 
@@ -51,6 +79,9 @@ These describe intended changes. Parts may not be implemented yet; each document
 ## Package guides
 
 - [`@chronolog/prolly`](../packages/prolly/src/index.ts): history-independent prolly trees, O(Δ) diffs and `hash-keyed` / `order-keyed` inclusion and absence proofs.
+- [`@chronolog/state-tree`](../packages/state-tree/README.md): binary Merkle state tree (`tree.wasm` / `tree-check.wasm`), seat and right proofs, cross-log `shown` verification and `StateParts`.
+- [`@chronolog/home-identity`](../packages/home-identity/README.md): Design S faceted identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll` and Sign in with Home.
+- [`@chronolog/zk-seat`](../packages/zk-seat/README.md): Plonky3 BLAKE3 STARK seat prover and verifier (`zk-seat.wasm`).
 - [`@chronolog/datalog`](../packages/datalog/src/index.ts): Biscuit-style stratifiable Datalog authority, SQL/DBSP + DRed incremental evaluator, and prolly-tree commitment proofs.
 - [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): ML-DSA-65 signed derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.

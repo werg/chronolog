@@ -260,19 +260,40 @@ button.onclick = async () => {
 | Subpath | Purpose |
 | --- | --- |
 | `/browser`, `/worker` | Browser storage, tab ownership, log RPC and worker services |
+| `/live-view` | Reactive views (`createLiveView`, `createViewStore`) and stale picture snapshots (`LiveViewSnapshot`, `PagePictures`) |
 | `/log-service` | Host a log service, connect over HTTP or serve an application over a message port |
 | `/signing` | ML-DSA-65 and the signed-record codec (`signRecord`, `verifyRecord`, `createSigningIdentity`, `importSigningIdentity`, `exportSigningIdentity`) for a host, CLI or tab that signs or verifies without a session |
+| `/canonical` | Canonical CBOR, SHA-256, `principalOf`, and byte/hex helpers without importing the full session |
 | `/rules` | What a log's records and registers say (domain privacy, programs, sequence policy, subjects), for a program that reads them itself and opens no session |
+| `/shown` | Cross-log shown-row and source-rule verification (`checkShown`, `takeShown`, `installTreeCheck`, `preloadTreeCheck`; see [docs/SHOWN.md](../../docs/SHOWN.md)) |
+| `/home-identity` | Re-export of [`@chronolog/home-identity`](../home-identity/README.md): faceted Home identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll`, and Sign in with Home |
+| `/zk-seat` | Re-export of [`@chronolog/zk-seat`](../zk-seat/README.md): Plonky3 BLAKE3 STARK seat prover and verifier (`proveSeat`, `verifySeatProof`, `loadZkSeat`, `installZkSeatWasm`) |
+| `/approval` | Page-side client (`openApproval`, `alsoApproved`, `APPROVAL_PROTOCOL`) for asking the separate-origin approval window to review and sign sensitive changes ([docs/APPROVALS.md](../../docs/APPROVALS.md)) |
+| `/approval-window` | Standalone approval-window entrypoint (`serveApprovals`, `readAuthority`, `readMerge`, `checkedRows`, `visible`) |
+| `/short-number` | Four-digit ZRTP-style short authentication string exchange (`NumberCommitment`, `NumberAnswer`, `NumberOpening`, `NumberError`) for out-of-band device verification |
+| `/passkey` | Ask for or make a passkey, and derive, lock and unlock with it for a named purpose |
+| `/entrance` | Join a log, or come back to it with helpers, before a page is open: `LogEntrance`, `RecoveryNumbers`. A session loads it when it needs it |
+| `/proofs` | Explicit proof/receipt verifier helpers (`installReceiptVerifierModule`, `RECEIPT_VERIFIER_CAS_REF`, `SP1_RECEIPT_VERIFIER_CAS_REF`, `ReceiptProof`, `ReceiptLimits`) |
 | `/committee` | A committee member's seat (`joinCommittee`, `createCommitteeEngine`) and the journal of what a key signed (`ProtocolStepJournal`) |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |
-| `/engine.wasm` | The Raft and Malachite engine's bytes, for `createCommitteeEngine` where there is no file system |
 | `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
 | `/webrtc`, `/webrtc-native` | Browser and Node transports |
 | `/link-stream` | A link to another member over a byte stream, such as TCP between two services |
-| `/entrance` | Join a log, or come back to it with helpers, before a page is open: `LogEntrance`, `RecoveryNumbers`. A session loads it when it needs it |
-| `/passkey` | Ask for or make a passkey, and derive, lock and unlock with it for a named purpose |
 | `/effects` | Bind the closed effects program and deliver verified releases |
 | `/testing` | Create log session fixtures with `createLogSessionTest`; connect two sessions in one process with `memoryFrameLanePair` and a `PeerFactLink` on each end |
 | `/reducer-worker`, `/reducer-types`, `/reducer-env` | Worker entry, reducer types and ambient module declarations |
 | `/workerd-plugin` | Worker bundling |
+
+### Packaged WebAssembly assets (tarball / npm)
+
+When installed from the published `@chronolog/peer-session` package (`pnpm package:session`), the following prebuilt `.wasm` assets are exported for runtimes that inject compiled `WebAssembly.Module` instances (such as Cloudflare Workers) or load bytes without filesystem access:
+
+| Subpath | Asset |
+| --- | --- |
+| `/sqlite-cas.wasm` | Deterministic SQLite + FTS5 + `sqlite-vec` CAS VFS runtime |
+| `/mldsa65.wasm` | FIPS 204 ML-DSA-65 signing and verification module |
+| `/state-tree.wasm`, `/tree-check.wasm` | `@chronolog/state-tree` prover/builder (`installStateTree`) and lightweight proof verifier (`installTreeCheck`) |
+| `/engine.wasm` | Raft and Malachite WASI reactor bytes for `createCommitteeEngine` |
+| `/receipt-verifier-metered.wasm`, `/sp1-receipt-verifier-metered.wasm` | Metered RISC Zero and SP1 WASI process receipt verifiers for `installReceiptVerifierModule` |
+| `/zk-seat.wasm` | Plonky3 BLAKE3 STARK seat prover and verifier for `installZkSeatWasm` |

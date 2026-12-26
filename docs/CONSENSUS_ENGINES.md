@@ -66,8 +66,7 @@ What follows goes for both, if it doesn't say otherwise.
 - **The voters come with each question,** and may be others for the next one. Nobody is named beforehand,
   and they take turns to propose. A vote on one question counts for no other. Whoever has no vote in a question
   counts the precommits and never loads the engine.
-- **First words are no business of the driver.** They stand in the voter's own chain of votes, where only the first one on a place counts. `OwnVotes` writes each vote
-  into the same journal before it goes out, so after a crash the same one goes out again and never another.
+- **First words are no business of the driver.** They stand in the voter's own chain of votes, where only the first one on a place counts. A session votes automatically (a service uses `autoVote`), and its internal vote writer (`packages/peer-session/src/own-votes.ts`) records each vote into the same journal before it goes out, so after a crash the same one goes out again and never another.
 - **After every start a voter first asks the others what it said before** (`askOwn`), and says nothing until they answer.
   Its journal may be an old copy, and several voters restored from one backup would otherwise all
   contradict themselves at once. It takes answers of more than two thirds of the weight, its own included, however long that
@@ -209,8 +208,9 @@ votes, locks or a signing identity.
 
 ### A voter's own chain
 
-Votes are entries (`ENTRY_FORMAT.md` §11), and `OwnVotes` (`packages/peer-session/src/own-votes.ts`)
-writes those of one key. It uses the same journal:
+Votes are entries (`ENTRY_FORMAT.md` §11); a session votes by itself (a service uses `autoVote`),
+and its internal vote writer (`packages/peer-session/src/own-votes.ts`) writes those of one key
+using the same journal:
 
 - **A vote is in the journal before anybody sees it.** If the process stops there, the same bytes go
   out first at the next start. If storing it fails, it is tried again, and nothing else is signed.

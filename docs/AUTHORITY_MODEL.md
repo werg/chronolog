@@ -1,6 +1,6 @@
 # One authority model
 
-Status: design, for approval before implementation (2026-12-14). It replaces the fixed role set
+Status: implemented (with authority-gated cross-log `source` assertions as of 0.5.0). It replaced the fixed role set
 (`AuthorityRole` = owner / admin / key-courier / writer / reader, `ROLE_RANK`, `STRONG_ROLES`)
 and every parallel permission system. It is the one permissions model for Chronolog, Tendriller
 (server and pages), Chronolog OS and the ledger. It builds on [SOVEREIGN_DOMAINS.md](SOVEREIGN_DOMAINS.md):

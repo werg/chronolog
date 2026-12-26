@@ -97,7 +97,7 @@ itself (`ENTRY_ELSEWHERE`):
 
 Family commands move between logs this way:
 
-- `familyFacts(after)` lists the family commands this device holds final, per public domain: its
+- `familyFacts(after)` lists the final family entries (`{ entry, keys }`) this device holds, per public domain: its
   own, and those it imported, under the original id at the import's time.
   `fetchFamilyFacts(after)` also reaches before a domain's checkpoint by asking the service.
 - `importFamilyFacts(domain, entries, { admitAuthors })` signs one import per command and submits them, then

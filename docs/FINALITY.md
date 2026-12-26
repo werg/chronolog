@@ -189,7 +189,7 @@ an answer counts once it is final, not once it is sent.
 In a domain that is [ordered](CONSENSUS_ENGINES.md) or settles each topic by itself nobody has to name anything to the service: there time closes by itself.
 
 **One key signs one chain,** however often its device stops or its page is open. Each vote stands in a journal in the
-device's store before it goes out (`OwnVotes`, `ProtocolStepJournal`), and whoever opens the journal last is the one who votes. Where
+device's store before it goes out (the session votes automatically through its `ProtocolStepJournal`, and a service votes via `autoVote`), and whoever opens the journal last is the one who votes. Where
 the store is empty the votes that others hold are taken for all the key ever gave, so a device with a service votes
 only once it has asked for them. A store that is an old copy shows itself by a newer vote of its own key. Then the device
 votes no more (`LogSession.votingError`).
@@ -907,7 +907,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | Area | Now |
 | --- | --- |
 | Pull cursor | The service's opaque, unsigned `cursor`. It only pages |
-| Settled history (`finalCommands`, `familyFacts`, `history()`) | Final facts in authored order. Cursor `{ authorTimeMs, factId }`. `history()` also lists the provisional commands of the current fold, each with `final: false` and its current outcome (`final: true` lists final commands only) |
+| Settled history (`finalCommands`, `familyFacts`, `history()`) | Final entries in authored order (`familyFacts` returns `{ entry, keys }` items). Cursor `{ authorTimeMs, factId }`. `history()` also lists the provisional commands of the current fold, each with `final: false` and its current outcome (`final: true` lists final commands only) |
 | Settled fold | Accepted and at or before the final cut |
 | `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `LogCheckpoint` at the final cut `F`, whose root enough of the log's signers gave in votes. Facts dated `<= F` can't appear later, so reinsertion can't happen |

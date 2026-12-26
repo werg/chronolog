@@ -3,7 +3,9 @@
   "version": "0.6.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./sqlite-cas.wasm": "./wasm/sqlite-cas.wasm",
+    "./sqlite-cas-manifest.json": "./wasm/manifest.json"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

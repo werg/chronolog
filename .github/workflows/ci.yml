@@ -62,6 +62,7 @@ jobs:
       - run: node tools/protocol-cargo.mjs clippy --locked --manifest-path rust/core/Cargo.toml --all-targets -- -D warnings
       # The committed WebAssembly is what these sources give on this kind of machine (tools/lib/built-on.mjs)
       - run: node tools/build-finality-verifiers.mjs --check
+      - run: node tools/build-zk-seat.mjs --check
       - run: node tools/build-tree-wasm.mjs && git diff --exit-code -- packages/state-tree
       - run: npx tsx tools/compare-rust.ts signers 1000 && npx tsx tools/compare-rust.ts shown 600
       - run: pnpm test:protocols
@@ -115,7 +116,7 @@ jobs:
             const rustup = existsSync(localRustup) ? localRustup : "rustup";
             execFileSync(rustup, ["toolchain", "install", m[1], "--profile", "minimal", "--no-self-update"], { stdio: "inherit" });
           '
-          node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
+          node tools/lib/wasm-artifacts.mjs --fetch
       - name: Verify public pack, standalone, and session artifacts
         run: |
           pnpm package:session

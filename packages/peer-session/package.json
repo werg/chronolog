@@ -33,7 +33,16 @@
     "./rules": "./src/rules.ts",
     "./committee": "./src/committee.ts",
     "./reducer-types": "./src/reducer-types.ts",
-    "./reducer-env": "./reducer-env.d.ts"
+    "./reducer-env": "./reducer-env.d.ts",
+    "./sqlite-cas.wasm": "./wasm/sqlite-cas.wasm",
+    "./sqlite-cas-manifest.json": "./wasm/manifest.json",
+    "./mldsa65.wasm": "./wasm/mldsa65.wasm",
+    "./state-tree.wasm": "./wasm/state-tree.wasm",
+    "./tree-check.wasm": "./wasm/tree-check.wasm",
+    "./engine.wasm": "./wasm/engine.wasm",
+    "./zk-seat.wasm": "./wasm/zk-seat.wasm",
+    "./receipt-verifier-metered.wasm": "./wasm/receipt-verifier-metered.wasm",
+    "./sp1-receipt-verifier-metered.wasm": "./wasm/sp1-receipt-verifier-metered.wasm"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",

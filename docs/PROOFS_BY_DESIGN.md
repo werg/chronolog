@@ -141,7 +141,7 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
 | Method | Answer |
 |---|---|
 | `boot` | Genesis and own standing; the authority for readers |
-| `pullAfter`, `getEntriesByFactIds`, `reconcileUnsequenced`, `getLatestCheckpoint` | For readers |
+| `pullAfter`, `entriesNamed`, `compareCopies`, `getLatestCheckpoint` | For readers |
 | Refusals, notices, signals | A code or a tag, never an id |
 | Copies at the edge | Only of answers that everybody may have |
 
@@ -876,7 +876,7 @@ It stops nobody. The time always stands beside the list of members. **The page c
 | Session: `#request` (who signs what the host is asked) | the device's key | **The throwaway key.** One place |
 | Session: opening boxes (`#openLockbox`, `#obtainGroupKey`, `#openPeerLockbox`, `#settleStartedKeys`, `writesAwaitingKeys`) | groups in the one view | **Outside:** hash and number of the page's key |
 | Session: everything else, some 100 places that read `#authorityView`: may this author write, grants for programs, bindings, finality, lanes, privacy, withdrawals, seats | the one view | **Inside.** The field `#authorityView` *is* the inner view, so these places stay as they are |
-| Session: writing rights (two places that call `submitAuthorityFact`, and the commands in `log-session-authority-commands.ts`) | one public fact | An entry in `rights`; letting in and taking out go to the host in one call with the entry outside (§5.4) |
+| Session: writing rights (places that call `submitAuthorityEntry`, and the commands in `log-session-authority-commands.ts`) | one public entry | An entry in `rights`; letting in and taking out go to the host in one call with the entry outside (§5.4) |
 | Application (`log-application.ts`) and Tendriller's page code (57 uses of `registersOf`) | the session's view | **Inside**, without a change, through the session |
 | Tendriller's server (`authorityRegisters`: opening the page, relay, membership table, invitations, central access) | `authority` | **Outside.** It finds throwaway keys and no accounts. So "Shared with you" and the member count stay empty for such a page |
 | Which version of the app runs | `releases` in `authority`, or on a private page the topic `tendriller.releases` | **Inside**, by the program of that topic: `bind` on the branch. For that `ctx.can` has to take a target: today it answers for the whole page only, and `bind` on the whole page would be far too much |

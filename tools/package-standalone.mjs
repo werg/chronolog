@@ -2,6 +2,7 @@
 import './lib/contain-tmp.mjs'
 import { buildStandalonePackage, REPO_ROOT } from './lib/package-builder.mjs'
 import { cargoNotices } from './lib/cargo-notices.mjs'
+import { STANDALONE_PACKAGES } from './lib/packages.mjs'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -54,7 +55,7 @@ export const STANDALONE_SPECS = {
       standards: 'packages/crypto/src/standards.ts',
     },
     portableEntries: ['index', 'standards'],
-    keywords: ['chronolog', 'ml-kem-768', 'hpke', 'treekem', 'post-quantum', 'crypto'],
+    keywords: ['chronolog', 'ml-kem-768', 'hpke', 'post-quantum', 'crypto'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
@@ -321,7 +322,7 @@ if (isMain) {
   })
 
   const targets = values.all
-    ? Object.keys(STANDALONE_SPECS)
+    ? STANDALONE_PACKAGES.map(pkg => pkg.id)
     : positionals
 
   if (targets.length === 0) {

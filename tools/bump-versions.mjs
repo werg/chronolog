@@ -15,23 +15,10 @@ import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { ALL_MANIFESTS } from './lib/packages.mjs'
 
 const root = resolve(import.meta.dirname, '..')
-export const ALL_MANIFESTS = {
-  root: 'package.json',
-  'peer-session': 'packages/peer-session/package.json',
-  pack: 'packages/pack/package.json',
-  authority: 'packages/authority/package.json',
-  protocol: 'packages/protocol/package.json',
-  crypto: 'packages/crypto/package.json',
-  records: 'packages/records/package.json',
-  prolly: 'packages/prolly/package.json',
-  datalog: 'packages/datalog/package.json',
-  kernel: 'packages/kernel/package.json',
-  'sqlite-cas': 'packages/sqlite-cas/package.json',
-  materializer: 'packages/materializer/package.json',
-  derivations: 'packages/derivations/package.json',
-}
+export { ALL_MANIFESTS }
 
 export function nextVersion(current, spec) {
   if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(spec)) return spec

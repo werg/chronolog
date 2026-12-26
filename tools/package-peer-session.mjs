@@ -1,9 +1,9 @@
 // First: this run's temporary files (its tools' included) live in an owned run directory
 import './lib/contain-tmp.mjs';
 import { bundledNpmNotices } from './lib/bundled-notices.mjs';
-import { cargoNotices } from './lib/cargo-notices.mjs';
 import { execNpmSync } from './lib/npm-cli.mjs';
 import { bundlePortableEntries, entriesLoadedTooEarly, LIVE_VIEW, portableEntries, pureExternals } from './lib/session-entries.mjs';
+import { WASM_ARTIFACTS, wasmArtifactInputs, wasmCargoNotices, wasmExportMap } from './lib/wasm-artifacts.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -175,9 +175,8 @@ const inputs = [...new Set([
   ...runtimeInputs, ...declaration.inputs, ...exampleFiles,
   'LICENSE', 'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
-  'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
-  'packages/protocol/wasm/mldsa65.wasm', 'packages/state-tree/wasm/tree.wasm', 'packages/state-tree/wasm/tree-check.wasm', 'packages/materializer/wasm/engine.wasm', 'protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml',
-  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/receipt-verifier-metered.wasm', 'packages/materializer/assets/sp1-receipt-verifier-metered.wasm', 'packages/zk-seat/assets/zk-seat.wasm',
+  ...wasmArtifactInputs(),
+  'packages/materializer/reducer-env.d.ts',
   'tools/package-peer-session.mjs', 'tools/lib/session-entries.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'tools/lib/cargo-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
@@ -200,20 +199,9 @@ for (const [name, sourceFile] of Object.entries(entries)) {
   files.set(`${name}.d.ts`, `export * from './types/${declarationPath}';\n`);
 }
 files.set('reducer-env.d.ts', await readFile(join(root, 'packages/materializer/reducer-env.d.ts')));
-files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
-// ML-DSA-65 as a module for runtimes that refuse to compile wasm at run time (workerd):
-// import it statically and pass it to `installMLDSA65Module` before the first signature.
-files.set('wasm/mldsa65.wasm', await readFile(join(root, 'packages/protocol/wasm/mldsa65.wasm')));
-// The verifiers of process proofs likewise (`installReceiptVerifierModule`, `./proofs`)
-files.set('wasm/receipt-verifier-metered.wasm', await readFile(join(root, 'packages/materializer/assets/receipt-verifier-metered.wasm')));
-files.set('wasm/sp1-receipt-verifier-metered.wasm', await readFile(join(root, 'packages/materializer/assets/sp1-receipt-verifier-metered.wasm')));
-// The state tree likewise (`installStateTree`, `installTreeCheck`)
-files.set('wasm/state-tree.wasm', await readFile(join(root, 'packages/state-tree/wasm/tree.wasm')));
-files.set('wasm/tree-check.wasm', await readFile(join(root, 'packages/state-tree/wasm/tree-check.wasm')));
-files.set('wasm/manifest.json', sqliteManifestBytes);
-// The Raft/Malachite reactor: read only for a device that takes a committee seat (`loadCommitteeEngine`)
-files.set('wasm/engine.wasm', await readFile(join(root, 'packages/materializer/wasm/engine.wasm')));
-files.set('wasm/zk-seat.wasm', await readFile(join(root, 'packages/zk-seat/assets/zk-seat.wasm')));
+for (const artifact of WASM_ARTIFACTS) {
+  files.set(artifact.tarballPath, await readFile(join(root, artifact.workspacePath)));
+}
 files.set('LICENSE', await readFile(join(root, 'LICENSE')));
 const readme = await readFile(join(root, 'packages/peer-session/README.md'), 'utf8');
 const readmeBase = `https://github.com/werg/chronolog/blob/${source}/packages/peer-session/`;
@@ -225,15 +213,7 @@ const exportsMap = {
     name === 'index' ? '.' : `./${name}`,
     { types: `./${name}.d.ts`, import: `./${name}.mjs` },
   ])),
-  './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
-  './receipt-verifier-metered.wasm': './wasm/receipt-verifier-metered.wasm',
-  './sp1-receipt-verifier-metered.wasm': './wasm/sp1-receipt-verifier-metered.wasm',
-  './mldsa65.wasm': './wasm/mldsa65.wasm',
-  './state-tree.wasm': './wasm/state-tree.wasm',
-  './tree-check.wasm': './wasm/tree-check.wasm',
-  './engine.wasm': './wasm/engine.wasm',
-  './zk-seat.wasm': './wasm/zk-seat.wasm',
-  './sqlite-cas-manifest.json': './wasm/manifest.json',
+  ...wasmExportMap(),
   './reducer-env': { types: './reducer-env.d.ts' },
 };
 
@@ -244,7 +224,7 @@ files.set('THIRD_PARTY_NOTICES.txt', await bundledNpmNotices(root, runtimeInputs
   + '\nsqlite-vec v0.1.9 (MIT OR Apache-2.0)\n'
   + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT'), 'utf8')
   + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE'), 'utf8')
-  + '\n' + await cargoNotices(root, 'protocols/Cargo.toml', 'wasm32-wasip1'));
+  + '\n' + await wasmCargoNotices(root));
 
 files.set('package.json', JSON.stringify({
   name: '@chronolog/peer-session',
