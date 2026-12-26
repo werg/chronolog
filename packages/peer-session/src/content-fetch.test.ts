@@ -35,8 +35,11 @@ describe('bounded public content retrieval', () => {
     context.onTestFinished(() => attach.mockRestore())
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
-    const mirror = attach.mock.calls[0]![0][0]!
     await app.sync()
+    // An application makes its content store, and the log's mirror with it, when somebody first asks for content
+    expect(attach).not.toHaveBeenCalled()
+    expect(await app.content.get('f'.repeat(64))).toBeNull()
+    const mirror = attach.mock.calls[0]![0][0]!
     // Two canonical bodies are just over the real byte cap. Ask the host for plain transfer
     // bodies to exercise that cap even though these test nodes compress well at rest.
     const sorted = (await Promise.all([1, 2, 3].map(n =>
