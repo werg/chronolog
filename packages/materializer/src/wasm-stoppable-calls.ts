@@ -6,8 +6,8 @@ import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm } from '@
 import { F32, F64, V128 } from './wasm-body-walk.js'
 import { WASM_DEPTH_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
-  framesIn, PAUSE_BASE, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MODULE, PAUSE_RESUMED, PAUSE_ROOM, PAUSE_SHARED,
-  PAUSE_STACK_DEPTH, PAUSE_TAG, pauseGlobal, pauseGlobalBits, pauseResume, pauseReturn, type PausingCode, type PausingFrame, type PausingFrames,
+  framesIn, PAUSE_BASE, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MODULE, PAUSE_RESUMED, PAUSE_ROOM, PAUSE_SHARED,
+  PAUSE_STACK_DEPTH, PAUSE_TAG, pauseGlobal, pauseGlobalBits, pauseResume, pauseReturn, pausingCallees, roomForResumed, type PausingCode, type PausingFrame, type PausingFrames,
 } from './wasm-pausing.js'
 
 export type CallResults = number | bigint | (number | bigint)[] | undefined
@@ -115,11 +115,10 @@ export class StoppableInstances {
 
   /** It is there. */
   add(program: StoppableProgram, exports: Exports, imports: WebAssembly.Imports): void {
-    const { code } = program, frames = this.main.exports[PAUSE_FRAMES] as WebAssembly.Memory, table = this.main.exports[PAUSE_RESUMED] as WebAssembly.Table
+    const { code } = program, frames = this.main.exports[PAUSE_FRAMES] as WebAssembly.Memory
     const pages = frames.buffer.byteLength / 65_536
     if (code.framePages > pages) frames.grow(code.framePages - pages)
     const base = this.#end
-    table.grow(base + code.functions - table.length)
     this.#modules.push({ base, code, program, exports, imports })
   }
 
@@ -141,9 +140,9 @@ export class StoppableInstances {
 
   #place(wanted: readonly { readonly n: number; readonly of: StoppableModule }[], forms: readonly ResumeForm[]): void {
     wanted.forEach(({ n, of: { base, exports, imports } }, i) => {
-      const { module, callees, exported } = forms[i]!, functions: Record<string, WebAssembly.ExportValue> = {}
-      for (const c of callees) functions[c] = (exports[PAUSE_CALLEES] as WebAssembly.Table).get(c) as WebAssembly.ExportValue
-      const made = instantiateWasm(module, { ...imports, [PAUSE_MODULE]: exports, [PAUSE_FUNCTIONS]: functions })
+      const { module, callees, exported } = forms[i]!
+      roomForResumed(exports, n)
+      const made = instantiateWasm(module, { ...imports, [PAUSE_MODULE]: exports, [PAUSE_FUNCTIONS]: pausingCallees(exports, callees) })
       for (const e of exported) (exports[PAUSE_RESUMED] as WebAssembly.Table).set(base + e, made.exports[e])
       this.#loaded.add(n)
     })

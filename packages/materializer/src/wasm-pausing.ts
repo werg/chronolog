@@ -31,7 +31,23 @@ export const PAUSE_FRAMES_END = own('frames_end')
 export const PAUSE_SLICE = own('slice')
 export const PAUSE_MEMORY = own('memory')
 export const PAUSE_TABLE = own('table')
-export const PAUSE_CALLEES = own('callees')
+/**
+ * What a resumed function calls directly comes from the program through a table that holds `CALLEES_AT_ONCE` of its functions, those
+ * of one part of their numbers: `PAUSE_PART` puts a part there. A table of them all would be filled for each
+ * process that starts (for a compiler two thirds of what its start took).
+ */
+const PAUSE_CALLEES = own('callees'), PAUSE_PART = own('callees_part'), CALLEES_AT_ONCE = 256
+/** The functions of the program or library with these exports that a resumed form calls (`PausingResumeModule.callees`), by their names in `PAUSE_FUNCTIONS`. */
+export function pausingCallees(exports: Readonly<Record<string, unknown>>, callees: readonly number[]): Record<string, WebAssembly.ExportValue> {
+  const table = exports[PAUSE_CALLEES] as WebAssembly.Table, part = exports[PAUSE_PART] as (part: number) => void, functions: Record<string, WebAssembly.ExportValue> = {}
+  let there = -1
+  for (const c of callees) {
+    const wanted = Math.floor(c / CALLEES_AT_ONCE)
+    if (wanted !== there) part(there = wanted)
+    functions[c] = table.get(c % CALLEES_AT_ONCE) as WebAssembly.ExportValue
+  }
+  return functions
+}
 export const PAUSE_STOP = own('stop')
 /**
  * The depth above which a call does not begin on the engine's stack: the host sets the frames on it aside and goes on with
@@ -50,8 +66,13 @@ const PAUSE_RANGE = own('range')
 export const PAUSE_SIGNAL = own('signal')
 /** Read and set a floating-point global as its bits: a number of the host's need not keep those of a NaN. */
 export const pauseGlobalBits = (index: number): { readonly get: string; readonly set: string } => ({ get: own(`global_${index}_bits`), set: own(`global_${index}_set_bits`) })
-/** The table of functions in the form that begins at a frame, by their number: resume modules fill it. */
+/** The table of functions in the form that begins at a frame, by their number: resume modules fill it. It is empty at first, and the host makes room (`roomForResumed`). */
 export const PAUSE_RESUMED = own('resumed')
+/** Makes room in the program's table for the resumed form of the function `number`: most processes never go on with one, and a compiler has 140,000. */
+export function roomForResumed(exports: Readonly<Record<string, unknown>>, number: number): void {
+  const table = exports[PAUSE_RESUMED] as WebAssembly.Table
+  if (number >= table.length) table.grow(number + 1 - table.length)
+}
 const TYPE_NAME: Readonly<Record<NumericType, string>> = { [I32]: 'i32', [I64]: 'i64', [F32]: 'f32', [F64]: 'f64', [V128]: 'v128' }
 /** The export that goes on from the outermost frame, of a function with results of these types. */
 export const pauseResume = (results: readonly NumericType[]): string => own(`resume_${results.map(t => TYPE_NAME[t]).join('_')}`)
@@ -185,7 +206,7 @@ export interface PausingFrame {
 
 export interface PausingResumeModule {
   readonly bytes: Uint8Array<ArrayBuffer>
-  /** Functions of the program that it calls directly: imports of `PAUSE_FUNCTIONS`, from the table `PAUSE_CALLEES`. */
+  /** Functions of the program that it calls directly, by rising number: imports of `PAUSE_FUNCTIONS` (`pausingCallees`). */
   readonly callees: readonly number[]
   /** In a library, whose numbers are only known in a process: the functions that it exports, by number, for the table. Else it puts them there. */
   readonly exported: readonly number[]
@@ -1327,7 +1348,7 @@ export function openPausing(source: Uint8Array, pages?: PausingOptions['pages'],
 }
 
 /** What a program has to know of some of its functions. */
-interface EmittedBodies { readonly callees: readonly number[]; readonly widest: number; readonly widestOwn: number; readonly heaviest: number }
+interface EmittedBodies { readonly widest: number; readonly widestOwn: number; readonly heaviest: number }
 
 /** Some of a program's functions, for another thread to emit (`emitPausingPart`). */
 export interface PausingWork {
@@ -1564,12 +1585,11 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
   }
   /** Emits the source's functions `from` to `to`, and gives what the rest of the program has to know of them. `added`: numbers of types from this on are a part's own. */
   const emitBodies = function* (types: Types, from: number, to: number, add: (type: number, code: ByteWriter) => void, added = Infinity): Generator<void, EmittedBodies, void> {
-    const names = namesOf(types), callees = new Set<number>(), arrays = new WalkArrays(), writer = new ByteWriter()
+    const names = namesOf(types), arrays = new WalkArrays(), writer = new ByteWriter()
     writer.added = added
     let widest = 0, widestOwn = 0, heaviest = 0
     for (let i = from; i < to; i++) {
       const plan = planOf(i, 'ordinary', arrays)
-      if (plan.walk.sites.length > 0) for (const c of callsOf(plan)) if (c >= imported) callees.add(c)
       const emitted = emitFunction(source, plan, names, false, exactTrap, writer)
       if (plan.walk.sites.length > 0 && !resumesWithin(plan, emitted)) resumeModule([i])
       add(emitted.type, emitted.code)
@@ -1577,17 +1597,15 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
       if (plan.weight <= WASM_MAX_CALL_DEPTH) heaviest = Math.max(heaviest, plan.weight)
       yield
     }
-    return { callees: [...callees], widest, widestOwn, heaviest }
+    return { widest, widestOwn, heaviest }
   }
   /** `parts`: the program's functions from the first on, emitted already. */
   const emit = function* (parts: readonly PausingPart[] = []): Generator<void, Uint8Array<ArrayBuffer>, void> {
     const types = new Types(source.types), deep = deepOf(types), nothing = types.of([], []), names = namesOf(types)
     const functionTypes: number[] = [], code: Uint8Array[] = []
     const add = (type: number, body: ByteWriter): number => { functionTypes.push(type); code.push(body.view()); return shift + functionTypes.length - 1 }
-    const callees = new Set<number>()
     let widest = 0, widestOwn = 0, heaviest = 0
     const count = (bodies: EmittedBodies): void => {
-      for (const c of bodies.callees) callees.add(c)
       widest = Math.max(widest, bodies.widest)
       widestOwn = Math.max(widestOwn, bodies.widestOwn)
       heaviest = Math.max(heaviest, bodies.heaviest)
@@ -1653,8 +1671,19 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
       return [{ name: get, index: add(types.of([], [integer]), new ByteWriter().u32(0).global(globalAt(i)).op(type === F32 ? 0xbc : 0xbd).end()) },
         { name: set, index: add(types.of([integer], []), new ByteWriter().u32(0).get(0).op(type === F32 ? 0xbe : 0xbf).setGlobal(globalAt(i)).end()) }]
     })
-    const list = [...callees].sort((a, b) => a - b)
+    // The parts of the callees' table, each a segment behind those of the program: only the parts that have a function of its own
+    const firstPart = Math.floor(imported / CALLEES_AT_ONCE), all = imported + source.bodies.length
+    const partsOfAll = Array.from({ length: Math.ceil(all / CALLEES_AT_ONCE) - firstPart }, (_, i) => {
+      const from = Math.max(imported, (firstPart + i) * CALLEES_AT_ONCE)
+      return { from, count: Math.min(all, (firstPart + i + 1) * CALLEES_AT_ONCE) - from }
+    })
     const guestTables = source.table === null ? 0 : 1, resumeTable = guestTables + (side ? 0 : 1), calleeTable = guestTables + (side ? 1 : 0), exportedTable = guestTables + 2
+    const load = new ByteWriter().u32(0)
+    for (const _ of partsOfAll) load.op(0x02, 0x40)
+    load.get(0).i32(firstPart).op(0x6b, 0x0e).u32(partsOfAll.length)
+    for (let i = 0; i <= partsOfAll.length; i++) load.u32(i)
+    partsOfAll.forEach(({ from, count: n }, i) => { load.end().i32(from % CALLEES_AT_ONCE).i32(0).i32(n).op(0xfc).u32(12).u32(source.elements.length + i).u32(calleeTable).op(0x0f) })
+    const loadPart = add(types.of([I32], []), load.end())
     // One way in for each type an entry returns: through the frame's function
     const ways = new Map<string, number>()
     if (!side) for (const { results } of entries.values()) {
@@ -1706,8 +1735,8 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
     section(out, 3, vector(functionTypes.map(t => (w: ByteWriter) => { w.u32(t) })))
     section(out, 4, vector([
       ...(side || source.table === null ? [] : [(w: ByteWriter) => { const { min, max } = source.table!; w.op(0x70, max === null ? 0 : 1).u32(min); if (max !== null) w.u32(max) }]),
-      (w: ByteWriter) => { w.op(0x70, 1).u32(imported + source.bodies.length).u32(imported + source.bodies.length) },
-      ...(side ? [] : [(w: ByteWriter) => { w.op(0x70, linking === undefined ? 1 : 0).u32(source.bodies.length); if (linking === undefined) w.u32(source.bodies.length) }]),
+      (w: ByteWriter) => { w.op(0x70, 1).u32(CALLEES_AT_ONCE).u32(CALLEES_AT_ONCE) },
+      ...(side ? [] : [(w: ByteWriter) => { w.op(0x70, linking === undefined ? 1 : 0).u32(0); if (linking === undefined) w.u32(source.bodies.length) }]),
       ...(linking !== 'main' ? [] : [(w: ByteWriter) => { w.op(0x70, 1).u32(exportedFunctions.length).u32(exportedFunctions.length) }]),
     ]))
     if (!side) section(out, 5, vector([
@@ -1730,7 +1759,7 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
       ...(linking === undefined ? [] : [share(PAUSE_DEEPEST, 3, deepest)]), ...(side ? [share(PAUSE_BASE, 3, base)] : []),
       share(PAUSE_MEMORY, 2, 0), share(PAUSE_FRAMES, 2, frames),
       ...(hasMap ? [share(PAUSE_ABSENT, 2, absent)] : []), ...(pages === undefined ? [] : [share(PAUSE_MISS, 0, names.miss), share(PAUSE_STALE, 0, names.stale), share(PAUSE_RANGE, 0, names.range)]),
-      ...(source.table === null ? [] : [share(PAUSE_TABLE, 1, 0)]), share(PAUSE_CALLEES, 1, calleeTable), share(PAUSE_RESUMED, 1, resumeTable), ...(linking !== 'main' ? [] : [share(PAUSE_EXPORTED, 1, exportedTable)]),
+      ...(source.table === null ? [] : [share(PAUSE_TABLE, 1, 0)]), share(PAUSE_CALLEES, 1, calleeTable), share(PAUSE_PART, 0, loadPart), share(PAUSE_RESUMED, 1, resumeTable), ...(linking !== 'main' ? [] : [share(PAUSE_EXPORTED, 1, exportedTable)]),
       ...[...ways].map(([name, index]) => share(name, 0, index)),
       share(PAUSE_STOP, 0, names.stop), share(PAUSE_TAG, 4, 0), ...signalled.map(name => share(name, 0, names.signal)),
     ]))
@@ -1741,10 +1770,9 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
           for (const f of e.functions) { if (f === null) w.op(0xd0, 0x70); else w.op(0xd2).u32(f); w.end() }
         } else { w.u32(0).bytes(e.offset).u32(e.functions.length); for (const f of e.functions) w.u32(f!) }
       }),
-      // Runs of neighbours, each a segment
-      ...runsOf(list).map(([first, n]) => (w: ByteWriter) => {
-        w.u32(2).u32(calleeTable).i32(first).end().op(0).u32(n)
-        for (let i = 0; i < n; i++) w.u32(fn(first + i))
+      ...partsOfAll.map(({ from, count: n }) => (w: ByteWriter) => {
+        w.u32(1).op(0).u32(n)
+        for (let i = 0; i < n; i++) w.u32(fn(from + i))
       }),
       ...(exportedFunctions.length === 0 ? [] : [(w: ByteWriter) => { w.u32(2).u32(exportedTable).i32(0).end().op(0).u32(exportedFunctions.length); for (const f of exportedFunctions) w.u32(f) }]),
     ]))
@@ -1782,7 +1810,7 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
       ...ours.map(name => importOwn(name, 0, w => { w.u32(name === PAUSE_STOP ? types.of([I64], [I64]) : name === PAUSE_SIGNAL ? types.of([], [I32]) : types.of(name === PAUSE_MISS ? [I32] : [I32, I32], [])) })),
       ...callees.map(c => (w: ByteWriter) => { w.name(PAUSE_FUNCTIONS).name(String(c)).op(0).u32(deep(source.types[source.functions[c]!]!)) }),
       ...(source.table === null ? [] : [importOwn(PAUSE_TABLE, 1, w => { const { min, max } = source.table!; w.op(0x70, max === null ? 0 : 1).u32(min); if (max !== null) w.u32(max) })]),
-      importOwn(PAUSE_RESUMED, 1, w => { w.op(0x70, linking === undefined ? 1 : 0).u32(source.bodies.length); if (linking === undefined) w.u32(source.bodies.length) }),
+      importOwn(PAUSE_RESUMED, 1, w => { w.op(0x70, linking === undefined ? 1 : 0).u32(0); if (linking === undefined) w.u32(source.bodies.length) }),
       importOwn(PAUSE_MEMORY, 2, w => { w.op(side ? 0 : 1).u32(source.memory.min); if (!side) w.u32(source.memory.max) }),
       importOwn(PAUSE_FRAMES, 2, w => { w.op(1).u32(side ? 0 : framePages).u32(linking === undefined ? framePages : MOST_FRAME_PAGES) }),
       ...(pages === undefined ? [] : [importOwn(PAUSE_ABSENT, 2, w => { w.op(1).u32(MAP_PAGES).u32(MAP_PAGES) })]),
@@ -1906,8 +1934,3 @@ export function framesIn(modules: readonly PausingModule[]): PausingFrames {
   return { frames: frameList, packFrames, unpackFrames, withSignals }
 }
 
-function runsOf(sorted: readonly number[]): [first: number, count: number][] {
-  const runs: [number, number][] = []
-  for (const n of sorted) { const last = runs.at(-1); if (last !== undefined && last[0] + last[1] === n) last[1]++; else runs.push([n, 1]) }
-  return runs
-}

@@ -5131,15 +5131,19 @@ async function startedProgram(options: ExecuteWasiProcV3QuantumOptions, { read, 
       // What a checkpoint says of a program is no key for another one
       if (source === null || (said !== undefined && await sha256HexAsync(source) !== said)) return null
       perfCount('wasi-proc-v3.program-built')
+      let stored: Promise<string> | undefined
       try {
         program = await compileWasmContinuation(source, compile, options.workers === undefined ? undefined : works => options.workers!.emit(works))
-        await precompileWasmContinuation(program)
+        // The engine compiles beside this thread, which stores the program meanwhile: seconds each for a compiler
+        stored = putWasmContinuationProgram(cas, program, partition)
+        await Promise.all([precompileWasmContinuation(program), stored.catch(() => undefined)])
       } catch (error) {
+        await stored?.catch(() => undefined)
         // One that would crash before its first instruction is none either
         if (isModuleRefusal(error) || error instanceof CanonicalError || (error instanceof WasmContinuationFailure && error.code === 'WASM_CONTINUATION_GUEST_TRAP')) return null
         throw error
       }
-      await builds?.built(key, await putWasmContinuationProgram(cas, program, partition), WASM_CONTINUATION_BUILD_FORMAT)
+      await builds?.built(key, await stored, WASM_CONTINUATION_BUILD_FORMAT)
     }
     startedBuilds.set(key, program)
     if (startedBuilds.size > MAX_STARTED_BUILDS) startedBuilds.delete(startedBuilds.keys().next().value!)
