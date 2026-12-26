@@ -5,7 +5,7 @@ import { DEFAULT_RUNTIME_MANIFEST, type RuntimeManifest } from './reducers.js'
  *
  * It says nothing about whether two builds understand each other: `CHRONOLOG_PROTOCOL` does.
  */
-export const CHRONOLOG_VERSION = '0.5.1'
+export const CHRONOLOG_VERSION = '0.6.0'
 
 /**
  * The one number of everything two builds have to agree on: what goes over the wire between devices, services, tabs and workers, what a log's

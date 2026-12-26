@@ -259,7 +259,7 @@ the shell of the OS, 14.6 did not. With a place for each neighbourhood of 32 sit
 | --- | --- | --- | --- | --- | --- |
 | the OS's shell | 5,535 | crash | | 481 MB | 3.3 MB of code |
 | | 3,730 | crash | | 257 MB | 1.9 MB |
-| | 1,286 | 308 MB | | 63 MB | 0.5 MB |
+| | 1,175 | 308 MB | | 63 MB | 0.5 MB |
 | bison | | 1,160 MB | 1.2 MB of code | 177 MB | 1.1 MB |
 | SQLite | | 584 MB | 0.8 MB | 66 MB | 0.5 MB |
 | CPython's largest | 3,700 | 2,025 MB | 0.8 MB | 1,159 MB | 0.8 MB |

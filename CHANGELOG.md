@@ -6,6 +6,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+### Outer shell
+
+### On-log modules
+
+## [0.6.0] - 2026-12-26
+
 Programs are compiled differently, so this goes out as 0.6.0 and not as a patch: compiled builds and checkpoints of 0.5 do not fit (`execution-agreement.test.ts`).
 
 ### Outer shell
