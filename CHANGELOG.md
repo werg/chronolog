@@ -9,6 +9,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### Outer shell
 
 - **A large file is stored in few transactions.** `putBlobDag` had one for every 64 KiB, one after another: about 1,400 for a program of 90 MB. What waits for the store at the same time now goes in together, up to 126 nodes, and each `put` still resolves once its node is stored. In Node, large nodes are compressed on the thread pool, as they were already inflated, so the event loop goes on.
+- **A write that came too late stays in its author's view.** The signers refuse one that was made offline or sent over a slow line, and the device writes it again. In between it was gone from what the author saw: for a moment, or for as long as a later write of theirs waited for the signers. Now it shows until the new entry stands in its place (docs/FINALITY.md). Late writes that disturb no later one are written again together, with one fold for all of them.
 - **An entry is decoded once.** Each step of a write (check, fold, store, send) read the same bytes anew, about fifteen times.
 - **Queries of a log with several domains run in a worker again.** Since a query may read another domain (`ctx.domain`), each one ran on the page's own thread, whether it did or not. Now only one that asks for another domain does.
 - A page's bundler no longer stops at `node:fs/promises` in `@chronolog/zk-seat`.

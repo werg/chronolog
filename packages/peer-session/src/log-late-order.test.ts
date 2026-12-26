@@ -1,7 +1,7 @@
 import { handIn, give, given, written } from './entries.fixture.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { createAuthorityEntry } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LATE_HOLD_MS } from './log-late-writes.js'
@@ -214,6 +214,32 @@ describe('writes made offline on one topic, hours apart', () => {
   }, 120_000)
 })
 
+/** A value under each key. */
+const KEYED = 'export default { reduce(state, tx) { return { ok: true, state: { ...(state ?? {}), [tx.payload.key]: tx.payload.value } } }, query(state) { return Object.entries(state ?? {}).map(([k, v]) => k + v).sort() } }'
+
+it('late writes that disturb no later one are written again in one step, and one that does brings the later one along', async () => {
+  const p = await page({ module: KEYED })
+  const set = async (key: string, value: string) => { p.clock.t += 10; return p.a.write('list', 'set', { key, value }) }
+  await set('a', '0')
+  await p.a.sync()
+  await p.settle(p.a, p.b)
+  p.a.setOnline(false)
+  for (const key of ['a', 'b', 'c', 'd', 'e', 'f']) await set(key, '1')
+  await p.write(p.b, 'theirs', 'other')
+  await p.b.sync()
+  await p.settle(p.b)
+  // In time, and over one of the late ones
+  await set('c', '2')
+  const stored = vi.spyOn(LogSessionStore.prototype, 'moveAuthored')
+  onTestFinished(() => { stored.mockRestore() })
+  p.a.setOnline(true)
+  await p.settle(p.a, p.b)
+  // `a` and `b`; then `c`, and with it all that was written on the topic after it
+  expect(stored.mock.calls.map(([moves]) => moves.length)).toEqual([2, 5])
+  const all = ['a1', 'b1', 'c2', 'd1', 'e1', 'f1']
+  expect([await p.list(p.a), await p.list(p.b), await p.whole()]).toEqual([all, all, all])
+}, 120_000)
+
 describe('a later write somebody else may have is never written twice', () => {
   /** The later write went somewhere by `hand`; whatever becomes of the early one, each counts at most once, at every moment. */
   const never = async (p: Awaited<ReturnType<typeof page>>, back: LogApplicationSession, others: readonly LogApplicationSession[]) => {
@@ -332,7 +358,7 @@ describe('while a later write may be with somebody', () => {
     await p.write(p.a, 'three')
     await p.write(p.a, 'elsewhere', 'other')
     await p.a.sync(); await pushed(p.a)
-    expect(await p.list(p.a)).toEqual(['first', 'two', 'three'])
+    expect(await p.list(p.a)).toEqual(['first', 'one', 'two', 'three'])
     expect(await sent(p)).toEqual(['first'])
     expect(await sent(p, 'other')).toContain('elsewhere')
     // `one`, `two` and `three`: on this device alone for now
@@ -347,6 +373,26 @@ describe('while a later write may be with somebody', () => {
     const all = ['first', 'one', 'two', 'three']
     expect([await p.list(p.a), await p.list(p.b), await p.whole()]).toEqual([all, all, all])
     expect(p.a.status.pendingOperations).toBe(0)
+  }, 120_000)
+
+  it('its author sees it all the while: refused, kept back, after a reopen, and written again', async () => {
+    const p = await waiting()
+    const seen: string[][] = [], watch = (app: LogApplicationSession) => app.session.onChange(() => { seen.push(app.session.getEngine('app').getTopicState('list') as string[]) })
+    let stop = watch(p.a)
+    await p.a.sync(); await pushed(p.a)
+    expect(p.a.session.factStatus('app', p.one.id)).toBe('refused')
+    expect(await p.list(p.a)).toEqual(['first', 'one', 'two'])
+    stop()
+    await p.a.close()
+    const again = await p.open()
+    stop = watch(again)
+    await again.caughtUp()
+    expect(await p.list(again)).toEqual(['first', 'one', 'two'])
+    await p.settle(again, p.b)
+    stop()
+    expect(seen.length).toBeGreaterThan(2)
+    expect(seen.filter(list => list.join() !== 'first,one,two')).toEqual([])
+    expect([await p.list(again), await p.list(p.b), await p.whole()]).toEqual(Array(3).fill(['first', 'one', 'two']))
   }, 120_000)
 
   it('ends when the signers say that the later one counts: what waited goes out, and the early one is named', async () => {

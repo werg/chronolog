@@ -361,6 +361,12 @@ const NOBODY_VOTES: ReadonlySet<string> = new Set()
 /** Where the fold after `base` begins. */
 const placeAfter = (base: Pick<LogBase, 'positionMs' | 'log'> | undefined): FoldPlace | undefined => base && { at: base.positionMs, ms: base.log.chain?.atMs ?? Number.NEGATIVE_INFINITY }
 
+/** What this device's late writes of one domain are tried on, in one pass over them: the state (null: not asked for yet), and those written again meanwhile that aren't on it. */
+interface LateTrial { engine: DomainFoldEngine | null; readonly entries: LogEntry[] }
+/** `oracle`, for which a guest may write as much as they like. */
+const withoutLimits = (oracle: AuthorityOracle): AuthorityOracle => oracle.guest === undefined ? oracle : {
+  ...oracle, guest: (...args) => { const standing = oracle.guest!(...args); if (standing === undefined) return undefined; const { limits: _, ...rest } = standing; return rest },
+}
 const rowOf = (entry: LogEntry): LogRow => ({ id: entry.id, entry, t: entry.head.at! })
 
 /** How `#foldRows` folds. */
@@ -8650,7 +8656,7 @@ export class LogSession {
    */
   #pastLimit(domain: string, factId: string): number | null {
     const again = /^GUEST_LIMIT:(\d+)$/u.exec(this.#engines.get(domain)?.ahead.getOutcome(factId, 0)?.reason ?? '')?.[1]
-    if (again === undefined || (!this.#unsent.has(factId) && this.#settlement(domain) === null && this.#sequencePolicy(domain) === undefined)) return null
+    if (again === undefined || this.#decisions.get(domain)?.decisions.get(factId) === 'refused' || (!this.#unsent.has(factId) && this.#settlement(domain) === null && this.#sequencePolicy(domain) === undefined)) return null
     return this.#movable(domain, factId) ? Number(again) : null
   }
 
@@ -8777,13 +8783,14 @@ export class LogSession {
    * stands beside the late write (two notes of one topic); a second value of the same record, an
    * append, a removed record or an assumed last write shows as a change or a refusal. Null: the state it would be tried on is not folded yet.
    */
-  async #undoesNewer(domain: string, moved: readonly LogEntry[], newer: readonly LogEntry[]): Promise<boolean | null> {
+  async #undoesNewer(domain: string, moved: readonly LogEntry[], newer: readonly LogEntry[], beside: LateTrial): Promise<boolean | null> {
     if (newer.length === 0) return false
-    const live = this.#engines.get(domain)
-    if (live === undefined) return true
-    const engine = live.trial(), oracle = this.#makeAuthorityOracle()
+    const unknown = (error: unknown): null | true => error instanceof FoldInterruptedError && error.reason === 'fact-unfinished' ? null : true
+    const state = await this.#withoutLate(domain, beside).catch(unknown)
+    if (state === null || state === true) return state
+    const engine = state.trial(), oracle = this.#makeAuthorityOracle()
     // What a guest has left is asked before (`#againAt`), and is less here by the writes that are tried again
-    const authority: AuthorityOracle = oracle.guest === undefined ? oracle : { ...oracle, guest: (...args) => { const standing = oracle.guest!(...args); if (standing === undefined) return undefined; const { limits: _, ...rest } = standing; return rest } }
+    const authority = withoutLimits(oracle)
     const tryOn = async (f: LogEntry): Promise<boolean> => {
       const outcomes = await this.#fold(engine, [{ entry: f, authorityPosition: Number.MAX_SAFE_INTEGER, authority }])
       return outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
@@ -8803,9 +8810,27 @@ export class LogSession {
       for (const f of newer) if (!await tryOn(f) || commandTopics(f).some(changed)) return true
       return [...engine.changedSince(before)].some(changed)
     } catch (error) {
-      if (error instanceof FoldInterruptedError && error.reason === 'fact-unfinished') return null
-      return true
+      return unknown(error)
     }
+  }
+
+  /**
+   * The state a late write is tried on: `domain`'s without the late ones that only show (`#lateRows`), and with those of `beside` on top. `true` where a later
+   * write read what a late one wrote, so that it can't be folded without it unless its programs run again: it goes behind it then.
+   */
+  async #withoutLate(domain: string, beside: LateTrial): Promise<DomainFoldEngine | true> {
+    const live = this.#engines.get(domain)
+    if (live === undefined) return true
+    if (beside.engine === null) {
+      const late = new Set(this.#heldRows(domain).rows.flatMap(r => r.late === true ? [r.id] : []))
+      const engine = late.size === 0 || this.#interrupted.has(domain) ? live.trial() : await this.#foldWithout(domain, late)
+      if (engine === null) return true
+      await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+      beside.engine = engine
+    }
+    const authority = withoutLimits(this.#makeAuthorityOracle())
+    for (const entry of beside.entries.splice(0)) await this.#fold(beside.engine, [{ entry, authorityPosition: Number.MAX_SAFE_INTEGER, authority }])
+    return beside.engine
   }
 
   /** This device's stored writes nobody was given yet, by domain (`StoredOutboxItem.unsent`), a sibling tab's too. */
@@ -8937,11 +8962,11 @@ export class LogSession {
    * - `stays`: refused for good. It would undo a write the log has;
    * - `soon`: asked again shortly. `gone`: nothing to do any more.
    */
-  async #judgeLate(domain: string, factId: string): Promise<{ readonly kind: 'again'; readonly following: readonly OwnWrite[]; readonly after: readonly OwnWrite[] } | { readonly kind: 'waits'; readonly following: readonly OwnWrite[] } | { readonly kind: 'stays' } | { readonly kind: 'soon' } | { readonly kind: 'gone' }> {
+  async #judgeLate(domain: string, factId: string, beside: LateTrial): Promise<{ readonly kind: 'again'; readonly following: readonly OwnWrite[]; readonly after: readonly OwnWrite[] } | { readonly kind: 'waits'; readonly following: readonly OwnWrite[] } | { readonly kind: 'stays' } | { readonly kind: 'soon' } | { readonly kind: 'gone' }> {
     if (this.#againAt(domain, factId) === null) return { kind: 'gone' }
     const entry = this.#entries.known.get(domain)!.get(factId)!, newer = this.#newerOwnWrites(domain, factId).map(r => r.entry)
     const tried = newer.length <= MAX_LATE_CHECKS
-    const undoes = tried ? await this.#undoesNewer(domain, [entry], newer) : true
+    const undoes = tried ? await this.#undoesNewer(domain, [entry], newer, beside) : true
     if (undoes === null) return { kind: 'soon' }
     // The later ones keep their dates
     if (!undoes) return { kind: 'again', following: [], after: [] }
@@ -8953,11 +8978,11 @@ export class LogSession {
       if (later.length === 0) break
       const until = Math.min(...later.map(w => w.place))
       const moved = [...from === Number.NEGATIVE_INFINITY ? [entry] : [], ...free.filter(w => w.place > from && w.place <= until).map(w => w.entry)]
-      const harms = await this.#undoesNewer(domain, moved, later.map(w => ({ id: w.id, entry: w.entry, t: w.entry.head.at! })).sort(compareAuthored).map(r => r.entry))
+      const harms = await this.#undoesNewer(domain, moved, later.map(w => ({ id: w.id, entry: w.entry, t: w.entry.head.at! })).sort(compareAuthored).map(r => r.entry), beside)
       if (harms === null) return { kind: 'soon' }
       if (harms) {
         // Perhaps it can go without the others after all
-        const alone = tried ? true : await this.#undoesNewer(domain, [entry], newer)
+        const alone = tried ? true : await this.#undoesNewer(domain, [entry], newer, beside)
         return alone === null ? { kind: 'soon' } : alone ? { kind: 'stays' } : { kind: 'again', following: [], after: [] }
       }
       from = until
@@ -8981,7 +9006,7 @@ export class LogSession {
     const last = new Map<string, LogRow>()
     const engine = this.#engines.get(domain)?.ahead
     for (const row of this.#heldRows(domain).rows) {
-      if (!moving.has(row.id) && engine?.getOutcome(row.id, 0)?.status === 'accepted') for (const t of commandTopics(row.entry)) last.set(t, row)
+      if (row.late !== true && !moving.has(row.id) && engine?.getOutcome(row.id, 0)?.status === 'accepted') for (const t of commandTopics(row.entry)) last.set(t, row)
     }
     return expected.every(e => {
       const held = last.get(e.topic)
@@ -8990,18 +9015,19 @@ export class LogSession {
   }
 
   /**
-   * Write the late write `factId` again, and `following` after it, each as a new entry with its
+   * Write the late writes `first` again, and `following` after them, each as a new entry with its
    * command id dated now: the old ones go and the new ones are stored in one step
-   * (`LogSessionStore.moveAuthored`). How many it wrote: 0 where something changed since they were
-   * judged, which is then judged again.
+   * (`LogSessionStore.moveAuthored`). Several first ones have nothing following. How many it wrote: less where something changed since they were
+   * judged, which are then judged again.
    */
-  async #writeAgain(domain: string, factId: string, following: readonly OwnWrite[], after: readonly OwnWrite[]): Promise<number> {
+  async #writeAgain(domain: string, first: readonly string[], following: readonly OwnWrite[], after: readonly OwnWrite[]): Promise<number> {
     let taken = false
     const written = await this.#withDomainLock(domain, async () => {
       const facts = this.#entries.known.get(domain)!
       // One being written now has its date already and must not come before these
-      if (this.#writingNow(domain).length > 0 || this.#againAt(domain, factId) === null || this.withdrawal(domain, factId) !== 'none') return []
-      const now = this.#ownWritesAfter(domain, factId)
+      const due = first.filter(id => this.#againAt(domain, id) !== null && this.withdrawal(domain, id) === 'none'), factId = due[0]
+      if (this.#writingNow(domain).length > 0 || factId === undefined) return []
+      const now = following.length > 0 ? this.#ownWritesAfter(domain, factId) : []
       if (following.length > 0 && (now.length !== after.length || now.some((w, i) => w.id !== after[i]!.id || w.standing !== after[i]!.standing))) return []
       const renamed = new Map<string, string>(), made: { readonly from: LogEntry; readonly open: ReturnType<typeof OpenOwnFn> }[] = []
       // By date, the entries that serve a write (previews, claims): they carry its date
@@ -9012,22 +9038,25 @@ export class LogSession {
         if (ids === undefined) serving.set(at, [id])
         else ids.push(id)
       }
-      const ids = [factId, ...following.map(w => w.id)]
-      const first = this.#authorNow(domain, this.#lateRewritable(domain, factId) ? facts.get(factId) : undefined), writing = this.#startWriting(domain, first)
+      const ids = [...due, ...following.map(w => w.id)]
+      const from = this.#authorNow(domain, this.#lateRewritable(domain, factId) ? facts.get(factId) : undefined), writing = this.#startWriting(domain, from)
       // Whatever is written while these are signed is dated after all of them
-      this.#lastAuthored = first + ids.length - 1
+      this.#lastAuthored = from + ids.length - 1
       try {
         const again = await this.#runsAgain(domain, ids)
         for (const [i, id] of ids.entries()) {
-          const from = facts.get(id)
-          if (from === undefined) return []
+          const old = facts.get(id)
           // Of what it expects, one of these goes by its new id
-          const open = await again.of(from, { ...draftOf(from), at: first + i, notes: this.#signInOf(from).notes,
-            expects: from.expects.map(e => ({ ...e, entry: e.entry === null ? null : renamed.get(e.entry) ?? e.entry })) })
-          if (open === null) return []
+          const open = old === undefined ? null : await again.of(old, { ...draftOf(old), at: from + i, notes: this.#signInOf(old).notes,
+            expects: old.expects.map(e => ({ ...e, entry: e.entry === null ? null : renamed.get(e.entry) ?? e.entry })) })
+          if (open === null) {
+            if (following.length > 0) return []
+            continue
+          }
           renamed.set(id, open.entry.id)
-          made.push({ from, open })
+          made.push({ from: old!, open })
         }
+        if (made.length === 0) return []
         const items = await (await authoring()).signAgain(this.#authoringAccess, domain, made.map(({ open }) => open)), moves: OwnMove[] = made.map(({ from }, i) => {
           const late = this.#decisions.get(domain)?.decisions.get(from.id) === 'refused', limited = !late && this.#pastLimit(domain, from.id) !== null, { entry, row } = items[i]!
           return {
@@ -9067,7 +9096,7 @@ export class LogSession {
     // One was handed out meanwhile, or a sibling tab was faster: take what the store has
     if (taken) await syncFromStore(this.#persistenceAccess)
     if (written.length > 0) this.#authoringAccess.notifyAuthored(domain, written)
-    return written.length === 0 ? 0 : 1 + following.length
+    return written.length
   }
 
   /**
@@ -9304,11 +9333,27 @@ export class LogSession {
     for (const { domain, factId: id, entry } of this.#pendingOutbox) if (!swept.has(id) && this.#madeWhileOut(domain, entry) && this.#againAt(domain, id) === 0) due.push({ domain, id, entry })
     const retries = due.map(({ id, domain, entry }) => ({ id, domain, t: this.#origins.get(id) ?? entry.head.at! }))
     retries.sort(compareAuthored)
+    // Late writes that go without any later one are written together, in one step and with one fold: a device may be back with hundreds
+    const alone = new Map<string, string[]>(), trials = new Map<string, LateTrial>()
+    const write = async (domain: string, first: readonly string[], following: readonly OwnWrite[] = [], after: readonly OwnWrite[] = []): Promise<void> => {
+      const wrote = await this.#writeAgain(domain, first, following, after)
+      // Something changed since it was judged
+      if (wrote < first.length + following.length) waiting = true
+      if (wrote > 0) moved.add(domain)
+      written += wrote
+    }
+    const writeAlone = async (domain: string): Promise<void> => {
+      const ids = alone.get(domain)
+      alone.delete(domain)
+      if (ids !== undefined) await write(domain, ids)
+    }
     for (const { id, domain } of retries) {
       // It goes with an earlier late write, or waits with it
       if (behind.has(id)) continue
       if (this.withdrawal(domain, id) === 'open') { this.#withdrawalOpen.set(id, domain); continue }
-      const verdict = await this.#judgeLate(domain, id)
+      let beside = trials.get(domain)
+      if (beside === undefined) trials.set(domain, beside = { engine: null, entries: [] })
+      const verdict = await this.#judgeLate(domain, id, beside)
       if (verdict.kind === 'gone') continue
       if (verdict.kind === 'stays') { this.#superseded.add(id); superseded.add(domain); continue }
       // What it rests on is still folding: again shortly
@@ -9319,16 +9364,25 @@ export class LogSession {
       }
       // Once its date is closed it is decided, also where nobody ever got it
       if (verdict.kind === 'waits') { const last = latestOut(verdict.following)!; this.#askThrough(domain, last.id, last.entry.head.at!); continue }
-      const wrote = await this.#writeAgain(domain, id, verdict.following, verdict.after)
-      // Something changed since it was judged
-      if (wrote === 0) waiting = true
-      else moved.add(domain)
-      written += wrote
+      if (verdict.following.length === 0) {
+        const ids = alone.get(domain), entry = this.#entries.known.get(domain)?.get(id)
+        if (ids === undefined) alone.set(domain, [id])
+        else ids.push(id)
+        if (entry !== undefined) beside.entries.push(entry)
+        continue
+      }
+      await writeAlone(domain)
+      await write(domain, [id], verdict.following, verdict.after)
+      trials.delete(domain)
     }
+    for (const domain of [...alone.keys()]) await writeAlone(domain)
     // One whose withdrawal is open waits for the authority's signers instead (`#decideAuthority`)
     if (waiting) setTimeout(() => this.#scheduleRequeue(), 250)
-    // Refused for good now: counted, and its outcome reads as refused
-    for (const domain of superseded) this.#sweepOwnWrites(domain)
+    // Refused for good now: it shows no more, is counted, and its outcome reads as refused
+    for (const domain of superseded) {
+      this.#sweepOwnWrites(domain)
+      await this.#rebuildDomainEngine(domain)
+    }
     for (const domain of this.#domainSpecs.keys()) if (this.#releaseHeldBack(domain)) superseded.add(domain)
     if (moved.size + superseded.size > 0) this.#notifyChange([...new Set([...moved, ...superseded])])
     return written
@@ -11972,7 +12026,8 @@ export class LogSession {
       let next = at + 1
       // Whoever waits for this session gets a turn between two pieces, however much there is to fold
       if (at > 0) await new Promise<void>(resolve => { later(resolve, 0) })
-      while (next < rows.length && next - at < FOLD_PIECE && this.#sameBindings(domain, positionOf(rows[at]!), positionOf(rows[next]!))) next++
+      // Behind the final ones the dates begin again with a late write (`#lateRows`), and a mark goes by its date
+      while (next < rows.length && next - at < FOLD_PIECE && !(rows[next]!.late === true && rows[next]!.t < rows[next - 1]!.t) && this.#sameBindings(domain, positionOf(rows[at]!), positionOf(rows[next]!))) next++
       const batch = rows.slice(at, next)
       try {
         // What withdrawn entries leave goes to their own places among them
@@ -11997,12 +12052,13 @@ export class LogSession {
   #placed(domain: string, rows: readonly LogRow[], options: Pick<FoldRowsOptions, 'live' | 'given' | 'committed' | 'shown'>): FoldRow[] {
     const view = this.#authorityView, tail = options.live === true ? this.#tailOf(domain) : undefined, lane = this.#laneRecord(domain), oracles = new Map<number | undefined, AuthorityOracle>()
     return rows.map(row => {
-      const { id, entry, t, ms } = row, placeMs = positionOf(row), kept = tail?.get(id)
+      const { id, entry, t, ms, late } = row, placeMs = positionOf(row), kept = late === true && this.guestAllowance(domain) !== null ? undefined : tail?.get(id)
       const taken = kept !== undefined && this.#placedAlike(domain, { id, t, ...kept }, row) ? kept.folded : options.given?.get(id)
       const place = ms === undefined ? undefined : placeMs, authority = oracles.get(place) ?? this.#makeAuthorityOracle(place)
       oracles.set(place, authority)
       return {
-        entry, authority, authorityPosition: t, placeMs, ...(ms === undefined ? {} : { atMs: ms }),
+        // It counts nowhere, so a guest has it to spend again
+        entry, authority: late === true ? withoutLimits(authority) : authority, authorityPosition: t, placeMs, ...(ms === undefined ? {} : { atMs: ms }),
         ...(lane !== undefined && row.rank !== undefined ? { decidedMs: reachedBy(lane, row.rank) } : {}),
         ...(options.live === true && options.shown !== undefined ? { basis: view?.version ?? -1 } : {}),
         ...(taken !== undefined ? { folded: taken } : {}),
@@ -12095,7 +12151,7 @@ export class LogSession {
     let n = 0
     for (; n < items.length && n < rows.length; n++) {
       const item = items[n]!, row = rows[n]!
-      if (item.id !== row.id || ('t' in item && !this.#placedAlike(domain, item, row))) break
+      if (item.id !== row.id || ('t' in item && (item.late !== row.late || !this.#placedAlike(domain, item, row)))) break
     }
     return n
   }
@@ -12421,6 +12477,15 @@ export class LogSession {
     return this.#unsent.has(factId) && this.revisedWrite(factId) !== undefined
   }
 
+  /**
+   * Of `rows`, which the signers refused, this device's writes that came too late and are still to be written again. They show until then, as what they
+   * are: written here, and not final. So they stand behind all that is final, and before what was written later.
+   */
+  #lateRows(domain: string, rows: readonly LogRow[]): LogRow[] {
+    const own = this.#ownUndecided.get(domain)
+    return own === undefined ? [] : rows.filter(r => own.has(r.id) && this.#movable(domain, r.id)).map(r => ({ ...r, late: true as const }))
+  }
+
   /** The held entries `domain` folds, in log order, and how many of them are final. */
   #heldRows(domain: string): { readonly rows: LogRow[]; readonly finalCount: number; readonly base: LogCheckpointBase | undefined; readonly decided: DomainDecisions | null } {
     const decided = this.#decide(domain)
@@ -12431,14 +12496,18 @@ export class LogSession {
     const withdrawn = this.#withdrawnNow(domain)
     const lane = this.#laneRecord(domain)
     if (lane !== undefined) return { ...this.#laneRows(domain, lane, withdrawn), base, decided }
-    const rows = [...this.#entries.known.get(domain)!]
+    const held: LogRow[] = [...this.#entries.known.get(domain)!]
       .map(([id, entry]) => ({ id, entry, t: entry.head.at! }))
-      .filter(r => decisions?.get(r.id) !== 'refused' && !withdrawn.has(r.id) && !(base && r.t <= base.throughMs) && r.t > waits && !this.#movedElsewhere(r.id))
+      .filter(r => !withdrawn.has(r.id) && r.t > waits && !this.#movedElsewhere(r.id))
+    const late = this.#lateRows(domain, held.filter(r => decisions?.get(r.id) === 'refused'))
+    const rows = held.filter(r => decisions?.get(r.id) !== 'refused' && !(base && r.t <= base.throughMs))
     const again = this.#writtenAgain(rows.filter(r => decisions?.get(r.id) === undefined), [])
     const shown = again.size === 0 ? rows : rows.filter(r => !again.has(r.id))
     shown.sort(compareAuthored)
     // The final prefix: every entry at or before the cut is decided (refused ones are out) and held
-    return { rows: shown, base, decided, finalCount: through === null ? 0 : shown.filter(r => r.t <= through).length }
+    const finalCount = through === null ? 0 : shown.filter(r => r.t <= through).length
+    if (late.length === 0) return { rows: shown, base, decided, finalCount }
+    return { rows: positioned([...shown.slice(0, finalCount), ...[...shown.slice(finalCount), ...late].sort(compareAuthored)], placeAfter(base)), base, decided, finalCount }
   }
 
   /**
@@ -12472,15 +12541,17 @@ export class LogSession {
     const from = placeAfter(base)
     const settled = lane.order.flatMap((id, rank) => { const entry = known.get(id); return entry === undefined || withdrawn.has(id) ? [] : [{ id, entry, t: entry.head.at!, at: lane.cuts[rank]!, ms: lane.times[rank]!, rank }] })
     const placed = new Set(lane.order), behind = base?.log.settled
-    const tail: LogRow[] = []
+    const tail: LogRow[] = [], refused: LogRow[] = []
     for (const [id, entry] of known) {
       const t = entry.head.at!
-      if (placed.has(id) || withdrawn.has(id) || lane.decisions.get(id) === 'refused' || (base !== undefined && t <= base.throughMs) || t <= waits || this.#movedElsewhere(id)) continue
+      if (placed.has(id) || withdrawn.has(id) || t <= waits || this.#movedElsewhere(id)) continue
+      if (lane.decisions.get(id) === 'refused') { refused.push({ id, entry, t, ms: t }); continue }
+      if (base !== undefined && t <= base.throughMs) continue
       if (behind?.has(id) === true) continue
       tail.push({ id, entry, t, ms: t })
     }
     const again = this.#writtenAgain(tail, settled)
-    const rows = positioned<LogRow>([...settled, ...tail.filter(r => !again.has(r.id)).sort(compareAuthored)], from)
+    const rows = positioned<LogRow>([...settled, ...[...tail.filter(r => !again.has(r.id)), ...this.#lateRows(domain, refused)].sort(compareAuthored)], from)
     const last = rows[settled.length - 1]
     const position = last !== undefined ? { at: positionOf(last), ms: last.ms! } : from
     if (position === undefined) this.#lanePositions.delete(domain)
@@ -12510,7 +12581,9 @@ export class LogSession {
       const ids = new Set(going.items.map(r => r.id))
       const fresh = rows.filter(r => !ids.has(r.id))
       if (rows.length - fresh.length !== ids.size) return null
-      if (rows.some(r => r.rank !== undefined)) {
+      // One found late stands elsewhere than it did
+      if (fresh.some(r => r.late === true)) return null
+      if (rows.some(r => r.rank !== undefined || r.late === true)) {
         // A batch settled meanwhile: the run goes on only while it folds in the new order, and takes
         // more entries only while none it still has to fold is settled
         if (this.#foldedAlike(domain, going.items, rows.filter(r => ids.has(r.id))) !== ids.size) return null

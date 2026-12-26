@@ -756,6 +756,40 @@ describe('guest limits in the fold', () => {
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
 
+  it('writes that came too late show, and take nothing from what a guest may write: they go again in the same window', async () => {
+    const { clock, host, owned, open } = await limitedPage('service')
+    const guest = await open(createLogIdentity(), 'acct:visitor'), again = (Math.floor(clock.t / WINDOW) + 1) * WINDOW
+    guest.setOnline(false)
+    for (const text of ['a', 'b']) { clock.t += 10; await guest.write('book', 'sign', text) }
+    expect(guest.guestAllowance()).toEqual({ left: 0, again })
+    // The log goes on without them
+    await owned.write('book', 'sign', 'theirs')
+    await owned.sync()
+    await host.vote()
+    clock.t += 1_500
+    await host.vote()
+    const seen: string[][] = [], left: unknown[] = []
+    const stop = guest.session.onChange(() => {
+      seen.push(guest.session.getEngine('app').getTopicState('book') as string[])
+      if (guest.session.finality('app').refused === 2 && guest.status.pendingOperations === 2 && left.length === 0) left.push(guest.guestAllowance())
+    })
+    guest.setOnline(true)
+    await guest.sync()
+    await guest.session.writeLateAgain()
+    await guest.sync()
+    stop()
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.filter(list => !list.includes('a') || !list.includes('b'))).toEqual([])
+    expect(left).toEqual([{ left: 2, again }])
+    expect([guest.guestAllowance(), guest.status.pendingOperations]).toEqual([{ left: 0, again }, 0])
+    await host.vote()
+    clock.t += 1_500
+    await host.vote()
+    await owned.sync()
+    expect(await finalTexts(owned)).toEqual(['theirs', 'a', 'b'])
+    await Promise.all([guest.close(), owned.close()])
+  }, 60_000)
+
   it('a write sent before its device knew that the limit was reached is written again once its refusal is final, and counts once', async () => {
     const { clock, host, owned, open } = await limitedPage('service')
     const [d1, d2] = [await open(createLogIdentity(), 'acct:shared'), await open(createLogIdentity(), 'acct:shared')]

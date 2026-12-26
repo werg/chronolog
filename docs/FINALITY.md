@@ -200,7 +200,9 @@ it, so a signer never vetoes its own write.
 
 **A write that came too late is written again by itself.** The signers closed its date before it reached them: the device was
 offline, its line is slow, or its clock is behind. Then the write is refused as `late`, and the device writes it again as a new entry with the same command id and
-a new date, as often as it takes. Until then it shows on the device, and counts in `status.pendingOperations`. The app's
+a new date, as often as it takes. Until then it shows on the device, and counts in `status.pendingOperations`. It stands there behind all that is final and
+before what was written later, so it is never gone from its author's view between the refusal and the new entry. Nothing final, no checkpoint and nobody else gets it from there,
+and a guest's limit doesn't count it. The app's
 outcome follows the new entry (`LogSession.revisedWrite`). Only the signers' votes say that a write came too late, never a clock, and no
 device gives one up because time passed. Not written again are one whose date the caller asked for (`authorTimeMs`), and one that would undo something newer
 ([below](#late-writes-keep-their-order)). Such a write reads as refused with its reason (`refusalOf`, `operations.subscribe`), and is counted as `session.ownWrite.refused:<code>`.
@@ -230,10 +232,13 @@ late write on a copy of the state, then its own newer writes to those topics on 
   write and the newer ones are written again now, in their old order. "Newer" is followed from write
   to write: one that writes topics `a` and `b` brings the later ones on `b`. What a write assumed of
   another that moves (`expects`) names the new one. Nothing limits how many move. With more than 256
-  newer ones the device doesn't try first whether the late one disturbs them: they all move.
+  newer ones the device doesn't try first whether the late one disturbs them: they all move. So do they where one read
+  what the late one wrote and would have to run again.
 - One would change something and has to keep its place: it is in the log, or its date was asked for.
   Then the late write stays refused, and `refusals()` names it with what it wrote, so the page can
   offer to send it again. One in its place that the moved writes leave as it is holds up nothing.
+
+It is tried on the state without the late writes, which only show. Late ones that go alone are written again in one step, however many there are.
 
 After such a move the person's writes stand behind what others wrote meanwhile, also where one of
 them was still in time under its old date. `tx.factId` and `tx.authorTimestampMs` are those
@@ -257,7 +262,7 @@ the same on every device. Somebody else's write under the same id takes nothing 
 
 **The wait.** A newer write that was handed to a link, or sent without an answer, may still count.
 Until its signers decide it, the late write waits, and with it everything newer on those topics: it
-counts in `status.pendingOperations`, and is given to nobody. The newer ones show on the device; of the late one `inspect()` and
+counts in `status.pendingOperations`, and is given to nobody. All of them show on the device, in the order they were made; of the late one `inspect()` and
 `operations.subscribe` say `pending: { reason: 'voters' }`. Other topics are not held up. The device asks the signers to close the date
 of the newest one ([asking for it](#asking-for-it)), which takes a moment where they are there, whether they ever got it or not.
 

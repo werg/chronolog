@@ -170,12 +170,14 @@ export interface FoldItem {
   readonly at?: number
   /** Where batches order the domain, the time it is judged at: its batch's, of one not settled its own or the last batch's. */
   readonly ms?: number | undefined
+  /** A write of this device that came too late and is still to be written again: only this device shows it, behind all that is final. */
+  readonly late?: true
 }
 /** With its entry. */
 export interface LogRow extends FoldItem { readonly entry: LogEntry }
 
 /** A row without its entry. */
-export const itemOf = ({ id, t, rank, at, ms }: FoldItem): FoldItem => ({ id, t, ...(rank !== undefined ? { rank } : {}), ...(at !== undefined ? { at } : {}), ...(ms !== undefined ? { ms } : {}) })
+export const itemOf = ({ id, t, rank, at, ms, late }: FoldItem): FoldItem => ({ id, t, ...(late === true ? { late } : {}), ...(rank !== undefined ? { rank } : {}), ...(at !== undefined ? { at } : {}), ...(ms !== undefined ? { ms } : {}) })
 
 /** The live fold keeps a copy of its engine every this many entries, and the last LIVE_KEPT_COPIES copies (`log-session.ts`). */
 export const LIVE_KEEP_EVERY = 8
@@ -214,7 +216,7 @@ export function foldDigest(logId: string, domain: string, base: Pick<LogCheckpoi
   return bytesToHex(sha256Sync(encodeKernelCbor([
     LOG_FOLD_SNAPSHOT_FORMAT, logId, domain,
     base === undefined ? null : [base.throughMs, base.stateRoot],
-    split, items.map(i => i.id), items.at(-1)?.ms ?? null, authority.historyThrough(cut),
+    split, items.map(i => i.late === true ? [i.id] : i.id), items.at(-1)?.ms ?? null, authority.historyThrough(cut),
   ])))
 }
 

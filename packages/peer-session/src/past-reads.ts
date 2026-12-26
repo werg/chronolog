@@ -170,7 +170,7 @@ export class PastReads {
     let rows: LogRow[], finalCount = 0, position = cut.t
     if (lane !== undefined) {
       // The fold's own order: through the entry named, else every row up to the first at a later position
-      const held = this.#at.laneRows(domain, lane, withdrawn), all = { ...held, rows: held.rows.filter(r => !without?.has(r.id)) }
+      const held = this.#at.laneRows(domain, lane, withdrawn), all = { ...held, rows: held.rows.filter(r => r.late !== true && !without?.has(r.id)) }
       const named = all.rows.findIndex(r => r.id === cut.id)
       const end = named >= 0 ? named + 1 : all.rows.findIndex(r => positionOf(r) > cut.t)
       rows = end < 0 ? all.rows : all.rows.slice(0, end)
