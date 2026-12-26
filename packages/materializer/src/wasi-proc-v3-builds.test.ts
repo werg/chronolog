@@ -133,6 +133,37 @@ describe('one-shot builds', () => {
     expect(builds.builtKeys).toHaveLength(3)
   })
 
+  it('does not read a build again that it holds compiled, however long ago the store let go of it; a store without it gives none', async () => {
+    // A custom section makes it 2 MB, in a store that keeps 64 KiB in memory
+    const noise = new Uint8Array(2 << 20).map((_, i) => (i * 2654435761) >>> 13), name = [1, 'x'.charCodeAt(0)]
+    const size = noise.length + name.length, leb = [size & 127 | 128, size >> 7 & 127 | 128, size >> 14 & 127 | 128, size >> 21]
+    const large = new Uint8Array([...counter, 0, ...leb, ...name, ...noise])
+    const content = new MemoryBytesStore(), builds = store()
+    let read = 0
+    const get = content.get.bind(content)
+    content.get = async (...args) => { read++; return get(...args) }
+    const cas = new ContentAddressedStore({ store: content, maxCacheBytes: 64 << 10, maxRetainedBytes: 64 << 10 })
+    const program = casRef((await putBlobDag(cas, large)).hash)
+    const run = async (on: ContentAddressedStore) => {
+      clearPureWasiProcV3Memo()
+      read = 0
+      const out = await executeWasiProcV3({ cas: on, partition: 'public', context: {}, inputs: { args: ['p'] }, programBuilds: builds,
+        descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: MEMORY, maxFuel: FUEL } })
+      return { out, read }
+    }
+    const key = wasiProcV3BuildKey(program.slice('cas:sha256-'.length), { maxMemoryBytes: MEMORY, lowering: 'static' })
+    builds.kept.set(key, casRef((await putBlobDag(cas, new Uint8Array([...wasiProcV3Build(counter, { maxMemoryBytes: MEMORY, lowering: 'static' }), 0, ...leb, ...name, ...noise]))).hash))
+    const first = await run(cas)
+    expect(first.out.output).toMatchObject({ exitCode: 0, stdout: 'ok\n' })
+    expect(first.read).toBeGreaterThan(30)
+    for (let i = 0; i < 2; i++) {
+      const again = await run(cas)
+      expect(again.out).toEqual(first.out)
+      expect(again.read).toBeLessThan(8)
+    }
+    await expect(run(new ContentAddressedStore({ store: new MemoryBytesStore() }))).rejects.toThrow()
+  })
+
   it('builds again a build the store names but cannot give, to the same outcome', async () => {
     const builds = store()
     const plain = await runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), counter)

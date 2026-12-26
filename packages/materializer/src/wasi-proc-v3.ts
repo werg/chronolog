@@ -813,6 +813,8 @@ async function compileV3Async(mod: CompiledV3Module): Promise<void> {
 class RunBuilds {
   readonly #answers = new Map<string, { readonly root: string; readonly bytes?: Uint8Array } | null>()
   readonly #made = new Map<string, Uint8Array>()
+  /** The builds found where the run reads. */
+  readonly #inStore = new Set<string>()
   readonly readPart: CasPartition | 'any'
   /**
    * `builds`: the caller's kept builds, which decide whether a pinned one is taken (without them it
@@ -851,14 +853,21 @@ class RunBuilds {
    * bytes are read when one is taken. Answers the sources that have none: those are what a run reads.
    */
   async askMains(programs: Iterable<{ readonly source: string; readonly maxMemoryBytes: number }>): Promise<string[]> {
-    const asked = [...programs].map(({ source, maxMemoryBytes }) => ({ source, keys: CHILD_BUILDS.map(lowering => wasiProcV3BuildKey(source, { maxMemoryBytes, lowering })) }))
-    const open = [...new Set(asked.flatMap(({ keys }) => keys))].filter(key => !this.#answers.has(key))
-    const found = await Promise.all(open.map(async key => {
+    const lowerings = new Map<string, MainLowering>()
+    const asked = [...programs].map(({ source, maxMemoryBytes }) => ({ source, keys: CHILD_BUILDS.map(lowering => {
+      const key = wasiProcV3BuildKey(source, { maxMemoryBytes, lowering })
+      lowerings.set(key, lowering)
+      return key
+    }) }))
+    const compiled: string[] = [], unread: string[] = []
+    await Promise.all([...lowerings].filter(([key]) => !this.#answers.has(key)).map(async ([key, lowering]) => {
       const root = await this.#find(key)
       this.#answers.set(key, root === undefined ? null : { root })
-      return root
+      if (root !== undefined) (this.#compiled(root, lowering) ? compiled : unread).push(root)
     }))
-    await loadSmallBlobs(this.cas, found.filter(root => root !== undefined), this.readPart)
+    const held = await this.cas.ensureLoadedMany(compiled, this.readPart)
+    compiled.forEach((root, i) => { if (held[i]) this.#inStore.add(root) })
+    await loadSmallBlobs(this.cas, unread, this.readPart)
     return asked.filter(({ keys }) => !keys.some(key => this.#answers.get(key))).map(({ source }) => source)
   }
 
@@ -877,15 +886,15 @@ class RunBuilds {
     return { key, ...this.#held(key, lowering, answer) }
   }
 
-  /** Whether this process holds the build `root` compiled, and the run's partition holds it. */
+  /** Whether this process holds the build `root` compiled. */
   #compiled(root: string, lowering: WasiProcV3Lowering): boolean {
-    return (lowering === 'side' ? takenSideCache.has(root) : takenV3Cache.has(`${lowering}:${root}`)) && this.cas.getSyncView(root, this.readPart) !== null
+    return lowering === 'side' ? takenSideCache.has(root) : takenV3Cache.has(`${lowering}:${root}`)
   }
 
   /** `answer` with its bytes, unless the build is compiled already. One asked for ahead is read now; one that cannot be is loaded first. */
   #held(key: string, lowering: WasiProcV3Lowering, answer: { readonly root: string; readonly bytes?: Uint8Array }): { readonly root: string; readonly bytes?: Uint8Array } {
     const { root } = answer
-    if (answer.bytes !== undefined || this.#compiled(root, lowering)) return answer
+    if (answer.bytes !== undefined || this.#compiled(root, lowering) && (this.#inStore.has(root) || this.cas.getSyncView(root, this.readPart) !== null)) return answer
     try { return { root, bytes: readBlobDagSync(this.cas, root, this.readPart, missingInTree(root)) } } catch {
       throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, lowering)) }, () => { this.#answers.set(key, null) })
     }
@@ -899,8 +908,12 @@ class RunBuilds {
   async #load(key: string, lowering: WasiProcV3Lowering): Promise<{ readonly root: string; readonly bytes?: Uint8Array } | null> {
     const root = await this.#find(key)
     if (root === undefined) return null
-    if (this.#compiled(root, lowering)) return { root }
     try {
+      // The store is asked for the root alone: a large build has long left its memory, and is not read again
+      if (this.#compiled(root, lowering) && await this.cas.get(root, this.readPart) !== null) {
+        this.#inStore.add(root)
+        return { root }
+      }
       const bytes = await readBlobDag(this.cas, root, this.readPart)
       return bytes === null ? null : { root, bytes }
     } catch { return null }
