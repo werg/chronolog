@@ -273,7 +273,8 @@ interface Source {
 type Wait = 'waits' | 'stops' | 'zero' | 'always'
 const WAITS: ReadonlyMap<string, Wait> = new Map([
   ['wasi_snapshot_preview1.fd_read', 'waits'], ['wasi_snapshot_preview1.fd_write', 'waits'], ['wasi_snapshot_preview1.poll_oneoff', 'waits'],
-  ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'waits'], ['chronolog_proc.await_input', 'zero'],
+  ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'waits'],
+  ['wasi_ext.sock_accept', 'waits'], ['wasi_ext.sock_send', 'waits'], ['wasi_ext.sock_recv', 'waits'], ['chronolog_proc.await_input', 'zero'],
   ['wasi_ext.fork', 'stops'], ['wasi_ext.posix_spawn', 'stops'], ['wasi_ext.proc_exec', 'stops'], ['wasi_ext.futex_wait', 'stops'],
 ])
 /** Of a one-shot program (`forks`): the child it starts is there when the call returns. It comes home from a worker to load a library or to start a thread. */

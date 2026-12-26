@@ -2627,7 +2627,7 @@ function buildQuantumWasiHost(init: {
           return tid
         },
         endThread() { throw new WasmThreadEnded() },
-        open: () => [...processes.values()].flatMap(p => [...p.ext.table.files.values()]),
+        tables: () => [...processes.values()].map(p => p.ext.table),
         root: () => {
           extUsed = true
           return builtin('preopen', true)

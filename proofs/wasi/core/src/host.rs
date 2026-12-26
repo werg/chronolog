@@ -879,8 +879,8 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("wasi_ext", &[
         ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("proc_exec", "iiiiii"), ("waitpid", "iii"), ("mmap", "iiiiiIi"), ("munmap", "ii"),
-        ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
-        ("sock_connect", "iii"), ("sock_poll", "iii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
+        ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_pair", "ii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
+        ("sock_connect", "iii"), ("sock_shutdown", "ii"), ("sock_name", "iiiii"), ("sock_send", "iiiiiii"), ("sock_recv", "iiiiiii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
         ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
         ("proc_kill", "ii"), ("sig_catch", "ii"), ("fd_lock", "ii"),
         ("thread_start", "i"), ("thread_exit", ""), ("thread_interrupt", "i"), ("futex_wait", "iI"), ("futex_wake", "ii"),

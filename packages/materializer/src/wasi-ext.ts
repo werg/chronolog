@@ -1,18 +1,24 @@
-import { base64ToBytes, bytesToBase64, decodeUtf8 } from '@chronolog/canonical'
+import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
-import { PROCESS_PIPE_ATOMIC, type OutsideWait, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
+import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, type OutsideWait, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
-const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, SRCH = 71
+const ACCES = 2, ADDRINUSE = 3, AFNOSUPPORT = 5, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, SRCH = 71
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
-const NOMEM = 48, NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PERM = 63, PIPE = 64
-const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, MAX_DATAGRAMS = 256
+const NOMEM = 48, NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, OPNOTSUPP = 58, DESTADDRREQ = 17, NOTTY = 59, PERM = 63, PIPE = 64
+const MAX_FDS = 1024
+/** Connections that may wait at a socket (Linux's `somaxconn`), and the bytes of an address. */
+const MAX_BACKLOG = 4096, MAX_ADDRESS = 256
+/** The ports given to who names none: Linux's go from 32768 to 60999, these from here up and around. */
+const FIRST_PORT = 49152, LAST_PORT = 65535
 /** The pipe ends and sockets of a job. */
 const MAX_JOB_ENDPOINTS = 8192
 const PAGE = 4096, MAX_MAPPINGS = 4096
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
-const STREAM = 1, DGRAM = 2
+const UNIX = 1, INET = 2, STREAM = 1, DGRAM = 2
+const RECV_PEEK = 1, DONT_WAIT = 2
+const SHUT_READ = 1, SHUT_WRITE = 2
 const FILETYPE_UNKNOWN = 0, FILETYPE_SOCKET_DGRAM = 5, FILETYPE_SOCKET_STREAM = 6
 const RIGHTS_FD_READ = 2n, RIGHTS_FD_WRITE = 64n, RIGHTS_POLL = 1n << 27n
 const FDFLAGS_NONBLOCK = 4
@@ -83,16 +89,20 @@ interface Endpoint {
   readonly domain: number
   readonly type: number
   refs: number
+  /**
+   * The pipes of the job's schedule that it reads from and writes to. An end of a pipe has one of them, a connected stream both. A
+   * datagram socket has the one its datagrams come in by, and one that listens the one that says how many connections wait for it.
+   */
+  reads?: number
+  writes?: number
   address?: string
+  /** Others find it by its address. */
+  bound?: true
+  /** The other side of a stream, which may be gone, and where a datagram socket sends to. */
+  peerAddress?: string
   peer?: number
   backlog?: number
   pending: number[]
-  packets: number[]
-  buffer: Uint8Array
-  start: number
-  used: number
-  /** The pipe of the job's schedule this is an end of: its bytes are there (`ExtScheduler`). */
-  readonly pipe?: number
 }
 
 interface Mapping<F> {
@@ -106,7 +116,9 @@ interface Mapping<F> {
 /** The pipe ends and sockets of a job, as a checkpoint keeps them. */
 export interface StoredEndpoints {
   readonly nextId: number
-  readonly endpoints: (Omit<Endpoint, 'buffer' | 'start' | 'used'> & { bytes: string })[]
+  /** The port that is given next, where one has been. */
+  readonly nextPort?: number
+  readonly endpoints: readonly Endpoint[]
 }
 
 /** What one process has of them, and its memory mappings. */
@@ -126,46 +138,82 @@ export class LocalNetwork {
   readonly locks = new FileLocks()
   readonly endpoints = new Map<number, Endpoint>()
   nextId = 1
+  nextPort = FIRST_PORT
+  /** Those that have an address of their own, by it. */
+  readonly #bound = new Map<string, number>()
 
   snapshot(): StoredEndpoints {
-    return { nextId: this.nextId, endpoints: [...this.endpoints.values()].map(({ buffer, start, used, ...ep }) => {
-      const bytes = new Uint8Array(used)
-      ringCopy({ ...ep, buffer, start, used }, bytes, false)
-      return { ...ep, bytes: bytesToBase64(bytes) }
-    }) }
+    return { nextId: this.nextId, ...(this.nextPort === FIRST_PORT ? {} : { nextPort: this.nextPort }),
+      endpoints: [...this.endpoints.values()].map(ep => ({ ...ep, pending: [...ep.pending] })) }
   }
 
   restore(state: StoredEndpoints): void {
-    if (state.endpoints.length > MAX_JOB_ENDPOINTS) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+    if (state.endpoints.length > MAX_JOB_ENDPOINTS || state.endpoints.some(ep => ep.pending.length > MAX_BACKLOG)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     this.nextId = state.nextId
-    for (const { bytes, ...saved } of state.endpoints) {
-      const ep = { ...saved, start: 0, used: 0, buffer: new Uint8Array(0) }
-      if (bytes.length > 4 * Math.ceil(CAPACITY / 3) || ep.packets.length > MAX_DATAGRAMS || ep.pending.length > MAX_ENDPOINTS) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
-      if (bytes.length > 0) ringCopy(ep, base64ToBytes(bytes), true)
+    this.nextPort = state.nextPort ?? FIRST_PORT
+    for (const saved of state.endpoints) {
+      const ep = { ...saved, pending: [...saved.pending] }
       this.endpoints.set(ep.id, ep)
+      if (ep.bound === true) this.#bound.set(`${ep.domain}:${ep.type}:${ep.address}`, ep.id)
     }
   }
 
-  create(kind: Endpoint['kind'], domain = 0, type = STREAM, pipe?: number): Endpoint {
-    const ep: Endpoint = { kind, domain, type, ...(pipe === undefined ? {} : { pipe }), id: this.nextId++, refs: 1, pending: [], packets: [],
-      buffer: new Uint8Array(0), start: 0, used: 0 }
+  create(kind: Endpoint['kind'], given: Partial<Endpoint> = {}): Endpoint {
+    const ep: Endpoint = { kind, domain: 0, type: STREAM, ...given, id: this.nextId++, refs: 1, pending: [] }
     this.endpoints.set(ep.id, ep)
     return ep
   }
 
-  walk(visit: HeldVisitor): void {
-    for (const ep of this.endpoints.values()) {
-      visit.buffer(ep.buffer)
-      visit.bytes(ENTRY_BYTES + 16 * (ep.pending.length + ep.packets.length))
-    }
+  /** The socket at an address. */
+  at(domain: number, type: number, address: string): Endpoint | undefined { return this.endpoints.get(this.#bound.get(`${domain}:${type}:${address}`) ?? -1) }
+
+  /** Gives `ep` the address, or with the port 0 the next one that nobody has. False: another has it, or all are taken. */
+  bind(ep: Endpoint, address: string): boolean {
+    let own = address
+    if (ep.domain === INET && address.endsWith(':0')) {
+      const free = (): string | undefined => {
+        for (let left = LAST_PORT - FIRST_PORT; left >= 0; left--) {
+          const at = `${address.slice(0, -1)}${this.nextPort}`
+          this.nextPort = this.nextPort === LAST_PORT ? FIRST_PORT : this.nextPort + 1
+          if (this.at(ep.domain, ep.type, at) === undefined) return at
+        }
+        return undefined
+      }
+      const at = free()
+      if (at === undefined) return false
+      own = at
+    } else if (this.at(ep.domain, ep.type, address) !== undefined) return false
+    ep.address = own
+    ep.bound = true
+    this.#bound.set(`${ep.domain}:${ep.type}:${own}`, ep.id)
+    return true
   }
 
-  release(id: number): void {
-    const ep = this.endpoints.get(id)!
-    if (--ep.refs !== 0) return
-    this.endpoints.delete(id)
-    for (const queued of ep.pending) this.release(queued)
+  walk(visit: HeldVisitor): void {
+    for (const ep of this.endpoints.values()) visit.bytes(ENTRY_BYTES + 16 * ep.pending.length + 2 * ((ep.address?.length ?? 0) + (ep.peerAddress?.length ?? 0)))
   }
+
+  /** One descriptor less for an endpoint. Answers the connections that nobody can accept any more, which go with the last. */
+  release(id: number): Endpoint[] {
+    const ep = this.endpoints.get(id)!
+    if (--ep.refs !== 0) return []
+    this.endpoints.delete(id)
+    if (ep.bound === true) this.#bound.delete(`${ep.domain}:${ep.type}:${ep.address}`)
+    return ep.pending.map(queued => {
+      const other = this.endpoints.get(queued)!
+      this.endpoints.delete(queued)
+      return other
+    })
+  }
+}
+
+/** The pipe ends that a descriptor of `ep` holds. */
+function endsOf(ep: Endpoint | undefined): PipeEnd[] {
+  if (ep === undefined) return []
+  // What comes to them comes by a pipe whose both ends are theirs, so that it never says that nobody writes
+  const both = ep.kind === 'socket' && (ep.type === DGRAM || ep.backlog !== undefined) ? ep.reads : undefined
+  return [...ep.reads === undefined ? [] : [{ pipe: ep.reads, end: 'read' as const }],
+    ...[both, ep.writes].flatMap(pipe => pipe === undefined ? [] : [{ pipe, end: 'write' as const }])]
 }
 
 /** An inherited table copies the slots, not the underlying open file descriptions or endpoints. */
@@ -182,12 +230,9 @@ export class ExtDescriptors<F extends FileDescription> {
   /** The job's schedule, once the process is part of it: it knows which pipe ends the descriptors hold. */
   schedule?: ProcessSchedule
 
-  /** The end of a pipe of the schedule that `fd` is. */
-  pipeEnd(fd: number): PipeEnd | undefined {
-    const ep = this.net.endpoints.get(this.handles.get(fd) ?? -1)
-    return ep?.pipe === undefined ? undefined : { pipe: ep.pipe, end: ep.kind === 'read' ? 'read' : 'write' }
-  }
-  pipeEnds(): PipeEnd[] { return [...this.handles.keys()].flatMap(fd => this.pipeEnd(fd) ?? []) }
+  /** The ends of pipes of the schedule that `fd` holds. */
+  endsOf(fd: number): PipeEnd[] { return endsOf(this.net.endpoints.get(this.handles.get(fd) ?? -1)) }
+  pipeEnds(): PipeEnd[] { return [...this.handles.keys()].flatMap(fd => this.endsOf(fd)) }
 
   /** The lowest free number from `start` on. 3 is the root directory's, also when a program closed it: wasi-libc goes on using it. */
   free(start = this.first): number {
@@ -204,11 +249,10 @@ export class ExtDescriptors<F extends FileDescription> {
   close(fd: number): number {
     const id = this.handles.get(fd)
     if (id === undefined) return this.files.delete(fd) ? 0 : BADF
-    const pipe = this.pipeEnd(fd)
-    if (pipe !== undefined) this.schedule?.close(this.pid, pipe)
+    for (const end of this.endsOf(fd)) this.schedule?.close(this.pid, end)
     this.handles.delete(fd)
     this.nonblock.delete(fd)
-    this.net.release(id)
+    for (const gone of this.net.release(id)) for (const end of endsOf(gone)) this.schedule?.leave(end)
     return 0
   }
 
@@ -221,8 +265,7 @@ export class ExtDescriptors<F extends FileDescription> {
     else {
       this.net.endpoints.get(id!)!.refs++
       this.handles.set(to, id!)
-      const pipe = this.pipeEnd(to)
-      if (pipe !== undefined) this.schedule?.open(this.pid, pipe)
+      for (const end of this.endsOf(to)) this.schedule?.open(this.pid, end)
     }
     return 0
   }
@@ -308,8 +351,8 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly endThread: () => never
   /** The root directory, which a program that starts has open at 3 where its parent has closed that. */
   readonly root: () => F
-  /** Every description that a live process of the job has a descriptor of. */
-  readonly open: () => Iterable<F>
+  /** The descriptors of each live process of the job. */
+  readonly tables: () => Iterable<ExtDescriptors<F>>
 }
 
 /** The signal that stops a program which used its fuel budget, as `RLIMIT_CPU` does on Linux. */
@@ -337,35 +380,6 @@ interface ExtHost<F extends FileDescription> {
   readonly scheduler: ExtScheduler<F>
   /** What a start may pass a child (`SPAWN_LIMITS` by default). */
   readonly spawnLimits?: ExtSpawnLimits
-}
-
-/** Move `ep`'s bytes into a new buffer of `size`. */
-function ringReserve(ep: Endpoint, size: number): void {
-  const next = new Uint8Array(size), used = ep.used, head = Math.min(used, ep.buffer.length - ep.start)
-  next.set(ep.buffer.subarray(ep.start, ep.start + head))
-  next.set(ep.buffer.subarray(0, used - head), head)
-  ep.buffer = next
-  ep.start = 0
-}
-
-function ringCopy(ep: Endpoint, bytes: Uint8Array, write: boolean): void {
-  if (!bytes.length) return
-  if (write && ep.used + bytes.length > ep.buffer.length) {
-    ringReserve(ep, CAPACITY)
-  }
-  const size = ep.buffer.length
-  const pos = (ep.start + (write ? ep.used : 0)) % size
-  const first = Math.min(bytes.length, size - pos)
-  if (write) {
-    ep.buffer.set(bytes.subarray(0, first), pos)
-    ep.buffer.set(bytes.subarray(first), 0)
-    ep.used += bytes.length
-  } else {
-    bytes.set(ep.buffer.subarray(pos, pos + first))
-    bytes.set(ep.buffer.subarray(0, bytes.length - first), first)
-    ep.start = (pos + bytes.length) % size
-    ep.used -= bytes.length
-  }
 }
 
 /** `length` bytes of the vectors in a row, from the one at `from`. */
@@ -445,11 +459,10 @@ export class WasiExt<F extends FileDescription> {
   private endpoint(fd: number): Endpoint | undefined {
     return this.endpoints.get(this.table.handles.get(fd) ?? -1)
   }
-  private peer(ep: Endpoint): Endpoint | undefined { return this.endpoints.get(ep.peer ?? -1) }
   private socketError(fd: number): number { return this.endpoint(fd) || this.table.files.has(fd) ? NOTSOCK : BADF }
 
   // One writev is one datagram. Validate every iovec before consuming any bytes, even if a
-  // read overlaps its own iovec array. Partial stream transfers leave the rest in the ring.
+  // read overlaps its own iovec array.
   transfer(fd: number, ptr: number, count: number, out: number, write: boolean): number {
     this.host.charge(0, count > 1024 ? 0 : count)
     const ep = this.endpoint(fd)!
@@ -464,28 +477,64 @@ export class WasiExt<F extends FileDescription> {
       vectors.push(memory.subarray(base, base + len))
       total += len
     }
-    if (ep.pipe !== undefined) return this.pipeTransfer(ep.pipe, vectors, total, out, write, !this.table.nonblock.has(fd))
-    const peer = this.peer(ep), packet = ep.type === DGRAM
-    if (ep.peer === undefined && (write || !packet)) return NOTCONN
-    if (write && !peer) return PIPE
-    if (write && packet && total > CAPACITY) return MSGSIZE
-    const target = write ? peer! : ep
-    let size = Math.min(total, write ? CAPACITY - target.used : packet ? target.packets[0] ?? 0 : target.used)
-    if (packet && (write ? size < total || target.packets.length >= MAX_DATAGRAMS : !target.packets.length)) return AGAIN
-    if (!packet && !size && total && peer) return AGAIN
-    this.host.charge(size + count * 8)
-    const transferred = size
-    const discard = !write && packet ? target.packets.shift()! - size : 0
-    if (write && packet) target.packets.push(size)
-    for (const vector of vectors) {
-      if (!size) break
-      const part = vector.subarray(0, size)
-      ringCopy(target, part, write)
-      size -= part.length
+    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, total), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0)
+    return this.stream(ep, fd, vectors, total, out, write, 0)
+  }
+
+  /** `transfer` for what has a pipe each way. */
+  private stream(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, flags: number): number {
+    const pipe = write ? ep.writes : ep.reads
+    if (ep.kind === 'socket' && (ep.peerAddress === undefined || ep.backlog !== undefined)) return NOTCONN
+    if (pipe !== undefined) return this.pipeTransfer(pipe, vectors, total, out, write, (flags & DONT_WAIT) === 0 && !this.table.nonblock.has(fd), (flags & RECV_PEEK) !== 0)
+    // `sock_shutdown` has closed it
+    if (write) return PIPE
+    this.put(out, 0)
+    return 0
+  }
+
+  /**
+   * Puts a datagram in: 4 bytes with its length and 4 with that of the sender's address, and then both. It goes in whole or waits.
+   */
+  private sendDatagram(ep: Endpoint, fd: number, bytes: Uint8Array, out: number, to: string | undefined, flags: number): number {
+    const { schedule, capacity, stop } = this.host.scheduler, { pid } = this.table
+    const target = to === undefined ? this.endpoints.get(ep.peer ?? -1) : this.net.at(ep.domain, DGRAM, to)
+    if (target === undefined) return to !== undefined || ep.peer !== undefined ? CONNREFUSED : DESTADDRREQ
+    if (ep.address === undefined && ep.domain === INET && !this.net.bind(ep, '127.0.0.1:0')) return ADDRINUSE
+    const from = utf8(ep.address ?? ''), frame = new Uint8Array(8 + from.byteLength + bytes.byteLength), view = new DataView(frame.buffer)
+    if (frame.byteLength > PROCESS_PIPE_CAPACITY) return MSGSIZE
+    if (Math.max(capacity, PROCESS_PIPE_CAPACITY) - schedule.state(target.reads!).length < frame.byteLength) {
+      if ((flags & DONT_WAIT) !== 0 || this.table.nonblock.has(fd) || schedule.interrupted(pid) || this.signalled()) return AGAIN
+      schedule.waitForRoom(pid, target.reads!, frame.byteLength)
+      return stop('again')
     }
-    if (discard) target.start = (target.start + discard) % target.buffer.length
-    target.used -= discard
-    this.put(out, transferred)
+    this.host.charge(frame.byteLength)
+    view.setUint32(0, bytes.byteLength, true)
+    view.setUint32(4, from.byteLength, true)
+    frame.set(from, 8)
+    frame.set(bytes, 8 + from.byteLength)
+    schedule.put(target.reads!, frame)
+    this.put(out, bytes.byteLength)
+    return 0
+  }
+
+  /** Takes one out, of which what does not fit is lost. `named` gets the sender's address and the whole length. */
+  private receiveDatagram(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], out: number, flags: number, named?: (address: Uint8Array, length: number) => void): number {
+    const { schedule, stop } = this.host.scheduler, { pid } = this.table, wait = (flags & DONT_WAIT) === 0 && !this.table.nonblock.has(fd)
+    if (ep.reads === undefined) { this.put(out, 0); return 0 }
+    if (wait && schedule.interrupted(pid)) return AGAIN
+    const waits = wait && !this.signalled(), head = schedule.read(pid, ep.reads, 8, waits, true)
+    if (head === null) return waits ? stop('again') : AGAIN
+    const view = new DataView(head.buffer, head.byteOffset), length = view.getUint32(0, true), address = view.getUint32(4, true)
+    const frame = schedule.read(pid, ep.reads, 8 + address + length, false, (flags & RECV_PEEK) !== 0)!
+    this.host.charge(frame.byteLength)
+    let size = 0
+    for (const vector of vectors) {
+      const part = frame.subarray(8 + address + size, 8 + address + Math.min(length, size + vector.length))
+      vector.set(part)
+      size += part.length
+    }
+    this.put(out, size)
+    named?.(frame.subarray(8, 8 + address), length)
     return 0
   }
 
@@ -493,51 +542,51 @@ export class WasiExt<F extends FileDescription> {
     if (fd < 0) return 0
     const ep = this.endpoint(fd)
     if (!ep) return this.table.files.has(fd) ? POLLIN | POLLOUT : POLLNVAL
-    if (ep.pipe !== undefined) {
-      const { length, room, readers, writers } = this.host.scheduler.schedule.state(ep.pipe)
-      return ep.kind === 'write' ? !readers ? POLLERR : room >= PROCESS_PIPE_ATOMIC ? POLLOUT : 0 : (length > 0 ? POLLIN : 0) | (writers ? 0 : POLLHUP)
+    const state = (pipe: number) => this.host.scheduler.schedule.state(pipe)
+    let mask = 0
+    if (ep.reads !== undefined) mask |= (state(ep.reads).length > 0 ? POLLIN : 0) | (state(ep.reads).writers ? 0 : POLLHUP)
+    if (ep.kind === 'socket' && ep.type === DGRAM) return mask | (ep.peer === undefined || state(this.endpoints.get(ep.peer)?.reads ?? 0).room >= PROCESS_PIPE_ATOMIC ? POLLOUT : 0)
+    if (ep.writes !== undefined) {
+      const { room, readers } = state(ep.writes)
+      mask |= !readers ? ep.kind === 'socket' ? POLLOUT : POLLERR : room >= PROCESS_PIPE_ATOMIC ? POLLOUT : 0
     }
-    if (ep.backlog !== undefined) return ep.pending.length ? POLLIN : 0
-    const peer = this.peer(ep)
-    let mask = ep.used || ep.packets.length ? POLLIN : 0
-    if (ep.peer !== undefined && !peer) mask |= ep.kind === 'write' ? POLLERR : POLLHUP
-    if (peer && ep.kind !== 'read' && peer.used < CAPACITY && peer.packets.length < MAX_DATAGRAMS) mask |= POLLOUT
+    // Before it is connected, and once `sock_shutdown` has closed a side: whoever asks gets an answer at once
+    if (ep.kind === 'socket' && ep.backlog === undefined) mask |= ep.peerAddress === undefined ? POLLOUT | POLLHUP : (ep.reads === undefined ? POLLIN : 0) | (ep.writes === undefined ? POLLOUT : 0)
     return mask
   }
 
-  private address(fd: number, ptr: number, len: number, bind: boolean): number {
-    this.host.charge()
-    const ep = this.endpoint(fd)
-    if (ep?.kind !== 'socket') return this.socketError(fd)
-    if (len <= 0 || len > 108) return INVAL
+  /** The address that a call names, or an errno. */
+  private address(ep: Endpoint, ptr: number, len: number): string | number {
+    if (len <= 0 || len > MAX_ADDRESS) return INVAL
     if (!this.valid(ptr, len)) return FAULT
     const address = this.text(ptr, len)
     if (address === undefined) return INVAL
-    if (ep.domain === 1) {
-      if (!address.startsWith('/') || address.includes('\0') || address.split('/').slice(1).some(x => !x || x === '.' || x === '..')) return ACCES
-    } else {
-      const match = /^127\.0\.0\.1:([1-9][0-9]{0,4})$/u.exec(address)
-      if (!match || Number(match[1]) > 65535) return ACCES
+    // Only this job can be reached. What a Unix socket is called is up to the program
+    if (ep.domain === UNIX) return address
+    const port = /^127\.0\.0\.1:(0|[1-9][0-9]{0,4})$/u.exec(address)?.[1]
+    return port !== undefined && Number(port) <= LAST_PORT ? address : ACCES
+  }
+  private socket(fd: number): Endpoint | number {
+    this.host.charge()
+    const ep = this.endpoint(fd)
+    return ep?.kind === 'socket' ? ep : this.socketError(fd)
+  }
+  private name(address: Uint8Array, ptr: number, cap: number, out: number): void {
+    this.host.memory().set(address.subarray(0, cap), ptr >>> 0)
+    this.put(out, address.byteLength)
+  }
+  /** The process has `ends` once, for the descriptor that the call was made with. They are those of every descriptor for `ep`. */
+  private shares(ep: Endpoint, ends: readonly PipeEnd[]): void {
+    const { schedule, tables } = this.host.scheduler
+    for (const table of tables()) {
+      let more = [...table.handles.values()].filter(id => id === ep.id).length - (table === this.table ? 1 : 0)
+      for (; more > 0; more--) for (const end of ends) schedule.open(table.pid, end)
     }
-    const dest = [...this.endpoints.values()].find(x => x.address === address && x.domain === ep.domain && x.type === ep.type)
-    if (bind) {
-      if (ep.address || ep.peer !== undefined) return INVAL
-      if (dest) return ADDRINUSE
-      ep.address = address
-      return 0
-    }
-    if (ep.peer !== undefined || ep.backlog !== undefined) return ISCONN
-    if (!dest) return CONNREFUSED
-    if (ep.type === DGRAM) ep.peer = dest.id
-    else {
-      if (!dest.backlog) return CONNREFUSED
-      if (dest.pending.length >= dest.backlog || this.endpoints.size >= MAX_ENDPOINTS) return AGAIN
-      const server = this.net.create('socket', ep.domain)
-      server.peer = ep.id
-      ep.peer = server.id
-      dest.pending.push(server.id)
-    }
-    return 0
+  }
+  /** Two descriptors and two endpoints more, if there is room. */
+  private twoFree(): readonly [number, number] | null {
+    const a = this.table.free(), b = this.table.free(a + 1)
+    return a < 0 || b < 0 || this.endpoints.size + 2 > MAX_JOB_ENDPOINTS ? null : [a, b]
   }
 
   /** `posix_spawn`, and `proc_exec`, which has nowhere to write a PID (`out` null). */
@@ -680,7 +729,7 @@ export class WasiExt<F extends FileDescription> {
     view.setBigUint64(p + 8, BigInt(ep.id), true)
     view.setUint8(p + 16, ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
     view.setBigUint64(p + 24, 1n, true)
-    view.setBigUint64(p + 32, BigInt(ep.pipe === undefined ? ep.used : this.host.scheduler.schedule.state(ep.pipe).length), true)
+    view.setBigUint64(p + 32, BigInt(this.host.scheduler.schedule.state((ep.kind === 'write' ? ep.writes : ep.reads) ?? 0).length), true)
     if (extended) writePosixMode(view, p, { kind: 'device' })
     return 0
   }
@@ -730,11 +779,17 @@ export class WasiExt<F extends FileDescription> {
   /** The pipe ends that a poll asks about. */
   private polledPipes(inPtr: number, count: number): PipeEnd[] {
     const view = this.view()
-    return Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48).flatMap(at => view.getUint8(at + 8) === 0 ? [] : this.table.pipeEnd(view.getInt32(at + 16, true)) ?? [])
+    return Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48).flatMap((at): PipeEnd[] => {
+      const type = view.getUint8(at + 8), ep = type === 0 ? undefined : this.endpoint(view.getInt32(at + 16, true))
+      if (ep === undefined) return []
+      if (type === 1) return ep.reads === undefined ? [] : [{ pipe: ep.reads, end: 'read' }]
+      const to = ep.kind === 'socket' && ep.type === DGRAM ? this.endpoints.get(ep.peer ?? -1)?.reads : ep.writes
+      return to === undefined ? [] : [{ pipe: to, end: 'write' }]
+    })
   }
 
   /** `transfer` for a pipe of the schedule. One that has to wait stops here, and makes the call again. */
-  private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean): number {
+  private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean, keep = false): number {
     const { schedule, capacity, stop } = this.host.scheduler, { pid, sent } = this.table, thread = schedule.thread ?? pid
     let size = 0
     if (wait && schedule.interrupted(pid)) {
@@ -765,7 +820,7 @@ export class WasiExt<F extends FileDescription> {
       }
       sent.delete(thread)
     } else {
-      const bytes = schedule.read(pid, pipe, total, waits)
+      const bytes = schedule.read(pid, pipe, total, waits, keep)
       if (bytes === null) return waits ? stop('again') : AGAIN
       for (const vector of vectors) {
         const part = bytes.subarray(size, size + vector.length)
@@ -809,8 +864,7 @@ export class WasiExt<F extends FileDescription> {
       if (ep) {
         const mask = this.events(fd)
         if (mask & (write ? POLLOUT | POLLERR : POLLIN | POLLHUP)) {
-          const pipe = ep.pipe === undefined ? undefined : this.host.scheduler.schedule.state(ep.pipe)
-          const nbytes = pipe !== undefined ? BigInt(write ? pipe.room : pipe.length) : write ? BigInt(CAPACITY - (this.peer(ep)?.used ?? 0)) : BigInt(ep.used)
+          const pipe = this.host.scheduler.schedule.state((write ? ep.writes : ep.reads) ?? 0), nbytes = BigInt(write ? pipe.room : pipe.length)
           events.push({ userdata, error: mask & POLLERR ? PIPE : 0, type, nbytes, hangup: (mask & (POLLHUP | POLLERR)) !== 0 })
         }
         continue
@@ -851,14 +905,11 @@ export class WasiExt<F extends FileDescription> {
     pipe: (ptr: number) => {
       this.host.charge()
       if (!this.valid(ptr, 8)) return FAULT
-      const r = this.table.free(), w = this.table.free(r + 1)
-      if (r < 0 || w < 0 || this.endpoints.size + 2 > MAX_JOB_ENDPOINTS) return MFILE
-      const pipe = this.host.scheduler.schedule.pipe(this.table.pid)
-      const reader = this.net.create('read', 0, STREAM, pipe), writer = this.net.create('write', 0, STREAM, pipe)
-      reader.peer = writer.id
-      writer.peer = reader.id
-      this.table.handles.set(r, reader.id)
-      this.table.handles.set(w, writer.id)
+      const free = this.twoFree()
+      if (free === null) return MFILE
+      const [r, w] = free, pipe = this.host.scheduler.schedule.pipe(this.table.pid)
+      this.table.handles.set(r, this.net.create('read', { reads: pipe }).id)
+      this.table.handles.set(w, this.net.create('write', { writes: pipe }).id)
       this.put(ptr, r)
       this.put(ptr + 4, w)
       return 0
@@ -998,7 +1049,7 @@ export class WasiExt<F extends FileDescription> {
       if (file === undefined) return this.table.handles.has(fd) ? INVAL : BADF
       // Only what has a name in a file system is locked
       if ((file.kind !== 'file' && file.kind !== 'dir') || ![LOCK_SH, LOCK_EX, LOCK_UN, LOCK_TEST | LOCK_SH, LOCK_TEST | LOCK_EX].includes(op)) return INVAL
-      return this.table.net.locks.take(file, op, this.host.scheduler.open)
+      return this.table.net.locks.take(file, op, () => [...this.host.scheduler.tables()].flatMap(table => [...table.files.values()]))
     },
     sig_catch: (low: number, high: number) => {
       this.host.charge()
@@ -1025,51 +1076,144 @@ export class WasiExt<F extends FileDescription> {
     },
     sock_open: (domain: number, type: number, out: number) => {
       this.host.charge()
-      if (![1, 2].includes(domain) || ![STREAM, DGRAM].includes(type)) return INVAL
+      if (domain !== UNIX && domain !== INET) return AFNOSUPPORT
+      if (type !== STREAM && type !== DGRAM) return INVAL
       if (!this.valid(out, 4)) return FAULT
       const fd = this.table.free()
-      if (fd < 0 || this.endpoints.size >= MAX_ENDPOINTS) return MFILE
-      this.table.handles.set(fd, this.net.create('socket', domain, type).id)
+      if (fd < 0 || this.endpoints.size >= MAX_JOB_ENDPOINTS) return MFILE
+      this.table.handles.set(fd, this.net.create('socket', { domain, type, ...(type === DGRAM ? { reads: this.host.scheduler.schedule.pipe(this.table.pid) } : {}) }).id)
       this.put(out, fd)
       return 0
     },
-    sock_bind: (fd: number, ptr: number, len: number) => this.address(fd, ptr, len, true),
-    sock_connect: (fd: number, ptr: number, len: number) => this.address(fd, ptr, len, false),
-    sock_listen: (fd: number, backlog: number) => {
+    /** Two that are connected to each other and have no address. */
+    sock_pair: (type: number, out: number) => {
       this.host.charge()
-      const ep = this.endpoint(fd)
-      if (ep?.kind !== 'socket') return this.socketError(fd)
-      if (!ep.address || ep.type !== STREAM || ep.peer !== undefined || backlog < 0) return INVAL
-      ep.backlog = Math.min(MAX_ENDPOINTS, Math.max(1, backlog))
+      if (type !== STREAM && type !== DGRAM) return INVAL
+      if (!this.valid(out, 8)) return FAULT
+      const free = this.twoFree()
+      if (free === null) return MFILE
+      const { schedule } = this.host.scheduler, there = schedule.pipe(this.table.pid), back = schedule.pipe(this.table.pid)
+      const a = this.net.create('socket', { domain: UNIX, type, reads: back, ...(type === STREAM ? { writes: there } : {}), address: '', peerAddress: '' })
+      const b = this.net.create('socket', { domain: UNIX, type, reads: there, ...(type === STREAM ? { writes: back } : {}), address: '', peerAddress: '' })
+      if (type === DGRAM) { a.peer = b.id; b.peer = a.id }
+      for (const [i, ep] of [a, b].entries()) { this.table.handles.set(free[i]!, ep.id); this.put((out >>> 0) + i * 4, free[i]!) }
+      return 0
+    },
+    sock_bind: (fd: number, ptr: number, len: number) => {
+      const ep = this.socket(fd)
+      if (typeof ep === 'number') return ep
+      const address = this.address(ep, ptr, len)
+      if (typeof address === 'number') return address
+      if (ep.bound === true || ep.peerAddress !== undefined) return INVAL
+      return this.net.bind(ep, address) ? 0 : ADDRINUSE
+    },
+    /** A stream is connected at once, before the other side has accepted it. `AGAIN`: as many wait there as may. */
+    sock_connect: (fd: number, ptr: number, len: number) => {
+      const ep = this.socket(fd)
+      if (typeof ep === 'number') return ep
+      const address = this.address(ep, ptr, len)
+      if (typeof address === 'number') return address
+      if (ep.type === STREAM && (ep.peerAddress !== undefined || ep.backlog !== undefined)) return ep.backlog !== undefined ? INVAL : ISCONN
+      const to = this.net.at(ep.domain, ep.type, address)
+      if (to === undefined || (ep.type === STREAM && to.backlog === undefined)) return CONNREFUSED
+      if (ep.type === STREAM && to.pending.length >= to.backlog!) return AGAIN
+      if (ep.address === undefined && ep.domain === INET && !this.net.bind(ep, '127.0.0.1:0')) return ADDRINUSE
+      ep.peerAddress = address
+      if (ep.type === DGRAM) { ep.peer = to.id; return 0 }
+      if (this.endpoints.size >= MAX_JOB_ENDPOINTS) { delete ep.peerAddress; return MFILE }
+      const { schedule } = this.host.scheduler, { pid } = this.table, there = schedule.pipe(pid), back = schedule.pipe(pid)
+      const other = this.net.create('socket', { domain: ep.domain, type: STREAM, reads: there, writes: back, address, peerAddress: ep.address ?? '' })
+      for (const end of endsOf(other)) { schedule.keep(end); schedule.close(pid, end) }
+      ep.reads = back
+      ep.writes = there
+      // Another descriptor for this socket, here or in another process, is one of the connection too
+      this.shares(ep, [{ pipe: back, end: 'read' }, { pipe: there, end: 'write' }])
+      to.pending.push(other.id)
+      schedule.put(to.reads!, new Uint8Array(1))
+      return 0
+    },
+    sock_listen: (fd: number, backlog: number) => {
+      const ep = this.socket(fd)
+      if (typeof ep === 'number') return ep
+      if (ep.type !== STREAM) return OPNOTSUPP
+      if (ep.peerAddress !== undefined) return INVAL
+      if (ep.bound !== true && (ep.domain === UNIX || !this.net.bind(ep, '127.0.0.1:0'))) return ep.domain === UNIX ? INVAL : ADDRINUSE
+      if (ep.backlog === undefined) {
+        ep.reads = this.host.scheduler.schedule.pipe(this.table.pid)
+        ep.backlog = 1
+        this.shares(ep, endsOf(ep))
+      }
+      ep.backlog = Math.min(MAX_BACKLOG, Math.max(1, backlog))
       return 0
     },
     sock_accept: (fd: number, out: number) => {
-      this.host.charge()
-      const ep = this.endpoint(fd)
-      if (ep?.kind !== 'socket') return this.socketError(fd)
-      if (!ep.backlog) return INVAL
+      const ep = this.socket(fd)
+      if (typeof ep === 'number') return ep
+      if (ep.type !== STREAM) return OPNOTSUPP
+      if (ep.backlog === undefined) return INVAL
       if (!this.valid(out, 4)) return FAULT
-      if (!ep.pending.length) return AGAIN
       const accepted = this.table.free()
       if (accepted < 0) return MFILE
-      this.table.handles.set(accepted, ep.pending.shift()!)
+      const { schedule, stop } = this.host.scheduler, { pid } = this.table, wait = !this.table.nonblock.has(fd)
+      if (wait && schedule.interrupted(pid)) return AGAIN
+      const waits = wait && !this.signalled()
+      if (schedule.read(pid, ep.reads!, 1, waits) === null) return waits ? stop('again') : AGAIN
+      const other = this.endpoints.get(ep.pending.shift()!)!
+      this.table.handles.set(accepted, other.id)
+      for (const end of endsOf(other)) { schedule.open(pid, end); schedule.leave(end) }
       this.put(out, accepted)
       return 0
     },
-    sock_poll: (ptr: number, count: number, out: number) => {
-      this.host.charge()
-      if (count < 0 || count > MAX_FDS) return INVAL
-      if (!this.valid(ptr, count * 8) || !this.valid(out, 4)) return FAULT
-      this.host.charge(count * 8, count)
-      const view = this.view()
-      let ready = 0
-      for (let i = 0; i < count; i++) {
-        const at = (ptr >>> 0) + i * 8
-        const events = this.events(view.getInt32(at, true)) & (view.getUint16(at + 4, true) | POLLERR | POLLHUP | POLLNVAL)
-        view.setUint16(at + 6, events, true)
-        if (events) ready++
+    /** A stream's side closes for everybody that has the socket: `SHUT_READ`, `SHUT_WRITE` or both. */
+    sock_shutdown: (fd: number, how: number) => {
+      const ep = this.socket(fd)
+      if (typeof ep === 'number') return ep
+      if (how < 1 || how > 3) return INVAL
+      if (ep.peerAddress === undefined) return NOTCONN
+      if (ep.type === DGRAM) return 0
+      const { schedule } = this.host.scheduler, { reads, writes } = ep
+      if ((how & SHUT_READ) !== 0 && reads !== undefined) { delete ep.reads; schedule.shut({ pipe: reads, end: 'read' }) }
+      if ((how & SHUT_WRITE) !== 0 && writes !== undefined) { delete ep.writes; schedule.shut({ pipe: writes, end: 'write' }) }
+      return 0
+    },
+    /** Its address (`peer` 0) or the other side's: up to `cap` bytes, and at `out` how many it has and then its domain. Empty: it has none. */
+    sock_name: (fd: number, peer: number, ptr: number, cap: number, out: number) => {
+      const ep = this.socket(fd)
+      if (typeof ep === 'number') return ep
+      if (!this.valid(ptr, cap) || !this.valid(out, 8)) return FAULT
+      if (peer !== 0 && ep.peerAddress === undefined) return NOTCONN
+      this.name(utf8((peer !== 0 ? ep.peerAddress : ep.address) ?? ''), ptr, cap, out)
+      this.put((out >>> 0) + 4, ep.domain)
+      return 0
+    },
+    /** `flags`: 2 (`DONT_WAIT`). An address is for a datagram. At `out`: how many bytes went. */
+    sock_send: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, addressLen: number, out: number) => {
+      const ep = this.socket(fd)
+      if (typeof ep === 'number') return ep
+      if (flags & ~DONT_WAIT) return INVAL
+      if (!this.valid(ptr, len) || !this.valid(out, 4)) return FAULT
+      const bytes = this.host.memory().subarray(ptr >>> 0, (ptr >>> 0) + len)
+      if (ep.type === STREAM) return addressLen !== 0 ? ISCONN : this.stream(ep, fd, [bytes], len, out, true, flags)
+      const to = addressLen === 0 ? undefined : this.address(ep, addressPtr, addressLen)
+      return typeof to === 'number' ? to : this.sendDatagram(ep, fd, bytes, out, to, flags)
+    },
+    /** `flags`: 1 (`RECV_PEEK`), 2. At `out`: the bytes that came, the length of the sender's address and that of the whole datagram. */
+    sock_recv: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, cap: number, out: number) => {
+      const ep = this.socket(fd)
+      if (typeof ep === 'number') return ep
+      if (flags & ~(RECV_PEEK | DONT_WAIT)) return INVAL
+      if (!this.valid(ptr, len) || !this.valid(addressPtr, cap) || !this.valid(out, 12)) return FAULT
+      const vectors = [this.host.memory().subarray(ptr >>> 0, (ptr >>> 0) + len)]
+      if (ep.type === DGRAM) {
+        return this.receiveDatagram(ep, fd, vectors, out, flags, (from, length) => {
+          this.name(from, addressPtr, cap, (out >>> 0) + 4)
+          this.put((out >>> 0) + 8, length)
+        })
       }
-      this.put(out, ready)
+      const rc = this.stream(ep, fd, vectors, len, out, false, flags)
+      if (rc !== 0) return rc
+      this.put((out >>> 0) + 4, 0)
+      this.put((out >>> 0) + 8, this.view().getUint32(out >>> 0, true))
       return 0
     },
   }

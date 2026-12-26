@@ -96,4 +96,5 @@ A turn's end is needed for programs that spin without waiting. The proof guest d
 2. *Done.* Threads in one-shot runs and in long-running jobs. A checkpoint has the frames of each in a blob of its own.
 3. *Done.* The proof core, with cases for start, join, mutex, condition variable, time limits, sleep, a deadlock, a trap and a fork.
 4. *Done.* The libc and `cc` in Chronolog OS, C++'s and Rust's `std::thread`, and libraries.
-5. *Under way.* CPython: its own tests `test_threading`, `test_queue`, `test_concurrent_futures`, `test_multiprocessing_fork`.
+5. *Under way.* CPython works with threads, `asyncio` and process pools. Its own tests `test_queue`, `test_thread` and
+   `test_threadsignals` pass. `test_asyncio`, and what uses `multiprocessing.Manager`, need the job's sockets.

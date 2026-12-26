@@ -83,6 +83,7 @@ const TOUCHED: Readonly<Record<string, Readonly<Record<string, Touched>>>> = {
   env: Object.fromEntries(Object.keys(DYNAMIC_LINK_FUNCTIONS).map(name => [name, none])),
   wasi_ext: {
     fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), fd_chmod: none, pipe: at(0, 8), dup2: none, waitpid: args => [[args[1]!, args[0] === -1 ? 8 : 4]], proc_ids: at(0, 8), proc_kill: none, sig_catch: none, fd_lock: none, futex_wait: none, futex_wake: none, sig_next: at(0, 4),
+    sock_accept: at(1, 4), sock_send: all(path(1), path(4), at(6, 4)), sock_recv: all(path(1), path(4), at(6, 12)),
   },
 }
 
@@ -123,7 +124,7 @@ export function changedIn(sent: readonly Placed[], memory: Uint8Array): Placed[]
 /** The calls that need the process's instance itself. */
 export const madeAtHome = (name: string): boolean => name === 'fork' || name === 'thread_start' || Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)
 /** The calls at which a process can come home: where any program may stop and then makes its call again. */
-export const comesHomeAt = (name: string): boolean => ['fd_read', 'fd_write', 'poll_oneoff', 'waitpid'].includes(name) || madeAtHome(name)
+export const comesHomeAt = (name: string): boolean => ['fd_read', 'fd_write', 'poll_oneoff', 'waitpid', 'sock_accept', 'sock_send', 'sock_recv'].includes(name) || madeAtHome(name)
 
 /** The device lost a worker or a process in it. The run is made again without workers: they never decide what it gives. */
 export class AwayLostError extends Error {

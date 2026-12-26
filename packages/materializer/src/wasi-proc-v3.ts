@@ -3527,7 +3527,7 @@ const stackFull = (shared: SharedProcState): boolean =>
 
 /** The calls at which a process may have to let others go on. */
 const WAITING_CALLS: Readonly<Record<string, readonly string[]>> = {
-  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait'],
+  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv'],
 }
 
 /**
@@ -3572,7 +3572,7 @@ function* runJob(
         schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
         time: shared.time,
         signalled: () => state.pending.length > 0,
-        open: () => [...procs.values()].flatMap(p => [...p.state.table.files.values()]),
+        tables: () => [...procs.values()].map(p => p.state.table),
         root,
         leave() {
           host.syncFuelFromWasm()

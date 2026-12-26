@@ -141,7 +141,7 @@ export interface WasiProcessInvocation {
 /** Imports the `posix/v1` host refuses; any call makes a run unprovable. */
 const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
   chronolog_proc: new Set(['deflate_raw', 'inflate_raw', 'cas_get', 'cas_put', 'zk_verify']),
-  wasi_ext: new Set(['path_chmod', 'fd_chmod', 'mmap', 'sock_open', 'sock_bind', 'sock_connect', 'sock_listen', 'sock_accept', 'sock_poll']),
+  wasi_ext: new Set(['path_chmod', 'fd_chmod', 'mmap', 'sock_open', 'sock_pair', 'sock_bind', 'sock_connect', 'sock_listen', 'sock_accept', 'sock_shutdown', 'sock_name', 'sock_send', 'sock_recv']),
 }
 
 /** Additional deterministic host imports supported natively inside `wasi-sp1-base` (`sp1-rv64-wasi/v1`). */

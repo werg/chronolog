@@ -6,7 +6,7 @@ import {
   WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
-import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, parseCasRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -53,18 +53,22 @@ const program = `(module ${io}
   (import "wasi_ext" "sock_listen" (func $listen (param i32 i32) (result i32)))
   (import "wasi_ext" "sock_accept" (func $accept (param i32 i32) (result i32)))
   (import "wasi_ext" "sock_connect" (func $connect (param i32 i32 i32) (result i32)))
-  (import "wasi_ext" "sock_poll" (func $poll (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1 2)
   (data (i32.const 64) "hi") (data (i32.const 72) "/pkg/echo") (data (i32.const 88) "echo\\00a\\00")
   (data (i32.const 96) "/mnt/f") (data (i32.const 112) "/tmp/s")
   (data (i32.const 128) "127.0.0.1:42") (data (i32.const 144) "192.0.2.1:42")
   (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
   (func $eq (param $a i32) (param $b i32) (call $ok (i32.ne (local.get $a) (local.get $b))))
+  ;; Asks whether it can be read (1) or written (4) and expects that, an end (16) or an error (8).
   (func $pollOne (param $fd i32) (param $mask i32) (param $expect i32)
-    (i32.store (i32.const 16) (local.get $fd)) (i32.store (i32.const 20) (local.get $mask))
-    (call $ok (call $poll (i32.const 16) (i32.const 1) (i32.const 24)))
+    (i64.store (i32.const 200) (i64.const 5)) (i64.store (i32.const 208) (i64.const 0)) (i64.store (i32.const 216) (i64.const 0))
+    (i32.store8 (i32.const 208) (select (i32.const 1) (i32.const 2) (i32.eq (local.get $mask) (i32.const 1))))
+    (i32.store (i32.const 216) (local.get $fd))
+    (call $ok (call $poll (i32.const 200) (i32.const 248) (i32.const 1) (i32.const 24)))
     (call $eq (i32.load (i32.const 24)) (i32.const 1))
-    (call $eq (i32.load16_u (i32.const 22)) (local.get $expect)))
+    (call $eq (i32.load16_u (i32.const 256)) (select (i32.const 64) (i32.const 0) (i32.eq (local.get $expect) (i32.const 8))))
+    (call $eq (i32.load16_u (i32.const 272)) (i32.ge_u (local.get $expect) (i32.const 8))))
   (func $send (param $fd i32) (result i32)
     (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 2))
     (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)))
@@ -128,8 +132,10 @@ const program = `(module ${io}
     (call $ok (call $socket (local.get $domain) (local.get $type) (i32.const 32)))
     (call $ok (call $socket (local.get $domain) (local.get $type) (i32.const 36)))
     (local.set $server (i32.load (i32.const 32))) (local.set $client (i32.load (i32.const 36)))
-    (call $eq (call $bind (local.get $server) (i32.const 144) (i32.const 12)) (i32.const 2))
-    (call $eq (call $connect (local.get $client) (i32.const 144) (i32.const 12)) (i32.const 2))
+    (if (i32.eq (local.get $domain) (i32.const 2)) (then
+      (call $eq (call $bind (local.get $server) (i32.const 144) (i32.const 12)) (i32.const 2))
+      (call $eq (call $connect (local.get $client) (i32.const 144) (i32.const 12)) (i32.const 2))))
+    (call $eq (call $connect (local.get $client) (local.get $addr) (local.get $len)) (i32.const 14))
     (call $ok (call $bind (local.get $server) (local.get $addr) (local.get $len)))
     (if (i32.eq (local.get $type) (i32.const 1)) (then (call $ok (call $listen (local.get $server) (i32.const 1)))))
     (call $ok (call $connect (local.get $client) (local.get $addr) (local.get $len)))
@@ -171,6 +177,97 @@ it('executes a child pipeline, shared file writeback and local-only stream/datag
   expect(first.output).toMatchObject(expected)
   expect((await run(125)).output).toMatchObject({ rejected: 'wasi:fuel_exhausted' })
   expect(await run(100_000)).toEqual(first)
+})
+
+/** A server and its forked client, which each wait for the other. `serves`: what the first process does once it listens. */
+const talks = (serves: string) => `(module ${io}
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+  (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_open" (func $socket (param i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_bind" (func $bind (param i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_listen" (func $listen (param i32 i32) (result i32)))
+  (import "wasi_ext" "sock_accept" (func $accept (param i32 i32) (result i32)))
+  (import "wasi_ext" "sock_connect" (func $connect (param i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_shutdown" (func $shutdown (param i32 i32) (result i32)))
+  (import "wasi_ext" "sock_name" (func $name (param i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_send" (func $send (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "sock_recv" (func $receive (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (global $c (mut i32) (i32.const 0))
+  (data (i32.const 128) "127.0.0.1:0") (data (i32.const 64) "ask") (data (i32.const 72) "answer")
+  (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+  (func $eq (param $a i32) (param $b i32) (call $ok (i32.ne (local.get $a) (local.get $b))))
+  (func $serve
+    (call $ok (call $accept (i32.load (i32.const 32)) (i32.const 40)))
+    ;; The whole of what the other sends, and then its end
+    (call $ok (call $receive (i32.load (i32.const 40)) (i32.const 300) (i32.const 64) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 240)))
+    (call $eq (i32.load (i32.const 240)) (i32.const 3))
+    (call $eq (i32.load (i32.const 300)) (i32.const 0x006b7361))
+    (call $ok (call $receive (i32.load (i32.const 40)) (i32.const 300) (i32.const 64) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 240)))
+    (call $eq (i32.load (i32.const 240)) (i32.const 0))
+    (call $ok (call $send (i32.load (i32.const 40)) (i32.const 72) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 240)))
+    (call $ok (call $close (i32.load (i32.const 40)))))
+  (func $client
+    (call $ok (call $socket (i32.const 2) (i32.const 1) (i32.const 36)))
+    (call $ok (call $connect (i32.load (i32.const 36)) (i32.const 200) (i32.load (i32.const 44))))
+    (call $ok (call $send (i32.load (i32.const 36)) (i32.const 64) (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 240)))
+    (call $ok (call $shutdown (i32.load (i32.const 36)) (i32.const 2)))
+    (i32.store (i32.const 0) (i32.const 300)) (i32.store (i32.const 4) (i32.const 64))
+    (call $ok (call $read (i32.load (i32.const 36)) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (i32.store (i32.const 4) (i32.load (i32.const 8)))
+    (call $ok (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $exit (i32.const 7)))
+  (func (export "_start")
+    (call $ok (call $socket (i32.const 2) (i32.const 1) (i32.const 32)))
+    (call $ok (call $bind (i32.load (i32.const 32)) (i32.const 128) (i32.const 11)))
+    (call $ok (call $listen (i32.load (i32.const 32)) (i32.const 2)))
+    ;; The port that it got
+    (call $ok (call $name (i32.load (i32.const 32)) (i32.const 0) (i32.const 200) (i32.const 32) (i32.const 44)))
+    (call $eq (i32.load (i32.const 44)) (i32.const 15))
+    ${serves}))`
+
+it('lets a server wait for its client and the client for the answer, and a server that nobody calls is a deadlock', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const run = async (serves: string) => {
+    const program = casRef(await cas.put(wasm(talks(serves)), [], 'public'))
+    const descriptor = { format: 'chronolog-wasi-process-descriptor/v4', profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 131072, maxFuel: 10_000_000, processes: 'posix-processes-v1' } as const
+    return (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: {} })).output
+  }
+  const forks = '(call $ok (call $fork (i32.const 0) (i32.const 52))) (if (i32.eqz (i32.load (i32.const 52))) (then (call $client)))'
+  const waits = '(call $ok (call $wait (i32.load (i32.const 52)) (i32.const 56) (i32.const 0))) (call $eq (i32.load (i32.const 56)) (i32.const 1792))'
+  expect(await run(`${forks} (call $serve) ${waits}`)).toMatchObject({ exitCode: 0, stdout: 'answer' })
+  // Two clients at one server, the second of which has long sent and waits when the first is served
+  expect(await run(`${forks} ${forks} (call $serve) (call $serve) ${waits}`)).toMatchObject({ exitCode: 0, stdout: 'answeranswer' })
+  expect(await run('(call $serve)')).toMatchObject({ rejected: 'wasi:deadlock' })
+
+  // In a long-running job, where the client has connected and asked in an earlier step than the server accepts
+  const works = '(loop $on (global.set $c (i32.add (global.get $c) (i32.const 1))) (br_if $on (i32.lt_u (global.get $c) (i32.const 400))))'
+  const limits = { maxMemoryBytes: 131072, stackMemoryBytes: 65536 }
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(talks(`${forks} ${works} (call $serve) ${waits}`)), { ...limits, allowWasi: true }), 'public')
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 131072, maxFuel: 10_000_000 }
+  let first = ''
+  const inSteps = async (quantumFuel: number) => {
+    let checkpointRoot: string | null = null, stdout = '', fuel = 0
+    for (let steps = 1; steps < 512; steps++) {
+      const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', quantumFuel, checkpointRoot } } })
+      const step = output as { status: string; exitCode?: number; stdoutDelta?: string; checkpointRoot: string; quantumFuelUsed: number }
+      stdout += step.stdoutDelta ?? ''
+      fuel += step.quantumFuelUsed
+      if (step.status === 'exited') return { steps, stdout, fuel, exitCode: step.exitCode }
+      expect(step).toMatchObject({ status: 'suspended' })
+      checkpointRoot = step.checkpointRoot
+      if (steps === 1) first = new TextDecoder().decode((await cas.get(parseCasRef(checkpointRoot), 'public'))!.bytes)
+    }
+    throw new Error('the job did not end')
+  }
+  const whole = await inSteps(10_000_000), cut = await inSteps(500)
+  expect(whole).toMatchObject({ steps: 1, stdout: 'answer', exitCode: 0 })
+  expect(cut).toEqual({ ...whole, steps: cut.steps })
+  expect(cut.steps).toBeGreaterThan(5)
+  // The checkpoint has the connection that nobody accepted yet: one end of the pipe each way
+  expect(first).toContain('"kept":[{"end":"read","pipe":2},{"end":"write","pipe":3}]')
 })
 
 it('maps more than 16 MiB at once where the memory has room, and answers ENOMEM where it has not', async () => {

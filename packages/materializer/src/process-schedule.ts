@@ -145,9 +145,13 @@ export interface ProcessScheduleState {
     readonly ends: readonly { readonly at: PipeEnd; readonly count: number }[]
   }[]
   readonly pipes: readonly { readonly pipe: number; readonly bytes: Uint8Array }[]
+  /** The ends that no process holds yet or any more, and that stay (`keep`). */
+  readonly kept?: readonly PipeEnd[]
 }
 
 const NOBODY: ReadonlySet<number> = new Set()
+/** Who holds what `keep` keeps: no process. */
+const KEPT = 0
 const byPid = (a: number, b: number): number => a - b
 const outsideOf = (wait: Wait | null): OutsideWait | undefined => wait === null || wait.kind === 'child' ? undefined : wait.outside
 
@@ -227,6 +231,7 @@ export class ProcessSchedule {
     const order = state.waiting ?? [...waiting].sort(byPid)
     need(order.length === waiting.size && new Set(order).size === order.length && order.every(tid => waiting.has(tid)))
     for (const tid of order) s.#waiting.add(tid)
+    for (const at of state.kept ?? []) { need(s.#pipes.has(at.pipe)); s.keep(at) }
     for (const { read, write } of s.#pipes.values()) need(read.size + write.size > 0)
     need(state.cut === undefined || (state.ready[0] === state.cut.pid && state.cut.used >= 0))
     s.#ready.push(...state.ready)
@@ -241,6 +246,7 @@ export class ProcessSchedule {
   snapshot(): ProcessScheduleState {
     if (this.#running !== null) throw new Error(`PROCESS_SCHEDULE_RUNNING:${this.#running.tid}`)
     const interrupted = (tid: number) => this.#interrupted.has(tid) ? { interrupted: true as const } : {}
+    const kept = [...this.#pipes].sort(([a], [b]) => a - b).flatMap(([pipe, ends]) => (['read', 'write'] as const).filter(end => ends[end].has(KEPT)).map(end => ({ pipe, end })))
     return {
       nextPid: this.#nextPid, nextPipe: this.#nextPipe, ready: [...this.#ready],
       ...([...this.#procs.values()].some(p => p.threads.size > 1) ? { waiting: [...this.#waiting] } : {}),
@@ -257,6 +263,7 @@ export class ProcessSchedule {
         for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength }
         return { pipe, bytes }
       }),
+      ...(kept.length === 0 ? {} : { kept }),
     }
   }
 
@@ -591,6 +598,19 @@ export class ProcessSchedule {
     this.#drop(pid, at)
   }
 
+  /** The end stays open though no process has it: a connection's that nobody has accepted yet. */
+  keep(at: PipeEnd): void { this.#pipes.get(at.pipe)![at.end].add(KEPT) }
+  /** It is kept no longer. */
+  leave(at: PipeEnd): void { if (this.#pipes.get(at.pipe)?.[at.end].has(KEPT) === true) this.#drop(KEPT, at) }
+  /** The end closes for all that hold it. */
+  shut(at: PipeEnd): void {
+    const holders = this.#pipes.get(at.pipe)?.[at.end]
+    if (holders === undefined || holders.size === 0) return
+    for (const pid of holders) this.#procs.get(pid)?.ends.delete(`${at.pipe}:${at.end}`)
+    holders.clear()
+    this.#drop(KEPT, at)
+  }
+
   #hold(pid: number, at: PipeEnd, count: number): void {
     const { ends } = this.#procs.get(pid)!, key = `${at.pipe}:${at.end}`, held = ends.get(key), pipe = this.#pipes.get(at.pipe)
     if (pipe === undefined) throw new Error(`PROCESS_SCHEDULE_UNKNOWN_PIPE:${at.pipe}`)
@@ -633,8 +653,11 @@ export class ProcessSchedule {
     this.#changed(pipe)
   }
 
-  /** Up to `most` bytes; empty at the end of the pipe. `null`: there are none yet, and with `wait` the process waits for them. */
-  read(pid: number, pipe: number, most: number, wait: boolean): Uint8Array | null {
+  /** Waits until `bytes` go into the pipe at once, or nobody can read them any more. */
+  waitForRoom(pid: number, pipe: number, bytes: number): void { this.#block(pid, { kind: 'pipe', ends: [{ pipe, end: 'write' }], room: bytes }) }
+
+  /** Up to `most` bytes; empty at the end of the pipe. `null`: there are none yet, and with `wait` the process waits for them. `keep`: they stay there. */
+  read(pid: number, pipe: number, most: number, wait: boolean, keep = false): Uint8Array | null {
     const at = this.#pipes.get(pipe)
     if (at === undefined || most === 0 || at.length === 0 && at.write.size === 0) return new Uint8Array(0)
     if (at.length === 0) {
@@ -647,8 +670,9 @@ export class ProcessSchedule {
       const head = at.chunks[whole]!, take = Math.min(head.byteLength, out.length - filled)
       out.set(head.subarray(0, take), filled)
       filled += take
-      if (take < head.byteLength) at.chunks[whole] = head.subarray(take); else whole++
+      if (take < head.byteLength && !keep) at.chunks[whole] = head.subarray(take); else whole++
     }
+    if (keep) return out
     at.chunks.splice(0, whole)
     at.length -= filled
     this.#changed(pipe)
