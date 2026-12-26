@@ -234,6 +234,7 @@ import type { SaidWithRows, SignedAuthority } from './seats-between-logs.js'
 import { type BlobReference, contentRootOf } from './content-bytes.js'
 import type * as LogSessionCheckpoints from './log-session-checkpoints.js'
 import type { LogSessionCheckpointsAccess } from './log-session-checkpoints.js'
+import { laterCode } from './later-code.js'
 import type * as LogSessionAuthoring from './log-session-authoring.js'
 import type {
   LogSessionAuthoringAccess,
@@ -623,21 +624,12 @@ const trials = () => import('./log-session-trials.js')
 const namesNothing = (err: unknown): boolean => /^CONTENT_(?:MISSING|NOT_PUBLIC|UNAVAILABLE|INVALID)\b/u.test(errorMessage(err))
 /** What goes between logs: loaded with the first. */
 const family = () => import('./log-session-family.js')
-/** Authoring and publishing entries: loaded with the first write or seal, then called synchronously. */
-let authoringModule: typeof LogSessionAuthoring | null = null
-let authoringLoading: Promise<typeof LogSessionAuthoring> | null = null
-const authoring = (): Promise<typeof LogSessionAuthoring> =>
-  authoringModule !== null ? Promise.resolve(authoringModule) : (authoringLoading ??= import('./log-session-authoring.js').then(m => (authoringModule = m)))
-/** Content publication probing: loaded with the first upload or inline check. */
-let contentProbeModule: typeof LogContentProbe | null = null
-let contentProbeLoading: Promise<typeof LogContentProbe> | null = null
-const contentProbe = (): Promise<typeof LogContentProbe> =>
-  contentProbeModule !== null ? Promise.resolve(contentProbeModule) : (contentProbeLoading ??= import('./log-content-probe.js').then(m => (contentProbeModule = m)))
+/** Authoring and publishing entries: loaded beside the opening of a session (`LogSession.open`), then called synchronously. */
+const authoring = laterCode<typeof LogSessionAuthoring>(() => import('./log-session-authoring.js'))
+/** Content publication probing: loaded with it. */
+const contentProbe = laterCode<typeof LogContentProbe>(() => import('./log-content-probe.js'))
 /** Checkpoint export and installation: loaded with the first checkpoint operation. */
-let checkpointsModule: typeof LogSessionCheckpoints | null = null
-let checkpointsLoading: Promise<typeof LogSessionCheckpoints> | null = null
-const checkpoints = (): Promise<typeof LogSessionCheckpoints> =>
-  checkpointsModule !== null ? Promise.resolve(checkpointsModule) : (checkpointsLoading ??= import('./log-session-checkpoints.js').then(m => (checkpointsModule = m)))
+const checkpoints = laterCode<typeof LogSessionCheckpoints>(() => import('./log-session-checkpoints.js'))
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
 /** What every entry point of a closed `LogSession` throws (`LogSession.close`). */
 const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { code: 'SESSION_CLOSED' })
@@ -1927,6 +1919,8 @@ export class LogSession {
     if (session.orderingKey !== null) await session.#ordering()
     await session.#restore()
     session.keys.keepOwn()
+    // A page that loses its connection right after can still write. Nothing waits for this
+    Promise.all([authoring(), contentProbe()]).catch(() => undefined)
     const begins = session.#begins
     if (begins !== null) await session.#takeEntries(AUTHORITY_DOMAIN, begins, 'peer', { keys: begins.flatMap(({ keys }) => keys) })
     // What was final before is so from the start
@@ -6593,8 +6587,8 @@ export class LogSession {
   authorCommand(params: Parameters<typeof AuthorCommandFn>[1]): Promise<AuthoredWrite> {
     const write = (content = params.content): Promise<AuthoredWrite> => {
       const args = { ...params, ...(content !== undefined ? { content } : {}) }
-      return authoringModule !== null
-        ? authoringModule.authorCommand(this.#authoringAccess, args)
+      return authoring.now !== null
+        ? authoring.now.authorCommand(this.#authoringAccess, args)
         : authoring().then(m => m.authorCommand(this.#authoringAccess, args))
     }
     const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? [], programs = this.#modulePrograms
@@ -7049,8 +7043,8 @@ export class LogSession {
    * (`CONTENT_UNAVAILABLE`). Content this device lacks, or may not put, is left for the service to judge.
    */
   #publishDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<void> {
-    return authoringModule !== null
-      ? authoringModule.publishDeclaredContent(this.#authoringAccess, domain, entries)
+    return authoring.now !== null
+      ? authoring.now.publishDeclaredContent(this.#authoringAccess, domain, entries)
       : authoring().then(m => m.publishDeclaredContent(this.#authoringAccess, domain, entries))
   }
 
@@ -13669,8 +13663,8 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       logId: this.logId,
-      commitAuthored: (domain, draft, options) => authoringModule !== null
-        ? authoringModule.commitAuthored(this.#authoringAccess, domain, draft, options)
+      commitAuthored: (domain, draft, options) => authoring.now !== null
+        ? authoring.now.commitAuthored(this.#authoringAccess, domain, draft, options)
         : authoring().then(m => m.commitAuthored(this.#authoringAccess, domain, draft, options)),
       derivationTables: this.#derivationTables,
       overturnedDomains: this.#overturnedDomains,
@@ -13715,8 +13709,8 @@ export class LogSession {
       store: this.#store,
       getGroupKey: (...args) => this.getGroupKey(...args),
       keyOf: this.keyOf,
-      sealForNow: items => authoringModule !== null
-        ? authoringModule.sealForNow(this.#authoringAccess, items)
+      sealForNow: items => authoring.now !== null
+        ? authoring.now.sealForNow(this.#authoringAccess, items)
         : authoring().then(m => m.sealForNow(this.#authoringAccess, items)),
       publishDeclaredContent: (...args) => this.#publishDeclaredContent(...args),
       prepareInlineDeclaredContent: (domain, entries) => this.#prepareInlineDeclaredContent(domain, entries),
