@@ -233,6 +233,13 @@ const withTransfer = (value: unknown, transfer: Transferable[]): TransferReply =
   transfer,
 })
 
+/** One content's bytes as the reply, moved to the caller. */
+function handOver(bytes: Uint8Array | null): TransferReply | null {
+  if (bytes === null) return null
+  const transfer: Transferable[] = []
+  return withTransfer(ownForTransfer(bytes, transfer, new Set()), transfer)
+}
+
 const codeOf = (err: unknown): string => {
   const code = (err as { code?: unknown } | null)?.code
   return typeof code === 'string' ? code : 'LOG_OWNER_ERROR'
@@ -603,11 +610,7 @@ export function serveLogApplication(
     'network.resume': () => session.network.resume(),
     'content.put': (bytes: Uint8Array, putOptions?: LogContentPutOptions) => session.content.put(bytes, putOptions),
     'content.get': async (target: BlobReference | string, getOptions?: LogContentGetOptions) => {
-      const bytes = await session.content.get(target, getOptions)
-      if (bytes === null) return null
-      const transfer: Transferable[] = []
-      const owned = ownForTransfer(bytes, transfer, new Set())
-      return withTransfer(owned, transfer)
+      return handOver(await session.content.get(target, getOptions))
     },
     'content.has': (target: BlobReference | string) => session.content.has(target),
     'content.pin': (target: BlobReference | string) => session.content.pin(target),
@@ -726,11 +729,7 @@ export function serveLogApplication(
     derivationEvidence: () => session.derivationEvidence,
     'previews.list': (topic: string, previewOptions?: { readonly author?: string }) => session.previews.list(topic, previewOptions),
     'previews.read': async (preview: PreviewAttachment) => {
-      const bytes = await session.previews.read(preview)
-      if (bytes === null) return null
-      const transfer: Transferable[] = []
-      const owned = ownForTransfer(bytes, transfer, new Set())
-      return withTransfer(owned, transfer)
+      return handOver(await session.previews.read(preview))
     },
     'demand.observe': (target: DemandTarget) => holdLease(session.demand.observe(target)),
     'demand.act': async (target: DemandTarget) => holdLease(await session.demand.act(target)),
@@ -776,13 +775,8 @@ export function serveLogApplication(
         const args = Array.isArray(req.args) ? req.args as readonly unknown[] : []
         const raw = await (fn as (...a: readonly unknown[]) => unknown)(...(args.some(asksSomebody) ? (await approverPort()).receiveApprover(args) : args))
         // A result that cannot be cloned must reject the call, not leave it pending.
-        if (isTransferReply(raw)) {
-          const message: OwnerMessage = { protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value: raw.value }
-          if (raw.transfer.length > 0) port.postMessage(message, raw.transfer)
-          else port.postMessage(message)
-        } else {
-          port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value: raw } satisfies OwnerMessage)
-        }
+        const { value, transfer } = isTransferReply(raw) ? raw : withTransfer(raw, [])
+        port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value } satisfies OwnerMessage, transfer)
       } catch (err) {
         post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: false, code: codeOf(err), details: errorDetails(err), message: err instanceof Error ? err.message : String(err) })
       }
@@ -1202,8 +1196,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     return new Promise<T>((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
       const send = (sent: { readonly args: readonly unknown[]; readonly ports: MessagePort[] }): void => {
-        const list: Transferable[] = sent.ports.length > 0 ? [...sent.ports, ...transfer] : transfer
-        port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args: sent.args } satisfies Request, list)
+        port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args: sent.args } satisfies Request, [...sent.ports, ...transfer])
       }
       const failed = (error: unknown): void => { pending.delete(id); reject(error) }
       try {
