@@ -2057,6 +2057,28 @@ export class ContentAddressedStore {
     return out
   }
 
+  /**
+   * `getRawMany` for another thread's store of this device, which inflates and checks what it is given as it checks its own:
+   * a public node that has to be read comes as it is stored.
+   */
+  async getStoredMany(requests: readonly { readonly hash: string; readonly partition: CasPartition }[]): Promise<(Uint8Array | null)[]> {
+    const out = new Array<Uint8Array | null>(requests.length).fill(null), stored: number[] = [], others: number[] = []
+    for (const [i, { hash, partition }] of requests.entries()) {
+      assertHashHex(hash)
+      const held = this.#staged.get(hash) ?? this.#cache.get(hash)
+      if (held !== undefined && held.partitions.has(partition)) out[i] = copyBytes(held.encoded)
+      else (partition === 'public' ? stored : others).push(i)
+    }
+    const epoch = this.#sweepEpoch
+    for (let at = 0; at < stored.length; at += CAS_GET_MANY_CHUNK) {
+      const chunk = stored.slice(at, at + CAS_GET_MANY_CHUNK), found = await readBytesMany(this.#store, chunk.map(i => this.#key('public', requests[i]!.hash)))
+      chunk.forEach((i, n) => { out[i] = found[n] ?? null })
+    }
+    const read = others.length === 0 ? [] : await this.getRawMany(others.map(i => requests[i]!))
+    others.forEach((i, n) => { out[i] = read[n] ?? null })
+    return epoch === this.#sweepEpoch ? out : this.getStoredMany(requests)
+  }
+
   /** The node `stored` holds under `hash` in `partition`, checked against its hash, or null when it holds none. */
   #storedRaw(hash: string, partition: CasPartition, stored: Uint8Array): Uint8Array | null {
     const raw = this.#readBody(stored, partition, hash)

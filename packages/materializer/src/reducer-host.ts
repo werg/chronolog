@@ -11,7 +11,7 @@
  * - A caller may pass a bare `QuickJsSandbox` as `sandbox`.
  */
 import type { MachineWorkingSet } from './machine-bridge.js'
-import { CasMissingNodeError } from '@chronolog/records'
+import { CasMissingNodeError, casTransferBatches } from '@chronolog/records'
 import { assertKnownOptions, optionKeys, perfCount } from '@chronolog/canonical'
 import { TopicPage, applyWorkerJetReport, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type TopicSource, type WireJetReport, type WireJets } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
@@ -781,11 +781,11 @@ class PoolWorker {
         const values = new Array<Uint8Array | null>(message.keys.length).fill(null)
         if (requests.length === 0) return values
         try {
-          const got = await cas.getRawMany(requests)
+          const got = await cas.getStoredMany(requests)
           for (let i = 0; i < indices.length; i++) values[indices[i]!] = got[i] ?? null
           return values
         } catch {
-          // Isolate per-key failures (e.g. a single corrupt node) without dropping sibling reads.
+          // Isolate per-key failures without dropping sibling reads.
           for (let i = 0; i < indices.length; i++) {
             const req = requests[i]!
             values[indices[i]!] = await cas.getRaw(req.hash, req.partition).catch(() => null)
@@ -1059,7 +1059,7 @@ class WorkerSandbox implements ReducerSandbox {
     const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid, { late: reply => { this.#applyJets(reply) } })
     this.#applyJets(reply)
     // What the run stored durably is stored before its answer, as in process
-    if (reply.durable !== undefined && reply.durable.length > 0) await env.cas.putManyVerified(reply.durable)
+    for (const batch of casTransferBatches(reply.durable ?? [])) await env.cas.putManyVerified(batch)
     settle(env.cas, reply)
     return answer(reply, hostFailure) as DerivationJobResult
   }

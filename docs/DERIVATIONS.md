@@ -240,6 +240,7 @@ Build receipts and audit receipts are both claims: there is one signer, one veri
   - **When a write claims.** With `modules.derive.attest` a write says what its runs came to, wherever bringing that costs the others less than running it: what is new in it may
     hold 64 KB, and 64 bytes more for each unit of fuel the runs took. One rule for public and private domains; `claimAnySize: true` claims all of it, for a log with devices that run nothing
     themselves (claims-only). Where nothing is claimed the others run it.
+    The build of a program is claimed up to 32 MiB. Making a larger one again takes seconds, less than most devices need to send it.
   - **When its content is sent.** The claim only names things. If all of it is small (64 KB) it goes with the write in one request. Otherwise it goes after the write has landed, and nobody waits:
     whoever finds a claim without its content looks for it once and then runs the step. So it's no harm if the author leaves before it was sent.
   - **In a private domain** a run comes to the same as in a public one: it names the files and lists it writes by their own hashes, and nothing in its record depends on the group's key.

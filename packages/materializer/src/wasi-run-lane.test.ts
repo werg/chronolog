@@ -60,10 +60,10 @@ describe('a run lane', () => {
     }
     // What the worker asks the session's store for
     let fetched = 0
-    const getRawMany = cas.getRawMany.bind(cas)
-    cas.getRawMany = async (requests: readonly { readonly hash: string; readonly partition: CasPartition | 'any' }[]) => {
+    const getStoredMany = cas.getStoredMany.bind(cas)
+    cas.getStoredMany = async (requests: readonly { readonly hash: string; readonly partition: CasPartition }[]) => {
       fetched += requests.length
-      return getRawMany(requests)
+      return getStoredMany(requests)
     }
     const getRaw = cas.getRaw.bind(cas)
     cas.getRaw = async (hash: string, partition?: CasPartition | 'any') => {

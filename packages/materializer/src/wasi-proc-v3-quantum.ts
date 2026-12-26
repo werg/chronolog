@@ -130,6 +130,7 @@ const CONTINUATION_NUMERIC_TYPES: ReadonlySet<unknown> = new Set(['i32', 'i64', 
 export { WASM_MERKLE_CHECKPOINT_FORMAT }
 const CHECKPOINT_PAGE_SIZE = 4096 as const
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
+const HEX64_RE = /^[0-9a-f]{64}$/u
 /** The most of one step's output to a stream that the step holds: of more, the last part. */
 const MAX_STDIO_BYTES = 4 * 1024 * 1024
 /**
@@ -306,7 +307,7 @@ const HOST_STATE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxNodes: 65_536, maxDep
 /** What a process was started with. */
 interface ProcessLaunch { readonly args: readonly string[]; readonly env: Readonly<Record<string, string>>; readonly cwd: string }
 /** What a process starts: a command of a package, a program file that is one's (its stored continuation program), or the bytes of another. */
-type ChildProgram = { readonly command: string } | { readonly programRef: string } | { readonly bytes: Uint8Array }
+type ChildProgram = { readonly command: string } | { readonly programRef: string } | { readonly bytes: Uint8Array; /** Where a package has it. */ readonly file?: string }
 
 /** What the host has of one thread of a process. */
 interface HostThread {
@@ -435,11 +436,18 @@ interface StoredImage {
 interface StoredProcess extends StoredImage, ProcessLaunch {
   readonly format: typeof WASM_PROCESS_FORMAT
   readonly program: string
+  /** `program` was made of what a package has. It is not linked then: whoever lacks it makes it again, which is faster than to send it. */
+  readonly of?: PackagedProgram
   /** The first process's: another program has taken its place (`proc_exec`), with a launch of its own. */
   readonly replaced?: true
   /** What its counter showed when it was copied (`fork`). */
   readonly base?: string
 }
+
+/** A package's command, or its file `/pkg/…`, and the SHA-256 of that program. */
+type PackagedProgram = { readonly source: string } & ({ readonly command: string } | { readonly file: string })
+const isPackagedProgram = (of: unknown): of is PackagedProgram => of !== null && typeof of === 'object' &&
+  HEX64_RE.test(String((of as { source?: unknown }).source)) && ['command', 'file'].filter(k => typeof (of as Record<string, unknown>)[k] === 'string').length === 1
 
 /** A checkpoint: of one process with its image here, or of a job (`StoredWasiHostState.job`) with an image for each process. */
 interface StoredMerkleCheckpoint extends Partial<StoredImage> {
@@ -2827,7 +2835,7 @@ function buildQuantumWasiHost(init: {
             else {
               const bytes = file.bytes()
               if (!isWasmMagic(bytes)) return 45
-              program = { bytes }
+              program = { bytes, ...(sub === null ? {} : { file: path }) }
             }
           }
           pay(PROCESS_START_FUEL)
@@ -4079,6 +4087,11 @@ function buildQuantumWasiHost(init: {
     /** The answer to the process that asked for a child. */
     answer: (pid: number, started: number | { readonly pid: number }): void => { processes.get(pid)!.started = started },
     /** The program of the child is none: there is no child. */
+    /** The bytes of a package's program file; null where none is. */
+    programAt: (path: string): Uint8Array | null => {
+      const file = pkgSub(path) === null ? 44 : fileAt(path)
+      return typeof file === 'number' ? null : file.bytes()
+    },
     refuseChild: (pid: number): void => {
       processes.get(pid)!.ext.table.closeHandles()
       processes.delete(pid)
@@ -4580,8 +4593,8 @@ interface ProcessStart {
   readonly program: WasmContinuationProgram
   readonly entry: string
   readonly args: readonly (number | bigint)[]
-  /** Where its program is stored; `linked`: a checkpoint has to bring it, since no package does. */
-  readonly source: { readonly ref: string; readonly linked: boolean }
+  /** Where its program is stored; `linked`: a checkpoint has to bring it, since no package does. `of`: what it can be made of again. */
+  readonly source: { readonly ref: string; readonly linked: boolean; readonly of?: PackagedProgram }
   /** What its counter showed when it was copied. */
   readonly base: bigint
 }
@@ -5082,11 +5095,14 @@ const MAX_STARTED_BUILDS = 32
 /** The SHA-256 of the programs of these, by where their bytes are stored: a compiler of 88 MB is not read and hashed at each start. */
 const startedSources = new Map<string, string>()
 
-/** The continuation program of the program that `read` gives: the same on every device, whoever makes it. Null for one that has none. */
-async function startedProgram(options: ExecuteWasiProcV3QuantumOptions, { read, blob, maxMemoryBytes }: Pick<QuantumProgram, 'read' | 'blob' | 'maxMemoryBytes'>): Promise<{ readonly program: WasmContinuationProgram; readonly ref: string } | null> {
+/**
+ * The continuation program of the program that `read` gives: the same on every device, whoever makes it. Null for one that has none.
+ * `said`: its SHA-256 as a checkpoint has it, whose reader compares what this gives with the program that the checkpoint names.
+ */
+async function startedProgram(options: ExecuteWasiProcV3QuantumOptions, { read, blob, maxMemoryBytes }: Pick<QuantumProgram, 'read' | 'blob' | 'maxMemoryBytes'>, said?: string): Promise<{ readonly program: WasmContinuationProgram; readonly ref: string } | null> {
   const { cas, partition, builds } = options, readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const compile: WasmContinuationCompileOptions = { maxMemoryBytes, allowWasi: true, polls: 'io+fuel', residency: true }
-  let sourceHash = blob === undefined ? undefined : startedSources.get(blob), source: Uint8Array | null | undefined
+  let sourceHash = said ?? (blob === undefined ? undefined : startedSources.get(blob)), source: Uint8Array | null | undefined
   if (sourceHash === undefined) {
     perfCount('wasi-proc-v3.program-read')
     source = read()
@@ -5112,7 +5128,8 @@ async function startedProgram(options: ExecuteWasiProcV3QuantumOptions, { read, 
     }
     if (program === undefined) {
       source ??= read()
-      if (source === null) return null
+      // What a checkpoint says of a program is no key for another one
+      if (source === null || (said !== undefined && await sha256HexAsync(source) !== said)) return null
       perfCount('wasi-proc-v3.program-built')
       try {
         program = await compileWasmContinuation(source, compile, options.workers === undefined ? undefined : works => options.workers!.emit(works))
@@ -5402,6 +5419,13 @@ async function runStep(
     live.set(pid, proc)
     return proc
   }
+  /** The program `ref` of a process that is loaded: this device's own, or made again. */
+  const again = async (ref: string, of: PackagedProgram): Promise<WasmContinuationProgram> => {
+    const from = 'file' in of ? { read: () => host!.programAt(of.file), maxMemoryBytes: options.descriptorMaxMemoryBytes } : options.isCommand(of.command) ? options.programOf(of.command) : null
+    const made = from === null ? null : await startedProgram(options, from, of.source)
+    if (made?.ref !== ref) invalid()
+    return made!.program
+  }
   const load = async (pid: number): Promise<StepProcess> => {
     const proc = live.get(pid), start = starts.get(pid), node = nodes.get(pid)
     if (proc !== undefined) {
@@ -5424,18 +5448,20 @@ async function runStep(
     // The first process has its launch from the job, unless another program has taken its place
     const own = pid === 1 && saved.replaced !== true
     if (!own) host!.launch(pid, { args: saved.args, env: saved.env, cwd: saved.cwd })
-    const its = saved.program === programRef ? program : await readContinuationProgram(cas, saved.program, readPart, true)
+    const { of } = saved
+    if (of !== undefined && !isPackagedProgram(of)) invalid()
+    const its = saved.program === programRef ? program : of === undefined ? await readContinuationProgram(cas, saved.program, readPart, true) : await again(saved.program, of)
     nodes.delete(pid)
     return open(pid, {
       program: its, entry: own ? entryName : saved.entry === THREAD_START ? THREAD_START : '_start', args: own ? args : [], base: BigInt(saved.base ?? '0'),
-      source: { ref: saved.program, linked: found.links.includes(parseCasRef(saved.program)) },
+      source: { ref: saved.program, linked: found.links.includes(parseCasRef(saved.program)), ...(of === undefined ? {} : { of }) },
     }, { kind: 'image', image: saved, links: found.links, key: `${partition}:${node.ref}` })
   }
   /** Save a process that waits. `keep`: its instance stays on this device for its next turn. */
   const store = async (proc: StepProcess): Promise<void> => {
     const { pid, start: { source, base } } = proc, { image, links, ...memory } = await proc.save(), launch = host!.launchOf(pid)
     const node: StoredProcess = {
-      format: WASM_PROCESS_FORMAT, program: source.ref,
+      format: WASM_PROCESS_FORMAT, program: source.ref, ...(source.of === undefined ? {} : { of: source.of }),
       ...(pid === 1 && !host!.replaced(1) ? { args: [], env: {}, cwd: '/' } : { args: launch.args, env: launch.env, cwd: launch.cwd }),
       ...(pid === 1 && host!.replaced(1) ? { replaced: true as const } : {}),
       ...(base > 0n ? { base: base.toString() } : {}), ...image,
@@ -5508,7 +5534,10 @@ async function runStep(
     }
     const launch = host!.launchOf(child)
     if (given !== null) host!.launch(child, { ...launch, env: { ...given.defaults, ...launch.env } })
-    starts.set(child, { program: made.program, entry: '_start', args: [], source: { ref: made.ref, linked: given?.programRef === undefined && !('programRef' in started.program) }, base: 0n })
+    // Of a program that is in no package a checkpoint has to bring what was made
+    const { program: named } = started, source = made.program.sourceHash
+    const of: PackagedProgram | undefined = 'command' in named ? given?.programRef === undefined ? { command: named.command, source } : undefined : 'bytes' in named && named.file !== undefined ? { file: named.file, source } : undefined
+    starts.set(child, { program: made.program, entry: '_start', args: [], source: { ref: made.ref, linked: 'bytes' in named && of === undefined, ...(of === undefined ? {} : { of }) }, base: 0n })
     const most = Math.min(started.maxFuel ?? Infinity, given?.maxFuel ?? Infinity)
     if (most !== Infinity) budgets.set(child, { left: most, within: budget ?? null })
     else if (budget !== undefined) budgets.set(child, budget)

@@ -2,8 +2,8 @@ import binaryen from 'binaryen'
 import { afterEach, describe, expect, it } from 'vitest'
 import { decodeUtf8, perfCounters, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putTreeDag } from '@chronolog/records'
-import { WorkerReducerHost } from './reducer-host.js'
+import { casRef, ContentAddressedStore, isCompressedCasBody, MemoryBytesStore, parseCasRef, putTreeDag } from '@chronolog/records'
+import { type FromWorker, WorkerReducerHost } from './reducer-host.js'
 import { inProcessReducerEndpoint } from './reducer-worker.js'
 import './reducer-host-local.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
@@ -180,22 +180,36 @@ describe('a noted step', () => {
 
   it('ends alike in a worker, whose store keeps nothing it wrote', async () => {
     const s = await setup(), texts = ['1', 'a', 'g', 'Q', 'b'], outputs = await s.type(texts, () => ({ cas: s.cas }))
+    // The last step also saves its memory
+    outputs[5] = await s.step(s.cas, { checkpointRoot: outputs[4]!.checkpointRoot!, save: true, deliveries: [{ kind: 'stdin', data: 'b' }] }, undefined, 6)
     clearWarmContinuationInstances()
+    const answers: Extract<FromWorker, { t: 'done' }>[] = []
     for (const start of [1, 4]) {
       // Each time a worker that has nothing yet: it repeats the steps before, and goes on in the instance after
-      const host = new WorkerReducerHost({ spawn: () => inProcessReducerEndpoint(), maxWorkers: 1 }), sandbox = host.sandbox({})
+      const host = new WorkerReducerHost({ maxWorkers: 1, spawn: () => {
+        const worker = inProcessReducerEndpoint()
+        return { ...worker, onMessage: listener => { worker.onMessage(message => { if ((message as FromWorker).t === 'done') answers.push(message as typeof answers[0]); listener(message) }) } }
+      } }), sandbox = host.sandbox({})
       try {
         for (let i = start; i < texts.length; i++) {
           const { output } = await sandbox.runJob!({
             kind: 'wasi-proc-v3', descriptor: s.descriptor, context: s.context, partition: 'public',
             inputs: { timeMs: i + 2, intentId: String(i + 2).padStart(64, '0'), quantum: {
               entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 1_000_000_000,
-              checkpointRoot: outputs[i]!.checkpointRoot!, deliveries: [{ kind: 'stdin', data: texts[i]! }],
+              checkpointRoot: outputs[i]!.checkpointRoot!, deliveries: [{ kind: 'stdin', data: texts[i]! }], ...(i === 4 ? { save: true } : {}),
             } },
           }, { cas: s.fresh() })
           expect(output).toEqual(outputs[i + 1])
         }
       } finally { await host.close(); clearWarmContinuationInstances() }
+    }
+    // What a step wrote comes once, as it is to be stored: the session's thread compresses none of it.
+    // (The host itself makes a step while its worker starts.)
+    expect(answers.length).toBeGreaterThan(1)
+    for (const { puts, durable } of answers) {
+      expect(puts).toEqual([])
+      expect(durable!.length).toBeGreaterThan(0)
+      expect(durable!.filter(({ bytes }) => bytes.length > 4096 && !isCompressedCasBody(bytes))).toEqual([])
     }
   })
 

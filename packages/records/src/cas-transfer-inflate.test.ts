@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { equalBytes, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
   CAS_COMPRESSION_MIN_BYTES, ContentAddressedStore, encodeCasBody, encodeCasNode, hashCasNode, isCompressedCasBody, MemoryBytesStore,
-  plainCasTransferBodies, putBlobDag, readBlobDagSync,
+  casTransferBatches, plainCasTransferBodies, putBlobDag, readBlobDagSync,
 } from './index.js'
 
 // A node fetched compressed is inflated once: the bytes checked against its hash as it arrives
@@ -33,6 +33,29 @@ describe('a fetched CAS node', () => {
     expect(equalBytes(readBlobDagSync(reader, blob.hash, 'public', () => { throw new Error('not loaded') }), TEXT)).toBe(true)
     release()
     expect(perfCounters()['cas.inflate']).toBe(frames)
+  })
+})
+
+describe('a node for another thread', () => {
+  it('comes as it is stored, and its store there checks it', async () => {
+    const store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store }), blob = await putBlobDag(writer, TEXT, 'public')
+    const secret = await writer.put(TEXT.subarray(0, 60_000), [], 'private'), hashes = [...await writer.reachable([blob.hash])]
+    const session = new ContentAddressedStore({ store }), asked = [...hashes.map(hash => ({ hash, partition: 'public' as const })), { hash: secret, partition: 'private' as const }, { hash: 'a'.repeat(64), partition: 'public' as const }]
+    session.markPartial()
+    resetPerfCounters()
+    const got = await session.getStoredMany(asked), frames = got.filter(body => body !== null && isCompressedCasBody(body)).length
+    expect(frames).toBeGreaterThan(30)
+    // Only the private one, which lies in an envelope, was opened
+    expect(perfCounters()['cas.inflate']).toBe(1)
+    expect(got.at(-1)).toBeNull()
+    const theirs = new MemoryBytesStore(), worker = new ContentAddressedStore({ store: theirs })
+    worker.markPartial()
+    for (const [i, { hash, partition }] of asked.entries()) if (got[i] !== null) await theirs.put(`cas/${partition === 'public' ? 'pub' : 'priv'}/${hash}`, got[i]!)
+    for (const { hash } of asked.slice(0, hashes.length)) expect(equalBytes((await worker.getRaw(hash, 'public'))!, (await writer.getRaw(hash, 'public'))!)).toBe(true)
+    expect(equalBytes((await worker.get(secret, 'private'))!.bytes, TEXT.subarray(0, 60_000))).toBe(true)
+    // Another node's body is refused there
+    await theirs.put(`cas/pub/${hashes[0]!}`, got[1]!)
+    await expect(new ContentAddressedStore({ store: theirs }).getRaw(hashes[0]!, 'public')).rejects.toThrow('CAS_CORRUPT')
   })
 })
 
@@ -68,5 +91,14 @@ describe("a transfer's inflate budget", () => {
     const budget = { inflated: 0 }
     expect(await plainCasTransferBodies([{ hash: hashCasNode(small), body: small }], MAX, budget)).toEqual([small])
     expect(budget.inflated).toBe(0)
+  })
+
+  it('is kept by batches in the order given, of which one alone may be larger', () => {
+    const items = [40, 70, 30, 200, 10, 90].map((n, i) => ({ i, bytes: new Uint8Array(n) }))
+    expect([...casTransferBatches(items, 100)].map(batch => batch.map(({ i }) => i))).toEqual([[0], [1, 2], [3], [4, 5]])
+    // A frame counts as what it inflates to
+    const frames = [1, 2, 3].map(seed => ({ bytes: frame(seed).body }))
+    expect([...casTransferBatches(frames, 250_000)].map(batch => batch.length)).toEqual([2, 1])
+    expect([...casTransferBatches([])]).toEqual([])
   })
 })

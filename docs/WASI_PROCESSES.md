@@ -1201,7 +1201,10 @@ processes take the same turns, and the job gives the same output and fuel, howev
 - **Limits.** Those of a one-shot run: 4,096 processes, 4 GiB of memories, 64 KiB in a pipe. A device keeps the instances of 24 processes of a
   job, or 1 GiB of them, and saves the others in the middle of a step. No result shows that.
 - **The checkpoint.** A job of one process has the checkpoint it always had. One of several names an image for each process
-  (`chronolog-wasm-process/v1`: its memory, frames, libraries and program), and has the queue, the pipes, `/tmp` and the open files once for all.
+  (`chronolog-wasm-process/v2`: its memory, frames, libraries and program), and has the queue, the pipes, `/tmp` and the open files once for all.
+  A program that a package has is named by its command or file and its SHA-256 beside the converted form, which is not linked. A device that has no such
+  form makes it, and goes on only if it is the one named. (That of a C++ compiler has 250 MB: making it takes seconds, sending it longer.) The form of
+  another program, such as one just compiled, comes with the checkpoint.
   A process that did not run keeps its image. A copy that has not written shares the memory of the one it was made from.
 - **What is shown.** `processes` lists up to 64 that live, with their PID, parent, name, state and fuel, where there is more than the first.
 - **Proofs.** Process proofs do not cover steps.

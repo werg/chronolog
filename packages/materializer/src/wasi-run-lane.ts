@@ -13,7 +13,7 @@
  * nothing, so a program or package one run loaded is neither fetched nor checked again.
  */
 import type { JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
+import { casTransferBatches, ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
 import { fromWireError, parseCasStoreKey, toWireError, type ReducerWorkerEndpoint, type WireError } from './reducer-host.js'
 import type { ProcessWorkers } from './process-workers.js'
 import type { ReducerWorkerPort } from './reducer-worker.js'
@@ -284,7 +284,7 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: W
             void (async () => {
               const parsed = message.keys.map(parseCasStoreKey)
               const requests = parsed.filter(key => key !== null)
-              const found = await cas.getRawMany(requests)
+              const found = await cas.getStoredMany(requests)
               let at = 0
               const values = parsed.map(key => (key === null ? null : found[at++] ?? null))
               if (!finished) worker.endpoint.postMessage({ t: 'cas', rid: message.rid, values } satisfies ToRunWorker)
@@ -301,13 +301,13 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: W
             })().catch(fail)
           } else if (message.t === 'done') {
             void (async () => {
-              // What the run wrote reaches the session's store in one batched transaction before its answer.
+              // What the run wrote reaches the session's store before its answer.
               const items: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[] = []
               for (const { key, value } of message.writes) {
                 const parsed = parseCasStoreKey(key)
                 if (parsed !== null) items.push({ hash: parsed.hash, bytes: value, partition: parsed.partition })
               }
-              if (items.length > 0) await cas.putManyVerified(items)
+              for (const batch of casTransferBatches(items)) await cas.putManyVerified(batch)
               settle(() => {
                 if (message.value !== undefined) resolve(message.value)
                 else reject(fromWireError(message.error ?? { kind: 'error', name: 'Error', message: 'WASI_RUN_LANE_FAILED' }))
