@@ -8,6 +8,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Domains and logs exchange verified data in one way** (docs/CROSS_DOMAIN.md).
+  - A write shows rows of another domain of the same log: `write(…, { refs: [{ domain, path, fields }] })`. The program reads them with `ctx.shownRow` and `ctx.shownZk`. A domain can say which others it accepts (`domainRefs`).
+  - A binding declares `exports`: rows of a topic, or of a query over its database, that lie in the state and can be shown one by one. The other columns stay hidden.
+  - A program sends messages to other domains and logs (`outbox`), and a topic says from whom it takes them (`takesOutboxFrom`). They are delivered once, by the devices or, between public logs, by the service. `app.status.outbox` says what is pending.
+  - A query reads other domains that its reader may see (`ctx.domain(name)`), and `app.sqlJoin` joins databases of several domains.
+  - `app.proveBalanceRef` and `app.proveOutboxRef` prove in zero knowledge that a balance is large enough, or that a message is there, without showing which.
+- **A Home's vault is separate from its daily devices** (`@chronolog/home-identity`). The list of members is a signed log that can be replayed (`MembershipRoll`), and what a device needs of it for a proof is the same file for everybody (`PublicSeatsBundle`), so fetching it tells nobody who asks. A device is a `vault_prover`, which holds the lasting secret, or `daily_delegated`, which gets sealed credentials for a season and never that secret. `rust/zk-seat` is the crate of its proofs.
+- **A page starts with 18 KB less than all this would add** (docs/PERFORMANCE.md, "What a page loads"). It loads with its first use, and so do the content store and what only synchronous stores need. **Changed:** `content.store` is a method now, `await app.content.store()`. `@chronolog/peer-session` no longer exports `splitSecret` and `combineShares`; guardians are in `@chronolog/peer-session/entrance`.
+- **A browser keeps the compiled form of Chronolog's own large modules**, so a page that is opened again doesn't compile them anew. A program of a log is never kept so. Tabs hand large buffers over and don't copy them.
+- **`deferInitialSync`**: a new device that is about to join a private log leaves out the first sync, which would only be refused.
 - **A large file is stored in few transactions.** `putBlobDag` had one for every 64 KiB, one after another: about 1,400 for a program of 90 MB. What waits for the store at the same time now goes in together, up to 126 nodes, and each `put` still resolves once its node is stored. In Node, large nodes are compressed on the thread pool, as they were already inflated, so the event loop goes on.
 - **A write that came too late stays in its author's view.** The signers refuse one that was made offline or sent over a slow line, and the device writes it again. In between it was gone from what the author saw: for a moment, or for as long as a later write of theirs waited for the signers. Now it shows until the new entry stands in its place (docs/FINALITY.md). Late writes that disturb no later one are written again together, with one fold for all of them.
 - **An entry is decoded once.** Each step of a write (check, fold, store, send) read the same bytes anew, about fifteen times.

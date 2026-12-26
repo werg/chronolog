@@ -233,9 +233,9 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 37 KB of Chronolog and its worker with 657 KB (gzip). The interpreter of programs and
-the content store come beside each other as a session opens, 723 KB with the start. `page-size.check.ts` holds
-all three to a limit and fails when something meant for later is in the first two:
+A page's tab starts with 37 KB of Chronolog and its worker with 668 KB (gzip). The interpreter of programs
+comes as a session opens, 725 KB with the start. `page-size.check.ts` holds all three to a limit and fails
+when something meant for later is in the first two:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
   the log's content, by hash. Only a page that binds one itself loads its text
@@ -251,9 +251,16 @@ all three to a limit and fails when something meant for later is in the first tw
 - **The server's side of a log** is no part of a page.
 - **What members need who vote and may lie** (43 KB unpacked, and 21 KB of the agreement among them): closings, histories by topic,
   presence and groups load while a session opens whose log's policy asks for them (`log-session-members.ts`).
+- **The content store** (33 KB unpacked). Opening doesn't wait for it: it comes once the session is open, so that a page that
+  loses its connection can still store content, or with the first content before that.
+- **What goes between domains and logs**: the delivery of outbox messages, joins over several databases, exports, and
+  what a proof in zero knowledge takes from a state.
 - **What few pages do**: the check of P-256 signatures in a program, direct
   connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, content of
   private domains, recovery through guardians, and the runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.
+
+A file loads with the start as soon as the start names it, also when it only passes on something that is used later (`export … from`).
+So what loads later needs a file of its own that no index names, such as `@chronolog/prolly/sync` or `log-copies.ts`.
 
 Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
 for use offline. When a part arrives never changes a result.
