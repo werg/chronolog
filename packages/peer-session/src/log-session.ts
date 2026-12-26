@@ -4750,7 +4750,8 @@ export class LogSession {
     // A machine's next state shares all but a few pages with the one the host already took, so the walk stops at every
     // subtree it took before. A large new graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
     const { contentToPublish, namedMissing } = await contentProbe()
-    const { here, elsewhere } = await contentToPublish(cas, roots, this.#at.holds, this.#contentProbe(host))
+    const { here, elsewhere, named: byPrograms } = await contentToPublish(cas, roots, this.#at.holds, this.#contentProbe(host))
+    this.#programsName(byPrograms)
     let sent = 0
     for (let named: NamedContent | null = null, next = here; ;) {
       try {
@@ -4770,6 +4771,34 @@ export class LogSession {
         next = more
       }
     }
+  }
+
+  /** What programs that this device put on the log only name, as an image (`contentNamedIn`), until the service has it. True: it said that it hasn't. */
+  readonly #namedByPrograms = new Map<string, boolean>()
+  #askedNamedMs = 0
+  /**
+   * Content (hashes) without which no other device can run a program that this device put on the log, and which the service lacks. The
+   * program is accepted all the same: the content may come later, from whoever has it (`publishContent`).
+   */
+  get hostLacks(): readonly string[] { return [...this.#namedByPrograms].flatMap(([hash, lacks]) => (lacks ? [hash] : [])) }
+
+  #programsName(hashes: readonly string[]): void {
+    const news = hashes.filter(hash => !this.#namedByPrograms.has(hash))
+    if (news.length === 0) return
+    for (const hash of news) this.#namedByPrograms.set(hash, false)
+    this.#askedNamedMs = 0
+    void this.#whileOpen(() => this.askNamed()).catch(() => { perfCount('session.named.not-asked') })
+  }
+
+  /** Ask the service whether what those programs name is there by now: at once what it wasn't asked yet, and once a minute what it lacked. */
+  async askNamed(): Promise<void> {
+    const host = this.host, now = this.#now()
+    if (host === null || this.#namedByPrograms.size === 0 || now - this.#askedNamedMs < 60_000) return
+    this.#askedNamedMs = now
+    const asked = [...this.#namedByPrograms.keys()].slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES)
+    let held: ReadonlySet<string>
+    try { held = new Set(await this.#requested(() => this.#contentProbe(host)(asked))) } catch (err) { this.#askedNamedMs = 0; throw err }
+    for (const hash of asked) if (held.has(hash)) this.#namedByPrograms.delete(hash); else this.#namedByPrograms.set(hash, true)
   }
 
   /** For what is being published, so that the service hears of it now in any case. */
@@ -4882,6 +4911,7 @@ export class LogSession {
     let walked: Awaited<ReturnType<typeof WalkContentFn>>
     try { walked = await walkContent(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#at.holds, MAX_INLINE_NODES) } catch { return { kind: 'separate' } }
     if (walked.capped) return { kind: 'separate' }
+    this.#programsName(walked.named)
     const order = walked.here
     const nodes: TransferredCasNode[] = []
     let bytes = 0

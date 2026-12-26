@@ -1047,6 +1047,11 @@ export interface LogApplicationStatus {
    * Somebody who signs for the log lied or lost their key: this has to be shown to people.
    */
   readonly wrongRoots: readonly WrongRoot[]
+  /**
+   * Content that programs of this device name, as an image, and that the service lacks (`LogSession.hostLacks`): no other device can run them, and
+   * those that try wait until it comes. Worth telling whoever set up the page: `session.publishContent` puts it there.
+   */
+  readonly hostLacks: readonly string[]
 
   /**
    * The service answered that it does not hold the log (`LOG_NOT_FOUND`: its store was lost, or the
@@ -5760,6 +5765,7 @@ export class LogApplicationSession {
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
       unsavedFolds: [...this.session.unsavedFolds].map(([domain, reason]) => ({ domain, reason })),
       wrongRoots: [...this.session.wrongRoots],
+      hostLacks: this.session.hostLacks,
 
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
       hostRestored: this.session.hostRestored !== null,
@@ -6521,6 +6527,7 @@ export class LogApplicationSession {
         for (const root of roots) this.#unpublished.delete(root)
       }
       if (!this.#unpublished.size) this.#contentPublishError = null
+      await this.session.askNamed()
       // Keys that arrived let the next pass read and send what waited for them. A device that is no
       // member yet has none sealed to it, and one joining gets its first keys in the join's answer:
       // neither asks for any (the join's own sync asks for what the answer did not bring)

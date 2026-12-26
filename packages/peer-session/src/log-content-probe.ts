@@ -8,6 +8,7 @@
  * All that only shortens the walk. What counts is what the host says of the roots it is given: what it
  * names as missing then is sent, whatever it said before (`NamedContent`).
  */
+import { contentNamedIn } from '@chronolog/materializer/named-content'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
@@ -44,12 +45,14 @@ interface Walk {
   readonly leaves: ReadonlySet<string>
   /** Nodes it only knows by a link. It can't send them, so whether the host has them is for the host to say. */
   readonly elsewhere: readonly string[]
+  /** What the programs among them only name (`contentNamedIn`): it doesn't go with them, and nobody can run them without it. */
+  readonly named: readonly string[]
   /** Whether there were more than `cap` nodes here, or `most` bytes. */
   readonly capped: boolean
 }
 
 /** What a walk keeps of a node: the names under it and its size. Null: it isn't here. */
-type Looked = Map<string, { readonly links: readonly string[]; readonly bytes: number } | null>
+type Looked = Map<string, { readonly links: readonly string[]; readonly named: readonly string[]; readonly bytes: number } | null>
 
 /**
  * The public content under `roots`, breadth first, never into `except`, up to `cap` nodes and `most` bytes that are here. Walks that
@@ -58,24 +61,25 @@ type Looked = Map<string, { readonly links: readonly string[]; readonly bytes: n
 export async function walkContent(cas: Pick<ContentToSend, 'getMany'>, roots: readonly string[], except: Pick<ReadonlySet<string>, 'has'>, cap = Infinity, most = Infinity, looked: Looked = new Map()): Promise<Walk> {
   const todo: string[] = [], here: string[] = [], elsewhere: string[] = []
   const seen = new Set<string>()
-  const leaves = new Set<string>()
+  const leaves = new Set<string>(), named = new Set<string>()
   let bytes = 0
   for (const hash of roots) if (HEX32.test(hash) && !except.has(hash) && !seen.has(hash)) { seen.add(hash); todo.push(hash) }
   for (let at = 0, reads = FIRST_READS; at < todo.length; reads = Math.min(2 * reads, PUBLICATION_READS)) {
     const frontier = todo.slice(at, at + reads), unread = frontier.filter(hash => !looked.has(hash))
     const nodes = unread.length === 0 ? [] : await cas.getMany(unread, 'public', { cache: false, view: true })
-    for (const [i, hash] of unread.entries()) { const node = nodes[i]!; looked.set(hash, node && { links: node.links, bytes: node.bytes.length }) }
+    for (const [i, hash] of unread.entries()) { const node = nodes[i]!; looked.set(hash, node && { links: node.links, named: contentNamedIn(node.bytes), bytes: node.bytes.length }) }
     for (const hash of frontier) {
       at++
       const node = looked.get(hash)!
       if (node === null) { elsewhere.push(hash); continue }
-      if (here.length >= cap || (bytes += node.bytes) > most) return { here, leaves, elsewhere, capped: true }
+      if (here.length >= cap || (bytes += node.bytes) > most) return { here, leaves, elsewhere, named: [...named], capped: true }
       here.push(hash)
+      for (const name of node.named) named.add(name)
       if (node.links.length === 0 && node.bytes < LARGE_LEAF_BYTES) leaves.add(hash)
       for (const link of node.links) if (!except.has(link) && !seen.has(link)) { seen.add(link); todo.push(link) }
     }
   }
-  return { here, leaves, elsewhere, capped: false }
+  return { here, leaves, elsewhere, named: [...named], capped: false }
 }
 
 /**
@@ -114,7 +118,7 @@ export async function contentToPublish(
   roots: readonly string[],
   held: Set<string>,
   probe: HeldContentProbe | null,
-): Promise<Pick<Walk, 'here' | 'elsewhere'>> {
+): Promise<Pick<Walk, 'here' | 'elsewhere' | 'named'>> {
   if (probe === null) return walkContent(cas, roots, held)
   const looked: Looked = new Map(), walk = () => walkContent(cas, roots, held, Infinity, Infinity, looked)
   const top = await walkContent(cas, roots, held, CONTENT_PROBE_MIN_NODES, CONTENT_PROBE_MIN_BYTES, looked)

@@ -1,5 +1,8 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { MemoryBytesStore } from '@chronolog/records'
+import { utf8 } from '@chronolog/canonical'
+import { putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
+import { WASI_PROC_V3_DESCRIPTOR_FORMAT } from '@chronolog/materializer/named-content'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { signHostRequest } from './datalog-authority.js'
@@ -289,5 +292,65 @@ describe('the content store, which loads with its first use', () => {
     const unused = await page('public')
     await unused.close()
     await expect(unused.content.put(bytesOf('too late'), { visibility: 'public' })).rejects.toThrow('CONTENT_CLOSED')
+  })
+})
+
+describe('a program whose image the service lacks', () => {
+  const setUp = async () => {
+    let asked = 0, now = Date.now(), reachable = true
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const host = new Proxy(service, {
+      get(target, key) {
+        if (key === 'holdsContent') {
+          return async (...args: Parameters<LogService['holdsContent']>) => {
+            asked++
+            if (!reachable) throw new Error('LOG_SERVICE_UNREACHABLE: offline')
+            return service.holdsContent(...args)
+          }
+        }
+        const value = Reflect.get(target, key, target) as unknown
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+      },
+    }) as unknown as LogServiceApi
+    const owner = createLogIdentity(), store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+    const genesis = await createLog(service, { finality: 'none', creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, now: () => now })
+    onTestFinished(() => app.close())
+    await app.sync()
+    const image = await putWasiImage(cas, { data: (await putTreeDag(cas, { 'info.txt': utf8('from the image') }, 'public')).ref })
+    const program = (name: string) => cas.put(utf8(name), [], 'public').then(hash => putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(hash), image, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 }))
+    return { app, image: image.slice('cas:sha256-'.length), program: async (name: string) => (await program(name)).slice('cas:sha256-'.length), asked: () => asked, later: (ms: number) => { now += ms }, reach: (yes: boolean) => { reachable = yes } }
+  }
+
+  it('is taken, and the device that put it there is told, until the image comes', async () => {
+    const t = await setUp()
+    await t.app.session.publishContent([await t.program('one')])
+    await expect.poll(() => t.app.status.hostLacks).toEqual([t.image])
+    // Known: another program with the same image isn't worth a question, and a sync asks once a minute
+    const before = t.asked()
+    await t.app.session.publishContent([await t.program('two')])
+    await t.app.sync()
+    expect(t.asked()).toBe(before)
+    await t.app.session.publishContent([t.image])
+    t.later(60_000)
+    await t.app.sync()
+    expect(t.app.status.hostLacks).toEqual([])
+    const after = t.asked()
+    t.later(60_000)
+    await t.app.sync()
+    expect(t.asked()).toBe(after)
+  })
+
+  it('nothing is said where the service has the image, nor while it cannot be asked', async () => {
+    const t = await setUp()
+    t.reach(false)
+    await t.app.session.publishContent([await t.program('one')])
+    await expect.poll(t.asked).toBe(1)
+    expect(t.app.status.hostLacks).toEqual([])
+    await t.app.session.publishContent([t.image])
+    t.reach(true)
+    await t.app.sync()
+    expect(t.asked()).toBe(2)
+    expect(t.app.status.hostLacks).toEqual([])
   })
 })
