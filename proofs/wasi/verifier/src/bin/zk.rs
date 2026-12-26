@@ -20,11 +20,11 @@ use std::io::Read;
 use std::process::ExitCode;
 
 /// Pinned universal SP1 Hypercube v6.10.0 reference guest VK (`wasi-sp1-ref`).
-const SP1_REFERENCE_VK_HEX: &str = "7e6db410a06446597ac9ca3fd64b5e74cb3f3525a6ad1618b7b2be40315a403c";
+const SP1_REFERENCE_VK_HEX: &str = "a53b70689886d060ec26845c1b1d3d78c13f9815e243ba012595150aec765f76";
 /// Pinned SP1 Hypercube v6.10.0 recursive batch & multi-quantum chain aggregator VK (`wasi-sp1-aggregator`).
 const SP1_AGGREGATOR_VK_HEX: &str = "2f9d1d17072d8e168fcd3e5a21b14d363653af149beca74cf28c16063f570e0a";
 /// Pinned SP1 Hypercube v6.10.0 proof-carrying Mode B compiler VK (`wasi-sp1-compiler`).
-const SP1_COMPILER_VK_HEX: &str = "b206c1778ab0094deea41963a8d9dd75cd4f852f58a9e85bd326fb4eac5d0d4a";
+const SP1_COMPILER_VK_HEX: &str = "5d92bd0809358a2a6438fa0f1c512f04d4bf3d4099ade31a1994625cd2eefe1f";
 
 fn b64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);

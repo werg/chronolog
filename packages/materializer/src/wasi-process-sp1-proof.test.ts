@@ -810,7 +810,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const fx = readSp1Fixture('chain-aot-3')
     expect(fx.vkHex).toBe(WASI_SP1_AGGREGATOR_VK)
-    const aotStepVk = 'ef0c5c3fa729e66ffe55074d418b4d1ebd3cdd458f40322b253b1b21f5eadb12'
+    const aotStepVk = '5f36d33a16b40131d9712f59c6301572eff81d1fbe7de3026d87344226645055'
     const cert = await putWasiProcessChainProof(cas, {
       receipt: fx.receipt, chainJournal: fx.journalText, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
     })
