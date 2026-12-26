@@ -232,6 +232,9 @@
       "@chronolog/peer-session/passkey": [
         "./packages/peer-session/src/passkey.ts"
       ],
+      "@chronolog/peer-session/sandbox": [
+        "./packages/peer-session/src/sandbox.ts"
+      ],
       "@chronolog/peer-session/short-number": [
         "./packages/peer-session/src/short-number.ts"
       ],

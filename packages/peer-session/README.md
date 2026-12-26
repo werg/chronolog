@@ -304,6 +304,7 @@ Multi-domain logs share one `authority` domain (instant revocation, one `LogId`,
 | `/proofs` | Explicit proof/receipt verifier helpers (`installReceiptVerifierModule`, `RECEIPT_VERIFIER_CAS_REF`, `SP1_RECEIPT_VERIFIER_CAS_REF`, `ReceiptProof`, `ReceiptLimits`) |
 | `/committee` | A committee member's seat (`joinCommittee`, `createCommitteeEngine`) and the journal of what a key signed (`ProtocolStepJournal`) |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |
+| `/sandbox` | `QuickJsSandbox`, for a page that makes its own sandbox. It comes without what runs processes, which `/kernel` loads too |
 | `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
 | `/webrtc`, `/webrtc-native` | Browser and Node transports |

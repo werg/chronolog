@@ -102,7 +102,7 @@ const later = [
   },
   {
     // What runs processes, and the standard programs' texts
-    entries: ['index', 'worker', 'log-service', 'effects'],
+    entries: ['index', 'worker', 'log-service', 'effects', 'sandbox'],
     inputs: /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u,
   },
   {
