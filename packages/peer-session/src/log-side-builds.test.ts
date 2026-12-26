@@ -241,4 +241,27 @@ describe('program builds as claimed derivations', () => {
     const reopened = await device(c.session.identity, { policy: { mode: 'trust', trustedSigners: new Set([owner.id]), threshold: 2 } }, c.stores)
     expect(await reopened.session.buildContinuation(at, source, io)).toMatchObject({ compiled: false, programRef: first.programRef })
   }, 120_000)
+
+  it('claims no build that takes longer to send than to make', async context => {
+    const { a, device, writer } = await page(context), at = { domain: 'd', topic: 'proc' }
+    const io = { maxMemoryBytes: 64 * 1024 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true, polls: 'io' } as const
+    const u32 = (n: number): number[] => n < 0x80 ? [n] : [(n & 0x7f) | 0x80, ...u32(n >>> 7)]
+    /** A program with so many bytes of data, no two parts of them alike. */
+    const program = (size: number): Uint8Array => {
+      const section = (id: number, body: readonly number[]): number[] => [id, ...u32(body.length), ...body]
+      const segment = [1, 0, 0x41, 0, 0x0b, ...u32(size)]
+      const head = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...section(1, [1, 0x60, 0, 0]), ...section(3, [1, 0]), ...section(5, [1, 0, ...u32(600)]),
+        ...section(7, [2, 6, ...Buffer.from('memory'), 2, 0, 6, ...Buffer.from('_start'), 0, 0]), ...section(10, [1, 2, 0, 0x0b]), 11, ...u32(segment.length + size), ...segment]
+      const bytes = new Uint8Array(head.length + size), words = new DataView(bytes.buffer)
+      bytes.set(head)
+      for (let i = 0; i + 4 <= size; i += 4) words.setUint32(head.length + i, Math.imul(i + 1, 2_654_435_761))
+      return bytes
+    }
+    const small = await a.session.buildContinuation(at, program(1 << 20), io), large = await a.session.buildContinuation(at, program(33 << 20), io)
+    await a.session.syncWithHost()
+    const b = await device(await writer(), { policy: TRUST }), builds = await b.session.programBuilds(at)
+    expect([small, large].map(({ key }) => builds.claims(key).length)).toEqual([1, 0])
+    // Its own device has it all the same
+    expect(await a.session.buildContinuation(at, program(33 << 20), io)).toMatchObject({ compiled: false, programRef: large.programRef })
+  }, 120_000)
 })

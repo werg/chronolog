@@ -5,6 +5,7 @@ import { assemble } from './wasm-deep-calls-test-programs.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import {
   clearWarmContinuationInstances,
+  isUnguardedWorthMaking,
   runContinuationParts,
   setSnapshotMemoryCapBytes,
   WASM_CONTINUATION_RESIDENT_PAGE,
@@ -271,4 +272,9 @@ describe('a resident program goes over to the form without page checks', () => {
     }
     expect(hashSteps).toEqual(fullSteps)
   })
+})
+
+it('makes the form without page checks of a large program once it has run for as long as that takes', () => {
+  const mb = 1024 * 1024
+  expect([[100, 0], [250, 0], [250, 19_000], [250, 20_000]].map(([size, ran]) => isUnguardedWorthMaking(size! * mb, ran!))).toEqual([true, false, false, true])
 })

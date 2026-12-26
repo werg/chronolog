@@ -755,7 +755,7 @@ export async function hydrateWarmContinuation(
     }
   }
   if (!isFullyResident(entry.residentPages)) return false
-  await compileUnguarded(program)
+  await wantUnguarded(program)
   perfCount('wasm-continuation.background-hydrated')
   return true
 }
@@ -1126,6 +1126,26 @@ function compileExactTrap(program: WasmContinuationProgram, pages: boolean): Pro
 /** How long making a module may keep the thread, in ms, and how long it then lets others have it. */
 const EMIT_SLICE_MS = 8
 
+/** So large a program gets its form without page checks at once: it takes a few seconds beside its first steps. */
+const UNGUARDED_AT_ONCE_BYTES = 128 * 1024 * 1024
+/** How long making that form takes, in ms for each byte of the other one. */
+const UNGUARDED_MS_PER_BYTE = 80 / (1024 * 1024)
+/** How long programs have run here with page checks, in ms, by module hash. */
+const ranGuarded = new Map<string, number>()
+/** Whether a program whose form has `bytes`, and which has run for `ranMs`, is to get the one without page checks: of a large one, which may run once and briefly, only when it has run for as long as that takes. */
+export const isUnguardedWorthMaking = (bytes: number, ranMs: number): boolean => bytes <= UNGUARDED_AT_ONCE_BYTES || ranMs >= bytes * UNGUARDED_MS_PER_BYTE
+
+/** Have the form without page checks made in the background, if it is worth that. */
+function wantUnguarded(program: WasmContinuationProgram): Promise<unknown> {
+  return isUnguardedWorthMaking(program.bytes.byteLength, ranGuarded.get(program.moduleHash) ?? 0) ? compileUnguarded(program).catch(() => undefined) : Promise.resolve()
+}
+function noteRanGuarded({ moduleHash }: WasmContinuationProgram, ms: number): void {
+  const before = ranGuarded.get(moduleHash) ?? 0
+  ranGuarded.delete(moduleHash)
+  ranGuarded.set(moduleHash, before + ms)
+  if (ranGuarded.size > MAX_STOPPABLE_PROGRAMS) ranGuarded.delete(ranGuarded.keys().next().value!)
+}
+
 /**
  * Make (and cache) the form of a resident program without page checks, in the background. It imports
  * its guest linear memory (`PAUSE_MEMORY`) so changeover from a guarded instance copies zero bytes.
@@ -1382,7 +1402,7 @@ export async function runContinuationParts(
   const eagerUnguarded = held === undefined && lazy === undefined && (checkpoint !== undefined || options.preferUnguardedWarm === true) ? ready : null
   const unguardedReady = options.preferUnguardedWarm === true ? ready : null
   // A program that starts here comes back, or another run of it does
-  if (!exactTrap && residentProgram && options.preferUnguardedWarm === true && checkpoint === undefined && ready === null) void compileUnguarded(program).catch(() => undefined)
+  if (!exactTrap && residentProgram && options.preferUnguardedWarm === true && checkpoint === undefined && ready === null) void wantUnguarded(program)
   let activeModule: WebAssembly.Module = held?.at.module ?? eagerUnguarded ?? module
   let isUnguarded = held !== undefined ? held.at.unguarded : eagerUnguarded !== null || (exactTrap && (!residentProgram || lazy === undefined))
   const importInfo = inspectModuleImports(activeModule)
@@ -1450,7 +1470,7 @@ export async function runContinuationParts(
         activeModule = unguardedReady
         isUnguarded = true
       } else {
-        void compileUnguarded(program).catch(() => undefined)
+        void wantUnguarded(program)
       }
     }
   } else if (warmHit !== undefined && warmHit.unguarded) {
@@ -1481,7 +1501,7 @@ export async function runContinuationParts(
       midStepPromotePending = true
       if (sliceGlobal !== undefined) sliceGlobal.value = 2n ** 63n - 1n
     } else {
-      void compileUnguarded(program).catch(() => undefined)
+      void wantUnguarded(program)
     }
   }
   let sliceGlobal: WebAssembly.Global | undefined
@@ -1769,7 +1789,9 @@ export async function runContinuationParts(
       if (previous !== undefined) boundary()
       options.onStart?.()
       for (;;) {
+        const guardedSince = isUnguarded || !residentProgram ? undefined : performance.now()
         const result = await calls.run(from, entry => pausing ? pausable(entry) : entry)
+        if (guardedSince !== undefined) noteRanGuarded(program, performance.now() - guardedSince)
         if ('frames' in result) {
           if (midStepPromotePending && !isUnguarded && speculated.size === 0) {
             // Mid-step zero-copy changeover: all pages are now resident and the unguarded

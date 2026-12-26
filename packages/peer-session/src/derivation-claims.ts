@@ -43,6 +43,8 @@ async function claimable(session: Claiming, domain: string, roots: readonly stri
  * phone sends in the time it takes to run them. Beyond that it is quicker for everybody to run it.
  */
 const CLAIM_BYTES = 64 * 1024, CLAIM_BYTES_PER_FUEL = 64
+/** The same for a build of a program. Making one takes seconds even of a compiler's 90 MB, and that build has 250 MB. */
+const CLAIM_BUILD_BYTES = 32 * 1024 * 1024
 
 /**
  * The claims for `answers`, which this device executed as of `atMs`: what it says of each run besides the output is the read set (`reads`), for a machine run
@@ -90,6 +92,7 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
     const spec = session.domainSpecs.get(domain)
     if (spec === undefined || domainLabel(spec) !== 'public') continue
     if (session.derivationClaims?.claims(key, 'public').some(c => c.signerHex === mine && c.runtime === format && c.outputRoot === programRef) === true) continue
+    if (await claimable(session, domain, [parseCasRef(programRef)], session.claimAnySize ? Infinity : CLAIM_BUILD_BYTES, session.now()) === null) continue
     let notes = byDomain.get(domain)
     if (notes === undefined) byDomain.set(domain, notes = [])
     notes.push(claimNote({ kind: 'execution', derivationHash: key, outputRoot: programRef, runtime: format }))

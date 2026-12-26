@@ -1,11 +1,12 @@
 // A long-running job (docs/WASI_PROCESSES.md, "A long-running job"): its processes take turns within a step and between steps,
 // and what they do is the same however the steps are cut and wherever each of them is kept.
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import binaryen from 'binaryen'
 import { afterEach, describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag, readCasClosure } from '@chronolog/records'
+import { casRef, ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef, putPackageDag, readCasClosure } from '@chronolog/records'
 import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearSideBuilds, clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
@@ -255,6 +256,44 @@ describe('a job in steps', () => {
     const first = await step({})
     expect(first).toMatchObject({ status: 'suspended', waitReason: 'stdin', stdout: '00 ' })
     expect(await step({ checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'stdin', data: 'one ' }] }, { memory: 'cold' })).toMatchObject({ status: 'exited', exitCode: 0, stdout: '00 one child ' })
+  })
+
+  it.each(['/pkg/p', '/pkg/p/bin/p.wasm'])('goes on elsewhere with a child from %s whose converted program the checkpoint names and does not bring', async path => {
+    const child = wasm(`(module ${PRELUDE} ${CALLS} (func (export "_start") (call $echo) (call $put (i32.const 1) (i32.const 64) (i32.const 6))))`)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const { ref } = await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': child }, tool: { bin: { p: 'bin/p.wasm' } } }, 'public')
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm(`(module ${PRELUDE} ${CALLS} (data (i32.const 96) "${path}") (func (export "_start")
+      (drop (call $spawn (i32.const 96) (i32.const ${path.length}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+      (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))))`), { allowWasi: true, maxMemoryBytes: 256 * 1024, polls: 'io+fuel', residency: true }), 'public')
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 256 * 1024, maxFuel: 10_000_000, program, packages: { p: ref } }
+    const step = async (on: ContentAddressedStore, quantum: Record<string, JsonValue>) => {
+      clearSideBuilds(); clearWarmContinuationInstances(); resetPerfCounters()
+      const { output } = await executeWasiProcV3({ cas: on, descriptor, partition: 'public', context: {}, inputs: { timeMs: 1_000, quantum: { entry: '_start', argv: ['job'], tty: { cols: 80, rows: 24, raw: true }, ...quantum } } })
+      return { output: output as unknown as WasiProcV3QuantumOutput & { readonly rejected?: string }, made: perfCounters()['wasi-proc-v3.program-built'] ?? 0 }
+    }
+    const { output: first } = await step(cas, {})
+    expect(first).toMatchObject({ status: 'suspended', processes: [{ pid: 1 }, { pid: 2 }] })
+    /** Another device: what the log links, and `from` instead of the checkpoint. */
+    const elsewhere = async (from = first.checkpointRoot!) => {
+      const store = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const nodes = (await readCasClosure(cas, [program, ref, from].map(parseCasRef))).nodes.map(({ hash, encoded }) => ({ hash, ...decodeCasNode(encoded) }))
+      for (const { bytes, links } of nodes) await store.put(bytes, links, 'public')
+      return { store, nodes, step: () => step(store, { checkpointRoot: from, deliveries: [{ kind: 'stdin', data: 'one ' }] }) }
+    }
+    const there = await elsewhere(), here = await step(cas, { checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'stdin', data: 'one ' }] })
+    expect(here.output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'one child ' })
+    expect(await there.step()).toEqual({ output: here.output, made: 1 })
+    // The checkpoint names the program that was made, and one that says another is none
+    const image = there.nodes.map(({ bytes, links, hash }) => ({ hash, links, text: new TextDecoder().decode(bytes) })).find(({ text }) => text.includes('"of":{'))!
+    const saved = JSON.parse(image.text) as { program: string; of: Record<string, string> }
+    expect(saved.of).toEqual({ ...(path === '/pkg/p' ? { command: 'p' } : { file: path }), source: createHash('sha256').update(child).digest('hex') })
+    expect(there.nodes.some(({ hash }) => hash === parseCasRef(saved.program))).toBe(false)
+    const header = there.nodes.find(({ hash }) => hash === parseCasRef(first.checkpointRoot!))!
+    for (const [is, said] of [[saved.program, casRef('ab'.repeat(32))], [saved.of.source!, 'ab'.repeat(32)]] as const) {
+      const other = await cas.put(new TextEncoder().encode(image.text.replace(is, said)), image.links, 'public')
+      const forged = await cas.put(new TextEncoder().encode(new TextDecoder().decode(header.bytes).replaceAll(image.hash, other)), header.links.map(link => link === image.hash ? other : link), 'public')
+      expect((await (await elsewhere(casRef(forged))).step()).output).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+    }
   })
 
   it('names all that a device needs to go on from a checkpoint, for each of its processes', async () => {

@@ -5,13 +5,13 @@ import { replayBase } from './wasm-replay-checkpoint.js'
 
 export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v6' as const
 /** A process of a job, saved by itself: the job's checkpoint links it. */
-export const WASM_PROCESS_FORMAT = 'chronolog-wasm-process/v1' as const
+export const WASM_PROCESS_FORMAT = 'chronolog-wasm-process/v2' as const
 
 interface Node { readonly bytes: Uint8Array; readonly links: readonly string[] }
 export interface CheckpointParts {
   /** What is read whole: the frames of its processes, their libraries, the host's state, and `/tmp`. */
   readonly whole: readonly string[]
-  /** The programs that its processes run, but for the job's own. */
+  /** The programs that its processes run, but for the job's own and those that the device has or makes (`StoredProcess.of`). */
   readonly programs: readonly string[]
   /** The memory of each process, which is read a page at a time; the largest first. */
   readonly memories: readonly { readonly root: string; readonly bytes: number }[]
@@ -37,7 +37,7 @@ export async function wasmCheckpointParts(root: string, read: (hashes: readonly 
     : (await read(node.links.filter(link => !whole.includes(link)))).map(parsed).filter(({ format }) => format === WASM_PROCESS_FORMAT)
   return {
     whole: [...new Set([...images.flatMap(image => [image.stackRoot, image.linkRoot, ...(Array.isArray(image.threads) ? image.threads as { readonly stackRoot?: unknown }[] : []).map(thread => thread.stackRoot)].flatMap(hashOf)), ...whole])],
-    programs: [...new Set(images.flatMap(image => hashOf(image.program)))],
+    programs: [...new Set(images.flatMap(image => image.of === undefined ? hashOf(image.program) : []))],
     memories: [...new Map(images.flatMap(({ memoryRoot, memoryBytes: bytes }) => typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0 ? []
       : hashOf(memoryRoot).map(root => [root, { root, bytes }] as const))).values()].sort((a, b) => b.bytes - a.bytes),
   }
