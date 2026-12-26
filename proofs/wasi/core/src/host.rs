@@ -2284,10 +2284,15 @@ impl Process {
                         let (pipe, side) = sh.nets[self.table.net].endpoints[&id].at;
                         ends.push((pipe, side));
                         let (length, room, readers, writers) = sh.schedule.state(pipe);
-                        if asks[8] == 1 && side == PipeSide::Read && (length > 0 || !writers) {
-                            events.push(event(0, length as u64, !writers));
-                        } else if asks[8] == 2 && side == PipeSide::Write && (!readers || room >= PROCESS_PIPE_ATOMIC) {
-                            events.push(event(if readers { 0 } else { ERRNO_PIPE }, room as u64, !readers));
+                        match (asks[8], side) {
+                            (1, PipeSide::Read) if length > 0 || !writers => events.push(event(0, length as u64, !writers)),
+                            (2, PipeSide::Write) if !readers || room >= PROCESS_PIPE_ATOMIC => {
+                                events.push(event(if readers { 0 } else { ERRNO_PIPE }, room as u64, !readers));
+                            }
+                            // Asked for what the other end is for, it only tells that nobody has that any more
+                            (1, PipeSide::Write) if !readers => events.push(event(ERRNO_PIPE, 0, true)),
+                            (2, PipeSide::Read) if !writers => events.push(event(ERRNO_PIPE, 0, true)),
+                            _ => {}
                         }
                     } else {
                         events.push(match self.entry(sh, fd) {

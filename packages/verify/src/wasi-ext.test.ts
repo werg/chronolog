@@ -150,7 +150,11 @@ const program = `(module ${io}
     (call $pollOne (local.get $receiver) (i32.const 1) (i32.const 1))
     (call $receive (local.get $receiver) (i32.const 2))
     (call $ok (call $close (local.get $client)))
-    (if (i32.eq (local.get $type) (i32.const 1)) (then (call $pollOne (local.get $receiver) (i32.const 1) (i32.const 16))))
+    (if (i32.eq (local.get $type) (i32.const 1)) (then
+      (call $pollOne (local.get $receiver) (i32.const 1) (i32.const 16))
+      ;; Over TCP the first that is sent to nobody is lost, and the next one is refused
+      (if (i32.eq (local.get $domain) (i32.const 2)) (then (call $ok (call $send (local.get $receiver)))))
+      (call $eq (call $send (local.get $receiver)) (i32.const 64))))
     (call $ok (call $close (local.get $receiver))))
   (func (export "_start") (call $pipeline) (call $mapping)
     (call $local (i32.const 1) (i32.const 1) (i32.const 112) (i32.const 6))

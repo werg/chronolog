@@ -100,6 +100,8 @@ interface Endpoint {
   bound?: true
   /** The other side of a stream, which may be gone, and where a datagram socket sends to. */
   peerAddress?: string
+  /** Something was sent over TCP to a side that is gone, which it could not know yet. From now on it does. */
+  lost?: boolean
   peer?: number
   backlog?: number
   pending: number[]
@@ -210,6 +212,9 @@ export class LocalNetwork {
     })
   }
 }
+
+/** Whether a poll asks of a pipe's end what the other end is for. All it can hear is that nobody has that any more. */
+const turned = ({ kind }: Endpoint, write: boolean): boolean => kind === (write ? 'read' : 'write')
 
 /** The pipe ends that a descriptor of `ep` holds. */
 function endsOf(ep: Endpoint | undefined): PipeEnd[] {
@@ -490,6 +495,11 @@ export class WasiExt<F extends FileDescription> {
   private stream(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, flags: number): number {
     const pipe = write ? ep.writes : ep.reads
     if (ep.kind === 'socket' && (ep.peerAddress === undefined || ep.backlog !== undefined)) return NOTCONN
+    if (write && ep.domain === INET && ep.lost !== true && pipe !== undefined && !this.host.scheduler.schedule.state(pipe).readers) {
+      ep.lost = true
+      this.put(out, total)
+      return 0
+    }
     if (pipe !== undefined) return this.pipeTransfer(pipe, vectors, total, out, write, (flags & DONT_WAIT) === 0 && !this.table.nonblock.has(fd), (flags & RECV_PEEK) !== 0)
     // `sock_shutdown` has closed it
     if (write) return PIPE
@@ -798,6 +808,7 @@ export class WasiExt<F extends FileDescription> {
     return Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48).flatMap((at): PipeEnd[] => {
       const type = view.getUint8(at + 8), ep = type === 0 ? undefined : this.endpoint(view.getInt32(at + 16, true))
       if (ep === undefined) return []
+      if (turned(ep, type === 2)) return endsOf(ep)
       if (type === 1) return ep.reads === undefined ? [] : [{ pipe: ep.reads, end: 'read' }]
       const to = ep.kind === 'socket' && ep.type === DGRAM ? this.endpoints.get(ep.peer ?? -1)?.reads : ep.writes
       return to === undefined ? [] : [{ pipe: to, end: 'write' }]
@@ -879,7 +890,9 @@ export class WasiExt<F extends FileDescription> {
       const ep = this.endpoint(fd)
       if (ep) {
         const mask = this.events(fd)
-        if (mask & (write ? POLLOUT | POLLERR : POLLIN | POLLHUP)) {
+        if (turned(ep, write)) {
+          if (mask & (POLLERR | POLLHUP)) events.push({ userdata, error: PIPE, type, nbytes: 0n, hangup: true })
+        } else if (mask & (write ? POLLOUT | POLLERR : POLLIN | POLLHUP)) {
           const pipe = this.host.scheduler.schedule.state((write ? ep.writes : ep.reads) ?? 0), nbytes = BigInt(write ? pipe.room : pipe.length)
           events.push({ userdata, error: mask & POLLERR ? PIPE : 0, type, nbytes, hangup: (mask & (POLLHUP | POLLERR)) !== 0 })
         }
