@@ -9976,7 +9976,7 @@
    "packages": {},
    "executables": [
     {
-     "package": "cas:sha256-7e61a72d5665c368f4c6a612b55d8815b8f8d8b192c4e9076644ac94323611d7",
+     "package": "cas:sha256-0a514c176adea8bf780c16d1aa14b263a9657d737aac397188c6f9b47927a233",
      "bin": "prog",
      "module": "posix-v1/passing-refused.wasm",
      "env": {}
@@ -9993,7 +9993,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-7e61a72d5665c368f4c6a612b55d8815b8f8d8b192c4e9076644ac94323611d7\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"9342d1e3929ce6d5d26e189b0cb4fd4813c73bea67c56cca3f4ef51cbc33b5b7\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"ddb792a2eba578371b40b675754f48a51962e5991fccb1f8b6761e37219ebebd\",\"outcome\":\"exit\",\"exitCode\":18,\"fuel\":{\"limit\":50000000,\"used\":811015}}",
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-0a514c176adea8bf780c16d1aa14b263a9657d737aac397188c6f9b47927a233\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"31b560b37c7d2ae930a4f90273aca27280d8fd1a71ac44e9f2f4bc438dee4666\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"97de7e835ad2ef41708bb42f1d1a3636803ebeb41a0afb4537d49b575d3653d1\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":836062}}",
   "output": {
    "exitCode": 0
   }
