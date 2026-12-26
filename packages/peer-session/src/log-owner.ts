@@ -177,7 +177,8 @@ const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signers
   // What was final there and fell away, and the question that goes with it (`LogApplicationSession.givenUp`)
   'givenUp', 'orderer.toFollow',
 ])
-const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sealFor', 'sqlBranch.merge', 'branch.join', 'branch.publish', 'refusals.acknowledge', 'givenUp.acknowledge', 'orderer.follow'])
+/** What 'write' may call beyond that. Two plain lists: a bundler leaves them out of a page, which only calls. */
+const WRITE_METHODS = new Set(['submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sealFor', 'sqlBranch.merge', 'branch.join', 'branch.publish', 'refusals.acknowledge', 'givenUp.acknowledge', 'orderer.follow'])
 
 function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Record<string, string | null> {
   const out: Record<string, string | null> = {}
@@ -263,7 +264,7 @@ export function serveLogApplication(
   const extensions = options.extensions
   const allowed = (method: string) => {
     if (method.startsWith('ext:')) return rank[access] >= rank[extensions?.access?.[method.slice(4)] ?? 'admin']
-    return access === 'admin' || (access === 'write' ? WRITE_METHODS : READ_METHODS).has(method)
+    return access === 'admin' || READ_METHODS.has(method) || (access === 'write' && WRITE_METHODS.has(method))
   }
   const post = (m: OwnerMessage) => {
     try {
