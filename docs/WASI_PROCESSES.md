@@ -469,10 +469,11 @@ and files with modes and times.
 - **Shared fuel budgets.** When a program with its own `maxFuel` and what it started use it up, all of them end with `SIGXCPU`,
   the last started first, and what they wrote stays.
 - **First uses.** What a host has loaded, built or compiled never shows in a run, only in its time.
-  To wait for one of them a run stops and starts again, which does all it did so far again. So a
+  A process waits for one of them where it starts or loads it; a run that cannot ([which](#a-step-pauses-where-it-lacks-content))
+  starts again, which does all it did so far again. So a
   program of up to 16 MiB is compiled where it is started, and when a second child is not at hand
   the programs of all packages the run names are loaded from the store together, with their kept
-  builds. A larger one (a compiler) stops the run once.
+  builds. A larger one (a compiler) stops such a run once.
 - **Questions to the log.** What a run may ask is bounded as for any other
   ([refusals](#what-a-run-refuses)): the work its questions repeat counts. A program that
   needs many answers should ask first and compute afterwards.
@@ -928,11 +929,11 @@ fails.
 
 ## Loading packages and drive files
 
-A run reads its store synchronously and restarts on a node the store does not hold yet. A fault
+A run reads its store synchronously and stops at a node the store does not hold yet. A fault
 inside a content tree the run reads whole (a package's library, a package file it reads, a drive
 file's pages or blob, the program, an HTTP response body) loads that whole tree breadth first, 128 nodes at a time, before the run
-starts again, so a cold run restarts about once per tree instead of once per node. A resident
-process's step loads the same, but goes on where it is ([below](#a-step-pauses-where-it-lacks-content)). A lookup of a package file outside its `/lib` (a `stat`, or
+goes on, so a cold run stops about once per tree instead of once per node. A resident
+process's step and the processes of a job go on where they are ([below](#a-step-pauses-where-it-lacks-content)); any other run starts again. A lookup of a package file outside its `/lib` (a `stat`, or
 an open for its size: CPython resolving `sys.executable`) loads only the file's root node, with the
 roots of the files beside it, each alone; a read of the file then loads that file, never the rest of
 the package (`wasi-proc-v3-pkg-lookup.test.ts`). The loaded nodes are retained for the run (beyond the
@@ -957,7 +958,9 @@ fails the `dlopen`, so a cold device records what a warm one does.
 A step of a resident process that opens, looks at, lists or reads what this device has in its store
 but not in memory pauses in that call, and the call is made again once the content is loaded
 (`wasm-paused-reads.ts`). So a step that
-walks many files repeats none of its work for them. The engine keeps the stack
+walks many files repeats none of its work for them. The same holds for the processes of a one-shot
+run, where nobody else runs meanwhile: only a program in a form that cannot stop, one run by `chronolog_proc.spawn`,
+and a run that is observed for a proof start again. The engine keeps the stack
 (`WebAssembly.Suspending` and `promising`: Chrome 137, Firefox 153, Safari 27, Node 24), so programs
 need no other build. The step starts again from its checkpoint, as before:
 

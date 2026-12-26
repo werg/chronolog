@@ -54,6 +54,12 @@ export class HeldMemory {
     return true
   }
 
+  /** What takes the count back to where it is now, with what was charged for it (`FuelMeter.mark`). */
+  mark(): () => void {
+    const most = this.#most
+    return () => { this.#most = most }
+  }
+
   /** Count bytes that are held whatever the limit. */
   note(bytes: number): void { this.#most += bytes }
 }

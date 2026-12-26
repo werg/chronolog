@@ -3,7 +3,7 @@
 // or had everything in memory: the output, the fuel and the reads are the same.
 import { readFileSync } from 'node:fs'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
-import { CAS_BLOB_CHUNK_BYTES, ContentAddressedStore, computeBlobDagHash, MemoryBytesStore, parseCasRef, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
+import { CAS_BLOB_CHUNK_BYTES, casRef, ContentAddressedStore, computeBlobDagHash, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { afterEach, expect, it } from 'vitest'
 import type { FetchMissing } from './derivation-job.js'
@@ -12,7 +12,7 @@ import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
 import { HostFaultError } from './sandbox-errors.js'
 import { compileWasmContinuation, compileWasmContinuationSide } from './wasm-continuation-compiler.js'
 import { sideBuildKey } from './program-builds.js'
-import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
 
@@ -22,9 +22,9 @@ const FIRST = 1 << 20
 /**
  * For each path: looks at it, lists it, opens it and reads it into two buffers in one call (the first of
  * a megabyte), and writes to its output what each call answered, how much it read, the first byte of each buffer and
- * where the file then stands. All of it lies below `depth` calls.
+ * where the file then stands. All of it lies below `depth` calls. `forks`: a copy of it does the same first.
  */
-function walker(paths: readonly string[], depth: number): Uint8Array {
+function walker(paths: readonly string[], depth: number, forks = false): Uint8Array {
   const at = paths.map((_, i) => 1024 + paths.slice(0, i).join('').length)
   const note = (value: string) => `(i32.store (i32.const 512) ${value}) (drop (call $write (i32.const 1) (i32.const 32) (i32.const 1) (i32.const 40)))`
   return wat(`(module
@@ -35,6 +35,7 @@ function walker(paths: readonly string[], depth: number): Uint8Array {
   (import "wasi_snapshot_preview1" "fd_tell" (func $tell (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  ${forks ? '(import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))' : ''}
   (memory (export "memory") 24 32)
   (data (i32.const 0) "\\00\\00\\02\\00\\00\\00\\10\\00\\00\\00\\12\\00\\00\\00\\01\\00")
   (data (i32.const 32) "\\00\\02\\00\\00\\04\\00\\00\\00")
@@ -59,7 +60,7 @@ function walker(paths: readonly string[], depth: number): Uint8Array {
     (if (local.get $depth) (then (return (i32.add (call $below (i32.sub (local.get $depth) (i32.const 1))) (i32.const 1)))))
     ${paths.map((path, i) => `(call $visit (i32.const ${at[i]!}) (i32.const ${path.length}))`).join('\n    ')}
     (i32.const 0))
-  (func (export "_start") ${note(`(call $below (i32.const ${depth}))`)}))`)
+  (func (export "_start") ${forks ? note('(call $fork (i32.const 0) (i32.const 60))') : ''} ${note(`(call $below (i32.const ${depth}))`)}))`)
 }
 
 const engine = WebAssembly as { Suspending?: unknown, readonly SuspendError?: new (message: string) => Error }
@@ -67,8 +68,10 @@ const { Suspending } = engine
 afterEach(() => { engine.Suspending = Suspending })
 
 type Device = Awaited<ReturnType<typeof device>>
-async function stepOf(d: Device, paths: readonly string[], context: JsonValue, mounted: Record<string, string> = {}, depth = 0) {
-  const program = await putWasmContinuationProgram(d.cas, await compileWasmContinuation(walker(paths, depth), { ...LIMITS, allowWasi: true, polls: 'io+fuel' }), 'public')
+/** `oneShot`: not a resident process's step but a run of two processes, a program and its copy. */
+async function stepOf(d: Device, paths: readonly string[], context: JsonValue, mounted: Record<string, string> = {}, depth = 0, oneShot = false) {
+  const program = oneShot ? casRef((await putBlobDag(d.cas, walker(paths, depth, true), 'public')).hash)
+    : await putWasmContinuationProgram(d.cas, await compileWasmContinuation(walker(paths, depth), { ...LIMITS, allowWasi: true, polls: 'io+fuel' }), 'public')
   const roots = [program, (context as { drive?: { treeRoot: string } }).drive?.treeRoot, ...Object.values(mounted)].filter(ref => ref !== undefined).map(parseCasRef)
   const all = new MemoryBytesStore()
   await new ContentAddressedStore({ store: all }).putManyVerified(await d.cas.collectSubgraph(roots, { maxNodes: 10_000, maxBytes: 1 << 28 }))
@@ -78,8 +81,8 @@ async function stepOf(d: Device, paths: readonly string[], context: JsonValue, m
     const packages = { ...mounted, [`run${++runs}`]: program }
     clearPureWasiProcV3Memo()
     resetPerfCounters()
-    const result = await executeWasiProcV3({ cas, partition: 'public', context, inputs: { quantum: { entry: '_start' } }, ...(fetchMissing === undefined ? {} : { fetchMissing }),
-      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages, program, maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 500_000_000 } })
+    const result = await executeWasiProcV3({ cas, partition: 'public', context, inputs: oneShot ? {} : { quantum: { entry: '_start' } }, ...(fetchMissing === undefined ? {} : { fetchMissing }),
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(oneShot ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}), packages, program, maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 500_000_000 } })
     return { result, pauses: perfCounters()['wasi-proc-v3.fault-pause'] ?? 0, restarts: perfCounters()['wasi-proc-v3.fault-restart'] ?? 0 }
   }
   return {
@@ -154,6 +157,23 @@ it('content beside what a step reads that is broken or missing changes nothing; 
   const holed = stored(reads.all, async key => key.endsWith(lost) ? null : reads.all.get(key))
   await expect(reads.pausing(holed)).rejects.toMatchObject({ hash: lost })
   await expect(reads.startingAgain(holed)).rejects.toMatchObject({ hash: lost })
+})
+
+it('the processes of a one-shot run pause for what they lack, and nothing they did is done again', async () => {
+  const d = await device()
+  const bytes = new Uint8Array(FIRST + 200_000).map((_, i) => (i >> 16) + 1 + i % 3)
+  const run = await stepOf(d, [...paths(40), '/mnt/d1', '/mnt/none', '/mnt/large'], await d.drive({ ...files(40), '/large': bytes }), {}, 5_000, true)
+  const expected = await run.inMemory(), paused = await run.pausing(), again = await run.startingAgain()
+  expect((expected.output as { exitCode?: number }).exitCode).toBe(0)
+  expect(paused.result).toEqual(expected)
+  expect(paused.restarts).toBe(0)
+  expect(paused.pauses).toBeGreaterThan(3)
+  expect(again.result).toEqual(expected)
+  expect(again.restarts).toBeGreaterThan(3)
+
+  // What the store does not have either ends the run, and names it
+  const lost = computeBlobDagHash(text(39)), holed = stored(run.all, async key => key.endsWith(lost) ? null : run.all.get(key))
+  await expect(run.pausing(holed)).rejects.toMatchObject({ hash: lost })
 })
 
 it('a read below more calls than the engine\'s stack holds at once is waited for like any other', async () => {
