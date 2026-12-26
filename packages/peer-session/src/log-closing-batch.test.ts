@@ -19,9 +19,11 @@ import { votedOn } from './entry-log.js'
 const LIST = `export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state } }`
 
 it.for([
-  ['a batch that only closes a window reaches a device on no link within seconds, and a quiet hour syncs nothing', false],
-  ['the next member brings it when the first one reaches no service', true],
-] as const)('%s', { timeout: 180_000 }, async ([, away], context) => {
+  ['a batch that only closes a window reaches a device on no link within seconds, and a quiet hour syncs nothing', false, 0],
+  ['the next member brings it when the first one reaches no service', true, 0],
+  // As a computer's timers do now and then, by a millisecond. Here all members' do at once, so none hears of it from another
+  ['the closing batch comes also when every timer goes off early', false, 5],
+] as const)('%s', { timeout: 180_000 }, async ([, away, early], context) => {
   const engine = await createWasiProtocolEngine({ bytes: await readFile(new URL('../../materializer/wasm/engine.wasm', import.meta.url)), manifest: PROTOCOL_ENGINE_MANIFESTS.bft })
   const clock = { ahead: 0 }, now = () => Date.now() + clock.ahead
   const ids = Array.from({ length: 4 }, () => createLogIdentity()), members = [ids[1]!, ids[0]!, ids[2]!]
@@ -61,7 +63,10 @@ it.for([
     }
   }
   for (const app of apps.slice(0, 3)) {
-    const member = await joinCommittee(app.session, { domain: 'pay', engine })
+    const member = await joinCommittee(app.session, {
+      domain: 'pay', engine,
+      clock: { now, after: (ms, run) => { const timer = setTimeout(run, Math.max(0, ms - early)); return () => { clearTimeout(timer) } } },
+    })
     context.onTestFinished(() => member.close())
   }
   const height = (app: LogApplicationSession) => app.session.finality('pay').sequence!.height

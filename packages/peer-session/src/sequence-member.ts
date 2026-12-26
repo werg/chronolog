@@ -122,7 +122,11 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
     timer?.()
     timer = null
     const due = driver === null || closed ? null : side.dueAt()
-    if (due !== null && due > clock.now()) timer = clock.after(due - clock.now(), () => { timer = null; driver?.poke() })
+    if (due === null) return
+    // A timer may go off a little before its time, when there is nothing to propose yet: so it looks again, and is set again then
+    if (due > clock.now()) timer = clock.after(due - clock.now(), () => { timer = null; void next().catch(() => undefined) })
+    // Its time may have come while the driver opened
+    else driver?.poke()
   }
   const next = (): Promise<void> => {
     const run = queue.then(look)
