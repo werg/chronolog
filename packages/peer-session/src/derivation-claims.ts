@@ -4,9 +4,9 @@ import { throwHostFault } from '@chronolog/crypto'
 import { claimNote } from '@chronolog/derivations'
 import { computeTotalFuel, DEFAULT_COST_SCHEDULE, type EntryStatement } from '@chronolog/kernel'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
-import { decodeCasNode, parseCasRef } from '@chronolog/records'
+import { parseCasRef } from '@chronolog/records'
 import { domainLabel } from './domain-records.js'
-import { PUBLICATION_READS } from './log-content-probe.js'
+import { walkContent } from './log-content-probe.js'
 import { canIAttest, type LogSessionDerivationsAccess } from './log-session-derivations.js'
 
 export type Claiming = Pick<LogSessionDerivationsAccess, 'domainSpecs' | 'claimed' | 'claimAnySize'>
@@ -28,14 +28,7 @@ async function claimable(session: Claiming, domain: string, roots: readonly stri
       return null
     }
   }
-  let bytes = 0
-  const seen = new Set<string>()
-  for (let next = [...roots]; next.length > 0;) {
-    const nodes = await Promise.all(next.splice(0, PUBLICATION_READS).filter(hash => !session.claimed.hostHolds.has(hash) && !seen.has(hash) && seen.add(hash)).map(hash => cas.getRaw(hash, 'public')))
-    for (const node of nodes) if (node !== null) { bytes += node.length; next.push(...decodeCasNode(node).links) }
-    if (bytes > most) return null
-  }
-  return roots
+  return (await walkContent(cas, roots, session.claimed.hostHolds, Infinity, most)).capped ? null : roots
 }
 
 /**

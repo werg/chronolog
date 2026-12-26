@@ -27,10 +27,12 @@ export class NamedContent {
     const strange = await this.#outside(hashes)
     if (strange !== undefined) return { why: `${strange} does not lie under what was declared` }
     const lacking: string[] = []
-    for (const hash of hashes) {
-      if (await this.cas.get(hash, 'public', { cache: false }) !== null) continue
-      if (await this.cas.get(hash, 'any', { cache: false }) !== null) return { why: `this device keeps ${hash} as private content, which never goes out openly` }
-      lacking.push(hash)
+    for (let at = 0; at < hashes.length; at += PUBLICATION_READS) {
+      const some = hashes.slice(at, at + PUBLICATION_READS), open = await this.cas.getMany(some, 'public', { cache: false, view: true })
+      const rest = some.filter((_, i) => open[i] === null), own = await this.cas.getMany(rest, 'any', { cache: false, view: true })
+      const kept = rest.find((_, i) => own[i] !== null)
+      if (kept !== undefined) return { why: `this device keeps ${kept} as private content, which never goes out openly` }
+      lacking.push(...rest)
     }
     if (lacking.length > 0) {
       const { here, failed } = await this.#bring(lacking), gone = lacking.find(hash => !here.includes(hash))
@@ -56,7 +58,7 @@ export class NamedContent {
         this.#open.push(...got)
       }
       const some = this.#open.splice(0, PUBLICATION_READS)
-      for (const [i, node] of (await Promise.all(some.map(hash => this.cas.get(hash, 'any', { cache: false })))).entries()) {
+      for (const [i, node] of (await this.cas.getMany(some, 'any', { cache: false, view: true })).entries()) {
         if (node === null) away.push(some[i]!)
         for (const link of node?.links ?? []) if (!this.#under.has(link)) { this.#under.add(link); this.#open.push(link) }
       }
@@ -67,7 +69,7 @@ export class NamedContent {
   async #bring(hashes: readonly string[]): Promise<{ readonly here: readonly string[]; readonly failed: string }> {
     let failed = ''
     try { await this.fetch(hashes) } catch (error) { failed = ` (${error instanceof Error ? error.message : String(error)})` }
-    const nodes = await Promise.all(hashes.map(hash => this.cas.get(hash, 'any', { cache: false })))
+    const nodes = await this.cas.getMany(hashes, 'any', { cache: false, view: true })
     return { here: hashes.filter((_, i) => nodes[i] !== null), failed }
   }
 }

@@ -8,7 +8,7 @@
  * All that only shortens the walk. What counts is what the host says of the roots it is given: what it
  * names as missing then is sent, whatever it said before (`NamedContent`).
  */
-import type { CasNode, CasPartition, ContentAddressedStore } from '@chronolog/records'
+import type { ContentAddressedStore } from '@chronolog/records'
 import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 
@@ -21,12 +21,14 @@ const LARGE_LEAF_BYTES = 16 * 1024
 /** Up to so many new nodes go out with the write that names them. */
 export const MAX_INLINE_NODES = 512
 
-// Bound outstanding CAS reads and the memory held by a batch of transfer bodies.
-export const PUBLICATION_READS = 16
+/** The nodes read together, each batch in one read of the store: it bounds what lies in memory of them. */
+export const PUBLICATION_READS = 64
+/** A walk's first batch. The next are twice as large each time, so one that ends soon reads little beyond its end. */
+const FIRST_READS = 16
 
 /** Where a publication reads what it sends. */
 export interface ContentToSend {
-  get(hash: string, partition?: CasPartition | 'any', options?: { readonly cache?: boolean }): Promise<CasNode | null>
+  readonly getMany: ContentAddressedStore['getMany']
   readonly getTransferBodies: ContentAddressedStore['getTransferBodies']
 }
 
@@ -46,26 +48,30 @@ interface Walk {
   readonly capped: boolean
 }
 
-/** The public content under `roots`, breadth first, never into `except`, up to `cap` nodes and `most` bytes that are here. */
-export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readonly string[], except: Pick<ReadonlySet<string>, 'has'>, cap = Infinity, most = Infinity): Promise<Walk> {
+/** What a walk keeps of a node: the names under it and its size. Null: it isn't here. */
+type Looked = Map<string, { readonly links: readonly string[]; readonly bytes: number } | null>
+
+/**
+ * The public content under `roots`, breadth first, never into `except`, up to `cap` nodes and `most` bytes that are here. Walks that
+ * share `looked` read and check each node once.
+ */
+export async function walkContent(cas: Pick<ContentToSend, 'getMany'>, roots: readonly string[], except: Pick<ReadonlySet<string>, 'has'>, cap = Infinity, most = Infinity, looked: Looked = new Map()): Promise<Walk> {
   const todo: string[] = [], here: string[] = [], elsewhere: string[] = []
   const seen = new Set<string>()
   const leaves = new Set<string>()
   let bytes = 0
   for (const hash of roots) if (HEX32.test(hash) && !except.has(hash) && !seen.has(hash)) { seen.add(hash); todo.push(hash) }
-  for (let at = 0; at < todo.length;) {
-    // Read a known frontier together. Append links in traversal order even when reads
-    // finish out of order, and drain the batch before propagating the first failure.
-    const frontier = todo.slice(at, at + PUBLICATION_READS)
-    const results = await Promise.allSettled(frontier.map(hash => cas.get(hash, 'public', { cache: false })))
-    for (const result of results) {
-      if (result.status === 'rejected') throw result.reason
-      const hash = todo[at++]!
-      const node = result.value
+  for (let at = 0, reads = FIRST_READS; at < todo.length; reads = Math.min(2 * reads, PUBLICATION_READS)) {
+    const frontier = todo.slice(at, at + reads), unread = frontier.filter(hash => !looked.has(hash))
+    const nodes = unread.length === 0 ? [] : await cas.getMany(unread, 'public', { cache: false, view: true })
+    for (const [i, hash] of unread.entries()) { const node = nodes[i]!; looked.set(hash, node && { links: node.links, bytes: node.bytes.length }) }
+    for (const hash of frontier) {
+      at++
+      const node = looked.get(hash)!
       if (node === null) { elsewhere.push(hash); continue }
-      if (here.length >= cap || (bytes += node.bytes.length) > most) return { here, leaves, elsewhere, capped: true }
+      if (here.length >= cap || (bytes += node.bytes) > most) return { here, leaves, elsewhere, capped: true }
       here.push(hash)
-      if (node.links.length === 0 && node.bytes.length < LARGE_LEAF_BYTES) leaves.add(hash)
+      if (node.links.length === 0 && node.bytes < LARGE_LEAF_BYTES) leaves.add(hash)
       for (const link of node.links) if (!except.has(link) && !seen.has(link)) { seen.add(link); todo.push(link) }
     }
   }
@@ -77,7 +83,7 @@ export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readon
  * with what this device knows under it: `held` stays closed under links, so no other path into a
  * held graph sends a node of it. Returns how many nodes the host said it holds.
  */
-async function ask(cas: ContentToSend, probe: HeldContentProbe, candidates: readonly string[], held: Set<string>): Promise<number> {
+async function ask(cas: ContentToSend, probe: HeldContentProbe, candidates: readonly string[], held: Set<string>, looked: Looked): Promise<number> {
   const asked = candidates.slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES)
   if (asked.length === 0) return 0
   let answer: readonly string[]
@@ -92,7 +98,7 @@ async function ask(cas: ContentToSend, probe: HeldContentProbe, candidates: read
   for (const hash of Array.isArray(answer) ? answer : []) {
     if (typeof hash === 'string' && wanted.has(hash) && !held.has(hash) && !added.includes(hash)) added.push(hash)
   }
-  const { here, elsewhere } = await walkContent(cas, added, held)
+  const { here, elsewhere } = await walkContent(cas, added, held, Infinity, Infinity, looked)
   for (const hash of [...here, ...elsewhere]) held.add(hash)
   return added.length
 }
@@ -110,17 +116,18 @@ export async function contentToPublish(
   probe: HeldContentProbe | null,
 ): Promise<Pick<Walk, 'here' | 'elsewhere'>> {
   if (probe === null) return walkContent(cas, roots, held)
-  const top = await walkContent(cas, roots, held, CONTENT_PROBE_MIN_NODES, CONTENT_PROBE_MIN_BYTES)
+  const looked: Looked = new Map(), walk = () => walkContent(cas, roots, held, Infinity, Infinity, looked)
+  const top = await walkContent(cas, roots, held, CONTENT_PROBE_MIN_NODES, CONTENT_PROBE_MIN_BYTES, looked)
   if (!top.capped) return top
   // The nodes read that link others, or are large: the frontier is unknown, small leaves never pay
   const first = top.here.filter(hash => !top.leaves.has(hash))
-  const firstHeld = await ask(cas, probe, first, held)
-  const all = await walkContent(cas, roots, held)
+  const firstHeld = await ask(cas, probe, first, held, looked)
+  const all = await walk()
   // Second probe (at most 2 total): deeper internal subtrees revealed after the first probe
   // pruned upper branches (e.g. CoW RAM trees).
   if (firstHeld === 0 || all.here.length < CONTENT_PROBE_MIN_NODES) return all
   const asked = new Set(first), second = all.here.filter(hash => !all.leaves.has(hash) && !asked.has(hash))
-  return (await ask(cas, probe, second, held)) === 0 ? all : walkContent(cas, roots, held)
+  return (await ask(cas, probe, second, held, looked)) === 0 ? all : walk()
 }
 
 /** Content of which all lies in the clear in this store, the nodes that name others. */
@@ -137,10 +144,11 @@ export async function privateBelow(claimed: LogSessionDerivationsAccess['claimed
   if (known === undefined) allOpen.set(cas, known = new Set())
   const open = known, passed = { has: (hash: string) => hostHolds.has(hash) || open.has(hash) }
   if (hashes.every(hash => passed.has(hash))) return undefined
-  let walked = await walkContent(cas, hashes, passed, MAX_INLINE_NODES, 512 * 1024)
+  const looked: Looked = new Map()
+  let walked = await walkContent(cas, hashes, passed, MAX_INLINE_NODES, 512 * 1024, looked)
   if (walked.capped) {
     const named = (await states.content()).named()
-    walked = await walkContent(cas, hashes, { has: hash => passed.has(hash) || named.has(hash) })
+    walked = await walkContent(cas, hashes, { has: hash => passed.has(hash) || named.has(hash) }, Infinity, Infinity, looked)
   }
   const { here, leaves, elsewhere } = walked
   if (elsewhere.length === 0) { for (const hash of here) if (!leaves.has(hash)) open.add(hash); return undefined }

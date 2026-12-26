@@ -4726,7 +4726,10 @@ export class LogSession {
   #withParts(domain: string, cas: ContentAddressedStore): ContentToSend {
     const parts = this.#states.parts(domain)
     return {
-      get: async (hash, _partition, options) => (await parts.read([hash]))[0] ?? cas.get(hash, 'public', options),
+      getMany: async (asked, _partition, options) => {
+        const nodes = await parts.read(asked), others = asked.filter((_, i) => nodes[i] === null), open = others.length === 0 ? [] : await cas.getMany(others, 'public', options)
+        return nodes.map(node => node ?? open.shift()!)
+      },
       getTransferBodies: async (asked, encoding, options) => {
         const nodes = await parts.read(asked), others = asked.filter((_, i) => nodes[i] === null), bodies = others.length === 0 ? [] : [...await cas.getTransferBodies(others, encoding, options)]
         return nodes.map(node => {

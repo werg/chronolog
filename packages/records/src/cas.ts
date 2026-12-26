@@ -258,9 +258,9 @@ export function trustedCasNodeLinks(encoded: Uint8Array): string[] {
 
 /**
  * The node a canonical CAS node encoding holds, read from its framing alone (`trustedCasNodeLinks`),
- * whose data is a view of `encoded`: for bytes a store already checked against their hash.
+ * whose data is a view of `encoded`: for bytes a store already checked against their hash, or checks before it takes them.
  */
-function casNodeView(encoded: Uint8Array): CasNode {
+export function casNodeView(encoded: Uint8Array): CasNode {
   const { data, end, links } = casNodeFrame(encoded)
   return { bytes: encoded.subarray(data, end), links }
 }

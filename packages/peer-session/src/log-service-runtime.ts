@@ -17,6 +17,7 @@ import {
   ContentAddressedStore,
   MemoryBytesStore,
   contentResourceHashes,
+  casNodeView,
   decodeCasNode,
   plainCasTransferBody,
   parseCasRef,
@@ -4348,7 +4349,8 @@ export class LogService {
       const refused = this.#countGuest(log, domains, { key: checked.signerHex, account: guest.account, bytes: 0 })
       if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
     }
-    const sent = new Map(nodes.map(n => [n.hash, decodeCasNode(n.encoded)] as const))
+    // What of them is no node the store refuses next
+    const sent = new Map(nodes.map(n => [n.hash, casNodeView(n.encoded)] as const))
     if (nodes.length > 0) await this.#cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
     await this.#foundContent(request.logId, nodes.map(n => n.hash))
     this.#lacksNoMore(request.logId, nodes.flatMap(n => (sent.get(n.hash)!.links.length === 0 ? [n.hash] : [])))

@@ -143,6 +143,24 @@ describe('an image every page of a host shares', () => {
 
   })
 
+  it('reads and checks each node of a large new graph once, many at a time, though it asks the host twice', async () => {
+    const store = new MemoryBytesStore(), made = new ContentAddressedStore({ store })
+    const leaves: string[] = []
+    for (let i = 0; i < 600; i++) leaves.push(await made.put(utf8(`leaf ${i}`), [], 'public'))
+    const parts: string[] = []
+    for (let i = 0; i < 100; i++) parts.push(await made.put(utf8(`part ${i}`), leaves.slice(6 * i, 6 * i + 6), 'public'))
+    const root = await made.put(utf8('root'), parts, 'public')
+    // As after a restart: nothing of it is in memory
+    const cas = new ContentAddressedStore({ store }), reads = vi.spyOn(cas, 'getMany')
+    const probe = vi.fn(async (asked: readonly string[]) => probe.mock.calls.length === 1 ? asked.filter(hash => hash === parts[0]) : asked.filter(hash => hash === parts[99]))
+    const { here } = await contentToPublish(cas, [root], new Set(), probe)
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect([...here].sort()).toEqual([root, ...parts.slice(1, 99), ...leaves.slice(6, 594)].sort())
+    const read = reads.mock.calls.flatMap(([hashes]) => hashes)
+    expect(new Set(read).size).toBe(read.length)
+    expect(reads.mock.calls.length).toBeLessThan(20)
+  })
+
   it('sends what it has of a state it opened, and asks nothing about the rest', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     // A state that was opened: this device holds the top and one part it changed, and none of the others
