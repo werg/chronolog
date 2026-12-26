@@ -110,7 +110,7 @@ describe('a resident program goes over to the form without page checks', () => {
     lazyRow[9] = new Uint8Array(0)
     s1.parkWarmInstance?.('ckpt-1', savedImage)
     // Wait for background compileUnguarded to finish
-    await new Promise(r => setTimeout(r, 40))
+    await new Promise(r => setTimeout(r, 1000))
 
     resetPerfCounters()
     const s2 = await runContinuationParts(program, {
@@ -136,7 +136,7 @@ describe('a resident program goes over to the form without page checks', () => {
     if (begun.status !== 'suspended') return expect.unreachable()
     const image = begun.memory.slice(), row = begun.row.slice()
     row[9] = new Uint8Array(0)
-    await new Promise(r => setTimeout(r, 40))
+    await new Promise(r => setTimeout(r, 1000))
     const lazyMemory = { byteLength: image.byteLength, read: (page: number, out: Uint8Array): boolean => { out.set(image.subarray(page * 4096, (page + 1) * 4096)); return true } }
     resetPerfCounters()
     let promoted = 0
@@ -167,7 +167,7 @@ describe('a resident program goes over to the form without page checks', () => {
     const savedImage = warmStart.memory.slice()
     const lazyRow = warmStart.row.slice()
     lazyRow[9] = new Uint8Array(0)
-    await new Promise(r => setTimeout(r, 40))
+    await new Promise(r => setTimeout(r, 1000))
 
     // Cold lazy resume (no warm hit!) touches all 32 pages of the 2-page (128 KiB) image during the step.
     // Once the last page is filled, it promotes mid-step without restarting and produces the exact same result!

@@ -122,7 +122,7 @@ export function changedIn(sent: readonly Placed[], memory: Uint8Array): Placed[]
 // ---- the scheduler's side
 
 /** The calls that need the process's instance itself. */
-export const madeAtHome = (name: string): boolean => name === 'fork' || name === 'thread_start' || Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)
+export const madeAtHome = (name: string): boolean => name === 'fork' || name === 'thread_start' || name === 'map_shared' || Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)
 /** The calls at which a process can come home: where any program may stop and then makes its call again. */
 export const comesHomeAt = (name: string): boolean => ['fd_read', 'fd_write', 'poll_oneoff', 'waitpid', 'sock_accept', 'sock_send', 'sock_recv'].includes(name) || madeAtHome(name)
 

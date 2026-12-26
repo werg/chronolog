@@ -441,7 +441,7 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, sockets, `mmap`, `fd_stat` and `path_stat`, `path_chmod` and
+  `inflate_raw`, sockets, `map_shared`, `fd_stat` and `path_stat`, `path_chmod` and
   `fd_chmod`, spawning a program by CAS
   reference, and non-integer JSON numbers in topic answers. A program may import
   them: the guest refuses the run once one is called.

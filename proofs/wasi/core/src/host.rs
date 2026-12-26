@@ -12,7 +12,7 @@
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
 //! different program): files inside `/pkg/<name>`, the log as files (`/src` and the like, and
 //! `/dev/chronolog`), `cas_get`/`cas_put`, `deflate_raw`/`inflate_raw`,
-//! sockets, `mmap`, `poll_oneoff`, spawning a CAS program by reference, and JSON numbers that are
+//! sockets, `map_shared`, `poll_oneoff`, spawning a CAS program by reference, and JSON numbers that are
 //! not safe integers.
 
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
@@ -878,7 +878,7 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("deflate_raw", "iiii"), ("inflate_raw", "iiii"), ("spawn", "iiii"), ("last_out_len", ""), ("read_last_out", "ii"), ("zk_verify", "iiiii"),
     ]),
     ("wasi_ext", &[
-        ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("proc_exec", "iiiiii"), ("waitpid", "iii"), ("mmap", "iiiiiIi"), ("munmap", "ii"),
+        ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("proc_exec", "iiiiii"), ("waitpid", "iii"), ("map_shared", "iiiiI"), ("map_move", "iii"), ("munmap", "ii"),
         ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_pair", "ii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
         ("sock_connect", "iii"), ("sock_shutdown", "ii"), ("sock_name", "iiiii"), ("sock_send", "iiiiiii"), ("sock_recv", "iiiiiii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
         ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
@@ -1924,7 +1924,7 @@ impl Process {
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_ext", "munmap") | ("wasi_ext", "mprotect") | ("wasi_ext", "msync") => {
-                // `mmap` is outside the profile, so there is never a mapping to name.
+                // `map_shared` is outside the profile, so there is never a map to name.
                 sh.charge_host(inst, 0)?;
                 Ok(ERRNO_INVAL)
             }

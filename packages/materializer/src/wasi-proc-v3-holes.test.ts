@@ -105,11 +105,13 @@ it('changes a file on the drive in place, its own page size kept, and copies it 
   old.writeFrom(100 * MiB, new Uint8Array(1000).fill(7))
   const context = await d.drive({ '/old.img': { kind: 'file', mode: 0o644, size: 256 * MiB, pageRoot: casRef(old.commit()), pageSize: 4096 } })
   const outputs = await both(d, [open('/mnt/old.img', 0), open('/mnt/copy.img', 1, 9), copy(0, 1), fill(0, 100 * MiB + 1000, 24), close(0), close(1)], context)
-  for (const output of outputs) {
+  for (const [i, output] of outputs.entries()) {
     expect(output.exitCode).toBe(0)
     expect(output.commands).toEqual([
       { command: 'writeFile', arguments: { path: '/copy.img', pageRoot: expectedRoot(256 * MiB, 100 * MiB, 1000), mode: 0o644 } },
       { command: 'writeFile', arguments: { path: '/old.img', pageRoot: expectedRoot(256 * MiB, 100 * MiB, 1024, 4096), mode: 0o644 } },
+      // Read first, and changed after the copy was begun: a long-running job, which has times, says so
+      ...(i === 0 ? [] : [{ command: 'utimes', arguments: { times: { '/old.img': expect.any(String) } } }]),
     ])
   }
 })

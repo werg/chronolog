@@ -1,12 +1,13 @@
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
+import { MAX_MAPS, SharedMaps, type SharedContent, type SharedMap } from './wasi-shared-maps.js'
 import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, type OutsideWait, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AFNOSUPPORT = 5, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, SRCH = 71
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
-const NOMEM = 48, NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, OPNOTSUPP = 58, DESTADDRREQ = 17, NOTTY = 59, PERM = 63, PIPE = 64
+const NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, OPNOTSUPP = 58, DESTADDRREQ = 17, NOTTY = 59, PERM = 63, PIPE = 64
 const MAX_FDS = 1024
 /** Room to close, move and open every descriptor. */
 const MAX_SPAWN_ACTIONS = 4 * MAX_FDS
@@ -16,7 +17,6 @@ const MAX_BACKLOG = 4096, MAX_ADDRESS = 256
 const FIRST_PORT = 49152, LAST_PORT = 65535
 /** The pipe ends and sockets of a job. */
 const MAX_JOB_ENDPOINTS = 8192
-const PAGE = 4096, MAX_MAPPINGS = 4096
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
 const UNIX = 1, INET = 2, STREAM = 1, DGRAM = 2
 const RECV_PEEK = 1, DONT_WAIT = 2
@@ -48,7 +48,7 @@ interface FileDescription {
   readonly path: string
   readonly writable: boolean
   /** A file's content. */
-  readonly content?: { readonly byteLength: number; readInto(offset: number, out: Uint8Array): unknown }
+  readonly content?: SharedContent
 }
 
 /** `fd_lock`'s operations, with `flock`'s numbers; `LOCK_TEST` added to a lock only asks whether it could be taken. */
@@ -109,14 +109,6 @@ interface Endpoint {
   pending: number[]
 }
 
-interface Mapping<F> {
-  addr: number
-  len: number
-  prot: number
-  offset: number
-  shared?: F
-}
-
 /** The pipe ends and sockets of a job, as a checkpoint keeps them. */
 export interface StoredEndpoints {
   readonly nextId: number
@@ -128,7 +120,8 @@ export interface StoredEndpoints {
 /** What one process has of them, and its memory mappings. */
 export interface StoredWasiExt {
   readonly handles: [number, number][]
-  readonly mappings: Mapping<number>[]
+  /** Its shared memory, whose files are named by number. */
+  readonly mappings: SharedMap<number>[]
   /** Descriptors set non-blocking (`O_NONBLOCK`): a pipe answers EAGAIN there instead of waiting. */
   readonly nonblock?: number[]
   /** What the write to a pipe that waits has put in. */
@@ -232,6 +225,8 @@ export class ExtDescriptors<F extends FileDescription> {
   readonly handles = new Map<number, number>()
   /** Pipe and socket descriptors set non-blocking. */
   readonly nonblock = new Set<number>()
+  /** The memory it shares, by address (`SharedMaps`). A program that takes this one's place has none of it, nor has a child but by `fork`. */
+  readonly maps = new Map<number, SharedMap<F>>()
   /** What the write to a pipe that waits has put in (`WasiExt.pipeTransfer`), of each thread in one. */
   readonly sent = new Map<number, number>()
   constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, readonly ppid = 0,
@@ -370,6 +365,10 @@ export interface ExtScheduler<F extends FileDescription> {
 export const SIGXCPU = 24
 /** The signals that end a process whose program trapped, and one whose call stack ran out. */
 export const SIGILL = 4, SIGSEGV = 11, SIGKILL = 9
+/** The signal of a process whose shared memory has no room in its file. */
+export const SIGBUS = 7
+/** The path of shared memory that no file is for, which nothing opens. */
+export const SHARED_MEMORY_PATH = '/tmp/(shared memory)'
 /** The signals that end nothing by default: SIGCHLD, SIGCONT, SIGURG, SIGWINCH and the stop signals. */
 export const SIGCHLD = 17
 export const SIGNALS_NOT_ENDING: ReadonlySet<number> = new Set([17, 18, 19, 20, 21, 22, 23, 28])
@@ -383,6 +382,8 @@ interface ExtHost<F extends FileDescription> {
   /** Pay for a call, for `bytes` it moves and for a list of `items` it walks: before it does. */
   readonly charge: (bytes?: number, items?: number) => void
   readonly write: (file: F, offset: number, bytes: Uint8Array) => number
+  /** A new file of `size` zeros that no path has, for shared memory without a file, or an errno. */
+  readonly anonymous?: (size: number) => F | number
   readonly flush?: (file: F) => void
   /** The terminal an open description refers to, if any. Without it every descriptor answers ENOTTY. */
   readonly terminal?: (file: F) => ExtTerminal | undefined
@@ -408,34 +409,36 @@ function gather(vectors: readonly Uint8Array[], from: number, length: number): U
 }
 
 export class WasiExt<F extends FileDescription> {
-  private readonly mappings = new Map<number, Mapping<F>>()
+  readonly shared: SharedMaps<F>
   private readonly net: LocalNetwork
   private readonly endpoints: Map<number, Endpoint>
 
   constructor(readonly table: ExtDescriptors<F>, private readonly host: ExtHost<F>) {
     this.net = table.net
     this.endpoints = this.net.endpoints
+    const { memory, charge, write, anonymous, scheduler } = host
+    this.shared = new SharedMaps(table.maps, { memory, charge, write, ...(anonymous === undefined ? {} : { anonymous }), *all() { for (const { maps } of scheduler.tables()) yield maps } })
   }
 
   snapshot(save: (file: F) => number): StoredWasiExt {
     const { sent, pid } = this.table, sentBy = [...sent].filter(([tid]) => tid !== pid).sort(([a], [b]) => a - b)
     return { handles: [...this.table.handles],
-      mappings: [...this.mappings.values()].map(({ shared, ...m }) => shared ? { ...m, shared: save(shared) } : m),
+      mappings: [...this.table.maps.values()].sort((a, b) => a.addr - b.addr).map(m => ({ ...m, shared: save(m.shared) })),
       ...(this.table.nonblock.size > 0 ? { nonblock: [...this.table.nonblock].sort((a, b) => a - b) } : {}),
       ...(sent.has(pid) ? { sent: sent.get(pid)! } : {}), ...(sentBy.length > 0 ? { sentBy } : {}) }
   }
 
   /** The endpoints its handles are of are there already (`LocalNetwork.restore`). */
   restore(state: StoredWasiExt, load: (id: number) => F | undefined): void {
-    if (state.handles.length > MAX_FDS || state.mappings.length > MAX_MAPPINGS || state.handles.some(([, id]) => !this.endpoints.has(id))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+    if (state.handles.length > MAX_FDS || state.mappings.length > MAX_MAPS || state.handles.some(([, id]) => !this.endpoints.has(id))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     for (const [fd, id] of state.handles) this.table.handles.set(fd, id)
     for (const fd of state.nonblock ?? []) if (this.table.handles.has(fd)) this.table.nonblock.add(fd)
     if (state.sent !== undefined) this.table.sent.set(this.table.pid, state.sent)
     for (const [tid, bytes] of state.sentBy ?? []) this.table.sent.set(tid, bytes)
     for (const { shared, ...m } of state.mappings) {
       // A narrowed fork cannot write through a mapping whose file grant was removed.
-      const file = shared === undefined ? undefined : load(shared)
-      if (shared === undefined || file) this.mappings.set(m.addr, file ? { ...m, shared: file } : m)
+      const file = load(shared)
+      if (file?.content !== undefined) this.table.maps.set(m.addr, { ...m, shared: file })
     }
   }
 
@@ -446,17 +449,12 @@ export class WasiExt<F extends FileDescription> {
     if (visit.first(this.net)) this.net.walk(visit)
   }
 
-  /** The files that the process has mapped and shares. */
-  mappedFiles(): F[] { return [...this.mappings.values()].flatMap(m => m.shared ?? []) }
+  /** The files that the process has mapped. */
+  mappedFiles(): F[] { return [...this.table.maps.values()].map(m => m.shared) }
 
-  /** The process's memory mappings now, for a copy of its memory (`adopt`). */
-  copyMappings(): readonly Mapping<F>[] {
-    return [...this.mappings.values()].map(m => ({ ...m }))
-  }
-
-  /** Take over the mappings of the process this one is a copy of. */
-  adopt(mappings: readonly Mapping<F>[]): void {
-    for (const m of mappings) this.mappings.set(m.addr, { ...m })
+  /** Has the shared memory of the process that this one is a copy of. */
+  adopt(from: WasiExt<F>): void {
+    for (const [addr, m] of from.table.maps) this.table.maps.set(addr, m)
   }
 
   private valid(ptr: number, length: number): boolean {
@@ -694,32 +692,6 @@ export class WasiExt<F extends FileDescription> {
       env.set(entry.slice(0, eq), entry.slice(eq + 1))
     }
     options.env = Object.fromEntries(env)
-    return 0
-  }
-
-  private map(len: number, prot: number, flags: number, fd: number, offset: bigint, out: number): number {
-    this.host.charge()
-    if (!this.valid(out, 4)) return FAULT
-    if (len <= 0 || (prot & ~7) || ![1, 2, 0x22].includes(flags) || offset < 0n || offset % 4096n || offset > BigInt(Number.MAX_SAFE_INTEGER - len)) return INVAL
-    if (this.mappings.size >= MAX_MAPPINGS) return NOMEM
-    const file = flags === 0x22 ? undefined : this.table.files.get(fd)
-    if (flags !== 0x22 && file?.kind !== 'file') return BADF
-    if (flags === 1 && (prot & 2) && !file!.writable) return ACCES
-    // Guests reserve the top of their existing memory; no engine-dependent memory.grow.
-    const memory = this.host.memory(), bytes = Math.ceil(len / PAGE) * PAGE
-    let addr = memory.length - bytes
-    for (const m of [...this.mappings.values()].sort((a, b) => b.addr - a.addr)) {
-      if (addr >= m.addr + m.len) break
-      addr = m.addr - bytes
-    }
-    if (addr < PAGE || ((out >>> 0) < addr + bytes && (out >>> 0) + 4 > addr)) return NOMEM
-    this.host.charge(bytes)
-    const dest = memory.subarray(addr, addr + bytes)
-    dest.fill(0)
-    const pos = Number(offset)
-    file?.content?.readInto(pos, dest.subarray(0, len))
-    this.mappings.set(addr, { addr, len, prot, offset: pos, ...(flags === 1 ? { shared: file! } : {}) })
-    this.put(out, addr)
     return 0
   }
 
@@ -988,59 +960,55 @@ export class WasiExt<F extends FileDescription> {
       return this.host.scheduler.schedule.interruptThread(this.table.pid, tid) ? 0 : SRCH
     },
     /**
-     * Waits at the word `at` of the memory until `futex_wake` (0) or for so many nanoseconds (2), without an end where that is
+     * Waits at the word `at` of the memory, which other processes may share, until `futex_wake` (0) or for so many nanoseconds (2), without an end where that is
      * negative. The program has compared the word, and no other thread has run since. Also 0 where a signal ended the wait.
      */
     futex_wait: (at: number, nanoseconds: bigint) => {
       this.host.charge()
-      const { schedule, stop, time, until } = this.host.scheduler, { pid } = this.table, timer = schedule.timer(pid)
+      const { schedule, stop, time, until } = this.host.scheduler, { pid } = this.table, timer = schedule.timer(pid), word = this.shared.word(at >>> 0)
       if (schedule.interrupted(pid) || this.signalled()) { schedule.awake(pid); until?.(null); return 0 }
-      if (nanoseconds < 0n) schedule.waitAt(pid, at)
+      if (nanoseconds < 0n) schedule.waitAt(pid, word)
       else if (until !== undefined) {
         const outside = until(nanoseconds)
         if (outside === undefined) return 2
-        schedule.waitAt(pid, at, { outside })
+        schedule.waitAt(pid, word, { outside })
       } else {
         const due = timer?.due ?? time!.after(nanoseconds)
         if (timer?.elapsed === true || this.over(due)) { schedule.awake(pid); return 2 }
-        schedule.waitAt(pid, at, { due })
+        schedule.waitAt(pid, word, { due })
       }
       return stop('again')
     },
     /** Wakes up to `count` threads that wait at `at`: how many there were. */
     futex_wake: (at: number, count: number) => {
-      const woken = this.host.scheduler.schedule.wakeAt(this.table.pid, at, count >>> 0)
+      const woken = this.host.scheduler.schedule.wakeAt(this.table.pid, this.shared.word(at >>> 0), count >>> 0)
       this.host.charge(0, woken)
       return woken
     },
-    mmap: (_addr: number, len: number, prot: number, flags: number, fd: number, offset: bigint, out: number) =>
-      this.map(len, prot, flags, fd, offset, out),
+    /** Shares the memory from `addr` on with the file at `offset`, or for `fd` -1 with the processes that this one forks. */
+    map_shared: (addr: number, len: number, prot: number, fd: number, offset: bigint) => {
+      this.host.charge()
+      const file = this.table.files.get(fd)
+      if (fd !== -1 && file?.kind !== 'file') return BADF
+      if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER) - (1n << 32n)) return INVAL
+      return this.shared.map(addr >>> 0, len >>> 0, prot, file, Number(offset))
+    },
+    map_move: (addr: number, to: number, len: number) => {
+      this.host.charge()
+      return this.shared.move(addr >>> 0, to >>> 0, len >>> 0)
+    },
     munmap: (addr: number, len: number) => {
       this.host.charge()
-      const m = this.mappings.get(addr >>> 0)
-      if (!m || m.len !== len) return INVAL
-      this.mappings.delete(m.addr)
-      return 0
+      return this.shared.unmap(addr >>> 0, len >>> 0)
     },
+    /** A program's loads and stores ask nobody: what it writes to memory that it may only read stays its own. */
     mprotect: (addr: number, len: number, prot: number) => {
       this.host.charge()
-      const m = this.mappings.get(addr >>> 0)
-      if (!m || len !== m.len || (prot & ~7)) return INVAL
-      if ((prot & 2) && m.shared && !m.shared.writable) return ACCES
-      // Wasm loads/stores cannot fault per page. Protection gates explicit shared writeback.
-      m.prot = prot
-      return 0
+      return this.shared.protect(addr >>> 0, len >>> 0, prot)
     },
     msync: (addr: number, len: number, flags: number) => {
       this.host.charge()
-      const m = this.mappings.get(addr >>> 0)
-      if (!m || len <= 0 || len > m.len || (flags & ~7) || (flags & 5) === 5) return INVAL
-      if (!m.shared) return 0
-      if (!(m.prot & 2) || !m.shared.writable) return ACCES
-      const size = m.shared.content?.byteLength ?? 0
-      if (m.offset >= size) return 0
-      const length = Math.min(size - m.offset, len)
-      return this.host.write(m.shared, m.offset, this.host.memory().subarray(m.addr, m.addr + length))
+      return (flags & ~7) !== 0 || (flags & 5) === 5 ? INVAL : this.shared.sync(addr >>> 0, len >>> 0)
     },
     /** Read the terminal's mode and size as a `chronolog-tty/v1` record. ENOTTY for any other file. */
     tty_get: (fd: number, ptr: number) => {

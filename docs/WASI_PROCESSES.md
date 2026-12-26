@@ -360,14 +360,14 @@ The v3 process host and its WASI continuations provide `wasi_ext` by default. Ea
   of one job, never between runs, and a checkpoint keeps them.
 - `sig_next(out)` takes the oldest pending signal number from the process's inbox (terminal `ISIG` characters, proc-tree `signal`/`resize` deliveries and `proc_kill`), or stores 0. Taking one cancels the wait of a read or poll that has just answered `AGAIN`, so the guest can run its handler first.
 - In a proc-tree quantum, `poll_oneoff` answers what is ready now; otherwise it answers `AGAIN` and suspends the process until input arrives or its earliest clock deadline (`waitReason` `input` with `waitTimeoutMs`, or `stdin` without a clock). Relative clocks restart on each call, so a libc that retries should convert them to absolute ones. Waiting only on descriptors that no delivery can make ready is `DEADLK`.
-- A proc-tree quantum also answers `fd_pread` on files (`SPIPE` on stdio, pipes and sockets) and `path_readlink` on drive links. It keeps no times a process can set: `fd_filestat_set_times` and `path_filestat_set_times` answer `NOTSUP`.
+- A proc-tree quantum also answers `fd_pread` on files (`SPIPE` on stdio, pipes and sockets) and `path_readlink` on drive links.
 - A proc-tree process mounts packages read-only at `/pkg/<name>`, through the same package view as a one-shot run: the descriptor's `packages` with the process's `spawn` `packages` over them. They are step inputs and part of the process's `stateRoot`, so a replay and a fork read the same bytes, and a narrowed `vfsAllow` does not hide them. Reading them records no drive read. A package file open across a suspension is reopened from the package on resume and never copied into the checkpoint. Creating or truncating under `/pkg` answers `ROFS`, writing to a package file `BADF`. Outside `/mnt` and `/pkg` only the root directory exists: a missing path there is `NOENT` (a program probing a search path such as `/usr/lib/python3.13` moves on), and creating one is `ROFS` (`INVAL` in a one-shot run, whose namespaces are its own).
 - In a proc-tree quantum `CLOCK_REALTIME` (0) is `tx.clockMs`, like a one-shot run's, but never earlier than at the process's last step, since two people's clocks may differ. A sleeping process wakes by that clock. The CPU clocks (2, 3) count the work the process has done across all its steps, at [the rate of a one-shot run](#the-time-of-a-run). `CLOCK_MONOTONIC` (1) is the later of the operation's time and every earlier operation time the process read it at, plus the CPU clock: a loop polling it sees it advance with the work it does, a wait sees it advance by the time between the operations that resume it, and a fork continues from its parent's checkpoint. Replays read the same values.
-- `mmap(hint, length, prot, flags, fd, offset, addrOut)` ignores the hint. Reserve space at the **top of existing linear memory**, outside the guest allocator. Regions descend in 4 KiB pages. Use Linux `MAP_PRIVATE | MAP_ANONYMOUS` (34), file `MAP_PRIVATE` (2) or `MAP_SHARED` (1) with a 4 KiB-aligned offset. `mprotect(addr, length, prot)` and `munmap(addr, length)` operate on whole mappings. Protection cannot intercept direct Wasm loads or stores. `msync(addr, length, flags)` requires `PROT_WRITE` (2) for shared writeback, does not extend files and never writes private pages. Sync before unmapping.
+- `map_shared(addr, length, prot, fd, offset)` shares the program's memory from `addr` on with the open file at `offset`, both whole 4 KiB blocks, or for `fd` -1 with the processes it forks ([shared memory](#shared-memory)). `map_move(addr, to, length)` puts a map elsewhere and gives it another length. `munmap`, `mprotect(addr, length, prot)` and `msync(addr, length, flags)` take any whole blocks, also a part of a map or several. The program gives the memory and keeps it afterwards. Private maps are the C library's own business: it reads the file into memory.
 - Sockets reach the processes of the same job and nothing else. `sock_open(domain, type, fdOut)` takes `AF_UNIX` (1) or `AF_INET` (2) and `SOCK_STREAM` (1) or `SOCK_DGRAM` (2); `sock_pair(type, fdsOut)` gives two that are connected. An address (`sock_bind`, `sock_connect(fd, addr, len)`) is up to 256 bytes of UTF-8: for `AF_INET` `127.0.0.1:port` or `0.0.0.0:port`, which is the same place and reads back as it was bound, where port 0 is the next free one from 49152 on, and for `AF_UNIX` whatever name the program chooses (the C library has files for them). `sock_listen(fd, backlog)`, `sock_accept(fd, fdOut)`, `sock_shutdown(fd, how)` (1 reading, 2 writing), and `sock_name(fd, peer, addr, cap, out)`, which answers the address's length and the domain.
 - A connected stream is two pipes of the job's schedule, so whoever reads, writes or accepts waits, wakes, finds an end or `EPIPE`, and is in a checkpoint as with a pipe. (Over `AF_INET` the first write after the other side closed still succeeds, as over TCP.) It is connected before it is accepted; what was sent waits there. A datagram goes whole into the pipe of the socket it is for and waits for room there. It is `CONNREFUSED` where nobody has the address, and where who has it is connected to another (for `AF_UNIX`, `PERM`). An `AF_INET` datagram socket can connect to an address that nobody has yet. `sock_send(fd, ptr, len, flags, addr, addrLen, out)` and `sock_recv(fd, ptr, len, flags, addr, cap, out)` take flag 2 for a call that does not wait and 1 to leave what is read; `sock_recv` answers three words: the bytes, the length of the sender's address, and that of the whole datagram. `fd_read`, `fd_write` and `poll_oneoff` work on sockets too. A run that opens a socket cannot be proven.
 
-A pipe holds 64 KiB, as does each way of a socket. A job has at most 8,192 pipe ends and sockets, and up to 4,096 connections wait at one. A `poll_oneoff` that asks to read a pipe's end for writing, or to write one for reading, hears `EPIPE` with a hang-up once nobody has the other end, and nothing before. Pipes and sockets report Preview 1 `fdstat` (`O_NONBLOCK` where it was set) and `filestat` (bytes queued), and take part in `poll_oneoff`. Descriptor numbers are below 1024. A process can hold 128 mappings of up to 16 MiB each, subject to its linear memory limit.
+A pipe holds 64 KiB, as does each way of a socket. A job has at most 8,192 pipe ends and sockets, and up to 4,096 connections wait at one. A `poll_oneoff` that asks to read a pipe's end for writing, or to write one for reading, hears `EPIPE` with a hang-up once nobody has the other end, and nothing before. Pipes and sockets report Preview 1 `fdstat` (`O_NONBLOCK` where it was set) and `filestat` (bytes queued), and take part in `poll_oneoff`. Descriptor numbers are below 1024. A process can hold 65,530 shared maps.
 
 **Paths**, in every run, mean what they do in Linux. `..` steps out of a directory that is there
 (`missing/..` is `ENOENT`, `file/..` `ENOTDIR`). A path that ends in `/` or `/.` names a directory:
@@ -381,13 +381,23 @@ file, whatever mode it asked for. A run or job whose first process was started w
 environment (how the OS marks `sudo`) is not refused; what a program sets for itself or a child later does
 not count. Directories, reading and running are not governed by modes, and neither are removing and renaming.
 
+## Shared memory
+
+Each process has a memory of its own, and one runs at a time (`wasi-shared-maps.ts`). What processes share is therefore the content of a file, which memory without a file (`fd` -1) has too, under no path, and a map is a copy of it in the memory of a process:
+
+- When a process stops while others live, or ends, what it wrote to its maps goes to the content. Which 4 KiB blocks it wrote is found by comparing them, which costs what a write of the maps' length costs.
+- When its next turn begins, the parts that others have changed since are copied into its memory. A map nobody else writes to costs nothing there.
+- Its own calls on the file (`fd_read`, `fd_write`, a new size) see what it wrote to the maps before, and the maps show what the calls wrote. Two maps of one content in one process agree at its next stop or `msync`.
+
+So a process sees everything that was written before its turn, and atomic instructions work across processes: a lock taken in one turn is taken in the next one. `futex_wait` and `futex_wake` in shared memory name the place in the content, so they reach every process that maps it. A process whose shared memory finds no room in its file ends with `SIGBUS`. A map does not make its file longer, and bytes past the file's end read as zeros. A run that shares memory cannot be proven, and a process that does is not computed on another thread of the host.
+
 ## Processes as POSIX programs expect
 
 A one-shot descriptor with `processes: 'posix-processes-v1'` runs shells, `make` and `configure`
 scripts. A run without the field has the same processes, `fork` and pipes, but no modes or times, a start costs nothing, and a trap in any process ends the run. The field is part of the descriptor, so every replica runs the same rules. Such a run
 cannot be proved (`WASI_PROCESS_NOT_PROVABLE:processes`), one without the field can
 ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)). Long-running programs have the same processes ([a long-running job](#a-long-running-job)),
-but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
+and files with modes and times.
 
 - **Who runs.** One process at a time, in an order that every replica finds the same way (`process-schedule.ts`;
   `specs/tla/ProcessSchedule.tla`). A child runs first and its parent next. A process runs until it waits, ends, calls
@@ -497,8 +507,9 @@ but no modes: there `path_chmod` and `fd_chmod` answer `ENOSYS`.
   mode is set. Each change to a file moves the run's [real-time clock](#the-time-of-a-run) on by a
   nanosecond at least, so `make` sees which file of a run is newer. The drive records the operation's
   time for a run's files. It keeps another (`utimes`) for a time a program set, for a renamed entry,
-  and for a file changed after the run read it: what the run built from it before stays older.
-  Setting the mode of a directory the drive held before the run is `ENOSYS`.
+  and for a file changed after the run read it: what the run built from it before stays older. Each step of a
+  long-running job is such a run.
+  The mode of what the run did not write is staged alone (`chmod`), so a write to the file by another run stays.
 
 ## Host calls through /dev/chronolog
 
@@ -822,10 +833,10 @@ in it with the same calls as on the drive, and can run or load a program from it
 
 Its bytes are kept in the process's checkpoint, so a step that resumes it sees what the last
 step left, on whichever replica resumes it: one that ran the last step, one that restored the
-checkpoint cold, or a fork. A checkpoint links a `chronolog-proc-tmp/v2` node (canonical JSON
-`{ format, nextIno, dirs: [[path, ino]], files: [[path, ino, ref, size, stored]] }`, paths below
+checkpoint cold, or a fork. A checkpoint links a `chronolog-proc-tmp/v3` node (canonical JSON
+`{ format, nextIno, dirs: [[path, ino, mode, mtime]], files: [[path, ino, ref, size, stored, mode, mtime]] }`, paths below
 `/tmp` and strictly increasing, linking each file's content: a blob, or a page tree for more than
-16 MiB). `stored` is what the file counts toward the cap, its holes apart. A file a step did not
+16 MiB). `mtime` is in nanoseconds, in decimal, and a file's `mode` is null until one is set. `stored` is what the file counts toward the cap, its holes apart. A file a step did not
 change keeps its content, and one restored is read only when the process reads it. Reading it back costs no fuel, so a
 process cut into slices is charged what it would be charged in one step. A checkpoint whose node
 is not one, names a file outside its directories, does not link its content or holds more than the
@@ -834,10 +845,6 @@ the checkpoint the same way, as `{ size, stored, ref }` or `{ size, stored, page
 
 The separate canonical directory manifest is limited to 1 MiB and 65,536 JSON nodes.
 A larger manifest cannot be checkpointed (`wasi:run_failed`).
-
-Build tools can touch existing temporary paths with `path_filestat_set_times`.
-Temporary timestamps remain fixed at zero. Missing paths and invalid flags are refused.
-The call does not mutate drive or package metadata.
 
 All of `/tmp` together may hold at most the descriptor's `maxMemoryBytes`, holes not counted: a write that would take
 it past that answers `NOSPC` and writes nothing. A process whose environment names no `HOME` gets

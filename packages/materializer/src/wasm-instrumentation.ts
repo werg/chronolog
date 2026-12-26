@@ -52,9 +52,9 @@ const WASM_BULK_BYTES_SHIFT = 6
 const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
 export const WASI_EXT_IMPORT_MODULE = 'wasi_ext'
-// Each call returns a single i32. Only the offset of `mmap` and the time of `futex_wait` are i64.
+// Each call returns a single i32. Only the offset of `map_shared` and the time of `futex_wait` are i64.
 const wasiExtParams = new Map<string, number>([
-  ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['proc_exec', 6], ['waitpid', 3], ['mmap', 7],
+  ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['proc_exec', 6], ['waitpid', 3], ['map_shared', 5], ['map_move', 3],
   ['munmap', 2], ['mprotect', 3], ['msync', 3], ['sock_open', 3], ['sock_pair', 2], ['sock_bind', 3],
   ['sock_listen', 2], ['sock_accept', 2], ['sock_connect', 3], ['sock_shutdown', 2], ['sock_name', 5], ['sock_send', 7], ['sock_recv', 7],
   ['fd_stat', 2], ['path_stat', 5],
@@ -891,7 +891,7 @@ function rewriteWasm(
         if (allowedExt) {
           const params = typeParams[type], results = typeResults[type]
           if (!params || !results || params.length !== wasiExtParams.get(field) ||
-              params.some((t, i) => t !== (field === 'mmap' && i === 5 || field === 'futex_wait' && i === 1 ? 0x7e : 0x7f)) ||
+              params.some((t, i) => t !== (field === 'map_shared' && i === 4 || field === 'futex_wait' && i === 1 ? 0x7e : 0x7f)) ||
               results.length !== 1 || results[0] !== 0x7f) {
             throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
           }

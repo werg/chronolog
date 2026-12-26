@@ -67,8 +67,8 @@ export interface OutsideWait {
 export type Wait =
   | { readonly kind: 'pipe'; readonly ends: readonly PipeEnd[]; readonly room: number; readonly outside?: OutsideWait }
   | { readonly kind: 'child'; readonly pid: number }
-  /** The word at this address of the process's memory, until another thread wakes those that wait there. */
-  | { readonly kind: 'futex'; readonly at: number; readonly outside?: OutsideWait }
+  /** The word at this address of the process's memory, or at this place of shared memory (a string), until another thread wakes those that wait there. */
+  | { readonly kind: 'futex'; readonly at: number | string; readonly outside?: OutsideWait }
 
 export interface ProcessEnd { readonly exitCode: number; readonly signal: number | null }
 
@@ -692,15 +692,15 @@ export class ProcessSchedule {
   }
 
   /** The thread of `pid` that runs waits at the word `at` until one wakes it (`interrupted`), or until a time: `due` in a one-shot run, or `outside`. */
-  waitAt(pid: number, at: number, until: { readonly due?: number; readonly outside?: OutsideWait } = {}): void {
+  waitAt(pid: number, at: number | string, until: { readonly due?: number; readonly outside?: OutsideWait } = {}): void {
     const { tid } = this.#runs(pid)
     this.#block(pid, { kind: 'futex', at, ...(until.outside === undefined ? {} : { outside: until.outside }) })
     if (until.due !== undefined) this.#timers.set(tid, { due: until.due, elapsed: false })
   }
 
-  /** Wakes up to `count` threads of `pid` that wait at the word `at`, those that have for longest, in that order. Answers how many. */
-  wakeAt(pid: number, at: number, count: number): number {
-    const woken = [...this.#waiting].map(tid => this.#threads.get(tid)!).filter(({ of, wait }) => of.pid === pid && wait?.kind === 'futex' && wait.at === at).slice(0, count)
+  /** Wakes up to `count` threads of `pid`, or of any process at a word of shared memory, that wait at the word `at`, those that have for longest, in that order. Answers how many. */
+  wakeAt(pid: number, at: number | string, count: number): number {
+    const woken = [...this.#waiting].map(tid => this.#threads.get(tid)!).filter(({ of, wait }) => (of.pid === pid || typeof at === 'string') && wait?.kind === 'futex' && wait.at === at).slice(0, count)
     for (const thread of woken) { this.#interrupted.add(thread.tid); this.#wake([thread]) }
     return woken.length
   }

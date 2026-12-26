@@ -102,6 +102,9 @@ export interface WasmContinuationQuantumOptions {
    * first touches it (docs/LAZY_MEMORY.md, B). Run, outputs and fuel are the same as with the image.
    */
   readonly lazyMemory?: LazyContinuationMemory
+  /** Called with the memory as the last transition left it, before the program goes on, and once it has stopped or ended. Both may use fuel. */
+  readonly onStart?: () => void
+  readonly onStop?: (ended: boolean) => void
   /** Optional cooperative yield predicate checked at poll sites (e.g. `chronolog_proc.await_input`). */
   readonly shouldYield?: () => boolean
   /**
@@ -1776,6 +1779,7 @@ export async function runContinuationParts(
     }
     try {
       if (previous !== undefined) boundary()
+      options.onStart?.()
       for (;;) {
         const result = await calls.run(from, entry => pausing ? pausable(entry) : entry)
         if ('frames' in result) {
@@ -1839,7 +1843,12 @@ export async function runContinuationParts(
           const { warmCheckpointKey: _dropWarm, ...replayOpts } = options
           return runContinuationParts(suppliedProgram, { ...replayOpts, exactTrap: true, expectTrap: true }, checkpoint)
         }
-        return fail('GUEST_TRAP', Number(startingFuel - (fuelGlobal.value as bigint)))
+        const trapUsed = Number(startingFuel - (fuelGlobal.value as bigint))
+        try { options.onStop?.(true) } catch (cause) {
+          // It ends by its trap, with room for what it wrote or without
+          if (!(cause instanceof WasmContinuationExitSignal) && (fuelGlobal.value as bigint) >= 0n) throw cause
+        }
+        return fail('GUEST_TRAP', trapUsed)
       }
     }
     if (options.expectTrap === true) {
@@ -1848,6 +1857,15 @@ export async function runContinuationParts(
     // Left over from the last host call: the frames say how deep the program is
     globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
     if (speculated.size > 0) throw missingSpeculated()
+    if (options.onStop !== undefined) {
+      try { options.onStop(stopped === undefined) } catch (error) {
+        if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED', maxFuel)
+        if (!(error instanceof WasmContinuationExitSignal)) throw error
+        value = error.code
+        signal = error.signal
+        stopped = undefined
+      }
+    }
   } finally {
     // Always release per-quantum closures so a parked instance holds no reference to wasiHost/CAS.
     if (slot !== undefined) slot.current = null

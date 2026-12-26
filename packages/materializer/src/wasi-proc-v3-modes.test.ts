@@ -1,14 +1,16 @@
 import binaryen from 'binaryen'
-import { expect, it } from 'vitest'
+import { afterEach, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
-import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 // A file without its owner's write bit (docs/WASI_PROCESSES.md): it is not opened to be written, but by a job of `UID=0`.
+
+afterEach(() => { clearWarmContinuationInstances() })
 
 const WRITE = 64, READ = 2, CREAT = 1, TRUNC = 8
 
@@ -18,6 +20,8 @@ function assemble(body: string, data = ''): Uint8Array {
     (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_filestat_set_times" (func $times (param i32 i32 i32 i32 i64 i64 i32) (result i32)))
     ${data === '' ? '' : '(import "wasi_ext" "path_chmod" (func $chmod (param i32 i32 i32 i32) (result i32)))'}
     (memory (export "memory") 1)
     (data (i32.const 100) "mnt/ro")
@@ -40,6 +44,7 @@ function assemble(body: string, data = ''): Uint8Array {
 }
 const open = (at: number, length: number, oflags: number, rights: number) =>
   `(call $open (i32.const 3) (i32.const 1) (i32.const ${at}) (i32.const ${length}) (i32.const ${oflags}) (i64.const ${rights}) (i64.const 0) (i32.const 0) (i32.const 32))`
+const stat = (at: number, length: number, out: number) => `(call $stat (i32.const 3) (i32.const 1) (i32.const ${at}) (i32.const ${length}) (i32.const ${out}))`
 const code = (call: string) => `(call $code ${call})`
 
 /** The drive's file of mode 0444: read, written through that descriptor, then opened to write, to cut and to make. */
@@ -91,4 +96,87 @@ it('keeps the descriptor that was there before the mode changed, and the one tha
     ${code('(call $chmod (i32.const 3) (i32.const 120) (i32.const 5) (i32.const 292))')}
     ${code('(call $put)')} ${code(open(120, 5, 0, WRITE))} ${code(open(120, 5, 0, READ))}`, 'chmod')
   expect(await oneShot(wasm, {}, true)).toBe('00020')
+})
+
+/** What a one-shot run and a long-running job of the program put on the drive, each with what it printed. */
+async function bothKinds(wasm: Uint8Array) {
+  const all: { stdout: string; commands: unknown }[] = []
+  for (const quantum of [false, true]) {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), limits = { maxMemoryBytes: 1 << 20, maxFuel: 100_000_000 }
+    const program = quantum
+      ? await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm, { allowWasi: true, maxMemoryBytes: 1 << 20, stackMemoryBytes: 64 * 1024 }), 'public')
+      : casRef((await putBlobDag(cas, wasm, 'public')).hash)
+    const { output } = await executeWasiProcV3({
+      cas, partition: 'public', context: { ...await drive(cas) as object, clockMs: 5000 }, inputs: quantum ? { timeMs: 5000, quantum: { entry: '_start' } } : { args: ['t'], timeMs: 5000 },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(quantum ? {} : { processes: WASI_PROC_V3_PROCESSES_V1 }), program, ...limits },
+    })
+    expect(output).toMatchObject({ exitCode: 0 })
+    all.push(output as unknown as { stdout: string; commands: unknown })
+  }
+  expect(all[1]!.stdout).toBe(all[0]!.stdout)
+  return all.map(({ stdout, commands }) => ({ stdout, commands }))
+}
+const chmod = (at: number, length: number, mode: number) => code(`(call $chmod (i32.const 3) (i32.const ${at}) (i32.const ${length}) (i32.const ${mode}))`)
+
+it('stages the mode alone of a file that the run did not write', async () => {
+  // 0444 is what /ro has; /rw cannot be opened to write (2) while it is 0555
+  const wasm = assemble(`${chmod(100, 6, 0o444)} ${chmod(110, 6, 0o555)} ${code(open(110, 6, 0, WRITE))} ${chmod(110, 6, 0o755)} ${code(open(110, 6, 0, WRITE))}`, 'chmod')
+  const one = { stdout: '00200', commands: [{ command: 'chmod', arguments: { path: '/rw', mode: 0o755 } }] }
+  expect(await bothKinds(wasm)).toEqual([one, one])
+})
+
+it('writes a file with the mode it has or gets, and keeps one of /tmp from writing', async () => {
+  // /rw gets 0600, is cut and written; /tmp/f, made and set to 0400, is not opened to write; there is no /mnt/r
+  const wasm = assemble(`${chmod(110, 6, 0o600)} ${code(open(110, 6, TRUNC, WRITE))} ${code('(call $put)')} ${code('(call $close (i32.load (i32.const 32)))')}
+    ${code(open(120, 5, CREAT, WRITE))} ${chmod(120, 5, 0o400)} ${code(open(120, 5, 0, WRITE))}
+    (if (i32.ne (call $chmod (i32.const 3) (i32.const 110) (i32.const 5) (i32.const 420)) (i32.const 44)) (then (unreachable)))
+    (if (i32.ne (call $chmod (i32.const 3) (i32.const 110) (i32.const 6) (i32.const 512)) (i32.const 28)) (then (unreachable)))`, 'chmod')
+  const one = { stdout: '0000002', commands: [{ command: 'writeFile', arguments: { path: '/rw', base64: 'bQ==', mode: 0o600 } }] }
+  expect(await bothKinds(wasm)).toEqual([one, one])
+})
+
+it('has a file newer than what was built from it before, and the time a program sets', async () => {
+  // /rw is read, /tmp/f made, then /rw written: its time is the later one. Then /ro gets 5 s and 7 ns
+  const wasm = assemble(`${code(open(110, 6, 0, READ))} ${code(open(120, 5, CREAT, WRITE))}
+    ${code(open(110, 6, 0, WRITE))} ${code('(call $put)')} ${code('(call $close (i32.load (i32.const 32)))')}
+    ${code(stat(110, 6, 200))} ${code(stat(120, 5, 264))} (call $code (i64.gt_u (i64.load (i32.const 248)) (i64.load (i32.const 312))))
+    ${code('(call $times (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 6) (i64.const 0) (i64.const 5000000007) (i32.const 4))')}
+    ${code(stat(100, 6, 200))} (call $code (i64.eq (i64.load (i32.const 248)) (i64.const 5000000007)))
+    ${code('(i32.eq (call $times (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 6) (i64.const 0) (i64.const 0) (i32.const 12)) (i32.const 28))')}`, 'chmod')
+  const [one, job] = await bothKinds(wasm)
+  expect(one!.stdout).toBe('000000010011')
+  for (const { commands } of [one!, job!]) {
+    expect(commands).toMatchObject([
+      { command: 'writeFile', arguments: { path: '/rw' } },
+      { command: 'utimes', arguments: { times: { '/ro': '5000000007', '/rw': expect.stringMatching(/^50000[0-9]{5}$/u) } } },
+    ])
+  }
+})
+
+it('keeps the mode and time of a file that is not on the drive yet from step to step, and those of /tmp', async () => {
+  const wait = '(local.set $i (i32.const 0)) (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 300))))'
+  const time = (at: number, length: number, sec: number) => code(`(call $times (i32.const 3) (i32.const 0) (i32.const ${at}) (i32.const ${length}) (i64.const 0) (i64.const ${sec}) (i32.const 4))`)
+  // /rw is cut, gets 0600 and is written after other steps; /tmp/f gets 0400 and a time
+  const wasm = assemble(`(local $i i32) ${code(open(120, 5, CREAT, WRITE))} ${chmod(120, 5, 0o400)} ${time(120, 5, 77)}
+    ${code(open(110, 6, TRUNC, WRITE))} ${chmod(110, 6, 0o600)} ${wait} ${code('(call $put)')} ${wait} ${code('(call $close (i32.load (i32.const 32)))')}
+    ${wait} ${code(open(120, 5, 0, WRITE))} ${code(stat(120, 5, 200))} (call $code (i64.eq (i64.load (i32.const 248)) (i64.const 77)))`, 'chmod')
+  const compiled = await compileWasmContinuation(wasm, { allowWasi: true, maxMemoryBytes: 1 << 20, stackMemoryBytes: 64 * 1024 })
+  const run = async (quantumFuel: number, cold: boolean) => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), context = await drive(cas), steps: WasiProcV3QuantumOutput[] = []
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: await putWasmContinuationProgram(cas, compiled, 'public'), maxMemoryBytes: 1 << 20, maxFuel: 100_000_000 } as const
+    for (let checkpointRoot: string | null = null; steps.length < 500;) {
+      if (cold) clearWarmContinuationInstances()
+      const { output } = await executeWasiProcV3({ cas, partition: 'public', context, descriptor, inputs: { timeMs: 5, quantum: { entry: '_start', quantumFuel, checkpointRoot } } })
+      const step = output as unknown as WasiProcV3QuantumOutput
+      steps.push(step)
+      if (step.status !== 'suspended') break
+      checkpointRoot = step.checkpointRoot!
+    }
+    return steps
+  }
+  const [whole] = await run(1_000_000, false), cut = await run(500, false)
+  expect(whole).toMatchObject({ exitCode: 0, stdout: '0000000201', commands: [{ command: 'writeFile', arguments: { path: '/rw', base64: 'bQ==', mode: 0o600 } }] })
+  expect(cut.length).toBeGreaterThan(3)
+  expect([cut.at(-1)!.stdout, cut.at(-1)!.cumulativeFuelUsed, cut.flatMap(({ commands }) => commands ?? [])]).toEqual([whole!.stdout, whole!.cumulativeFuelUsed, whole!.commands])
+  expect(await run(500, true)).toEqual(cut)
 })

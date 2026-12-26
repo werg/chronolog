@@ -243,8 +243,8 @@ describe('a resident process\'s /tmp', () => {
     const ckpt = await checkpointOf(cas, first.checkpointRoot!)
     expect(ckpt.tmpRoot).toBeDefined()
     expect(ckpt.tmpRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
-    const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { format: string; dirs: unknown[]; files: [string, number, string, number, number][] }
-    expect(tmp).toMatchObject({ format: PROC_TMP_FORMAT, dirs: [['/d', expect.any(Number)]], files: [['/d/x', expect.any(Number), expect.any(String), 9, 9]] })
+    const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { format: string; dirs: unknown[]; files: [string, number, string, number, number, number, string][] }
+    expect(tmp).toMatchObject({ format: PROC_TMP_FORMAT, dirs: [['/d', expect.any(Number), 0o755, expect.any(String)]], files: [['/d/x', expect.any(Number), expect.any(String), 9, 9, null, expect.any(String)]] })
     expect(JSON.stringify(ckpt.wasiState)).not.toContain(btoa('hello tmp'))
 
     const second = await run({ checkpointRoot: first.checkpointRoot!, deliveries: GO })
@@ -315,9 +315,9 @@ describe('a resident process\'s /tmp', () => {
     const blob = await putBlobDag(cas, utf8('hello tmp'), 'public')
     const ref = casRef(blob.hash)
     const ino = 2 ** 30
-    const files = Array.from({ length: 1800 }, (_, i) => ['/d/pkg' + String(i).padStart(4, '0'), ino + i + 2, ref, 9, 9])
+    const files = Array.from({ length: 1800 }, (_, i) => ['/d/pkg' + String(i).padStart(4, '0'), ino + i + 2, ref, 9, 9, 0o644, '7'])
     const encoded = utf8(canonicalJson({
-      format: PROC_TMP_FORMAT, nextIno: ino + files.length + 2, dirs: [['/d', ino]], files: [...files, ['/d/x', ino + 1, ref, 9, 9]],
+      format: PROC_TMP_FORMAT, nextIno: ino + files.length + 2, dirs: [['/d', ino, 0o755, '7']], files: [...files, ['/d/x', ino + 1, ref, 9, 9, 0o644, '7']],
     }, { maxBytes: 1024 * 1024, maxNodes: 65536, maxDepth: 32 }))
     expect(encoded.length).toBeGreaterThan(171477)
     const checkpoint = async (data: Uint8Array) => {
@@ -342,22 +342,24 @@ describe('a resident process\'s /tmp', () => {
     const first = await run()
     const ckpt = await checkpointOf(cas, first.checkpointRoot!)
     expect(ckpt.tmpRoot).toBeDefined()
-    const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { files: [string, number, string, number, number][] }
+    const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { files: [string, number, string, number, number, number, string][] }
     const blob = await putBlobDag(cas, utf8('hello tmp'), 'public')
     const forge = async (node: Record<string, JsonValue>, links = [blob.hash]) => {
       const tmpRoot = casRef(await cas.put(utf8(canonicalJson(node)), links, 'public'))
       const text = canonicalJson({ ...ckpt, tmpRoot } as unknown as JsonValue), root = casRef(await cas.put(utf8(text), linksIn(text), 'public'))
       return run({ checkpointRoot: root, deliveries: GO })
     }
-    const base = { format: PROC_TMP_FORMAT, nextIno: 2 ** 30 + 2, dirs: [['/d', 2 ** 30]] }
+    const base = { format: PROC_TMP_FORMAT, nextIno: 2 ** 30 + 2, dirs: [['/d', 2 ** 30, 0o755, '7']] }
     // The node as stored resumes
-    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9]] })).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9, 0o644, '7']] })).toMatchObject({ status: 'exited', exitCode: 0 })
     expect(tmp.files[0]![2]).toBe(casRef(blob.hash))
     const invalid = { rejected: 'wasi:invalid_checkpoint' }
     // More than the cap, a file in no directory, a blob it does not link
-    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), CAP + 1, CAP + 1]] })).toEqual(invalid)
-    expect(await forge({ ...base, files: [['/e/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9]] })).toEqual(invalid)
-    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9]] }, [])).toEqual(invalid)
+    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), CAP + 1, CAP + 1, 0o644, '7']] })).toEqual(invalid)
+    // A mode or a time that is none
+    for (const about of [[0o1000, '7'], [0o644, '-7']]) expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9, ...about]] })).toEqual(invalid)
+    expect(await forge({ ...base, files: [['/e/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9, 0o644, '7']] })).toEqual(invalid)
+    expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9, 9, 0o644, '7']] }, [])).toEqual(invalid)
   })
 })
 

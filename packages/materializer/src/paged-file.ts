@@ -4,7 +4,7 @@ import {
 } from '@chronolog/records'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
 
-const PAGE = 65_536
+const PAGE = 65_536, BLOCK = 4096
 /** A changed file of up to this size is stored as a blob, a larger one as its pages. */
 export const BLOB_FILE_MAX_BYTES = 16 * 1024 * 1024
 
@@ -58,6 +58,14 @@ function isZero(bytes: Uint8Array): boolean {
     at = words.length * 4
   }
   for (; at < bytes.byteLength; at++) if (bytes[at] !== 0) return false
+  return true
+}
+
+/** Whether two pieces of the same length, each at a whole word of its buffer, are the same. */
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  const words = a.byteLength >> 2, x = new Int32Array(a.buffer, a.byteOffset, words), y = new Int32Array(b.buffer, b.byteOffset, words)
+  for (let i = 0; i < words; i++) if (x[i] !== y[i]) return false
+  for (let i = words * 4; i < a.byteLength; i++) if (a[i] !== b[i]) return false
   return true
 }
 
@@ -237,6 +245,27 @@ export class PagedFile {
       done += part.byteLength
     }
     return take
+  }
+
+  /**
+   * Where `bytes`, which stand at `offset`, are not the file's, by blocks of 4 KiB: the ranges, as places in `bytes`, neighbours
+   * in one. `offset` and the place of `bytes` in their buffer are whole blocks.
+   */
+  changes(offset: number, bytes: Uint8Array): [from: number, to: number][] {
+    const ranges: [number, number][] = [], scratch = new Uint8Array(BLOCK)
+    for (let at = 0; at < bytes.byteLength; at += BLOCK) {
+      const mine = bytes.subarray(at, at + BLOCK), from = (offset + at) % PAGE, page = this.#pages.get(Math.floor((offset + at) / PAGE))
+      let its = page?.subarray(from, from + mine.byteLength)
+      if (its === undefined || its.byteLength < mine.byteLength || its.byteOffset % 4 !== 0) {
+        its = scratch.subarray(0, mine.byteLength)
+        this.readInto(offset + at, its)
+      }
+      if (sameBytes(mine, its)) continue
+      const last = ranges.at(-1), to = at + mine.byteLength
+      if (last?.[1] === at) last[1] = to
+      else ranges.push([at, to])
+    }
+    return ranges
   }
 
   /** Whether `other` has the same bytes. They are read where neither's store says so. */

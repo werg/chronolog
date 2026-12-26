@@ -41,7 +41,7 @@ import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-u
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
 } from './wasi-held.js'
-import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGCHLD, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, SIGNALS_NOT_ENDING, WasiExt, type ExtScheduler } from './wasi-ext.js'
+import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, SIGBUS, SIGCHLD, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, SIGNALS_NOT_ENDING, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
@@ -1332,6 +1332,8 @@ export class DemandVfs {
    * file it read stays older than the change, for `make` in a later run.
    */
   readonly #times = new Map<string, bigint>()
+  /** The modes the run set on what the drive has and the run did not write (`chmod`). */
+  readonly #modes = new Map<string, number>()
   /** What the current phase deleted and no other of its kind replaced, by the kind that stood there first: a file is written over a file, but not over a directory or a link. */
   readonly #phaseDeleted = new Map<string, OverlayNode['kind']>()
   readonly #sealed: DriveCommand[] = []
@@ -1482,7 +1484,7 @@ export class DemandVfs {
       visit.bytes(NODE_BYTES + 2 * (path.length + (node.target?.length ?? 0)))
       node.file?.walk(visit)
     }
-    for (const paths of [this.mntDeleted, this.#read, this.#phaseDeleted.keys(), this.#sealedPresent, this.#sealedGone, this.#times.keys(), this.readEntries.keys(), this.readDirs.keys()]) {
+    for (const paths of [this.mntDeleted, this.#read, this.#phaseDeleted.keys(), this.#sealedPresent, this.#sealedGone, this.#times.keys(), this.#modes.keys(), this.readEntries.keys(), this.readDirs.keys()]) {
       for (const path of paths) visit.bytes(ENTRY_BYTES + 2 * path.length)
     }
     for (const blobs of [this.#sealedBlobs, this.#sealedByReferenceBlobs]) for (const blob of blobs) walkStaged(blob, visit)
@@ -1577,7 +1579,7 @@ export class DemandVfs {
     const e = this.#recordMntRead(s.sub)
     if (e === null) return null
     const mtimeNs = this.#times.get(s.sub) ?? entryTime(e)
-    return { kind: e.kind, ...(mtimeNs !== undefined ? { mtimeNs } : {}), ino: e.ino ?? 10, size: e.size ?? 0, mode: e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644), updatedAtMs: e.updatedAtMs ?? 0, ...(e.target !== undefined ? { target: e.target } : {}), readOnly: false }
+    return { kind: e.kind, ...(mtimeNs !== undefined ? { mtimeNs } : {}), ino: e.ino ?? 10, size: e.size ?? 0, mode: this.#modes.get(s.sub) ?? e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644), updatedAtMs: e.updatedAtMs ?? 0, ...(e.target !== undefined ? { target: e.target } : {}), readOnly: false }
   }
 
   readdir(rawPath: string): { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number }[] | null {
@@ -1750,6 +1752,7 @@ export class DemandVfs {
       this.mntDeleted.add(s.sub)
       if (!this.#phaseDeleted.has(s.sub)) this.#phaseDeleted.set(s.sub, cur.kind as OverlayNode['kind'])
       this.#times.delete(s.sub)
+      this.#modes.delete(s.sub)
     }
     return ERRNO_SUCCESS
   }
@@ -1806,7 +1809,7 @@ export class DemandVfs {
       this.#sealed.push(move)
       this.#sealedByReference.push(move)
       this.#moves.push({ from: from.sub, to: to.sub })
-      for (const keys of [this.mntOverlay, this.mntDeleted, this.#sealedPresent, this.#sealedGone, this.#times] as (Map<string, unknown> | Set<string>)[]) moveKeys(keys, from.sub, to.sub)
+      for (const keys of [this.mntOverlay, this.mntDeleted, this.#sealedPresent, this.#sealedGone, this.#times, this.#modes] as (Map<string, unknown> | Set<string>)[]) moveKeys(keys, from.sub, to.sub)
       if (this.#posix) this.#times.set(to.sub, st.mtimeNs ?? BigInt(st.updatedAtMs) * 1_000_000n)
       return ERRNO_SUCCESS
     }
@@ -1822,9 +1825,8 @@ export class DemandVfs {
   }
 
   /**
-   * Set the permission bits of a file or directory (`posix-processes-v1`). A file the run did not
-   * write is staged as the content it has, with the new mode. A directory the drive held before the
-   * run keeps its mode: another one is ENOSYS.
+   * Set the permission bits of a file or directory (`posix-processes-v1`). Of what the run did not write only the mode is
+   * staged, so who changes the file meanwhile and this run do not undo each other.
    */
   chmod(rawPath: string, mode: number): number {
     const s = this.#split(rawPath)
@@ -1833,14 +1835,11 @@ export class DemandVfs {
     if (st === null) return ERRNO_NOENT
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
-    let node = map.get(s.sub)
+    const node = map.get(s.sub)
     if (node === undefined) {
-      if (st.mode === mode) return ERRNO_SUCCESS
-      if (st.kind !== 'file') return ERRNO_NOSYS
-      const rc = this.writeFile(rawPath, this.open(rawPath))
-      if (rc !== ERRNO_SUCCESS) return rc
-      this.setTime(rawPath, st.mtimeNs ?? BigInt(st.updatedAtMs) * 1_000_000n)
-      node = map.get(s.sub)!
+      if (st.mode !== mode && s.sub === '/') return ERRNO_ROFS
+      if (st.mode !== mode) this.#modes.set(s.sub, mode)
+      return ERRNO_SUCCESS
     }
     const { unset: _, ...rest } = node
     map.set(s.sub, { ...rest, mode, ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
@@ -1899,10 +1898,15 @@ export class DemandVfs {
   stagedVfsCommands(blobs: StagedContent[], byReference = false): readonly DriveCommand[] {
     if (byReference) {
       pushAll(blobs, this.#sealedByReferenceBlobs)
-      return [...this.#sealedByReference, ...this.#phaseCommands(blobs, true), ...this.#timeCommands()]
+      return [...this.#sealedByReference, ...this.#phaseCommands(blobs, true), ...this.#modeCommands(), ...this.#timeCommands()]
     }
     pushAll(blobs, this.#sealedBlobs)
-    return [...this.#sealed, ...this.#phaseCommands(blobs), ...this.#timeCommands()]
+    return [...this.#sealed, ...this.#phaseCommands(blobs), ...this.#modeCommands(), ...this.#timeCommands()]
+  }
+
+  #modeCommands(): DriveCommand[] {
+    // What the run wrote since is staged with its mode
+    return [...this.#modes].filter(([path]) => !this.mntOverlay.has(path)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, mode]) => ({ command: 'chmod', arguments: { path, mode } }))
   }
 
   #timeCommands(): DriveCommand[] {
@@ -2608,7 +2612,8 @@ function buildProcessHost(
     }
     chargeHost(whole ? Math.max(bytes, size) : bytes + file.reads(size))
     if (!shared.vfs.room(file.allocates(size, offset, length))) return ERRNO_NOSPC
-    change(file)
+    const rc = ext.shared.written(file, offset, length, () => { change(file) })
+    if (rc !== ERRNO_SUCCESS) return rc
     return entry.control || entry.detached ? ERRNO_SUCCESS : shared.vfs.writeFile(entry.path, file)
   }
   /** What has the file at `path` open keeps it, apart from the tree: it is removed or replaced. */
@@ -2676,6 +2681,11 @@ function buildProcessHost(
     nextSignal: () => procState.pending.shift() ?? 0,
     write(file, offset, bytes) {
       return changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
+    },
+    anonymous(size): OpenFd {
+      const content = shared.vfs.file(new Uint8Array(0))
+      content.truncate(size)
+      return { kind: 'file', path: SHARED_MEMORY_PATH, writable: true, append: false, offset: 0, data: new Uint8Array(0), content, detached: true }
     },
   })
 
@@ -2859,6 +2869,8 @@ function buildProcessHost(
       }
       const { parts, total } = guest.pieces(iovsPtr, iovsLen, Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeHost(total)
+      const unread = entry.content === undefined ? ERRNO_SUCCESS : ext.shared.read(entry.content)
+      if (unread !== ERRNO_SUCCESS) return unread
       for (const part of parts) {
         if (entry.content !== undefined) entry.content.readInto(entry.offset, part)
         else part.set(entry.data.subarray(entry.offset, entry.offset + part.byteLength))
@@ -3816,7 +3828,7 @@ function* runJob(
     for (const fd of state.table.nonblock) table.nonblock.add(fd)
     table.schedule = schedule
     const child = make(pid, proc.program, proc.launch, proc.budget, table, proc)
-    child.host.ext.adopt(host.ext.copyMappings())
+    child.host.ext.adopt(host.ext)
     child.frames = proc.frames
     child.image = { size: bytes.length, pages, memory: bytes, packed: false, ...stateOf(proc) }
     child.turn.fork = { pidOut, pid: 0, errno: 0 }
@@ -3830,7 +3842,7 @@ function* runJob(
     if (workers === undefined || level > 0 || stack.length > 0 || mod.stoppable === undefined || frames === null || proc.live === null || shared.exactTraps || shared.wrapImports !== undefined) return
     // One that cannot stop runs the others from inside a call, where it cannot wait for a worker
     if ([...procs.values()].some(p => p.program.mod.stoppable === undefined)) return
-    if (proc.threads.size > 0 || proc.tid === 0) return
+    if (proc.threads.size > 0 || proc.tid === 0 || proc.state.table.maps.size > 0) return
     if (proc.staysFor > 0) { proc.staysFor--; return }
     if (!workers.free()) {
       const heard = workers.heard()
@@ -3943,6 +3955,7 @@ function* runJob(
     if (typeof start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
     host.syncFuelToWasm()
     runtime.depthGlobal!.value = 0
+    host.ext.shared.take()
     if (instances === null) {
       start()
       host.syncFuelFromWasm()
@@ -4019,6 +4032,12 @@ function* runJob(
     return { exitCode: 0, signal: SIGILL }
   }
 
+  /** What `proc` has written to the memory it shares is there for others, as it stops or ends. Where there is no room for it, it ends. */
+  const shares = (proc: JobProcess, ends: boolean): void => {
+    if (!schedule.live(proc.pid) || (!ends && schedule.living().length === 1)) return
+    if (proc.host.ext.shared.give() !== ERRNO_SUCCESS) throw new WasiSignalled(SIGBUS)
+  }
+
   /** One turn of the thread `tid` of `proc`. */
   const turn = function* (proc: JobProcess, tid: number): Generator<JobWait, void> {
     threadRuns(proc, tid)
@@ -4029,11 +4048,13 @@ function* runJob(
     try {
       let exitCode: number | null
       try { exitCode = yield* run(proc) } catch (error) {
+        shares(proc, !(error instanceof WasiThreadEnded))
         if (error instanceof WasiReplaced) { replace(proc); return }
         if (error instanceof WasiThreadEnded) { threadEnded(proc); return }
         if (!(error instanceof WasiExitSignal)) throw error
         exitCode = error.code
       }
+      shares(proc, exitCode !== null)
       if (exitCode === null) return
       proc.host.flushAllControls()
       end = { exitCode, signal: null }
@@ -4063,6 +4084,7 @@ function* runJob(
     unprovable('wait')
     const { host } = proc, { syncFuel, charge } = shared
     host.syncFuelFromWasm()
+    shares(proc, true)
     measure(proc)
     stack.push({ proc, tid: proc.tid })
     shared.stacked.push(host.frameUnits)
@@ -4075,6 +4097,7 @@ function* runJob(
     runFor(shared, proc.budget)
     if (done !== null || !schedule.live(proc.pid)) throw new EndedProcessError()
     host.syncFuelToWasm()
+    host.ext.shared.take()
   }
 
   const { syncFuel, charge } = shared, { budget: before } = shared.turn

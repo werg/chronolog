@@ -138,7 +138,7 @@ it('a file that another puts in place of an open one between two steps is a file
     expect(first).toMatchObject({ status: 'suspended', stdout: 'old \n' })
     const second = await run(drive(next), first)
     expect(second).toMatchObject({ status: 'exited', stdout: `old \n${seen}` })
-    expect(second.commands).toMatchObject([{ command: 'writeFile', arguments: { path: '/a' } }])
+    expect(second.commands).toMatchObject([{ command: 'writeFile', arguments: { path: '/a' } }, { command: 'utimes', arguments: { times: { '/a': expect.any(String) } } }])
   }
 })
 
