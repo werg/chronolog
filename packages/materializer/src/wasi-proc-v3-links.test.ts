@@ -2,11 +2,12 @@ import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
 import {
   executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { device } from './wasi-proc-v3-test-fixture.js'
+import { PackageMounts } from './wasi-proc-v3-vfs.js'
 
 // Symbolic links and `/nix` in a one-shot run with `posix-processes-v1`.
 
@@ -163,6 +164,30 @@ it('reads a command\'s program in /bin and /usr/bin, and finds none where there 
   const tool = await putPackageDag(cas, { name: 'tool', runtime: 'wasi-proc-v3', tool: { bin: { tool: 'lib/tool.wasm' } }, files: { 'lib/tool.wasm': utf8('its bytes') } }, 'public')
   expect((await run([['cat', 'bin/tool'], ['cat', 'usr/bin/tool'], ['cat', 'bin/none']], { cas, over: { packages: { tool: tool.ref } } })).stdout)
     .toBe('00 its bytes 00 its bytes 44  ')
+})
+
+it('shows in /usr/include, /usr/lib and /usr/share what the packages have there themselves, the first package by name first', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const library = await putTreeDag(cas, { 'six.py': utf8('python') }, 'public')
+  const put = async (name: string, files: Record<string, string>, tool = {}) => (await putPackageDag(cas, { name, runtime: 'wasi-proc-v3',
+    files: Object.fromEntries(Object.entries(files).map(([path, text]) => [path, utf8(text)])), tool }, 'public')).ref
+  const packages = {
+    'b-dev': await put('b-dev', { 'include/b/b.h': 'b.h', 'include/same.h': 'of b', 'lib/libb.a': 'libb', 'lib/pkgconfig/b.pc': 'b.pc' }),
+    'a-dev': await put('a-dev', { 'include/a.h': 'a.h', 'include/same.h': 'of a', 'share/pkgconfig/a.pc': 'a.pc', 'bin/a': 'none' }),
+    six: await put('six', { 'manifest.json': '{}' }, { libRoot: library.ref }),
+  }
+  expect((await run([['cat', 'usr/include/a.h'], ['cat', 'usr/include/b/b.h'], ['cat', 'usr/include/same.h'], ['cat', 'usr/lib/libb.a'], ['cat', 'usr/share/pkgconfig/a.pc'],
+    ['cat', 'usr/include/none.h'], ['cat', 'usr/lib/six.py'], ['cat', 'usr/other/a.h'], ['stat', 'usr/include'], ['stat', 'usr/lib/pkgconfig'], ['make', 'usr/include/new.h']],
+  { cas, over: { packages } })).stdout).toBe('00 a.h 00 b.h 00 of a 00 libb 00 a.pc 44  44  44  00 03 00 03 69 ')
+  // Without packages the directories are there and empty
+  expect((await run([['stat', 'usr/include'], ['cat', 'usr/include/a.h']])).stdout).toBe('00 03 44  ')
+
+  const mounts = new PackageMounts({ cas, partition: 'public', packages, pathInodes: true })
+  expect(mounts.sharedEntries('/include')!.map(({ name, kind }) => [name, kind])).toEqual([['a.h', 'file'], ['b', 'dir'], ['same.h', 'file']])
+  expect(mounts.sharedEntries('/lib')!.map(entry => entry.name)).toEqual(['libb.a', 'pkgconfig'])
+  for (const none of ['/include/none', '/include/a.h', '/bin']) expect(mounts.sharedEntries(none), none).toBeNull()
+  // One file is one file, whichever way it is reached
+  expect(mounts.sharedEntries('/include')!.map(entry => entry.ino)).toEqual(['/a-dev/include/a.h', '/b-dev/include/b', '/a-dev/include/same.h'].map(path => mounts.stat(path)!.ino))
 })
 
 it('deletes first what is replaced by something of another kind, which the drive writes over nothing else', async () => {

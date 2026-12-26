@@ -789,6 +789,9 @@ export type PackageMountNode =
  * resumable proc-tree processes mount packages through this one view. Paths are relative to
  * `/pkg` (`/` is the mount itself).
  */
+/** The directories of a package that `/usr` shows, those of all packages in one: headers, libraries to link and what describes them. */
+export const SHARED_DIRS: readonly string[] = ['include', 'lib', 'share']
+
 export class PackageMounts {
   readonly #cas: ContentAddressedStore
   readonly #partition: CasPartition | 'any'
@@ -797,6 +800,7 @@ export class PackageMounts {
   readonly #mounts = new Map<string, PackageMount>()
   /** Packages whose `/lib` this run looked at (a library put on a search path), by name. */
   readonly #libraries = new Set<string>()
+  #shared: readonly string[] | undefined
 
   constructor(options: {
     readonly cas: ContentAddressedStore
@@ -977,6 +981,36 @@ export class PackageMounts {
     if (unheld.length > 0) throw new MissingContentNodesError(unheld[0]!, unheld.slice(0, PACKAGE_LIST_FAULT_NODES))
     const out = below.map(([file, hash]) => ({ path: file.slice(prefix.length), hash, size: this.#size(idx, file, hash) }))
     return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  }
+
+  /** The packages with files of their own in one of `SHARED_DIRS`, in the order of their names. */
+  #sharing(): readonly string[] {
+    return this.#shared ??= this.names().filter(name => {
+      const dirs = this.#index(name, false)!.root.dirs
+      return SHARED_DIRS.some(dir => (dirs.get('/' + dir)?.size ?? 0) > 0)
+    })
+  }
+
+  /** Where `sub`, a path below `/usr`, is: in the first package that has it itself (not in its library's tree). Null when none does. */
+  shared(sub: string): PackageMountNode | null {
+    if (!SHARED_DIRS.includes(sub.slice(1).split('/', 1)[0]!)) return null
+    for (const name of this.#sharing()) {
+      const { root } = this.#index(name, false)!
+      if (root.files.has(sub) || root.dirs.has(sub)) return this.stat(`/${name}${sub}`)
+    }
+    return null
+  }
+
+  /** What the packages have in the directory `sub` below `/usr`, in one listing; null when it is a directory in none. */
+  sharedEntries(sub: string): { readonly name: string; readonly kind: 'file' | 'dir'; readonly ino: number }[] | null {
+    if (this.shared(sub)?.kind !== 'dir') return null
+    const found = new Map<string, { readonly name: string; readonly kind: 'file' | 'dir'; readonly ino: number }>()
+    for (const pkg of this.#sharing()) {
+      for (const [name, kind] of this.#index(pkg, false)!.root.dirs.get(sub) ?? []) {
+        if (!found.has(name)) found.set(name, { name, kind, ino: this.#inode(`/${pkg}${sub}/${name}`, 200 + found.size) })
+      }
+    }
+    return [...found.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   }
 
   /** The sorted entries of the directory `sub`, or null when it is not one. */

@@ -34,7 +34,7 @@ import type { FetchMissing } from './derivation-job.js'
 import { loadedReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
-  missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
+  missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, SHARED_DIRS, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
@@ -1312,6 +1312,9 @@ const MAX_LINKS = 40, MAX_LINK_TARGET = 4095
 
 const normPath = (raw: string): string | null => normalizePosixPath(raw)
 
+/** The directories of `/usr` beside `bin`, which show those of all packages (`SHARED_DIRS`), with their inodes. */
+const USR_INODES: ReadonlyMap<string, number> = new Map(SHARED_DIRS.map((dir, i) => ['/' + dir, 24 + i]))
+
 function parentOf(p: string): string {
   if (p === '/') return '/'
   const idx = p.lastIndexOf('/')
@@ -1452,6 +1455,9 @@ export class DemandVfs {
     else if (path?.ns === 'pkg') {
       const node = this.#pkg.stat(path.sub)
       if (node?.kind === 'file') content = node.reader
+    } else if (path?.ns === 'usr') {
+      const node = this.#pkg.shared(path.sub)
+      if (node?.kind === 'file') content = node.reader
     } else if (path?.ns === 'bin') content = this.#pkg.command(path.sub.slice(1))?.reader
     else if (path?.ns === 'chronolog') {
       const node = this.#chronologFs?.stat(path.sub)
@@ -1554,6 +1560,7 @@ export class DemandVfs {
       const bin = p.startsWith('/usr/') ? p.slice(4) : p
       if (bin === '/bin') return { ns: 'bin', sub: '/' }
       if (bin.startsWith('/bin/')) return { ns: 'bin', sub: bin.slice(4) }
+      if (p.startsWith('/usr/')) return { ns: 'usr', sub: bin }
     }
     if (p === '/dev') return { ns: 'dev', sub: '/' }
     if (p.startsWith('/dev/')) return { ns: 'dev', sub: p.slice(4) }
@@ -1586,14 +1593,17 @@ export class DemandVfs {
       if (n === undefined) return null
       return { kind: n.kind, ino: n.ino, size: n.file?.byteLength ?? 0, mode: modeOf(n), updatedAtMs: n.updatedAtMs, ...(n.mtimeNs !== undefined ? { mtimeNs: n.mtimeNs } : {}), ...(n.target !== undefined ? { target: n.target } : {}), readOnly: false }
     }
-    if (s.ns === 'usr') return { kind: 'dir', ino: 21, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+    if (s.ns === 'usr') {
+      const own = s.sub === '/' ? 21 : USR_INODES.get(s.sub)
+      if (own !== undefined) return { kind: 'dir', ino: own, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+    }
     if (s.ns === 'bin') {
       if (s.sub === '/') return { kind: 'dir', ino: 22, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
       const command = this.#pkg.command(s.sub.slice(1))
       return command === null ? null : { kind: 'file', ino: command.ino, size: command.size, mode: 0o555, updatedAtMs: 0, readOnly: true }
     }
-    if (s.ns === 'pkg') {
-      const node = this.#pkg.stat(s.sub)
+    if (s.ns === 'pkg' || s.ns === 'usr') {
+      const node = s.ns === 'pkg' ? this.#pkg.stat(s.sub) : this.#pkg.shared(s.sub)
       if (node === null) return null
       return node.kind === 'dir'
         ? { kind: 'dir', ino: node.ino, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
@@ -1644,7 +1654,10 @@ export class DemandVfs {
       return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     }
     if (s.ns === 'pkg') return this.#pkg.readdir(s.sub)
-    if (s.ns === 'usr') return [{ name: 'bin', kind: 'dir', ino: 22 }]
+    if (s.ns === 'usr') {
+      if (s.sub === '/') return [{ name: 'bin', kind: 'dir', ino: 22 }, ...[...USR_INODES].map(([dir, ino]) => ({ name: dir.slice(1), kind: 'dir' as const, ino }))]
+      return this.#pkg.sharedEntries(s.sub) ?? (USR_INODES.has(s.sub) ? [] : null)
+    }
     if (s.ns === 'bin') return s.sub === '/' ? (this.#pkg.readdir('/') ?? []).map(entry => ({ ...entry, kind: 'file' as const })) : null
     // /mnt
     const st = this.stat(rawPath)

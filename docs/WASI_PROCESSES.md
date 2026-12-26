@@ -485,6 +485,9 @@ and files with modes and times.
   them than for its own.
 - **Commands as files.** `/bin` and `/usr/bin` hold the run's commands as read-only executable files,
   so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`.
+- **Headers and libraries in one place.** `/usr/include`, `/usr/lib` and `/usr/share` show what the run's packages have in the
+  directory of that name, all in one, read-only. Of two files at one path, that of the package whose name comes first is shown. A package's
+  library tree (`tool.libRoot`), which can be large and is a program's own, is not shown.
 - **`/nix`.** A directory like `/tmp`: what a run writes there is its own and gone when it ends. The
   results of Nix derivations name each other by paths in `/nix/store`, so a run that builds one can
   put them where they belong.
