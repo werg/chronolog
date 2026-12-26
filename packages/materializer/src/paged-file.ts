@@ -3,6 +3,7 @@ import {
   type BlobDagReader, type CasNode, type CasPartition, type ContentAddressedStore,
 } from '@chronolog/records'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
+import { isProgramModule } from './wasm-dynamic-linking.js'
 
 const PAGE = 65_536, BLOCK = 4096
 /** A changed file of up to this size is stored as a blob, a larger one as its pages. */
@@ -10,8 +11,8 @@ export const BLOB_FILE_MAX_BYTES = 16 * 1024 * 1024
 
 /** What a store holds a file as: its pages, or a blob. */
 export type StoredFile = MerklePageFile | BlobDagReader
-/** A file's content as a checkpoint keeps it: a blob's root, or a page file's, and what `stored()` said of it. */
-export type StoredContent = { readonly size: number; readonly stored: number } & ({ readonly ref: string } | { readonly pageRoot: string })
+/** A file's content as a checkpoint keeps it: a blob's root, or a page file's, what `stored()` said of it, and whether it is a program. */
+export type StoredContent = { readonly size: number; readonly stored: number; readonly program?: true } & ({ readonly ref: string } | { readonly pageRoot: string })
 /** What an answer or a checkpoint stores of a file: a blob's bytes, or nodes, each after those it links. */
 export type StagedContent = Uint8Array | readonly CasNode[]
 export interface StagedFile {
@@ -90,8 +91,8 @@ export class PagedFile {
   /** At most what the file takes in a store, its holes apart, to the page. */
   #stored: number
   #staged: StagedFile | undefined
-  /** The blob root of the content as it is, once it was computed: a snapshot and the file share it until one of them changes. */
-  #root: { hash?: string } = {}
+  /** What was found out of the content as it is, its blob root and `isProgram`: a snapshot and the file share it until one of them changes. */
+  #known: { hash?: string; program?: boolean } = {}
 
   private constructor(store: PagedFileStore, base: Base | null, live: number, size: number, stored: number) {
     this.#store = store
@@ -126,10 +127,15 @@ export class PagedFile {
   static kept(content: StoredContent, open: () => StoredFile, store: PagedFileStore): PagedFile {
     const { size, stored } = content, pages = 'pageRoot' in content
     let file: StoredFile | undefined
-    return new PagedFile(store, { size, ref: pages ? content.pageRoot : content.ref, pages, file: () => file ??= open() }, size, size, stored)
+    const kept = new PagedFile(store, { size, ref: pages ? content.pageRoot : content.ref, pages, file: () => file ??= open() }, size, size, stored)
+    kept.#known.program = content.program === true
+    return kept
   }
 
   get byteLength(): number { return this.#size }
+
+  /** Whether it is a linked program. A checkpoint says so of what it keeps: a mode is asked of many files whose content nobody reads. */
+  get isProgram(): boolean { return this.#known.program ??= isProgramModule(this) }
 
   /** The most a run holds of the file once it has `size` bytes, `added` pages of them new: the pages written, and what `reads` says. */
   held(size = this.#size, added = 0): number {
@@ -199,7 +205,7 @@ export class PagedFile {
     const copy = new PagedFile(this.#store, this.#base, this.#live, this.#size, this.#stored)
     copy.#pages = new Map(this.#pages)
     copy.#staged = this.#staged
-    copy.#root = this.#root
+    copy.#known = this.#known
     this.#own.clear()
     return copy
   }
@@ -333,7 +339,7 @@ export class PagedFile {
     }
     this.#size = Math.max(this.#size, offset + bytes.byteLength)
     this.#staged = undefined
-    this.#root = {}
+    this.#known = {}
   }
 
   truncate(size: number): void {
@@ -352,7 +358,7 @@ export class PagedFile {
     }
     this.#size = size
     this.#staged = undefined
-    this.#root = {}
+    this.#known = {}
   }
 
   /** Whether it is what it was, all of it. */
@@ -363,11 +369,11 @@ export class PagedFile {
   /** The blob root of its bytes where that takes no reading: a stored blob nothing changed, or one `blobRoot` was asked for. */
   get knownRoot(): string | undefined {
     const base = this.#base
-    return this.#root.hash ?? (this.#unchanged(base) && !base.pages && base.ref !== null ? parseCasRef(base.ref) : undefined)
+    return this.#known.hash ?? (this.#unchanged(base) && !base.pages && base.ref !== null ? parseCasRef(base.ref) : undefined)
   }
 
   /** The blob root of its bytes, which are `bytes`. */
-  blobRoot(bytes: Uint8Array): string { return this.knownRoot ?? (this.#root.hash = computeBlobDagHash(bytes)) }
+  blobRoot(bytes: Uint8Array): string { return this.knownRoot ?? (this.#known.hash = computeBlobDagHash(bytes)) }
 
   /** The content as an answer or a checkpoint names it. */
   staged(): StagedFile { return this.#staged ??= this.#stage() }

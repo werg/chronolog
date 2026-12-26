@@ -54,7 +54,7 @@ import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.js'
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, isProgramModule, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, leaveDirectories, namesDirectory, normalizePosixPath, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
@@ -1278,7 +1278,7 @@ interface OverlayNode {
  * A file's mode. WASI has no mode for a file it creates, so a linker cannot mark its output
  * executable: under `posix-processes-v1` a linked program is, until a `chmod` says otherwise.
  */
-const modeOf = (node: OverlayNode): number => node.unset === true && node.file !== undefined && isProgramModule(node.file) ? 0o755 : node.mode
+const modeOf = (node: OverlayNode): number => node.unset === true && node.file?.isProgram === true ? 0o755 : node.mode
 
 /** Links followed for one path, and the longest a link's target may be: Linux's. */
 const MAX_LINKS = 40, MAX_LINK_TARGET = 4095

@@ -15,7 +15,7 @@ afterEach(() => { clearWarmContinuationInstances() })
 const WRITE = 64, READ = 2, CREAT = 1, TRUNC = 8
 
 /** A program whose `_start` is `body`. `$code` prints a number of one digit. */
-function assemble(body: string, data = ''): Uint8Array {
+function assemble(body: string, data = '', more = ''): Uint8Array {
   const module = binaryen.parseText(`(module
     (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
@@ -23,6 +23,7 @@ function assemble(body: string, data = ''): Uint8Array {
     (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "path_filestat_set_times" (func $times (param i32 i32 i32 i32 i64 i64 i32) (result i32)))
     ${data === '' ? '' : '(import "wasi_ext" "path_chmod" (func $chmod (param i32 i32 i32 i32) (result i32)))'}
+    ${more}
     (memory (export "memory") 1)
     (data (i32.const 100) "mnt/ro")
     (data (i32.const 110) "mnt/rw")
@@ -179,4 +180,34 @@ it('keeps the mode and time of a file that is not on the drive yet from step to 
   expect(cut.length).toBeGreaterThan(3)
   expect([cut.at(-1)!.stdout, cut.at(-1)!.cumulativeFuelUsed, cut.flatMap(({ commands }) => commands ?? [])]).toEqual([whole!.stdout, whole!.cumulativeFuelUsed, whole!.commands])
   expect(await run(500, true)).toEqual(cut)
+})
+
+it('says the mode of a file of an earlier step without its content', async () => {
+  // A module that exports `_start`, and a file that is none, both in /tmp and written before the steps between
+  const module = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 10, 1, 6, 95, 115, 116, 97, 114, 116, 0, 0, 10, 4, 1, 2, 0, 11]
+  const data = module.map(b => `\\${b.toString(16).padStart(2, '0')}`).join('')
+  const wait = '(local.set $i (i32.const 0)) (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 300))))'
+  const mode = (length: number) => `${code(`(call $mode (i32.const 3) (i32.const 1) (i32.const 120) (i32.const ${length}) (i32.const 200))`)} ${[6, 3, 0].map(bit => `(call $code (i32.and (i32.shr_u (i32.load (i32.const 264)) (i32.const ${bit})) (i32.const 7)))`).join('')}`
+  const wasm = assemble(`(local $i i32) ${code(open(120, 5, CREAT, WRITE))} ${code('(call $put)')} ${code('(call $close (i32.load (i32.const 32)))')}
+    ${code(open(120, 6, CREAT, WRITE))} (i32.store (i32.const 16) (i32.const 400)) (i32.store (i32.const 20) (i32.const ${module.length}))
+    ${code('(call $write (i32.load (i32.const 32)) (i32.const 16) (i32.const 1) (i32.const 24))')} ${code('(call $close (i32.load (i32.const 32)))')}
+    ${wait} ${mode(5)} ${mode(6)}`, 'chmod', `(import "wasi_ext" "path_stat" (func $mode (param i32 i32 i32 i32 i32) (result i32))) (data (i32.const 125) "p") (data (i32.const 400) "${data}")`)
+  const compiled = await compileWasmContinuation(wasm, { allowWasi: true, maxMemoryBytes: 1 << 20, stackMemoryBytes: 64 * 1024 })
+  const written = await Promise.all([utf8('m'), Uint8Array.from(module)].map(async bytes => (await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), bytes, 'public')).hash))
+  const store = new MemoryBytesStore(), asked: string[] = []
+  const seen = new Proxy(store, { get: (of, name) => name === 'get' ? (key: string) => { asked.push(key); return of.get(key) } : typeof Reflect.get(of, name) === 'function' ? (Reflect.get(of, name) as () => unknown).bind(of) : Reflect.get(of, name) })
+  const program = await putWasmContinuationProgram(new ContentAddressedStore({ store }), compiled, 'public'), context = await drive(new ContentAddressedStore({ store }))
+  let output!: WasiProcV3QuantumOutput, steps = 0
+  for (let checkpointRoot: string | null = null; ; steps++) {
+    clearWarmContinuationInstances()
+    // Each step on another device, which has nothing in memory
+    const result = await executeWasiProcV3({ cas: new ContentAddressedStore({ store: seen }), partition: 'public', context, inputs: { timeMs: 5, quantum: { entry: '_start', quantumFuel: 700, checkpointRoot } },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 100_000_000 } })
+    output = result.output as unknown as WasiProcV3QuantumOutput
+    if (output.status !== 'suspended') break
+    checkpointRoot = output.checkpointRoot!
+  }
+  expect(output).toMatchObject({ status: 'exited', exitCode: 0, stdout: '000000' + '0644' + '0755' })
+  expect(steps).toBeGreaterThan(2)
+  expect(written.filter(hash => asked.some(key => key.includes(hash)))).toEqual([])
 })

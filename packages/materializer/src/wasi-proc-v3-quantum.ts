@@ -96,7 +96,7 @@ import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 import {
   encodeReplayCheckpoint, readReplayCheckpoint, REPLAY_MAX_FUEL, REPLAY_MAX_STEPS, type ReplayCheckpoint, type ReplayStep,
 } from './wasm-replay-checkpoint.js'
-import { DynamicLinkError, isModuleRefusal, isProgramModule, MAX_CACHED_LIBRARIES, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
+import { DynamicLinkError, isModuleRefusal, MAX_CACHED_LIBRARIES, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
 import { CALL_STOPS } from './wasm-pausing.js'
 import {
   compileWasmContinuation, compileWasmContinuationSide, sideCompileOptions, type WasmContinuationCompileOptions,
@@ -1594,9 +1594,10 @@ const ERRNO_XDEV = 75
  * A resident process's own `/tmp` (docs/WASI_PROCESSES.md#a-resident-processs-tmp): never on the
  * drive or in its history, kept in the process's checkpoint, so a resumed or restored replica sees
  * the same files. A checkpoint links a `chronolog-proc-tmp/v3` node: canonical JSON
- * `{ format, nextIno, dirs: [[path, ino]], files: [[path, ino, ref, size, stored]] }`, paths relative
+ * `{ format, nextIno, dirs: [[path, ino, mode, mtime]], files: [[path, ino, ref, size, stored, mode, mtime]] }`, paths relative
  * to `/tmp`, each list strictly increasing, linking every file's content: `ref` is a blob, or past
  * `BLOB_FILE_MAX_BYTES` a page file, and `stored` what it counts toward the cap, its holes apart.
+ * A file that was given no mode has `null`, or `"program"` when it is one (`newMode`).
  */
 export const PROC_TMP_FORMAT = 'chronolog-proc-tmp/v3'
 // The manifest is its own CAS object. A pip build environment has thousands
@@ -1609,7 +1610,7 @@ const TTY_INO = 30
 const TMP_FIRST_INO = 2 ** 30
 const FILE_MODE = 0o644, DIR_MODE = 0o755
 /** The mode of a file that was given none: a linked program can be run, as in a one-shot run. */
-const newMode = (file: PagedFile): number => isProgramModule(file) ? 0o755 : FILE_MODE
+const newMode = (file: PagedFile): number => file.isProgram ? 0o755 : FILE_MODE
 const isMode = (mode: unknown): mode is number => typeof mode === 'number' && Number.isInteger(mode) && mode >= 0 && mode <= 0o777
 /** A modification time as a drive entry has it (vfs `utimes`): nanoseconds in decimal. */
 const isFileTime = (time: unknown): time is string => typeof time === 'string' && /^(?:0|[1-9][0-9]{0,18})$/u.test(time)
@@ -1654,9 +1655,9 @@ async function readProcTmp(store: PagedFileStore, ref: string, cap: number): Pro
   for (const row of parsed.files) {
     if (!Array.isArray(row) || row.length !== 7 || !entry(row[0], row[1], prev) || tmp.dirs.has(row[0])) return null
     const [path, ino, ref, size, stored, mode, time] = row as [string, number, ...unknown[]]
-    const content = { size, stored, [(size as number) > BLOB_FILE_MAX_BYTES ? 'pageRoot' : 'ref']: ref }
-    if ((mode !== null && !isMode(mode)) || !isFileTime(time) || !isStoredContent(content, links) || (total += content.stored) > cap) return null
-    tmp.files.set(prev = path, { file: keptFile(content, store), stored: content.stored, ino, mode, mtimeNs: BigInt(time) })
+    const program = mode === 'program', content = { size, stored, ...(program ? { program } : {}), [(size as number) > BLOB_FILE_MAX_BYTES ? 'pageRoot' : 'ref']: ref }
+    if ((mode !== null && !program && !isMode(mode)) || !isFileTime(time) || !isStoredContent(content, links) || (total += content.stored) > cap) return null
+    tmp.files.set(prev = path, { file: keptFile(content, store), stored: content.stored, ino, mode: program ? null : mode, mtimeNs: BigInt(time) })
     inodes.add(ino)
   }
   return tmp
@@ -1671,7 +1672,7 @@ async function writeProcTmp(cas: ContentAddressedStore, tmp: ProcTmp, partition:
   for (const [path, file] of byPath(tmp.files)) {
     const staged = file.file.staged()
     await putStagedContent(cas, staged.content, partition)
-    files.push([path, file.ino, staged.ref, file.file.byteLength, file.stored, file.mode, String(file.mtimeNs)])
+    files.push([path, file.ino, staged.ref, file.file.byteLength, file.stored, file.mode ?? (file.file.isProgram ? 'program' : null), String(file.mtimeNs)])
     links.add(parseCasRef(staged.ref))
   }
   const node = { format: PROC_TMP_FORMAT, nextIno: tmp.nextIno, dirs: byPath(tmp.dirs).map(([path, { ino, mode, mtimeNs }]) => [path, ino, mode, String(mtimeNs)]), files }
@@ -1928,7 +1929,7 @@ function buildQuantumWasiHost(init: {
     const staged = file.staged()
     keepContent(stateBlobs, staged)
     stateLinks.add(parseCasRef(staged.ref))
-    const kept = { size: file.byteLength, stored: file.stored() }
+    const kept = { size: file.byteLength, stored: file.stored(), ...(file.isProgram ? { program: true as const } : {}) }
     return staged.pages ? { ...kept, pageRoot: staged.ref } : { ...kept, ref: staged.ref }
   }
   // A descriptor writes on in the content it put here
@@ -2880,7 +2881,7 @@ function buildQuantumWasiHost(init: {
     me.rngCounter += randomBlocks(length)
     return bytes
   }
-  /** `entry`, at `full`, with the mode to show: only then is a file without one looked into. */
+  /** `entry`, at `full`, with the mode to show. */
   const withMode = (full: string, entry: VfsEntry): VfsEntry => {
     if (entry.kind !== 'file' || entry.mode !== undefined) return entry
     const inTmp = tmpSub(full), file = inTmp !== null ? tmp.files.get(inTmp)?.file : overlay.get(stripMnt(full) ?? '')

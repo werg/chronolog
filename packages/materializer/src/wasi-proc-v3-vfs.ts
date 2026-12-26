@@ -548,9 +548,9 @@ export function keptFile(content: StoredContent, store: PagedFileStore): PagedFi
 
 /** Whether `value` is a file's content among the `links` of what keeps it. */
 export function isStoredContent(value: unknown, links: { has(hash: string): boolean }): value is StoredContent {
-  if (value === null || typeof value !== 'object' || Object.keys(value).length !== 3) return false
-  const { size, stored, ref, pageRoot = ref } = value as Record<string, unknown>
-  return typeof pageRoot === 'string' && CAS_REF_RE.test(pageRoot) && links.has(parseCasRef(pageRoot)) &&
+  if (value === null || typeof value !== 'object' || Object.keys(value).length !== (Object.hasOwn(value, 'program') ? 4 : 3)) return false
+  const { size, stored, program = true, ref, pageRoot = ref } = value as Record<string, unknown>
+  return program === true && typeof pageRoot === 'string' && CAS_REF_RE.test(pageRoot) && links.has(parseCasRef(pageRoot)) &&
     Number.isSafeInteger(size) && Number.isSafeInteger(stored) && (stored as number) >= 0 && (stored as number) <= (size as number)
 }
 
