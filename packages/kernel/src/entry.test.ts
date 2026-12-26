@@ -1,7 +1,7 @@
-import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
 import { describe, expect, it } from 'vitest'
-import { alongMessage, decodeEntry, encodeEntry, entryCopy, entryId, entryRoot, sealEntries, sealHolds, showPart, shownPartRoot, type EntryHead, type EntryPart } from './entry.js'
+import { alongMessage, decodeAnyEntry, decodeEntry, encodeEntry, entryCopy, entryId, entryRoot, sealEntries, sealHolds, showPart, shownPartRoot, type EntryHead, type EntryPart } from './entry.js'
 import { encodeKernelCbor } from './cbor-helper.js'
 
 const hex = bytesToHex, seedOf = (n: number) => new Uint8Array(32).fill(n)
@@ -23,6 +23,22 @@ describe('the signed entry', () => {
     expect(shownPartRoot({ ...shown, way: shown.way.slice(1) }, 'request')).toBeNull()
     expect(shownPartRoot({ ...shown, way: Array.from({ length: 11 }, () => shown.way[0]!) }, 'request')).toBeNull()
     expect(shownPartRoot({ ...shown, place: shown.place + 4 }, 'request')).toBeNull()
+  })
+
+  it('is read once from the same bytes, and other bytes are read for themselves', () => {
+    const bare = (text: string) => encodeEntry({ head, seed: seedOf(3), parts: [['request', text]], seal: null }), bytes = bare('one'), counted = () => perfCounters()['cbor.decode.bytes'] ?? 0
+    const before = counted(), entry = decodeAnyEntry(bytes)
+    const entryText = (from: Uint8Array) => { const read = decodeAnyEntry(from); return 'parts' in read ? read.parts[0]![1] : null }
+    expect([decodeAnyEntry(bytes), decodeAnyEntry(bytes)].every(again => again === entry)).toBe(true)
+    expect(counted() - before).toBe(bytes.length)
+    expect(decodeAnyEntry(bytes.slice())).toEqual(entry)
+    expect(decodeAnyEntry(bare('two'))).toMatchObject({ parts: [['request', 'two']] })
+    // Refused bytes are refused each time
+    const broken = bytes.slice(0, -1)
+    for (let i = 0; i < 2; i++) expect(() => decodeAnyEntry(broken)).toThrow()
+    // More entries than it remembers: each is still answered with its own
+    const many = Array.from({ length: 1_500 }, (_, i) => bare(`n${i}`))
+    for (let round = 0; round < 2; round++) expect(many.every((one, i) => decodeAnyEntry(one) !== entry && entryText(one) === `n${i}`)).toBe(true)
   })
 
   it('covers each value of the head and each part, but neither seal nor sealing', () => {

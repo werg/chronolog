@@ -541,8 +541,22 @@ function sentOf(value: unknown): Omit<SentEntry, 'seal'> {
   return { head, root, content, sealing: sealed }
 }
 
-/** An entry as it lies in a store or came from somebody: open, or sealed (`'sealing' in entry`), and maybe without its signature. */
-export function decodeAnyEntry(bytes: Uint8Array): MaybeSealed<Entry> | MaybeSealed<SentEntry> {
+type AnyEntry = MaybeSealed<Entry> | MaybeSealed<SentEntry>
+/** What was read last, by its bytes: on its way into a log an entry is asked for its author, its time, its content and its signers, each in another place. At most twice so many, and none longer than its bytes are held. */
+const ENTRIES_READ = 512
+let entriesRead = new WeakMap<Uint8Array, AnyEntry>(), readBefore = entriesRead, readNow = 0
+
+/** An entry as it lies in a store or came from somebody: open, or sealed (`'sealing' in entry`), and maybe without its signature. The bytes of an entry are never written to. */
+export function decodeAnyEntry(bytes: Uint8Array): AnyEntry {
+  const known = entriesRead.get(bytes)
+  if (known !== undefined) return known
+  const entry = readBefore.get(bytes) ?? readAnyEntry(bytes)
+  if (++readNow > ENTRIES_READ) { readBefore = entriesRead; entriesRead = new WeakMap(); readNow = 1 }
+  entriesRead.set(bytes, entry)
+  return entry
+}
+
+function readAnyEntry(bytes: Uint8Array): AnyEntry {
   const value = decodeKernelCbor(bytes), open = !Array.isArray(value) || value.length !== 5, entry = open ? entryOf(value) : sentOf(value), seal = (value as unknown[]).at(-1)
   return { ...entry, seal: seal === null ? null : sealOf(seal) }
 }

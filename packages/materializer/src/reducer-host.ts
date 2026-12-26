@@ -173,7 +173,7 @@ export interface WireTopics {
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
@@ -184,7 +184,12 @@ export interface WireInvocation {
   readonly observeReads: boolean
   /** The caller takes the working sets of the machines the call ran (`onMachineWorkingSets`): sent back with its answer. */
   readonly observeWorkingSets?: true
+  /** A query that may ask for other domains. Their states stay with the session: one that does ask ends with `DOMAINS_ELSEWHERE`, and runs again in process. */
+  readonly domains?: true
 }
+
+/** The code a query ends with that asked a worker for another domain (`WireInvocation.domains`). */
+export const DOMAINS_ELSEWHERE = 'REDUCER_DOMAINS_ELSEWHERE'
 
 /**
  * Messages to a worker. `loopback` fields are set only for the in-process endpoint (never cloned):
@@ -487,6 +492,9 @@ const NESTING_READS: ReadonlySet<HostReadKind> = new Set<HostReadKind>(['derive'
 class WorkersUnavailableError extends Error {
   constructor(cause: string) { super(`REDUCER_WORKERS_UNAVAILABLE: ${cause}`); this.name = 'WorkersUnavailableError' }
 }
+
+/** A query asked a worker for another domain: it runs again in process, where they are. */
+class DomainsElsewhere extends Error {}
 
 type Done = Extract<FromWorker, { t: 'done' }>
 
@@ -968,15 +976,17 @@ class WorkerSandbox implements ReducerSandbox {
   }
 
   async invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
+    let domainsHere = false
     for (;;) {
       if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
       if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
-      const worker = await this.#host.acquire(invocationPriority(input), { inProcess: this.#jetStaysHere() || input.domains !== undefined, nested: input.nested === true })
+      const worker = await this.#host.acquire(invocationPriority(input), { inProcess: this.#jetStaysHere() || domainsHere, nested: input.nested === true })
       try {
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
         return await this.#invokeOn(worker, input)
       } catch (error) {
+        if (error instanceof DomainsElsewhere) { domainsHere = true; continue }
         // Workers proved unable to start while the call waited on one: it runs in process
         if (!(error instanceof WorkersUnavailableError) || worker.loopback) throw error
       } finally {
@@ -996,11 +1006,12 @@ class WorkerSandbox implements ReducerSandbox {
     const jets = this.#jetsFor(worker)
     const message: ToWorker = worker.loopback
       ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas, ...(input.domains === undefined ? {} : { domains: input.domains }) } }
-      : { t: 'invoke', id, sid: this.#sid, cid, input: wire, ...(jets === undefined ? {} : { jets }) }
+      : { t: 'invoke', id, sid: this.#sid, cid, input: input.domains === undefined ? wire : { ...wire, domains: true }, ...(jets === undefined ? {} : { jets }) }
     const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid, {
       late: reply => { this.#applyJets(reply) },
       topicsRead: names => { want(mirror, names); for (const name of names) source?.note?.(name) },
     })
+    if (reply.error?.kind === 'error' && reply.error.code === DOMAINS_ELSEWHERE) throw new DomainsElsewhere(reply.error.message)
     settle(input.cas, reply, input.onCasRead, input.onMachineWorkingSets)
     this.#applyJets(reply)
     this.#host.ran(this, input)
@@ -1082,7 +1093,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, domains: _domains, topics, state, stateTopic, imports, builtins, topicBindings, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, ...rest } = input
   if (stateTopic !== undefined) want(mirror, [stateTopic])
   const sent = topicDelta(mirror, topics, topicBindings)
   const stateRef: WireInvocation['state'] = stateTopic !== undefined && state !== null && typeof state === 'object' && mirror.topics.get(stateTopic)?.value === state

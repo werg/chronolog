@@ -3,6 +3,7 @@ import { perfCount } from '@chronolog/canonical'
 
 type NativeZlib = {
   deflateRawSync(buf: Uint8Array, options?: { readonly level?: number }): Uint8Array
+  readonly deflateRaw?: (buf: Uint8Array, options: { readonly level?: number }, done: (error: Error | null, compressed: Uint8Array) => void) => void
   inflateRawSync(buf: Uint8Array, options?: { readonly maxOutputLength?: number }): Uint8Array
   readonly inflateRaw?: (buf: Uint8Array, options: { readonly maxOutputLength?: number }, done: (error: Error | null, plain: Uint8Array) => void) => void
 }
@@ -64,8 +65,8 @@ const MAGIC = [0x43, 0x5a, 0x42, 0x01] as const
 const HEADER_BYTES = 8
 /** Bodies shorter than this are kept plain: deflate's fixed cost outweighs what they could save. */
 export const CAS_COMPRESSION_MIN_BYTES = 512
-/** Bodies of this plain length or more inflate on Node's thread pool where the caller can wait: several at a time, beside the event loop. */
-const POOLED_INFLATE_MIN_BYTES = 32 * 1024
+/** Bodies of this plain length or more deflate and inflate on Node's thread pool where the caller can wait: several at a time, beside the event loop. */
+const POOLED_MIN_BYTES = 32 * 1024
 /** Hard ceiling on a compressed body's declared plain length, whatever the caller allows. */
 export const CAS_COMPRESSED_MAX_PLAIN_BYTES = 256 * 1024 * 1024
 /**
@@ -200,9 +201,16 @@ const nativeDeflateStream: boolean = (() => {
  * `encodeCasBody` for a caller that can wait: where the host has no `node:zlib` but has
  * `CompressionStream('deflate-raw')` (browsers), nodes of 8 KiB or more deflate there, off this
  * thread. The stream may differ from `fflate`'s byte for byte; what it inflates to does not, and
- * only that is hashed.
+ * only that is hashed. In Node a large node deflates on the thread pool, to the same bytes as here:
+ * a program's nodes take several cores, and the event loop goes on.
  */
 export async function encodeCasBodyAsync(plain: Uint8Array, compression: CasCompression = 'deflate-raw'): Promise<Uint8Array> {
+  const deflateRaw = nativeZlib?.deflateRaw
+  if (deflateRaw !== undefined && plain.byteLength >= POOLED_MIN_BYTES && worthDeflating(plain, compression)) {
+    return frameDeflated(plain, await new Promise<Uint8Array>((resolve, reject) => {
+      deflateRaw(plain, { level: LEVEL }, (error, compressed) => { if (error === null) resolve(compressed); else reject(error) })
+    }))
+  }
   if (nativeZlib !== null || !nativeDeflateStream || plain.byteLength < NATIVE_DEFLATE_MIN_BYTES || !worthDeflating(plain, compression)) return encodeCasBody(plain, compression)
   const stream = new CompressionStream('deflate-raw')
   const writer = stream.writable.getWriter()
@@ -253,7 +261,7 @@ function inflateRefusal(err: unknown): Error {
  */
 export async function decodeCasBodyAsync(body: Uint8Array, maxPlainBytes: number): Promise<Uint8Array> {
   if (body.byteLength > 0 && body[0] === 0x82) return body
-  if (nativeZlib?.inflateRaw !== undefined && declaredPlainLength(body, maxPlainBytes) >= POOLED_INFLATE_MIN_BYTES) return inflatePooled(nativeZlib.inflateRaw, body, maxPlainBytes)
+  if (nativeZlib?.inflateRaw !== undefined && declaredPlainLength(body, maxPlainBytes) >= POOLED_MIN_BYTES) return inflatePooled(nativeZlib.inflateRaw, body, maxPlainBytes)
   if (nativeZlib !== null || !nativeInflateStream) return decodeCasBody(body, maxPlainBytes)
   const declared = declaredPlainLength(body, maxPlainBytes)
   countInflate(declared)

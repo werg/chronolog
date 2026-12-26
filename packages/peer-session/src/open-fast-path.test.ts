@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, type LogServiceClient } from './log-service.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService } from './log-service.js'
 
-function countingHost(service: LogService): { readonly host: LogServiceClient; readonly counts: Record<string, number> } {
+function countingHost(service: LogService): { readonly host: LogService; readonly counts: Record<string, number> } {
   const counts: Record<string, number> = {}
   const host = new Proxy(service, {
     get(target, prop, receiver) {
@@ -13,7 +13,7 @@ function countingHost(service: LogService): { readonly host: LogServiceClient; r
         return value.apply(target, args)
       }
     },
-  }) as unknown as LogServiceClient
+  })
   return { host, counts }
 }
 

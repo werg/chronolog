@@ -17,6 +17,9 @@ import {
   putTreeDag,
   readBlobDag,
   resolvePackageRelativePath,
+  CAS_BLOB_CHUNK_BYTES,
+  PUBLIC_CAS_STORE_PREFIX,
+  decodeCasBody,
 } from './index.js'
 
 describe('Unified CAS Merkle-DAG objects', () => {
@@ -234,5 +237,42 @@ describe('derivation params codec', () => {
     for (const params of [{ v: { $f: 2 } }, { v: { $f: { $f: 0.25 } } }, { v: { $f: 'x', w: 1 } }]) {
       expect(decodeDerivationNode((await cas.get((await put(params)).hash))!.bytes).params).toEqual(params)
     }
+  })
+})
+
+describe('nodes stored at the same time', () => {
+  /** A store that counts its transactions with content, and refuses those with a value it is told to. */
+  function counted(refuses: (value: Uint8Array) => boolean = () => false) {
+    const store = new MemoryBytesStore(), sizes: number[] = []
+    const batch = store.conditionalBatch.bind(store)
+    store.conditionalBatch = async (condition, changes, options) => {
+      const content = changes.filter(c => c.value !== null && c.key.startsWith(PUBLIC_CAS_STORE_PREFIX))
+      if (content.some(c => refuses(c.value!))) throw new Error('REFUSED')
+      if (content.length > 0) sizes.push(content.length)
+      return batch(condition, changes, options)
+    }
+    return { store, sizes }
+  }
+  const chunk = (n: number) => new Uint8Array(CAS_BLOB_CHUNK_BYTES).fill(n)
+
+  it('go in one transaction, and a file of many chunks in few', async () => {
+    const { store, sizes } = counted(), cas = new ContentAddressedStore({ store })
+    const bytes = new Uint8Array(100 * CAS_BLOB_CHUNK_BYTES)
+    for (let i = 0; i < 100; i++) bytes.fill(i + 1, i * CAS_BLOB_CHUNK_BYTES, (i + 1) * CAS_BLOB_CHUNK_BYTES)
+    const { hash } = await putBlobDag(cas, bytes, 'public')
+    expect(hash).toBe(computeBlobDagHash(bytes))
+    // 100 chunks in two windows, the two nodes above them, the root
+    expect(sizes).toEqual([64, 36, 2, 1])
+    expect(Buffer.compare((await readBlobDag(new ContentAddressedStore({ store }), hash, 'public'))!, bytes)).toBe(0)
+  })
+
+  it('are each stored when their own put resolves, and one that is refused fails alone', async () => {
+    const { store, sizes } = counted(value => decodeCasBody(value, 1 << 20)[1_000] === 7), cas = new ContentAddressedStore({ store })
+    const said = await Promise.allSettled([5, 6, 7, 8].map(async n => {
+      const hash = await cas.put(chunk(n), [], 'public')
+      return await store.get(`${PUBLIC_CAS_STORE_PREFIX}${hash}`) !== null
+    }))
+    expect(said.map(s => s.status === 'fulfilled' ? s.value : (s.reason as Error).message)).toEqual([true, true, 'REFUSED', true])
+    expect(sizes).toEqual([1, 1, 1])
   })
 })

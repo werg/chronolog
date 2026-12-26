@@ -409,7 +409,17 @@ export function computeBlobDagHash(bytes: Uint8Array): string {
   return level[0]!.hash
 }
 
-/** Store arbitrary bytes into CAS as a leaf (<=64 KiB) or 64-way chunked chronolog-blob/v1 Merkle tree. */
+/** So many nodes of one blob are on their way into the store at a time (4 MiB of chunks): it writes them together. */
+const PUT_WINDOW = 64
+
+/** `put` of each of `items`, at most `PUT_WINDOW` at a time, in their order. */
+async function putAll<T, R>(items: readonly T[], put: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = []
+  for (let at = 0; at < items.length; at += PUT_WINDOW) out.push(...await Promise.all(items.slice(at, at + PUT_WINDOW).map(put)))
+  return out
+}
+
+/** Store arbitrary bytes into CAS as a leaf (<=64 KiB) or 64-way chunked chronolog-blob/v1 Merkle tree. A node is stored once those it names are. */
 export async function putBlobDag(
   cas: Pick<ContentAddressedStore, 'put'>,
   bytes: Uint8Array,
@@ -419,22 +429,15 @@ export async function putBlobDag(
     const hash = await cas.put(bytes, [], partition)
     return { hash, bytes: bytes.byteLength }
   }
-  let level: { readonly hash: string; readonly bytes: number }[] = []
-  for (let offset = 0; offset < bytes.byteLength; offset += CAS_BLOB_CHUNK_BYTES) {
-    const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + CAS_BLOB_CHUNK_BYTES))
-    const hash = await cas.put(slice, [], partition)
-    level.push({ hash, bytes: slice.byteLength })
-  }
+  const slices = Array.from({ length: Math.ceil(bytes.byteLength / CAS_BLOB_CHUNK_BYTES) }, (_, i) => bytes.subarray(i * CAS_BLOB_CHUNK_BYTES, (i + 1) * CAS_BLOB_CHUNK_BYTES))
+  let level = await putAll(slices, async slice => ({ hash: await cas.put(slice, [], partition), bytes: slice.byteLength }))
   while (level.length > 1) {
-    const nextLevel: { readonly hash: string; readonly bytes: number }[] = []
-    for (let i = 0; i < level.length; i += CAS_BLOB_FANOUT) {
-      const group = level.slice(i, i + CAS_BLOB_FANOUT)
-      const total = group.reduce((acc, item) => acc + item.bytes, 0)
-      const encoded = encodeBlobTreeNode({ format: 'chronolog-blob/v1', bytes: total, children: group })
-      const hash = await cas.put(encoded.bytes, encoded.links, partition)
-      nextLevel.push({ hash, bytes: total })
-    }
-    level = nextLevel
+    const groups = Array.from({ length: Math.ceil(level.length / CAS_BLOB_FANOUT) }, (_, i) => level.slice(i * CAS_BLOB_FANOUT, (i + 1) * CAS_BLOB_FANOUT))
+    level = await putAll(groups, async children => {
+      const total = children.reduce((acc, item) => acc + item.bytes, 0)
+      const encoded = encodeBlobTreeNode({ format: 'chronolog-blob/v1', bytes: total, children })
+      return { hash: await cas.put(encoded.bytes, encoded.links, partition), bytes: total }
+    })
   }
   return { hash: level[0]!.hash, bytes: bytes.byteLength }
 }

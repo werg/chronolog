@@ -8,6 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A large file is stored in few transactions.** `putBlobDag` had one for every 64 KiB, one after another: about 1,400 for a program of 90 MB. What waits for the store at the same time now goes in together, up to 126 nodes, and each `put` still resolves once its node is stored. In Node, large nodes are compressed on the thread pool, as they were already inflated, so the event loop goes on.
+- **An entry is decoded once.** Each step of a write (check, fold, store, send) read the same bytes anew, about fifteen times.
+- **Queries of a log with several domains run in a worker again.** Since a query may read another domain (`ctx.domain`), each one ran on the page's own thread, whether it did or not. Now only one that asks for another domain does.
+- A page's bundler no longer stops at `node:fs/promises` in `@chronolog/zk-seat`.
+
 ### On-log modules
 
 - A run puts any number of files on the drive that have modes or modification times of their own, such as those `tar` unpacks: a `writeTree`'s list carries both (`[path, ref, size, mode?, mtimeNs?]`), and more than 64 other times go as a list too (`utimes { path, list }`). From about 600 files on, such a run was refused as `wasi:output_too_large`. (`chronolog/vfs` 9, `chronolog/proc-tree` 12)

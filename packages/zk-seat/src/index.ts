@@ -6,6 +6,7 @@
  *
  * Works in Node, Browsers, and Workers over one zero-filesystem WASI WebAssembly module (`assets/zk-seat.wasm`).
  */
+import type * as NodeFiles from 'node:fs/promises'
 import { encodeUnnamed, MINUTE, NO_END, type UnnamedSeat } from '@chronolog/authority/seats'
 import { blake3Key, blake3Keyed, blake3Sync, compileWasm, concatBytes, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { memberLasting, memberTag } from '@chronolog/crypto'
@@ -364,7 +365,9 @@ async function defaultWasmSource(): Promise<WebAssembly.Module | Uint8Array> {
     new URL('../assets/zk-seat.wasm', import.meta.url),
   ]
   if (candidates[0]!.protocol === 'file:') {
-    const fs = await import('node:fs/promises')
+    // Named by a variable, so that a page's bundler doesn't look for it
+    const specifier = 'node:fs/promises'
+    const fs = await import(/* @vite-ignore */ specifier) as typeof NodeFiles
     let lastErr: unknown
     for (const url of candidates) {
       try {

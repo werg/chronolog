@@ -19,7 +19,7 @@ import { MACHINE_BUILTIN_ID } from './machine-name.js'
 import type { ProcessWorkers } from './process-workers.js'
 import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
 import {
-  fromWireError, parseCasStoreKey, toWireError,
+  DOMAINS_ELSEWHERE, fromWireError, parseCasStoreKey, toWireError,
   type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireDurablePut, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopic, type WireTopics,
 } from './reducer-host.js'
 
@@ -469,7 +469,12 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
           if (entry === undefined) throw new Error('SANDBOX_DISPOSED')
           if (entry.sandbox instanceof Error) throw entry.sandbox
           const decoded = decode(message.id, message.input, entry.mirror, cas, reads)
-          return entry.sandbox.invoke(domains === undefined ? decoded : { ...decoded, domains })
+          if (message.input.domains !== true) return entry.sandbox.invoke(domains === undefined ? decoded : { ...decoded, domains })
+          let asked = false
+          const result = await entry.sandbox.invoke({ ...decoded, domains: {}, onDomainRead: () => { asked = true } })
+          // Whatever the program made of not being told, it is no answer
+          if (asked) throw Object.assign(new Error(`${DOMAINS_ELSEWHERE}: the query reads another domain`), { code: DOMAINS_ELSEWHERE })
+          return result
         }
         if (message.loopback !== undefined) { await runLoopback(message.id, call(message.loopback.cas, message.loopback.domains)); return }
         const cas = casFor(message.cid)

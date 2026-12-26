@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { decodeCasBodyAsync } from './cas-body-encoding.js'
+import { decodeCasBodyAsync, encodeCasBodyAsync } from './cas-body-encoding.js'
 import type * as RecordsModule from './index.js'
 import type * as CanonicalModule from '@chronolog/canonical'
 import {
@@ -135,5 +135,26 @@ describe('CAS bodies inflated on Node’s thread pool', () => {
       expect(said).toMatch(/^CAS_BODY_INVALID/u)
       expect(await outcome(() => decodeCasBodyAsync(bad, limit))).toBe(said)
     }
+  })
+})
+
+describe('CAS bodies deflated on Node’s thread pool', () => {
+  /** What `work` gives, and whether the event loop turned before that. */
+  const beside = async <T>(work: Promise<T>) => {
+    let turned = false
+    setImmediate(() => { turned = true })
+    return { value: await work, turned }
+  }
+  it('are the bytes this thread would make, while the event loop goes on', async () => {
+    const plain = encodeCasNode(TEXT, [])
+    expect(plain.byteLength).toBeGreaterThan(32 * 1024)
+    expect(await beside(encodeCasBodyAsync(plain))).toEqual({ value: encodeCasBody(plain), turned: true })
+  })
+  it('stay here where they are small or saving nothing', async () => {
+    const small = encodeCasNode(TEXT.subarray(0, 4096), []), noise = crypto.getRandomValues(new Uint8Array(60_000))
+    expect(await beside(encodeCasBodyAsync(small))).toEqual({ value: encodeCasBody(small), turned: false })
+    const same = await beside(encodeCasBodyAsync(noise))
+    expect(same.value).toBe(noise)
+    expect(same.turned).toBe(false)
   })
 })

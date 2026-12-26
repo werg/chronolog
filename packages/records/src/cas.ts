@@ -983,6 +983,35 @@ export class ContentAddressedStore {
     }
   }
 
+  /** The write that `#persistOne` calls join until its turn in the lane comes. */
+  #joinable: { readonly publication: PublicationData | undefined; readonly partition: CasPartition; readonly nodes: WriteNode[]; readonly written: Promise<number> } | null = null
+
+  /**
+   * Persist one node, in one transaction with others that wait for the lane just then: a program is a
+   * node per 64 KiB, and a transaction for each costs more than what they hold. Resolves once the node
+   * is stored. Where a joint write fails, each goes by itself, so nobody answers for another's node.
+   */
+  async #persistOne(node: WriteNode, publication?: PublicationData): Promise<void> {
+    if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
+    if (this.#scope !== null && !this.retention.supported && node.partition === 'private') throw new Error('CAS_SCOPE_REQUIRES_ATOMIC_STORE')
+    for (const hashes of this.#writeRecords) hashes.add(node.hash)
+    let joint = this.#joinable
+    if (joint === null || joint.publication !== publication || joint.partition !== node.partition || joint.nodes.length >= 126) {
+      const nodes: WriteNode[] = []
+      this.#writeTail = this.#writeTail.then(() => {
+        if (this.#joinable?.nodes === nodes) this.#joinable = null
+      })
+      joint = this.#joinable = { publication, partition: node.partition, nodes, written: this.#persistNodes(nodes, publication) }
+    }
+    joint.nodes.push(node)
+    try {
+      await joint.written
+    } catch (error) {
+      if (joint.nodes.length === 1) throw error
+      await this.#persistNodes([node], publication)
+    }
+  }
+
   async #persistNodesInLane(input: readonly WriteNode[], publication?: PublicationData): Promise<number> {
     const nodes = [...new Map(input.map(node => [this.#key(node.partition, node.hash), node])).values()]
     let written = 0
@@ -1297,7 +1326,7 @@ export class ContentAddressedStore {
     const node: CasNode = { bytes: copyBytes(bytes), links: unique }
     const encoded = encodeSortedCasNode(node.bytes, node.links)
     const hash = hashFreshCasNode(encoded)
-    await this.#persistNodes([{ hash, encoded, node, partition }], publication)
+    await this.#persistOne({ hash, encoded, node, partition }, publication)
     if (options.cache !== false) this.#touchCache(hash, encoded, partition, true)
     return hash
   }
@@ -1323,7 +1352,7 @@ export class ContentAddressedStore {
     }
     if (node.bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const hash = prepared.hash
-    await this.#persistNodes([{ hash, encoded, node, partition }], publication)
+    await this.#persistOne({ hash, encoded, node, partition }, publication)
     if (options.cache !== false) this.#touchCache(hash, encoded, partition, true)
     return hash
   }
@@ -1347,7 +1376,7 @@ export class ContentAddressedStore {
     const node: CasNode = { bytes: copyBytes(bytes), links: unique }
     const encoded = encodeSortedCasNode(node.bytes, node.links)
     if (hashAgainstExpected(expectedHash, encoded) !== expectedHash) throw new Error('CAS_HASH_MISMATCH')
-    await this.#persistNodes([{ hash: expectedHash, encoded, node, partition }], publication)
+    await this.#persistOne({ hash: expectedHash, encoded, node, partition }, publication)
     if (options.cache !== false) this.#touchCache(expectedHash, encoded, partition, true)
   }
 

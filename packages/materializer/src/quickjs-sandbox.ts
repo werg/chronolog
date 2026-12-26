@@ -363,6 +363,8 @@ export interface ReducerInvocationInput {
   readonly domainLabel?: string
   /** Sibling domains readable during read-only `query()` invocations via `ctx.domain(name)`. Ignored outside `query`. */
   readonly domains?: Readonly<Record<string, DomainReadSnapshot>>
+  /** Told when the query asks for one of `domains`: a worker isn't given them, so its answer doesn't count then (`WorkerReducerHost`). */
+  readonly onDomainRead?: () => void
   /**
    * The log's authority as data: each principal's capabilities at the command's authority height.
    * `ctx.can(capability, actor)` and SQL `chronolog_can()` answer from it; without it no principal
@@ -1459,6 +1461,7 @@ export class QuickJsSandbox {
       topics: input.topics,
       ...(input.domainLabel === undefined ? {} : { domainLabel: input.domainLabel }),
       ...(input.domains === undefined ? {} : { domains: input.domains }),
+      ...(input.onDomainRead === undefined ? {} : { onDomainRead: input.onDomainRead }),
       ...(binding.config === undefined ? {} : { config: binding.config }),
       cas: input.cas,
       casPartition: input.casPartition,
@@ -3281,6 +3284,7 @@ export class QuickJsSandbox {
           if (input.method !== 'query' || !input.readOnly || input.domains === undefined) {
             throw new VmThrow(ctx.newError('DOMAIN_READ_ONLY_IN_QUERY'))
           }
+          input.onDomainRead?.()
           const target = getOwn(input.domains, domainName)
           if (target === undefined) throw new VmThrow(ctx.newError(`UNKNOWN_DOMAIN:${domainName}`))
           const readerLabel = input.domainLabel ?? (input.casPartition === 'public' ? 'public' : 'private')
