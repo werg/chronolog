@@ -177,6 +177,36 @@ describe('a job in steps', () => {
     expect(await prompt.step({ checkpointRoot: left.checkpointRoot! }, { timeMs: 1_050 })).toMatchObject({ status: 'exited', exitCode: 130, stdout: 'child ' })
   })
 
+  it('gives the terminal to a process group, which Ctrl-C then ends alone, and keeps groups from step to step', async () => {
+    const imports = `(import "wasi_ext" "proc_group" (func $group (param i32 i32) (result i32)))
+      (import "wasi_ext" "setpgid" (func $setpgid (param i32 i32) (result i32)))
+      (import "wasi_ext" "tty_group" (func $tty (param i32 i32) (result i32)))
+      (import "wasi_ext" "tty_set_group" (func $give (param i32 i32) (result i32)))
+      (import "wasi_ext" "proc_kill" (func $kill (param i32 i32) (result i32)))`
+    // As a shell does: a command in a group of its own has the terminal while it runs, and the shell has it back after
+    const shell = await job(`(module ${imports} ${PRELUDE} ${CALLS} (func (export "_start") (local $pid i32)
+      (drop (call $tty (i32.const 0) (i32.const 40))) (call $num (i32.load (i32.const 40)))
+      (if (i32.eqz (local.tee $pid (call $dofork))) (then (drop (call $setpgid (i32.const 0) (i32.const 0)))
+        (if (i32.eqz (call $dofork)) (then (call $sleep (i32.const 60000))))
+        (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))))
+      (call $num (call $give (i32.const 0) (i32.const 77)))
+      (call $num (call $give (i32.const 0) (local.get $pid)))
+      (drop (call $tty (i32.const 0) (i32.const 40))) (call $num (i32.load (i32.const 40)))
+      (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
+      (call $num (i32.load (i32.const 36)))
+      (call $num (call $kill (i32.sub (i32.const 0) (local.get $pid)) (i32.const 0)))
+      (call $num (call $give (i32.const 0) (i32.const 1)))
+      (drop (call $tty (i32.const 0) (i32.const 40))) (call $num (i32.load (i32.const 40)))))`)
+    for (const memory of ['warm', 'cold'] as const) {
+      const running = await shell.step({}, { memory })
+      expect(running).toMatchObject({ status: 'suspended', stdout: '01 63 00 02 ' })
+      expect(running.processes).toHaveLength(3)
+      const deliveries = [{ kind: 'signal', signal: 'SIGINT', signo: 2 }]
+      expect(await shell.step({ checkpointRoot: running.checkpointRoot!, deliveries }, { memory }))
+        .toMatchObject({ status: 'exited', exitCode: 0, stdout: '01 63 00 02 02 71 00 01 ' })
+    }
+  })
+
   it('begins the time of a poll anew after a signal has ended the one before', async () => {
     const { step } = await job(`(module ${PRELUDE} ${CALLS}
       (func (export "raise") (param i32) (result i32) (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (i32.const 0))

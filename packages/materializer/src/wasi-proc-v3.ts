@@ -58,7 +58,7 @@ import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } fro
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, leaveDirectories, namesDirectory, normalizePosixPath, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, leaveDirectories, namesDirectory, normalizePosixPath, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
@@ -257,7 +257,6 @@ const ERRNO_XDEV = 75
 const FILETYPE_CHARACTER_DEVICE = 2
 const FILETYPE_DIRECTORY = 3
 const FILETYPE_REGULAR_FILE = 4
-const FILETYPE_SYMBOLIC_LINK = 7
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 
@@ -1620,12 +1619,12 @@ export class DemandVfs {
     return { kind: e.kind, ...(mtimeNs !== undefined ? { mtimeNs } : {}), ino: e.ino ?? 10, size: e.size ?? 0, mode: this.#modes.get(s.sub) ?? e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644), updatedAtMs: e.updatedAtMs ?? 0, ...(e.target !== undefined ? { target: e.target } : {}), readOnly: false }
   }
 
-  readdir(rawPath: string): { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number }[] | null {
+  readdir(rawPath: string): { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly mode?: number }[] | null {
     const s = this.#split(rawPath)
     if (s === null) return null
     if (s.ns === 'chronolog') return this.#chronologFs?.readdir(s.sub) ?? null
     if (s.ns === 'root') {
-      const base: { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number }[] = [
+      const base: { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly mode?: number }[] = [
         ...(this.#posix ? [{ name: 'bin', kind: 'dir' as const, ino: 22 }] : []),
         { name: 'dev', kind: 'dir', ino: 20 },
         { name: 'mnt', kind: 'dir', ino: 1 },
@@ -1646,10 +1645,10 @@ export class DemandVfs {
       const dir = this.tmpNodes.get(s.sub)
       if (dir === undefined || dir.kind !== 'dir') return null
       const prefix = `${s.sub}/`
-      const out: { name: string; kind: 'file' | 'dir' | 'symlink'; ino: number }[] = []
+      const out: { name: string; kind: 'file' | 'dir' | 'symlink'; ino: number; mode: number }[] = []
       for (const [p, n] of this.tmpNodes.entries()) {
         if (p !== s.sub && p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) {
-          out.push({ name: p.slice(prefix.length), kind: n.kind, ino: n.ino })
+          out.push({ name: p.slice(prefix.length), kind: n.kind, ino: n.ino, mode: n.mode })
         }
       }
       return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
@@ -1663,7 +1662,7 @@ export class DemandVfs {
     // /mnt
     const st = this.stat(rawPath)
     if (st === null || st.kind !== 'dir') return null
-    const byName = new Map<string, { kind: 'file' | 'dir' | 'symlink'; ino: number }>()
+    const byName = new Map<string, { kind: 'file' | 'dir' | 'symlink'; ino: number; mode?: number }>()
     if (!this.#mntDeletedAnc(s.sub)) {
       const names = [...this.#prollyChildren(s.sub)]
       // The names the run's moves put there, after the committed ones
@@ -1673,13 +1672,13 @@ export class DemandVfs {
         if (this.mntDeleted.has(childSub) && !this.mntOverlay.has(childSub)) continue
         // A listing shows each child's kind and inode: both are observations of the child.
         const ce = this.#recordMntRead(childSub)
-        if (ce !== null) byName.set(name, { kind: ce.kind, ino: ce.ino ?? 10 })
+        if (ce !== null) byName.set(name, { kind: ce.kind, ino: ce.ino ?? 10, ...(ce.mode === undefined ? {} : { mode: ce.mode }) })
       }
     }
     const prefix = s.sub === '/' ? '/' : `${s.sub}/`
     for (const [p, o] of this.mntOverlay.entries()) {
       if (p !== s.sub && p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) {
-        byName.set(p.slice(prefix.length), { kind: o.kind, ino: o.ino })
+        byName.set(p.slice(prefix.length), { kind: o.kind, ino: o.ino, mode: o.mode })
       }
     }
     return [...byName.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, info]) => ({ name, ...info }))
@@ -1869,11 +1868,12 @@ export class DemandVfs {
    * Set the permission bits of a file or directory (`posix-processes-v1`). Of what the run did not write only the mode is
    * staged, so who changes the file meanwhile and this run do not undo each other.
    */
-  chmod(rawPath: string, mode: number): number {
+  chmod(rawPath: string, bits: number): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
     const st = this.stat(rawPath)
     if (st === null) return ERRNO_NOENT
+    const mode = isFifo(st) ? MODE_FIFO | bits : bits
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
     const node = map.get(s.sub)
@@ -2657,7 +2657,7 @@ function buildProcessHost(
   /** What has the file at `path` open keeps it, apart from the tree: it is removed or replaced. */
   const detach = (path: string): void => {
     for (const entry of openAt(shared, path)) entry.detached = true
-    table.net.locks.drop(path)
+    table.net.removed(path)
   }
   /** Resize a file: what it gains costs what writing it would, though it takes no room. */
   const resize = (entry: OpenFd, size: number): number =>
@@ -2729,7 +2729,13 @@ function buildProcessHost(
 
   const fdStat = (fd: number, outPtr: number, extended = false) => {
     chargeHost()
-    if (table.handles.has(fd)) return ext.filestat(fd, outPtr, extended)
+    if (table.handles.has(fd)) {
+      const fifo = ext.fifoPath(fd), st = fifo === undefined ? null : shared.vfs.stat(fifo)
+      if (st === null) return ext.filestat(fd, outPtr, extended)
+      if (extended) writePosixMode(dv(), outPtr, st)
+      writeFilestat(outPtr, st)
+      return ERRNO_SUCCESS
+    }
     const entry = fds.get(fd)
     if (entry === undefined) return ERRNO_BADF
     if (entry.kind === 'file') {
@@ -2772,11 +2778,21 @@ function buildProcessHost(
       const full = resolveRel(dirFd, pathPtr, pathLen)
       return typeof full === 'number' ? full : shared.vfs.chmod(full, mode)
     },
+    path_mkfifo: (dirFd: number, pathPtr: number, pathLen: number, mode: number) => {
+      chargeHost(pathLen >>> 0)
+      if (!posixProcesses) return ERRNO_NOSYS
+      if ((mode >>> 0) > 0o777) return ERRNO_INVAL
+      const full = resolveRel(dirFd, pathPtr, pathLen, false, full => notMade(full, ERRNO_EXIST))
+      if (typeof full === 'number') return full
+      if (shared.vfs.stat(full) !== null) return ERRNO_EXIST
+      return ChronologFs.split(full) !== null ? ERRNO_PERM : shared.vfs.writeFile(full, shared.vfs.file(new Uint8Array(0)), MODE_FIFO | mode)
+    },
     fd_chmod: (fd: number, mode: number) => {
       chargeHost()
       if (!posixProcesses) return ERRNO_NOSYS
       if ((mode >>> 0) > 0o777) return ERRNO_INVAL
-      const entry = fds.get(fd)
+      const entry = fds.get(fd), fifo = ext.fifoPath(fd)
+      if (fifo !== undefined) return shared.vfs.chmod(fifo, mode)
       return entry === undefined ? ERRNO_BADF : entry.detached ? ERRNO_SUCCESS : shared.vfs.chmod(entry.path, mode)
     },
   }
@@ -3013,9 +3029,7 @@ function buildProcessHost(
         header.setBigUint64(base, BigInt(i + 1), true)
         header.setBigUint64(base + 8, BigInt(it.ino), true)
         header.setUint32(base + 16, nameBytes.byteLength, true)
-        const type = it.kind === 'device' ? FILETYPE_CHARACTER_DEVICE : it.kind === 'dir' ? FILETYPE_DIRECTORY
-          : it.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE
-        header.setUint32(base + 20, type, true) // d_type followed by three padding bytes
+        header.setUint32(base + 20, wasiFileType(it.kind, it.mode), true) // d_type followed by three padding bytes
         if (partial) {
           mem.set(new Uint8Array(header.buffer, 0, cap - off), (bufPtr >>> 0) + off)
           off = cap
@@ -3112,6 +3126,13 @@ function buildProcessHost(
       // A file without its owner's write bit is opened to read. One made here is written through this descriptor, whatever mode it gets
       const sealed = !st.readOnly && (st.mode & 0o200) === 0 && !shared.superuser
       if (sealed && (trunc || (rightsBase & 64n) !== 0n)) return ERRNO_ACCES
+      if (posixProcesses && isFifo(st)) {
+        const rc = ext.openFifo(full, fd, (rightsBase & 2n) !== 0n || rightsBase === 0n, !sealed && opensToWrite(rightsBase), (fdflags & 4) !== 0)
+        if (rc !== ERRNO_SUCCESS) return rc
+        procState.nextFd = fd + 1
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return ERRNO_SUCCESS
+      }
       if (!trunc && (rightsBase & 2n) !== 0n) shared.vfs.noteRead(full)
       // Those who have the file open see what is written through this descriptor, and it sees what they write
       const content = openAt(shared, full).next().value?.content ?? (trunc ? shared.vfs.file(new Uint8Array(0)) : shared.vfs.open(full))
@@ -3162,6 +3183,7 @@ function buildProcessHost(
       if (rc !== ERRNO_SUCCESS || from === to) return rc
       detach(to)
       // What is open of what moved goes with it
+      table.net.moved(from, to)
       for (const job of shared.opened) for (const entry of job()) if (!entry.detached) entry.path = movedPath(entry.path, from, to) ?? entry.path
       return rc
     },
@@ -3574,7 +3596,7 @@ const stackFull = (shared: SharedProcState): boolean =>
 
 /** The calls at which a process may have to let others go on. */
 const WAITING_CALLS: Readonly<Record<string, readonly string[]>> = {
-  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds'],
+  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds', 'fifo_opened'],
 }
 
 /**
@@ -3648,6 +3670,7 @@ function* runJob(
           if (later) unprovable('posix_spawn')
           const next = schedule.start(pid, { ends: child.pipeEnds(), later })
           if (typeof next === 'string') return next === 'EAGAIN' ? ERRNO_AGAIN : ERRNO_NOMEM
+          if (options.group !== undefined) schedule.startsIn(next, options.group)
           if (!later) stop('after')
           child.schedule = schedule
           procs.set(next, make(next, started, launch, its, child))
@@ -3674,11 +3697,11 @@ function* runJob(
       catches: (signals: bigint) => { state.caught = signals },
       kill: (target: number, signal: number): number => {
         if (signal < 0 || signal > 64) return ERRNO_INVAL
-        if (target <= 0 || !schedule.has(target)) return ERRNO_SRCH
-        const other = procs.get(target)
-        // One that has ended takes no signal
-        if (signal === 0 || other === undefined) return 0
-        if (!queued(other, signal) && !SIGNALS_NOT_ENDING.has(signal)) {
+        const targets = schedule.targets(pid, target)
+        if (targets === null) return ERRNO_SRCH
+        for (const at of signal === 0 ? [] : targets) {
+          const other = procs.get(at)!
+          if (queued(other, signal) || SIGNALS_NOT_ENDING.has(signal)) continue
           if (other !== proc) finish(other, { exitCode: 0, signal })
           else {
             host.syncFuelFromWasm()

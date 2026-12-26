@@ -24,6 +24,7 @@ const ERRNO_NOTDIR = 54
 const ERRNO_ROFS = 69
 const ERRNO_NOSPC = 51
 
+const FILETYPE_UNKNOWN = 0
 const FILETYPE_CHARACTER_DEVICE = 2
 const FILETYPE_DIRECTORY = 3
 const FILETYPE_REGULAR_FILE = 4
@@ -32,13 +33,20 @@ const FILETYPE_SYMBOLIC_LINK = 7
 export interface WasiFilestatLike {
   readonly kind: 'file' | 'dir' | 'symlink' | 'device'
   readonly ino?: number
+  readonly mode?: number
   readonly size?: number
   readonly updatedAtMs?: number
   readonly mtimeNs?: bigint
 }
 
-/** Map a POSIX/Chronolog entry kind to its WASI `filetype` byte. */
-export function wasiFileType(kind: 'file' | 'dir' | 'symlink' | 'device'): number {
+/** The bits of a mode that say what a file is, and what they are for a FIFO: an empty file with these. */
+export const MODE_TYPE = 0o170000, MODE_FIFO = 0o010000
+export const isFifo = (entry: { readonly kind: string; readonly mode?: number | null } | null | undefined): boolean =>
+  entry?.kind === 'file' && ((entry.mode ?? 0) & MODE_TYPE) === MODE_FIFO
+
+/** Map a POSIX/Chronolog entry kind to its WASI `filetype` byte. Preview 1 has none for a FIFO. */
+export function wasiFileType(kind: 'file' | 'dir' | 'symlink' | 'device', mode?: number): number {
+  if (isFifo({ kind, ...(mode === undefined ? {} : { mode }) })) return FILETYPE_UNKNOWN
   return kind === 'device' ? FILETYPE_CHARACTER_DEVICE
     : kind === 'dir' ? FILETYPE_DIRECTORY
     : kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK
@@ -51,7 +59,7 @@ export function writeWasiFilestat(mem: Uint8Array, view: DataView, outPtr: numbe
   mem.fill(0, p, p + 64)
   view.setBigUint64(p, 1n, true) // dev
   view.setBigUint64(p + 8, BigInt(st.ino ?? 10), true) // ino
-  view.setUint8(p + 16, wasiFileType(st.kind))
+  view.setUint8(p + 16, wasiFileType(st.kind, st.mode))
   view.setBigUint64(p + 24, 1n, true) // nlink
   view.setBigUint64(p + 32, BigInt(st.size ?? 0), true) // size
   const ns = st.mtimeNs ?? BigInt(st.updatedAtMs ?? 0) * 1_000_000n

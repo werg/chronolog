@@ -60,7 +60,8 @@ const wasiExtParams = new Map<string, number>([
   ['sock_send_fds', 9], ['sock_recv_fds', 9],
   ['fd_stat', 2], ['path_stat', 5],
   ['tty_get', 2], ['tty_set', 3], ['sig_next', 1], ['proc_ids', 1], ['fork', 2], ['setsid', 1],
-  ['path_chmod', 4], ['fd_chmod', 2], ['proc_kill', 2], ['sig_catch', 2], ['fd_lock', 2],
+  ['proc_group', 2], ['setpgid', 2], ['tty_group', 2], ['tty_set_group', 2],
+  ['path_chmod', 4], ['fd_chmod', 2], ['path_mkfifo', 4], ['fifo_opened', 1], ['proc_kill', 2], ['sig_catch', 2], ['fd_lock', 2],
   ['thread_start', 1], ['thread_exit', 0], ['thread_interrupt', 1], ['futex_wait', 2], ['futex_wake', 2],
 ])
 export const PROC_IMPORT_MODULE = 'chronolog_proc'

@@ -100,8 +100,8 @@ topic answer.
   `topic_write`, `log_query`, `sql_query`, `source_query`, `sql_exec`, `source_push` and
   `spawn`. Answers come from the witness and are recorded in the read set exactly as the
   runtime records them.
-- **`wasi_ext`:** `pipe`, `dup2`, `posix_spawn` (file actions dup2, close, env, cwd), `fork`, `waitpid`, `setsid`,
-  `proc_ids`, `sig_next`, `tty_get` and `tty_set`, sockets with the descriptors that go over them, shared maps, `fd_stat`,
+- **`wasi_ext`:** `pipe`, `dup2`, `posix_spawn` (file actions dup2, close, env, cwd, group), `fork`, `waitpid`,
+  `proc_ids`, process groups and sessions, `sig_next`, `tty_get` and `tty_set`, FIFOs, sockets with the descriptors that go over them, shared maps, `fd_stat`,
   `path_stat`, `path_chmod` and `fd_chmod`, file locks and, where the descriptor sets `processes`, signals between processes.
   The processes of a job take turns as in the runtime: `schedule.rs` is `process-schedule.ts`, and `sockets.rs` the sockets
   of `wasi-ext.ts`, call for call ([WASI_PROCESSES.md](WASI_PROCESSES.md), "Who runs"). A process that waits is a

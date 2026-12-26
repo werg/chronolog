@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
@@ -57,13 +58,13 @@ function program(body: string): Uint8Array {
   } finally { module.dispose() }
 }
 
-async function run(body: string, posix = true, maxFuel = 1_000_000_000) {
+async function run(body: string | Uint8Array, posix = true, maxFuel = 1_000_000_000) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const result = await executeWasiProcV3({
     cas, partition: 'public', context: {}, inputs: { args: ['t'] },
     descriptor: {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(posix ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}),
-      program: casRef((await putBlobDag(cas, program(body), 'public')).hash), maxMemoryBytes: 1 << 20, maxFuel,
+      program: casRef((await putBlobDag(cas, typeof body === 'string' ? program(body) : body, 'public')).hash), maxMemoryBytes: 1 << 20, maxFuel,
     },
   })
   return result.output as { stdout: string; exitCode: number; signal?: number; usage: { wasmOps: number } }
@@ -208,4 +209,11 @@ it('sends a parent that takes SIGCHLD the end of a child, which ends another wai
   expect((await run(`(drop (call $catch (i32.const ${1 << 16}) (i32.const 0))) ${child('')} (call $wait ${PID}) ${taken} ${taken}`)).stdout).toBe('00 03 17 00 ')
   // One that does not take it hears nothing: the read is a deadlock
   expect(await run(body(0))).toEqual({ rejected: 'wasi:deadlock' })
+})
+
+/** The program of the process proofs (`proofs/wasi/fixtures/posix-v1/groups.wat`), which says what each number is. */
+const GROUPS = '01 01 02 01 02 01 71 63 28 71 59 59 00 71 00 15 00 15 71 10 10 05 05 71 09 63 00 15 15 71 '
+it('keeps process groups and sessions, and gives a signal to a whole group', async () => {
+  const groups = new Uint8Array(await readFile(new URL('../../../proofs/wasi/fixtures/posix-v1/groups.wasm', import.meta.url)))
+  expect(await run(groups)).toMatchObject({ stdout: GROUPS, signal: 15, exitCode: 143 })
 })

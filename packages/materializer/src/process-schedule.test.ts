@@ -233,6 +233,24 @@ describe('the schedule of a job', () => {
     expect([s.placeOf(part), s.setTerminal(part, part), s.setpgid(1, job, part)]).toEqual([{ group: part, session: part }, 'ENOTTY', 'EPERM'])
   })
 
+  it('starts a child in a process group, and says whom a signal is for', () => {
+    const s = new ProcessSchedule()
+    s.next()
+    const own = child(s, 1)
+    s.startsIn(own, 0)
+    expect([s.mayStartIn(own, own), s.mayStartIn(own, 0), s.mayStartIn(own, -1), s.mayStartIn(own, 99), s.mayStartIn(own, -2)]).toEqual([true, true, true, false, false])
+    const other = child(s, own)
+    s.startsIn(other, -1)
+    expect([s.placeOf(own), s.placeOf(other)]).toEqual([{ group: own, session: 1 }, { group: other, session: other }])
+    // A group of another session
+    expect(s.mayStartIn(own, other)).toBe(false)
+    const third = child(s, other)
+    // `other` sends last to itself; who has ended counts until its parent has asked, and takes nothing
+    expect([s.targets(other, 0), s.targets(other, -1), s.targets(third, -own), s.targets(1, 99), s.targets(1, -99)]).toEqual([[third, other], [own, third], [own], null, null])
+    s.end(third, exit(0))
+    expect([s.targets(1, third), s.targets(1, -other), s.placeOf(third)]).toEqual([[], [other], { group: other, session: other }])
+  })
+
   it('goes on with the rest of a turn that the end of a step cut, before all others', () => {
     const s = new ProcessSchedule()
     s.next()

@@ -7,7 +7,7 @@ import { PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, type OutsideWait, type Pipe
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AFNOSUPPORT = 5, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, SRCH = 71
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
-const NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, OPNOTSUPP = 58, DESTADDRREQ = 17, NOTTY = 59, PERM = 63, PIPE = 64
+const NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, OPNOTSUPP = 58, DESTADDRREQ = 17, NOTTY = 59, NXIO = 60, PERM = 63, PIPE = 64
 const MAX_FDS = 1024
 /** Room to close, move and open every descriptor. */
 const MAX_SPAWN_ACTIONS = 4 * MAX_FDS
@@ -100,7 +100,8 @@ interface PassedWith<F> {
 
 interface Endpoint<F = unknown> {
   readonly id: number
-  readonly kind: 'read' | 'write' | 'socket'
+  /** `both`: a FIFO that is open to read and to write. */
+  readonly kind: 'read' | 'write' | 'both' | 'socket'
   readonly domain: number
   readonly type: number
   refs: number
@@ -123,6 +124,13 @@ interface Endpoint<F = unknown> {
   /** The descriptors on their way to it, the first ones first, and how much has been read since there were any. */
   passed?: PassedWith<F>[]
   taken?: number
+  /** The path of the FIFO it is of, empty once that is removed. */
+  fifo?: string
+  /**
+   * Nobody has had the FIFO's other side open since this one is, and so its end of the pipe is kept: what is read waits for a
+   * writer. The number of a pipe that is written to by nobody once somebody has, for which `fifo_opened` waits.
+   */
+  alone?: number
 }
 
 /** The pipe ends and sockets of a job, as a checkpoint keeps them. */
@@ -222,6 +230,18 @@ export class LocalNetwork {
     return true
   }
 
+  /** Those of the FIFO at `path`. */
+  fifo(path: string): Endpoint[] { return [...this.endpoints.values()].filter(ep => ep.fifo === path) }
+  /** What was at `path` is removed or replaced: what comes there is another. */
+  removed(path: string): void {
+    this.locks.drop(path)
+    for (const ep of this.fifo(path)) ep.fifo = ''
+  }
+  /** What was at `from` or below it is at `to` now. */
+  moved(from: string, to: string): void {
+    for (const ep of this.endpoints.values()) if (ep.fifo === from || ep.fifo?.startsWith(`${from}/`) === true) ep.fifo = to + ep.fifo.slice(from.length)
+  }
+
   /** The descriptors on their way. */
   *passing(): Generator<Passed<unknown>> {
     if (this.underWay > 0) for (const { passed = [] } of this.endpoints.values()) for (const { fds } of passed) yield* fds
@@ -277,6 +297,7 @@ export class LocalNetwork {
       if (--ep.refs !== 0) continue
       this.endpoints.delete(id)
       if (ep.bound === true) this.#bound.delete(placeOf(ep, ep.address!))
+      ends.push(...aloneEnds(ep))
       for (const queued of ep.pending) less.push({ id: queued, kept: true })
       for (const { fds } of ep.passed ?? []) {
         this.underWay -= fds.length
@@ -289,6 +310,10 @@ export class LocalNetwork {
 
 /** Whether a poll asks of a pipe's end what the other end is for. All it can hear is that nobody has that any more. */
 const turned = ({ kind }: Endpoint, write: boolean): boolean => kind === (write ? 'read' : 'write')
+
+/** The ends that are kept for `ep` while it is alone at its FIFO. */
+const aloneEnds = ({ alone, kind, reads, writes }: Endpoint): PipeEnd[] => alone === undefined ? []
+  : [{ pipe: alone, end: 'write' }, kind === 'read' ? { pipe: reads!, end: 'write' } : { pipe: writes!, end: 'read' }]
 
 /** The pipe ends that a descriptor of `ep` holds. */
 function endsOf(ep: Endpoint | undefined): PipeEnd[] {
@@ -391,6 +416,8 @@ export interface ExtSpawnOptions {
   readonly maxFuel?: number
   readonly env?: Readonly<Record<string, string>>
   readonly cwd?: string
+  /** The process group the child starts in: one that is there, 0 for one of its own, or -1 for a session of its own. */
+  readonly group?: number
 }
 
 /** The terminal behind one open description: the host owns its size, mode and pending input. */
@@ -420,7 +447,7 @@ export interface ExtScheduler<F extends FileDescription> {
   readonly started?: () => number | { readonly pid: number } | undefined
   /** The process may wait for what is outside the job, so its host says how a poll waits. */
   readonly outside?: true
-  /** `kill` of a process of the job: an errno. A process that ends itself does not return. */
+  /** `kill` of a process or a process group of the job (`ProcessSchedule.targets`): an errno. A process that ends itself does not return. */
   readonly kill?: (pid: number, signal: number) => number
   /** The signals that the process takes itself (bit n-1 for signal n): a `kill` queues them for `sig_next`. */
   readonly catches?: (signals: bigint) => void
@@ -575,6 +602,11 @@ export class WasiExt<F extends FileDescription> {
   /** `transfer` for what has a pipe each way. `fds` go with it. What came with what was read goes to `came`; nobody gets it otherwise. */
   private stream(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, flags: number, fds: readonly Passed<unknown>[] = [], came?: (fds: readonly Passed<unknown>[]) => void): number {
     const pipe = write ? ep.writes : ep.reads
+    if (ep.alone !== undefined) {
+      // One that was opened without waiting for the other side waits here to write, and has nothing to read
+      if (write) { const rc = this.met(ep, !this.table.nonblock.has(fd)); if (rc !== 0) return rc }
+      else if (this.table.nonblock.has(fd)) { this.put(out, 0); return 0 }
+    }
     if (ep.kind === 'socket' && (ep.peerAddress === undefined || ep.backlog !== undefined)) return NOTCONN
     if (write && ep.domain === INET && ep.lost !== true && pipe !== undefined && !this.host.scheduler.schedule.state(pipe).readers) {
       ep.lost = true
@@ -591,6 +623,45 @@ export class WasiExt<F extends FileDescription> {
     // `sock_shutdown` has closed it
     if (write) return PIPE
     this.put(out, 0)
+    return 0
+  }
+
+  /** 0 once somebody has had the FIFO's other side open; until then the call waits. */
+  private met(ep: Endpoint, wait: boolean): number {
+    const { schedule, stop } = this.host.scheduler, { pid } = this.table
+    if (ep.alone === undefined) return 0
+    if (!wait || schedule.interrupted(pid) || this.signalled()) return AGAIN
+    schedule.waitFor(pid, [{ pipe: ep.alone, end: 'read' }])
+    return stop('again')
+  }
+
+  /**
+   * Opens the FIFO at `path` as `fd`, or answers an errno. It does not wait: a C library calls `fifo_opened` then, and for any
+   * other program the first read or write waits. All that are open at one time have one pipe.
+   */
+  openFifo(path: string, fd: number, reads: boolean, writes: boolean, nonblock: boolean): number {
+    const { schedule } = this.host.scheduler, { pid } = this.table, there = this.net.fifo(path)
+    const kind = !writes ? 'read' : reads ? 'both' : 'write'
+    const others = there.filter(ep => ep.kind === 'both' || ep.kind !== kind)
+    if (kind === 'write' && nonblock && others.length === 0) return NXIO
+    if (this.endpoints.size >= MAX_JOB_ENDPOINTS) return MFILE
+    const known = there[0]?.reads ?? there[0]?.writes, pipe = known ?? schedule.pipe(pid)
+    const ep = this.net.create(kind, { fifo: path, ...(kind === 'write' ? {} : { reads: pipe }), ...(kind === 'read' ? {} : { writes: pipe }) })
+    this.table.handles.set(fd, ep.id)
+    if (nonblock) this.table.nonblock.add(fd)
+    if (known !== undefined) for (const end of endsOf(ep)) schedule.open(pid, end)
+    if (kind !== 'both' && others.length === 0) {
+      ep.alone = schedule.pipe(pid)
+      for (const end of aloneEnds(ep)) schedule.keep(end)
+      for (const end of ['read', 'write'] as const) schedule.close(pid, { pipe: ep.alone, end })
+    }
+    // A new pipe has both its ends with who made it
+    if (known === undefined && kind !== 'both') schedule.close(pid, { pipe, end: kind === 'read' ? 'write' : 'read' })
+    for (const other of others) {
+      const ends = aloneEnds(other)
+      delete other.alone
+      for (const end of ends) schedule.leave(end)
+    }
     return 0
   }
 
@@ -742,13 +813,14 @@ export class WasiExt<F extends FileDescription> {
     if (args.length > limits.args) return INVAL
     const pid = replaces ? this.table.pid : schedule.nextPid
     const child = replaces ? this.table.replacement() : this.table.inherit(pid), view = this.view()
-    const options: { env?: Record<string, string>; cwd?: string; maxFuel?: number } = {}
+    const options: { env?: Record<string, string>; cwd?: string; maxFuel?: number; group?: number } = {}
     let runs = false
     try {
       // LE triples in caller order: (1, oldfd, newfd) dup2, (2, fd, 0) close,
       // (3, ptr, len) replace the environment with NUL-terminated KEY=VALUE entries,
       // (4, ptr, len) start in an absolute working directory,
-      // (5, lo, hi) let the child use that much fuel at most: a positive safe integer in two u32 words.
+      // (5, lo, hi) let the child use that much fuel at most: a positive safe integer in two u32 words,
+      // (6, group, 0) start in that process group, one of its own (0) or a session of its own (-1).
       for (let i = 0; i < count; i++) {
         const at = (actions >>> 0) + i * 12, op = view.getInt32(at, true)
         const from = view.getInt32(at + 4, true), to = view.getInt32(at + 8, true)
@@ -760,6 +832,9 @@ export class WasiExt<F extends FileDescription> {
           const maxFuel = (to >>> 0) * 2 ** 32 + (from >>> 0)
           rc = Number.isSafeInteger(maxFuel) && maxFuel > 0 ? 0 : INVAL
           options.maxFuel = maxFuel
+        } else if (op === 6 && !to && from >= -1 && !replaces) {
+          rc = schedule.mayStartIn(this.table.pid, from) ? 0 : PERM
+          options.group = from
         }
         else rc = INVAL
         if (rc) return rc
@@ -815,6 +890,9 @@ export class WasiExt<F extends FileDescription> {
     view.setBigUint64(p + 8, rights, true)
     return 0
   }
+
+  /** The path of the FIFO that `fd` is of, while it is there. */
+  fifoPath(fd: number): string | undefined { return this.endpoint(fd)?.fifo || undefined }
 
   /** Preview 1 `fd_fdstat_set_flags` for a pipe or socket: only whether it blocks can change. */
   setFlags(fd: number, flags: number): number {
@@ -1022,6 +1100,12 @@ export class WasiExt<F extends FileDescription> {
       this.put(ptr + 4, w)
       return 0
     },
+    /** Waits until somebody has had the other side of the FIFO `fd` open, as `open` does. */
+    fifo_opened: (fd: number) => {
+      this.host.charge()
+      const ep = this.endpoint(fd)
+      return ep === undefined ? BADF : this.met(ep, true)
+    },
     dup2: (from: number, to: number) => {
       this.host.charge()
       const old = this.table.files.get(to)
@@ -1177,6 +1261,41 @@ export class WasiExt<F extends FileDescription> {
       if (this.host.scheduler.schedule.setsid(this.table.pid) !== null) return PERM
       this.put(out, this.table.pid)
       return 0
+    },
+    /** The process group and session of a process, or of the one that asks (0). */
+    proc_group: (pid: number, out: number) => {
+      this.host.charge()
+      if (!this.valid(out, 8)) return FAULT
+      const place = this.host.scheduler.schedule.placeOf(pid || this.table.pid)
+      if (place === undefined) return SRCH
+      this.put(out, place.group)
+      this.put((out >>> 0) + 4, place.session)
+      return 0
+    },
+    /** Puts itself (0) or a child into a process group, or into one that it begins (0). */
+    setpgid: (pid: number, group: number) => {
+      this.host.charge()
+      if (group < 0) return INVAL
+      const target = pid || this.table.pid, refused = this.host.scheduler.schedule.setpgid(this.table.pid, target, group || target)
+      return refused === null ? 0 : refused === 'ESRCH' ? SRCH : PERM
+    },
+    /** The process group at the terminal, which only those of its session are told. */
+    tty_group: (fd: number, out: number) => {
+      this.host.charge()
+      const term = this.terminal(fd), { schedule } = this.host.scheduler
+      if (typeof term === 'number') return term
+      if (!this.valid(out, 4)) return FAULT
+      if (schedule.placeOf(this.table.pid)!.session !== 1) return NOTTY
+      this.put(out, schedule.terminal)
+      return 0
+    },
+    tty_set_group: (fd: number, group: number) => {
+      this.host.charge()
+      const term = this.terminal(fd)
+      if (typeof term === 'number') return term
+      if (group <= 0) return INVAL
+      const refused = this.host.scheduler.schedule.setTerminal(this.table.pid, group)
+      return refused === null ? 0 : refused === 'ENOTTY' ? NOTTY : PERM
     },
     sock_open: (domain: number, type: number, out: number) => {
       this.host.charge()

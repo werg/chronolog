@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.js'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { FuelMeter } from './fuel.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'

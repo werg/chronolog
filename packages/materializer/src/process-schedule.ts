@@ -519,14 +519,35 @@ export class ProcessSchedule {
   setpgid(pid: number, target: number, group: number): 'ESRCH' | 'EPERM' | null {
     const { session } = this.#one(pid), p = this.#procs.get(target)
     if (p === undefined || p.end !== null || (target !== pid && p.parent !== pid)) return 'ESRCH'
-    if (p.session !== session || p.session === target || (group !== target && !this.members(group).some(at => this.#procs.get(at)!.session === session))) return 'EPERM'
+    if (p.session !== session || p.session === target || (group !== target && !this.#within(session, group))) return 'EPERM'
     p.group = group
     return null
   }
-  /** The process group and session of `pid`; undefined once it has ended. */
+  /** Whether the process group `group` has a process that lives in `session`. */
+  #within(session: number, group: number): boolean { return this.members(group).some(at => this.#procs.get(at)!.session === session) }
+  /** Whether `pid` may start a child in the process group `group` (`startsIn`). */
+  mayStartIn(pid: number, group: number): boolean { return group === 0 || group === -1 || this.#within(this.#one(pid).session, group) }
+  /** `child` has just started: into the process group `group`, or one of its own (0), or a session of its own (-1). */
+  startsIn(child: number, group: number): void {
+    const p = this.#one(child)
+    p.group = group > 0 ? group : child
+    if (group === -1) p.session = child
+  }
+  /**
+   * Whom a signal is for that `pid` sends to `to`, as `kill` has it: a process, the group of `pid` (0), all but `pid` and the first (-1), or
+   * the group -`to`. Those that live, by PID and `pid` last, since it may end. Null where nobody is, not even one that has ended and nobody has asked about.
+   */
+  targets(pid: number, to: number): number[] | null {
+    const group = to === 0 ? this.#one(pid).group : -to
+    const all = to > 0 ? this.#procs.has(to) ? [to] : [] : [...this.#procs.values()].filter(p => to === -1 ? p.pid !== pid && p.pid !== 1 : p.group === group).map(p => p.pid).sort(byPid)
+    if (all.length === 0) return null
+    const live = all.filter(at => this.#procs.get(at)!.end === null)
+    return live.includes(pid) ? [...live.filter(at => at !== pid), pid] : live
+  }
+  /** The process group and session of `pid`; undefined once it has ended and been asked about. */
   placeOf(pid: number): { readonly group: number; readonly session: number } | undefined {
     const p = this.#procs.get(pid)
-    return p === undefined || p.end !== null ? undefined : { group: p.group, session: p.session }
+    return p === undefined ? undefined : { group: p.group, session: p.session }
   }
   /** Those that live of a process group, by PID. */
   members(group: number): number[] { return [...this.#procs.values()].filter(p => p.end === null && p.group === group).map(p => p.pid).sort(byPid) }
@@ -536,7 +557,7 @@ export class ProcessSchedule {
   /** `pid` puts a process group of its session at the terminal, which is that of the first session. */
   setTerminal(pid: number, group: number): 'ENOTTY' | 'EPERM' | null {
     if (this.#one(pid).session !== 1) return 'ENOTTY'
-    if (!this.members(group).some(at => this.#procs.get(at)!.session === 1)) return 'EPERM'
+    if (!this.#within(1, group)) return 'EPERM'
     this.#terminal = group
     return null
   }

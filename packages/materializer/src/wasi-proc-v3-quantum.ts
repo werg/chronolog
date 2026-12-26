@@ -54,7 +54,7 @@ import {
 } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
 import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
-import { baseDirectory, isRoot, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, isRoot, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
@@ -286,7 +286,7 @@ interface StoredWasiHostState {
 
 /** Whether every file `state` keeps has its content among the checkpoint's `links`, or is opened again where it is. */
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
-  return Object.values(state.modes ?? {}).every(isMode) && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
+  return Object.values(state.modes ?? {}).every(isFileMode) && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
     [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
     (state.openFds ?? []).every((fd, at, all) => fd.content !== undefined ? isStoredContent(fd.content, links)
       : fd.contentOf !== undefined ? all.slice(0, at).some(earlier => earlier.fd === fd.contentOf && earlier.path === fd.path)
@@ -1667,6 +1667,8 @@ const FILE_MODE = 0o644, DIR_MODE = 0o755
 /** The mode of a file that was given none: a linked program can be run, as in a one-shot run. */
 const newMode = (file: PagedFile): number => file.isProgram ? 0o755 : FILE_MODE
 const isMode = (mode: unknown): mode is number => typeof mode === 'number' && Number.isInteger(mode) && mode >= 0 && mode <= 0o777
+/** A file's mode, which also says whether it is a FIFO. */
+const isFileMode = (mode: unknown): mode is number => typeof mode === 'number' && isMode(mode >= MODE_FIFO ? mode - MODE_FIFO : mode)
 /** A modification time as a drive entry has it (vfs `utimes`): nanoseconds in decimal. */
 const isFileTime = (time: unknown): time is string => typeof time === 'string' && /^(?:0|[1-9][0-9]{0,18})$/u.test(time)
 /** A file of `/tmp`, and what it counts toward the cap. */
@@ -1711,7 +1713,7 @@ async function readProcTmp(store: PagedFileStore, ref: string, cap: number): Pro
     if (!Array.isArray(row) || row.length !== 7 || !entry(row[0], row[1], prev) || tmp.dirs.has(row[0])) return null
     const [path, ino, ref, size, stored, mode, time] = row as [string, number, ...unknown[]]
     const program = mode === 'program', content = { size, stored, ...(program ? { program } : {}), [(size as number) > BLOB_FILE_MAX_BYTES ? 'pageRoot' : 'ref']: ref }
-    if ((mode !== null && !program && !isMode(mode)) || !isFileTime(time) || !isStoredContent(content, links) || (total += content.stored) > cap) return null
+    if ((mode !== null && !program && !isFileMode(mode)) || !isFileTime(time) || !isStoredContent(content, links) || (total += content.stored) > cap) return null
     tmp.files.set(prev = path, { file: keptFile(content, store), stored: content.stored, ino, mode: program ? null : mode, mtimeNs: BigInt(time) })
     inodes.add(ino)
   }
@@ -2181,16 +2183,16 @@ function buildQuantumWasiHost(init: {
   /** `proc_kill`, as in a one-shot run. */
   const kill = (target: number, signal: number): number => {
     if (signal < 0 || signal > 64) return 28 // EINVAL
-    if (target <= 0 || !schedule.has(target)) return 71 // ESRCH
-    const other = processes.get(target)
-    // One that has ended takes no signal
-    if (signal === 0 || other === undefined) return 0
-    if (!queued(other, signal) && !SIGNALS_NOT_ENDING.has(signal)) {
+    const targets = schedule.targets(me.pid, target)
+    if (targets === null) return 71 // ESRCH
+    for (const pid of signal === 0 ? [] : targets) {
+      const other = processes.get(pid)!
+      if (queued(other, signal) || SIGNALS_NOT_ENDING.has(signal)) continue
       if (other === me) throw new WasmContinuationExitSignal(128 + signal, signal)
       const self = me
-      end(target, { exitCode: 0, signal })
+      end(pid, { exitCode: 0, signal })
       me = self
-      ended.push({ pid: target, signal })
+      ended.push({ pid, signal })
     }
     return 0
   }
@@ -2573,10 +2575,11 @@ function buildQuantumWasiHost(init: {
   /** An open descriptor of a file removed or replaced keeps the bytes it has, apart from the tree. */
   const detachFds = (full: string): void => {
     for (const fd of liveFds()) if (fd.path === full) fd.detached = true
-    net.locks.drop(full)
+    net.removed(full)
   }
   /** Descriptors open at `from` or below it follow it to `to`. */
   const moveFds = (from: string, to: string): void => {
+    net.moved(from, to)
     for (const fd of liveFds()) {
       if (fd.path === from) fd.path = to
       else if (fd.path.startsWith(from + '/')) fd.path = to + fd.path.slice(from.length)
@@ -2675,9 +2678,10 @@ function buildQuantumWasiHost(init: {
     quantumTimes.delete(sub)
   }
   /** The mode, or the modification time (now without one), of what is at `full`: 0 or the errno. */
-  const setMode = (full: string, mode: number): number => {
-    if (mode > 0o777) return 28
+  const setMode = (full: string, bits: number, type?: number): number => {
+    if (bits > 0o777) return 28
     const inTmp = tmpSub(full), sub = stripMnt(full)
+    const mode = bits | (type ?? (isFifo(inTmp !== null ? tmpStat(inTmp) : sub !== null && allowed(full) ? stat(sub) : null) ? MODE_FIFO : 0))
     if (inTmp !== null && inTmp !== '/') {
       const kept = tmp.files.get(inTmp), dir = tmp.dirs.get(inTmp)
       if (kept !== undefined) tmp.files.set(inTmp, { ...kept, mode })
@@ -2717,6 +2721,42 @@ function buildQuantumWasiHost(init: {
     times.set(sub, String(mtimeNs))
     quantumTimes.add(sub)
     pathChanged()
+    return 0
+  }
+  /** A FIFO at `full`, where nothing is: 0 or the errno. */
+  const makeFifo = (full: string, mode: number): number => {
+    const inTmp = tmpSub(full), sub = stripMnt(full)
+    if (mode > 0o777) return 28
+    if (inTmp !== null) {
+      if (tmpStat(inTmp) !== null) return 20
+      const placed = tmpPlace(inTmp)
+      if (placed !== 0) return placed
+      tmpPut(inTmp, emptyFile())
+      return setMode(full, mode, MODE_FIFO)
+    }
+    if (ChronologFs.split(full) !== null) return chronologFs?.stat(full) == null ? 63 : 20
+    if (sub === null) return kindAt(full) === null ? 69 : 20
+    if (!allowed(full)) return ERRNO_NOTCAPABLE
+    if (stat(sub) !== null) return 20
+    const parent = sub.slice(0, sub.lastIndexOf('/')) || '/'
+    if (allowed(mountPath(parent))) {
+      const kind = stat(parent)?.kind
+      if (kind !== 'dir') return kind === undefined ? 44 : 54
+    }
+    const content = emptyFile()
+    written(sub, content)
+    deleted.delete(sub)
+    flush({ kind: 'file', path: full, data: new Uint8Array(0), content, offset: 0, writable: true, append: false, dirty: true })
+    return setMode(full, mode, MODE_FIFO)
+  }
+  /** `path_open` of the FIFO at `full`. */
+  const openFifo = (full: string, rights: bigint, fdflags: number, outFdPtr: number): number => {
+    const fd = me.ext.table.openSlot(me.nextFd)
+    if (fd < 0) return 33
+    const rc = me.ext.openFifo(full, fd, (rights & 2n) !== 0n || rights === 0n, opensToWrite(rights), (fdflags & 4) !== 0)
+    if (rc !== 0) return rc
+    me.nextFd = fd + 1
+    dv().setUint32(outFdPtr >>> 0, fd, true)
     return 0
   }
   /** Resize a file: what it gains costs what writing it would, though it takes no room. */
@@ -2847,6 +2887,7 @@ function buildQuantumWasiHost(init: {
           }
           const pid = schedule.start(me.pid, { ends: child.pipeEnds() })
           if (typeof pid === 'string') return pid === 'EAGAIN' ? 6 : 48
+          if (options.group !== undefined) schedule.startsIn(pid, options.group)
           addProcess(pid, launch, child)
           me.starts = { pid, program, ...most }
           return 0
@@ -2951,7 +2992,14 @@ function buildQuantumWasiHost(init: {
     return file === undefined ? entry : { ...entry, mode: newMode(file) }
   }
   const fdStat = (fd: number, outPtr: number, extended = false) => {
-    if (me.ext.table.handles.has(fd)) return me.ext.filestat(fd, outPtr, extended)
+    if (me.ext.table.handles.has(fd)) {
+      const fifo = me.ext.fifoPath(fd), inTmp = fifo === undefined ? null : tmpSub(fifo), sub = fifo === undefined ? null : stripMnt(fifo)
+      const there = inTmp !== null ? tmpStat(inTmp) : sub !== null && allowed(fifo!) ? stat(sub) : null
+      if (there === null) return me.ext.filestat(fd, outPtr, extended)
+      if (extended) writePosixMode(dv(), outPtr, there)
+      writeFilestat(outPtr, there)
+      return 0
+    }
     const entry = me.ext.table.files.get(fd)
     if (isStdio(entry) || entry?.kind === 'chronolog' || entry?.kind === 'device') return deviceStat(outPtr, entry!.kind === 'device' ? deviceInode(entry!.path)! : 0, extended)
     if (entry === undefined) return 8
@@ -3365,6 +3413,7 @@ function buildQuantumWasiHost(init: {
         if (existing === null && tmpPlace(inTmp) !== 0) return tmpPlace(inTmp)
         const sealed = keptFromWriting(existing)
         if (sealed && (trunc || (rights & 64n) !== 0n)) return 2 // EACCES
+        if (isFifo(existing)) return openFifo(full, rights, fdflags, outFdPtr)
         const fd = me.ext.table.openSlot(me.nextFd)
         if (fd < 0) return 33
         const kind = existing?.kind === 'dir' ? 'dir' : 'file'
@@ -3424,6 +3473,7 @@ function buildQuantumWasiHost(init: {
       const kind = existing?.kind === 'dir' ? 'dir' : 'file'
       const sealed = keptFromWriting(existing)
       if (sealed && (trunc || (rights & 64n) !== 0n)) return 2 // EACCES
+      if (isFifo(existing)) return openFifo(full, rights, fdflags, outFdPtr)
       if (existing !== null && !trunc && (rights & 2n) !== 0n) readFiles.add(sub)
       const dirty = existing === null || trunc, now = () => dirty ? emptyFile() : driveFile(sub, existing)
       const content = kind === 'dir' ? undefined : openContent(full, trunc ? undefined : now) ?? now()
@@ -3656,7 +3706,7 @@ function buildQuantumWasiHost(init: {
       if (entry.kind !== 'dir' && entry.kind !== 'preopen') return 54
       if (cookie < 0n) return 28
       const sub = stripMnt(entry.path)
-      const items = new Map<string, { readonly kind: VfsEntry['kind'] | 'device'; readonly path?: string; readonly ino?: number }>()
+      const items = new Map<string, { readonly kind: VfsEntry['kind'] | 'device'; readonly path?: string; readonly ino?: number; readonly mode?: number }>()
       if (inTmp !== null) {
         if (tmpStat(inTmp)?.kind !== 'dir') return 44
         const prefix = inTmp === '/' ? '/' : inTmp + '/'
@@ -3702,7 +3752,7 @@ function buildQuantumWasiHost(init: {
         view.setBigUint64(0, BigInt(i + 1), true)
         view.setBigUint64(8, BigInt(child.ino ?? 10), true)
         view.setUint32(16, bytes.byteLength, true)
-        view.setUint8(20, wasiFileType(child.kind))
+        view.setUint8(20, wasiFileType(child.kind, child.mode))
         for (const part of [header, bytes]) {
           const take = Math.min(part.byteLength, cap - used)
           u8().set(part.subarray(0, take), (bufPtr >>> 0) + used)
@@ -3957,9 +4007,14 @@ function buildQuantumWasiHost(init: {
           const full = resolveRel(dirFd, ptr, len, full => full)
           return typeof full === 'number' ? full : setMode(full, mode >>> 0)
         },
+        path_mkfifo: (dirFd: number, ptr: number, len: number, mode: number) => {
+          const full = resolveRel(dirFd, ptr, len, full => kindAt(full) === null ? 44 : 20)
+          return typeof full === 'number' ? full : makeFifo(full, mode >>> 0)
+        },
         fd_chmod: (fd: number, mode: number) => {
           charge()
-          const entry = me.ext.table.files.get(fd)
+          const entry = me.ext.table.files.get(fd), fifo = me.ext.fifoPath(fd)
+          if (fifo !== undefined) return setMode(fifo, mode >>> 0)
           return entry === undefined ? 8 : mode >>> 0 > 0o777 ? 28 : entry.detached ? 0 : setMode(entry.path, mode)
         } },
     }
