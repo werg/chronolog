@@ -13,12 +13,13 @@ import { otherBuild, portProtocol } from './port-protocol.js'
 import { assertKnownOptions, optionKeys, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { grantsHeld } from './grants-held.js'
 import type { ApprovalRule, InviteRegister, ReleaseRegister } from './datalog-authority.js'
-import type { BlobReference, ContentGetOptions } from './content.js'
+import type { BlobReference } from './content.js'
 import type { LogJoin } from './log-entrance.js'
 import type {
   LogApplicationSession,
   LogApplicationStatus,
   LogChange,
+  LogContentGetOptions,
   LogContentPutOptions,
   LogEvents,
   LogHistoryPage,
@@ -122,13 +123,13 @@ type OwnerMessage =
       readonly topics: Readonly<Record<string, unknown>>
       readonly lastOps: Readonly<Record<string, string | null>>
       readonly topicRoots?: Readonly<Record<string, string | null>>
-      readonly grants: Readonly<Record<string, readonly string[]>>
+      readonly grants?: Readonly<Record<string, readonly string[]>>
     }
   | {
       readonly protocol: typeof LOG_OWNER_PROTOCOL
       readonly event: 'status'
       readonly status: LogApplicationStatus
-      readonly grants: Readonly<Record<string, readonly string[]>>
+      readonly grants?: Readonly<Record<string, readonly string[]>>
     }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'extension'; readonly message: unknown }
   /** The next of what a client reads as it comes (`signals.subscribe`, `deviceNumbers`), or why no more does. */
@@ -186,9 +187,51 @@ function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Re
   return out
 }
 
+const EMPTY_GRANTS: Readonly<Record<string, readonly string[]>> = Object.freeze({})
+
 function grantsOf(session: LogApplicationSession): Record<string, readonly string[]> {
-  return { ...(session.session.authority?.grants(Number.MAX_SAFE_INTEGER) ?? {}) }
+  return { ...(session.session.authority?.grants(Number.MAX_SAFE_INTEGER) ?? EMPTY_GRANTS) }
 }
+
+const TRANSFER_REPLY = Symbol('chronolog.logOwner.transferReply')
+
+interface TransferReply {
+  readonly [TRANSFER_REPLY]: true
+  readonly value: unknown
+  readonly transfer: Transferable[]
+}
+
+const isTransferReply = (value: unknown): value is TransferReply =>
+  value !== null && typeof value === 'object' && TRANSFER_REPLY in value
+
+/** True iff `bytes` exclusively spans its entire non-empty `ArrayBuffer` (not a subarray or `SharedArrayBuffer`). */
+function isStandaloneBuffer(bytes: Uint8Array): bytes is Uint8Array<ArrayBuffer> {
+  return bytes.buffer instanceof ArrayBuffer
+    && bytes.byteOffset === 0
+    && bytes.byteLength === bytes.buffer.byteLength
+    && bytes.byteLength > 0
+}
+
+/**
+ * Prepare a newly-allocated, sender-unshared `Uint8Array` for zero-copy `MessagePort` transfer.
+ * Subarray views (e.g. range slices or private envelopes) and already-seen buffers are compacted
+ * via `.slice()` so `postMessage` never detaches an outer/shared buffer or duplicates a transfer entry.
+ */
+function ownForTransfer(bytes: Uint8Array, transfer: Transferable[], seen: Set<ArrayBuffer>): Uint8Array {
+  if (bytes.byteLength === 0) return bytes
+  const owned: Uint8Array<ArrayBuffer> = isStandaloneBuffer(bytes) && !seen.has(bytes.buffer)
+    ? bytes
+    : bytes.slice()
+  seen.add(owned.buffer)
+  transfer.push(owned.buffer)
+  return owned
+}
+
+const withTransfer = (value: unknown, transfer: Transferable[]): TransferReply => ({
+  [TRANSFER_REPLY]: true,
+  value,
+  transfer,
+})
 
 const codeOf = (err: unknown): string => {
   const code = (err as { code?: unknown } | null)?.code
@@ -333,16 +376,28 @@ export function serveLogApplication(
     aborts.set(token, controller)
     try { return await run({ signal: controller.signal }) } finally { aborts.delete(token) }
   }
+  /** Last authority grants table reference sent to this client; unchanged tables are omitted on events. */
+  let lastSentGrants: Readonly<Record<string, readonly string[]>> | undefined
+  const currentGrants = (): Readonly<Record<string, readonly string[]>> =>
+    session.session.authority?.grants(Number.MAX_SAFE_INTEGER) ?? EMPTY_GRANTS
+  const grantsIfChanged = (): Record<string, readonly string[]> | undefined => {
+    const current = currentGrants()
+    if (current === lastSentGrants) return undefined
+    lastSentGrants = current
+    return { ...current }
+  }
   const methods: Record<string, (...args: never[]) => unknown> = {
     snapshot: (): Snapshot => {
       const names = session.session.topicNames()
       const topics = topicValues(names)
+      const current = currentGrants()
+      lastSentGrants = current
       return {
       logId: session.logId,
       publicKeyHex: session.publicKeyHex,
       topics,
       lastOps: lastOpsOf(session, names),
-      grants: grantsOf(session),
+      grants: { ...current },
       revision: session.revision,
       status: session.status,
       }
@@ -493,7 +548,15 @@ export function serveLogApplication(
     'branch.exportCas': async (id: number, roots: readonly string[], exportOptions?: LogBranchExportCasOptions) => {
       const b = logBranch(id)
       if (typeof b.exportCas !== 'function') throw new SessionError('BRANCH_EXPORT_UNSUPPORTED')
-      return b.exportCas(roots, exportOptions)
+      const nodes = await b.exportCas(roots, exportOptions)
+      const transfer: Transferable[] = []
+      const seen = new Set<ArrayBuffer>()
+      const out = nodes.map(node => ({
+        hash: node.hash,
+        bytes: ownForTransfer(node.bytes, transfer, seen),
+        partition: node.partition,
+      }))
+      return withTransfer(out, transfer)
     },
     'branch.publish': async (id: number, publishOptions?: Parameters<LogBranch['publish']>[0]) => {
       const b = logBranch(id)
@@ -539,7 +602,13 @@ export function serveLogApplication(
     'network.pause': () => session.network.pause(),
     'network.resume': () => session.network.resume(),
     'content.put': (bytes: Uint8Array, putOptions?: LogContentPutOptions) => session.content.put(bytes, putOptions),
-    'content.get': (target: BlobReference | string, getOptions?: ContentGetOptions) => session.content.get(target, getOptions),
+    'content.get': async (target: BlobReference | string, getOptions?: LogContentGetOptions) => {
+      const bytes = await session.content.get(target, getOptions)
+      if (bytes === null) return null
+      const transfer: Transferable[] = []
+      const owned = ownForTransfer(bytes, transfer, new Set())
+      return withTransfer(owned, transfer)
+    },
     'content.has': (target: BlobReference | string) => session.content.has(target),
     'content.pin': (target: BlobReference | string) => session.content.pin(target),
     'content.unpin': (target: BlobReference | string) => session.content.unpin(target),
@@ -553,7 +622,32 @@ export function serveLogApplication(
     deviceNumbers: (subscription: number) => sendEach(subscription, signal => session.deviceNumbers({ signal })),
     releases: () => session.releases(),
     history: (params?: Parameters<LogApplicationSession['history']>[0]) => session.history(params ?? {}),
-    exportHistory: (request: LogHistoryRequest) => session.exportHistory(request),
+    exportHistory: async (request: LogHistoryRequest) => {
+      const exported = await session.exportHistory(request)
+      const transfer: Transferable[] = []
+      const seen = new Set<ArrayBuffer>()
+      // Facts and keys may alias buffers held in RAM by `session.entries` / `session.keyOf`;
+      // protect them from ever being transferred/detached.
+      for (const fact of exported.facts) {
+        if (fact.entry.buffer instanceof ArrayBuffer) seen.add(fact.entry.buffer)
+        if (fact.contents !== undefined && fact.contents.buffer instanceof ArrayBuffer) seen.add(fact.contents.buffer)
+      }
+      const runs = exported.runs.map(run => ({
+        ...run,
+        entries: run.entries.map(item => item.entry === undefined
+          ? item
+          : { ...item, entry: ownForTransfer(item.entry, transfer, seen) }),
+      }))
+      const votes = exported.votes === undefined
+        ? undefined
+        : exported.votes.map(vote => ownForTransfer(vote, transfer, seen))
+      const value: LogHistoryExport = {
+        ...exported,
+        runs,
+        ...(votes !== undefined ? { votes } : {}),
+      }
+      return withTransfer(value, transfer)
+    },
     simulate: (submission: Parameters<LogApplicationSession['simulate']>[0], token?: number) =>
       withAbort(token, signal => session.simulate({ ...submission, ...signal })),
     // A client's AbortSignal for a submit or simulate it made with `token` (a port cannot carry one).
@@ -631,7 +725,13 @@ export function serveLogApplication(
     },
     derivationEvidence: () => session.derivationEvidence,
     'previews.list': (topic: string, previewOptions?: { readonly author?: string }) => session.previews.list(topic, previewOptions),
-    'previews.read': (preview: PreviewAttachment) => session.previews.read(preview),
+    'previews.read': async (preview: PreviewAttachment) => {
+      const bytes = await session.previews.read(preview)
+      if (bytes === null) return null
+      const transfer: Transferable[] = []
+      const owned = ownForTransfer(bytes, transfer, new Set())
+      return withTransfer(owned, transfer)
+    },
     'demand.observe': (target: DemandTarget) => holdLease(session.demand.observe(target)),
     'demand.act': async (target: DemandTarget) => holdLease(await session.demand.act(target)),
     'demand.verify': (target?: DemandTarget) => session.demand.verify(target),
@@ -674,9 +774,15 @@ export function serveLogApplication(
     void (async () => {
       try {
         const args = Array.isArray(req.args) ? req.args as readonly unknown[] : []
-        const value = await (fn as (...a: readonly unknown[]) => unknown)(...(args.some(asksSomebody) ? (await approverPort()).receiveApprover(args) : args))
+        const raw = await (fn as (...a: readonly unknown[]) => unknown)(...(args.some(asksSomebody) ? (await approverPort()).receiveApprover(args) : args))
         // A result that cannot be cloned must reject the call, not leave it pending.
-        port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value } satisfies OwnerMessage)
+        if (isTransferReply(raw)) {
+          const message: OwnerMessage = { protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value: raw.value }
+          if (raw.transfer.length > 0) port.postMessage(message, raw.transfer)
+          else port.postMessage(message)
+        } else {
+          port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value: raw } satisfies OwnerMessage)
+        }
       } catch (err) {
         post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: false, code: codeOf(err), details: errorDetails(err), message: err instanceof Error ? err.message : String(err) })
       }
@@ -684,9 +790,26 @@ export function serveLogApplication(
   }
   port.addEventListener('message', onMessage)
   port.start?.()
-  const stopChange = session.onChange(change =>
-    post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicValues(change.changedTopics), lastOps: lastOpsOf(session, change.changedTopics), grants: grantsOf(session) }))
-  const stopStatus = session.onStatus(status => post({ protocol: LOG_OWNER_PROTOCOL, event: 'status', status, grants: grantsOf(session) }))
+  const stopChange = session.onChange(change => {
+    const grants = grantsIfChanged()
+    post({
+      protocol: LOG_OWNER_PROTOCOL,
+      event: 'change',
+      change,
+      topics: topicValues(change.changedTopics),
+      lastOps: lastOpsOf(session, change.changedTopics),
+      ...(grants !== undefined ? { grants } : {}),
+    })
+  })
+  const stopStatus = session.onStatus(status => {
+    const grants = grantsIfChanged()
+    post({
+      protocol: LOG_OWNER_PROTOCOL,
+      event: 'status',
+      status,
+      ...(grants !== undefined ? { grants } : {}),
+    })
+  })
   const stopExtension = extensions?.subscribe?.(message => post({ protocol: LOG_OWNER_PROTOCOL, event: 'extension', message }))
   const stopPresence = session.presence.onChange(entries => post({ protocol: LOG_OWNER_PROTOCOL, event: 'presence', entries, members: session.presence.members(), state: session.presence.state }))
   const stopPeers = session.peers.onChange(peers => post({ protocol: LOG_OWNER_PROTOCOL, event: 'peers', enabled: session.peers.enabled, peers }))
@@ -858,7 +981,7 @@ export interface RemoteLogApplication {
   joinBranch(genesis: DomainLogGenesis): Promise<RemoteLogBranch>
   readonly content: {
     put(bytes: Uint8Array, options?: LogContentPutOptions): Promise<BlobReference>
-    get(target: BlobReference | string, options?: ContentGetOptions): Promise<Uint8Array | null>
+    get(target: BlobReference | string, options?: LogContentGetOptions): Promise<Uint8Array | null>
     has(target: BlobReference | string): Promise<boolean>
     pin(target: BlobReference | string): Promise<void>
     unpin(target: BlobReference | string): Promise<void>
@@ -1016,12 +1139,25 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     if (m.protocol !== LOG_OWNER_PROTOCOL) return
     if ('event' in m) {
       if (m.event === 'change') {
-        topics = { ...topics, ...m.topics }
-        lastOps = { ...lastOps, ...m.lastOps }
+        const hasTopicUpdates = Object.keys(m.topics).length > 0
+        const hasLastOpUpdates = Object.keys(m.lastOps).length > 0
+        let nextTopics = hasTopicUpdates ? { ...topics, ...m.topics } : topics
+        let nextLastOps = hasLastOpUpdates ? { ...lastOps, ...m.lastOps } : lastOps
         for (const name of m.change.changedTopics) {
-          if (!Object.hasOwn(m.lastOps, name)) { delete topics[name]; delete lastOps[name] }
+          if (!Object.hasOwn(m.lastOps, name)) {
+            if (Object.hasOwn(nextTopics, name)) {
+              if (nextTopics === topics) nextTopics = { ...topics }
+              delete nextTopics[name]
+            }
+            if (Object.hasOwn(nextLastOps, name)) {
+              if (nextLastOps === lastOps) nextLastOps = { ...lastOps }
+              delete nextLastOps[name]
+            }
+          }
         }
-        grants = m.grants
+        topics = nextTopics
+        lastOps = nextLastOps
+        if (m.grants !== undefined) grants = m.grants
         revision = m.change.revision
         each(changeListeners, m.change)
       } else if (m.event === 'extension') {
@@ -1045,7 +1181,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         branchChangeListeners.get(m.branchId)?.(m.pending)
       } else {
         // Membership changes (a join, a removal) arrive with the status that follows them
-        grants = m.grants
+        if (m.grants !== undefined) grants = m.grants
         status = m.status
         each(statusListeners, status)
       }
@@ -1060,12 +1196,15 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   port.addEventListener('message', onMessage)
   port.start?.()
 
-  const call = <T>(method: string, ...args: unknown[]): Promise<T> => {
+  const callWithTransfer = <T>(method: string, transfer: Transferable[], ...args: unknown[]): Promise<T> => {
     if (lifetime.signal.aborted) return Promise.reject(Object.assign(new Error('LOG_OWNER_CLOSED'), { code: 'LOG_OWNER_CLOSED' }))
     const id = nextId++
     return new Promise<T>((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
-      const send = (sent: { readonly args: readonly unknown[]; readonly ports: MessagePort[] }): void => { port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args: sent.args } satisfies Request, sent.ports) }
+      const send = (sent: { readonly args: readonly unknown[]; readonly ports: MessagePort[] }): void => {
+        const list: Transferable[] = sent.ports.length > 0 ? [...sent.ports, ...transfer] : transfer
+        port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args: sent.args } satisfies Request, list)
+      }
       const failed = (error: unknown): void => { pending.delete(id); reject(error) }
       try {
         if (args.some(asksSomebody)) approverPort().then(({ sendApprover }) => send(sendApprover(args))).catch(failed)
@@ -1073,6 +1212,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       } catch (error) { failed(error) }
     })
   }
+  const call = <T>(method: string, ...args: unknown[]): Promise<T> => callWithTransfer<T>(method, [], ...args)
 
   /** What the owner gives one after the other for `method`, until `signal`. */
   async function* eachNext<T>(signal: AbortSignal | undefined, method: string, ...args: unknown[]): AsyncGenerator<T> {
@@ -1527,8 +1667,16 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       return wrapRemoteBranch(await call<OpenedRemoteBranch>('branch.join', genesis))
     },
     content: {
-      // An AbortSignal cannot cross the port: it is honored here, and the call goes without it
-      put: (bytes, putOptions) => abortable(putOptions?.signal, () => call('content.put', bytes, withoutSignal(putOptions))),
+      // An AbortSignal cannot cross the port: it is honored here, and the call goes without it.
+      // Clone-and-transfer keeps the caller's input buffer non-detached while avoiding structured-cloning
+      // an oversized backing buffer when `bytes` is a subarray view.
+      put: (bytes, putOptions) => abortable(putOptions?.signal, () => {
+        if (bytes instanceof Uint8Array && bytes.byteLength > 0) {
+          const copy = bytes.slice()
+          return callWithTransfer('content.put', [copy.buffer], copy, withoutSignal(putOptions))
+        }
+        return call('content.put', bytes, withoutSignal(putOptions))
+      }),
       get: (target, getOptions) => abortable(getOptions?.signal, () => call('content.get', target, withoutSignal(getOptions))),
       has: target => call('content.has', target),
       pin: target => call('content.pin', target),
