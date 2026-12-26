@@ -18,10 +18,10 @@
  * the device was closed, then reopen).
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
-import '../tools/lib/contain-tmp.mjs'
+import '../tools/lib/contain-tmp.ts'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { rmSync, writeFileSync } from 'node:fs'
-import { ownedTempDir } from '../tools/lib/owned-temp.mjs'
+import { ownedTempDir } from '../tools/lib/owned-temp.ts'
 import { join } from 'node:path'
 import { serialize } from 'node:v8'
 import { bytesToHex, utf8 } from '@chronolog/canonical'

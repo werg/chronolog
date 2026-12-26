@@ -3,7 +3,7 @@
  * owned run directory (`containTmp`), removed at teardown, on the run's signals and exit, or by the
  * next run's sweep if this one was killed. Workers inherit TMPDIR because the pool starts after this.
  */
-import { RUN_TMPDIR_ENV, containTmp, removeOwnedTemp } from './owned-temp.mjs'
+import { RUN_TMPDIR_ENV, containTmp, removeOwnedTemp } from './owned-temp.ts'
 
 const NAMES = [RUN_TMPDIR_ENV, 'TMPDIR', 'TMP', 'TEMP'] as const
 

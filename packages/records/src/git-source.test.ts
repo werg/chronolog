@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { rmSync } from 'node:fs'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {

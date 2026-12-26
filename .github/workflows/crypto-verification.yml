@@ -5,9 +5,9 @@ on:
     paths: &proofs
       - specs/crypto/**
       - specs/lean/**
-      - tools/verify-formal.mjs
-      - tools/verify-crypto.mjs
-      - tools/export-core-proof.mjs
+      - tools/verify-formal.ts
+      - tools/verify-crypto.ts
+      - tools/export-core-proof.ts
       - tools/install-lean.sh
       - tools/install-crypto-provers.sh
       - tools/lib/**

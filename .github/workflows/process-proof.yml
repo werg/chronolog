@@ -60,9 +60,9 @@ jobs:
       - name: Rebuild the pinned receipt checkers (RISC Zero + SP1)
         run: |
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"
-          node tools/build-receipt-verifier.mjs
-          node tools/build-sp1-receipt-verifier.mjs
-          node tools/build-sp1-vk-setup.mjs
+          node tools/build-receipt-verifier.ts
+          node tools/build-sp1-receipt-verifier.ts
+          node tools/build-sp1-vk-setup.ts
           git diff --exit-code -- packages/materializer/src/receipt-verifier-artifact.ts packages/materializer/src/sp1-receipt-verifier-artifact.ts packages/materializer/src/sp1-receipt-verifier-wasm.ts packages/materializer/assets
           cargo test --locked --release --manifest-path proofs/wasi/Cargo.toml -p chronolog-wasi-verifier
           pnpm exec vitest run packages/verify/src/receipt-verifier-pins.test.ts
@@ -78,7 +78,7 @@ jobs:
           pnpm exec playwright install --with-deps chromium
           npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/workerd" workerd@1.20261110.1
           export CHRONOLOG_WORKERD="$(node -p "require('$RUNNER_TEMP/workerd/node_modules/workerd').default")"
-          node tools/test-receipt-verifier.mjs
+          node tools/test-receipt-verifier.ts
 
   sp1-guests:
     runs-on: ubuntu-24.04
@@ -101,4 +101,4 @@ jobs:
       - name: Install pinned nightly Rust toolchain for SP1 RV64IM guests
         run: rustup toolchain install nightly-2026-11-25 --profile minimal --component rust-src
       - name: Build and verify all 5 pinned SP1 RV64IM guest ELFs
-        run: CHRONOLOG_SP1_JOBS=2 node tools/build-sp1-guests.mjs --guest all --check
+        run: CHRONOLOG_SP1_JOBS=2 node tools/build-sp1-guests.ts --guest all --check

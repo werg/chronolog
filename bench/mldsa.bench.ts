@@ -17,7 +17,7 @@
  *   AES-256-GCM of a frame, ML-KEM-768 keygen/encapsulate/decapsulate (a link handshake).
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
-import '../tools/lib/contain-tmp.mjs'
+import '../tools/lib/contain-tmp.ts'
 import { createHash, createHmac, createCipheriv, randomBytes } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { writeFile } from 'node:fs/promises'

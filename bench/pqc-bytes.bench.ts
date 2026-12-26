@@ -6,7 +6,7 @@
  *   pnpm tsx bench/pqc-bytes.bench.ts
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
-import '../tools/lib/contain-tmp.mjs'
+import '../tools/lib/contain-tmp.ts'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { createLogIdentity } from '../packages/peer-session/src/log-session.js'
 import { signLogSignalFrame } from '../packages/peer-session/src/log-signal-frame.js'

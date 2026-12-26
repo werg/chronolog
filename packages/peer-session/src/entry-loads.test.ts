@@ -3,7 +3,7 @@
 import { resolve } from 'node:path'
 import { build } from 'esbuild'
 import { describe, expect, it } from 'vitest'
-import { bundlePortableEntries, entriesLoadedTooEarly, loadedTooEarly } from '../../../tools/lib/session-entries.mjs'
+import { bundlePortableEntries, entriesLoadedTooEarly, loadedTooEarly } from '../../../tools/lib/session-entries.ts'
 
 const root = resolve(import.meta.dirname, '../../..')
 

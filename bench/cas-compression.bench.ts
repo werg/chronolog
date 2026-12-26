@@ -13,11 +13,11 @@
  * modes on every run.
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
-import '../tools/lib/contain-tmp.mjs'
+import '../tools/lib/contain-tmp.ts'
 import { performance } from 'node:perf_hooks'
 import { readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { ownedTempDir } from '../tools/lib/owned-temp.mjs'
+import { ownedTempDir } from '../tools/lib/owned-temp.ts'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore, type CasCompression } from '../packages/records/src/index.js'

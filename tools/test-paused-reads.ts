@@ -9,7 +9,7 @@
  *   tsx tools/test-paused-reads.ts --only webkit
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
-import './lib/contain-tmp.mjs'
+import './lib/contain-tmp.ts'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'

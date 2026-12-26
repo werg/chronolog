@@ -5,7 +5,7 @@
  * host imports, mutable tables, or exceptions is not supplied here.
  */
 import binaryen from 'binaryen'
-import { validateNativeContinuationInventory, type NativeContinuationInventory } from './native-program-inventory.mjs'
+import { validateNativeContinuationInventory, type NativeContinuationInventory } from './native-program-inventory.ts'
 import { bytesToHex, sha256Sync, utf8 } from '../../packages/canonical/src/index.js'
 import {
   instrumentPinnedNativeWasm, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT,

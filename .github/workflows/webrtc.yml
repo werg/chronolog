@@ -31,17 +31,17 @@ jobs:
         run: |
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --no-self-update
-          node tools/lib/wasm-artifacts.mjs --fetch
+          node tools/lib/wasm-artifacts.ts --fetch
       - name: Build clean public session artifacts
         id: session_artifacts
         run: |
-          node tools/package-peer-session.mjs --output artifacts/session-rtc
-          node tools/package-peer-session.mjs --no-native-rtc --output artifacts/session-relay
+          node tools/package-peer-session.ts --output artifacts/session-rtc
+          node tools/package-peer-session.ts --no-native-rtc --output artifacts/session-relay
       - name: Verify the standard archive installs and closes native RTC without extra dependencies
         run: |
           archives=(artifacts/session-rtc/chronolog-peer-session-*.tgz)
           test "${#archives[@]}" -eq 1
-          node tools/test-peer-session-package.mjs --artifact "${archives[0]}" --output artifacts/default-session-package-check
+          node tools/test-peer-session-package.ts --artifact "${archives[0]}" --output artifacts/default-session-package-check
       - name: Install Chromium, Firefox and WebKit
         id: chromium
         if: ${{ !cancelled() && steps.session_artifacts.outcome == 'success' }}

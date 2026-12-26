@@ -14,8 +14,8 @@ It is checked before any program runs. Everybody who has the entry comes to the 
 In all three the reading log first gives the other one a name, with `setSource(name, …)`. That is a **source** (§4). An owner or
 admin does it, or, for one domain's programs, whoever may `bind` there. Where a quorum decides about the programs (`gated` with `bind`), it decides about this as well. `setSource(name, null)` undoes it.
 
-The examples below are whole programs but for their first lines, and are run by the tests: [`people-from-home`](../examples/people-from-home.mjs),
-[`row-from-another-log`](../examples/row-from-another-log.mjs), [`release-line`](../examples/release-line.mjs). What they share is in [`logs.mjs`](../examples/logs.mjs): one service, a new
+The examples below are whole programs but for their first lines, and are run by the tests: [`people-from-home`](../examples/people-from-home.ts),
+[`row-from-another-log`](../examples/row-from-another-log.ts), [`release-line`](../examples/release-line.ts). What they share is in [`logs.ts`](../examples/logs.ts): one service, a new
 log, a device that opens it, and `soon`, which asks until there is an answer. §4 to §7 have the exact form, for whoever builds a reader of their own.
 
 Code: `packages/kernel/src/shown.ts` (the form), `packages/state-tree/src/shown.ts` (the check), `packages/peer-session/src/show-rows.ts` (making one), `rust/core/shown` (the check in Rust).
@@ -243,21 +243,21 @@ const receipt = await bank.show('app', [
 
 ## 3. A program from a release line
 
-```js
+```ts
 // Where the program is released
 const releases = await openLog(await createReleaseChannelLog(service, { creator: maker }), maker)
 const channel = await ReleaseChannelClient.bind(releases)
-const release = async (version, code) => {
+const release = async (version: string, code: string) => {
   await channel.stage(stream, [{ key: 'pkg/notes', version, commitSha: '1'.repeat(40), pkgRef: await publish(releases, code), stateSchemaVersion: '1' }])
   await soon(() => channel.sign(), 'the release is final and signed')
 }
 await release('1.0.0', notes(''))
 
 // A page that follows it, from the release that is out now
-const page = await openLog(await newLog(owner, ['notes']), owner), [[, first]] = await channel.streamEntries(stream)
+const page = await openLog(await newLog(owner, ['notes']), owner), first = (await channel.streamEntries(stream))[0]![1]
 await page.setSource('desk', { logId: releases.logId, domain: 'release', topics: ['releases'] })
 await bind(page, 'notes', notes(''), {
-  follows: { source: 'desk', path: ['topic', 'releases', 'streams', stream, 'pkg/notes'], seq: first.seq, stateSchemaVersion: first.stateSchemaVersion },
+  follows: { source: 'desk', path: ['topic', 'releases', 'streams', stream, 'pkg/notes'], seq: first.seq, stateSchemaVersion: first.stateSchemaVersion ?? null },
 })
 await page.admitMember({ principalHex: ann.id, role: 'writer' })
 
@@ -265,7 +265,7 @@ await page.admitMember({ principalHex: ann.id, role: 'writer' })
 const annsPage = await openLog(page.genesis, ann)
 annsPage.hearFrom(await openLog(releases.genesis, ann))
 await release('1.1.0', notes('!'))
-await soon(() => annsPage.followedReleases()[0].line.seq > first.seq, 'the new release runs')
+await soon(() => (annsPage.followedReleases()[0]?.line.seq ?? 0) > first.seq, 'the new release runs')
 await annsPage.write('notes', 'add', { id: 'a', text: 'hello' })
 assert.deepEqual(await annsPage.query('notes', null), { a: 'hello!' })
 console.log('1.1.0 runs, and nobody had to do anything')

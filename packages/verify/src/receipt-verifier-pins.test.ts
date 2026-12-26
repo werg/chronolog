@@ -1,7 +1,7 @@
 /**
  * The committed receipt checker is the build of its sources. Building needs the pinned RISC Zero
  * toolchain and runs only in the process-proof workflow, so a source changed without a rebuild fails
- * here first. Repair: `node tools/build-receipt-verifier.mjs`.
+ * here first. Repair: `node tools/build-receipt-verifier.ts`.
  */
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -28,11 +28,11 @@ import {
   WASI_SP1_REFERENCE_ELF_SHA256,
   WASI_SP1_REFERENCE_VK,
 } from '../../materializer/src/sp1-guest-artifacts.js'
-import { packedMatches } from '../../../tools/lib/packed-wasm.mjs'
+import { packedMatches } from '../../../tools/lib/packed-wasm.ts'
 import { embeddedSp1VerifierBefore, embeddedVerifierBefore, receiptVerifierSources, sp1GuestSources, sp1ReceiptVerifierSources } from '../../../tools/lib/receipt-verifier-inputs.js'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
-const REPAIR = 'stale receipt checker: run node tools/build-receipt-verifier.mjs'
+const REPAIR = 'stale receipt checker: run node tools/build-receipt-verifier.ts'
 const asset = (name: string) => readFile(`${root}packages/materializer/assets/${name}`)
 
 it('the pinned receipt checker was built from the sources as they are', () => {
@@ -49,7 +49,7 @@ it('the shipped files are the pinned build and its metered form', async () => {
   expect(bytesToHex(sha256Sync(instrumentWasmModule(raw).bytes)), REPAIR).toBe(RECEIPT_VERIFIER_METERED_SHA256)
 })
 
-const SP1_REPAIR = 'stale SP1 receipt checker: run node tools/build-sp1-receipt-verifier.mjs'
+const SP1_REPAIR = 'stale SP1 receipt checker: run node tools/build-sp1-receipt-verifier.ts'
 
 it('the pinned SP1 receipt checker was built from its sources as they are', () => {
   expect(sp1ReceiptVerifierSources(root), SP1_REPAIR).toBe(SP1_RECEIPT_VERIFIER_SOURCES_SHA256)
@@ -65,7 +65,7 @@ it('the shipped SP1 verifier files are the pinned build and its metered form', a
   expect(bytesToHex(sha256Sync(instrumentWasmModule(raw).bytes)), SP1_REPAIR).toBe(SP1_RECEIPT_VERIFIER_METERED_SHA256)
 })
 
-const SP1_GUEST_REPAIR = 'stale SP1 guests: run node tools/build-sp1-guests.mjs'
+const SP1_GUEST_REPAIR = 'stale SP1 guests: run node tools/build-sp1-guests.ts'
 
 it('the pinned SP1 guests were built from the sources as they are', () => {
   expect(sp1GuestSources(root), SP1_GUEST_REPAIR).toBe(WASI_SP1_GUEST_SOURCES_SHA256)

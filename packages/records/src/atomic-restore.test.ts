@@ -1,5 +1,5 @@
 import { rmSync } from 'node:fs'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { NativeBytesStore } from './native.js'

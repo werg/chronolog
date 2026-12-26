@@ -1,5 +1,5 @@
 // First: this run's temporary files (its tools' included) live in an owned run directory
-import './lib/contain-tmp.mjs'
+import './lib/contain-tmp.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -7,7 +7,7 @@ import { once } from 'node:events'
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
-import { ownedTempDir } from './lib/owned-temp.mjs'
+import { ownedTempDir } from './lib/owned-temp.ts'
 import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
@@ -35,7 +35,7 @@ const source = { repository: 'werg/chronolog', head: git(['rev-parse', 'HEAD']),
 const digest = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex')
 await mkdir(output, { recursive: true })
 const bundle = await build({ absWorkingDir: workspace, entryPoints: {
-  'authored-rtc-page': 'tools/lib/log-rtc-page.mjs', 'authored-rtc-worker': 'tools/lib/log-rtc-worker.mjs',
+  'authored-rtc-page': 'tools/lib/log-rtc-page.ts', 'authored-rtc-worker': 'tools/lib/log-rtc-worker.ts',
 }, outdir: output, bundle: true, format: 'esm', platform: 'browser', external: ['module'], target: 'es2022', metafile: true })
 const forbidden = Object.values(bundle.metafile.outputs).flatMap(value => Object.entries(value.inputs)
   .filter(([name, contribution]) => contribution.bytesInOutput > 0 && /(?:werift|transport-webrtc\/src\/native|materializer-doltlite|agent-service|transport-tendriller|runtime-workerd)/u.test(name))

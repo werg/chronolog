@@ -10,7 +10,7 @@ it.each([
   ['row-from-another-log', ['Order 41 is paid', 'and no other with the same payment']],
   ['release-line', ['1.1.0 runs, and nobody had to do anything']],
 ])('%s runs, and the page shows it as it is', async (name, says) => {
-  const said = vi.spyOn(console, 'log').mockImplementation(() => {}), at = new URL(`examples/${name}.mjs`, root)
+  const said = vi.spyOn(console, 'log').mockImplementation(() => {}), at = new URL(`examples/${name}.ts`, root)
   try {
     await import(/* @vite-ignore */ at.href)
     expect(said.mock.calls.map(([line]) => line as unknown)).toEqual(says)

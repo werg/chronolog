@@ -13,9 +13,9 @@ on:
       - 'packages/sqlite-cas/wasm/**'
       - 'packages/sqlite-cas/src/driver.ts'
       - 'packages/protocol/src/reducers.ts'
-      - 'tools/build-sqlite-cas.mjs'
-      - 'tools/install-emscripten.mjs'
-      - 'tools/lib/emscripten-toolchain.mjs'
+      - 'tools/build-sqlite-cas.ts'
+      - 'tools/install-emscripten.ts'
+      - 'tools/lib/emscripten-toolchain.ts'
       - '.github/workflows/sqlite-cas-wasm.yml'
   push:
     branches: [main]
@@ -25,9 +25,9 @@ on:
       - 'packages/sqlite-cas/wasm/**'
       - 'packages/sqlite-cas/src/driver.ts'
       - 'packages/protocol/src/reducers.ts'
-      - 'tools/build-sqlite-cas.mjs'
-      - 'tools/install-emscripten.mjs'
-      - 'tools/lib/emscripten-toolchain.mjs'
+      - 'tools/build-sqlite-cas.ts'
+      - 'tools/install-emscripten.ts'
+      - 'tools/lib/emscripten-toolchain.ts'
       - '.github/workflows/sqlite-cas-wasm.yml'
 
 permissions:
@@ -51,13 +51,13 @@ jobs:
       - name: Toolchain pin
         id: pin
         run: |
-          echo "key=emscripten-$(node --input-type=module -e 'import { EMSCRIPTEN_TOOLCHAIN as t } from "./tools/lib/emscripten-toolchain.mjs"; console.log(`${t.emscripten}-${t.archiveSha256}`)')" >> "$GITHUB_OUTPUT"
+          echo "key=emscripten-$(node --input-type=module -e 'import { EMSCRIPTEN_TOOLCHAIN as t } from "./tools/lib/emscripten-toolchain.ts"; console.log(`${t.emscripten}-${t.archiveSha256}`)')" >> "$GITHUB_OUTPUT"
       # The default toolchain cache: the extracted release, stamped with the archive digest that
       # the install checked
       - uses: actions/cache@v6
         with:
           path: ~/.cache/chronolog/emscripten
           key: ${{ steps.pin.outputs.key }}
-      - run: node tools/install-emscripten.mjs
-      - run: node tools/build-sqlite-cas.mjs --check
-      - run: node tools/build-sqlite-cas.mjs --verify
+      - run: node tools/install-emscripten.ts
+      - run: node tools/build-sqlite-cas.ts --check
+      - run: node tools/build-sqlite-cas.ts --verify

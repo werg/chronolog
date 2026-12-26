@@ -16,7 +16,7 @@
  *      members (counter).
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
-import './lib/contain-tmp.mjs'
+import './lib/contain-tmp.ts'
 import { readFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 import { createSqliteCasDriver } from 'chronolog-db'

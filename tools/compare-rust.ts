@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { chainFile } from '../packages/authority/src/signers-chains.fixture.js'
 import { shownCases } from '../packages/state-tree/src/shown-cases.fixture.js'
-import { ownedTempDir } from './lib/owned-temp.mjs'
+import { ownedTempDir } from './lib/owned-temp.ts'
 
 const RULES = {
   signers: { env: 'SIGNER_CHAINS', make: (seed: number, count: number): unknown => chainFile(seed, count) },
@@ -20,6 +20,6 @@ if (name !== 'signers' && name !== 'shown') throw new Error('which rule: signers
 const { env, make } = RULES[name], file = join(ownedTempDir('chronolog-compare-rust-'), 'cases.json')
 console.log(`${count} cases of ${name} from seed ${seed}`)
 writeFileSync(file, JSON.stringify(await make(Number(seed), Number(count))))
-const cargo = spawnSync(process.execPath, ['tools/protocol-cargo.mjs', 'test', '--locked', '--release', '--manifest-path', 'rust/core/Cargo.toml', '-p', `chronolog-${name}`, '--', '--nocapture'],
+const cargo = spawnSync(process.execPath, ['tools/protocol-cargo.ts', 'test', '--locked', '--release', '--manifest-path', 'rust/core/Cargo.toml', '-p', `chronolog-${name}`, '--', '--nocapture'],
   { cwd: resolve(import.meta.dirname, '..'), stdio: 'inherit', env: { ...process.env, [env]: file } })
 process.exitCode = cargo.status ?? 1

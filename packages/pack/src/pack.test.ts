@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'

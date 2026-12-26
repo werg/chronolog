@@ -1,11 +1,11 @@
 // First: this run's temporary files (its tools' included) live in an owned run directory
-import './lib/contain-tmp.mjs'
+import './lib/contain-tmp.ts'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
-import { ownedTempDir } from './lib/owned-temp.mjs'
+import { ownedTempDir } from './lib/owned-temp.ts'
 import { chromium, webkit, type BrowserContext } from '@playwright/test'
 import { build } from 'esbuild'
 

@@ -159,7 +159,7 @@ jobs:
             const rustup = existsSync(localRustup) ? localRustup : "rustup";
             execFileSync(rustup, ["toolchain", "install", m[1], "--profile", "minimal", "--no-self-update"], { stdio: "inherit" });
           '
-          node tools/lib/wasm-artifacts.mjs --fetch
+          node tools/lib/wasm-artifacts.ts --fetch
       - name: Package all external npm distributions
         shell: bash
         env:
@@ -167,17 +167,17 @@ jobs:
         run: |
           flags=()
           if [[ "$RELEASE" == true ]]; then flags+=(--release); fi
-          node tools/package-pack.mjs "${flags[@]}" --output artifacts/pack
-          node tools/package-standalone.mjs --all "${flags[@]}" --output artifacts/standalone
-          node tools/package-peer-session.mjs "${flags[@]}" --output artifacts/peer-session
-          node tools/package-peer-session.mjs --no-native-rtc --output artifacts/peer-session-relay
+          node tools/package-pack.ts "${flags[@]}" --output artifacts/pack
+          node tools/package-standalone.ts --all "${flags[@]}" --output artifacts/standalone
+          node tools/package-peer-session.ts "${flags[@]}" --output artifacts/peer-session
+          node tools/package-peer-session.ts --no-native-rtc --output artifacts/peer-session-relay
       - name: Verify standard peer-session archive and external DX combo
         shell: bash
         run: |
           archives=(artifacts/peer-session/chronolog-peer-session-*.tgz)
           test "${#archives[@]}" -eq 1
-          node tools/test-peer-session-package.mjs --artifact "${archives[0]}" --output "$RUNNER_TEMP/peer-session-check"
-          node tools/test-external-dx.mjs --standalone-dir artifacts/standalone --session-dir artifacts/peer-session --pack-dir artifacts/pack
+          node tools/test-peer-session-package.ts --artifact "${archives[0]}" --output "$RUNNER_TEMP/peer-session-check"
+          node tools/test-external-dx.ts --standalone-dir artifacts/standalone --session-dir artifacts/peer-session --pack-dir artifacts/pack
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
@@ -251,7 +251,7 @@ jobs:
                 if [[ "$version" == *-g* || "$version" == *-canary.* ]]; then flags+=(--tag canary); elif [[ "$version" == *-* ]]; then flags+=(--tag next); fi
                 echo "Publishing ${name}@${version}"
                 if ! npm publish "$archive" --access public "${flags[@]}" --registry=https://registry.npmjs.org; then
-                  echo "::error::Failed to publish ${name}@${version} via OIDC. If this package is brand-new on npm, run 'node tools/bootstrap-npm.mjs' once from a logged-in npm account and attach Trusted Publisher (werg/chronolog -> release.yml) on npmjs.com."
+                  echo "::error::Failed to publish ${name}@${version} via OIDC. If this package is brand-new on npm, run 'node tools/bootstrap-npm.ts' once from a logged-in npm account and attach Trusted Publisher (werg/chronolog -> release.yml) on npmjs.com."
                   exit 1
                 fi
                 ;;
@@ -390,7 +390,7 @@ jobs:
       - name: Record verified npm release on Chronolog release log
         env:
           RELEASE_CHANNELS: ${{ vars.RELEASE_CHANNELS }}
-        run: node tools/record-release.mjs evidence "$GITHUB_SHA"
+        run: node tools/record-release.ts evidence "$GITHUB_SHA"
 
   publish-canary:
     if: (startsWith(github.ref, 'refs/heads/canary/') || (github.event_name == 'workflow_dispatch' && inputs.canary)) && github.repository == 'werg/chronolog'
@@ -416,13 +416,13 @@ jobs:
         run: |
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --no-self-update
-          node tools/lib/wasm-artifacts.mjs --fetch
+          node tools/lib/wasm-artifacts.ts --fetch
       - name: Pack clean commit-stamped canary archives (dirty=false)
         run: |
           set -euo pipefail
-          node tools/package-peer-session.mjs --output artifacts/peer-session
-          node tools/package-pack.mjs --output artifacts/pack
-          node tools/package-standalone.mjs --all --output artifacts/standalone
+          node tools/package-peer-session.ts --output artifacts/peer-session
+          node tools/package-pack.ts --output artifacts/pack
+          node tools/package-standalone.ts --all --output artifacts/standalone
       - name: Publish canary archives via GitHub OIDC (--tag canary)
         shell: bash
         run: |

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { bytesToHex, compileWasm, sha256Sync } from '@chronolog/canonical'
 import { casRef, computeCasHash } from '@chronolog/records'
 import { instrumentWasmModule } from '../packages/materializer/src/wasm-sandbox.js'
-import { packedSource } from './lib/packed-wasm.mjs'
+import { packedSource } from './lib/packed-wasm.ts'
 import { embeddedVerifierBefore, receiptVerifierSources } from './lib/receipt-verifier-inputs.js'
 
 const root = fileURLToPath(new URL('../', import.meta.url))

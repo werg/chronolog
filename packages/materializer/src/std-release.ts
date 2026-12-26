@@ -1,7 +1,7 @@
 import { bytesToHex, concatBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 
 /**
- * The release number of a standard program: `release` in `std/programs/manifest.mjs`. The first line
+ * The release number of a standard program: `release` in `std/programs/manifest.ts`. The first line
  * of a program's pinned source names the program, its release and a hash of the two with the rest of
  * the source. The number only goes up: the generator refuses a changed program that kept it
  * (`checkStandardReleases`). So a device knows from a bound program alone whether it is older or
@@ -41,6 +41,6 @@ export function checkStandardReleases(previous: Readonly<Record<string, string>>
     const before = previous[name]
     if (before === undefined || before === source) continue
     const had = standardProgramRelease(name, utf8(before)) ?? 0
-    if ((standardProgramRelease(name, utf8(source)) ?? 0) <= had) throw new Error(`STANDARD_RELEASE_UNCHANGED:${name}: it changed since release ${had}; set release ${had + 1} in std/programs/manifest.mjs`)
+    if ((standardProgramRelease(name, utf8(source)) ?? 0) <= had) throw new Error(`STANDARD_RELEASE_UNCHANGED:${name}: it changed since release ${had}; set release ${had + 1} in std/programs/manifest.ts`)
   }
 }

@@ -39,7 +39,7 @@ jobs:
       - name: Build and pin the guests, and what compiles their image in
         run: |
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"
-          node tools/build-wasi-process-proof.mjs
+          node tools/build-wasi-process-proof.ts
           mkdir -p out && git diff --name-only | tee /dev/stderr | tar cf out/pins.tar -T -
           cp proofs/wasi/target/reproducible/release/chronolog-wasi-prover out/
       - uses: actions/cache/save@v6

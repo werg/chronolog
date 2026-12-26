@@ -16,6 +16,8 @@ export default tseslint.config(
       "node_modules/**",
       "packages/sqlite-cas/wasm/**",
       "packages/sqlite-cas/vendor/**",
+      // Historical pre-refactor prototype spikes (graduated into packages/; previously // @ts-nocheck)
+      "spikes/shown/host/**",
     ],
   },
   eslint.configs.recommended,
@@ -60,8 +62,9 @@ export default tseslint.config(
       "packages/canonical/src/wasm-compile.ts",
       "packages/materializer/src/wasm-continuation-prototype.ts",
       "packages/verify/src/worker-jets-fixture.ts",
-      "tools/prototypes/compile-native-wasm-continuation.ts",
-      "tools/prototypes/native-continuation-inventory.ts",
+      "tools/**",
+      "examples/**",
+      "spikes/**",
     ],
     rules: {
       "no-restricted-syntax": [
@@ -90,8 +93,13 @@ export default tseslint.config(
     },
   },
   {
-    // Standard programs: plain ES modules run on the log by every replica (see std/programs/manifest.mjs).
-    files: ["packages/materializer/src/std/programs/**/*.mjs"],
+    // Standard programs and QuickJS fixtures: plain ES modules run on the log by every replica (see std/programs/manifest.ts).
+    files: [
+      "packages/materializer/src/std/programs/**/*.mjs",
+      "packages/materializer/src/fixtures/*.mjs",
+      "tools/lib/log-bench-kv.mjs",
+      "tools/lib/log-rtc-messages.mjs",
+    ],
     languageOptions: { sourceType: "module", globals: {} },
     rules: {
       "no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_", caughtErrorsIgnorePattern: "^_", ignoreRestSiblings: true }],

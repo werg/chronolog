@@ -1,5 +1,5 @@
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import { join } from 'node:path'
 import { build } from 'esbuild'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'

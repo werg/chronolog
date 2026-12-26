@@ -9,7 +9,7 @@
  * (each idle and garbage-collected when measured), so shared code pages count once.
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
-import '../tools/lib/contain-tmp.mjs'
+import '../tools/lib/contain-tmp.ts'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { getHeapStatistics } from 'node:v8'
 import { utf8 } from '@chronolog/canonical'

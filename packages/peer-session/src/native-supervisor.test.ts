@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { connectNativeIpc, openExclusiveSqliteFence, startNativeIpcServer, type ExclusiveSqliteFence } from './native-supervisor.js'

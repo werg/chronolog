@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 failed=0
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --lib --target wasm32-wasip1 --features wasm-simd 2>&1 | tail -3 || exit 1
 export SHOWN_WASM=$PWD/target/wasm32-wasip1/release/shown.wasm SHOWN_PLAYWRIGHT=$PLAYWRIGHT
-echo "== in a tab"; node scripts/browser.mjs "$PLAYWRIGHT" "$SHOWN_WASM" "$1" || failed=1
+echo "== in a tab"; node scripts/browser.ts "$PLAYWRIGHT" "$SHOWN_WASM" "$1" || failed=1
 echo "== a role from Home"; ./scripts/role.sh || failed=1
 echo "== a bad page"; ./scripts/frame.sh || failed=1
 echo "== native"; ./scripts/native.sh || failed=1

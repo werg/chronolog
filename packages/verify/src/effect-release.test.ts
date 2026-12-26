@@ -1,5 +1,5 @@
 import { rmSync, lstatSync } from 'node:fs'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'

@@ -50,7 +50,7 @@ export const ledger = {
 describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & On-Log lean-cert Seals', () => {
   const repoRoot = resolve(import.meta.dirname, '../../..')
   const inventory = JSON.parse(execFileSync(process.execPath, [
-    resolve(repoRoot, 'tools/export-core-proof.mjs'), '--inventory',
+    resolve(repoRoot, 'tools/export-core-proof.ts'), '--inventory',
   ], { encoding: 'utf8' })) as Record<string, string[]>
 
   it('keeps the Stage A contract hash across reformatting and changes it when a contract is weakened', async () => {
