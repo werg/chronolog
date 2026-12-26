@@ -134,6 +134,10 @@ export interface StoredWasiExt {
 }
 
 // One local namespace for a synchronous process tree. Only numeric references cross a checkpoint.
+/** `0.0.0.0`, all addresses of the machine, is reached at its only one. */
+const reached = (address: string): string => address.replace(/^0\.0\.0\.0:/u, '127.0.0.1:')
+const placeOf = ({ domain, type }: Pick<Endpoint, 'domain' | 'type'>, address: string): string => `${domain}:${type}:${domain === INET ? reached(address) : address}`
+
 export class LocalNetwork {
   readonly locks = new FileLocks()
   readonly endpoints = new Map<number, Endpoint>()
@@ -154,7 +158,7 @@ export class LocalNetwork {
     for (const saved of state.endpoints) {
       const ep = { ...saved, pending: [...saved.pending] }
       this.endpoints.set(ep.id, ep)
-      if (ep.bound === true) this.#bound.set(`${ep.domain}:${ep.type}:${ep.address}`, ep.id)
+      if (ep.bound === true) this.#bound.set(placeOf(ep, ep.address!), ep.id)
     }
   }
 
@@ -165,7 +169,7 @@ export class LocalNetwork {
   }
 
   /** The socket at an address. */
-  at(domain: number, type: number, address: string): Endpoint | undefined { return this.endpoints.get(this.#bound.get(`${domain}:${type}:${address}`) ?? -1) }
+  at(domain: number, type: number, address: string): Endpoint | undefined { return this.endpoints.get(this.#bound.get(placeOf({ domain, type }, address)) ?? -1) }
 
   /** Gives `ep` the address, or with the port 0 the next one that nobody has. False: another has it, or all are taken. */
   bind(ep: Endpoint, address: string): boolean {
@@ -185,7 +189,7 @@ export class LocalNetwork {
     } else if (this.at(ep.domain, ep.type, address) !== undefined) return false
     ep.address = own
     ep.bound = true
-    this.#bound.set(`${ep.domain}:${ep.type}:${own}`, ep.id)
+    this.#bound.set(placeOf(ep, own), ep.id)
     return true
   }
 
@@ -198,7 +202,7 @@ export class LocalNetwork {
     const ep = this.endpoints.get(id)!
     if (--ep.refs !== 0) return []
     this.endpoints.delete(id)
-    if (ep.bound === true) this.#bound.delete(`${ep.domain}:${ep.type}:${ep.address}`)
+    if (ep.bound === true) this.#bound.delete(placeOf(ep, ep.address!))
     return ep.pending.map(queued => {
       const other = this.endpoints.get(queued)!
       this.endpoints.delete(queued)
@@ -360,6 +364,7 @@ export const SIGXCPU = 24
 /** The signals that end a process whose program trapped, and one whose call stack ran out. */
 export const SIGILL = 4, SIGSEGV = 11, SIGKILL = 9
 /** The signals that end nothing by default: SIGCHLD, SIGCONT, SIGURG, SIGWINCH and the stop signals. */
+export const SIGCHLD = 17
 export const SIGNALS_NOT_ENDING: ReadonlySet<number> = new Set([17, 18, 19, 20, 21, 22, 23, 28])
 /** SIGKILL and SIGSTOP, which no process takes itself. */
 export const SIGNALS_NOT_CAUGHT = 1n << 8n | 1n << 18n
@@ -497,10 +502,13 @@ export class WasiExt<F extends FileDescription> {
    */
   private sendDatagram(ep: Endpoint, fd: number, bytes: Uint8Array, out: number, to: string | undefined, flags: number): number {
     const { schedule, capacity, stop } = this.host.scheduler, { pid } = this.table
-    const target = to === undefined ? this.endpoints.get(ep.peer ?? -1) : this.net.at(ep.domain, DGRAM, to)
-    if (target === undefined) return to !== undefined || ep.peer !== undefined ? CONNREFUSED : DESTADDRREQ
-    if (ep.address === undefined && ep.domain === INET && !this.net.bind(ep, '127.0.0.1:0')) return ADDRINUSE
-    const from = utf8(ep.address ?? ''), frame = new Uint8Array(8 + from.byteLength + bytes.byteLength), view = new DataView(frame.buffer)
+    const target = to === undefined ? this.connected(ep) : this.net.at(ep.domain, DGRAM, to)
+    if (target === undefined) return to !== undefined || ep.peerAddress !== undefined ? CONNREFUSED : DESTADDRREQ
+    if (ep.address === undefined && ep.domain === INET && !this.net.bind(ep, '0.0.0.0:0')) return ADDRINUSE
+    const name = ep.address ?? '', from = utf8(ep.domain === INET ? reached(name) : name)
+    // One that is connected takes them from there only
+    if (target.peerAddress !== undefined && this.connected(target) !== ep) return ep.domain === INET ? CONNREFUSED : PERM
+    const frame = new Uint8Array(8 + from.byteLength + bytes.byteLength), view = new DataView(frame.buffer)
     if (frame.byteLength > PROCESS_PIPE_CAPACITY) return MSGSIZE
     if (Math.max(capacity, PROCESS_PIPE_CAPACITY) - schedule.state(target.reads!).length < frame.byteLength) {
       if ((flags & DONT_WAIT) !== 0 || this.table.nonblock.has(fd) || schedule.interrupted(pid) || this.signalled()) return AGAIN
@@ -515,6 +523,11 @@ export class WasiExt<F extends FileDescription> {
     schedule.put(target.reads!, frame)
     this.put(out, bytes.byteLength)
     return 0
+  }
+
+  /** What a datagram socket is connected with. On `INET` that is an address, which somebody may have later. */
+  private connected(ep: Endpoint): Endpoint | undefined {
+    return ep.domain === INET && ep.peerAddress !== undefined ? this.net.at(INET, DGRAM, ep.peerAddress) : this.endpoints.get(ep.peer ?? -1)
   }
 
   /** Takes one out, of which what does not fit is lost. `named` gets the sender's address and the whole length. */
@@ -545,7 +558,10 @@ export class WasiExt<F extends FileDescription> {
     const state = (pipe: number) => this.host.scheduler.schedule.state(pipe)
     let mask = 0
     if (ep.reads !== undefined) mask |= (state(ep.reads).length > 0 ? POLLIN : 0) | (state(ep.reads).writers ? 0 : POLLHUP)
-    if (ep.kind === 'socket' && ep.type === DGRAM) return mask | (ep.peer === undefined || state(this.endpoints.get(ep.peer)?.reads ?? 0).room >= PROCESS_PIPE_ATOMIC ? POLLOUT : 0)
+    if (ep.kind === 'socket' && ep.type === DGRAM) {
+      const peer = this.connected(ep)
+      return mask | (peer === undefined || state(peer.reads!).room >= PROCESS_PIPE_ATOMIC ? POLLOUT : 0)
+    }
     if (ep.writes !== undefined) {
       const { room, readers } = state(ep.writes)
       mask |= !readers ? ep.kind === 'socket' ? POLLOUT : POLLERR : room >= PROCESS_PIPE_ATOMIC ? POLLOUT : 0
@@ -563,7 +579,7 @@ export class WasiExt<F extends FileDescription> {
     if (address === undefined) return INVAL
     // Only this job can be reached. What a Unix socket is called is up to the program
     if (ep.domain === UNIX) return address
-    const port = /^127\.0\.0\.1:(0|[1-9][0-9]{0,4})$/u.exec(address)?.[1]
+    const port = /^(?:127\.0\.0\.1|0\.0\.0\.0):(0|[1-9][0-9]{0,4})$/u.exec(address)?.[1]
     return port !== undefined && Number(port) <= LAST_PORT ? address : ACCES
   }
   private socket(fd: number): Endpoint | number {
@@ -1115,21 +1131,26 @@ export class WasiExt<F extends FileDescription> {
       if (typeof address === 'number') return address
       if (ep.type === STREAM && (ep.peerAddress !== undefined || ep.backlog !== undefined)) return ep.backlog !== undefined ? INVAL : ISCONN
       const to = this.net.at(ep.domain, ep.type, address)
-      if (to === undefined || (ep.type === STREAM && to.backlog === undefined)) return CONNREFUSED
-      if (ep.type === STREAM && to.pending.length >= to.backlog!) return AGAIN
-      if (ep.address === undefined && ep.domain === INET && !this.net.bind(ep, '127.0.0.1:0')) return ADDRINUSE
-      ep.peerAddress = address
-      if (ep.type === DGRAM) { ep.peer = to.id; return 0 }
+      if (to === undefined ? ep.type === STREAM || ep.domain === UNIX : ep.type === STREAM && to.backlog === undefined) return CONNREFUSED
+      if (ep.type === STREAM && to!.pending.length >= to!.backlog!) return AGAIN
+      if (ep.address === undefined && ep.domain === INET && !this.net.bind(ep, '0.0.0.0:0')) return ADDRINUSE
+      // Who is connected has the address that the other side sees
+      if (ep.domain === INET) ep.address = reached(ep.address!)
+      ep.peerAddress = ep.domain === INET ? reached(address) : address
+      if (ep.type === DGRAM) {
+        if (ep.domain === UNIX) ep.peer = to!.id
+        return 0
+      }
       if (this.endpoints.size >= MAX_JOB_ENDPOINTS) { delete ep.peerAddress; return MFILE }
       const { schedule } = this.host.scheduler, { pid } = this.table, there = schedule.pipe(pid), back = schedule.pipe(pid)
-      const other = this.net.create('socket', { domain: ep.domain, type: STREAM, reads: there, writes: back, address, peerAddress: ep.address ?? '' })
+      const other = this.net.create('socket', { domain: ep.domain, type: STREAM, reads: there, writes: back, address: ep.peerAddress, peerAddress: ep.address ?? '' })
       for (const end of endsOf(other)) { schedule.keep(end); schedule.close(pid, end) }
       ep.reads = back
       ep.writes = there
       // Another descriptor for this socket, here or in another process, is one of the connection too
       this.shares(ep, [{ pipe: back, end: 'read' }, { pipe: there, end: 'write' }])
-      to.pending.push(other.id)
-      schedule.put(to.reads!, new Uint8Array(1))
+      to!.pending.push(other.id)
+      schedule.put(to!.reads!, new Uint8Array(1))
       return 0
     },
     sock_listen: (fd: number, backlog: number) => {
@@ -1137,7 +1158,7 @@ export class WasiExt<F extends FileDescription> {
       if (typeof ep === 'number') return ep
       if (ep.type !== STREAM) return OPNOTSUPP
       if (ep.peerAddress !== undefined) return INVAL
-      if (ep.bound !== true && (ep.domain === UNIX || !this.net.bind(ep, '127.0.0.1:0'))) return ep.domain === UNIX ? INVAL : ADDRINUSE
+      if (ep.bound !== true && (ep.domain === UNIX || !this.net.bind(ep, '0.0.0.0:0'))) return ep.domain === UNIX ? INVAL : ADDRINUSE
       if (ep.backlog === undefined) {
         ep.reads = this.host.scheduler.schedule.pipe(this.table.pid)
         ep.backlog = 1

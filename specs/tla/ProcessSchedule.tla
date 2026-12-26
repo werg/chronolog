@@ -18,6 +18,7 @@
 \*     and where nobody else can go on. A turn is over for one that computes while another sleeps.
 \*   - A step may end within a turn. The process is the next then, so no other runs that would not have run (`CutChangesNothing`).
 \*
+\*   - A child's end sends its parent SIGCHLD, if that takes it: a `kill` by the child as it ends. It adds no state either.
 \*   - Sockets add no state here. A connection is two pipes, and who accepts reads a byte from a third. Until then the
 \*     accepting side's ends are open as if whoever has the listening socket held them, and they close with it. A shutdown
 \*     is that every holder closes its end. A datagram is an atomic `Write`, and its reader takes it whole.

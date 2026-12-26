@@ -135,7 +135,8 @@ const program = `(module ${io}
     (if (i32.eq (local.get $domain) (i32.const 2)) (then
       (call $eq (call $bind (local.get $server) (i32.const 144) (i32.const 12)) (i32.const 2))
       (call $eq (call $connect (local.get $client) (i32.const 144) (i32.const 12)) (i32.const 2))))
-    (call $eq (call $connect (local.get $client) (local.get $addr) (local.get $len)) (i32.const 14))
+    ;; Nobody is there: a UDP socket is connected to an address, and only what it sends is refused
+    (call $eq (call $connect (local.get $client) (local.get $addr) (local.get $len)) (select (i32.const 0) (i32.const 14) (i32.and (i32.eq (local.get $domain) (i32.const 2)) (i32.eq (local.get $type) (i32.const 2)))))
     (call $ok (call $bind (local.get $server) (local.get $addr) (local.get $len)))
     (if (i32.eq (local.get $type) (i32.const 1)) (then (call $ok (call $listen (local.get $server) (i32.const 1)))))
     (call $ok (call $connect (local.get $client) (local.get $addr) (local.get $len)))

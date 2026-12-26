@@ -3,7 +3,7 @@ import { pushAll } from './push-all.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { moduleRejection } from './wasm-compile-budget.js'
 import {
-  posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SIGILL, SIGKILL, SIGSEGV, SIGNALS_NOT_ENDING, SIGXCPU, WasiExt, type StoredEndpoints, type StoredWasiExt,
+  posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SIGCHLD, SIGILL, SIGKILL, SIGSEGV, SIGNALS_NOT_ENDING, SIGXCPU, WasiExt, type StoredEndpoints, type StoredWasiExt,
 } from './wasi-ext.js'
 import {
   DEFAULT_MAX_JOB_MEMORY_BYTES, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, workNs,
@@ -2070,6 +2070,13 @@ function buildQuantumWasiHost(init: {
   const signalled = (): boolean => me.pending.length > 0 || inbox.some(d => signalOf(d) !== 0)
   /** The processes that a `kill` of this step ended, for who keeps their instances (`killed`). */
   let ended: { readonly pid: number; readonly signal: number }[] = []
+  /** Whether `proc` takes `signal` itself, which then waits for its `sig_next`. */
+  const queued = (proc: HostProcess, signal: number): boolean => {
+    if ((proc.caught >> BigInt(signal - 1) & 1n) === 0n) return false
+    if (!proc.pending.includes(signal)) proc.pending.push(signal)
+    schedule.interrupt(proc.pid)
+    return true
+  }
   /** `proc_kill`, as in a one-shot run. */
   const kill = (target: number, signal: number): number => {
     if (signal < 0 || signal > 64) return 28 // EINVAL
@@ -2077,10 +2084,7 @@ function buildQuantumWasiHost(init: {
     const other = processes.get(target)
     // One that has ended takes no signal
     if (signal === 0 || other === undefined) return 0
-    if ((other.caught >> BigInt(signal - 1) & 1n) !== 0n) {
-      if (!other.pending.includes(signal)) other.pending.push(signal)
-      schedule.interrupt(target)
-    } else if (!SIGNALS_NOT_ENDING.has(signal)) {
+    if (!queued(other, signal) && !SIGNALS_NOT_ENDING.has(signal)) {
       if (other === me) throw new WasmContinuationExitSignal(128 + signal, signal)
       const self = me
       end(target, { exitCode: 0, signal })
@@ -3749,7 +3753,10 @@ function buildQuantumWasiHost(init: {
   const end = (pid: number, how: ProcessEnd): void => {
     me = processes.get(pid)!
     for (const file of me.ext.table.files.values()) flush(file, true)
+    const parent = processes.get(schedule.parentOf(pid))
     schedule.end(pid, how)
+    // After its end: a parent that waited for it has it, and no signal in place of it
+    if (parent !== undefined) queued(parent, SIGCHLD)
     me.ext.table.closeHandles()
     processes.delete(pid)
     for (let i = inbox.length - 1; i >= 0; i--) if (inbox[i]!.kind === 'signal' && (inbox[i]!.to ?? 1) === pid) inbox.splice(i, 1)

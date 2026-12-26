@@ -41,7 +41,7 @@ import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-u
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
 } from './wasi-held.js'
-import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, SIGNALS_NOT_ENDING, WasiExt, type ExtScheduler } from './wasi-ext.js'
+import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGCHLD, SIGILL, SIGKILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, SIGNALS_NOT_ENDING, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
@@ -3631,12 +3631,7 @@ function* runJob(
         const other = procs.get(target)
         // One that has ended takes no signal
         if (signal === 0 || other === undefined) return 0
-        const { caught, pending } = other.state
-        if ((caught >> BigInt(signal - 1) & 1n) !== 0n) {
-          if (!pending.includes(signal)) pending.push(signal)
-          // Its wait ends: the call is made again, and answers `AGAIN` if it has nothing to deliver
-          schedule.interrupt(target)
-        } else if (!SIGNALS_NOT_ENDING.has(signal)) {
+        if (!queued(other, signal) && !SIGNALS_NOT_ENDING.has(signal)) {
           if (other !== proc) finish(other, { exitCode: 0, signal })
           else {
             host.syncFuelFromWasm()
@@ -3668,10 +3663,22 @@ function* runJob(
     procs.set(pid, make(pid, its, launch, budget, table, undefined, proc.state))
   }
 
+  /** Whether `proc` takes `signal` itself, which then waits for its `sig_next`. */
+  const queued = ({ pid, state: { caught, pending } }: JobProcess, signal: number): boolean => {
+    if ((caught >> BigInt(signal - 1) & 1n) === 0n) return false
+    if (!pending.includes(signal)) pending.push(signal)
+    // Its wait ends: the call is made again, and answers `AGAIN` if it has nothing to deliver
+    schedule.interrupt(pid)
+    return true
+  }
+
   /** `proc` ended. */
   const finish = (proc: JobProcess, end: ProcessEnd): void => {
     if (!schedule.live(proc.pid)) return
+    const parent = procs.get(schedule.parentOf(proc.pid))
     schedule.end(proc.pid, end)
+    // After its end: a parent that waited for it has it, and no signal in place of it
+    if (parent !== undefined) queued(parent, SIGCHLD)
     proc.state.table.closeHandles()
     procs.delete(proc.pid)
     live.delete(proc)

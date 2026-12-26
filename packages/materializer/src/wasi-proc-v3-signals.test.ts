@@ -191,3 +191,21 @@ it('waits for any child, the one that ended first before the others', async () =
   expect((await run(`${children} ${any(1)}`)).stdout).toBe('06 00 00 ')
   expect((await run(any(1))).stdout).toBe('12 00 00 ')
 })
+
+it('sends a parent that takes SIGCHLD the end of a child, which ends another wait but not the one for that child', async () => {
+  const taken = '(drop (call $next (i32.const 44))) (call $num (i32.load (i32.const 44)))'
+  const body = (mask: number) => `
+    (drop (call $catch (i32.const ${mask}) (i32.const 0)))
+    (drop (call $pipe (i32.const 40)))
+    (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 1))
+    ${child('')}
+    ;; It holds both ends of this pipe, so that nothing but the signal ends the read
+    (call $num (call $read (i32.load (i32.const 40)) (i32.const 0) (i32.const 1) (i32.const 8)))
+    ${taken}
+    (call $wait ${PID})`
+  expect((await run(body(1 << 16))).stdout).toBe('06 17 00 03 ')
+  // In waitpid it hears of the child first, and has the signal then
+  expect((await run(`(drop (call $catch (i32.const ${1 << 16}) (i32.const 0))) ${child('')} (call $wait ${PID}) ${taken} ${taken}`)).stdout).toBe('00 03 17 00 ')
+  // One that does not take it hears nothing: the read is a deadlock
+  expect(await run(body(0))).toEqual({ rejected: 'wasi:deadlock' })
+})
