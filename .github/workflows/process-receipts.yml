@@ -7,7 +7,7 @@ name: Process receipts
 on:
   workflow_dispatch:
   push:
-    branches: ['build/receipts-*']
+    branches: [build/receipts] # always this one: a branch finds only its own cache
 
 permissions:
   contents: read
@@ -19,7 +19,7 @@ concurrency:
 jobs:
   guests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     outputs:
       receipts: ${{ steps.requests.outputs.receipts }}
     steps:
@@ -30,13 +30,23 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: tools/install-proof-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" all
+      - run: tools/install-proof-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" jets
+      # RISC Zero's own crates take most of an hour
+      - uses: actions/cache/restore@v6
+        with:
+          path: proofs/wasi/target/reproducible
+          key: process-receipts-${{ hashFiles('proofs/wasi/Cargo.lock', 'proofs/wasi/scripts/rustc-reproducible.sh') }}
       - name: Build and pin the guests, and what compiles their image in
         run: |
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"
           node tools/build-wasi-process-proof.mjs
           mkdir -p out && git diff --name-only | tee /dev/stderr | tar cf out/pins.tar -T -
           cp proofs/wasi/target/reproducible/release/chronolog-wasi-prover out/
+      - uses: actions/cache/save@v6
+        if: always() && hashFiles('proofs/wasi/target/reproducible/release/chronolog-wasi-prover') != ''
+        with:
+          path: proofs/wasi/target/reproducible
+          key: process-receipts-${{ hashFiles('proofs/wasi/Cargo.lock', 'proofs/wasi/scripts/rustc-reproducible.sh') }}
       - name: Write the requests and translate the programs
         id: requests
         run: |

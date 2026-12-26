@@ -55,8 +55,10 @@ its scenarios.
 
 ## Tools and receipt profile
 
-`tools/install-proof-toolchain.sh <absolute-cache> all` installs the pinned tools; source the
-`env.sh` it writes. RISC Zero and r0vm are 3.1.0, and the host compiler is Rust 1.93.1. Keep
+`tools/install-proof-toolchain.sh <absolute-cache> all` installs the pinned tools, and `jets` also the
+translator's; source the `env.sh` it writes. The workflow `process-receipts.yml` builds the guests, pins
+them and proves every directory of `fixtures/proofs` again: push to the branch `build/receipts`, and
+commit what its artifact `process-receipts` holds. RISC Zero and r0vm are 3.1.0, and the host compiler is Rust 1.93.1. Keep
 `RISC0_HOME` and `RISC0_SERVER_PATH` when using an isolated installation. Host and guests have
 separate committed lockfiles. `scripts/rustc-reproducible.sh` keeps paths out of what is built.
 
