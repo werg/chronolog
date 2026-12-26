@@ -158,7 +158,8 @@ jobs:
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"
           chmod +x out/chronolog-wasi-prover
           jet=(); [[ "$NAME" == *-jet ]] && jet=(--jet "out/jets/$NAME")
-          out/chronolog-wasi-prover prove "out/$NAME.json" "receipt/$NAME" --po2 19 "${jet[@]}"
+          # What is proved here is public, also the programs of the sealed runs, so a jet may prove those too
+          out/chronolog-wasi-prover prove "out/$NAME.json" "receipt/$NAME" --po2 19 --public-program "${jet[@]}"
           out/chronolog-wasi-prover verify "receipt/$NAME/receipt.bin" "receipt/$NAME/journal.json" "${jet[@]}"
       - uses: actions/upload-artifact@v7
         with:

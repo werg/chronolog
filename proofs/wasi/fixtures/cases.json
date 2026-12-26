@@ -11514,5 +11514,171 @@
    "exitCode": 0,
    "stdout": "00 64 08 00 08 02 00 00 66 00 74 00 00 00 00 02 00 74 00 00 08 "
   }
+ },
+ {
+  "name": "bound-code",
+  "scenario": {
+   "module": "../../../packages/peer-session/wasm/bound-code.wasm",
+   "args": [],
+   "stdinBase64": "ingbY2hyb25vbG9nL2JvdW5kLWNvZGUtYXNrL3YxgoZnc2hvd24vMPZYIEqdSzrYJ24A0T7Rgg12MfrL58FvWCk8MqF+8WoHEBRw9oWChGlyZWdpc3RlcnNwbS9iaW5kaW5ncy9ub3Rlc2Z0b3BpY3MA9oKDaXJlZ2lzdGVyc3BtL2JpbmRpbmdzL25vdGVza3Byb2dyYW1IYXNo9oKDaXJlZ2lzdGVyc3BtL2JpbmRpbmdzL25vdGVzZmRvbWFpbvaCg2lyZWdpc3RlcnNwbS9iaW5kaW5ncy9ub3Rlc2hyZXZpc2lvbvaCg2lyZWdpc3RlcnNwbS9iaW5kaW5ncy9ub3Rlc2dzaW5jZU1z9lkDZwADAwAAAAAAAAAJAPHiNNGtUu7xIOLm4Yp2Ela36hUmSqIlK7LjQeqLWFXHCQDNReekspK3LTzwZ4Xkkvtjcky/mRE+gwco2/FMJI0w2gj4m/avf7WUa+K/ZpnYhLjwjsEYbsufhvcwuxuAVUpMlgMsAAAAAAAAAAkJCQkA0XwC82HAuBvh7hlNqqWXSEmbR2mUSpy/X5z4X4gw9+MJACHskTF/H3xkE769DLH17KgnMhQEP59YmY6b18YlWgkjCQAIcXQoinoKQfP9GVf8I3uIMG/DnNbaWEKUnAyzDg19CQgeAhTqRxkFAUHZpwaDpZ/7V4xaRwJu8lDstHyPpRcwxgMOAAAAAAAAAAkJCQBJRolK9pxkE//znn81i/+6svUwwbOrKSuwVhZWTmYJlQkABl7OMbwyInvKmC3VlDT0PF2fkiGG/ydUxn8m+uXFuIYJBwkHCQkJCDw3mJ7CtAztRHp25MbL+pG7sDWH83NmigjI425vmu/rAQEAAAAACDytU9at1AO2yM3NKR/zrzpccLeyTP71AucSMNMn5lq5AQkAAAAbAAABorTAXl4HBwAiGshilvYYBOhUi6vRB4y+lcYyXePQeRsYO/CQ/BRp8gkJAL7Y9tH25Qn4gMKJHAf76fknAoMth0kCmg3feX6yvLAbCLax0RIWfgh55TWhi29vmZaIm39AbfDKyFRaSE6GBH/MAQQAAABjYXBwCQCJeif89l3sI+K5o/7h41Sbl5PA16Z21LlmBp9DLi+lSQkJCQkI4Ls4H4LJxFiERUEiGa04ecOytyKa/w9eMm1nTyCYY7MEAQAAAAAAAAABBgAAAGVub3RlcwjjzUHznpVkE258xhVZY8nb7CsB8F+bWK/OhvSvPFyqwQFCAAAAeEA4MzEyYTZiODk1YjAzYjA1OTE0NDY1YjdhYzBmODczNjI3ZWJhNWYxMzk5NDRmYzhiNDZhNDBlNTc0ZDNkYWVkBwcAP8KUeARdwTLZqXAqddYdvp2uGNPIoUHDi4AARfJomdwA0CEbqy7PMGX2IwpIlWBHnZfl0/PbuERBlkB7k0mNC+8Azs8X+RGaDQSq5m8NTJ4XkZKG5akmo7Epwp1A6+680qcANco7CmTlPd/nGBOzBJHutyernQAE9cAsqXZrKBQrLoSAWMCHcWNocm9ub2xvZy9iaW5kL3YzeEtjYXM6c2hhMjU2LWRjMDM3YzU5MWNhYjY3YjNkZjBjYTA2NzhkYWEyZGQ1ZWFkNTlhMTMzNDQwYTAzZTI4MzRmNDQ3NWJhMDY0Y2JnZGVmYXVsdICAeEtjYXM6c2hhMjU2LTk2NTY2Mjk4ZThjMDFmZjUzM2Y1MGUxMTVjNGFjNDk3MzBhNTM4YTE3ZmM0N2JiMDZjNmYxYjQ1YjExOTFjN2OhZnNlY3JldAf2ZW5vdGVz9faAgoJvYnVpbHRpbnMtd2l0aGlugIJuaW1wb3J0cy13aXRoaW6A9g==",
+   "timeMs": 0,
+   "intentId": "bound-code",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 4194304,
+   "saltHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+   "purposeHex": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v3",
+   "module": "../../../packages/peer-session/wasm/bound-code.wasm",
+   "args": [],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "ingbY2hyb25vbG9nL2JvdW5kLWNvZGUtYXNrL3YxgoZnc2hvd24vMPZYIEqdSzrYJ24A0T7Rgg12MfrL58FvWCk8MqF+8WoHEBRw9oWChGlyZWdpc3RlcnNwbS9iaW5kaW5ncy9ub3Rlc2Z0b3BpY3MA9oKDaXJlZ2lzdGVyc3BtL2JpbmRpbmdzL25vdGVza3Byb2dyYW1IYXNo9oKDaXJlZ2lzdGVyc3BtL2JpbmRpbmdzL25vdGVzZmRvbWFpbvaCg2lyZWdpc3RlcnNwbS9iaW5kaW5ncy9ub3Rlc2hyZXZpc2lvbvaCg2lyZWdpc3RlcnNwbS9iaW5kaW5ncy9ub3Rlc2dzaW5jZU1z9lkDZwADAwAAAAAAAAAJAPHiNNGtUu7xIOLm4Yp2Ela36hUmSqIlK7LjQeqLWFXHCQDNReekspK3LTzwZ4Xkkvtjcky/mRE+gwco2/FMJI0w2gj4m/avf7WUa+K/ZpnYhLjwjsEYbsufhvcwuxuAVUpMlgMsAAAAAAAAAAkJCQkA0XwC82HAuBvh7hlNqqWXSEmbR2mUSpy/X5z4X4gw9+MJACHskTF/H3xkE769DLH17KgnMhQEP59YmY6b18YlWgkjCQAIcXQoinoKQfP9GVf8I3uIMG/DnNbaWEKUnAyzDg19CQgeAhTqRxkFAUHZpwaDpZ/7V4xaRwJu8lDstHyPpRcwxgMOAAAAAAAAAAkJCQBJRolK9pxkE//znn81i/+6svUwwbOrKSuwVhZWTmYJlQkABl7OMbwyInvKmC3VlDT0PF2fkiGG/ydUxn8m+uXFuIYJBwkHCQkJCDw3mJ7CtAztRHp25MbL+pG7sDWH83NmigjI425vmu/rAQEAAAAACDytU9at1AO2yM3NKR/zrzpccLeyTP71AucSMNMn5lq5AQkAAAAbAAABorTAXl4HBwAiGshilvYYBOhUi6vRB4y+lcYyXePQeRsYO/CQ/BRp8gkJAL7Y9tH25Qn4gMKJHAf76fknAoMth0kCmg3feX6yvLAbCLax0RIWfgh55TWhi29vmZaIm39AbfDKyFRaSE6GBH/MAQQAAABjYXBwCQCJeif89l3sI+K5o/7h41Sbl5PA16Z21LlmBp9DLi+lSQkJCQkI4Ls4H4LJxFiERUEiGa04ecOytyKa/w9eMm1nTyCYY7MEAQAAAAAAAAABBgAAAGVub3RlcwjjzUHznpVkE258xhVZY8nb7CsB8F+bWK/OhvSvPFyqwQFCAAAAeEA4MzEyYTZiODk1YjAzYjA1OTE0NDY1YjdhYzBmODczNjI3ZWJhNWYxMzk5NDRmYzhiNDZhNDBlNTc0ZDNkYWVkBwcAP8KUeARdwTLZqXAqddYdvp2uGNPIoUHDi4AARfJomdwA0CEbqy7PMGX2IwpIlWBHnZfl0/PbuERBlkB7k0mNC+8Azs8X+RGaDQSq5m8NTJ4XkZKG5akmo7Epwp1A6+680qcANco7CmTlPd/nGBOzBJHutyernQAE9cAsqXZrKBQrLoSAWMCHcWNocm9ub2xvZy9iaW5kL3YzeEtjYXM6c2hhMjU2LWRjMDM3YzU5MWNhYjY3YjNkZjBjYTA2NzhkYWEyZGQ1ZWFkNTlhMTMzNDQwYTAzZTI4MzRmNDQ3NWJhMDY0Y2JnZGVmYXVsdICAeEtjYXM6c2hhMjU2LTk2NTY2Mjk4ZThjMDFmZjUzM2Y1MGUxMTVjNGFjNDk3MzBhNTM4YTE3ZmM0N2JiMDZjNmYxYjQ1YjExOTFjN2OhZnNlY3JldAf2ZW5vdGVz9faAgoJvYnVpbHRpbnMtd2l0aGlugIJuaW1wb3J0cy13aXRoaW6A9g==",
+   "timeMs": 0,
+   "intentId": "bound-code",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 4194304,
+   "saltHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+   "purposeHex": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-71b50a8fc8788e41fea4dbd45b1ff349863e18cbe23a62ccb3e852e353792bec",
+     "bin": "",
+     "module": "../../../packages/peer-session/wasm/bound-code.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-sealed/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"rules\":\"chronolog-wasm-rules/v2\",\"purpose\":\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\"sealed\":{\"args\":\"8e9a1f7b0a768bdc363dc171e9711640a08eeea7fdbb3a3e0bf701491f09fa70\",\"context\":\"5601ce374b874b5d66453d7b5b635f1f5cba6906fa46b3fadf9dc4de8cb89bd5\",\"effects\":\"1ec9008b6659abbe80ae4c5693d06ea7a3ebf34f3cea9d50a0a2a44326012830\",\"environment\":\"96fc74723db8f3c6b4ddee10928021da12839877b194b31e61df06e4e480419a\",\"fuel\":\"b1bff6db4268925c918731424ab53a7c25807070d2e152fe42976b9525c30ff9\",\"input\":\"b3eebf4ba2cc85ee3a1ce348b854005f7161bc53b2c98258d381cb6ac6d4468f\",\"limits\":\"5e4ac000111152755895533b0d1fad56fa7330c41075f4c2b0ecc9ebdf95b86d\",\"module\":\"5334bb1c539de7635e6569abf0b515c36e99fb1ecd73b55ad6f468d4d872230c\",\"outcome\":\"beb3918edca1ae98e4f4fbc99814790f385b51797b0c0b59d022dbd23cc022c9\",\"programs\":\"1144b585afa5b6d6d40248a16779156949f3724d7ee2a2510214f78ebceb2167\",\"reads\":\"20981387f7126b091819301642c14a1dfd97e8965d167f77c6259d044c83ae55\",\"stderr\":\"1ffdaa1bc0d3e94d4b72f8158a6983d2150209fab24dbdf9afbf2692b58a5141\",\"stdout\":\"6d328e2eece976d32173fb788c560c4c284d15cf3da3e012c0ee02fe89a8761b\"}}",
+  "sealedSha256": "e291a53edc64dcf048ec206688d2155b28b058a90981bf683083dd42bb230e62"
+ },
+ {
+  "name": "private-balance",
+  "scenario": {
+   "module": "../../../packages/peer-session/wasm/private-balance.wasm",
+   "args": [
+    "private-state",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "null"
+   ],
+   "stdinBase64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEIAAAAZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAggAAAAeAAAAAAAAAA==",
+   "timeMs": 0,
+   "intentId": "private-balance",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+   "purposeHex": "e2a3c9a0a02345294cc2b40b9eae92561a47615dcdcf7609f77264a6054dd8d2"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v3",
+   "module": "../../../packages/peer-session/wasm/private-balance.wasm",
+   "args": [
+    "private-state",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "null"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEIAAAAZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAggAAAAeAAAAAAAAAA==",
+   "timeMs": 0,
+   "intentId": "private-balance",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+   "purposeHex": "e2a3c9a0a02345294cc2b40b9eae92561a47615dcdcf7609f77264a6054dd8d2",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-99470c00276b8d5b08803e656fca30ea835fea2b56806424d2d9e19a0fe27133",
+     "bin": "private-state",
+     "module": "../../../packages/peer-session/wasm/private-balance.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-sealed/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"rules\":\"chronolog-wasm-rules/v2\",\"purpose\":\"e2a3c9a0a02345294cc2b40b9eae92561a47615dcdcf7609f77264a6054dd8d2\",\"sealed\":{\"args\":\"3760b3e7886249aeb6514bd637554ff22d09bf46b60b9cbf4e2439153e4df35d\",\"context\":\"8b2d298d96a26f6be06642b8de3ce7537b5e22ca8e24e577591a8e3fdd2f570c\",\"effects\":\"1ec9008b6659abbe80ae4c5693d06ea7a3ebf34f3cea9d50a0a2a44326012830\",\"environment\":\"96fc74723db8f3c6b4ddee10928021da12839877b194b31e61df06e4e480419a\",\"fuel\":\"4cd6304ec5c19481814a187cdf77d0480680b4544a1b9deb141438803ed8641f\",\"input\":\"c5102605239464df0a9dead1a22e8448ad1c5c622ca01bde1e1fdd58c5f84c53\",\"limits\":\"f47eca50888ce47253ce4d46d6ef001869e383ac0004528edd8b9b8ffcc2c3fe\",\"module\":\"56806608e9642e61a51aeefb93a71fc80fa86dddec5be163f494836a0920d90b\",\"outcome\":\"beb3918edca1ae98e4f4fbc99814790f385b51797b0c0b59d022dbd23cc022c9\",\"programs\":\"b8ae4eb2b05b7ec8ed6a47e7bba8e34ff44e4514dbf5db792e5ace0b0c06c5e8\",\"reads\":\"20981387f7126b091819301642c14a1dfd97e8965d167f77c6259d044c83ae55\",\"stderr\":\"1ffdaa1bc0d3e94d4b72f8158a6983d2150209fab24dbdf9afbf2692b58a5141\",\"stdout\":\"7794683a5590b85f00c0f8f6422f44f777450e4953b86aa0eb884fe3a3efd824\"}}",
+  "sealedSha256": "e3ec9d764224292a8d4b1816090ae0c23499121b92af756657d8361334f57fbc"
+ },
+ {
+  "name": "private-notes",
+  "scenario": {
+   "module": "../../../packages/peer-session/wasm/private-notes.wasm",
+   "args": [
+    "private-state",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "null"
+   ],
+   "stdinBase64": "6O6GeFXQ50o7HyTlXGjsAThBP+lRBu/QX/4lIt8uvGkBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQgAAABkAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8SBQCTWW5eoP5yQGwblZwWDJUq4hNt4Pg+cq4ktH0lA4kFNP4K/2257bKe7nTnijhpFqWByOZGU0lJPhpshyQeG+oWFichvKS24XgsvcaVpHFSIVfGcW9QjbR8WZGVNA9DB2X+80G9/nScORv5VqnwPTY5QbLrj4WrFrtusNPE3v8aCnGmVQxBvI1NrE8Ya20nSoOfL5Wtnju2UdRYEMWh/GmEkH0uU0lkNROTvIXwQ3QGW2OHDMhZxoGS3vCQwQF9wGBrkGI43RV+acsmHnVpYAfk2aP3B6fOEM5BDQi8/sjks3ReXy99SONrGSyzkkL6D3p2+sHjalGdjr4A8+Ifu9dSuOdvX4keXToQNS2/OsJRI7brSKOtFUAgzQyE0hdik5jUjhoanzyOD5ew+MBm0r6viKMZuu8CpUgtYVfr0rdtyU8Yc2JZD2/S8eKxuMjwbXQ5CAtKSZrmsmerG1zDHRADmfYHupVtaHNwReqes+dUdd+mM7fKvs8K+gXJ86+D5GIiwJK5uqWhbfHcKGTHy1+3lgnQlqwqENZPgk0cc6jPLJvSNpo7ngu90s7mNGBUQK2y1wsVJj2+fQ0W6/wD37u5Qlh+8lZzjSu7BQZCOIAgbPv6LtTTQNeWsPfikJgLvIS7HsqbmLVGcIytz4KZg90D2haPZa6uIXJAAwcsIaZpsD+OxxU9n523eUSfUESJlCNZqrc02ThBeIk5Q5Swmj9nFKI8j5uR+z3W4xG9HPX4vLNhje6K5c16sOxAwIdgvSEY+9aPprtnM1lruHn1cb1kiCH3Q3QZ3PSfUHjx24UcINZgCAJMBM8RRWSpmOSe+PbgROLROgOmZSHW4gBQOynmZaW+koyIjK55Y46p9v67Xg2pwK247viSiV/es08+OdJeuzI43ZwkbiLM7v/npt73OQN+fdtBiJ0+0r21TLw52TKMXgvvAuhZzmPRXTpSQKTFLuNLuHrFuiMZEL9fD9FT5r4XYxd8HUP0NmGjWSFNJiVs9iuBHYRCOC28p0cOgSPXVcWjIUDqh2BcGO9/NC3HRh4f1HChWDVurtaFA9FgIuH8CHmCaY14YeziUGvI8hYmwDowxCQlnT9/3ihjNlVULxSnGcpiQlXFkJbTr7g8zvW7Kc4F031UDpOaPX0SWd69DyKJQBx9qa6wBXq7HUqMeiz/4K8+xCkQSXk2p13TY64tE2EdN9rHfmU0NnRbzaH04tdrBLJyOTCUfZRgJaYqqkFUEkLPEuSCdD7t9APAjpIDMPZzaCW/4n8tqCN+aeZ0rnixIJJdU/ENrM+ZDd2DHAJUFb30G01ZQVfSPPAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACheF8STzP1rHZ1QE3raHFIwBl89VAGs6ZXzCnNtIm6GgIAAAAPAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+XinlLAw77Y0vNNH9OvBW3ZNS5yy1o5SL628gkugE9UCAAAACMAAAAAAAAACAAAAAUAAAAAAAAA",
+   "timeMs": 0,
+   "intentId": "private-notes",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+   "purposeHex": "e2a3c9a0a02345294cc2b40b9eae92561a47615dcdcf7609f77264a6054dd8d2"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v3",
+   "module": "../../../packages/peer-session/wasm/private-notes.wasm",
+   "args": [
+    "private-state",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "null"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "6O6GeFXQ50o7HyTlXGjsAThBP+lRBu/QX/4lIt8uvGkBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQgAAABkAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8SBQCTWW5eoP5yQGwblZwWDJUq4hNt4Pg+cq4ktH0lA4kFNP4K/2257bKe7nTnijhpFqWByOZGU0lJPhpshyQeG+oWFichvKS24XgsvcaVpHFSIVfGcW9QjbR8WZGVNA9DB2X+80G9/nScORv5VqnwPTY5QbLrj4WrFrtusNPE3v8aCnGmVQxBvI1NrE8Ya20nSoOfL5Wtnju2UdRYEMWh/GmEkH0uU0lkNROTvIXwQ3QGW2OHDMhZxoGS3vCQwQF9wGBrkGI43RV+acsmHnVpYAfk2aP3B6fOEM5BDQi8/sjks3ReXy99SONrGSyzkkL6D3p2+sHjalGdjr4A8+Ifu9dSuOdvX4keXToQNS2/OsJRI7brSKOtFUAgzQyE0hdik5jUjhoanzyOD5ew+MBm0r6viKMZuu8CpUgtYVfr0rdtyU8Yc2JZD2/S8eKxuMjwbXQ5CAtKSZrmsmerG1zDHRADmfYHupVtaHNwReqes+dUdd+mM7fKvs8K+gXJ86+D5GIiwJK5uqWhbfHcKGTHy1+3lgnQlqwqENZPgk0cc6jPLJvSNpo7ngu90s7mNGBUQK2y1wsVJj2+fQ0W6/wD37u5Qlh+8lZzjSu7BQZCOIAgbPv6LtTTQNeWsPfikJgLvIS7HsqbmLVGcIytz4KZg90D2haPZa6uIXJAAwcsIaZpsD+OxxU9n523eUSfUESJlCNZqrc02ThBeIk5Q5Swmj9nFKI8j5uR+z3W4xG9HPX4vLNhje6K5c16sOxAwIdgvSEY+9aPprtnM1lruHn1cb1kiCH3Q3QZ3PSfUHjx24UcINZgCAJMBM8RRWSpmOSe+PbgROLROgOmZSHW4gBQOynmZaW+koyIjK55Y46p9v67Xg2pwK247viSiV/es08+OdJeuzI43ZwkbiLM7v/npt73OQN+fdtBiJ0+0r21TLw52TKMXgvvAuhZzmPRXTpSQKTFLuNLuHrFuiMZEL9fD9FT5r4XYxd8HUP0NmGjWSFNJiVs9iuBHYRCOC28p0cOgSPXVcWjIUDqh2BcGO9/NC3HRh4f1HChWDVurtaFA9FgIuH8CHmCaY14YeziUGvI8hYmwDowxCQlnT9/3ihjNlVULxSnGcpiQlXFkJbTr7g8zvW7Kc4F031UDpOaPX0SWd69DyKJQBx9qa6wBXq7HUqMeiz/4K8+xCkQSXk2p13TY64tE2EdN9rHfmU0NnRbzaH04tdrBLJyOTCUfZRgJaYqqkFUEkLPEuSCdD7t9APAjpIDMPZzaCW/4n8tqCN+aeZ0rnixIJJdU/ENrM+ZDd2DHAJUFb30G01ZQVfSPPAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACheF8STzP1rHZ1QE3raHFIwBl89VAGs6ZXzCnNtIm6GgIAAAAPAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+XinlLAw77Y0vNNH9OvBW3ZNS5yy1o5SL628gkugE9UCAAAACMAAAAAAAAACAAAAAUAAAAAAAAA",
+   "timeMs": 0,
+   "intentId": "private-notes",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 1048576,
+   "saltHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+   "purposeHex": "e2a3c9a0a02345294cc2b40b9eae92561a47615dcdcf7609f77264a6054dd8d2",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-1a82a3823b55b3fe6dfc147edb94e1f82902349fd40df0c06ee2bf8dc22aad03",
+     "bin": "private-state",
+     "module": "../../../packages/peer-session/wasm/private-notes.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-sealed/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"rules\":\"chronolog-wasm-rules/v2\",\"purpose\":\"e2a3c9a0a02345294cc2b40b9eae92561a47615dcdcf7609f77264a6054dd8d2\",\"sealed\":{\"args\":\"3760b3e7886249aeb6514bd637554ff22d09bf46b60b9cbf4e2439153e4df35d\",\"context\":\"c26971fa6c29a975650d2d61f55e98351e846a8280c247026cb6bf4cb8d78449\",\"effects\":\"1ec9008b6659abbe80ae4c5693d06ea7a3ebf34f3cea9d50a0a2a44326012830\",\"environment\":\"96fc74723db8f3c6b4ddee10928021da12839877b194b31e61df06e4e480419a\",\"fuel\":\"248c8b8aa4fd71df2141e3a9e01c08fde0941c7e76cce9ba3c2df0db022ea03f\",\"input\":\"e57ceadb9823b8bd90d597bee9080d2609925c3efdb06ef9ea6ff9b52ee4cc41\",\"limits\":\"f47eca50888ce47253ce4d46d6ef001869e383ac0004528edd8b9b8ffcc2c3fe\",\"module\":\"c4b9652f97bf1e19a3e82b365c32fa242a0794e398b95251f62e905a95610897\",\"outcome\":\"beb3918edca1ae98e4f4fbc99814790f385b51797b0c0b59d022dbd23cc022c9\",\"programs\":\"7f54ca2192d8f32e8c38be6c47856658f2a33ae0b630b4293dd4caab9a43cb8a\",\"reads\":\"20981387f7126b091819301642c14a1dfd97e8965d167f77c6259d044c83ae55\",\"stderr\":\"1ffdaa1bc0d3e94d4b72f8158a6983d2150209fab24dbdf9afbf2692b58a5141\",\"stdout\":\"2e89b9ffec5d881bd0d4e97480d62f666791727a33ff3f4fea5e9b0b30b4e09e\"}}",
+  "sealedSha256": "f7c11ee81caa4ab61d5e0ff50dc0873e33d7474348b32aa0a5a2c59f86ff1e33"
  }
 ]
