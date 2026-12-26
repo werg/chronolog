@@ -104,8 +104,8 @@ export function wasiProcV3BuildSource(bytes: Uint8Array, lowering: WasiProcV3Low
 export function wasiProcV3BuildKey(source: string, options: { readonly maxMemoryBytes: number; readonly lowering: WasiProcV3Lowering }): string {
   return buildKey({
     format: WASI_PROC_V3_BUILD_FORMAT, source,
-    // One that stops is in the pausing compiler's form, which only the host of the same version goes on with
-    profile: { builder: WASI_PROC_V3_BUILDER, lowering: options.lowering, ...(options.lowering === 'stopping' ? { compiler: WASM_CONTINUATION_COMPILER } : {}) },
+    // All but `static` are in the pausing compiler's form, which only the host of the same version goes on with
+    profile: { builder: WASI_PROC_V3_BUILDER, lowering: options.lowering, ...(options.lowering !== 'static' ? { compiler: WASM_CONTINUATION_COMPILER } : {}) },
     limits: { maxMemoryBytes: options.maxMemoryBytes },
   })
 }

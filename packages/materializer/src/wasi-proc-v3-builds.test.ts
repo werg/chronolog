@@ -10,8 +10,9 @@ import { readFileSync } from 'node:fs'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag, readBlobDag } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { WASI_PROC_V3_BUILD_FORMAT, WASM_CONTINUATION_BUILD_FORMAT, wasiProcV3BuildKey, wasiProcV3BuildSource, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
+import { buildKey, WASI_PROC_V3_BUILD_FORMAT, WASI_PROC_V3_BUILDER, WASM_CONTINUATION_BUILD_FORMAT, wasiProcV3BuildKey, wasiProcV3BuildSource, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
 import { HOST_READS } from './reducer-host.js'
+import { WASM_CONTINUATION_COMPILER } from './wasm-continuation-prototype.js'
 import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
 import { tightenWasmModule } from './wasm-tight.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
@@ -347,6 +348,23 @@ describe('one-shot builds', () => {
       const without = await run(how, undefined, whole)
       expect(without.output).not.toHaveProperty('rejected')
       expect(await run(how, 'stopping', whole)).toEqual({ output: without.output, taken: 1 })
+    }
+  })
+
+  it('names the pausing compiler in the key of every build in its form, so that nobody takes another version\'s', () => {
+    const library = wasm(`(module (import "env" "memory" (memory 1)) (import "env" "__indirect_function_table" (table 0 funcref))
+      (func (export "f") (param i32) (result i32) (local.get 0)))`)
+    const about = [8, ...utf8('dylink.0'), 1, 4, 16, 2, 0, 0] // 16 bytes of memory, aligned to 4
+    const side = new Uint8Array([...library.subarray(0, 8), 0, about.length, ...about, ...library.subarray(8)])
+    for (const lowering of ['static', 'main', 'side', 'stopping'] as const) {
+      const source = lowering === 'side' ? side : counter, named = wasiProcV3BuildSource(source, lowering)
+      const build = new WebAssembly.Module(wasiProcV3Build(source, { maxMemoryBytes: MEMORY, lowering }) as BufferSource)
+      const pauses = WebAssembly.Module.exports(build).some(e => e.name.startsWith('__chronolog_pause'))
+      expect([lowering, pauses]).toEqual([lowering, lowering !== 'static'])
+      expect(wasiProcV3BuildKey(named, { maxMemoryBytes: MEMORY, lowering }), lowering).toBe(buildKey({
+        format: WASI_PROC_V3_BUILD_FORMAT, source: named, limits: { maxMemoryBytes: MEMORY },
+        profile: { builder: WASI_PROC_V3_BUILDER, lowering, ...(pauses ? { compiler: WASM_CONTINUATION_COMPILER } : {}) },
+      }))
     }
   })
 
