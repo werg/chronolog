@@ -3,8 +3,8 @@ import { HostFaultError } from './sandbox-errors.js'
 import { F32, F64, V128 } from './wasm-body-walk.js'
 import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
-  PAUSE_ABSENT, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_SLICE,
-  PAUSE_STACK_DEPTH, PAUSE_TAG, pauseGlobal, pauseGlobalBits, pauseResume, pauseReturn, openPausing, type PausingCode, type PausingFrame, type PausingFrames, type PausingProgram,
+  PAUSE_ABSENT, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_SLICE,
+  PAUSE_STACK_DEPTH, PAUSE_TAG, pauseGlobal, pauseGlobalBits, pauseResume, pauseReturn, pausingCallees, roomForResumed, openPausing, type PausingCode, type PausingFrame, type PausingFrames, type PausingProgram,
 } from './wasm-pausing.js'
 
 /** Where a stopped program is: all that a fresh instance needs to go on. */
@@ -230,9 +230,8 @@ export class PausingRunner {
         const { bytes, callees } = this.program.resumeModule([number])
         this.#resume.set(number, resume = { module: new WebAssembly.Module(bytes), callees })
       }
-      const called: Record<string, WebAssembly.ExportValue> = {}
-      for (const callee of resume.callees) called[callee] = (e[PAUSE_CALLEES] as WebAssembly.Table).get(callee) as WebAssembly.ExportValue
-      new WebAssembly.Instance(resume.module, { ...this.#activeImports, [PAUSE_MODULE]: e, [PAUSE_FUNCTIONS]: called })
+      roomForResumed(e, number)
+      new WebAssembly.Instance(resume.module, { ...this.#activeImports, [PAUSE_MODULE]: e, [PAUSE_FUNCTIONS]: pausingCallees(e, resume.callees) })
     }
   }
 

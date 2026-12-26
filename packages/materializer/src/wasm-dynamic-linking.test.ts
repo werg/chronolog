@@ -305,7 +305,7 @@ describe('dynamic linking', () => {
     for (const failure of [new WebAssembly.RuntimeError('could not allocate memory'), new RangeError('could not allocate memory')]) {
       WebAssembly.Instance = class extends Real {
         constructor(module: WebAssembly.Module, imports?: WebAssembly.Imports) {
-          if (WebAssembly.Module.exports(module).every(e => e.name !== '_start')) throw failure
+          if (WebAssembly.Module.imports(module).some(i => i.module === 'env' && i.name === 'memory')) throw failure
           super(module, imports)
         }
       }

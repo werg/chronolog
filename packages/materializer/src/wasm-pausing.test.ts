@@ -299,6 +299,16 @@ describe('the pausing pass', () => {
     for (const x of [0, 3, 1001]) expect(compareCall(bytes, 'run', [x], 1_000_000n, 40)).toBe('returned')
   }, 60_000)
 
+  it('goes on in functions that call others, wherever those lie among a thousand', () => {
+    // Each calls the next one and two far off, every one of which gives another number; an import and the table's functions come before them
+    const N = 1000, far = (i: number, by: number) => `(call $leaf${(i * by + 13) % N})`
+    const bytes = assemble(`(module (import "wasi_snapshot_preview1" "host" (func $host (param i32) (result i32))) (memory (export "memory") 1 1) (table 2 2 funcref) (elem (i32.const 0) $leaf0 $leaf999)
+      ${Array.from({ length: N }, (_, i) => `(func $leaf${i} (result i32) (local $n i32) (loop $l (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const 3)))) (i32.const ${i * i + 1}))`).join('\n')}
+      ${Array.from({ length: 60 }, (_, i) => `(func $chain${i} (result i32) (i32.add (i32.mul ${far(i, 271)} (i32.const 31)) (i32.xor ${i < 59 ? `(call $chain${i + 1})` : '(call_indirect (result i32) (i32.const 1))'} ${far(i, 613)})))`).join('\n')}
+      (func (export "run") (param i32) (result i32) (i32.add (call $chain0) (local.get 0))))`)
+    expect(compareCall(bytes, 'run', [5], 1_000_000n, 60)).toBe('returned')
+  }, 60_000)
+
   it('is a program that V8 optimizes where a function has thousands of stops', () => {
     const at = join(ownedTempDir('pausing-many-stops-'), 'program.wasm')
     writeFileSync(at, compilePausing(assemble(manyStopsWat(48, 60)), OPTIONS).bytes)
