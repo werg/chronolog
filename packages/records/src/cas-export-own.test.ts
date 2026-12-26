@@ -70,4 +70,23 @@ describe('exportOwnBodies: a store\'s own stored bodies without hashing or decod
       expect(() => trustedCasNodeLinks(bad)).toThrow('CAS_NODE_INVALID')
     }
   })
+
+  it('gives a receiver that checks for itself the stored bodies unread, and one altered at rest is refused there', async () => {
+    const store = new MemoryBytesStore(), { nodes } = await diamond(store), own = new ContentAddressedStore({ store })
+    const before = perfCounters()['cas.inflate'] ?? 0
+    const send = async () => (await own.getTransferBodies(nodes, 'deflate-raw', { unread: true })).map((got, i) => {
+      if (!got.ok || got.value === null) throw new Error('not held')
+      return { hash: nodes[i]!, bytes: got.value.body, plain: got.value.plainByteLength, partition: 'public' as const }
+    })
+    const sent = await send()
+    expect(perfCounters()['cas.inflate'] ?? 0).toBe(before)
+    expect(sent.map(({ plain }) => plain)).toEqual(await Promise.all(nodes.map(async hash => (await own.getRaw(hash, 'public'))!.byteLength)))
+    const receiver = () => new ContentAddressedStore({ store: new MemoryBytesStore() })
+    expect(await receiver().putManyVerified(sent)).toBe(nodes.length)
+    const key = (await store.entries()).map(e => e.key).find(k => k.endsWith(nodes[3]!))!
+    const body = (await store.get(key))!.slice()
+    body[body.byteLength - 2]! ^= 0x55
+    await store.put(key, body)
+    await expect(send().then(items => receiver().putManyVerified(items))).rejects.toThrow('CAS_NODE_HASH_MISMATCH')
+  })
 })
