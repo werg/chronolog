@@ -198,6 +198,20 @@ describe('chronolog/proc-tree checkpoints and what it sends', () => {
     expect(await bounded.run('spawn', { pid: 'mover' })).toMatchObject({ ok: true })
   })
 
+  it('stages the modes and times a process sets, each of them only where it may write', async context => {
+    const h = await harness(context, { vfsAllow: ['/mnt/bot'] })
+    const mode = (path: string) => ({ command: 'chmod', arguments: { path, mode: 0o755 } })
+    const times = (...paths: string[]) => ({ command: 'utimes', arguments: { times: Object.fromEntries(paths.map(path => [path, '7'])) } })
+    for (const [i, command] of [mode('/bot/p'), times('/bot/p', '/bot/q')].entries()) {
+      h.commands([command])
+      expect(await h.run('spawn', { pid: `sets${i}` })).toMatchObject({ ok: true, applies: [{ commands: [command] }] })
+    }
+    for (const command of [mode('/bot-2/p'), mode('/'), times('/bot/p', '/elsewhere'), times('/bot/../p')]) {
+      h.commands([command])
+      expect(await h.run('spawn', { pid: 'refused' }), JSON.stringify(command)).toMatchObject({ code: 'proc:path_denied' })
+    }
+  })
+
   it('stages a tree at the root of the drive only where all of the drive is allowed', async context => {
     const tree = { command: 'writeTree', arguments: { path: '/', tree: ROOT(1) } }
     for (const [vfsAllow, ok] of [[undefined, true], [['/mnt'], true], [['/mnt/bot', '/mnt'], true], [['/mnt/bot'], false], [[], false]] as const) {
