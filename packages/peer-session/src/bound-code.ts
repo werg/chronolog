@@ -4,7 +4,7 @@
  */
 import { decodeUtf8, hexToBytes } from '@chronolog/canonical'
 import { encodeKernelCbor, shownPart } from '@chronolog/kernel'
-import { BOUND_CODE_REF, BOUND_CODE_SIGNATURES_REF } from './bound-code-programs.generated.js'
+import { BOUND_CODE_REF, BOUND_CODE_SIGNATURES_REF } from './sealed-programs.generated.js'
 import { SHOWN_BINDING_FORMAT, type ShownBinding } from './shown-binding.js'
 
 const ASK = 'chronolog/bound-code-ask/v1', ANSWER = 'chronolog-bound-code/v1'

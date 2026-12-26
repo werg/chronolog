@@ -15,6 +15,7 @@
 - [Log templates](TEMPLATES.md): creating many page logs from one set of programs, and upgrading or freezing their bindings later.
 - [Forking](FORKS.md): local and settled forks of a page log, persistent child logs, and what a fork inherits.
 - [Going by another log](SHOWN.md): people from a team's log, a payment that counts elsewhere, and a page that follows a release line, with an example of each; then the exact form.
+- [Private states](PRIVATE_STATE.md): a topic that holds only commitments and still changes by its rules: hidden balances, and transfers that nobody can follow.
 - [Hidden programs](HIDDEN_CODE.md): a log keeps its program to itself and still shows that it is bound, since when it is the same, and what it can reach.
 - [Peer-to-peer page logs](PAGE_PEERS.md): linking a page log's members directly over WebRTC to carry facts, signed signals and presence, with the service as an untrusted store and fallback relay.
 - [Order and finality without a trusted clock](FINALITY.md): authored order, votes of the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.

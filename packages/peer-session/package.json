@@ -44,6 +44,9 @@
     "./zk-seat.wasm": "./wasm/zk-seat.wasm",
     "./bound-code.wasm": "./wasm/bound-code.wasm",
     "./bound-code-signatures.wasm": "./wasm/bound-code-signatures.wasm",
+    "./private-balance.wasm": "./wasm/private-balance.wasm",
+    "./private-notes.wasm": "./wasm/private-notes.wasm",
+    "./private-state": "./src/private-state.ts",
     "./receipt-verifier-metered.wasm": "./wasm/receipt-verifier-metered.wasm",
     "./sp1-receipt-verifier-metered.wasm": "./wasm/sp1-receipt-verifier-metered.wasm"
   },

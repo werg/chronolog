@@ -1,0 +1,81 @@
+# Private states
+
+A topic can hold a state that nobody but its owner can read, and still change only by its rules. The log has a commitment. Whoever changes the state proves that a public program did it, in a
+[sealed run](WASI_PROCESS_PROOFS.md#sealed-runs) whose input stays hidden. Every device checks the proof. No member, host or enclave is trusted with the state or for the rules, unless the topic
+says so ([Without a proof](#without-a-proof)).
+
+| | One head (`advance`) | Notes (`spend`) |
+|---|---|---|
+| The log has | the commitment of the state now | the commitments of all notes, and a mark for each that was spent |
+| A run shows | "this became that", and what the program says | "some notes of this topic were spent, these were made", and what the program says |
+| Hidden | the state | which notes, their values, and whom they are for |
+| For | a balance, a limit, a game's hand: one state of one owner | what changes hands |
+
+## In a log
+
+```js
+await app.session.bindTopic({ domain, topic: 'purse', module: STANDARD_MODULE_IMPORTS['chronolog/private-state'],
+  initialState: { head: privateHead(key, state) },              // notes: {}
+  config: { program: PRIVATE_BALANCE_REF, checker, adds: 'publisher', derive: { descriptors: [checker] } } })   // checker: the descriptor of `zk`
+```
+
+| Command | |
+|---|---|
+| `advance { proof, says? }`, `spend { proof, says? }` | `proof` is a blob: the bundle of a sealed proof. `says` are public words that the proof was made for, such as whom a payment is for |
+| `add { notes }` | puts in notes without a proof, for whoever holds the capability `adds`. What a note is worth is then that person's word |
+
+A proof counts if the run is by `program`, ended well, and was made **for this topic, by this author and for these words**. So nobody can hand in somebody else's proof, and it can't be used in another topic. It counts once:
+the head has moved on, or the notes have their marks. For `advance` the head has to be the one the run began with (`private-state:stale`). For `spend` any root that the topic ever had will do, since a proof takes
+minutes and others go on meanwhile.
+
+A program of one's own imports `sealedRun`, `advance` and `spend` from `chronolog/private-state` and decides what follows from what a run says, for example that `taken` is paid out in another topic (`applies`).
+
+## Without a proof
+
+A proof takes minutes. A topic can go by its members' word in place of it. **That is not zero knowledge**: they see the state, and enough of them together can make something false pass. The config has
+`members: [ids], needs: 2` in place of `checker`, never both, so nothing falls back from a proof to a word.
+
+1. The owner makes the same sealed run, stores its journal and openings as a blob, and sends `advance { run, says? }` or `spend { run, says? }`. The run waits.
+2. The owner gives the members the input and the salt, encrypted. Each runs it too, and sends `vouch { author, run }` with the SHA-256 of the journal that came out **for them**.
+3. With the last one that it needs, the state moves on. Its `by` has who vouched.
+
+`vouch` is a command like any other. The log's own signatures, order and rights are all that it rests on, and there is no other signed statement. An enclave can be a member too: it has a key, and signs commands with it. Whoever
+puts that key into `members` has to have checked its maker's quote, and nothing here does that for them yet.
+
+## The owner's side
+
+```js
+import { advanceInput, privateHead, privateStateRun } from '@chronolog/peer-session/private-state'
+
+const run = privateStateRun({ log, topic: 'purse', author, says })
+// A run of the program with `run.args`, this input, a fresh salt and `run.purpose`. Its proof opens `run.opens`
+const stdin = advanceInput({ key, state, nextKey, asks })
+```
+
+**Whoever loses the key or the state can't go on, and nobody can help them:** the log has neither. Keep both before the command is sent. Each key is 32 random bytes and is used for one state or one note only.
+A note is made for `privateNoteOwner(secret)`; its maker tells the owner `key` and `value`, encrypted. They see the note then, but only the owner knows the secret, so only the owner can spend it or see when it was spent.
+
+## Programs
+
+`rust/core/sealed-guest` has what such a program needs: a start without a standard library, `advance` and `spend`. The rules are one function. This is the whole of `private-balance`:
+
+```rust
+advance(input, |state, asks| {
+    let (has, takes) = amount(state).zip(amount(asks)).ok_or("private-balance:input")?;
+    let left = has.checked_sub(takes).ok_or("private-balance:too_little")?;
+    Ok((left.to_le_bytes().to_vec(), format!("{{\"taken\":\"{takes}\"}}")))
+})
+```
+
+- **All that isn't opened is the owner's to choose**: the input, but also the clock, the environment and the drive. A program must not go by them as if they were true. What has to be true stands in `says`, which the log checks, or
+  comes in the input with a proof of its own.
+- It says only what may be known. A refusal is an exit code other than 0, and then the log takes nothing.
+- `private-notes` keeps amounts: as much comes out as went in, less what leaves the topic (`leaves`).
+
+## What others see
+
+- That somebody changed the state, when, and who sent the command. **The author isn't hidden.** For notes, that links a spend with its sender, though not with a note. Whoever wants neither sends it from a key made for it.
+- What the program says, `says`, and the run's limits.
+- How many notes a run spent and made. A program that always makes the same number, some of them worth nothing, hides that too.
+- The proof system hides as far as its authors claim ([Sealed runs](WASI_PROCESS_PROOFS.md#sealed-runs)). There is no written proof of that, and neither these programs nor this construction were reviewed by anybody else yet.
+  **Nothing of value should depend on it before that.**

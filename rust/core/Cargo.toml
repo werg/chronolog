@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["bound-code", "finality-verifiers", "shown", "signers", "tree", "tree-wasm"]
+members = ["bound-code", "finality-verifiers", "sealed-guest", "shown", "signers", "tree", "tree-wasm"]
 
 [workspace.package]
 version = "0.1.0"

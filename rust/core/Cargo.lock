@@ -62,6 +62,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "chronolog-bound-code"
 version = "0.1.0"
 dependencies = [
+ "chronolog-sealed-guest",
  "chronolog-shown",
  "ml-dsa",
  "sha2",
@@ -73,6 +74,13 @@ version = "0.1.0"
 dependencies = [
  "chronolog-tree",
  "ml-dsa",
+ "sha2",
+]
+
+[[package]]
+name = "chronolog-sealed-guest"
+version = "0.1.0"
+dependencies = [
  "sha2",
 ]
 

@@ -76,7 +76,7 @@ jobs:
       - run: node tools/protocol-cargo.ts clippy --locked --manifest-path rust/core/Cargo.toml --all-targets -- -D warnings
       # The committed WebAssembly is what these sources give on this kind of machine (tools/lib/built-on.ts)
       - run: node tools/build-finality-verifiers.ts --check
-      - run: node tools/build-bound-code.ts --check
+      - run: node tools/build-sealed-programs.ts --check
       - run: node tools/build-zk-seat.ts --check
       - run: node tools/build-tree-wasm.ts && git diff --exit-code -- packages/state-tree
       - run: npx tsx tools/compare-rust.ts signers 1000 && npx tsx tools/compare-rust.ts shown 600

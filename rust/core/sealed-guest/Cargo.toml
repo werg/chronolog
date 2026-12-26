@@ -1,0 +1,18 @@
+[package]
+name = "chronolog-sealed-guest"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "For programs that are run in sealed process proofs: their start without a standard library, and private states (docs/PRIVATE_STATE.md)"
+
+[[bin]]
+name = "private-balance"
+path = "src/bin/private-balance.rs"
+
+[[bin]]
+name = "private-notes"
+path = "src/bin/private-notes.rs"
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false }

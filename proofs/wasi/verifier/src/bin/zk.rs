@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! zk verify <bundle.json|-> [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--compiler-vk <hex>] [--step-vk <hex>] [--salt <hex>] [--print] [--portable]
-//! zk verify <bundle.json|-> --purpose <hex> [--jet-image <hex>] [--print]     a sealed proof: what it is for, and the fields it opens
+//! zk verify <bundle.json|-> --purpose <hex> [--jet-image <hex>] [--print | --json]     a sealed proof: what it is for, and the fields it opens
 //! zk image                                                 print the pinned RISC Zero reference image id
 //! zk sp1-image                                             print the pinned SP1 reference, aggregator & compiler VKs
 //! zk prove ...                                             refused: proving is owner-run, native
@@ -199,6 +199,16 @@ fn verify_sealed(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
     };
     if !check_risc0_receipt(&receipt, &journal, image, args.iter().any(|a| a == "--portable")) {
         return fail("receipt does not verify");
+    }
+    // One line for a program: each field that is opened, as the text that was committed
+    if args.iter().any(|a| a == "--json") {
+        let mut fields = serde_json::Map::new();
+        for (field, value) in shown {
+            let Ok(text) = String::from_utf8(value) else { return fail(&format!("{field} is not UTF-8")) };
+            fields.insert(field, text.into());
+        }
+        println!("{}", serde_json::json!({ "purpose": purpose, "opened": fields }));
+        return ExitCode::SUCCESS;
     }
     println!("verified {journal_text}");
     for (field, value) in &shown {

@@ -6,5 +6,5 @@
 export * from '@chronolog/state-tree/shown'
 export { installTreeCheck, preloadTreeCheck } from '@chronolog/state-tree/check'
 export { boundCodeAsk, type BoundCode, type BoundCodeAsk, type CodeClaim, readBoundCode } from './bound-code.js'
-export { BOUND_CODE_REF, BOUND_CODE_SIGNATURES_REF } from './bound-code-programs.generated.js'
+export { BOUND_CODE_REF, BOUND_CODE_SIGNATURES_REF } from './sealed-programs.generated.js'
 export { type BindingRefusal, BindingRefused, type BoundThen, checkBinding, decodeShownBinding, encodeShownBinding, type ExpectedBinding, type ShownBinding } from './shown-binding.js'
