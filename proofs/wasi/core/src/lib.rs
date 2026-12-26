@@ -23,6 +23,8 @@ pub mod host;
 pub mod json;
 pub mod meter;
 pub mod schedule;
+pub mod shared_maps;
+pub mod sockets;
 pub mod statement;
 pub mod vfs;
 #[cfg(feature = "reference")]
@@ -75,6 +77,10 @@ pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
         ..Default::default()
     };
     sh.vfs.log_files = inv.queries_log;
+    sh.posix_processes = inv.processes.as_deref() == Some("posix-processes-v1");
+    if sh.posix_processes {
+        sh.vfs.enable_posix();
+    }
     sh.superuser = inv.env.iter().any(|(name, value)| name == "UID" && value == "0");
     sh.set_limit(inv.max_fuel);
     // The run's first program runs within its package's fuel budget.
@@ -123,6 +129,9 @@ pub fn js_trim(s: &str) -> &str {
 /// runtime would raise a host error rather than report an outcome: nothing is proved.
 pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink: Option<usize>, result: Result<i32, Stop>) -> Result<Finished, String> {
     let outside = |what: &str| alloc::format!("UNSUPPORTED_IMPORT: {what} is outside the provable posix/v1 profile");
+    if sh.holds_much() {
+        return Err(outside("a run that may hold more than 1 GiB in files"));
+    }
     let outcome = match result {
         Ok(code) => Outcome::Exit(code),
         Err(Stop::Exit(code)) => Outcome::Exit(code),
@@ -139,6 +148,7 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
     };
     let mut r = RunResult {
         outcome: outcome.clone(),
+        signal: sh.root_signal,
         stdout: String::new(),
         stderr: String::new(),
         cwd: None,

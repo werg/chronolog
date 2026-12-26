@@ -101,13 +101,15 @@ topic answer.
   `spawn`. Answers come from the witness and are recorded in the read set exactly as the
   runtime records them.
 - **`wasi_ext`:** `pipe`, `dup2`, `posix_spawn` (file actions dup2, close, env, cwd), `fork`, `waitpid`, `setsid`,
-  `proc_ids`, `sig_next`, `tty_get` and `tty_set`. The processes of a job take turns as in the runtime: `schedule.rs` is
-  `process-schedule.ts`, call for call ([WASI_PROCESSES.md](WASI_PROCESSES.md), "Who runs"). A process that waits is a
+  `proc_ids`, `sig_next`, `tty_get` and `tty_set`, sockets with the descriptors that go over them, shared maps, `fd_stat`,
+  `path_stat`, `path_chmod` and `fd_chmod`, file locks and, where the descriptor sets `processes`, signals between processes.
+  The processes of a job take turns as in the runtime: `schedule.rs` is `process-schedule.ts`, and `sockets.rs` the sockets
+  of `wasi-ext.ts`, call for call ([WASI_PROCESSES.md](WASI_PROCESSES.md), "Who runs"). A process that waits is a
   suspended call of the interpreter. It cannot copy one, so a forked process runs its program again up to the `fork`
   with the answers its parent got.
 
 Host fuel charges, the fuel global synchronization, the order of range faults and the trap
-classification follow `wasi-proc-v3.ts`. A child's trap ends the whole run, classified with
+classification follow `wasi-proc-v3.ts`. A child's trap ends the whole run (with `processes` only the child, by a signal), classified with
 its own globals: `fuel_exhausted` when the fuel global is at or below zero,
 then `stack_exhausted` above the weighted depth 65,536, else `trapped`. Where the guest itself has no room for a program's
 frames, nothing is proved. A call the profile does not
@@ -443,17 +445,17 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, sockets, `map_shared`, `fd_stat` and `path_stat`, `path_chmod` and
-  `fd_chmod`, spawning a program by CAS
-  reference, and non-integer JSON numbers in topic answers. A program may import
+  `inflate_raw`, `zk_verify`, spawning a program by CAS reference, and non-integer JSON numbers in topic answers. A program may import
   them: the guest refuses the run once one is called.
 - **Jobs whose order the guest does not know.** One in which a process uses 100,000,000 fuel in one turn while others are ready:
   the runtime lets them go on in between. And one in which a program starts another or waits that the runtime may be unable to stop
   there (`may_run_whole` in `admission.rs`): with passive segments, reference values, several tables or very large functions.
 - **Threads on the compiled engines.** Only the reference engine runs a program that calls `wasi_ext.thread_start`
   ([THREADS.md](THREADS.md)).
-- **POSIX processes.** A run whose descriptor sets `processes`, and a drive entry with a modification
-  time a program set (`drive_entry`).
+- **Times that a program set.** A run that reads a drive entry with one (`drive_entry`).
+- **With `processes`:** `chronolog_proc.spawn` (how deep such jobs nest depends on the frames of each on the host's stack), a start
+  of a program that cannot start, a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. The
+  guest takes each page that is written for a new one, so 16,000 writes to one file may be too many.
 - **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
   ask the log, and an open of `/dev/chronolog` in any run.
 - **Programs.** One that opens libraries (`dynamic_linking`), one with a feature of Wasm that only

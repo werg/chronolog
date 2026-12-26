@@ -28,12 +28,20 @@ pub enum End {
 }
 pub type PipeEnd = (u32, End);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FutexWord {
+    /// An address in the calling process's own linear memory.
+    Local(u32),
+    /// An offset inside a `MAP_SHARED` region shared across processes.
+    Shared(u32, u64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Wait {
     Child(u32),
     /// Until one of these can be read, or takes so many bytes.
     Pipe { ends: Vec<PipeEnd>, room: usize },
-    Futex(u32),
+    Futex(FutexWord),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +83,18 @@ struct Pipe {
     bytes: VecDeque<u8>,
     readers: BTreeSet<u32>,
     writers: BTreeSet<u32>,
+    /// How often each end is kept though no process has it: a connection's that nobody has accepted, or a descriptor's on its way.
+    kept_read: u32,
+    kept_write: u32,
+}
+
+impl Pipe {
+    fn has_readers(&self) -> bool {
+        !self.readers.is_empty() || self.kept_read > 0
+    }
+    fn has_writers(&self) -> bool {
+        !self.writers.is_empty() || self.kept_write > 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +186,18 @@ impl ProcessSchedule {
     }
     pub fn live(&self, pid: u32) -> bool {
         self.procs.get(&pid).is_some_and(|p| p.end.is_none())
+    }
+    pub fn has(&self, pid: u32) -> bool {
+        self.procs.contains_key(&pid)
+    }
+    pub fn living_count(&self) -> usize {
+        self.procs.values().filter(|p| p.end.is_none()).count()
+    }
+    pub fn parent_of(&self, pid: u32) -> Option<u32> {
+        self.procs.get(&pid).map(|p| p.parent).filter(|&p| p != 0)
+    }
+    pub fn children_of(&self, pid: u32) -> usize {
+        self.procs.values().filter(|p| p.parent == pid).count()
     }
 
     /// The thread of `pid` that runs.
@@ -425,10 +457,10 @@ impl ProcessSchedule {
         let pipe = self.pipes.get_mut(&at.0).expect("pipe");
         let holders = if at.1 == End::Read { &mut pipe.readers } else { &mut pipe.writers };
         holders.remove(&pid);
-        if !holders.is_empty() {
+        if if at.1 == End::Read { pipe.has_readers() } else { pipe.has_writers() } {
             return;
         }
-        let gone = pipe.readers.is_empty() && pipe.writers.is_empty();
+        let gone = !pipe.has_readers() && !pipe.has_writers();
         self.changed(at.0);
         if gone {
             self.pipes.remove(&at.0);
@@ -438,7 +470,7 @@ impl ProcessSchedule {
     /// What a pipe holds, how much more goes into it, and whether anyone holds its reading and its writing end.
     pub fn state(&self, pipe: u32) -> (usize, usize, bool, bool) {
         let Some(p) = self.pipes.get(&pipe) else { return (0, PROCESS_PIPE_CAPACITY, false, false) };
-        (p.bytes.len(), PROCESS_PIPE_CAPACITY.saturating_sub(p.bytes.len()), !p.readers.is_empty(), !p.writers.is_empty())
+        (p.bytes.len(), PROCESS_PIPE_CAPACITY.saturating_sub(p.bytes.len()), p.has_readers(), p.has_writers())
     }
 
     /// The bytes a pipe holds.
@@ -446,9 +478,125 @@ impl ProcessSchedule {
         self.pipes.get(&pipe).map_or(0, |p| p.bytes.len())
     }
 
-    /// How many of `bytes` the process may write now (`put`); with `wait` it waits when that is none.
+    /// Alias of `state`.
+    pub fn pipe_state(&self, pipe: u32) -> (usize, usize, bool, bool) {
+        self.state(pipe)
+    }
+
+    /// Hold a pipe end outside any process (e.g. pending accept queue or in-flight SCM_RIGHTS).
+    pub fn keep(&mut self, (pipe, end): PipeEnd) {
+        if let Some(p) = self.pipes.get_mut(&pipe) {
+            match end {
+                End::Read => p.kept_read += 1,
+                End::Write => p.kept_write += 1,
+            }
+        }
+    }
+
+    /// Release an unattached hold on a pipe end.
+    pub fn leave(&mut self, (pipe, end): PipeEnd) {
+        let Some(p) = self.pipes.get_mut(&pipe) else { return };
+        let kept = if end == End::Read { &mut p.kept_read } else { &mut p.kept_write };
+        if *kept == 0 {
+            return;
+        }
+        *kept -= 1;
+        if if end == End::Read { p.has_readers() } else { p.has_writers() } {
+            return;
+        }
+        let gone = !p.has_readers() && !p.has_writers();
+        self.changed(pipe);
+        if gone {
+            self.pipes.remove(&pipe);
+        }
+    }
+
+    /// Close a side of a stream pipe for all holders (`sock_shutdown`).
+    pub fn shut(&mut self, (pipe, end): PipeEnd) {
+        if let Some(p) = self.pipes.get_mut(&pipe) {
+            match end {
+                End::Read => {
+                    p.readers.clear();
+                    p.kept_read = 0;
+                }
+                End::Write => {
+                    p.writers.clear();
+                    p.kept_write = 0;
+                }
+            }
+            self.changed(pipe);
+        }
+    }
+
+    /// Wait until `pipe` has at least `room` free bytes (or no readers left).
+    pub fn wait_for_room(&mut self, pid: u32, pipe: u32, room: usize) {
+        self.block(pid, Wait::Pipe { ends: Vec::from([(pipe, End::Write)]), room });
+    }
+
+    /// Interrupt any waiting thread of `pid` (e.g. a caught signal arrived).
+    pub fn interrupt_process(&mut self, pid: u32) -> bool {
+        let Some(p) = self.procs.get(&pid) else { return false };
+        if p.end.is_some() {
+            return false;
+        }
+        let tids: Vec<u32> = p.threads.iter().copied().collect();
+        let mut woke = false;
+        for tid in tids {
+            if matches!(self.threads.get(&tid).map(|t| &t.state), Some(State::Waiting(_))) {
+                self.threads.get_mut(&tid).expect("thread").interrupted = true;
+                self.wake(tid);
+                woke = true;
+            }
+        }
+        woke
+    }
+
+    /// End another live process with a fatal signal (not the currently running one).
+    pub fn kill_other(&mut self, pid: u32, signal: i32) -> bool {
+        if !self.live(pid) {
+            return false;
+        }
+        let ended = ProcessEnd { exit_code: 0, signal: Some(signal) };
+        let tids: Vec<u32> = self.procs[&pid].threads.iter().copied().collect();
+        for tid in &tids {
+            self.ready.retain(|other| other != tid);
+            self.waiting.retain(|other| other != tid);
+            self.threads.remove(tid);
+        }
+        let held: Vec<PipeEnd> = self.procs[&pid].ends.keys().copied().collect();
+        let mem = self.procs[&pid].memory;
+        self.memory = self.memory.saturating_sub(mem);
+        self.ends += 1;
+        let ended_at = self.ends;
+        let p = self.procs.get_mut(&pid).expect("process");
+        p.threads.clear();
+        p.ends.clear();
+        p.memory = 0;
+        p.end = Some(ended);
+        p.ended_at = ended_at;
+        let parent = p.parent;
+        for proc in self.procs.values_mut() {
+            if proc.parent == pid {
+                proc.parent = 0;
+            }
+        }
+        for (pipe, end) in held {
+            if let Some(pp) = self.pipes.get_mut(&pipe) {
+                match end {
+                    End::Read => { pp.readers.remove(&pid); }
+                    End::Write => { pp.writers.remove(&pid); }
+                }
+                self.changed(pipe);
+            }
+        }
+        if parent != 0 {
+            self.wake_all(|t| t.of == parent && matches!(t.state, State::Waiting(Wait::Child(c)) if c == pid || c == ANY_CHILD));
+        }
+        true
+    }
+
     pub fn may_write(&mut self, pid: u32, pipe: u32, bytes: u64, wait: bool) -> Result<usize, Blocked> {
-        let Some(at) = self.pipes.get(&pipe).filter(|p| !p.readers.is_empty()) else { return Err(Blocked::BrokenPipe) };
+        let Some(at) = self.pipes.get(&pipe).filter(|p| p.has_readers()) else { return Err(Blocked::BrokenPipe) };
         let (room, bytes) = (PROCESS_PIPE_CAPACITY.saturating_sub(at.bytes.len()), usize::try_from(bytes).unwrap_or(usize::MAX));
         let whole = bytes.min(PROCESS_PIPE_ATOMIC);
         if room >= whole {
@@ -469,8 +617,12 @@ impl ProcessSchedule {
 
     /// Up to `most` bytes; empty at the end of the pipe. `None`: there are none yet, and with `wait` the process waits for them.
     pub fn read(&mut self, pid: u32, pipe: u32, most: u64, wait: bool) -> Option<Vec<u8>> {
+        self.read_ext(pid, pipe, most, wait, false)
+    }
+
+    pub fn read_ext(&mut self, pid: u32, pipe: u32, most: u64, wait: bool, keep: bool) -> Option<Vec<u8>> {
         let Some(at) = self.pipes.get_mut(&pipe) else { return Some(Vec::new()) };
-        if most == 0 || at.bytes.is_empty() && at.writers.is_empty() {
+        if most == 0 || at.bytes.is_empty() && !at.has_writers() {
             return Some(Vec::new());
         }
         if at.bytes.is_empty() {
@@ -479,8 +631,14 @@ impl ProcessSchedule {
             }
             return None;
         }
-        let out = at.bytes.drain(..usize::try_from(most).unwrap_or(usize::MAX).min(at.bytes.len())).collect();
-        self.changed(pipe);
+        let n = usize::try_from(most).unwrap_or(usize::MAX).min(at.bytes.len());
+        let out = if keep {
+            at.bytes.iter().take(n).copied().collect()
+        } else {
+            let v = at.bytes.drain(..n).collect();
+            self.changed(pipe);
+            v
+        };
         Some(out)
     }
 
@@ -492,7 +650,7 @@ impl ProcessSchedule {
 
     /// The thread of `pid` that runs waits at the word `at` until one wakes it (`interrupted`), or until the run has used
     /// `due` fuel.
-    pub fn wait_at(&mut self, pid: u32, at: u32, due: Option<u64>) {
+    pub fn wait_at(&mut self, pid: u32, at: FutexWord, due: Option<u64>) {
         self.until(pid, due);
         self.block(pid, Wait::Futex(at));
     }
@@ -502,11 +660,12 @@ impl ProcessSchedule {
         }
     }
 
-    /// Wakes up to `count` threads of `pid` that wait at the word `at`, those that have for longest, in that order. Answers how many.
-    pub fn wake_at(&mut self, pid: u32, at: u32, count: u32) -> u32 {
+    /// Wakes up to `count` threads waiting at `at` (any process for a shared region, `pid` alone for local memory).
+    pub fn wake_at(&mut self, pid: u32, at: FutexWord, count: u32) -> u32 {
+        let shared = matches!(at, FutexWord::Shared(_, _));
         let there = |tid: &u32| {
             let t = &self.threads[tid];
-            t.of == pid && t.state == State::Waiting(Wait::Futex(at))
+            (shared || t.of == pid) && t.state == State::Waiting(Wait::Futex(at))
         };
         let woken: Vec<u32> = self.waiting.iter().copied().filter(there).take(count as usize).collect();
         for &tid in &woken {
@@ -555,7 +714,7 @@ impl ProcessSchedule {
     fn changed(&mut self, pipe: u32) {
         let p = &self.pipes[&pipe];
         let (length, room) = (p.bytes.len(), PROCESS_PIPE_CAPACITY.saturating_sub(p.bytes.len()));
-        let (readers, writers) = (!p.readers.is_empty(), !p.writers.is_empty());
+        let (readers, writers) = (p.has_readers(), p.has_writers());
         self.wake_all(|t| match &t.state {
             State::Waiting(Wait::Pipe { ends, room: needed }) => {
                 ends.iter().any(|&(at, end)| at == pipe && if end == End::Read { length > 0 || !writers } else { room >= *needed || !readers })
@@ -668,10 +827,10 @@ mod tests {
         // They wake in the order in which they began to wait, and only those of the word
         for (tid, at) in [(2, 40), (3, 44), (4, 40)] {
             assert_eq!(s.next(&mut 0), Pick::Run(1, tid));
-            s.wait_at(1, at, None);
+            s.wait_at(1, FutexWord::Local(at), None);
         }
         assert_eq!(s.next(&mut 0), Pick::Run(1, 1));
-        assert_eq!((s.wake_at(1, 40, 1), s.wake_at(1, 40, 9), s.wake_at(1, 40, 9)), (1, 1, 0));
+        assert_eq!((s.wake_at(1, FutexWord::Local(40), 1), s.wake_at(1, FutexWord::Local(40), 9), s.wake_at(1, FutexWord::Local(40), 9)), (1, 1, 0));
         s.end_thread(1);
         assert_eq!(s.next(&mut 0), Pick::Run(1, 2));
         assert_eq!((s.interrupted(1), s.interrupted(1)), (true, false));
@@ -684,7 +843,7 @@ mod tests {
         assert_eq!(s.reap(1, 5, true), Some(Some(EXIT)));
         s.alone(1);
         assert_eq!((s.next(&mut 0), s.contended()), (Pick::Run(1, 1), false));
-        s.wait_at(1, 40, None);
+        s.wait_at(1, FutexWord::Local(40), None);
         assert_eq!(s.next(&mut 0), Pick::Deadlock);
     }
 
@@ -694,9 +853,9 @@ mod tests {
         s.next(&mut 0);
         s.start_thread(1).unwrap();
         s.start_thread(1).unwrap();
-        s.wait_at(1, 40, Some(900));
+        s.wait_at(1, FutexWord::Local(40), Some(900));
         assert_eq!(s.next(&mut 0), Pick::Run(1, 2));
-        s.wait_at(1, 40, Some(500));
+        s.wait_at(1, FutexWord::Local(40), Some(500));
         assert_eq!(s.next(&mut 0), Pick::Run(1, 3));
         assert!(s.crowded());
         s.pass(1);
@@ -704,7 +863,7 @@ mod tests {
         s.pass(1);
         // One that is due goes behind those that are ready
         assert_eq!(s.next(&mut 500), Pick::Run(1, 3));
-        s.wait_at(1, 44, None);
+        s.wait_at(1, FutexWord::Local(44), None);
         assert_eq!(s.next(&mut 500), Pick::Run(1, 2));
         assert_eq!(s.timer(1), Some(Timer { due: 500, elapsed: true }));
         s.awake(1);
@@ -713,11 +872,11 @@ mod tests {
         assert_eq!((s.timer(1), s.interrupted(1)), (Some(Timer { due: 900, elapsed: true }), false));
         s.awake(1);
         // Nobody can go on before 6000, so it is 6000
-        s.wait_at(1, 40, Some(6000));
+        s.wait_at(1, FutexWord::Local(40), Some(6000));
         let mut now = 5000;
         assert_eq!((s.next(&mut now), now), (Pick::Run(1, 1), 6000));
         s.awake(1);
-        s.wait_at(1, 40, None);
+        s.wait_at(1, FutexWord::Local(40), None);
         assert_eq!(s.next(&mut 5000), Pick::Deadlock);
     }
 }

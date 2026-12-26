@@ -114,6 +114,7 @@ fn request_value(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec<
         salt: hex_decode(v["saltHex"].as_str().ok_or("request.saltHex")?)?.try_into().map_err(|_| "saltHex must be 32 bytes")?,
         package_inodes: v["packageInodes"].as_bool().unwrap_or(false),
         queries_log: v["queriesLog"].as_bool().unwrap_or(false),
+        processes: v["processes"].as_str().map(str::to_string),
         packages: string_map(&v["packages"]),
         ..Default::default()
     };
@@ -230,7 +231,7 @@ fn compiler_matches_all_runtime_cases_json_journals() {
             let s = &case["scenario"];
             serde_json::json!({
                 "format": "chronolog-wasi-proof-input/v2", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
-                "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"],
+                "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
                 "saltHex": "0".repeat(64),
             })
         };

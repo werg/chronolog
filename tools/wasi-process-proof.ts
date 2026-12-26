@@ -15,7 +15,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { dirname, relative, resolve } from 'node:path'
 import { Buffer } from 'node:buffer'
@@ -23,6 +23,7 @@ import process from 'node:process'
 import console from 'node:console'
 import binaryen from 'binaryen'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, type ChronologProgramLimits } from '@chronolog/records'
+import { DESCRIPTOR_PASSING } from '../packages/materializer/src/wasi-descriptor-passing-fixture.js'
 import { FIXTURES, generateCases, runScenario, type Case, type Scenario } from '../packages/materializer/src/wasi-process-proof-fixture.js'
 import { putWasiProcessProof, runWasiProcessForProof, wasiProcessProofBundle, type WasiProcessJetBuild, type WasiProcessProofInput, type WasiProcessSp1Build } from '../packages/materializer/src/wasi-process-proof.js'
 import { createSp1ProverClient } from '../packages/materializer/src/sp1-prover-client.js'
@@ -35,6 +36,14 @@ if (process.argv[2] === 'fixtures') {
   threads.setFeatures(binaryen.Features.All)
   if (threads.validate() !== 1) throw new Error('threads.wat')
   await writeFile(resolve(FIXTURES, 'threads.wasm'), lowerWasmThreads(threads.emitBinary()))
+  const posix = resolve(FIXTURES, 'posix-v1')
+  for (const name of await readdir(posix)) if (name.endsWith('.wat')) {
+    const program = binaryen.parseText(await readFile(resolve(posix, name), 'utf8'))
+    program.setFeatures(binaryen.Features.All)
+    if (program.validate() !== 1) throw new Error(name)
+    await writeFile(resolve(posix, name.replace(/wat$/u, 'wasm')), program.emitBinary())
+  }
+  for (const { file, program } of DESCRIPTOR_PASSING) await writeFile(resolve(posix, `${file}.wasm`), program())
   const cases = JSON.parse(await readFile(path, 'utf8')) as Case[]
   const next = await generateCases(cases)
   await writeFile(path, `${JSON.stringify(next, null, 1)}\n`)

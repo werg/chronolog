@@ -9154,5 +9154,1176 @@
    "users": []
   },
   "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-842168fbfd67ef19dd81027024d0a4dbd0be3505120e4af36d387b3439c78573\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"834c38efad1c956a36f36466117981cd0814374e28871df02513a712b9985798\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"896cb22708d58f2da6d4591326e6b00ebdbb8676d63c91b701d2a988bf1bf49c\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":839}}"
+ },
+ {
+  "name": "posix-sockets",
+  "scenario": {
+   "module": "posix-v1/sockets.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/sockets.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-4218d1869c00853b616a557f7cc6e46776558d0feb941704c5bf6414accfa1e6",
+     "bin": "prog",
+     "module": "posix-v1/sockets.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-4218d1869c00853b616a557f7cc6e46776558d0feb941704c5bf6414accfa1e6\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"3e42179bc457a4ad89ad96b83da6cb79d09392b34436add2281d5d6dbc37af91\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"b8b156e4f824fa5e4d48669669c8ec6feff12241429369f32b362ce5efd35835\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":6609}}",
+  "output": {
+   "exitCode": 0,
+   "stdout": "HELLO_UNIXPING_TCPUDP_MSGOK\n"
+  }
+ },
+ {
+  "name": "posix-passing-pipe",
+  "scenario": {
+   "module": "posix-v1/passing-pipe.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/passing-pipe.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-d337f56c1cc03f1b0d01ce04aeb540bdd221acfcdda21f6745a6e81370a8b367",
+     "bin": "prog",
+     "module": "posix-v1/passing-pipe.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-d337f56c1cc03f1b0d01ce04aeb540bdd221acfcdda21f6745a6e81370a8b367\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"35b98e0bbee7c486aa430962efb397d1d525ebe873549ef653fe4d0c5dd2c8df\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"91021d57da27f40e4447a373dc615371034dc909b19b5ddc98a09962f4ccce96\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":6346}}",
+  "output": {
+   "exitCode": 0,
+   "stdout": "SECRET_PIPE\n"
+  }
+ },
+ {
+  "name": "posix-shared-memory",
+  "scenario": {
+   "module": "posix-v1/shared-memory.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/shared-memory.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-90d0a10bb583165c3c25c779d92c03a097e6a08dcfca7d81aec0c915a6136e32",
+     "bin": "prog",
+     "module": "posix-v1/shared-memory.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-90d0a10bb583165c3c25c779d92c03a097e6a08dcfca7d81aec0c915a6136e32\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"cae02e9a35e8b90ec9ea62fc89fc170b1a609ea6bf888aef6a50e6fb8765d80f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c6437dcfc7ca56bf0ee5e498525d50701a5f073616f797ab90d8cfe2fd5333de\",\"postState\":\"c3fba7a73d75092d99ce0a536600b8b7bdf8d10162ce72ddde4ca592dc00eb2a\",\"outputs\":\"4f48ce63776e31cf3593f16369126d650786cb16db57e0f86a0295d9743507c3\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":12508}}",
+  "output": {
+   "exitCode": 0,
+   "commands": [
+    {
+     "command": "writeFile",
+     "arguments": {
+      "path": "/shared.bin",
+      "base64": "U0hNX0RBVEE="
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "posix-signals",
+  "scenario": {
+   "module": "posix-v1/signals.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/signals.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-0ec6790a28ef201cfd5999dc049977b29e70592ca5d9339d2e72562ecae48447",
+     "bin": "prog",
+     "module": "posix-v1/signals.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-0ec6790a28ef201cfd5999dc049977b29e70592ca5d9339d2e72562ecae48447\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"17acf65a09d087b81b75e73fb13684cb9a18ef732e89addd638ede67ada91ef8\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"a558943b9fefa8cfa1750fc37bbe77ac429e277c9a5c6a16217d7415db9b6a51\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":2012531}}",
+  "output": {
+   "exitCode": 0,
+   "stdout": "POSIX_OK\n"
+  }
+ },
+ {
+  "name": "posix-no-processes",
+  "scenario": {
+   "module": "posix-v1/no-processes.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/no-processes.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-04e558e456274ceccb79ff3b0b0aa535ac732b2080736d5f181cfba5a65c2658",
+     "bin": "prog",
+     "module": "posix-v1/no-processes.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-04e558e456274ceccb79ff3b0b0aa535ac732b2080736d5f181cfba5a65c2658\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"07a9b84a4148a5aa7fe0f15308ac8452d62a572319cd20d41012547b44178349\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"b8643ede006dc7be8db804ab364376e8150950dbde5463838251741da9cbc9c1\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":24}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-signals-exec",
+  "scenario": {
+   "module": "posix-v1/signals-exec.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1",
+   "packages": {
+    "execchild": {
+     "module": "posix-v1/signals-exec-child.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/signals-exec.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "execchild": "cas:sha256-a91b0acddae78e378c79e0d55674fcd931e0dcefdd2c6af59aea3b5a844ee0a1"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-6870b30ff6a40c95adff4b42aa8765c149cb10cd7757030eb6cd5e0294f23c65",
+     "bin": "prog",
+     "module": "posix-v1/signals-exec.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-a91b0acddae78e378c79e0d55674fcd931e0dcefdd2c6af59aea3b5a844ee0a1",
+     "bin": "execchild",
+     "module": "posix-v1/signals-exec-child.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-6870b30ff6a40c95adff4b42aa8765c149cb10cd7757030eb6cd5e0294f23c65\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"155db4e1de47052072c424011337fee203a71039d69e1c7760de77aeadedb0da\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3d1342d0e99a859d9841a664fc73afdc86664439126dc36b983795a44a187ba0\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":2005304}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-links-times",
+  "scenario": {
+   "module": "posix-v1/links-times.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1",
+   "packages": {
+    "mycmd": {
+     "module": "posix-v1/links-times-bin.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/links-times.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "mycmd": "cas:sha256-b86b91952ed8f0576992f2da376786055033694b14419aa688b34eaac40f00e2"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-93fe014492663ee13c4b8ccabfa5fddc29ef2373d233e576d90775614e259049",
+     "bin": "prog",
+     "module": "posix-v1/links-times.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-93fe014492663ee13c4b8ccabfa5fddc29ef2373d233e576d90775614e259049\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"edd5c3ac5c44d2202c4945101f9131076851cb95ae2948dc8d4a17b74d18edd3\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"4b6436661cd5bc39b0933c8d1d81313046f9781fefe0b075e8235a9313c688ea\",\"postState\":\"dbfa68110deabf7d8edb97824a2baa1b939a3b9dcd8a69bd6fa2ebc9a8a7f06a\",\"outputs\":\"a541d7bf9c8e9553ef9f55ee7200291c093de2995b2af3c7284c8d4f595a68a4\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":326}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-child-traps",
+  "scenario": {
+   "module": "posix-v1/child-traps.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/child-traps.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-db28cacca56e5569322d2b94d63e15fc6b6914dda35f50ad2aa7469958bd8523",
+     "bin": "prog",
+     "module": "posix-v1/child-traps.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-db28cacca56e5569322d2b94d63e15fc6b6914dda35f50ad2aa7469958bd8523\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"289db1c8b0f34ef651d4dcd367b3ed7d25b2b05a7ec2095f49ca36437cc93678\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"152e551e16345523472c54f183e0b2bcb7288cf043087c1ada73fad948f16d22\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":2333908}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-passing-bytes",
+  "scenario": {
+   "module": "posix-v1/passing-bytes.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/passing-bytes.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3ac093685b19929e0a94dce31e59edc59865c14465d751d664bedeab2f4af22d",
+     "bin": "prog",
+     "module": "posix-v1/passing-bytes.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3ac093685b19929e0a94dce31e59edc59865c14465d751d664bedeab2f4af22d\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"c0e46b2bfda826357bfc4441b4d7f9782978e308f7d40d8336c8ee19d0f2b496\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"372da4796eec24d769d825f8b9eaf644522a6a59aa40f404c077692844da54cb\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":12161}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-passing-datagrams",
+  "scenario": {
+   "module": "posix-v1/passing-datagrams.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/passing-datagrams.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3487ad6ed9995ed916bcb77fd16788225f8daa1b4c3d0188fcb6f826ac5ad1db",
+     "bin": "prog",
+     "module": "posix-v1/passing-datagrams.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3487ad6ed9995ed916bcb77fd16788225f8daa1b4c3d0188fcb6f826ac5ad1db\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"ddce14a8918f41304174b79a9e4872089c3caba23d356b74c516c298d7a8675b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"a83423a8795f5a86ca3bfc1590faa6f8c77d49773c195108fcbcc4aaa5383e36\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":8490}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-passing-open",
+  "scenario": {
+   "module": "posix-v1/passing-open.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/passing-open.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-59301eb37753c1123eb94a5cc58a7fbd9ab14278a92a1f2a03febcd00e0547b4",
+     "bin": "prog",
+     "module": "posix-v1/passing-open.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-59301eb37753c1123eb94a5cc58a7fbd9ab14278a92a1f2a03febcd00e0547b4\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"aa7bbdb71697b717aa7e8b1049c4a98b8b457fb568b13d12036dd0fe4c905124\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"56ad3f21cd699a3cf7964c9e7d246607be25aa7ed7ac3a49e4f71c9ad7dfe39b\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":17994}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-passing-connected",
+  "scenario": {
+   "module": "posix-v1/passing-connected.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/passing-connected.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-28c4d894f4b688f7f8f9af258faa977a88cda7f968b8ec58008ce9a496d37c9f",
+     "bin": "prog",
+     "module": "posix-v1/passing-connected.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-28c4d894f4b688f7f8f9af258faa977a88cda7f968b8ec58008ce9a496d37c9f\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"a8af10fae568650be7b77fafdb64dce0d9a05c48c5bb800e4f60ae285ef4abea\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"1303f93b12342a1c66a764fe33ccdf2e141d77a916cbce2e1de1c2db7d21e023\",\"postState\":\"d492c59346b2261aae067a6010217baa76f5e527b6327d7559fbe65be186321d\",\"outputs\":\"2ea5e18bfec720d6d6b7718e22e84ff498d049156f2e4a5f16a619890f155b08\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":7451}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-passing-forked",
+  "scenario": {
+   "module": "posix-v1/passing-forked.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/passing-forked.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-0e72bc69fe456c20091cad462f379bda57211d96e37e0d0d78b5257f48df7aba",
+     "bin": "prog",
+     "module": "posix-v1/passing-forked.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-0e72bc69fe456c20091cad462f379bda57211d96e37e0d0d78b5257f48df7aba\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"92aae420d4a7ecf06fb8f37ed51e6e9416dc9e2a82e21e5fc35dac7e385efdb7\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"d75cd4d3750f8f779fc31da745893059dd4cf000ba7f4fb4abd16bfc6a94b35b\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":1014956}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-passing-refused",
+  "scenario": {
+   "module": "posix-v1/passing-refused.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/passing-refused.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-7e61a72d5665c368f4c6a612b55d8815b8f8d8b192c4e9076644ac94323611d7",
+     "bin": "prog",
+     "module": "posix-v1/passing-refused.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-7e61a72d5665c368f4c6a612b55d8815b8f8d8b192c4e9076644ac94323611d7\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"9342d1e3929ce6d5d26e189b0cb4fd4813c73bea67c56cca3f4ef51cbc33b5b7\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"97de7e835ad2ef41708bb42f1d1a3636803ebeb41a0afb4537d49b575d3653d1\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":836062}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-c-ipc",
+  "scenario": {
+   "module": "posix_ipc_c.wasm",
+   "args": [
+    "posix_ipc"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 100000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix_ipc_c.wasm",
+   "args": [
+    "posix_ipc"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 100000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-67cc139fdf2f4a7b4e950be88d3adb99a4d21bb8a93681c3c65d2c915b405892",
+     "bin": "posix_ipc",
+     "module": "posix_ipc_c.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-67cc139fdf2f4a7b4e950be88d3adb99a4d21bb8a93681c3c65d2c915b405892\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"8ec8b65d82c64f86f297c9641edbd17b517daed3125b5eea70971e38530bf49a\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"a4db391c6d1307a1b15768b8d94c323e27cabaca9e209ed51f2216e02f59dccc\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":100000000,\"used\":1114370}}",
+  "output": {
+   "stdout": "C_POSIX_OK sig=10 shm=1379 msg=ACK:C_POSIX_IPC\n"
+  }
+ },
+ {
+  "name": "posix-nested-job",
+  "scenario": {
+   "module": "posix-v1/nested-job.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:chronolog_proc.spawn"
+ },
+ {
+  "name": "posix-cannot-start",
+  "scenario": {
+   "module": "posix-v1/cannot-start.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1",
+   "packages": {
+    "nostart": {
+     "module": "posix-v1/no-start.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/cannot-start.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "nostart": "cas:sha256-ad8e4b49d7b47fadbd6128bee48c5c43102cc2a7faf6cdd6d8088bf394e36b3d"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-ed00cdfb113057750ace976e2d74a6193af77b1d6743b2c3a66dd3bf3749aa2e",
+     "bin": "prog",
+     "module": "posix-v1/cannot-start.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-ad8e4b49d7b47fadbd6128bee48c5c43102cc2a7faf6cdd6d8088bf394e36b3d",
+     "bin": "nostart",
+     "module": "posix-v1/no-start.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-ed00cdfb113057750ace976e2d74a6193af77b1d6743b2c3a66dd3bf3749aa2e\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"f905b24469bdcf2649a15a0db347f2c17cede05d58950b8a3a042297c02f7f62\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"48c7cd87e5a7438f50c1e7d28163050fc7b04220cbc1c342f7327840d0b62d90\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":18}}",
+  "refused": "the start of a program that cannot start"
+ },
+ {
+  "name": "posix-holds-much",
+  "scenario": {
+   "module": "posix-v1/holds-much.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/holds-much.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-1e025af19d38bfaff91791ff71d7acbf62e71bf4128e080b86d8afc1af5e6b5b",
+     "bin": "prog",
+     "module": "posix-v1/holds-much.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1e025af19d38bfaff91791ff71d7acbf62e71bf4128e080b86d8afc1af5e6b5b\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"7bdce36d43d24833f9439bbea3dc3c06b114f15c56c186183458c7f004f12a66\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"63b51e5a535ad930a35389c27b6ced8d878ffffd32e73a15690867eb9e7cc962\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":374018}}",
+  "refused": "a run that may hold more than 1 GiB in files"
+ },
+ {
+  "name": "posix-kill-frees",
+  "scenario": {
+   "module": "posix-v1/kill-frees.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/kill-frees.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3572dd0997581b85ad4a62e941076a97fdfd42e2e13f118427a0c16133c94745",
+     "bin": "prog",
+     "module": "posix-v1/kill-frees.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3572dd0997581b85ad4a62e941076a97fdfd42e2e13f118427a0c16133c94745\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"3c289827804f202da90ffe615375391d3cd8b335e234049403fecf49237a5240\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f75e2d19c68cf492996a08ed7157bc8ec7fc937070d5352d15f6395dad14f12f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":1005392}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-modes-moves",
+  "scenario": {
+   "module": "posix-v1/modes-moves.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/modes-moves.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3df86c94b4974d7a0f2eba623d07ed0ea3fe130e5990390b35514056162a73ac",
+     "bin": "prog",
+     "module": "posix-v1/modes-moves.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3df86c94b4974d7a0f2eba623d07ed0ea3fe130e5990390b35514056162a73ac\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"b60dd109acb9d931f9da0b6f42c77f9b0fb3c0cbbe426332944529fa5498c975\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"e31f9de3b7a8956ef5638c3fe33737283b7d27c0c516dfa0c49dd1aa31f320a6\",\"postState\":\"a03b7c2513bc0006bf231cbf18786601ff33ef618ec4347f105f2e4f4c49a7c1\",\"outputs\":\"da78ba11629831bb989b0e577c2f3b2e8308961fa07e1b8f3e8fa4345c375029\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":333}}",
+  "output": {
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "posix-early-time",
+  "scenario": {
+   "module": "posix-v1/early-time.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "posix-v1/early-time.wasm",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-21e5f6c22704383fc5ee03ac7e11eb800a8fdbde4b5afb08a29fa295b7fbbaed",
+     "bin": "prog",
+     "module": "posix-v1/early-time.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v3\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-21e5f6c22704383fc5ee03ac7e11eb800a8fdbde4b5afb08a29fa295b7fbbaed\",\"rules\":\"chronolog-wasm-rules/v2\",\"maxMemoryBytes\":16777216,\"preState\":\"305c8baedf9bdc6fc357dd13f989de6286a136cf17a585b06659a5d84a5cdcc4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"1303f93b12342a1c66a764fe33ccdf2e141d77a916cbce2e1de1c2db7d21e023\",\"postState\":\"3944d240e42229dd9b961165fc53f83d17bf4a82321d66b61d7dfc91745ff79a\",\"outputs\":\"6b35620dd9abe6852471fc787e50deb2add76d9ae279171dfc99b1519100f680\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":50000000,\"used\":28}}",
+  "refused": "a file time before 1970",
+  "output": {
+   "exitCode": 0
+  }
  }
 ]

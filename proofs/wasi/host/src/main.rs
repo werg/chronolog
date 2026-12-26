@@ -156,6 +156,7 @@ pub fn request_value(v: &serde_json::Value, base: &std::path::Path) -> Result<(I
         });
     }
     inv.program_limits = limits(&v["programLimits"])?;
+    inv.processes = v["processes"].as_str().map(str::to_string);
     inv.writes = v["writes"].as_array().map(|w| w.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let drive = &v["drive"];
     inv.drive.mounted = drive["mounted"].as_bool().unwrap_or(false);
@@ -272,7 +273,7 @@ mod tests {
                 let s = &case["scenario"];
                 serde_json::json!({
                     "format": "chronolog-wasi-proof-input/v2", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
-                    "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"],
+                    "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
                     "saltHex": "0".repeat(64),
                 })
             };

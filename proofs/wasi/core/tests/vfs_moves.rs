@@ -69,7 +69,7 @@ fn run(case: &Json) -> (Vec<Json>, Json, Json) {
         let code = |rc: Result<u32, _>| rc.map(|rc| Json::Int(i64::from(rc))).unwrap_or_else(|_| Json::Str(String::from("stopped")));
         results.push(match args[0] {
             "mkdir" => code(vfs.mkdir(args[1], 0o755)),
-            "write" => code(vfs.write_file(args[1], args[2].as_bytes().to_vec(), 0o644)),
+            "write" => code(vfs.write_file(args[1], args[2].as_bytes().to_vec())),
             "rename" => code(vfs.rename(args[1], args[2])),
             "unlink" => code(vfs.unlink(args[1], false)),
             "rmdir" => code(vfs.unlink(args[1], true)),

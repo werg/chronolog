@@ -1,0 +1,107 @@
+# The RISC Zero guests of process proofs, and every receipt in proofs/wasi/fixtures/proofs, made anew: after a change of
+# proofs/wasi/core, the guests or the rules. RISC Zero has no toolchain for ARM Linux, and a proof takes a while.
+# The artifact `process-receipts` holds what to commit. A directory `<case>` is proved by the reference guest and
+# `<case>-jet` by the case's translated program (cases.json); a new directory with any file in it asks for a receipt.
+name: Process receipts
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['build/receipts-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: process-receipts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      receipts: ${{ steps.requests.outputs.receipts }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: tools/install-proof-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" all
+      - name: Build and pin the guests, and what compiles their image in
+        run: |
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          node tools/build-wasi-process-proof.mjs
+          mkdir -p out && git diff --name-only | tee /dev/stderr | tar cf out/pins.tar -T -
+          cp proofs/wasi/target/reproducible/release/chronolog-wasi-prover out/
+      - name: Write the requests and translate the programs
+        id: requests
+        run: |
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          for dir in proofs/wasi/fixtures/proofs/*/; do
+            name="$(basename "$dir")" request="$PWD/out/$(basename "$dir").json"
+            node --import tsx tools/wasi-process-proof.ts input "${name%-jet}" "$request"
+            if [[ "$name" == *-jet ]]; then
+              read -r module memory < <(node -p "const r = JSON.parse(fs.readFileSync('$request')); r.module + ' ' + r.maxMemoryBytes")
+              out/chronolog-wasi-prover jet-build "$module" "$memory" "out/jets/$name"
+            fi
+            out/chronolog-wasi-prover execute "$request" $([[ "$name" == *-jet ]] && echo --jet "out/jets/$name") | tail -n 1 | cut -c1-900
+          done
+          echo "receipts=$(ls proofs/wasi/fixtures/proofs | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guests
+          path: out
+          retention-days: 3
+
+  prove:
+    needs: guests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        receipt: ${{ fromJSON(needs.guests.outputs.receipts) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: guests
+          path: out
+      - run: tools/install-proof-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" prover
+      - name: Prove
+        env:
+          NAME: ${{ matrix.receipt }}
+        run: |
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          chmod +x out/chronolog-wasi-prover
+          jet=(); [[ "$NAME" == *-jet ]] && jet=(--jet "out/jets/$NAME")
+          out/chronolog-wasi-prover prove "out/$NAME.json" "receipt/$NAME" --po2 19 "${jet[@]}"
+          out/chronolog-wasi-prover verify "receipt/$NAME/receipt.bin" "receipt/$NAME/journal.json" "${jet[@]}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: receipt-${{ matrix.receipt }}
+          path: receipt
+          retention-days: 3
+
+  collect:
+    needs: prove
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: receipt-*
+          merge-multiple: true
+          path: tree/proofs/wasi/fixtures/proofs
+      - uses: actions/download-artifact@v7
+        with:
+          name: guests
+          path: out
+      - run: tar xf out/pins.tar -C tree && find tree -type f | xargs sha256sum
+      - uses: actions/upload-artifact@v7
+        with:
+          name: process-receipts
+          path: tree

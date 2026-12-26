@@ -86,6 +86,7 @@ fn request_value(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec<
         salt: hex_decode(v["saltHex"].as_str().ok_or("request.saltHex")?)?.try_into().map_err(|_| "saltHex")?,
         package_inodes: v["packageInodes"].as_bool().unwrap_or(false),
         queries_log: v["queriesLog"].as_bool().unwrap_or(false),
+        processes: v["processes"].as_str().map(str::to_string),
         packages: string_map(&v["packages"]),
         ..Default::default()
     };

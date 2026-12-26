@@ -25,7 +25,7 @@ fn write(files: usize) -> Result<usize, Stop> {
     }
     let mut vfs = Vfs::new(drive, Vec::new(), false, 0);
     for name in &names {
-        assert_eq!(vfs.write_file(&format!("/mnt{name}"), Vec::new(), 0o644), Ok(0));
+        assert_eq!(vfs.write_file(&format!("/mnt{name}"), Vec::new()), Ok(0));
     }
     vfs.staged_commands().map(|commands| commands.len())
 }

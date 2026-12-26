@@ -135,13 +135,14 @@ export interface WasiProcessInvocation {
   readonly executables: readonly WasiProcessExecutable[]
   /** The limits of the run's first program (its package's `tool.limits`). */
   readonly programLimits?: ChronologProgramLimits
+  /** Optional POSIX process profile (`"posix-processes-v1"`). Omitted when unset. */
+  readonly processes?: string
   readonly writes: readonly string[]
 }
 
 /** Imports the `posix/v1` host refuses; any call makes a run unprovable. */
 const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
   chronolog_proc: new Set(['deflate_raw', 'inflate_raw', 'cas_get', 'cas_put', 'zk_verify']),
-  wasi_ext: new Set(['path_chmod', 'fd_chmod', 'map_shared', 'sock_open', 'sock_pair', 'sock_bind', 'sock_connect', 'sock_listen', 'sock_accept', 'sock_shutdown', 'sock_name', 'sock_send', 'sock_recv']),
 }
 
 /** Additional deterministic host imports supported natively inside `wasi-sp1-base` (`sp1-rv64-wasi/v1`). */
@@ -152,6 +153,8 @@ interface ImportWatch {
   active: number
   violations: string[]
   allowSp1HostImports?: boolean
+  /** The run has POSIX processes: how deep the jobs it starts inside its own calls nest depends on frames that no guest has. */
+  posix?: boolean
   usedCasImports?: boolean
 }
 
@@ -164,7 +167,8 @@ function guardImports(imports: WebAssembly.Imports, watch: ImportWatch): WebAsse
       if (typeof value !== 'function') { out[module][field] = value; continue }
       const fn = value as (...args: unknown[]) => unknown
       const refused = UNPROVABLE_IMPORTS[module]?.has(field) === true &&
-        !(watch.allowSp1HostImports === true && module === 'chronolog_proc' && SP1_HOST_EXTENSION_IMPORTS.has(field))
+        !(watch.allowSp1HostImports === true && module === 'chronolog_proc' && SP1_HOST_EXTENSION_IMPORTS.has(field)) ||
+        watch.posix === true && module === 'chronolog_proc' && field === 'spawn'
       const isCasImport = module === 'chronolog_proc' && (field === 'cas_get' || field === 'cas_put')
       out[module][field] = (...args: unknown[]) => {
         if (refused) watch.violations.push(`${module}.${field}`)
@@ -209,7 +213,7 @@ const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** Mirror `executeWasiProcV3`'s input normalization for a run (not a quantum). `stdin` is what `wasiProcV3Stdin` reads for it. */
 export function normalizeWasiProcessInvocation(
-  descriptor: Pick<WasiProcV3Descriptor, 'maxFuel' | 'maxMemoryBytes' | 'packages' | 'queriesLog'>,
+  descriptor: Pick<WasiProcV3Descriptor, 'maxFuel' | 'maxMemoryBytes' | 'packages' | 'queriesLog' | 'processes'>,
   inputs: JsonValue,
   stdin: Uint8Array | null,
   options: {
@@ -247,6 +251,7 @@ export function normalizeWasiProcessInvocation(
     packages,
     executables: options.executables ?? [],
     ...(limitsDoc(options.programLimits) === undefined ? {} : { programLimits: limitsDoc(options.programLimits)! }),
+    ...(descriptor.processes === undefined ? {} : { processes: descriptor.processes }),
     writes: Array.isArray(inputs.writes) ? [...new Set(inputs.writes.filter((w): w is string => typeof w === 'string'))] : [],
   }
 }
@@ -270,6 +275,7 @@ export function wasiProcessPreStateDigest(inv: WasiProcessInvocation): string {
   const doc = stableJson({
     args: [...inv.args], cwd: inv.cwd, env: wasiProcessEnvList(inv), executables, intentId: inv.intentId, io: WASI_PROCESS_IO_PROFILE,
     maxFuel: inv.maxFuel, maxMemoryBytes: inv.maxMemoryBytes, packageInodes: inv.packageInodes, packages: { ...inv.packages },
+    ...(inv.processes === undefined ? {} : { processes: inv.processes }),
     ...(programLimits === undefined ? {} : { programLimits: { ...programLimits } }),
     queriesLog: inv.queriesLog, timeMs: inv.timeMs, writes: [...new Set(inv.writes)].sort(jsCompare),
   })
@@ -388,6 +394,7 @@ export interface WasiProcessProofInput {
     readonly limits?: ChronologProgramLimits
   }[]
   readonly programLimits?: ChronologProgramLimits
+  readonly processes?: string
   readonly writes: readonly string[]
   readonly drive: {
     readonly mounted: boolean
@@ -471,11 +478,12 @@ export async function runWasiProcessForProof(
 ): Promise<WasiProcessRun> {
   const { descriptor, inputs, cas, context } = options
   const partition: CasPartition = options.partition
-  if (descriptor.processes !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
+  if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   const name = options.moduleName ?? ((_ref: string, bytes: Uint8Array) => `base64:${bytesToBase64(bytes)}`)
   const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined; fuelRemaining: number | undefined } & ImportWatch = {
     bytes: undefined, fuel: undefined, fuelRemaining: undefined, active: 0, violations: [], usedCasImports: false,
     ...(options.allowSp1HostImports === true ? { allowSp1HostImports: true } : {}),
+    posix: descriptor.processes !== undefined,
   }
   const programs = new Map<string, {
     ref: string; bin: string; wasmHash: string; bytes: Uint8Array; toolEnv: Readonly<Record<string, string>>; limits?: ChronologProgramLimits
@@ -651,6 +659,7 @@ export async function runWasiProcessForProof(
       package: p.ref, bin: p.bin, module: name(modules.get(key)!.ref, modules.get(key)!.bytes), env: p.toolEnv, ...(limitsDoc(p.limits) === undefined ? {} : { limits: limitsDoc(p.limits)! }),
     })),
     ...(invocation.programLimits === undefined ? {} : { programLimits: invocation.programLimits }),
+    ...(invocation.processes === undefined ? {} : { processes: invocation.processes }),
     writes: invocation.writes,
     drive: { mounted: treeRoot !== null, entries, dirs, nodes: [...nodes.keys()].sort().map(h => nodes.get(h)!) },
     answers: observedAnswers.map(([key, answer]) => ({ key, answerJson: JSON.stringify(answer) })),
@@ -1295,7 +1304,7 @@ export async function adoptWasiProcessBatchProof(
   batch: WasiProcessBatchProof,
   options: WasiProcessProofOptions = {},
 ): Promise<AdoptedWasiProcess> {
-  if (descriptor.processes !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
+  if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   if (batch.format !== WASI_PROCESS_BATCH_PROOF_FORMAT || batch.profile !== 'sp1-rv64-wasi/v1' ||
     batch.verifierRef !== SP1_RECEIPT_VERIFIER_CAS_REF || !Array.isArray(batch.entries) ||
     batch.entries.length === 0 || batch.entries.length > 64) {
@@ -2066,7 +2075,7 @@ export async function adoptWasiProcessProof(
   proof: WasiProcessProof,
   options: WasiProcessProofOptions = {},
 ): Promise<AdoptedWasiProcess> {
-  if (descriptor.processes !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
+  if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   if (proof.outputRef === undefined || proof.readsRef === undefined) throw new Error('WASI_PROCESS_PROOF_INCOMPLETE')
   const executables = parseExecutables(proof.executables)
   for (const e of executables) {

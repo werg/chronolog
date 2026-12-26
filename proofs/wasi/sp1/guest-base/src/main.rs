@@ -428,6 +428,11 @@ fn cwpi3_prefix_len(bytes: &[u8]) -> Option<usize> {
             r.take(8)?; // uid
         }
     }
+    if r.p < bytes.len() && bytes[r.p..].get(..4) != Some(SP1X_MAGIC.as_slice()) {
+        if r.flag()? {
+            r.skip_bytes()?; // processes
+        }
+    }
     Some(r.p)
 }
 
@@ -831,6 +836,9 @@ fn mode_b_setup(mut inv: Invocation, bundle: &BundleMetaView<'_>) -> (Header, Sh
         if let (Some(l), Json::Object(entries)) = (limits_json(&inv.program_limits), &mut doc) {
             entries.push((alloc::string::String::from("programLimits"), l));
         }
+        if let (Some(p), Json::Object(entries)) = (&inv.processes, &mut doc) {
+            entries.push((alloc::string::String::from("processes"), Json::Str(p.clone())));
+        }
         let mut h = domain_hasher("chronolog-wasi-pre-state/v2");
         h.update(inv.salt);
         h.update(doc.canonical_string().as_bytes());
@@ -856,6 +864,10 @@ fn mode_b_setup(mut inv: Invocation, bundle: &BundleMetaView<'_>) -> (Header, Sh
     sh.answers = core::mem::take(&mut inv.answers).into_iter().collect();
     sh.users = core::mem::take(&mut inv.users).into_iter().collect();
     sh.vfs.log_files = inv.queries_log;
+    sh.posix_processes = inv.processes.as_deref() == Some("posix-processes-v1");
+    if sh.posix_processes {
+        sh.vfs.enable_posix();
+    }
     sh.superuser = inv.env.iter().any(|(name, value)| name == "UID" && value == "0");
     sh.set_limit(inv.max_fuel);
     let own = sh.within(None, inv.program_limits.max_fuel);
@@ -1684,10 +1696,36 @@ fn run_native_job(
 
 impl NativeJob {
     fn finish(&mut self, pid: u32, proc: Option<NativeJobProcess>, end: ProcessEnd) {
+        let parent = self.sh.schedule.parent_of(pid);
         self.sh.schedule.end(pid, end);
+        if let Some(p) = parent {
+            self.sh.queue_signal(p as i32, 17); // SIGCHLD
+        }
         if let Some(mut jp) = proc {
             self.sh.close_handles(jp.process.table_mut());
         }
+        self.sh.drop_maps(pid as i32);
+        self.sh.drop_signals(pid as i32);
+    }
+
+    fn drain_killed(&mut self) {
+        let killed = core::mem::take(&mut self.sh.killed_pids);
+        for kpid in killed {
+            if let Some(mut jp) = self.procs.remove(&kpid) {
+                self.sh.close_handles(jp.process.table_mut());
+            }
+            self.sh.drop_maps(kpid as i32);
+            self.sh.drop_signals(kpid as i32);
+        }
+    }
+
+    fn flush_shares(&mut self, pid: u32, live: &mut NativeLive, ends: bool) -> Result<bool, Stop> {
+        if !self.sh.schedule.live(pid) || (!ends && self.sh.schedule.living_count() == 1) {
+            return Ok(false);
+        }
+        let mut inst = NativeInstance { ctx: &mut live.ctx, rt: &mut live.rt };
+        let rc = self.sh.give_shared(pid as i32, &mut inst, None)?;
+        Ok(rc != 0)
     }
 
     fn measure(&mut self, pid: u32, bytes: u64) -> bool {
@@ -1705,6 +1743,7 @@ impl NativeJob {
         self.sh.run_for(proc.budget);
         let from = self.sh.remaining();
         let result = self.run(pid, &mut proc);
+        self.drain_killed();
         if self.sh.schedule.crowded() && from - self.sh.remaining() >= PROCESS_TURN_FUEL {
             return Err(Stop::Unsupported(alloc::string::String::from("a long turn of a process that others wait for")));
         }
@@ -1717,7 +1756,7 @@ impl NativeJob {
                 }
                 return Ok(());
             }
-            Ok(Some(code)) => ProcessEnd { exit_code: code, signal: None },
+            Ok(Some(end)) => end,
             Err(Stop::FuelLimit) => return self.spent(pid, proc),
             Err(stop) => return Err(stop),
         };
@@ -1737,7 +1776,8 @@ impl NativeJob {
         Ok(())
     }
 
-    fn run(&mut self, pid: u32, proc: &mut NativeJobProcess) -> Result<Option<i32>, Stop> {
+    fn run(&mut self, pid: u32, proc: &mut NativeJobProcess) -> Result<Option<ProcessEnd>, Stop> {
+        const SIGBUS: i32 = 7;
         if proc.live.is_none() {
             proc.live = Some(NativeLive::instantiate(self.bundle_code_base, self.bundle, self.sp1_cas, proc.meta)?);
         }
@@ -1749,21 +1789,41 @@ impl NativeJob {
         {
             let mut inst = NativeInstance { ctx: &mut live.ctx, rt: &mut live.rt };
             self.sh.sync_to(&mut inst);
+            self.sh.take_shared(pid as i32, &mut inst)?;
         }
-        let ran = live.step(&mut self.sh, &mut proc.process);
+        let ran = loop {
+            let ran = live.step(&mut self.sh, &mut proc.process);
+            self.drain_killed();
+            if !matches!(ran, Ok(Some(Turn::Killed))) {
+                break ran;
+            }
+            live.answer_pending(0, &[]);
+        };
         let how = match ran {
             Ok(Some(how)) => how,
             Ok(None) => return Ok(None),
             Err(end) => {
-                let mut inst = NativeInstance { ctx: &mut live.ctx, rt: &mut live.rt };
-                return classify(&mut self.sh, &mut inst, end).map(Some);
+                let is_child = self.sh.posix_processes && (proc.process.depth() > 0 || pid > 1);
+                let ended = {
+                    let mut inst = NativeInstance { ctx: &mut live.ctx, rt: &mut live.rt };
+                    match classify(&mut self.sh, &mut inst, end) {
+                        Ok(code) => ProcessEnd { exit_code: code, signal: None },
+                        Err(Stop::StackExhausted) if is_child => ProcessEnd { exit_code: 0, signal: Some(11) }, // SIGSEGV
+                        Err(Stop::Trapped) if is_child => ProcessEnd { exit_code: 0, signal: Some(4) }, // SIGILL
+                        Err(stop) => return Err(stop),
+                    }
+                };
+                if self.flush_shares(pid, live, true)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+                return Ok(Some(ended));
             }
         };
         let meta = unsafe { &*proc.meta };
-        // Taking its place ends the program, so one that cannot stop may
-        if meta.whole && !matches!(how, Turn::Exec { .. }) {
+        // Taking its place or killing itself ends the program, so one that cannot stop may
+        if meta.whole && !matches!(how, Turn::Exec { .. } | Turn::KillSelf(_)) {
             let call = match how {
-                Turn::Again | Turn::After | Turn::Ended | Turn::Exec { .. } => "wait",
+                Turn::Again | Turn::After | Turn::Ended | Turn::Exec { .. } | Turn::KillSelf(_) | Turn::Killed => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
@@ -1771,12 +1831,22 @@ impl NativeJob {
         }
         match how {
             // No program starts threads on this engine (`Instance::has_threads`)
-            Turn::Again | Turn::After | Turn::Ended => {
+            Turn::Again | Turn::After | Turn::Ended | Turn::Killed => {
                 self.measure(pid, live.memory_bytes());
+                if self.flush_shares(pid, live, false)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+            }
+            Turn::KillSelf(sig) => {
+                if self.flush_shares(pid, live, true)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+                return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(sig) }));
             }
             Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
                 let bundle = unsafe { &*self.bundle };
-                let child_meta = find_module(bundle, &self.sh, exe)? as *const StampedModuleView<'static>;
+                let child_meta = find_module(bundle, &self.sh, exe);
+                let child_meta = self.sh.started(child_meta, |m| m.segments_fit && m.start_func.is_some())? as *const StampedModuleView<'static>;
                 let ends = self.sh.pipe_ends(&table);
                 match self.sh.schedule.start(pid, Some(&ends)) {
                     Err(refused) => {
@@ -1784,7 +1854,7 @@ impl NativeJob {
                         live.answer_pending(errno(refused), &[]);
                     }
                     Ok(child) => {
-                        table.pid = child as i32;
+                        self.sh.belongs_to(&mut table, child as i32);
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
                         let (sink, depth) = (proc.process.sink, proc.process.depth());
@@ -1798,11 +1868,21 @@ impl NativeJob {
                     }
                 }
                 self.measure(pid, live.memory_bytes());
+                if self.flush_shares(pid, live, false)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
             }
             Turn::Exec { exe, launch, mut table, max_fuel } => {
                 let bundle = unsafe { &*self.bundle };
-                let meta = find_module(bundle, &self.sh, exe)? as *const StampedModuleView<'static>;
+                let meta = find_module(bundle, &self.sh, exe);
+                let meta = self.sh.started(meta, |m| m.segments_fit && m.start_func.is_some())? as *const StampedModuleView<'static>;
+                if self.flush_shares(pid, live, true)? {
+                    self.sh.close_handles(&mut table);
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
                 self.sh.schedule.holds(pid, 0);
+                self.sh.drop_maps(pid as i32);
+                self.sh.exec_signals(pid as i32);
                 // The new ends first: a pipe that only this process holds stays
                 for end in self.sh.pipe_ends(&table) {
                     self.sh.schedule.open(pid, end);
@@ -1820,6 +1900,9 @@ impl NativeJob {
                 if self.measure(pid, live.memory_bytes()) {
                     let memory = live.memory_bytes();
                     let pages = live.rt.linear_mem.chunks(COPY_PAGE).filter(|page| page.iter().any(|&b| b != 0)).count();
+                    if self.sh.posix_processes {
+                        self.sh.charge_work(1_000_000)?;
+                    }
                     self.sh.charge_work((pages * COPY_PAGE) as u64 + memory / 64)?;
                     match self.sh.schedule.start(pid, None) {
                         Err(refused) => {
@@ -1829,6 +1912,8 @@ impl NativeJob {
                             let mut child_live = live.fork_clone();
                             child_live.answer_pending(0, &[(pid_out as usize, &[0u8; 4])]);
                             let child_process = proc.process.fork_clone(&mut self.sh, child as i32);
+                            self.sh.fork_maps(pid as i32, child as i32);
+                            self.sh.fork_signals(pid as i32, child as i32);
                             self.procs.insert(child, NativeJobProcess {
                                 meta: proc.meta,
                                 budget: proc.budget,
@@ -1837,6 +1922,9 @@ impl NativeJob {
                             });
                             live.answer_pending(0, &[(pid_out as usize, &child.to_le_bytes())]);
                         }
+                    }
+                    if self.flush_shares(pid, live, false)? {
+                        return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
                     }
                 }
             }
@@ -1873,7 +1961,11 @@ pub extern "C" fn rust_main() -> ! {
     let (result, mut sh) = run_native_job(code_vaddr, &bundle, &mut sp1_cas, sh, root_meta, root, None);
     let res = result.and_then(|end| match end.signal {
         None => Ok(end.exit_code),
-        Some(_) => Err(Stop::FuelLimit),
+        Some(sig) if sig == SIGXCPU => Err(Stop::FuelLimit),
+        Some(sig) => {
+            sh.root_signal = Some(sig);
+            Ok(128 + sig)
+        }
     });
     let id = ModuleIdentity { module: root_meta.module_hash };
     let finished = conclude(&header, &id, &mut sh, Some(sink), res).unwrap_or_else(|stop| {

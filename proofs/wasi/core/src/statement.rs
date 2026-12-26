@@ -59,6 +59,8 @@ pub struct Invocation {
     pub executables: Vec<Executable>,
     /// The limits of the run's first program (its package's `tool.limits`).
     pub program_limits: Limits,
+    /// Optional POSIX process profile (`"posix-processes-v1"`). Omitted from pre-state when `None`.
+    pub processes: Option<String>,
     pub writes: Vec<String>,
     pub drive: DriveWitness,
     /// Recorded answers by `canonicalJson([topic, query])`.
@@ -142,6 +144,9 @@ impl Invocation {
         ]);
         if let (Some(l), Json::Object(entries)) = (limits_json(&self.program_limits), &mut doc) {
             entries.push((String::from("programLimits"), l));
+        }
+        if let (Some(p), Json::Object(entries)) = (&self.processes, &mut doc) {
+            entries.push((String::from("processes"), Json::Str(p.clone())));
         }
         doc.canonical_string()
     }
@@ -246,6 +251,10 @@ impl Invocation {
                 w.raw(&id.to_le_bytes());
             }
         }
+        if let Some(p) = &self.processes {
+            w.raw(&[1]);
+            w.str(p);
+        }
         w.0
     }
 
@@ -322,6 +331,9 @@ impl Invocation {
                 _ => return None,
             };
             inv.users.push((key, answer));
+        }
+        if r.p < bytes.len() && r.flag()? {
+            inv.processes = Some(r.string()?);
         }
         if r.p != bytes.len() || inv.max_fuel == 0 || inv.max_fuel > (1 << 53) - 1 {
             return None;
@@ -464,6 +476,7 @@ pub struct ModuleIdentity {
 /// Everything the run produced, in runtime terms.
 pub struct RunResult {
     pub outcome: Outcome,
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub cwd: Option<String>,
@@ -505,9 +518,12 @@ fn output_value(r: &RunResult) -> Json {
         Outcome::Exit(code) => {
             let mut fields = alloc::vec![
                 ("exitCode", Json::Int(i64::from(*code))),
-                ("stdout", Json::Str(r.stdout.clone())),
-                ("stderr", Json::Str(r.stderr.clone())),
             ];
+            if let Some(sig) = r.signal {
+                fields.push(("signal", Json::Int(i64::from(sig))));
+            }
+            fields.push(("stdout", Json::Str(r.stdout.clone())));
+            fields.push(("stderr", Json::Str(r.stderr.clone())));
             if let Some(cwd) = &r.cwd {
                 fields.push(("cwd", Json::Str(cwd.clone())));
             }

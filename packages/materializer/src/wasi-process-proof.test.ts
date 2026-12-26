@@ -60,6 +60,7 @@ describe('wasi-proc-v3 process proof statements', () => {
       const result = await runScenario(c.scenario)
       expect(result.journal).toBe(c.journal)
       expect(result.input).toEqual(c.input)
+      if (c.output !== undefined) expect(result.output).toMatchObject(c.output)
       expect(parseWasiProcessJournal(result.journal)).toEqual(result.statement)
       // The journal commits the read set the run observed; a replica checks it like a replay's.
       expect(result.statement.reads).toBe(wasiProcessReadsDigest(result.invocation.salt, result.observed))
@@ -72,13 +73,14 @@ describe('wasi-proc-v3 process proof statements', () => {
     await expect(runScenario({ ...cat, drive: { files: {}, refs: { '/f': 'text' } } })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:file_by_reference')
   })
 
-  it('proves no run over a drive file whose time a program set, nor one with POSIX processes', async () => {
+  it('proves no run over a drive file whose time a program set, nor one with an unknown processes profile', async () => {
     const cat = { ...scenario('drive-cat'), args: ['tool', 'cat', '/mnt/f'] }
     await expect(runScenario({ ...cat, drive: { files: { '/f': 'text' }, mtimeNs: '1765584000000000000' } })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:drive_entry')
     const st = await scenarioStore(cat)
     const run = (descriptor: typeof st.descriptor) => runWasiProcessForProof({ cas: st.cas, descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
     await expect(run(st.descriptor)).resolves.toBeDefined()
-    await expect(run({ ...st.descriptor, processes: 'posix-processes-v1' })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:processes')
+    await expect(run({ ...st.descriptor, processes: 'posix-processes-v1' })).resolves.toBeDefined()
+    await expect(run({ ...st.descriptor, processes: 'unsupported-profile' as 'posix-processes-v1' })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:processes')
   })
 
   it('names a program that throws or catches by the plain module this runtime makes of it, as the command or as a child', async () => {

@@ -84,6 +84,7 @@ fn decode_invocation(v: &Value, base_dir: &Path) -> (Invocation, Vec<u8>) {
         salt: parse_hex32(v["saltHex"].as_str().unwrap()),
         package_inodes: v["packageInodes"].as_bool().unwrap(),
         queries_log: v["queriesLog"].as_bool().unwrap(),
+        processes: v["processes"].as_str().map(str::to_string),
         writes: v["writes"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect(),
         ..Default::default()
     };

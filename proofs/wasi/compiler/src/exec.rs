@@ -1060,10 +1060,35 @@ fn run_job(ctx: &Rc<CoreCtx>, mut sh: Shared, program: Rc<CompiledModule>, first
 
 impl Job {
     fn finish(&mut self, pid: u32, proc: Option<JobProcess>, end: ProcessEnd) {
+        let parent = self.sh.schedule.parent_of(pid);
         self.sh.schedule.end(pid, end);
+        if let Some(p) = parent {
+            self.sh.queue_signal(p as i32, 17); // SIGCHLD
+        }
         if let Some(mut jp) = proc {
             self.sh.close_handles(jp.process.table_mut());
         }
+        self.sh.drop_maps(pid as i32);
+        self.sh.drop_signals(pid as i32);
+    }
+
+    fn drain_killed(&mut self) {
+        let killed = core::mem::take(&mut self.sh.killed_pids);
+        for kpid in killed {
+            if let Some(mut jp) = self.procs.remove(&kpid) {
+                self.sh.close_handles(jp.process.table_mut());
+            }
+            self.sh.drop_maps(kpid as i32);
+            self.sh.drop_signals(kpid as i32);
+        }
+    }
+
+    fn flush_shares(&mut self, pid: u32, live: &mut LiveInstance, ends: bool) -> Result<bool, Stop> {
+        if !self.sh.schedule.live(pid) || (!ends && self.sh.schedule.living_count() == 1) {
+            return Ok(false);
+        }
+        let rc = self.sh.give_shared(pid as i32, live, None)?;
+        Ok(rc != 0)
     }
 
     fn measure(&mut self, pid: u32, bytes: u64) -> bool {
@@ -1081,6 +1106,7 @@ impl Job {
         self.sh.run_for(proc.budget);
         let from = self.sh.remaining();
         let result = self.run(pid, &mut proc);
+        self.drain_killed();
         if self.sh.schedule.crowded() && from - self.sh.remaining() >= PROCESS_TURN_FUEL {
             return Err(Stop::Unsupported(alloc::string::String::from("a long turn of a process that others wait for")));
         }
@@ -1093,7 +1119,7 @@ impl Job {
                 }
                 return Ok(());
             }
-            Ok(Some(code)) => ProcessEnd { exit_code: code, signal: None },
+            Ok(Some(end)) => end,
             Err(Stop::FuelLimit) => return self.spent(pid, proc),
             Err(stop) => return Err(stop),
         };
@@ -1113,7 +1139,8 @@ impl Job {
         Ok(())
     }
 
-    fn run(&mut self, pid: u32, proc: &mut JobProcess) -> Result<Option<i32>, Stop> {
+    fn run(&mut self, pid: u32, proc: &mut JobProcess) -> Result<Option<ProcessEnd>, Stop> {
+        const SIGBUS: i32 = 7;
         if proc.live.is_none() {
             proc.live = Some(LiveInstance::instantiate(proc.program.clone())?);
         }
@@ -1123,19 +1150,39 @@ impl Job {
         }
         let live = proc.live.as_mut().expect("an instance");
         self.sh.sync_to(live);
+        self.sh.take_shared(pid as i32, live)?;
         let mut counters = core::mem::take(&mut *self.ctx.counters.borrow_mut());
-        let mut host = CoreHost { sh: &mut self.sh, proc: &mut proc.process, ctx: self.ctx.clone() };
-        let ran = live.step(&mut host, &mut counters);
+        let ran = loop {
+            let mut host = CoreHost { sh: &mut self.sh, proc: &mut proc.process, ctx: self.ctx.clone() };
+            let ran = live.step(&mut host, &mut counters);
+            self.drain_killed();
+            if !matches!(ran, Ok(Some(Turn::Killed))) {
+                break ran;
+            }
+            live.answer_pending(0, &[]);
+        };
         *self.ctx.counters.borrow_mut() = counters;
         let how = match ran {
             Ok(Some(how)) => how,
             Ok(None) => return Ok(None),
-            Err(end) => return classify(&mut self.sh, live, end).map(Some),
+            Err(end) => {
+                let is_child = self.sh.posix_processes && (proc.process.depth() > 0 || pid > 1);
+                let ended = match classify(&mut self.sh, live, end) {
+                    Ok(code) => ProcessEnd { exit_code: code, signal: None },
+                    Err(Stop::StackExhausted) if is_child => ProcessEnd { exit_code: 0, signal: Some(11) }, // SIGSEGV
+                    Err(Stop::Trapped) if is_child => ProcessEnd { exit_code: 0, signal: Some(4) }, // SIGILL
+                    Err(stop) => return Err(stop),
+                };
+                if self.flush_shares(pid, live, true)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+                return Ok(Some(ended));
+            }
         };
-        // Taking its place ends the program, so one that cannot stop may
-        if proc.program.header.whole && !matches!(how, Turn::Exec { .. }) {
+        // Taking its place or killing itself ends the program, so one that cannot stop may
+        if proc.program.header.whole && !matches!(how, Turn::Exec { .. } | Turn::KillSelf(_)) {
             let call = match how {
-                Turn::Again | Turn::After | Turn::Ended | Turn::Exec { .. } => "wait",
+                Turn::Again | Turn::After | Turn::Ended | Turn::Exec { .. } | Turn::KillSelf(_) | Turn::Killed => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
@@ -1143,11 +1190,21 @@ impl Job {
         }
         match how {
             // No program starts threads on this engine (`Instance::has_threads`)
-            Turn::Again | Turn::After | Turn::Ended => {
+            Turn::Again | Turn::After | Turn::Ended | Turn::Killed => {
                 self.measure(pid, live.memory().len() as u64);
+                if self.flush_shares(pid, live, false)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+            }
+            Turn::KillSelf(sig) => {
+                if self.flush_shares(pid, live, true)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+                return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(sig) }));
             }
             Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
-                let program = self.ctx.child(&self.sh, exe)?;
+                let program = self.ctx.child(&self.sh, exe);
+                let program = self.sh.started(program, |p| p.header.segments_fit && p.header.start_func.is_some())?;
                 let ends = self.sh.pipe_ends(&table);
                 match self.sh.schedule.start(pid, Some(&ends)) {
                     Err(refused) => {
@@ -1155,7 +1212,7 @@ impl Job {
                         live.answer_pending(errno(refused), &[]);
                     }
                     Ok(child) => {
-                        table.pid = child as i32;
+                        self.sh.belongs_to(&mut table, child as i32);
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
                         let (sink, depth) = (proc.process.sink, proc.process.depth());
@@ -1164,10 +1221,20 @@ impl Job {
                     }
                 }
                 self.measure(pid, live.memory().len() as u64);
+                if self.flush_shares(pid, live, false)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
             }
             Turn::Exec { exe, launch, mut table, max_fuel } => {
-                let program = self.ctx.child(&self.sh, exe)?;
+                let program = self.ctx.child(&self.sh, exe);
+                let program = self.sh.started(program, |p| p.header.segments_fit && p.header.start_func.is_some())?;
+                if self.flush_shares(pid, live, true)? {
+                    self.sh.close_handles(&mut table);
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
                 self.sh.schedule.holds(pid, 0);
+                self.sh.drop_maps(pid as i32);
+                self.sh.exec_signals(pid as i32);
                 // The new ends first: a pipe that only this process holds stays
                 for end in self.sh.pipe_ends(&table) {
                     self.sh.schedule.open(pid, end);
@@ -1184,6 +1251,10 @@ impl Job {
             Turn::Fork { pid_out } => {
                 if self.measure(pid, live.memory().len() as u64) {
                     self.fork(pid, proc, pid_out as usize)?;
+                    let live = proc.live.as_mut().expect("an instance");
+                    if self.flush_shares(pid, live, false)? {
+                        return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                    }
                 }
             }
         }
@@ -1195,6 +1266,9 @@ impl Job {
         let live = parent.live.as_mut().expect("parent live");
         let memory = live.memory().len() as u64;
         let pages = live.memory().chunks(COPY_PAGE).filter(|page| page.iter().any(|&b| b != 0)).count();
+        if self.sh.posix_processes {
+            self.sh.charge_work(1_000_000)?;
+        }
         self.sh.charge_work((pages * COPY_PAGE) as u64 + memory / 64)?;
         let child = match self.sh.schedule.start(pid, None) {
             Ok(child) => child,
@@ -1206,6 +1280,8 @@ impl Job {
         let mut child_live = live.clone();
         child_live.answer_pending(0, &[(pid_out, &[0u8; 4])]);
         let child_process = parent.process.fork_clone(&mut self.sh, child as i32);
+        self.sh.fork_maps(pid as i32, child as i32);
+        self.sh.fork_signals(pid as i32, child as i32);
         self.procs.insert(
             child,
             JobProcess {
@@ -1242,7 +1318,11 @@ pub fn run_with_counters(inv: Invocation, module: &[u8]) -> Result<(chronolog_wa
     let (result, mut sh) = run_job(&ctx, sh, program, root, None);
     let result = result.and_then(|end| match end.signal {
         None => Ok(end.exit_code),
-        Some(_) => Err(Stop::FuelLimit),
+        Some(sig) if sig == SIGXCPU => Err(Stop::FuelLimit),
+        Some(sig) => {
+            sh.root_signal = Some(sig);
+            Ok(128 + sig)
+        }
     });
     let finished = conclude(&header, &id, &mut sh, Some(sink), result)?;
     let counters = ctx.counters.borrow().clone();

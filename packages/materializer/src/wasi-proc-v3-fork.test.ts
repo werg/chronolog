@@ -460,12 +460,16 @@ describe('the processes profile', () => {
     expect(await run(cas, descriptor)).toMatchObject({ exitCode: 0, stdout: '', stdoutRef: latin1, stderr: 'parent' })
   })
 
-  it('is part of the descriptor, refuses another value, and makes a run unprovable', async () => {
+  it('is part of the descriptor and of what a proof says, and refuses another value', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const descriptor = await descriptorOf(cas, wasm('(module (memory (export "memory") 1) (func (export "_start")))'))
     expect((await readWasiProcV3Descriptor(cas, await putWasiProcV3Descriptor(cas, descriptor))).processes).toBe(WASI_PROC_V3_PROCESSES_V1)
     await expect(putWasiProcV3Descriptor(cas, { ...descriptor, processes: 'unbounded' as never })).rejects.toThrow('WASI_PROC_V3_DESCRIPTOR_INVALID')
-    await expect(runWasiProcessForProof({ cas, descriptor, inputs: {}, context: null, partition: 'public' })).rejects.toThrow('NOT_PROVABLE:processes')
+    const { processes: _, ...plain } = descriptor
+    const [posix, other] = await Promise.all([descriptor, plain].map(d => runWasiProcessForProof({ cas, descriptor: d, inputs: {}, context: null, partition: 'public' })))
+    expect(posix!.input.processes).toBe(WASI_PROC_V3_PROCESSES_V1)
+    expect(posix!.statement.preState).not.toBe(other!.statement.preState)
+    await expect(runWasiProcessForProof({ cas, descriptor: { ...descriptor, processes: 'unbounded' as never }, inputs: {}, context: null, partition: 'public' })).rejects.toThrow('NOT_PROVABLE:processes')
   })
 })
 

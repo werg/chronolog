@@ -8,6 +8,8 @@ type Touched = (args: readonly number[], memory: DataView, most?: number) => Pla
 const at = (i: number, length: number): Touched => args => [[args[i]!, length]]
 const path = (...pairs: readonly number[]): Touched => args => pairs.map(i => [args[i]!, args[i + 1]!])
 const all = (...parts: readonly Touched[]): Touched => (args, memory, most) => parts.flatMap(part => part(args, memory, most))
+/** The list of words at an argument, whose number is the next one. */
+const words = (i: number): Touched => args => [[args[i]!, args[i + 1]! * 4]]
 const none: Touched = () => []
 /** The list of buffers at argument 1, and the buffers. */
 const buffers: Touched = (args, memory, most = Infinity) => {
@@ -36,6 +38,7 @@ const TOUCHED: Readonly<Record<string, Readonly<Record<string, Touched>>>> = {
   wasi_ext: {
     fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), fd_chmod: none, pipe: at(0, 8), dup2: none, waitpid: args => [[args[1]!, args[0] === -1 ? 8 : 4]], proc_ids: at(0, 8), proc_kill: none, sig_catch: none, fd_lock: none, futex_wait: none, futex_wake: none, sig_next: at(0, 4),
     sock_accept: at(1, 4), sock_send: all(path(1), path(4), at(6, 4)), sock_recv: all(path(1), path(4), at(6, 12)),
+    sock_send_fds: all(path(1), path(4), words(6), at(8, 4)), sock_recv_fds: all(path(1), path(4), words(6), at(8, 16)),
   },
 }
 

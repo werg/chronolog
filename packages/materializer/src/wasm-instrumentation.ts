@@ -57,6 +57,7 @@ const wasiExtParams = new Map<string, number>([
   ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['proc_exec', 6], ['waitpid', 3], ['map_shared', 5], ['map_move', 3],
   ['munmap', 2], ['mprotect', 3], ['msync', 3], ['sock_open', 3], ['sock_pair', 2], ['sock_bind', 3],
   ['sock_listen', 2], ['sock_accept', 2], ['sock_connect', 3], ['sock_shutdown', 2], ['sock_name', 5], ['sock_send', 7], ['sock_recv', 7],
+  ['sock_send_fds', 9], ['sock_recv_fds', 9],
   ['fd_stat', 2], ['path_stat', 5],
   ['tty_get', 2], ['tty_set', 3], ['sig_next', 1], ['proc_ids', 1], ['fork', 2], ['setsid', 1],
   ['path_chmod', 4], ['fd_chmod', 2], ['proc_kill', 2], ['sig_catch', 2], ['fd_lock', 2],

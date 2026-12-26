@@ -33,6 +33,7 @@ export interface Scenario {
   readonly maxMemoryBytes: number
   readonly saltHex?: string
   readonly queriesLog?: boolean
+  readonly processes?: WasiProcV3Descriptor['processes']
   readonly writes?: readonly string[]
   /** Committed drive files (tree paths, `/mnt` stripped); parent directories are added. */
   readonly drive?: {
@@ -65,6 +66,8 @@ export interface Case {
   readonly unprovable?: string
   /** The runtime has an outcome and a witness for the run, and the guest proves nothing: what its refusal names. */
   readonly refused?: string
+  /** What the run's output has to have, written by hand: the journal has only its digest. */
+  readonly output?: Readonly<Record<string, JsonValue>>
 }
 
 export async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<Scenario['drive']>): Promise<string> {
@@ -135,6 +138,7 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
     maxMemoryBytes: s.maxMemoryBytes, maxFuel: s.maxFuel,
     ...(Object.keys(packages).length === 0 ? {} : { packages }),
     ...(s.queriesLog === true ? { queriesLog: true } : {}),
+    ...(s.processes === undefined ? {} : { processes: s.processes }),
   }
   const inputs: Record<string, JsonValue> = { args: [...s.args], timeMs: s.timeMs, intentId: s.intentId }
   if (s.env !== undefined) inputs.env = { ...s.env }
@@ -171,9 +175,10 @@ export async function runScenario(s: Scenario): Promise<WasiProcessRun> {
 export async function generateCases(cases: readonly Case[]): Promise<Case[]> {
   const out: Case[] = []
   for (const c of cases) {
+    const output = c.output === undefined ? {} : { output: c.output }
     try {
       const run = await runScenario(c.scenario)
-      out.push({ name: c.name, scenario: c.scenario, input: run.input as unknown as JsonValue, journal: run.journal, ...(c.refused === undefined ? {} : { refused: c.refused }) })
+      out.push({ name: c.name, scenario: c.scenario, input: run.input as unknown as JsonValue, journal: run.journal, ...(c.refused === undefined ? {} : { refused: c.refused }), ...output })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (!message.startsWith('WASI_PROCESS_NOT_PROVABLE:')) throw error

@@ -8,7 +8,7 @@
 #![no_main]
 risc0_zkvm::guest::entry!(main);
 
-use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop};
+use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn};
 use chronolog_wasi_proof_core::schedule::ProcessEnd;
 use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude as finish, root_process, setup, End};
@@ -77,8 +77,35 @@ impl Instance for JetInstance {
 }
 
 fn conclude(end: End) -> ! {
+    const SIGBUS: i32 = 7;
     let st = state();
-    let result = classify(&mut st.shared, &mut JetInstance, end);
+    let result = match end {
+        End::Stopped(Stop::Turn(how)) if matches!(*how, Turn::KillSelf(_)) => {
+            let Turn::KillSelf(sig) = *how else { unreachable!() };
+            match st.shared.give_shared(1, &mut JetInstance, None) {
+                Ok(0) => {
+                    st.shared.root_signal = Some(sig);
+                    Ok(128 + sig)
+                }
+                Ok(_) => {
+                    st.shared.root_signal = Some(SIGBUS);
+                    Ok(128 + SIGBUS)
+                }
+                Err(stop) => Err(stop),
+            }
+        }
+        other => match classify(&mut st.shared, &mut JetInstance, other) {
+            Ok(code) => match st.shared.give_shared(1, &mut JetInstance, None) {
+                Ok(0) => Ok(code),
+                Ok(_) => {
+                    st.shared.root_signal = Some(SIGBUS);
+                    Ok(128 + SIGBUS)
+                }
+                Err(stop) => Err(stop),
+            },
+            Err(stop) => Err(stop),
+        },
+    };
     let finished = finish(&st.header, &st.id, &mut st.shared, Some(st.process.sink), result).unwrap_or_else(|e| panic!("{e}"));
     env::commit_slice(&finished.journal);
     env::exit(0)
@@ -136,6 +163,7 @@ fn main() {
     assert_eq!(inv.max_memory_bytes, MAX_MEMORY_BYTES, "JET_MEMORY_LIMIT: this jet was built for another maxMemoryBytes");
     assert_eq!(inv.program_memory(), MAX_MEMORY_BYTES, "JET_MEMORY_LIMIT: the program's package limits its memory below the jet build");
     let (header, mut shared, launch, stdin) = setup(inv);
+    let _ = shared.next();
     let process = root_process(&mut shared, launch, stdin);
     unsafe {
         STATE = Some(State { header, id: ModuleIdentity { module: MODULE }, shared, process, instantiating: true });

@@ -288,6 +288,7 @@ fn decode_request(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec
         });
     }
     inv.program_limits = limits(&v["programLimits"])?;
+    inv.processes = v["processes"].as_str().map(str::to_string);
     inv.writes = v["writes"]
         .as_array()
         .map(|w| w.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())

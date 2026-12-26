@@ -12,6 +12,7 @@
 use crate::cas::{cas_node_hash, hex};
 use crate::host::Stop;
 use crate::json::{js_cmp, Json};
+use crate::meter::{Reader, Rejected};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -23,6 +24,8 @@ pub const ERRNO_ACCES: u32 = 2;
 pub const ERRNO_EXIST: u32 = 20;
 pub const ERRNO_INVAL: u32 = 28;
 pub const ERRNO_ISDIR: u32 = 31;
+pub const ERRNO_LOOP: u32 = 32;
+pub const ERRNO_NAMETOOLONG: u32 = 37;
 pub const ERRNO_NOENT: u32 = 44;
 pub const ERRNO_NOSYS: u32 = 52;
 pub const ERRNO_NOTDIR: u32 = 54;
@@ -142,8 +145,12 @@ pub struct OverlayNode {
     pub base: bool,
     pub target: Option<String>,
     pub updated_at_ms: i64,
+    /// Nanosecond modification time under `posix-processes-v1`.
+    pub mtime_ns: Option<u64>,
+    /// Nobody has said which mode the file has (`modeOf`).
+    pub unset: bool,
     /// The run's phase that wrote it on the drive (`rename`): only the current phase's nodes are
-    /// staged with it. `None` in `/tmp`.
+    /// staged with it. `None` in `/tmp` and `/nix`.
     pub phase: Option<i64>,
 }
 
@@ -155,6 +162,7 @@ pub struct Stat {
     pub size: i64,
     pub mode: i64,
     pub updated_at_ms: i64,
+    pub mtime_ns: Option<u64>,
     pub target: Option<String>,
     pub read_only: bool,
     /// A committed file with content: the page file to open (`openCommitted`).
@@ -173,7 +181,10 @@ enum Ns {
     Root,
     Mnt,
     Pkg,
+    Bin,
+    Usr,
     Tmp,
+    Nix,
     Dev,
 }
 
@@ -220,7 +231,7 @@ pub fn parent_of(p: &str) -> String {
 /// The roots that a run which may ask the log has besides (`CHRONOLOG_FS_ROOTS`).
 const LOG_ROOTS: &[&str] = &["db", "proc", "src", "sys", "www"];
 
-fn split(raw: &str) -> Option<(Ns, String)> {
+fn split(raw: &str, posix: bool) -> Option<(Ns, String)> {
     let p = norm_path(raw)?;
     let pick = |prefix: &str, ns: Ns| -> Option<(Ns, String)> {
         if p == prefix {
@@ -234,7 +245,27 @@ fn split(raw: &str) -> Option<(Ns, String)> {
     if p == "/" {
         return Some((Ns::Root, String::from("/")));
     }
-    pick("/mnt", Ns::Mnt).or_else(|| pick("/pkg", Ns::Pkg)).or_else(|| pick("/dev", Ns::Dev)).or_else(|| pick("/tmp", Ns::Tmp))
+    if let Some(found) = pick("/mnt", Ns::Mnt).or_else(|| pick("/pkg", Ns::Pkg)) {
+        return Some(found);
+    }
+    if posix {
+        if p == "/usr" {
+            return Some((Ns::Usr, String::from("/")));
+        }
+        let bin = p.strip_prefix("/usr").filter(|s| s.starts_with('/')).unwrap_or(&p);
+        if bin == "/bin" {
+            return Some((Ns::Bin, String::from("/")));
+        }
+        if let Some(rest) = bin.strip_prefix("/bin/") {
+            return Some((Ns::Bin, alloc::format!("/{rest}")));
+        }
+        if let Some(rest) = p.strip_prefix("/usr/") {
+            return Some((Ns::Usr, alloc::format!("/{rest}")));
+        }
+    }
+    pick("/dev", Ns::Dev)
+        .or_else(|| pick("/tmp", Ns::Tmp))
+        .or_else(|| if posix { pick("/nix", Ns::Nix) } else { None })
 }
 
 /// `movedPath`: `path` moved along with `from` to `to` (`from` itself or a path below it), or `None`.
@@ -321,12 +352,21 @@ pub struct Vfs {
     pub path_inodes: bool,
     /// Whether the run sees the log as files (`ChronologFs`), which are not proved.
     pub log_files: bool,
+    /// `posix-processes-v1` profile: `/bin`, `/usr`, `/nix`, symlinks, nanosecond mtimes, modes.
+    pub posix: bool,
     pub time_ms: i64,
+    /// Monotonic nanoseconds elapsed since the run began (synced from `Shared::clock(1)`).
+    pub passed_ns: u64,
+    shown_ns: u64,
     pub mnt_overlay: BTreeMap<String, OverlayNode>,
     pub mnt_deleted: BTreeSet<String>,
     pub tmp_nodes: BTreeMap<String, OverlayNode>,
+    pub nix_nodes: BTreeMap<String, OverlayNode>,
     pub read_entries: BTreeMap<String, Option<String>>,
     pub read_dirs: BTreeMap<String, String>,
+    read_mnt: BTreeSet<String>,
+    times: BTreeMap<String, u64>,
+    modes: BTreeMap<String, i64>,
     next_ino: i64,
     // A drive rename of a directory, or of a file the drive holds as the phase begins, moves it by
     // reference: the commands for what the run did before it (its phase) are sealed, then a
@@ -339,6 +379,8 @@ pub struct Vfs {
     sealed: Vec<Json>,
     sealed_present: BTreeSet<String>,
     sealed_gone: BTreeSet<String>,
+    /// At least the bytes that the runtime counts as held since the run began (`HeldMemory`).
+    pub held: u64,
 }
 
 impl Default for Vfs {
@@ -348,9 +390,14 @@ impl Default for Vfs {
 }
 
 impl Vfs {
+    /// A new file, directory or link at `sub`.
+    fn holds_node(&mut self, sub: &str) {
+        self.held += 1024 + 2 * sub.len() as u64;
+    }
+
     /// `split`, which stops where the run would see the log.
     fn place(&self, raw: &str) -> Result<Option<(Ns, String)>, Stop> {
-        let place = split(raw);
+        let place = split(raw, self.posix);
         if self.log_files && place.is_none() {
             let path = norm_path(raw).unwrap_or_default();
             if LOG_ROOTS.contains(&path[..].trim_start_matches('/').split('/').next().unwrap_or("")) {
@@ -362,18 +409,25 @@ impl Vfs {
 
     pub fn new(drive: DriveWitness, packages: Vec<String>, path_inodes: bool, time_ms: i64) -> Vfs {
         let mut tmp_nodes = BTreeMap::new();
-        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: time_ms, phase: None });
+        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: time_ms, mtime_ns: None, unset: false, phase: None });
         Vfs {
             drive,
             packages,
             path_inodes,
             log_files: false,
+            posix: false,
             time_ms,
+            passed_ns: 0,
+            shown_ns: 0,
             mnt_overlay: BTreeMap::new(),
             mnt_deleted: BTreeSet::new(),
             tmp_nodes,
+            nix_nodes: BTreeMap::new(),
             read_entries: BTreeMap::new(),
             read_dirs: BTreeMap::new(),
+            read_mnt: BTreeSet::new(),
+            times: BTreeMap::new(),
+            modes: BTreeMap::new(),
             next_ino: 1_000_000,
             moves: Vec::new(),
             phase: 0,
@@ -381,7 +435,183 @@ impl Vfs {
             sealed: Vec::new(),
             sealed_present: BTreeSet::new(),
             sealed_gone: BTreeSet::new(),
+            held: 0,
         }
+    }
+
+    /// Enable `posix-processes-v1` filesystem features (`/bin`, `/usr`, `/nix`, symlinks, mtimes, modes).
+    pub fn enable_posix(&mut self) {
+        self.posix = true;
+        self.nix_nodes.entry(String::from("/")).or_insert_with(|| OverlayNode {
+            kind: NodeKind::Dir,
+            ino: 23,
+            mode: 0o755,
+            bytes: Rc::new(Vec::new()),
+            base: false,
+            target: None,
+            updated_at_ms: self.time_ms,
+            mtime_ns: None,
+            unset: false,
+            phase: None,
+        });
+    }
+
+    /// The run's clock in nanoseconds (`DemandVfs.nowNs`). Never goes back.
+    pub fn now_ns(&mut self) -> u64 {
+        let now = (i128::from(self.time_ms) * 1_000_000 + i128::from(self.passed_ns)) as u64;
+        if now > self.shown_ns {
+            self.shown_ns = now;
+        }
+        self.shown_ns
+    }
+
+    fn changed_ns(&mut self) -> u64 {
+        let before = self.shown_ns;
+        let now = self.now_ns();
+        if now > before {
+            now
+        } else {
+            self.shown_ns = before + 1;
+            self.shown_ns
+        }
+    }
+
+    fn touched(&mut self, ns: Ns, sub: &str) -> Option<u64> {
+        if !self.posix {
+            return None;
+        }
+        let mtime = self.changed_ns();
+        if ns == Ns::Mnt {
+            if self.read_mnt.contains(sub) {
+                self.times.insert(String::from(sub), mtime);
+            } else {
+                self.times.remove(sub);
+            }
+        }
+        Some(mtime)
+    }
+
+    /// A program opened the file to read it (`DemandVfs.noteRead`).
+    pub fn note_read(&mut self, raw: &str) {
+        if !self.posix {
+            return;
+        }
+        if let Some((Ns::Mnt, sub)) = split(raw, self.posix) {
+            self.read_mnt.insert(sub);
+        }
+    }
+
+    /// Set a file's or directory's modification time; without one, to now (`DemandVfs.setTime`).
+    pub fn set_time(&mut self, raw: &str, mtime_ns: Option<u64>) -> Result<u32, Stop> {
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
+        if self.stat(raw)?.is_none() {
+            return Ok(ERRNO_NOENT);
+        }
+        if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) || sub == "/" {
+            return Ok(ERRNO_ROFS);
+        }
+        let time = match mtime_ns {
+            Some(t) => t,
+            None => self.changed_ns(),
+        };
+        let map = match ns {
+            Ns::Tmp => &mut self.tmp_nodes,
+            Ns::Nix => &mut self.nix_nodes,
+            Ns::Mnt => &mut self.mnt_overlay,
+            _ => unreachable!(),
+        };
+        if let Some(node) = map.get_mut(&sub) {
+            node.mtime_ns = Some(time);
+        }
+        if ns == Ns::Mnt {
+            self.times.insert(sub, time);
+        }
+        Ok(ERRNO_SUCCESS)
+    }
+
+    /// Make a symbolic link in `/tmp`, `/nix`, or on the drive (`posix-processes-v1`).
+    pub fn symlink(&mut self, target: &str, raw: &str) -> Result<u32, Stop> {
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
+        if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
+            return Ok(ERRNO_ROFS);
+        }
+        if self.stat(raw)?.is_some() {
+            return Ok(ERRNO_EXIST);
+        }
+        let parent = parent_of(&sub);
+        let parent_full = alloc::format!("/{}{}", ns_name(ns), if parent == "/" { "" } else { &parent });
+        match self.stat(&parent_full)? {
+            None => return Ok(ERRNO_NOENT),
+            Some(p) if p.kind != NodeKind::Dir => return Ok(ERRNO_NOTDIR),
+            _ => {}
+        }
+        self.next_ino += 1;
+        self.holds_node(&sub);
+        self.held += 2 * target.len() as u64;
+        let mtime_ns = self.touched(ns, &sub);
+        let phase = (ns == Ns::Mnt).then_some(self.phase);
+        let node = OverlayNode {
+            kind: NodeKind::Symlink,
+            ino: self.next_ino - 1,
+            mode: 0o777,
+            bytes: Rc::new(Vec::new()),
+            base: false,
+            target: Some(String::from(target)),
+            updated_at_ms: self.time_ms,
+            mtime_ns,
+            unset: false,
+            phase,
+        };
+        match ns {
+            Ns::Tmp => { self.tmp_nodes.insert(sub, node); }
+            Ns::Nix => { self.nix_nodes.insert(sub, node); }
+            Ns::Mnt => {
+                self.mnt_deleted.remove(&sub);
+                self.mnt_overlay.insert(sub, node);
+            }
+            _ => unreachable!(),
+        }
+        Ok(ERRNO_SUCCESS)
+    }
+
+    /// Where `path` leads through symbolic links (`posix-processes-v1`), the last name's own only
+    /// with `follow`. Returns `Ok(Err(ERRNO_LOOP))` on a cycle.
+    pub fn resolve(&mut self, path: &str, follow: bool) -> Result<Result<String, u32>, Stop> {
+        if !self.posix {
+            return Ok(Ok(String::from(path)));
+        }
+        const MAX_LINKS: usize = 40;
+        let mut at = String::from(path);
+        for _ in 0..=MAX_LINKS {
+            if matches!(split(&at, self.posix), Some((Ns::Root | Ns::Dev | Ns::Pkg | Ns::Bin | Ns::Usr, _))) {
+                return Ok(Ok(at));
+            }
+            let mut link = at.clone();
+            let mut st = self.stat(&link)?;
+            if let Some(ref s) = st {
+                if s.kind != NodeKind::Symlink || !follow {
+                    return Ok(Ok(at));
+                }
+            }
+            while st.is_none() && link != "/" {
+                link = parent_of(&link);
+                st = self.stat(&link)?;
+            }
+            let Some(s) = st.filter(|s| s.kind == NodeKind::Symlink) else {
+                return Ok(Ok(at));
+            };
+            let target = s.target.as_deref().unwrap_or("");
+            let joined = if target.starts_with('/') {
+                alloc::format!("{target}{}", &at[link.len()..])
+            } else {
+                alloc::format!("{}/{target}{}", parent_of(&link), &at[link.len()..])
+            };
+            let Some(next) = norm_path(&joined) else {
+                return Ok(Err(ERRNO_NOENT));
+            };
+            at = next;
+        }
+        Ok(Err(ERRNO_LOOP))
     }
 
     fn package_inode(&self, path: &str, legacy: i64) -> i64 {
@@ -423,6 +653,7 @@ impl Vfs {
         let Some(at) = committed_path_of(&self.moves, sub) else { return Ok(None) };
         let entry = self.prolly_get(&at)?;
         if !self.read_entries.contains_key(&at) {
+            self.held += 256 + 2 * at.len() as u64;
             self.read_entries.insert(at, vfs_entry_digest(entry.as_ref()));
         }
         Ok(entry)
@@ -559,7 +790,7 @@ impl Vfs {
 
     pub fn stat(&mut self, raw: &str) -> Result<Option<Stat>, Stop> {
         let Some((ns, sub)) = self.place(raw)? else { return Ok(None) };
-        let dir = |ino: i64, mode: i64| Stat { kind: NodeKind::Dir, ino, size: 0, mode, updated_at_ms: 0, target: None, read_only: true, committed: false };
+        let dir = |ino: i64, mode: i64| Stat { kind: NodeKind::Dir, ino, size: 0, mode, updated_at_ms: 0, mtime_ns: None, target: None, read_only: true, committed: false };
         Ok(match ns {
             Ns::Root => Some(dir(1, 0o555)),
             Ns::Dev => {
@@ -572,13 +803,39 @@ impl Vfs {
                         size: 0,
                         mode: 0o666,
                         updated_at_ms: 0,
+                        mtime_ns: None,
                         target: None,
                         read_only: false,
                         committed: false,
                     })
                 }
             }
-            Ns::Tmp => self.tmp_nodes.get(&sub).map(|n| overlay_stat(n)),
+            Ns::Tmp => self.tmp_nodes.get(&sub).map(overlay_stat),
+            Ns::Nix => self.nix_nodes.get(&sub).map(overlay_stat),
+            Ns::Usr => match sub.as_str() {
+                "/" => Some(dir(21, 0o555)),
+                "/include" => Some(dir(24, 0o555)),
+                "/lib" => Some(dir(25, 0o555)),
+                "/share" => Some(dir(26, 0o555)),
+                _ => {
+                    let top = sub[1..].split('/').next().unwrap_or("");
+                    if matches!(top, "include" | "lib" | "share") && !self.packages.is_empty() {
+                        return Err(Stop::Unsupported(alloc::format!("package file {raw}")));
+                    }
+                    None
+                }
+            },
+            Ns::Bin => {
+                if sub == "/" {
+                    Some(dir(22, 0o555))
+                } else {
+                    let name = &sub[1..];
+                    if !name.contains('/') && self.packages.iter().any(|p| p == name) {
+                        return Err(Stop::Unsupported(alloc::format!("package file {raw}")));
+                    }
+                    None
+                }
+            }
             Ns::Pkg => {
                 if sub == "/" {
                     Some(dir(3, 0o555))
@@ -605,15 +862,25 @@ impl Vfs {
                 if self.mnt_deleted_anc(&sub) {
                     return Ok(None);
                 }
-                self.record_mnt_read(&sub)?.map(|e| entry_stat(&e))
+                self.record_mnt_read(&sub)?.map(|e| {
+                    let mut st = entry_stat(&e);
+                    if let Some(&m) = self.modes.get(&sub) {
+                        st.mode = m;
+                    }
+                    if let Some(&t) = self.times.get(&sub) {
+                        st.mtime_ns = Some(t);
+                    }
+                    st
+                })
             }
         })
     }
 
     /// A file the run put there, and its `base`.
     pub fn read_overlay(&self, raw: &str) -> (Rc<Vec<u8>>, bool) {
-        let node = match split(raw) {
+        let node = match split(raw, self.posix) {
             Some((Ns::Tmp, sub)) => self.tmp_nodes.get(&sub),
+            Some((Ns::Nix, sub)) => self.nix_nodes.get(&sub),
             Some((Ns::Mnt, sub)) => self.mnt_overlay.get(&sub),
             _ => None,
         };
@@ -625,6 +892,15 @@ impl Vfs {
         let item = |name: &str, kind: NodeKind, ino: i64| DirItem { name: String::from(name), kind, ino };
         Ok(match ns {
             Ns::Root if self.log_files => return Err(Stop::Unsupported(String::from("the log as files (/)"))),
+            Ns::Root if self.posix => Some(alloc::vec![
+                item("bin", NodeKind::Dir, 22),
+                item("dev", NodeKind::Dir, 20),
+                item("mnt", NodeKind::Dir, 1),
+                item("nix", NodeKind::Dir, 23),
+                item("pkg", NodeKind::Dir, 3),
+                item("tmp", NodeKind::Dir, 2),
+                item("usr", NodeKind::Dir, 21),
+            ]),
             Ns::Root => Some(alloc::vec![
                 item("dev", NodeKind::Dir, 20),
                 item("mnt", NodeKind::Dir, 1),
@@ -632,20 +908,54 @@ impl Vfs {
                 item("tmp", NodeKind::Dir, 2),
             ]),
             Ns::Dev => (sub == "/").then(|| DEVICES.iter().map(|(name, ino)| item(name, NodeKind::Device, *ino)).collect()),
-            Ns::Tmp => match self.tmp_nodes.get(&sub) {
-                Some(d) if d.kind == NodeKind::Dir => {
-                    let prefix = if sub == "/" { String::from("/") } else { alloc::format!("{sub}/") };
-                    let mut out: Vec<DirItem> = self
-                        .tmp_nodes
-                        .iter()
-                        .filter(|(p, _)| **p != sub && p.starts_with(&prefix) && !p[prefix.len()..].contains('/'))
-                        .map(|(p, n)| item(&p[prefix.len()..], n.kind, n.ino))
-                        .collect();
-                    out.sort_by(|a, b| js_cmp(&a.name, &b.name));
-                    Some(out)
+            Ns::Tmp | Ns::Nix => {
+                let nodes = if ns == Ns::Tmp { &self.tmp_nodes } else { &self.nix_nodes };
+                match nodes.get(&sub) {
+                    Some(d) if d.kind == NodeKind::Dir => {
+                        let prefix = if sub == "/" { String::from("/") } else { alloc::format!("{sub}/") };
+                        let mut out: Vec<DirItem> = nodes
+                            .iter()
+                            .filter(|(p, _)| **p != sub && p.starts_with(&prefix) && !p[prefix.len()..].contains('/'))
+                            .map(|(p, n)| item(&p[prefix.len()..], n.kind, n.ino))
+                            .collect();
+                        out.sort_by(|a, b| js_cmp(&a.name, &b.name));
+                        Some(out)
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
+            Ns::Usr => {
+                if sub == "/" {
+                    Some(alloc::vec![
+                        item("bin", NodeKind::Dir, 22),
+                        item("include", NodeKind::Dir, 24),
+                        item("lib", NodeKind::Dir, 25),
+                        item("share", NodeKind::Dir, 26),
+                    ])
+                } else if matches!(sub.as_str(), "/include" | "/lib" | "/share") {
+                    if self.packages.is_empty() {
+                        Some(Vec::new())
+                    } else {
+                        return Err(Stop::Unsupported(alloc::format!("package listing {raw}")));
+                    }
+                } else {
+                    None
+                }
+            }
+            Ns::Bin => {
+                if sub == "/" {
+                    let mut names = self.packages.clone();
+                    names.sort_by(|a, b| js_cmp(a, b));
+                    let items = names.iter().enumerate().map(|(i, n)| {
+                        let mut p = String::from("/");
+                        p.push_str(n);
+                        item(n, NodeKind::File, self.package_inode(&p, 100 + i as i64))
+                    });
+                    Some(items.collect())
+                } else {
+                    None
+                }
+            }
             Ns::Pkg => {
                 if sub == "/" {
                     let mut names = self.packages.clone();
@@ -702,14 +1012,43 @@ impl Vfs {
         })
     }
 
-    pub fn write_file(&mut self, raw: &str, bytes: Vec<u8>, mode: i64) -> Result<u32, Stop> {
-        self.write_file_shared(raw, Rc::new(bytes), false, mode)
+    pub fn write_file(&mut self, raw: &str, bytes: Vec<u8>) -> Result<u32, Stop> {
+        self.write_file_shared(raw, Rc::new(bytes), false, None)
+    }
+
+    pub fn chmod(&mut self, raw: &str, mode: i64) -> Result<u32, Stop> {
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
+        let Some(st) = self.stat(raw)? else { return Ok(ERRNO_NOENT) };
+        if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
+            return Ok(ERRNO_ROFS);
+        }
+        let map = match ns {
+            Ns::Tmp => &mut self.tmp_nodes,
+            Ns::Nix => &mut self.nix_nodes,
+            Ns::Mnt => &mut self.mnt_overlay,
+            _ => unreachable!(),
+        };
+        if let Some(node) = map.get_mut(&sub) {
+            (node.mode, node.unset) = (mode, false);
+            if ns == Ns::Mnt {
+                node.phase = Some(self.phase);
+            }
+            return Ok(ERRNO_SUCCESS);
+        }
+        if st.mode != mode && sub == "/" {
+            return Ok(ERRNO_ROFS);
+        }
+        if st.mode != mode {
+            self.modes.insert(sub, mode);
+        }
+        Ok(ERRNO_SUCCESS)
     }
 
     /// `writeFile`, keeping a reference to the writer's buffer (the overlay stores the view).
-    pub fn write_file_shared(&mut self, raw: &str, bytes: Rc<Vec<u8>>, base: bool, mode: i64) -> Result<u32, Stop> {
+    pub fn write_file_shared(&mut self, raw: &str, bytes: Rc<Vec<u8>>, base: bool, set_mode: Option<i64>) -> Result<u32, Stop> {
+        let mode = set_mode.unwrap_or(0o644);
         let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
-        if ns != Ns::Tmp && ns != Ns::Mnt {
+        if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
         let parent = parent_of(&sub);
@@ -726,27 +1065,39 @@ impl Vfs {
         let ino = match &cur {
             Some(c) => c.ino,
             None => {
+                self.holds_node(&sub);
                 self.next_ino += 1;
                 self.next_ino - 1
             }
         };
+        let mtime_ns = self.touched(ns, &sub);
         let phase = (ns == Ns::Mnt).then_some(self.phase);
-        let node = OverlayNode { kind: NodeKind::File, ino, mode: cur.as_ref().map(|c| c.mode).unwrap_or(mode), bytes, base, target: None, updated_at_ms: self.time_ms, phase };
-        if ns == Ns::Tmp {
-            self.tmp_nodes.insert(sub, node);
-        } else {
-            self.mnt_deleted.remove(&sub);
-            if self.phase_deleted.get(&sub) == Some(&NodeKind::File) {
-                self.phase_deleted.remove(&sub);
+        let map = match ns {
+            Ns::Tmp => &self.tmp_nodes,
+            Ns::Nix => &self.nix_nodes,
+            _ => &self.mnt_overlay,
+        };
+        let unset = self.posix && if cur.is_none() { set_mode.is_none() } else { map.get(&sub).is_some_and(|n| n.unset) };
+        let mode = cur.filter(|_| !unset).map_or(mode, |c| c.mode);
+        let node = OverlayNode { kind: NodeKind::File, ino, mode, bytes, base, target: None, updated_at_ms: self.time_ms, mtime_ns, unset, phase };
+        match ns {
+            Ns::Tmp => { self.tmp_nodes.insert(sub, node); }
+            Ns::Nix => { self.nix_nodes.insert(sub, node); }
+            Ns::Mnt => {
+                self.mnt_deleted.remove(&sub);
+                if self.phase_deleted.get(&sub) == Some(&NodeKind::File) {
+                    self.phase_deleted.remove(&sub);
+                }
+                self.mnt_overlay.insert(sub, node);
             }
-            self.mnt_overlay.insert(sub, node);
+            _ => unreachable!(),
         }
         Ok(ERRNO_SUCCESS)
     }
 
     pub fn mkdir(&mut self, raw: &str, mode: i64) -> Result<u32, Stop> {
         let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
-        if ns != Ns::Tmp && ns != Ns::Mnt {
+        if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
         if sub == "/" {
@@ -763,23 +1114,28 @@ impl Vfs {
             _ => {}
         }
         self.next_ino += 1;
+        self.holds_node(&sub);
+        let mtime_ns = self.touched(ns, &sub);
         let phase = (ns == Ns::Mnt).then_some(self.phase);
-        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: self.time_ms, phase };
-        if ns == Ns::Tmp {
-            self.tmp_nodes.insert(sub, node);
-        } else {
-            self.mnt_deleted.remove(&sub);
-            if self.phase_deleted.get(&sub) == Some(&NodeKind::Dir) {
-                self.phase_deleted.remove(&sub);
+        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: self.time_ms, mtime_ns, unset: false, phase };
+        match ns {
+            Ns::Tmp => { self.tmp_nodes.insert(sub, node); }
+            Ns::Nix => { self.nix_nodes.insert(sub, node); }
+            Ns::Mnt => {
+                self.mnt_deleted.remove(&sub);
+                if self.phase_deleted.get(&sub) == Some(&NodeKind::Dir) {
+                    self.phase_deleted.remove(&sub);
+                }
+                self.mnt_overlay.insert(sub, node);
             }
-            self.mnt_overlay.insert(sub, node);
+            _ => unreachable!(),
         }
         Ok(ERRNO_SUCCESS)
     }
 
     pub fn unlink(&mut self, raw: &str, require_dir: bool) -> Result<u32, Stop> {
         let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
-        if ns != Ns::Tmp && ns != Ns::Mnt {
+        if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
         if sub == "/" {
@@ -799,24 +1155,30 @@ impl Vfs {
                 }
             }
         }
-        if ns == Ns::Tmp {
-            self.tmp_nodes.remove(&sub);
-        } else {
-            self.mnt_overlay.remove(&sub);
-            self.mnt_deleted.insert(sub.clone());
-            self.phase_deleted.entry(sub).or_insert(cur.kind);
+        match ns {
+            Ns::Tmp => { self.tmp_nodes.remove(&sub); }
+            Ns::Nix => { self.nix_nodes.remove(&sub); }
+            Ns::Mnt => {
+                self.mnt_overlay.remove(&sub);
+                self.mnt_deleted.insert(sub.clone());
+                self.times.remove(&sub);
+                self.modes.remove(&sub);
+                self.phase_deleted.entry(sub).or_insert(cur.kind);
+            }
+            _ => unreachable!(),
         }
         Ok(ERRNO_SUCCESS)
     }
 
-    /// `rename`: within `/tmp` or within the drive (between them EXDEV). A directory moves whole:
+    /// `rename`: within `/tmp` and `/nix`, or within the drive (between them EXDEV). A directory moves whole:
     /// in `/tmp` its nodes are rekeyed; on the drive, as is a file the drive holds as the phase
     /// begins, it moves by reference (the phase's commands are sealed, then a `move` is staged). A
     /// file the current phase wrote moves with its bytes.
     pub fn rename(&mut self, from_raw: &str, to_raw: &str) -> Result<u32, Stop> {
         let (Some((from_ns, from)), Some((to_ns, to))) = (self.place(from_raw)?, self.place(to_raw)?) else { return Ok(ERRNO_INVAL) };
-        let writable = |ns: Ns| ns == Ns::Tmp || ns == Ns::Mnt;
-        if from_ns != to_ns {
+        let writable = |ns: Ns| matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt);
+        let own = |ns: Ns| matches!(ns, Ns::Tmp | Ns::Nix);
+        if from_ns != to_ns && !(own(from_ns) && own(to_ns)) {
             return Ok(if writable(from_ns) && writable(to_ns) { ERRNO_XDEV } else { ERRNO_ROFS });
         }
         if !writable(from_ns) {
@@ -826,7 +1188,7 @@ impl Vfs {
             return Ok(ERRNO_ACCES);
         }
         let Some(st) = self.stat(from_raw)? else { return Ok(ERRNO_NOENT) };
-        if from == to {
+        if from_ns == to_ns && from == to {
             return Ok(ERRNO_SUCCESS);
         }
         let dst = self.stat(to_raw)?;
@@ -837,13 +1199,13 @@ impl Vfs {
             if matches!(&dst, Some(d) if d.kind != NodeKind::Dir) {
                 return Ok(ERRNO_NOTDIR);
             }
-            if to.starts_with(&alloc::format!("{from}/")) {
+            if from_ns == to_ns && to.starts_with(&alloc::format!("{from}/")) {
                 return Ok(ERRNO_INVAL);
             }
             if dst.is_some() && self.readdir(to_raw)?.is_some_and(|c| !c.is_empty()) {
                 return Ok(ERRNO_NOTEMPTY);
             }
-        } else if st.kind != NodeKind::File {
+        } else if st.kind != NodeKind::File && !(self.posix && st.kind == NodeKind::Symlink) {
             return Ok(ERRNO_NOSYS);
         } else if matches!(&dst, Some(d) if d.kind == NodeKind::Dir) {
             return Ok(ERRNO_ISDIR);
@@ -857,9 +1219,24 @@ impl Vfs {
                 _ => {}
             }
         }
-        if st.kind == NodeKind::Dir && from_ns == Ns::Tmp {
-            move_keys(&mut self.tmp_nodes, &from, &to);
+        if st.kind == NodeKind::Dir && own(from_ns) {
+            let (nodes, others) = if from_ns == Ns::Tmp { (&mut self.tmp_nodes, &mut self.nix_nodes) } else { (&mut self.nix_nodes, &mut self.tmp_nodes) };
+            if from_ns == to_ns {
+                move_keys(nodes, &from, &to);
+            } else {
+                let moved: Vec<(String, String)> = nodes.keys().filter_map(|path| moved_path(path, &from, &to).map(|at| (path.clone(), at))).collect();
+                for (path, at) in moved {
+                    others.insert(at, nodes.remove(&path).expect("a node that moves"));
+                }
+            }
             return Ok(ERRNO_SUCCESS);
+        }
+        if st.kind == NodeKind::Symlink {
+            if dst.is_some() {
+                self.unlink(to_raw, false)?;
+            }
+            let rc = self.symlink(st.target.as_deref().unwrap_or(""), to_raw)?;
+            return if rc == ERRNO_SUCCESS { self.unlink(from_raw, false) } else { Ok(rc) };
         }
         let phase_owns = from_ns == Ns::Mnt && (self.mnt_overlay.get(&from).is_some_and(|n| n.phase == Some(self.phase)) || self.phase_deleted.contains_key(&from));
         if from_ns == Ns::Mnt && (st.kind == NodeKind::Dir || (self.drive.mounted && !phase_owns && self.at_phase_start(&from)?)) {
@@ -873,6 +1250,11 @@ impl Vfs {
             move_set(&mut self.mnt_deleted, &from, &to);
             move_set(&mut self.sealed_present, &from, &to);
             move_set(&mut self.sealed_gone, &from, &to);
+            move_keys(&mut self.times, &from, &to);
+            move_keys(&mut self.modes, &from, &to);
+            if self.posix {
+                self.times.insert(to.clone(), st.mtime_ns.unwrap_or((i128::from(st.updated_at_ms) * 1_000_000) as u64));
+            }
             self.moves.push((from, to));
             return Ok(ERRNO_SUCCESS);
         }
@@ -884,9 +1266,19 @@ impl Vfs {
             }
             None => self.read_overlay(from_raw),
         };
-        let rc = self.write_file_shared(to_raw, bytes, base, st.mode)?;
+        let rc = self.write_file_shared(to_raw, bytes, base, Some(st.mode))?;
         if rc != ERRNO_SUCCESS {
             return Ok(rc);
+        }
+        if self.posix {
+            self.chmod(to_raw, st.mode)?;
+            let kept = to_ns == Ns::Mnt && (self.times.contains_key(&to) || self.times.contains_key(&from));
+            if let Some(mt) = st.mtime_ns {
+                self.set_time(to_raw, Some(mt))?;
+            }
+            if to_ns == Ns::Mnt && !kept {
+                self.times.remove(&to);
+            }
         }
         self.unlink(from_raw, false)
     }
@@ -930,7 +1322,7 @@ impl Vfs {
         for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::File) {
             cmds.push(cmd(
                 "writeFile",
-                alloc::vec![("path", Json::Str((*p).clone())), ("base64", Json::Str(crate::json::base64(&e.bytes))), ("mode", Json::Int(e.mode))],
+                alloc::vec![("path", Json::Str((*p).clone())), ("base64", Json::Str(crate::json::base64(&e.bytes))), ("mode", Json::Int(mode_of(e)))],
             ));
         }
         Ok(cmds)
@@ -959,6 +1351,26 @@ impl Vfs {
     pub fn staged_commands(&mut self) -> Result<Vec<Json>, Stop> {
         let mut cmds = self.sealed.clone();
         cmds.extend(self.phase_commands()?);
+        let cmd = |command: &str, args: Vec<(&str, Json)>| {
+            Json::Object(alloc::vec![
+                (String::from("command"), Json::Str(String::from(command))),
+                (String::from("arguments"), Json::Object(args.into_iter().map(|(k, v)| (String::from(k), v)).collect())),
+            ])
+        };
+        let mut modes: Vec<(&String, &i64)> = self.modes.iter().filter(|(p, _)| !self.mnt_overlay.contains_key(*p)).collect();
+        modes.sort_by(|a, b| js_cmp(a.0, b.0));
+        for (p, &m) in modes {
+            cmds.push(cmd("chmod", alloc::vec![("path", Json::Str(p.clone())), ("mode", Json::Int(m))]));
+        }
+        if !self.times.is_empty() {
+            if self.times.len() > INLINE_WRITE_FILES {
+                return Err(Stop::Unsupported(String::from("large_output (more than 64 timed drive paths)")));
+            }
+            let mut times: Vec<(&String, &u64)> = self.times.iter().collect();
+            times.sort_by(|a, b| js_cmp(a.0, b.0));
+            let map = Json::Object(times.into_iter().map(|(p, t)| (p.clone(), Json::Str(alloc::format!("{t}")))).collect());
+            cmds.push(cmd("utimes", alloc::vec![("times", map)]));
+        }
         Ok(cmds)
     }
 }
@@ -966,12 +1378,53 @@ impl Vfs {
 fn ns_name(ns: Ns) -> &'static str {
     match ns {
         Ns::Tmp => "tmp",
+        Ns::Nix => "nix",
         _ => "mnt",
     }
 }
 
+/// A file's mode: a linked program is executable until a `chmod` says otherwise.
+fn mode_of(n: &OverlayNode) -> i64 {
+    if n.unset && is_program(&n.bytes) { 0o755 } else { n.mode }
+}
+
+/// Whether a file is a linked program (`isProgramModule`): a module that exports the function `_start`, looked for among its
+/// first sections.
+fn is_program(file: &[u8]) -> bool {
+    const EXPORTS_AMONG: usize = 16;
+    const MAX_EXPORTS_BYTES: usize = 1024 * 1024;
+    let starts = || -> Result<bool, Rejected> {
+        let mut r = Reader::new(file);
+        r.skip(8)?;
+        for _ in 0..EXPORTS_AMONG {
+            let (id, size) = (r.byte()?, r.u32()? as usize);
+            if id != 7 {
+                r.skip(size)?;
+                continue;
+            }
+            if size > MAX_EXPORTS_BYTES {
+                break;
+            }
+            let from = r.pos;
+            r.skip(size)?;
+            let mut exports = Reader::new(&file[from..from + size]);
+            for _ in 0..exports.u32()? {
+                let start = exports.name()? == "_start";
+                let kind = exports.byte()?;
+                exports.u32()?;
+                if start && kind == 0 {
+                    return Ok(true);
+                }
+            }
+            break;
+        }
+        Ok(false)
+    };
+    file.starts_with(b"\0asm") && starts().unwrap_or(false)
+}
+
 fn overlay_stat(n: &OverlayNode) -> Stat {
-    Stat { kind: n.kind, ino: n.ino, size: n.bytes.len() as i64, mode: n.mode, updated_at_ms: n.updated_at_ms, target: n.target.clone(), read_only: false, committed: false }
+    Stat { kind: n.kind, ino: n.ino, size: n.bytes.len() as i64, mode: mode_of(n), updated_at_ms: n.updated_at_ms, mtime_ns: n.mtime_ns, target: n.target.clone(), read_only: false, committed: false }
 }
 
 fn entry_stat(e: &VfsEntry) -> Stat {
@@ -981,6 +1434,7 @@ fn entry_stat(e: &VfsEntry) -> Stat {
         size: e.size.unwrap_or(0),
         mode: e.mode.unwrap_or(e.default_mode()),
         updated_at_ms: e.updated_at_ms.unwrap_or(0),
+        mtime_ns: None,
         target: e.target.clone(),
         read_only: false,
         committed: e.kind == "file",

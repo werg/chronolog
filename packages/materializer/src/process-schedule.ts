@@ -102,6 +102,8 @@ interface Pipe {
   /** The processes that hold each end. */
   readonly read: Set<number>
   readonly write: Set<number>
+  /** How often `keep` keeps each. */
+  readonly kept: { read: number; write: number }
 }
 
 export type SchedulePick =
@@ -145,7 +147,7 @@ export interface ProcessScheduleState {
     readonly ends: readonly { readonly at: PipeEnd; readonly count: number }[]
   }[]
   readonly pipes: readonly { readonly pipe: number; readonly bytes: Uint8Array }[]
-  /** The ends that no process holds yet or any more, and that stay (`keep`). */
+  /** The ends that no process holds yet or any more, and that stay (`keep`), each as often as it is kept. */
   readonly kept?: readonly PipeEnd[]
 }
 
@@ -205,7 +207,7 @@ export class ProcessSchedule {
     s.#ready.length = 0
     for (const { pipe, bytes } of state.pipes) {
       need(pipe > 0 && pipe < state.nextPipe && !s.#pipes.has(pipe))
-      s.#pipes.set(pipe, { chunks: bytes.byteLength === 0 ? [] : [bytes], length: bytes.byteLength, read: new Set(), write: new Set() })
+      s.#pipes.set(pipe, { chunks: bytes.byteLength === 0 ? [] : [bytes], length: bytes.byteLength, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
     }
     for (const { pid, parent, wait, end, memory, endedAt, interrupted, group = 1, session = 1, left, threads = [], ends } of state.processes) {
       need(pid > 0 && pid < state.nextPid && !s.#procs.has(pid) && memory >= 0)
@@ -246,7 +248,7 @@ export class ProcessSchedule {
   snapshot(): ProcessScheduleState {
     if (this.#running !== null) throw new Error(`PROCESS_SCHEDULE_RUNNING:${this.#running.tid}`)
     const interrupted = (tid: number) => this.#interrupted.has(tid) ? { interrupted: true as const } : {}
-    const kept = [...this.#pipes].sort(([a], [b]) => a - b).flatMap(([pipe, ends]) => (['read', 'write'] as const).filter(end => ends[end].has(KEPT)).map(end => ({ pipe, end })))
+    const kept = [...this.#pipes].sort(([a], [b]) => a - b).flatMap(([pipe, ends]) => (['read', 'write'] as const).flatMap(end => Array.from({ length: ends.kept[end] }, () => ({ pipe, end }))))
     return {
       nextPid: this.#nextPid, nextPipe: this.#nextPipe, ready: [...this.#ready],
       ...([...this.#procs.values()].some(p => p.threads.size > 1) ? { waiting: [...this.#waiting] } : {}),
@@ -581,7 +583,7 @@ export class ProcessSchedule {
   pipe(pid: number): number {
     this.#one(pid)
     const pipe = this.#nextPipe++
-    this.#pipes.set(pipe, { chunks: [], length: 0, read: new Set(), write: new Set() })
+    this.#pipes.set(pipe, { chunks: [], length: 0, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
     this.#hold(pid, { pipe, end: 'read' }, 1)
     this.#hold(pid, { pipe, end: 'write' }, 1)
     return pipe
@@ -598,16 +600,24 @@ export class ProcessSchedule {
     this.#drop(pid, at)
   }
 
-  /** The end stays open though no process has it: a connection's that nobody has accepted yet. */
-  keep(at: PipeEnd): void { this.#pipes.get(at.pipe)![at.end].add(KEPT) }
-  /** It is kept no longer. */
-  leave(at: PipeEnd): void { if (this.#pipes.get(at.pipe)?.[at.end].has(KEPT) === true) this.#drop(KEPT, at) }
+  /** The end stays open though no process has it: a connection's that nobody has accepted yet, or a descriptor's on its way to another process. As often as that is so. */
+  keep(at: PipeEnd): void {
+    const pipe = this.#pipes.get(at.pipe)!
+    pipe.kept[at.end]++
+    pipe[at.end].add(KEPT)
+  }
+  /** It is kept once less. */
+  leave(at: PipeEnd): void {
+    const kept = this.#pipes.get(at.pipe)?.kept
+    if (kept !== undefined && kept[at.end] > 0 && --kept[at.end] === 0) this.#drop(KEPT, at)
+  }
   /** The end closes for all that hold it. */
   shut(at: PipeEnd): void {
     const holders = this.#pipes.get(at.pipe)?.[at.end]
     if (holders === undefined || holders.size === 0) return
     for (const pid of holders) this.#procs.get(pid)?.ends.delete(`${at.pipe}:${at.end}`)
     holders.clear()
+    this.#pipes.get(at.pipe)!.kept[at.end] = 0
     this.#drop(KEPT, at)
   }
 

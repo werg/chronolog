@@ -2546,6 +2546,7 @@ function buildQuantumWasiHost(init: {
   const liveFds = (): Set<QuantumFd> => {
     const all = new Set<QuantumFd>()
     for (const { ext } of processes.values()) for (const fd of [...ext.table.files.values(), ...ext.mappedFiles()]) all.add(fd)
+    for (const fd of net.passingFiles<QuantumFd>()) all.add(fd)
     return all
   }
   /**
@@ -2887,7 +2888,7 @@ function buildQuantumWasiHost(init: {
     return proc
   }
   const net = new LocalNetwork()
-  if (init.state.endpoints !== undefined) net.restore(init.state.endpoints)
+  if (init.state.endpoints !== undefined) net.restore(init.state.endpoints, id => open.get(id))
   for (const [fd, exclusive] of init.state.locks ?? []) {
     const holder = open.get(fd)
     if (holder !== undefined) net.locks.held.set(holder, exclusive)
@@ -4191,6 +4192,7 @@ function buildQuantumWasiHost(init: {
           ...(p.pending.length > 0 ? { pending: [...p.pending] } : {}),
         }
       })
+      const endpoints = net.snapshot(save)
       const locks = [...net.locks.held].flatMap(([holder, exclusive]) => {
         const fd = saved.get(holder as QuantumFd)
         return fd === undefined ? [] : [[fd, exclusive] as const]
@@ -4218,7 +4220,7 @@ function buildQuantumWasiHost(init: {
         ...(treeRoot === null && overlayDirs.size > 0 ? { overlayDirs: [...overlayDirs].sort() } : {}),
         ...(several ? { openFds } : openFds.length > 0 || extUsed ? { openFds, nextFd: one!.nextFd } : {}),
         ...(extUsed && !several ? { ext: one!.ext ?? { handles: [], mappings: [] }, aliases } : {}),
-        ...(net.endpoints.size > 0 ? { endpoints: net.snapshot() } : {}),
+        ...(net.endpoints.size > 0 ? { endpoints } : {}),
         ...(locks.length > 0 ? { locks } : {}),
         ...(!several && nextPid > 2 ? { nextPid } : {}),
         ...(!several && since !== undefined ? { pollSince: since } : {}),

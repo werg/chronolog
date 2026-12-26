@@ -17,6 +17,8 @@ const MAX_BACKLOG = 4096, MAX_ADDRESS = 256
 const FIRST_PORT = 49152, LAST_PORT = 65535
 /** The pipe ends and sockets of a job. */
 const MAX_JOB_ENDPOINTS = 8192
+/** The descriptors that go in one message, as on Linux, and that may be on their way at once in a job. */
+const MAX_SCM_RIGHTS = 253, MAX_PASSED = 8192
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
 const UNIX = 1, INET = 2, STREAM = 1, DGRAM = 2
 const RECV_PEEK = 1, DONT_WAIT = 2
@@ -62,7 +64,7 @@ export class FileLocks {
   /** By holder: whether its lock is exclusive. */
   readonly held = new Map<{ readonly path: string }, boolean>()
 
-  /** `open`: every description a process of the job has a descriptor of. An errno. */
+  /** `open`: every description that a process of the job has a descriptor of, or gets one of. An errno. */
   take(file: { readonly path: string }, op: number, open: () => Iterable<unknown>): number {
     if (op === LOCK_UN) {
       this.held.delete(file)
@@ -85,7 +87,18 @@ export class FileLocks {
   }
 }
 
-interface Endpoint {
+/** A descriptor on its way to who receives it: of an endpoint, by its ID, or of an open file. */
+type Passed<F> = { readonly handle: number } | { readonly file: F }
+
+/** Descriptors that were sent together (`SCM_RIGHTS`). They come with the first byte of what they were sent with. */
+interface PassedWith<F> {
+  /** Where in what comes to the socket that begins and ends, counted from where its `taken` does. */
+  readonly at: number
+  readonly end: number
+  readonly fds: readonly Passed<F>[]
+}
+
+interface Endpoint<F = unknown> {
   readonly id: number
   readonly kind: 'read' | 'write' | 'socket'
   readonly domain: number
@@ -107,6 +120,9 @@ interface Endpoint {
   peer?: number
   backlog?: number
   pending: number[]
+  /** The descriptors on their way to it, the first ones first, and how much has been read since there were any. */
+  passed?: PassedWith<F>[]
+  taken?: number
 }
 
 /** The pipe ends and sockets of a job, as a checkpoint keeps them. */
@@ -114,7 +130,8 @@ export interface StoredEndpoints {
   readonly nextId: number
   /** The port that is given next, where one has been. */
   readonly nextPort?: number
-  readonly endpoints: readonly Endpoint[]
+  /** The open files on their way are named by number. */
+  readonly endpoints: readonly Endpoint<number>[]
 }
 
 /** What one process has of them, and its memory mappings. */
@@ -143,20 +160,35 @@ export class LocalNetwork {
   /** Those that have an address of their own, by it. */
   readonly #bound = new Map<string, number>()
 
-  snapshot(): StoredEndpoints {
+  /** How many descriptors are on their way between processes. */
+  underWay = 0
+
+  snapshot<F>(save: (file: F) => number): StoredEndpoints {
     return { nextId: this.nextId, ...(this.nextPort === FIRST_PORT ? {} : { nextPort: this.nextPort }),
-      endpoints: [...this.endpoints.values()].map(ep => ({ ...ep, pending: [...ep.pending] })) }
+      endpoints: [...this.endpoints.values()].map(({ passed, taken = 0, ...ep }) => ({ ...ep, pending: [...ep.pending],
+        ...(passed === undefined ? {} : { passed: passed.map(({ at, end, fds }) => ({ at: at - taken, end: end - taken, fds: fds.map(fd => 'handle' in fd ? fd : { file: save(fd.file as F) }) })) }) })) }
   }
 
-  restore(state: StoredEndpoints): void {
+  /** A file that `load` does not have is one that a narrowed fork may not use: who receives it gets one descriptor less. */
+  restore(state: StoredEndpoints, load: (id: number) => unknown): void {
     if (state.endpoints.length > MAX_JOB_ENDPOINTS || state.endpoints.some(ep => ep.pending.length > MAX_BACKLOG)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     this.nextId = state.nextId
     this.nextPort = state.nextPort ?? FIRST_PORT
-    for (const saved of state.endpoints) {
-      const ep = { ...saved, pending: [...saved.pending] }
+    for (const { passed, ...saved } of state.endpoints) {
+      const ep: Endpoint = { ...saved, pending: [...saved.pending] }
+      if (passed !== undefined) {
+        ep.passed = passed.map(({ at, end, fds }) => ({ at, end, fds: fds.flatMap((fd): Passed<unknown>[] => {
+          if ('handle' in fd) return [fd]
+          const file = load(fd.file)
+          return file === undefined ? [] : [{ file }]
+        }) }))
+        for (const { fds } of ep.passed) this.underWay += fds.length
+      }
       this.endpoints.set(ep.id, ep)
       if (ep.bound === true) this.#bound.set(placeOf(ep, ep.address!), ep.id)
     }
+    if (this.underWay > MAX_PASSED) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+    for (const fd of this.passing()) if ('handle' in fd && !this.endpoints.has(fd.handle)) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
   }
 
   create(kind: Endpoint['kind'], given: Partial<Endpoint> = {}): Endpoint {
@@ -190,21 +222,68 @@ export class LocalNetwork {
     return true
   }
 
+  /** The descriptors on their way. */
+  *passing(): Generator<Passed<unknown>> {
+    if (this.underWay > 0) for (const { passed = [] } of this.endpoints.values()) for (const { fds } of passed) yield* fds
+  }
+  /** The open files among them: they stay open, though no process may have them. */
+  passingFiles<F>(): F[] { return [...this.passing()].flatMap(fd => 'handle' in fd ? [] : [fd.file as F]) }
+
   walk(visit: HeldVisitor): void {
+    visit.bytes(16 * this.underWay)
     for (const ep of this.endpoints.values()) visit.bytes(ENTRY_BYTES + 16 * ep.pending.length + 2 * ((ep.address?.length ?? 0) + (ep.peerAddress?.length ?? 0)))
   }
 
-  /** One descriptor less for an endpoint. Answers the connections that nobody can accept any more, which go with the last. */
-  release(id: number): Endpoint[] {
-    const ep = this.endpoints.get(id)!
-    if (--ep.refs !== 0) return []
-    this.endpoints.delete(id)
-    if (ep.bound === true) this.#bound.delete(placeOf(ep, ep.address!))
-    return ep.pending.map(queued => {
-      const other = this.endpoints.get(queued)!
-      this.endpoints.delete(queued)
-      return other
-    })
+  /** `fds` go to `ep` with the next `length` bytes that come to it, of which it has `ahead` before. */
+  pass(ep: Endpoint, fds: readonly Passed<unknown>[], ahead: number, length: number): void {
+    if (ep.passed === undefined) { ep.passed = []; ep.taken = 0 }
+    const at = (ep.taken ??= 0) + ahead
+    ep.passed.push({ at, end: at + length, fds })
+    this.underWay += fds.length
+    for (const fd of fds) if ('handle' in fd) this.endpoints.get(fd.handle)!.refs++
+  }
+
+  /** How much of `most` a read of `ep` may have. It ends with what the descriptors were sent with that it brings, so that it brings those of one. */
+  upTo({ passed, taken = 0 }: Endpoint, most: number): number {
+    const first = passed?.[0]
+    return first === undefined || taken + most <= first.at ? most : Math.min(most, first.end - taken)
+  }
+
+  /** The descriptors that come with the next `size` bytes of `ep`. `keep`: the bytes stay there, and so do these; otherwise they are no longer on their way. */
+  arrive(ep: Endpoint, size: number, keep: boolean): readonly Passed<unknown>[] {
+    const { passed, taken = 0 } = ep
+    if (passed === undefined || size === 0) return []
+    const [first] = passed, fds = first !== undefined && taken + size > first.at ? first.fds : undefined
+    if (keep) return fds ?? []
+    ep.taken = taken + size
+    if (fds === undefined) return []
+    passed.shift()
+    if (passed.length === 0) { delete ep.passed; delete ep.taken }
+    this.underWay -= fds.length
+    return fds
+  }
+
+  /**
+   * One descriptor less for an endpoint. Answers the ends of pipes that nobody keeps any more: with its last descriptor go the connections that
+   * nobody can accept now, and what was on its way to it. `kept`: no process had that descriptor, so its own ends were kept, too.
+   */
+  release(id: number, kept = false): PipeEnd[] {
+    const ends: PipeEnd[] = [], less = [{ id, kept }]
+    // Goes on with those that it adds
+    for (const { id, kept } of less) {
+      const ep = this.endpoints.get(id)
+      if (ep === undefined) continue
+      if (kept) ends.push(...endsOf(ep))
+      if (--ep.refs !== 0) continue
+      this.endpoints.delete(id)
+      if (ep.bound === true) this.#bound.delete(placeOf(ep, ep.address!))
+      for (const queued of ep.pending) less.push({ id: queued, kept: true })
+      for (const { fds } of ep.passed ?? []) {
+        this.underWay -= fds.length
+        for (const fd of fds) if ('handle' in fd) less.push({ id: fd.handle, kept: true })
+      }
+    }
+    return ends
   }
 }
 
@@ -258,7 +337,7 @@ export class ExtDescriptors<F extends FileDescription> {
     for (const end of this.endsOf(fd)) this.schedule?.close(this.pid, end)
     this.handles.delete(fd)
     this.nonblock.delete(fd)
-    for (const gone of this.net.release(id)) for (const end of endsOf(gone)) this.schedule?.leave(end)
+    for (const end of this.net.release(id)) this.schedule?.leave(end)
     return 0
   }
 
@@ -446,7 +525,9 @@ export class WasiExt<F extends FileDescription> {
   walkHeld(visit: HeldVisitor, file: (file: F) => void): void {
     visit.bytes(ENTRY_BYTES * (1 + this.table.files.size + this.table.handles.size))
     for (const open of this.table.files.values()) file(open)
-    if (visit.first(this.net)) this.net.walk(visit)
+    if (!visit.first(this.net)) return
+    this.net.walk(visit)
+    for (const open of this.net.passingFiles<F>()) file(open)
   }
 
   /** The files that the process has mapped. */
@@ -487,12 +568,12 @@ export class WasiExt<F extends FileDescription> {
       vectors.push(memory.subarray(base, base + len))
       total += len
     }
-    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, total), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0)
+    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, total), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0, () => undefined)
     return this.stream(ep, fd, vectors, total, out, write, 0)
   }
 
-  /** `transfer` for what has a pipe each way. */
-  private stream(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, flags: number): number {
+  /** `transfer` for what has a pipe each way. `fds` go with it. What came with what was read goes to `came`; nobody gets it otherwise. */
+  private stream(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, flags: number, fds: readonly Passed<unknown>[] = [], came?: (fds: readonly Passed<unknown>[]) => void): number {
     const pipe = write ? ep.writes : ep.reads
     if (ep.kind === 'socket' && (ep.peerAddress === undefined || ep.backlog !== undefined)) return NOTCONN
     if (write && ep.domain === INET && ep.lost !== true && pipe !== undefined && !this.host.scheduler.schedule.state(pipe).readers) {
@@ -500,17 +581,38 @@ export class WasiExt<F extends FileDescription> {
       this.put(out, total)
       return 0
     }
-    if (pipe !== undefined) return this.pipeTransfer(pipe, vectors, total, out, write, (flags & DONT_WAIT) === 0 && !this.table.nonblock.has(fd), (flags & RECV_PEEK) !== 0)
+    if (pipe !== undefined) {
+      const keep = (flags & RECV_PEEK) !== 0, peer = this.endpoints.get(ep.peer ?? -1)
+      const rc = this.pipeTransfer(pipe, vectors, write ? total : this.net.upTo(ep, total), out, write, (flags & DONT_WAIT) === 0 && !this.table.nonblock.has(fd), keep,
+        size => { if (peer !== undefined) this.pass(peer, fds, size) })
+      if (rc === 0 && !write && ep.passed !== undefined) this.arrive(ep, this.view().getUint32(out >>> 0, true), keep, came)
+      return rc
+    }
     // `sock_shutdown` has closed it
     if (write) return PIPE
     this.put(out, 0)
     return 0
   }
 
+  /** `fds` go to `to` with the `length` bytes that are put into its pipe next. */
+  private pass(to: Endpoint, fds: readonly Passed<unknown>[], length: number): void {
+    if (fds.length === 0) return
+    const { schedule } = this.host.scheduler
+    this.net.pass(to, fds, schedule.state(to.reads!).length, length)
+    for (const fd of fds) if ('handle' in fd) for (const end of endsOf(this.endpoints.get(fd.handle))) schedule.keep(end)
+  }
+
+  /** `size` bytes were read from `ep`, or looked at (`keep`): the process has what came with them once `came` has given it that. */
+  private arrive(ep: Endpoint, size: number, keep: boolean, came?: (fds: readonly Passed<unknown>[]) => void): void {
+    const fds = this.net.arrive(ep, size, keep)
+    came?.(fds)
+    if (!keep) for (const fd of fds) if ('handle' in fd) for (const end of this.net.release(fd.handle, true)) this.host.scheduler.schedule.leave(end)
+  }
+
   /**
    * Puts a datagram in: 4 bytes with its length and 4 with that of the sender's address, and then both. It goes in whole or waits.
    */
-  private sendDatagram(ep: Endpoint, fd: number, bytes: Uint8Array, out: number, to: string | undefined, flags: number): number {
+  private sendDatagram(ep: Endpoint, fd: number, bytes: Uint8Array, out: number, to: string | undefined, flags: number, fds: readonly Passed<unknown>[] = []): number {
     const { schedule, capacity, stop } = this.host.scheduler, { pid } = this.table
     const target = to === undefined ? this.connected(ep) : this.net.at(ep.domain, DGRAM, to)
     if (target === undefined) return to !== undefined || ep.peerAddress !== undefined ? CONNREFUSED : DESTADDRREQ
@@ -530,6 +632,7 @@ export class WasiExt<F extends FileDescription> {
     view.setUint32(4, from.byteLength, true)
     frame.set(from, 8)
     frame.set(bytes, 8 + from.byteLength)
+    this.pass(target, fds, frame.byteLength)
     schedule.put(target.reads!, frame)
     this.put(out, bytes.byteLength)
     return 0
@@ -541,14 +644,14 @@ export class WasiExt<F extends FileDescription> {
   }
 
   /** Takes one out, of which what does not fit is lost. `named` gets the sender's address and the whole length. */
-  private receiveDatagram(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], out: number, flags: number, named?: (address: Uint8Array, length: number) => void): number {
+  private receiveDatagram(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], out: number, flags: number, came: (fds: readonly Passed<unknown>[], address: Uint8Array, length: number) => void): number {
     const { schedule, stop } = this.host.scheduler, { pid } = this.table, wait = (flags & DONT_WAIT) === 0 && !this.table.nonblock.has(fd)
-    if (ep.reads === undefined) { this.put(out, 0); return 0 }
+    if (ep.reads === undefined) { this.put(out, 0); came([], new Uint8Array(0), 0); return 0 }
     if (wait && schedule.interrupted(pid)) return AGAIN
     const waits = wait && !this.signalled(), head = schedule.read(pid, ep.reads, 8, waits, true)
     if (head === null) return waits ? stop('again') : AGAIN
     const view = new DataView(head.buffer, head.byteOffset), length = view.getUint32(0, true), address = view.getUint32(4, true)
-    const frame = schedule.read(pid, ep.reads, 8 + address + length, false, (flags & RECV_PEEK) !== 0)!
+    const keep = (flags & RECV_PEEK) !== 0, frame = schedule.read(pid, ep.reads, 8 + address + length, false, keep)!
     this.host.charge(frame.byteLength)
     let size = 0
     for (const vector of vectors) {
@@ -557,7 +660,7 @@ export class WasiExt<F extends FileDescription> {
       size += part.length
     }
     this.put(out, size)
-    named?.(frame.subarray(8, 8 + address), length)
+    this.arrive(ep, frame.byteLength, keep, fds => { came(fds, frame.subarray(8, 8 + address), length) })
     return 0
   }
 
@@ -601,13 +704,14 @@ export class WasiExt<F extends FileDescription> {
     this.host.memory().set(address.subarray(0, cap), ptr >>> 0)
     this.put(out, address.byteLength)
   }
-  /** The process has `ends` once, for the descriptor that the call was made with. They are those of every descriptor for `ep`. */
+  /** The process has `ends` once, for the descriptor that the call was made with. They are those of every descriptor for `ep`, also of one on its way. */
   private shares(ep: Endpoint, ends: readonly PipeEnd[]): void {
     const { schedule, tables } = this.host.scheduler
     for (const table of tables()) {
       let more = [...table.handles.values()].filter(id => id === ep.id).length - (table === this.table ? 1 : 0)
       for (; more > 0; more--) for (const end of ends) schedule.open(table.pid, end)
     }
+    for (const fd of this.net.passing()) if ('handle' in fd && fd.handle === ep.id) for (const end of ends) schedule.keep(end)
   }
   /** Two descriptors and two endpoints more, if there is room. */
   private twoFree(): readonly [number, number] | null {
@@ -790,7 +894,7 @@ export class WasiExt<F extends FileDescription> {
   }
 
   /** `transfer` for a pipe of the schedule. One that has to wait stops here, and makes the call again. */
-  private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean, keep = false): number {
+  private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean, keep = false, begins?: (size: number) => void): number {
     const { schedule, capacity, stop } = this.host.scheduler, { pid, sent } = this.table, thread = schedule.thread ?? pid
     let size = 0
     if (wait && schedule.interrupted(pid)) {
@@ -815,6 +919,7 @@ export class WasiExt<F extends FileDescription> {
           sent.set(thread, size)
           return stop('again')
         }
+        if (size === 0 && room > 0) begins?.(room)
         schedule.put(pipe, gather(vectors, size, room))
         size += room
         if (!wait || size === total) break
@@ -1048,7 +1153,7 @@ export class WasiExt<F extends FileDescription> {
       if (file === undefined) return this.table.handles.has(fd) ? INVAL : BADF
       // Only what has a name in a file system is locked
       if ((file.kind !== 'file' && file.kind !== 'dir') || ![LOCK_SH, LOCK_EX, LOCK_UN, LOCK_TEST | LOCK_SH, LOCK_TEST | LOCK_EX].includes(op)) return INVAL
-      return this.table.net.locks.take(file, op, () => [...this.host.scheduler.tables()].flatMap(table => [...table.files.values()]))
+      return this.table.net.locks.take(file, op, () => [...[...this.host.scheduler.tables()].flatMap(table => [...table.files.values()]), ...this.net.passingFiles<F>()])
     },
     sig_catch: (low: number, high: number) => {
       this.host.charge()
@@ -1094,7 +1199,8 @@ export class WasiExt<F extends FileDescription> {
       const { schedule } = this.host.scheduler, there = schedule.pipe(this.table.pid), back = schedule.pipe(this.table.pid)
       const a = this.net.create('socket', { domain: UNIX, type, reads: back, ...(type === STREAM ? { writes: there } : {}), address: '', peerAddress: '' })
       const b = this.net.create('socket', { domain: UNIX, type, reads: there, ...(type === STREAM ? { writes: back } : {}), address: '', peerAddress: '' })
-      if (type === DGRAM) { a.peer = b.id; b.peer = a.id }
+      a.peer = b.id
+      b.peer = a.id
       for (const [i, ep] of [a, b].entries()) { this.table.handles.set(free[i]!, ep.id); this.put((out >>> 0) + i * 4, free[i]!) }
       return 0
     },
@@ -1126,10 +1232,11 @@ export class WasiExt<F extends FileDescription> {
       }
       if (this.endpoints.size >= MAX_JOB_ENDPOINTS) { delete ep.peerAddress; return MFILE }
       const { schedule } = this.host.scheduler, { pid } = this.table, there = schedule.pipe(pid), back = schedule.pipe(pid)
-      const other = this.net.create('socket', { domain: ep.domain, type: STREAM, reads: there, writes: back, address: ep.peerAddress, peerAddress: ep.address ?? '' })
+      const other = this.net.create('socket', { domain: ep.domain, type: STREAM, reads: there, writes: back, address: ep.peerAddress, peerAddress: ep.address ?? '', peer: ep.id })
       for (const end of endsOf(other)) { schedule.keep(end); schedule.close(pid, end) }
       ep.reads = back
       ep.writes = there
+      ep.peer = other.id
       // Another descriptor for this socket, here or in another process, is one of the connection too
       this.shares(ep, [{ pipe: back, end: 'read' }, { pipe: there, end: 'write' }])
       to!.pending.push(other.id)
@@ -1191,35 +1298,84 @@ export class WasiExt<F extends FileDescription> {
       return 0
     },
     /** `flags`: 2 (`DONT_WAIT`). An address is for a datagram. At `out`: how many bytes went. */
-    sock_send: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, addressLen: number, out: number) => {
-      const ep = this.socket(fd)
-      if (typeof ep === 'number') return ep
-      if (flags & ~DONT_WAIT) return INVAL
-      if (!this.valid(ptr, len) || !this.valid(out, 4)) return FAULT
-      const bytes = this.host.memory().subarray(ptr >>> 0, (ptr >>> 0) + len)
-      if (ep.type === STREAM) return addressLen !== 0 ? ISCONN : this.stream(ep, fd, [bytes], len, out, true, flags)
-      const to = addressLen === 0 ? undefined : this.address(ep, addressPtr, addressLen)
-      return typeof to === 'number' ? to : this.sendDatagram(ep, fd, bytes, out, to, flags)
-    },
+    sock_send: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, addressLen: number, out: number) => this.send(fd, ptr, len, flags, addressPtr, addressLen, 0, 0, out),
+    /**
+     * The same with descriptors (`SCM_RIGHTS`), over a Unix socket. They come with the first byte, so that on a stream none go without one, as on Linux.
+     * `MFILE`: as many as may be are on their way.
+     */
+    sock_send_fds: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, addressLen: number, fdsPtr: number, fdsCount: number, out: number) =>
+      this.send(fd, ptr, len, flags, addressPtr, addressLen, fdsPtr, fdsCount, out),
     /** `flags`: 1 (`RECV_PEEK`), 2. At `out`: the bytes that came, the length of the sender's address and that of the whole datagram. */
-    sock_recv: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, cap: number, out: number) => {
-      const ep = this.socket(fd)
-      if (typeof ep === 'number') return ep
-      if (flags & ~(RECV_PEEK | DONT_WAIT)) return INVAL
-      if (!this.valid(ptr, len) || !this.valid(addressPtr, cap) || !this.valid(out, 12)) return FAULT
-      const vectors = [this.host.memory().subarray(ptr >>> 0, (ptr >>> 0) + len)]
-      if (ep.type === DGRAM) {
-        return this.receiveDatagram(ep, fd, vectors, out, flags, (from, length) => {
-          this.name(from, addressPtr, cap, (out >>> 0) + 4)
-          this.put((out >>> 0) + 8, length)
-        })
-      }
-      const rc = this.stream(ep, fd, vectors, len, out, false, flags)
+    sock_recv: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, cap: number, out: number) => this.receive(fd, ptr, len, flags, addressPtr, cap, 0, 0, out, false),
+    /** The same with room for `fdsCap` descriptors, and at `out` then how many came. Those without room, or that the process may not have, are lost. */
+    sock_recv_fds: (fd: number, ptr: number, len: number, flags: number, addressPtr: number, cap: number, fdsPtr: number, fdsCap: number, out: number) =>
+      this.receive(fd, ptr, len, flags, addressPtr, cap, fdsPtr, fdsCap, out, true),
+  }
+
+  private send(fd: number, ptr: number, len: number, flags: number, addressPtr: number, addressLen: number, fdsPtr: number, fdsCount: number, out: number): number {
+    const ep = this.socket(fd)
+    if (typeof ep === 'number') return ep
+    if (flags & ~DONT_WAIT || fdsCount < 0 || fdsCount > MAX_SCM_RIGHTS) return INVAL
+    if (!this.valid(ptr, len) || !this.valid(fdsPtr, fdsCount * 4) || !this.valid(out, 4)) return FAULT
+    if (fdsCount > 0 && ep.domain !== UNIX) return OPNOTSUPP
+    const view = this.view(), fds: Passed<unknown>[] = []
+    for (let i = 0; i < fdsCount; i++) {
+      const sent = view.getInt32((fdsPtr >>> 0) + i * 4, true), handle = this.table.handles.get(sent), file = this.table.files.get(sent)
+      if (handle !== undefined) fds.push({ handle })
+      else if (file !== undefined) fds.push({ file })
+      else return BADF
+    }
+    if (fdsCount > 0 && this.net.underWay + fdsCount > MAX_PASSED) return MFILE
+    if (fdsCount > 0) this.host.charge(0, fdsCount)
+    const bytes = this.host.memory().subarray(ptr >>> 0, (ptr >>> 0) + len)
+    if (ep.type === STREAM) return addressLen !== 0 ? ISCONN : this.stream(ep, fd, [bytes], len, out, true, flags, fds)
+    const to = addressLen === 0 ? undefined : this.address(ep, addressPtr, addressLen)
+    return typeof to === 'number' ? to : this.sendDatagram(ep, fd, bytes, out, to, flags, fds)
+  }
+
+  private receive(fd: number, ptr: number, len: number, flags: number, addressPtr: number, cap: number, fdsPtr: number, fdsCap: number, out: number, counts: boolean): number {
+    const ep = this.socket(fd)
+    if (typeof ep === 'number') return ep
+    if (flags & ~(RECV_PEEK | DONT_WAIT) || fdsCap < 0 || fdsCap > MAX_SCM_RIGHTS) return INVAL
+    if (!this.valid(ptr, len) || !this.valid(addressPtr, cap) || !this.valid(fdsPtr, fdsCap * 4) || !this.valid(out, counts ? 16 : 12)) return FAULT
+    const vectors = [this.host.memory().subarray(ptr >>> 0, (ptr >>> 0) + len)]
+    let received = 0
+    const came = (fds: readonly Passed<unknown>[]): void => { received = this.take(fds, fdsPtr, fdsCap) }
+    if (ep.type === DGRAM) {
+      const rc = this.receiveDatagram(ep, fd, vectors, out, flags, (fds, from, length) => {
+        came(fds)
+        this.name(from, addressPtr, cap, (out >>> 0) + 4)
+        this.put((out >>> 0) + 8, length)
+      })
+      if (rc !== 0) return rc
+    } else {
+      const rc = this.stream(ep, fd, vectors, len, out, false, flags, [], came)
       if (rc !== 0) return rc
       this.put((out >>> 0) + 4, 0)
       this.put((out >>> 0) + 8, this.view().getUint32(out >>> 0, true))
-      return 0
-    },
+    }
+    if (counts) this.put((out >>> 0) + 12, received)
+    return 0
+  }
+
+  /** Gives the process descriptors for `fds`, as many as there is room for, and says how many. */
+  private take(fds: readonly Passed<unknown>[], ptr: number, cap: number): number {
+    if (fds.length === 0) return 0
+    const { schedule } = this.host.scheduler
+    this.host.charge(0, fds.length)
+    let n = 0
+    for (const fd of fds.slice(0, cap)) {
+      const slot = this.table.free()
+      if (slot < 0) break
+      if ('handle' in fd) {
+        const ep = this.endpoints.get(fd.handle)!
+        ep.refs++
+        this.table.handles.set(slot, ep.id)
+        for (const end of endsOf(ep)) schedule.open(this.table.pid, end)
+      } else this.table.files.set(slot, fd.file as F)
+      this.put((ptr >>> 0) + n++ * 4, slot)
+    }
+    return n
   }
 }
 

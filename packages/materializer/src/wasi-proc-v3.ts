@@ -3566,7 +3566,7 @@ const stackFull = (shared: SharedProcState): boolean =>
 
 /** The calls at which a process may have to let others go on. */
 const WAITING_CALLS: Readonly<Record<string, readonly string[]>> = {
-  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv'],
+  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds'],
 }
 
 /**
@@ -4083,11 +4083,13 @@ function* runJob(
     try {
       let exitCode: number | null
       try { exitCode = yield* run(proc) } catch (error) {
-        shares(proc, !(error instanceof WasiThreadEnded))
-        if (error instanceof WasiReplaced) { replace(proc); return }
-        if (error instanceof WasiThreadEnded) { threadEnded(proc); return }
-        if (!(error instanceof WasiExitSignal)) throw error
-        exitCode = error.code
+        if (error instanceof WasiExitSignal) { exitCode = error.code }
+        else {
+          shares(proc, !(error instanceof WasiThreadEnded))
+          if (error instanceof WasiReplaced) { replace(proc); return }
+          if (error instanceof WasiThreadEnded) { threadEnded(proc); return }
+          throw error
+        }
       }
       shares(proc, exitCode !== null)
       if (exitCode === null) return
@@ -4151,6 +4153,7 @@ function* runJob(
   })
   shared.opened.push(function* () {
     for (const { host } of procs.values()) yield* [...host.ext.table.files.values(), ...host.ext.mappedFiles()]
+    yield* first.net.passingFiles<OpenFd>()
   })
   try {
     yield* go()

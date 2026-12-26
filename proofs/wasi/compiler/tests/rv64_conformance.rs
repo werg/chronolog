@@ -948,10 +948,35 @@ fn run_rv64_job(
 
 impl Rv64Job {
     fn finish(&mut self, pid: u32, proc: Option<Rv64JobProcess>, end: ProcessEnd) {
+        let parent = self.sh.schedule.parent_of(pid);
         self.sh.schedule.end(pid, end);
+        if let Some(p) = parent {
+            self.sh.queue_signal(p as i32, 17);
+        }
         if let Some(mut jp) = proc {
             self.sh.close_handles(jp.process.table_mut());
         }
+        self.sh.drop_maps(pid as i32);
+        self.sh.drop_signals(pid as i32);
+    }
+
+    fn drain_killed(&mut self) {
+        let killed = core::mem::take(&mut self.sh.killed_pids);
+        for kpid in killed {
+            if let Some(mut jp) = self.procs.remove(&kpid) {
+                self.sh.close_handles(jp.process.table_mut());
+            }
+            self.sh.drop_maps(kpid as i32);
+            self.sh.drop_signals(kpid as i32);
+        }
+    }
+
+    fn flush_shares(&mut self, pid: u32, live: &mut Rv64Instance, ends: bool) -> Result<bool, Stop> {
+        if !self.sh.schedule.live(pid) || (!ends && self.sh.schedule.living_count() == 1) {
+            return Ok(false);
+        }
+        let rc = self.sh.give_shared(pid as i32, live, None)?;
+        Ok(rc != 0)
     }
 
     fn measure(&mut self, pid: u32, bytes: u64) -> bool {
@@ -969,6 +994,7 @@ impl Rv64Job {
         self.sh.run_for(proc.budget);
         let from = self.sh.remaining();
         let result = self.run(pid, &mut proc);
+        self.drain_killed();
         if self.sh.schedule.crowded() && from - self.sh.remaining() >= PROCESS_TURN_FUEL {
             return Err(Stop::Unsupported(String::from("a long turn of a process that others wait for")));
         }
@@ -981,7 +1007,7 @@ impl Rv64Job {
                 }
                 return Ok(());
             }
-            Ok(Some(code)) => ProcessEnd { exit_code: code, signal: None },
+            Ok(Some(end)) => end,
             Err(Stop::FuelLimit) => return self.spent(pid, proc),
             Err(stop) => return Err(stop),
         };
@@ -1001,7 +1027,8 @@ impl Rv64Job {
         Ok(())
     }
 
-    fn run(&mut self, pid: u32, proc: &mut Rv64JobProcess) -> Result<Option<i32>, Stop> {
+    fn run(&mut self, pid: u32, proc: &mut Rv64JobProcess) -> Result<Option<ProcessEnd>, Stop> {
+        const SIGBUS: i32 = 7;
         if proc.live.is_none() {
             proc.live = Some(Rv64Instance::instantiate(proc.compiled.clone(), proc.image.clone(), self.ctx.cfg)?);
         }
@@ -1011,33 +1038,62 @@ impl Rv64Job {
         }
         let live = proc.live.as_mut().expect("live");
         self.sh.sync_to(live);
+        self.sh.take_shared(pid as i32, live)?;
         let c0 = live.rv64_cycles;
         let h0 = live.host_helper_calls;
         let mut sp = Rv64Spawner { ctx: self.ctx.clone() };
-        let sh = &mut self.sh;
-        let p = &mut proc.process;
-        let ran = live.step_rv64(&mut |inst, m, f, args| p.call(sh, &mut sp, inst, m, f, args));
+        let ran = loop {
+            let (sh, p) = (&mut self.sh, &mut proc.process);
+            let ran = live.step_rv64(&mut |inst, m, f, args| p.call(sh, &mut sp, inst, m, f, args));
+            self.drain_killed();
+            if !matches!(ran, Ok(Some(Turn::Killed))) {
+                break ran;
+            }
+            live.answer_pending(0, &[]);
+        };
         self.ctx.total_cycles.set(self.ctx.total_cycles.get() + (live.rv64_cycles - c0));
         self.ctx.total_helpers.set(self.ctx.total_helpers.get() + (live.host_helper_calls - h0));
         let how = match ran {
             Ok(Some(how)) => how,
             Ok(None) => return Ok(None),
-            Err(end) => return classify(&mut self.sh, live, end).map(Some),
+            Err(end) => {
+                let is_child = self.sh.posix_processes && (proc.process.depth() > 0 || pid > 1);
+                let ended = match classify(&mut self.sh, live, end) {
+                    Ok(code) => ProcessEnd { exit_code: code, signal: None },
+                    Err(Stop::StackExhausted) if is_child => ProcessEnd { exit_code: 0, signal: Some(11) },
+                    Err(Stop::Trapped) if is_child => ProcessEnd { exit_code: 0, signal: Some(4) },
+                    Err(stop) => return Err(stop),
+                };
+                if self.flush_shares(pid, live, true)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+                return Ok(Some(ended));
+            }
         };
-        if proc.compiled.header.whole && !matches!(how, Turn::Exec { .. }) {
+        if proc.compiled.header.whole && !matches!(how, Turn::Exec { .. } | Turn::KillSelf(_)) {
             let call = match how {
-                Turn::Again | Turn::After | Turn::Ended | Turn::Exec { .. } => "wait",
+                Turn::Again | Turn::After | Turn::Ended | Turn::Exec { .. } | Turn::KillSelf(_) | Turn::Killed => "wait",
                 Turn::Start { .. } => "posix_spawn",
                 Turn::Fork { .. } => "fork",
             };
             return Err(Stop::Unsupported(format!("{call} of a program that cannot stop")));
         }
         match how {
-            Turn::Again | Turn::After | Turn::Ended => {
+            Turn::Again | Turn::After | Turn::Ended | Turn::Killed => {
                 self.measure(pid, live.memory().len() as u64);
+                if self.flush_shares(pid, live, false)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+            }
+            Turn::KillSelf(sig) => {
+                if self.flush_shares(pid, live, true)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+                return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(sig) }));
             }
             Turn::Start { exe, launch, mut table, max_fuel, pid_out } => {
-                let (compiled, image) = self.ctx.child(&self.sh, exe)?;
+                let of = self.ctx.child(&self.sh, exe);
+                let (compiled, image) = self.sh.started(of, |(c, _)| c.header.segments_fit && c.header.start_func.is_some())?;
                 let ends = self.sh.pipe_ends(&table);
                 match self.sh.schedule.start(pid, Some(&ends)) {
                     Err(refused) => {
@@ -1045,7 +1101,7 @@ impl Rv64Job {
                         live.answer_pending(errno(refused), &[]);
                     }
                     Ok(child) => {
-                        table.pid = child as i32;
+                        self.sh.belongs_to(&mut table, child as i32);
                         let limits = self.sh.executables[exe].limits.max_fuel;
                         let budget = self.sh.within(proc.budget, limits.into_iter().chain(max_fuel).min());
                         let (sink, depth) = (proc.process.sink, proc.process.depth());
@@ -1060,10 +1116,20 @@ impl Rv64Job {
                     }
                 }
                 self.measure(pid, live.memory().len() as u64);
+                if self.flush_shares(pid, live, false)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
             }
             Turn::Exec { exe, launch, mut table, max_fuel } => {
-                let (compiled, image) = self.ctx.child(&self.sh, exe)?;
+                let of = self.ctx.child(&self.sh, exe);
+                let (compiled, image) = self.sh.started(of, |(c, _)| c.header.segments_fit && c.header.start_func.is_some())?;
+                if self.flush_shares(pid, live, true)? {
+                    self.sh.close_handles(&mut table);
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
                 self.sh.schedule.holds(pid, 0);
+                self.sh.drop_maps(pid as i32);
+                self.sh.exec_signals(pid as i32);
                 for end in self.sh.pipe_ends(&table) {
                     self.sh.schedule.open(pid, end);
                 }
@@ -1080,6 +1146,9 @@ impl Rv64Job {
                 if self.measure(pid, live.memory().len() as u64) {
                     let memory = live.memory().len() as u64;
                     let pages = live.memory().chunks(COPY_PAGE).filter(|page| page.iter().any(|&b| b != 0)).count();
+                    if self.sh.posix_processes {
+                        self.sh.charge_work(1_000_000)?;
+                    }
                     self.sh.charge_work((pages * COPY_PAGE) as u64 + memory / 64)?;
                     match self.sh.schedule.start(pid, None) {
                         Err(refused) => {
@@ -1089,6 +1158,8 @@ impl Rv64Job {
                             let mut child_live = live.clone();
                             child_live.answer_pending(0, &[(pid_out as usize, &[0u8; 4])]);
                             let child_process = proc.process.fork_clone(&mut self.sh, child as i32);
+                            self.sh.fork_maps(pid as i32, child as i32);
+                            self.sh.fork_signals(pid as i32, child as i32);
                             self.procs.insert(child, Rv64JobProcess {
                                 compiled: proc.compiled.clone(),
                                 image: proc.image.clone(),
@@ -1098,6 +1169,9 @@ impl Rv64Job {
                             });
                             live.answer_pending(0, &[(pid_out as usize, &child.to_le_bytes())]);
                         }
+                    }
+                    if self.flush_shares(pid, live, false)? {
+                        return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
                     }
                 }
             }
@@ -1121,7 +1195,11 @@ fn run_rv64(inv: Invocation, module: &[u8], cfg: Rv64Config) -> Result<(chronolo
     let (result, mut sh) = run_rv64_job(&ctx, sh, compiled, image, root, None);
     let result = result.and_then(|end| match end.signal {
         None => Ok(end.exit_code),
-        Some(_) => Err(Stop::FuelLimit),
+        Some(sig) if sig == SIGXCPU => Err(Stop::FuelLimit),
+        Some(sig) => {
+            sh.root_signal = Some(sig);
+            Ok(128 + sig)
+        }
     });
     let cycles = ctx.total_cycles.get();
     let helpers = ctx.total_helpers.get();
@@ -1219,6 +1297,7 @@ fn request_value(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec<
         salt: hex_decode(v["saltHex"].as_str().ok_or("request.saltHex")?)?.try_into().map_err(|_| "saltHex must be 32 bytes")?,
         package_inodes: v["packageInodes"].as_bool().unwrap_or(false),
         queries_log: v["queriesLog"].as_bool().unwrap_or(false),
+        processes: v["processes"].as_str().map(str::to_string),
         packages: string_map(&v["packages"]),
         ..Default::default()
     };
@@ -1340,7 +1419,7 @@ fn rv64im_matches_all_cases_json() {
             let s = &case["scenario"];
             serde_json::json!({
                 "format": "chronolog-wasi-proof-input/v2", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
-                "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"],
+                "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
                 "saltHex": "0".repeat(64),
             })
         };
