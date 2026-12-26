@@ -1069,6 +1069,7 @@ pub(crate) mod runtime {
         pub main_slots: Option<BTreeMap<String, u32>>,
         pub error_buffer: u32,
         pub error: Option<String>,
+        used: bool,
     }
 
     /// Accessor bridging `wasmi::Store<T>` to `Shared`, `Process`, `DynamicLinkRuntime`, and `Engine`.
@@ -1077,6 +1078,8 @@ pub(crate) mod runtime {
         fn dl_put_state(&mut self, sh: Shared, proc: Process, dl: DynamicLinkRuntime);
         fn dl_engine(&self) -> Engine;
         fn dl_make_host_error(stop: Stop) -> Error;
+        /// The error of a guest function that `dlopen` called. One that waits or starts a process there cannot be gone on with.
+        fn dl_left(e: Error) -> Error;
         fn dl_dl_import_handler(name: &'static str) -> fn(Caller<'_, Self>, &[Val], &mut [Val]) -> Result<(), Error>;
     }
 
@@ -1140,7 +1143,13 @@ pub(crate) mod runtime {
                 main_slots: None,
                 error_buffer: 0,
                 error: None,
+                used: false,
             }
+        }
+
+        /// Whether the program has asked the linker for anything.
+        pub fn used(&self) -> bool {
+            self.used
         }
 
         fn fail(&mut self, msg: String) -> u32 {
@@ -1315,7 +1324,7 @@ pub(crate) mod runtime {
                 }
                 Err(e) => {
                     caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                    Err(e)
+                    Err(T::dl_left(e))
                 }
             }
         }
@@ -1352,7 +1361,7 @@ pub(crate) mod runtime {
                 }
                 Err(e) => {
                     caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                    Err(e)
+                    Err(T::dl_left(e))
                 }
             }
         }
@@ -1371,6 +1380,7 @@ pub(crate) mod runtime {
             }
         };
         let (mut sh, proc, mut dl) = caller.data_mut().dl_take_state();
+        dl.used = true;
         let ret = match field {
             "dlopen" => {
                 let path_ptr = u(0);
@@ -1616,6 +1626,12 @@ pub(crate) mod runtime {
         }
     }
 
+    /// How a run ends whose library the runtime may load, or refuse in other words, though the guest cannot load it. The
+    /// program would be told something else than it was.
+    fn unlike<T: DlStoreData>(path: &str, why: &dyn core::fmt::Display) -> Error {
+        T::dl_make_host_error(Stop::Unsupported(format!("dlopen of {path} ({why})")))
+    }
+
     fn handle_dlopen<T: DlStoreData>(
         caller: &mut Caller<'_, T>,
         mut sh: Shared,
@@ -1853,8 +1869,8 @@ pub(crate) mod runtime {
                         &lowered_buf
                     }
                     Err(why) => {
-                        let v = dl.fail(format!("{}: refused ({why})", p.path));
-                        return Ok((v, sh, proc, dl));
+                        caller.data_mut().dl_put_state(sh, proc, dl);
+                        return Err(unlike::<T>(&p.path, &why));
                     }
                 }
             } else {
@@ -1868,13 +1884,13 @@ pub(crate) mod runtime {
             ) {
                 Ok(m) => m,
                 Err(Rejected(why)) => {
-                    let v = dl.fail(format!("{}: refused ({why})", p.path));
-                    return Ok((v, sh, proc, dl));
+                    caller.data_mut().dl_put_state(sh, proc, dl);
+                    return Err(unlike::<T>(&p.path, &why));
                 }
             };
             if let Err(stop) = crate::admission::check_side_limits(&metered.bytes) {
-                let v = dl.fail(format!("{}: refused ({stop:?})", p.path));
-                return Ok((v, sh, proc, dl));
+                caller.data_mut().dl_put_state(sh, proc, dl);
+                return Err(unlike::<T>(&p.path, &format!("{stop:?}")));
             }
             let compiled = match Module::new(&engine, &metered.bytes) {
                 Ok(m) => m,
@@ -2001,13 +2017,13 @@ pub(crate) mod runtime {
                         let provider = resolved[k][j];
                         if provider == HOST_PROVIDER {
                             let ExternType::Func(ty) = imp.ty() else {
-                                let v = dl.fail(format!("{}: an import has the wrong type", p.path));
-                                return Ok((v, sh, proc, dl));
+                                caller.data_mut().dl_put_state(sh, proc, dl);
+                                return Err(unlike::<T>(&p.path, &"an import of another type"));
                             };
                             let handler = T::dl_dl_import_handler(static_dl_name(name));
                             if linker.func_new("env", name, ty.clone(), handler).is_err() {
-                                let v = dl.fail(format!("{}: an import has the wrong type", p.path));
-                                return Ok((v, sh, proc, dl));
+                                caller.data_mut().dl_put_state(sh, proc, dl);
+                                return Err(unlike::<T>(&p.path, &"an import of another type"));
                             }
                         } else {
                             let Some(ext) = dl.provider_export(&*caller, provider, name) else {
@@ -2022,8 +2038,8 @@ pub(crate) mod runtime {
                                 global_init_vals.push(val);
                             }
                             if linker.define("env", name, ext).is_err() {
-                                let v = dl.fail(format!("{}: an import has the wrong type", p.path));
-                                return Ok((v, sh, proc, dl));
+                                caller.data_mut().dl_put_state(sh, proc, dl);
+                                return Err(unlike::<T>(&p.path, &"an import of another type"));
                             }
                         }
                     }
@@ -2053,8 +2069,8 @@ pub(crate) mod runtime {
             let instance = match linker.instantiate_and_start(&mut *caller, compiled) {
                 Ok(inst) => inst,
                 Err(_) => {
-                    let v = dl.fail(format!("{}: an import has the wrong type", p.path));
-                    return Ok((v, sh, proc, dl));
+                    caller.data_mut().dl_put_state(sh, proc, dl);
+                    return Err(unlike::<T>(&p.path, &"an import of another type"));
                 }
             };
             dl.modules.push(LinkedRecord {

@@ -390,3 +390,43 @@ fn reference_executes_dylink_dlopen_dlsym_call_param_counts_dlclose_dlerror() {
     assert!(finished.reads.contains("/missing.so"), "VFS read of missing.so must be recorded: {}", finished.reads);
     let _ = hex(&page_hash);
 }
+
+/// `posix-v1/libraries.wasm` with `library` as its `/mnt/lib.so`. The runtime has no witness of such runs, so they are no shared cases.
+#[cfg(feature = "reference")]
+fn loads(library: &str) -> Result<String, String> {
+    use chronolog_wasi_proof_core::cas::{cas_node_hash, cas_ref, hex};
+    use chronolog_wasi_proof_core::statement::Invocation;
+    use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
+
+    let fixture = |name: &str| std::fs::read(format!("{}/../fixtures/posix-v1/{name}.wasm", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let bytes = fixture(library);
+    let mut page = bytes.clone();
+    page.resize(4096, 0);
+    let page_hash = cas_node_hash(&page, &[]);
+    let manifest = format!("{{\"byteLength\":{},\"depth\":0,\"pageSize\":4096,\"treeRoot\":\"{}\",\"v\":1}}", bytes.len(), hex(&page_hash)).into_bytes();
+    let manifest_hash = cas_node_hash(&manifest, &[page_hash]);
+    let mut inv = Invocation {
+        args: vec!["prog".into()],
+        cwd: "/tmp".into(),
+        intent_id: "0".repeat(64),
+        max_fuel: 20_000_000,
+        max_memory_bytes: 16 * 1024 * 1024,
+        processes: Some("posix-processes-v1".into()),
+        ..Default::default()
+    };
+    inv.drive.mounted = true;
+    let entry = VfsEntry { kind: "file".into(), size: Some(bytes.len() as i64), page_root: Some(cas_ref(&manifest_hash)), page_size: Some(4096), ..Default::default() };
+    inv.drive.entries.insert("/lib.so".into(), Some(entry));
+    inv.drive.nodes.insert(page_hash, CasNode { bytes: page, links: vec![] });
+    inv.drive.nodes.insert(manifest_hash, CasNode { bytes: manifest, links: vec![page_hash] });
+    chronolog_wasi_proof_core::reference::run(inv, &fixture("libraries")).map(|run| String::from_utf8(run.journal).unwrap())
+}
+
+#[cfg(feature = "reference")]
+#[test]
+fn a_library_that_starts_a_process_while_it_is_loaded_is_not_proved() {
+    let refused = loads("library-forks").unwrap_err();
+    assert!(refused.contains("fork of a program that cannot stop"), "{refused}");
+    assert!(loads("library-adds").unwrap().contains("\"exitCode\":0"));
+    assert!(loads("library-traps").unwrap().contains("\"outcome\":\"trapped\""));
+}

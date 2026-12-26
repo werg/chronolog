@@ -102,6 +102,9 @@ export function normalizePosixPath(raw: string, opts?: { readonly rejectBackslas
   return '/' + out.join('/')
 }
 
+/** The errno of a path that `normalizePosixPath` refuses: `EINVAL` for a zero character in it, or `ENAMETOOLONG`. */
+export const unnameable = (path: string): number => path.includes('\0') ? 28 : 37
+
 export interface ChronologDeviceHost {
   readonly askTopic: (topic: string, query: JsonValue) => { readonly value?: JsonValue; readonly error?: string }
   readonly canWrite: (topic: string) => boolean

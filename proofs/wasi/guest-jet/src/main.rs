@@ -27,6 +27,8 @@ include!(concat!(env!("OUT_DIR"), "/jet_meta.rs"));
 static TRANSLATOR_PIN: &str = TRANSLATOR;
 
 const COPY_PAGE: usize = 4096;
+/// The processes' stack ends 512 KiB below the scheduler's top (`JET_STACK_TOP` in `jet-rt.c`); half of that has to be free.
+const SCHEDULER_STACK_FLOOR: u32 = 0x0018_0400 + 0x4_0000;
 const ERRNO_AGAIN: u32 = 6;
 const ERRNO_NOMEM: u32 = 48;
 const SIGBUS: i32 = 7;
@@ -85,7 +87,7 @@ extern "C" {
 }
 
 /// Active fiber context bridged between the scheduler (main stack) and the running fiber
-/// (`JET_FIBER_STACK`). Only one fiber runs at a time.
+/// (below `JET_STACK_TOP`). Only one fiber runs at a time.
 struct ActiveContext {
     sched_regs: JetFiberRegs,
     fiber_regs: JetFiberRegs,
@@ -121,7 +123,7 @@ fn active() -> &'static mut ActiveContext {
     unsafe { &mut ACTIVE }
 }
 
-/// Yield from the currently running fiber on `JET_FIBER_STACK` back to the scheduler on the main stack.
+/// Yield from the currently running fiber back to the scheduler on the main stack.
 fn fiber_yield(reason: u32) -> u32 {
     let ctx = active();
     unsafe { jet_fiber_switch(&mut ctx.fiber_regs, &ctx.sched_regs, reason) }
@@ -507,7 +509,7 @@ impl JetJob {
         self.sh.sync_to(&mut JetInstance);
         self.sh.take_shared(pid as i32, &mut JetInstance)?;
 
-        // Restore this fiber's saved stack to the fixed address in JET_FIBER_STACK.
+        // Restore this fiber's saved stack to the fixed address.
         if !live.saved_stack.is_empty() {
             unsafe {
                 jet_fiber_restore_stack(&live.regs, live.saved_stack.as_ptr(), live.saved_stack.len() as u32);
@@ -528,6 +530,7 @@ impl JetJob {
             ctx.yield_stop = None;
 
             let y = unsafe { jet_fiber_switch(&mut ctx.sched_regs, &ctx.fiber_regs, cmd) };
+            assert!(active().sched_regs.sp > SCHEDULER_STACK_FLOOR, "HOST_FAULT: the scheduler's stack");
             regs = active().fiber_regs;
             self.drain_killed();
             if y == YIELD_TURN && matches!(active().yield_turn, Some(Turn::Killed)) {
@@ -583,7 +586,7 @@ impl JetJob {
             return Err(Stop::Unsupported(format!("{call} of a program that cannot stop")));
         }
 
-        // Save fiber registers & active stack bytes from JET_FIBER_STACK (only when fiber may resume).
+        // Save fiber registers & active stack bytes (only when fiber may resume).
         if !matches!(how, Turn::KillSelf(_) | Turn::Exec { .. }) {
             let used = unsafe { jet_fiber_stack_used(&regs) } as usize;
             live.saved_stack.resize(used, 0);

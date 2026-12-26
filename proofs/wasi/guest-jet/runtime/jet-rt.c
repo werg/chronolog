@@ -6,8 +6,8 @@
  * the data pointer never moves. Untouched pages cost nothing in the zkVM.
  *
  * Multi-process `fork()` / `posix_spawn()` / `proc_exec()` run every Wasm process fiber on a
- * single fixed-address stack (`JET_FIBER_STACK`) with a single fixed-address `w2c_jet` active
- * struct. Switching or forking saves `[sp .. JET_FIBER_STACK_TOP]` + callee-saved RV32IM
+ * single fixed-address stack (up to `JET_STACK_TOP`) with a single fixed-address `w2c_jet` active
+ * struct. Switching or forking saves `[sp .. JET_STACK_TOP]` + callee-saved RV32IM
  * registers (`ra, sp, s0..s11`) onto the heap and restores them at the EXACT same virtual
  * addresses — zero pointer relocation, native RV32IM machine speed for parent and children alike.
  */
@@ -143,10 +143,14 @@ void chronolog_jet_clone_externref_table(wasm_rt_externref_table_t* dst, const w
 
 /* --- Fixed-address swap-stack fiber engine (RV32IM ILP32) ---------------------------------- */
 
-#define JET_FIBER_STACK_SIZE (256u * 1024u)
-
-__attribute__((aligned(16)))
-static uint8_t JET_FIBER_STACK[JET_FIBER_STACK_SIZE];
+/*
+ * Processes run on the lower part of the guest's own stack, which ends at 0x00200400 (`STACK_TOP` of
+ * risc0-zkvm-platform). Nothing is below it, and the zkVM refuses every access under 0x00010000: a program that
+ * recurses too far traps there, and proves nothing. An array of its own would have other data below it.
+ * The upper 512 KiB are the scheduler's, whose depth no program decides.
+ */
+#define JET_STACK_BOTTOM 0x00010000u
+#define JET_STACK_TOP 0x00180400u
 
 typedef struct {
   uint32_t ra;
@@ -171,7 +175,7 @@ static void jet_fiber_trampoline(void) {
 
 void jet_fiber_init_regs(jet_fiber_regs_t* regs) {
   regs->ra = (uint32_t)(uintptr_t)&jet_fiber_trampoline;
-  regs->sp = (uint32_t)(uintptr_t)(JET_FIBER_STACK + JET_FIBER_STACK_SIZE);
+  regs->sp = JET_STACK_TOP;
   regs->s0 = 0;
   regs->s1 = 0;
   regs->s2 = 0;
@@ -187,13 +191,10 @@ void jet_fiber_init_regs(jet_fiber_regs_t* regs) {
 }
 
 uint32_t jet_fiber_stack_used(const jet_fiber_regs_t* regs) {
-  uintptr_t base = (uintptr_t)JET_FIBER_STACK;
-  uintptr_t top = (uintptr_t)(JET_FIBER_STACK + JET_FIBER_STACK_SIZE);
-  uintptr_t sp = (uintptr_t)regs->sp;
-  if (sp < base || sp > top) {
+  if (regs->sp < JET_STACK_BOTTOM || regs->sp > JET_STACK_TOP) {
     chronolog_jet_trap(0xfffffffdu);
   }
-  return (uint32_t)(top - sp);
+  return JET_STACK_TOP - regs->sp;
 }
 
 void jet_fiber_save_stack(const jet_fiber_regs_t* regs, uint8_t* dst, uint32_t len) {

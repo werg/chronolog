@@ -219,6 +219,17 @@ impl crate::dylink::runtime::DlStoreData for Data {
     fn dl_make_host_error(stop: Stop) -> Error {
         Error::host(HostStop::By(stop))
     }
+    fn dl_left(e: Error) -> Error {
+        let call = match e.downcast_ref::<HostStop>() {
+            Some(HostStop::By(Stop::Turn(how))) => match **how {
+                Turn::Fork { .. } => "fork",
+                Turn::Start { .. } => "posix_spawn",
+                _ => "wait",
+            },
+            _ => return e,
+        };
+        Error::host(HostStop::By(Stop::Unsupported(alloc::format!("{call} of a program that cannot stop"))))
+    }
     fn dl_dl_import_handler(name: &'static str) -> fn(Caller<'_, Self>, &[Val], &mut [Val]) -> Result<(), Error> {
         match name {
             "dlopen" => dl_call_dlopen,
@@ -773,7 +784,12 @@ fn go_on(live: &mut Live) -> Result<Turn, End> {
                         Ok(*how)
                     }
                     Some(stop) => Err(End::Stopped(stop)),
-                    None => Err(End::Stopped(Stop::Fault("ENGINE: unexpected host trap".to_string()))),
+                    // A function that `dlopen` called did
+                    None => match trap.host_error().as_trap_code() {
+                        Some(TrapCode::StackOverflow) => Err(End::Stopped(Stop::Fault("ENGINE: no room for the frames of a program".to_string()))),
+                        Some(_) => Err(live.trap()),
+                        None => Err(End::Stopped(Stop::Fault("ENGINE: unexpected host trap".to_string()))),
+                    },
                 }
             }
             Ok(ResumableCall::OutOfFuel(_)) => Err(End::Stopped(Stop::Fault("ENGINE: fuel is the program's own".to_string()))),
@@ -1033,6 +1049,10 @@ impl Job {
                 proc.process.as_mut().expect("process").keep(&was);
             }
             Turn::Fork { pid_out } => {
+                // The copy repeats its parent's steps, and what the linker did is not among them
+                if live.store.data().dylink.as_ref().is_some_and(|dl| dl.used()) {
+                    return Err(Stop::Unsupported("fork of a program with loaded libraries".to_string()));
+                }
                 if self.measure(pid, live.memory_bytes()) {
                     self.fork(pid, live, &proc.program, proc.budget, pid_out as usize)?;
                     if self.flush_shares(pid, live, false)? {

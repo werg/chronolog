@@ -38,6 +38,8 @@ export interface Scenario {
   /** Committed drive files (tree paths, `/mnt` stripped); parent directories are added. */
   readonly drive?: {
     readonly files: Readonly<Record<string, string | Uint8Array>>
+    /** Files whose content is a fixture, by its path in the fixtures directory. */
+    readonly modules?: Readonly<Record<string, string>>
     /** Files stored by reference (vfs `writeFile { casRef }`): text, or text and the size the entry records. */
     readonly refs?: Readonly<Record<string, string | { readonly text: string; readonly size: number }>>
     readonly dirs?: readonly string[]
@@ -147,7 +149,10 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
   if (s.stdinBase64 !== undefined) inputs.stdinBase64 = s.stdinBase64
   if (s.writes !== undefined) inputs.writes = [...s.writes]
   const context: Record<string, JsonValue> = {}
-  if (s.drive !== undefined) context.drive = { format: 'chronolog-vfs/v2', treeRoot: await seedDrive(cas, s.drive) }
+  if (s.drive !== undefined) {
+    const modules = await Promise.all(Object.entries(s.drive.modules ?? {}).map(async ([path, module]) => [path, await load(module)] as const))
+    context.drive = { format: 'chronolog-vfs/v2', treeRoot: await seedDrive(cas, { ...s.drive, files: { ...s.drive.files, ...Object.fromEntries(modules) } }) }
+  }
   if (s.accounts !== undefined) context.accounts = s.accounts
   const answers = new Map((s.answers ?? []).map(a => [canonicalJson([a.topic, a.query]), a.value]))
   return {

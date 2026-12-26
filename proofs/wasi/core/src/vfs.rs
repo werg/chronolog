@@ -196,6 +196,11 @@ enum Ns {
     Dev,
 }
 
+/// The errno of a path that `norm_path` refuses: it holds a zero character, or a name that is too long.
+pub fn unnameable(raw: &str) -> u32 {
+    if raw.contains('\0') { ERRNO_INVAL } else { ERRNO_NAMETOOLONG }
+}
+
 /// `normPath`.
 pub fn norm_path(raw: &str) -> Option<String> {
     if raw.contains('\0') {
@@ -511,7 +516,7 @@ impl Vfs {
 
     /// Set a file's or directory's modification time; without one, to now (`DemandVfs.setTime`).
     pub fn set_time(&mut self, raw: &str, mtime_ns: Option<u64>) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_NOENT) };
         if self.stat(raw)?.is_none() {
             return Ok(ERRNO_NOENT);
         }
@@ -539,7 +544,7 @@ impl Vfs {
 
     /// Make a symbolic link in `/tmp`, `/nix`, or on the drive (`posix-processes-v1`).
     pub fn symlink(&mut self, target: &str, raw: &str) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
@@ -1026,7 +1031,7 @@ impl Vfs {
     }
 
     pub fn chmod(&mut self, raw: &str, mode: i64) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_NOENT) };
         let Some(st) = self.stat(raw)? else { return Ok(ERRNO_NOENT) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
@@ -1057,7 +1062,7 @@ impl Vfs {
     /// `writeFile`, keeping a reference to the writer's buffer (the overlay stores the view).
     pub fn write_file_shared(&mut self, raw: &str, bytes: Rc<Vec<u8>>, base: bool, set_mode: Option<i64>) -> Result<u32, Stop> {
         let mode = set_mode.unwrap_or(0o644);
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
@@ -1106,7 +1111,7 @@ impl Vfs {
     }
 
     pub fn mkdir(&mut self, raw: &str, mode: i64) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
@@ -1144,7 +1149,7 @@ impl Vfs {
     }
 
     pub fn unlink(&mut self, raw: &str, require_dir: bool) -> Result<u32, Stop> {
-        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_INVAL) };
+        let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
             return Ok(ERRNO_ROFS);
         }
@@ -1185,7 +1190,7 @@ impl Vfs {
     /// begins, it moves by reference (the phase's commands are sealed, then a `move` is staged). A
     /// file the current phase wrote moves with its bytes.
     pub fn rename(&mut self, from_raw: &str, to_raw: &str) -> Result<u32, Stop> {
-        let (Some((from_ns, from)), Some((to_ns, to))) = (self.place(from_raw)?, self.place(to_raw)?) else { return Ok(ERRNO_INVAL) };
+        let (Some((from_ns, from)), Some((to_ns, to))) = (self.place(from_raw)?, self.place(to_raw)?) else { return Ok(ERRNO_ROFS) };
         let writable = |ns: Ns| matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt);
         let own = |ns: Ns| matches!(ns, Ns::Tmp | Ns::Nix);
         if from_ns != to_ns && !(own(from_ns) && own(to_ns)) {

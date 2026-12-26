@@ -81,8 +81,8 @@ proof must commit, the observed read set and the witness the guest opens
 - the recorded log and SQL answers;
 - the account lookups.
 
-It refuses (`WASI_PROCESS_NOT_PROVABLE`) a run that called an import outside the profile, started a
-dynamically linked program, or got a topic answer whose key order is not canonical. It meters the root
+It refuses (`WASI_PROCESS_NOT_PROVABLE`) a run that called an import outside the profile, or got a
+topic answer whose key order is not canonical. It meters the root
 instance of the last attempt, so fuel stays exact when the runtime restarts a run to fetch a
 topic answer.
 
@@ -126,7 +126,8 @@ The image id never changes with the module, so verifiers pin a single image.
 
 **Jet** (`guest-jet`). The metered module is translated ahead of time to C with wasm2c and
 compiled for RV32IM with clang, then linked into a guest that shares the host, outcome mapping
-and journal code with the reference. A jet runs one module: a run that spawns a child is
+and journal code with the reference. A jet runs one module, with every process
+of it: copies by `fork`, and starts of the same module by `posix_spawn` or `exec`. A run that starts another module is
 refused in a jet and proved by the reference image, as is a run whose root package limits its
 memory below the descriptor's cap (the jet is built for the cap). The image id is bound to the translation:
 - the module's blob DAG root and `maxMemoryBytes` are constants in the binary;
@@ -385,7 +386,7 @@ and image id (`2f975426…`). A run with children still needs the reference imag
 **Differential.** `tools/wasi-process-proof.ts jet-differential` executes every proven case in the zkVM,
 on the reference image and on a jet built for its (module, memory limit). Each commits the runtime's
 journal byte for byte, except on a jet:
-- a case that starts a child process is refused as a child process in a jet;
+- a case that starts a program of another module is refused as a child process in a jet;
 - a program the run refuses before it starts, or whose segments lie outside its memory or tables, has no
   jet (the reference proves how it ends).
 
@@ -458,7 +459,11 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   guest takes each page that is written for a new one, so 16,000 writes to one file may be too many.
 - **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
   ask the log, and an open of `/dev/chronolog` in any run.
-- **Programs.** One that opens libraries (`dynamic_linking`), one with a feature of Wasm that only
+- **Libraries.** The reference engine loads them with `dlopen` as the runtime does (`dylink.rs`; the compiled engines
+  refuse such a program). It proves no run in which a library is refused for what it holds, has atomic instructions or
+  takes a function for one of another type: the runtime may load such a library, or say something else in `dlerror`. Nor
+  one in which a constructor waits or starts a process, or a process forks after it asked the linker for anything.
+- **Programs.** One with a feature of Wasm that only
   some engines have (`wasm_features`), one over the compile budget (`module_too_complex`), and one whose
   `_start` takes a floating-point number (`start_float`): an engine passes a NaN with bits of its choice. Any
   other program the runtime refuses before it starts is proved to be refused: `admission.rs` checks a
@@ -476,8 +481,9 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 - **Quanta.** `wasi-proc-v3` quanta (continuations: one quantum from a pre-snapshot
   commitment to a post-snapshot commitment) are refused. The quantum runtime is a separate
   1,655-line path whose snapshot format would need its own port.
-- **Children in a jet.** A jet runs one module; proving a pipeline with jets needs one
-  translation per module and unwinding a child's `proc_exit` back to its parent's `posix_spawn`.
+- **Other modules in a jet.** Proving a pipeline of several programs with jets needs one translation per module.
+- **Deep recursion in a jet.** Its processes run on the lower 1.5 MiB of the zkVM's stack. A program whose frames need
+  more reads and writes below it, which the zkVM refuses, so the run is not proved.
 - **The translator is not verified.** Jet equivalence rests on the differential cases (the
   runtime, the native reference and every jet the cases can run) and on determinism of the
   pinned toolchain.

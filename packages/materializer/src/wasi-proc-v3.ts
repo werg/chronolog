@@ -58,7 +58,7 @@ import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } fro
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, leaveDirectories, namesDirectory, normalizePosixPath, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
@@ -1495,7 +1495,7 @@ export class DemandVfs {
   /** Set a file's or directory's modification time; without one, to now. */
   setTime(rawPath: string, mtimeNs?: bigint): number {
     const s = this.#split(rawPath)
-    if (s === null) return ERRNO_INVAL
+    if (s === null) return ERRNO_NOENT
     if (this.stat(rawPath) === null) return ERRNO_NOENT
     if ((s.ns !== 'tmp' && s.ns !== 'mnt') || this.#isPlace(s.ns, s.sub)) return ERRNO_ROFS
     const time = mtimeNs ?? this.#changedNs()
@@ -1688,7 +1688,7 @@ export class DemandVfs {
   writeFile(rawPath: string, file: PagedFile, setMode?: number): number {
     const mode = setMode ?? 0o644
     const s = this.#split(rawPath)
-    if (s === null) return ERRNO_INVAL
+    if (s === null) return ERRNO_ROFS
     if (s.ns === 'chronolog') return !this.room(NODE_BYTES + file.byteLength) ? ERRNO_NOSPC : this.#chronologFs?.writeFile(s.sub, file.bytes(), mode) ?? ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     const pst = this.stat(this.#full(s.ns, parentOf(s.sub)))
@@ -1713,7 +1713,7 @@ export class DemandVfs {
 
   mkdir(rawPath: string, mode = 0o755): number {
     const s = this.#split(rawPath)
-    if (s === null) return ERRNO_INVAL
+    if (s === null) return ERRNO_ROFS
     if (s.ns === 'chronolog') return this.#chronologFs?.mkdir(s.sub) ?? ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     if (this.stat(rawPath) !== null) return ERRNO_EXIST
@@ -1733,7 +1733,7 @@ export class DemandVfs {
   /** Make a symbolic link in `/tmp`, `/nix` or on the drive (`posix-processes-v1`). */
   symlink(target: string, rawPath: string): number {
     const s = this.#split(rawPath)
-    if (s === null) return ERRNO_INVAL
+    if (s === null) return ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     if (this.stat(rawPath) !== null) return ERRNO_EXIST
     const pst = this.stat(this.#full(s.ns, parentOf(s.sub)))
@@ -1773,7 +1773,7 @@ export class DemandVfs {
 
   unlink(rawPath: string, requireDir: boolean): number {
     const s = this.#split(rawPath)
-    if (s === null) return ERRNO_INVAL
+    if (s === null) return ERRNO_ROFS
     if (s.ns === 'chronolog') return requireDir ? (this.#chronologFs?.rmdir(s.sub) ?? ERRNO_ROFS) : (this.#chronologFs?.unlink(s.sub) ?? ERRNO_ROFS)
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     if (this.#isPlace(s.ns, s.sub)) return ERRNO_ACCES
@@ -1808,7 +1808,7 @@ export class DemandVfs {
   rename(fromRaw: string, toRaw: string): number {
     const from = this.#split(fromRaw)
     const to = this.#split(toRaw)
-    if (from === null || to === null) return ERRNO_INVAL
+    if (from === null || to === null) return ERRNO_ROFS
     if (from.ns === 'chronolog' && to.ns === 'chronolog') return this.#chronologFs?.rename(from.sub, to.sub) ?? ERRNO_ROFS
     if ((from.ns !== 'tmp' && from.ns !== 'mnt') || (to.ns !== 'tmp' && to.ns !== 'mnt')) return ERRNO_ROFS
     if (from.ns !== to.ns) return ERRNO_XDEV
@@ -1870,7 +1870,7 @@ export class DemandVfs {
    */
   chmod(rawPath: string, bits: number): number {
     const s = this.#split(rawPath)
-    if (s === null) return ERRNO_INVAL
+    if (s === null) return ERRNO_NOENT
     const st = this.stat(rawPath)
     if (st === null) return ERRNO_NOENT
     const mode = isFifo(st) ? MODE_FIFO | bits : bits
@@ -2589,7 +2589,7 @@ function buildProcessHost(
     })
     if (typeof left === 'number') return left
     const plain = normPath(left)
-    return plain === null ? ERRNO_INVAL : shared.vfs.resolve(plain, follow)
+    return plain === null ? unnameable(left) : shared.vfs.resolve(plain, follow)
   }
   /** A name that is to be made: the errno of one written as a directory's. */
   const notMade = (full: string, there: number): number => shared.vfs.stat(full) === null ? ERRNO_NOENT : there

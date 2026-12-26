@@ -54,7 +54,7 @@ import {
 } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
 import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
-import { baseDirectory, isRoot, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, isRoot, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
@@ -2612,13 +2612,13 @@ function buildQuantumWasiHost(init: {
     if (rel === '') return 44
     const left = leaveDirectories(rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`), before => {
       const at = normVfsPath(before)
-      if (at === null) return 28
+      if (at === null) return unnameable(before)
       const kind = kindAt(at)
       return kind === null ? 44 : kind === undefined || kind === 'dir' ? at : 54
     })
     if (typeof left === 'number') return left
     const full = normVfsPath(left)
-    if (full === null) return 28
+    if (full === null) return unnameable(left)
     if (!namesDirectory(rel)) return full
     if (slashed !== undefined) return slashed(full)
     const kind = kindAt(full)

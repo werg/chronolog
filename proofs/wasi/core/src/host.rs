@@ -1450,7 +1450,7 @@ fn resolve_path(sh: &mut Shared, path: &str, follow: bool) -> Result<Result<Stri
     }
     let joined = parts.join("/");
     let joined = if joined.is_empty() { "/" } else { joined.as_str() };
-    let Some(plain) = vfs::norm_path(joined) else { return Ok(Err(ERRNO_INVAL)) };
+    let Some(plain) = vfs::norm_path(joined) else { return Ok(Err(vfs::unnameable(joined))) };
     sh.vfs.resolve(&plain, follow)
 }
 

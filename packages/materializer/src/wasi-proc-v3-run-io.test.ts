@@ -100,15 +100,23 @@ describe('paths outside the drive', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const run = await both(cas, bytes)
     // A plain open and a stat of a missing path: ENOENT, in both hosts. The root is a directory
-    // and opens as one, but not to be made (EISDIR). A create of a missing path is refused: EROFS in a
-    // resident process, EINVAL (a path outside its namespaces) in a one-shot run and its proof.
+    // and opens as one, but not to be made (EISDIR). A create of a missing path is refused: EROFS.
     const expected = '44 69 44 44 00 00 31 '
-    expect((await run.once()).output).toMatchObject({ exitCode: 0, stdout: expected.replace('69', '28') })
+    expect((await run.once()).output).toMatchObject({ exitCode: 0, stdout: expected })
     expect((await run.resident()).output).toMatchObject({ status: 'exited', stdout: expected })
     // A narrowed drive scope does not turn paths outside the drive into ENOTCAPABLE.
     const scoped = await run.resident(undefined, { vfsAllow: ['/mnt/work'] })
     expect(scoped.output).toMatchObject({ status: 'exited', stdout: expected })
     expect(scoped.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+  })
+
+  it('makes, deletes and moves nothing there, and says which names cannot be one, in both hosts', async () => {
+    // The program of the process proofs, which says what each number is
+    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/posix-v1/paths-outside.wasm', import.meta.url)))
+    const run = await both(new ContentAddressedStore({ store: new MemoryBytesStore() }), bytes)
+    const there = '44 69 44 69 69 69 ', expected = `${there}${there}69 37 37 28 00 `
+    expect((await run.once()).output).toMatchObject({ exitCode: 0, stdout: expected })
+    expect((await run.resident()).output).toMatchObject({ status: 'exited', stdout: expected })
   })
 
   it('opens a folder to read its names only: not to make, empty or read as a file, in both hosts', async () => {

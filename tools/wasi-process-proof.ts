@@ -41,7 +41,11 @@ if (process.argv[2] === 'fixtures') {
     const program = binaryen.parseText(await readFile(resolve(posix, name), 'utf8'))
     program.setFeatures(binaryen.Features.All)
     if (program.validate() !== 1) throw new Error(name)
-    await writeFile(resolve(posix, name.replace(/wat$/u, 'wasm')), program.emitBinary())
+    const bytes = program.emitBinary()
+    // A library begins with what it needs (`dylink.0`): 16 bytes of memory, aligned to 4
+    const about = [...new TextEncoder().encode('\x08dylink.0'), 1, 4, 16, 2, 0, 0]
+    await writeFile(resolve(posix, name.replace(/wat$/u, 'wasm')), !name.startsWith('library-') ? bytes
+      : new Uint8Array([...bytes.subarray(0, 8), 0, about.length, ...about, ...bytes.subarray(8)]))
   }
   for (const { file, program } of DESCRIPTOR_PASSING) await writeFile(resolve(posix, `${file}.wasm`), program())
   const cases = JSON.parse(await readFile(path, 'utf8')) as Case[]

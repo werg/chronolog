@@ -1428,8 +1428,8 @@ fn rv64im_matches_all_cases_json() {
         };
         let (inv, module) = request_value(&input, &dir).unwrap();
         let result = run_rv64(inv, &module, cfg);
-        // Programs with threads are the reference engine's
-        let refused = if name.starts_with("threads-") { Some("wasi_ext.thread_start") } else { case["unprovable"].as_str().or(case["refused"].as_str()) };
+        // Programs with threads, or that load libraries, are the reference engine's
+        let refused = if name.starts_with("threads-") { Some("wasi_ext.thread_start") } else if name.starts_with("libraries-") { Some("dynamic_linking") } else { case["unprovable"].as_str().or(case["refused"].as_str()) };
         match (case["journal"].as_str().filter(|_| refused.is_none()), refused, result) {
             (Some(journal), None, Ok((f, cycles, helpers))) if f.journal == journal.as_bytes() => {
                 matched += 1;
