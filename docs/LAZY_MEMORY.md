@@ -145,9 +145,12 @@ compiled with `compileWasmContinuation(bytes, { residency: true })`. It is **off
   so the pass leaves out checks it has already made ([how](OWN_PAUSING.md#5-a-page-checked-once-stays-checked));
   a resumed function begins without that knowledge. The checks charge no fuel.
 - **A miss does not stop the program.** It calls `__chronolog_pause.miss(address)`, which
-  fills the page and the next from what the device holds, or ends the attempt; the quantum then runs
+  fills the page and the next from what is in memory. What the device's store holds is loaded while
+  the program waits in the call, where the engine can keep its stack ([a step pauses where it lacks
+  content](WASI_PROCESSES.md#a-step-pauses-where-it-lacks-content)): nothing the step did is done again. For
+  what the device does not hold, or on another engine, the attempt ends and the quantum runs
   again from its checkpoint with the pages fetched (A).
-- **Speculation.** After a miss in guest code, the attempt goes on as if the absent pages held
+- **Speculation.** After a miss in guest code that waiting does not settle, the attempt goes on as if the absent pages held
   zeros, to learn the other pages it needs, and ends at the first host call that touches memory, at
   its end (an outcome, a trap or a stop alike), or after `WASM_CONTINUATION_SPECULATION_PAGES`
   (4096) missed pages. It ends with every page it missed, and the host fetches them all at once.
@@ -156,9 +159,11 @@ compiled with `compileWasmContinuation(bytes, { residency: true })`. It is **off
   costs one restart per link.
 - **Read-ahead.** Each missed page is fetched with the rest of its 64 KiB block for the first four
   restarts of a step; then the blocks double, to 1 MiB (`lazyBlockPages`). After 8 restarts the step
-  loads its image whole.
+  loads its image whole. For the misses a program waits for, the blocks double half as fast.
 - **The host side.** WASI calls and the dynamic linker read and write guest memory through views
-  that fill the pages they touch first, so the host never sees an absent page as zeros. Guest code a
+  that fill the pages they touch first, so the host never sees an absent page as zeros. Where the program
+  can wait, the places a call touches (`wasm-call-places.ts`) are brought in before it begins: a call that
+  has taken input or written something is not made again. A page it lacks after that ends the attempt. Guest code a
   host call runs (a constructor in `dlopen`) does not speculate: a miss there ends the attempt.
 - **Resume.** A lazy resume does not call `readMerkleMemory`. It opens the image's page file and
   fills pages as the run touches them. A page no device can supply stops the step as a missing node

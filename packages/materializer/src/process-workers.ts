@@ -15,6 +15,7 @@ import type { ReducerWorkerPort } from './reducer-worker.js'
 import { outOfFrames, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { openForkBuild } from './wasm-fork-build.js'
 import { librariesAway, librariesOf, type OpenLibrary } from './process-libraries.js'
+import { placesOf, placesWithin } from './wasm-call-places.js'
 import { DYNAMIC_LINK_FUNCTIONS } from './wasm-dynamic-linking.js'
 import { canPause, pausable } from './wasm-paused-reads.js'
 import { CALL_STOPS, PAUSE_MODULE, PAUSE_SLICE } from './wasm-pausing.js'
@@ -51,60 +52,11 @@ const TURNS_AHEAD = 32
 /** What a call changed goes back in pieces of this size. */
 const PIECE = 4096
 
-type Places = readonly (readonly [at: number, length: number])[]
-type Touched = (args: readonly number[], memory: DataView) => Places
-const at = (i: number, length: number): Touched => args => [[args[i]!, length]]
-const path = (...pairs: readonly number[]): Touched => args => pairs.map(i => [args[i]!, args[i + 1]!])
-const all = (...parts: readonly Touched[]): Touched => (args, memory) => parts.flatMap(part => part(args, memory))
-const none: Touched = () => []
-/** The list of buffers at argument 1, and the buffers. */
-const buffers: Touched = (args, memory) => {
-  const list = args[1]! >>> 0, length = (args[2]! >>> 0) * 8, places: [number, number][] = [[list, length]]
-  for (let i = list; i < list + length && i + 8 <= memory.byteLength; i += 8) places.push([memory.getUint32(i, true), memory.getUint32(i + 4, true)])
-  return places
-}
-
-/**
- * The places in a program's memory that a call may read or write. Of a call that is not here the scheduler gets
- * the whole memory, which is right for every call and slow: those that programs make while they compute are here.
- */
-const TOUCHED: Readonly<Record<string, Readonly<Record<string, Touched>>>> = {
-  wasi_snapshot_preview1: {
-    clock_res_get: at(1, 8), clock_time_get: at(2, 8), random_get: path(0), proc_exit: none, sched_yield: none,
-    fd_read: all(buffers, at(3, 4)), fd_write: all(buffers, at(3, 4)), fd_pread: all(buffers, at(4, 4)), fd_pwrite: all(buffers, at(4, 4)),
-    fd_close: none, fd_sync: none, fd_datasync: none, fd_advise: none, fd_allocate: none, fd_renumber: none, fd_seek: at(3, 8), fd_tell: at(1, 8),
-    fd_fdstat_get: at(1, 24), fd_fdstat_set_flags: none, fd_prestat_get: at(1, 8), fd_prestat_dir_name: path(1), fd_readdir: all(path(1), at(4, 4)),
-    fd_filestat_get: at(1, 64), fd_filestat_set_size: none, fd_filestat_set_times: none,
-    path_open: all(path(2), at(8, 4)), path_filestat_get: all(path(2), at(4, 64)), path_filestat_set_times: path(2), path_create_directory: path(1),
-    path_remove_directory: path(1), path_unlink_file: path(1), path_rename: path(1, 4), path_symlink: path(0, 3), path_readlink: all(path(1, 3), at(5, 4)),
-    poll_oneoff: args => [[args[0]!, (args[2]! >>> 0) * 48], [args[1]!, (args[2]! >>> 0) * 32], [args[3]!, 4]],
-  },
-  // Made at home
-  env: Object.fromEntries(Object.keys(DYNAMIC_LINK_FUNCTIONS).map(name => [name, none])),
-  wasi_ext: {
-    fd_stat: at(1, 68), path_stat: all(path(2), at(4, 68)), path_chmod: path(1), fd_chmod: none, pipe: at(0, 8), dup2: none, waitpid: args => [[args[1]!, args[0] === -1 ? 8 : 4]], proc_ids: at(0, 8), proc_kill: none, sig_catch: none, fd_lock: none, futex_wait: none, futex_wake: none, sig_next: at(0, 4),
-    sock_accept: at(1, 4), sock_send: all(path(1), path(4), at(6, 4)), sock_recv: all(path(1), path(4), at(6, 12)),
-  },
-}
-
-/** `places` as they lie within a memory of `size` bytes, none twice. */
-function within(places: Places, size: number): [number, number][] {
-  const sorted = places.map(([from, length]): [number, number] => [from >>> 0, Math.min(size, (from >>> 0) + (length >>> 0))])
-    .filter(([from, to]) => from < to).sort((a, b) => a[0] - b[0])
-  const out: [number, number][] = []
-  for (const [from, to] of sorted) {
-    const last = out.at(-1)
-    if (last !== undefined && from <= last[1]) last[1] = Math.max(last[1], to)
-    else out.push([from, to])
-  }
-  return out
-}
-
 /** What a call of the program's may touch, copied out of its memory. */
 export function touchedBy(module: string, name: string, args: readonly Arg[], memory: Uint8Array): Placed[] {
-  const places = TOUCHED[module]?.[name]
+  const places = placesOf(module, name)
   const view = new DataView(memory.buffer, memory.byteOffset, memory.byteLength)
-  return within(places === undefined ? [[0, memory.length]] : places(args.map(Number), view), memory.length).map(([from, to]) => [from, memory.slice(from, to)])
+  return placesWithin(places === undefined ? [[0, memory.length]] : places(args.map(Number), view), memory.length).map(([from, to]) => [from, memory.slice(from, to)])
 }
 
 /** Of the places in `sent`, the pieces that are not in `memory` as they were sent. */

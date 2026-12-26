@@ -5,7 +5,7 @@
  */
 import { keptProgramBytes } from '@chronolog/kernel'
 import { PAGE_MARK_BYTES } from './page-marks.js'
-import { canPause, pausable, type PausedReads, pausingImports } from './wasm-paused-reads.js'
+import { AGAIN, canPause, pausable, type PausedReads, pausingImports } from './wasm-paused-reads.js'
 import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { assertCallsOffered, type DeclaredCalls, declaredCalls, offersModule } from './wasm-call-types.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
@@ -14,7 +14,7 @@ import {
   assertCanonicalCbor, bytesToHex, CanonicalError, canonicalCborSize, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor,
   equalBytes, perfCount, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
-import { HostFaultError, MissingDependencyError, PendingWasmCompileError, programErrorText } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError, PendingWasmCompileError, programErrorText, WasmContinuationPagesMissingError } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import {
   openPausing, PAUSE_ABSENT, PAUSE_FRAMES, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_MOST_FRAME_BYTES, PAUSE_SLICE, pauseDeep,
@@ -119,8 +119,8 @@ export interface WasmContinuationQuantumOptions {
   /** Takes the oldest signal queued for a program that takes its signals through its `raise`: 0 when there is none. */
   readonly nextSignal?: () => number
   /**
-   * After a call of `extraImports` failed: what loads the content it lacked, or null when nothing
-   * can. Where the engine can keep the stack, the program then pauses in the call and goes on once
+   * After a call of `extraImports` failed, or the program touched pages that are absent
+   * (`WasmContinuationPagesMissingError`): what loads the content it lacked, or null when nothing can. Where the engine can keep the stack, the program then pauses in the call and goes on once
    * that ends (`pausingImports`); it may not notice, and nor may what the quantum answers. What
    * the loading fails with ends the attempt, as the call's own error does where it cannot pause.
    */
@@ -181,23 +181,7 @@ export interface ContinuationResidency {
   /** Make `[ptr, ptr + length)` resident, or throw `WasmContinuationPagesMissingError`. */
   readonly touch: (ptr: number, length: number) => void
 }
-const PAGES_MISSING_BRAND = Symbol.for('chronolog.wasmContinuationPagesMissing')
-/**
- * Pages of a lazily resumed image this device does not hold: the attempt ends, the host fetches
- * them and runs the quantum again from its checkpoint (docs/LAZY_MEMORY.md). `pages` are all the
- * pages the attempt missed, the speculative ones included. Never an outcome.
- */
-export class WasmContinuationPagesMissingError extends MissingDependencyError {
-  readonly [PAGES_MISSING_BRAND] = true
-  constructor(readonly pages: readonly number[]) {
-    super(`memory-page:${pages[0] ?? 0}`, 'cas')
-    this.name = 'WasmContinuationPagesMissingError'
-  }
-  // MissingDependencyError's own check matches every missing dependency: this one matches only itself.
-  static override [Symbol.hasInstance](value: unknown): boolean {
-    return typeof value === 'object' && value !== null && PAGES_MISSING_BRAND in value
-  }
-}
+export { WasmContinuationPagesMissingError }
 const INDEX_KEY = /^(?:0|[1-9][0-9]*)$/u
 const VIEW_ACCESS = /^(?:get|set)(Int8|Uint8|Int16|Uint16|Int32|Uint32|Float32|Float64|BigInt64|BigUint64)$/u
 const VIEW_BYTES: Readonly<Record<string, number>> = {
@@ -925,7 +909,7 @@ function buildSlotImports(
     }
   }
   return canPause() ? pausingImports(out, {
-    pauses: error => slot.current!.reads.pauses(error), loaded: () => slot.current!.reads.loaded(), fuel: () => slot.current!.reads.fuel(),
+    pauses: error => slot.current!.reads.pauses(error), loaded: () => slot.current!.reads.loaded(), fuel: () => slot.current!.reads.fuel(), memory: () => slot.current!.reads.memory(),
   }) : out
 }
 
@@ -1543,12 +1527,14 @@ export async function runContinuationParts(
     if (absent.length === 0 && remainingAbsentCount === 0) maybeRequestMidStepPromote()
     return absent
   }
-  const miss = (address: number): void => {
+  const miss = (address: number): number | void => {
     if (activeLazy === undefined) return fail('RESIDENCY_MAP')
     const page = Math.floor((address >>> 0) / WASM_CONTINUATION_RESIDENT_PAGE)
     const absent = fillHeld(page, page + 1)
     if (page === 2 ** 32 / WASM_CONTINUATION_RESIDENT_PAGE - 1) absent.push(...fillHeld(0, 0))
     if (absent.length === 0) return
+    // What this device holds is loaded while the program waits: nothing it did is done again
+    if (reads.pauses(new WasmContinuationPagesMissingError(absent))) return AGAIN
     // Guest code a host call runs cannot go on past it: the host would see what it computes
     if (nested > 0) throw missingSpeculated(absent)
     // Go on as if the pages held zeros, to learn what else the attempt needs; it ends at the
@@ -1574,9 +1560,12 @@ export async function runContinuationParts(
   const pausing = options.loadMissing !== undefined && canPause()
   let loading: Promise<void> | null = null
   const reads: PausedReads = {
+    memory: () => residency === undefined ? undefined : { view: residentDataView(new DataView(memory.buffer), residency), touch: residency.touch },
     pauses: error => {
       // Below a call of the host's (a constructor in `dlopen`) no engine keeps the stack
       if (!pausing || nested > 0) return false
+      // It has gone on past pages it did not have: this attempt is for nothing but to learn which
+      if (speculated.size > 0) return false
       loading = options.loadMissing(error)
       return loading !== null
     },
@@ -1616,10 +1605,7 @@ export async function runContinuationParts(
       const called: WebAssembly.Imports = { ...options.extraImports, ...(linking === undefined ? {} : { env: nextDl.env }) }
       const pauseObj: Record<string, WebAssembly.ImportValue> = { ...host.asked }
       if (targetInfo.importsMemory) pauseObj[PAUSE_MEMORY] = memForImport!
-      const given: WebAssembly.Imports = {
-        ...(pausing ? pausingImports(called, reads) : called),
-        [PAUSE_MODULE]: pauseObj,
-      }
+      const all: WebAssembly.Imports = { ...called, [PAUSE_MODULE]: pauseObj }, given = pausing ? pausingImports(all, reads) : all
       imports = linking === undefined ? given : completeWasiImports(targetModule, given)
       assertImportsGiven(targetModule, imports)
     }

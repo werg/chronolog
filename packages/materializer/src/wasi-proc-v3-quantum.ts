@@ -1381,7 +1381,8 @@ function lazyMerkleMemory(
   fetchNodes: ((hashes: readonly string[]) => Promise<unknown>) | undefined,
   memRootHeld = false,
 ): LazyContinuationMemory & {
-  readonly fetch: (indices: readonly number[]) => Promise<void>
+  /** `here`: only what this device's store holds. */
+  readonly fetch: (indices: readonly number[], here?: boolean) => Promise<void>
   readonly matches: (index: number, page: Uint8Array) => boolean
   readonly page: (index: number) => Uint8Array
 } {
@@ -1410,7 +1411,7 @@ function lazyMerkleMemory(
         throw error
       }
     },
-    fetch: async indices => {
+    fetch: async (indices, here = false) => {
       if (flatImage !== null) return
       const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
       await prefetchMerklePages(cas, rootHash, indices, {
@@ -1421,7 +1422,7 @@ function lazyMerkleMemory(
           // The store first, then the log for what it lacks, one request per tree level
           const held = await cas.ensureLoadedMany(unstreamed, readPart)
           const absent = unstreamed.filter((_, i) => !held[i])
-          if (absent.length > 0 && fetchNodes !== undefined) await fetchNodes(absent)
+          if (absent.length > 0 && !here && fetchNodes !== undefined) await fetchNodes(absent)
         },
       })
     },
@@ -1445,13 +1446,22 @@ function lazyMerkleMemory(
 /** A quantum stopped for absent pages this many times in one step loads its image whole from then on. */
 const MAX_LAZY_RESTARTS = 8
 /**
- * The pages fetched around each missed page after `restarts` restarts of a step: 64 KiB for the
- * first four, then doubling (at most 1 MiB before the eager fallback). Speculation already batches
+ * The pages fetched around each missed page after `stops` restarts of a step, or pauses of a process: 64 KiB for the
+ * first four, then doubling (at most 1 MiB). Speculation already batches
  * the misses an attempt can see; what is left are chains, each miss behind the last, and a chain
- * that keeps going is better served by bigger blocks than by more restarts.
+ * that keeps going is better served by bigger blocks than by more stops.
  */
-export function lazyBlockPages(restarts: number): number {
-  return 16 * 2 ** Math.min(Math.max(restarts - 3, 0), 4)
+export function lazyBlockPages(stops: number): number {
+  return 16 * 2 ** Math.min(Math.max(stops - 3, 0), 4)
+}
+/** `pages` with the rest of the block of `block` that each is in, of an image of `imagePages`. */
+function blocksOf(pages: readonly number[], block: number, imagePages: number): number[] {
+  const out = new Set<number>()
+  for (const page of pages) {
+    const first = page - page % block
+    for (let p = first; p < Math.min(first + block, imagePages); p++) out.add(p)
+  }
+  return [...out]
 }
 
 async function writeDirtyMerkleMemory(
@@ -4474,7 +4484,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
           continue
         }
         // runQuantum fetched the pages already: run the quantum again from its checkpoint
-        if (error instanceof WasmContinuationPagesMissingError) { attempts.lazyRestarts++; stops++; continue }
+        if (error instanceof WasmContinuationPagesMissingError) { perfCount('wasi-proc-v3.page-restart'); attempts.lazyRestarts++; stops++; continue }
         if (error instanceof PendingProcQueryError) {
           if (queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${error.topic}`, { cause: error })
           queries.answers.set(topicQueryKey(error.topic, error.query), await queryTopic(error.topic, error.query))
@@ -4776,6 +4786,16 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     return { entry: name, args: decodeArgs(takes(name), row[3] as Uint8Array) }
   }
 
+  let pagePauses = 0, pausedAt = -1
+  /** Pages this device holds are loaded while the program waits. For others it goes on past them and ends with all it lacks, which are then asked for at once. */
+  const loadPages = (pages: readonly number[]): Promise<void> | null => {
+    const memory = lazyMemory
+    if (memory === undefined || pages[0] === pausedAt) return null
+    pausedAt = pages[0]!
+    perfCount('wasi-proc-v3.page-pause')
+    return memory.fetch(blocksOf(pages, lazyBlockPages(pagePauses++ >> 1), Math.ceil(memory.byteLength / CHECKPOINT_PAGE_SIZE)), true)
+  }
+
   /** One turn of the thread `tid` of at most about `quantumFuel`, from where it is. */
   const run = async (tid: number, quantumFuel: number, taken: number): Promise<TurnResult> => {
     for (const loan of loans) loan.take()
@@ -4808,7 +4828,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
         ...(lazyMemory !== undefined ? { lazyMemory } : {}),
         ...(host !== null ? {
           extraImports: host.imports(pid), onMemory: host.bindMemory, onStart: host.take, onStop: host.give, shouldYield: host.shouldYield, boundarySignal: host.boundarySignal, nextSignal: host.nextSignal,
-          loadMissing: attempts.loadMissing,
+          loadMissing: (error: unknown) => error instanceof WasmContinuationPagesMissingError ? loadPages(error.pages) : attempts.loadMissing(error),
           linking: {
             readFile: host.readFile, cwd: host.cwd, libraryPath: host.libraryPath,
             build: side => attempts.sides.take(program, side), stored: hash => storedLibraries.get(hash),
@@ -4824,12 +4844,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
         // Fetch every page the attempt missed, with the rest of its block, for the next attempt
         // (docs/LAZY_MEMORY.md). Blocks start at 64 KiB and double with each restart of the step,
         // so a run that keeps missing reaches the whole image in a few requests.
-        const block = lazyBlockPages(attempts.lazyRestarts), pages = new Set<number>(), imagePages = Math.ceil(lazyMemory.byteLength / CHECKPOINT_PAGE_SIZE)
-        for (const page of error.pages) {
-          const first = page - page % block
-          for (let p = first; p < Math.min(first + block, imagePages); p++) pages.add(p)
-        }
-        await lazyMemory.fetch([...pages])
+        await lazyMemory.fetch(blocksOf(error.pages, lazyBlockPages(attempts.lazyRestarts), Math.ceil(lazyMemory.byteLength / CHECKPOINT_PAGE_SIZE)))
         // A node nobody brought is a fault of its own, which the caller fetches
         for (const page of error.pages) lazyMemory.page(page)
       }
@@ -4876,7 +4891,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
         read.add(index)
         return true
       },
-      fetch: async pages => { await below?.fetch(pages.filter(p => kept?.has(p) !== true && loaded?.[p] === 0 && p * CHECKPOINT_PAGE_SIZE < below.byteLength)) },
+      fetch: async (pages, here) => { await below?.fetch(pages.filter(p => kept?.has(p) !== true && loaded?.[p] === 0 && p * CHECKPOINT_PAGE_SIZE < below.byteLength), here) },
       matches: (index, bytes) => equalBytes(page(index), bytes),
       whole: () => whole ?? memory,
       share: () => { shared = true },

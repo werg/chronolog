@@ -214,3 +214,21 @@ export class MachineReplayDivergedError extends Error {
 export function isHostStackOverflow(err: unknown): boolean {
   return err instanceof Error && (err.name === 'RangeError' || err.name === 'InternalError') && /call stack|too much recursion/i.test(err.message)
 }
+
+const PAGES_MISSING_BRAND = Symbol.for('chronolog.wasmContinuationPagesMissing')
+/**
+ * Pages of a lazily resumed image this device does not hold: the attempt ends, the host fetches
+ * them and runs the quantum again from its checkpoint (docs/LAZY_MEMORY.md). `pages` are all the
+ * pages the attempt missed, the speculative ones included. Never an outcome.
+ */
+export class WasmContinuationPagesMissingError extends MissingDependencyError {
+  readonly [PAGES_MISSING_BRAND] = true
+  constructor(readonly pages: readonly number[]) {
+    super(`memory-page:${pages[0] ?? 0}`, 'cas')
+    this.name = 'WasmContinuationPagesMissingError'
+  }
+  // MissingDependencyError's own check matches every missing dependency: this one matches only itself.
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && PAGES_MISSING_BRAND in value
+  }
+}

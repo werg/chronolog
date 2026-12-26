@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCounters, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCounters, resetPerfCounters, type CborValue } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
@@ -153,6 +153,59 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     expect(eager.loaded).toBeGreaterThan(IMAGE_PAGES)
     expect(lazy.loaded).toBeLessThan(IMAGE_PAGES / 8)
     })
+
+  it('the program waits for the pages its device holds and goes on: nothing it did is done again, and the outcome is that of a run that starts again', async () => {
+    const s = await setup('io')
+    const engine = WebAssembly as { Suspending?: unknown }, { Suspending } = engine
+    expect(Suspending).toBeDefined()
+    const counted = async () => {
+      clearWarmContinuationInstances()
+      resetPerfCounters()
+      const { second, third } = await resume(s, new ContentAddressedStore({ store: s.store }))
+      const { 'wasi-proc-v3.page-pause': pauses = 0, 'wasi-proc-v3.page-restart': restarts = 0 } = perfCounters()
+      return { second, third, pauses, restarts }
+    }
+    const waited = await counted()
+    delete engine.Suspending
+    let again: typeof waited
+    try { again = await counted() } finally { engine.Suspending = Suspending }
+    expect(waited.second.output).toMatchObject({ status: 'suspended' })
+    expect(waited.third?.output).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect([waited.second, waited.third]).toEqual([again.second, again.third])
+    expect(waited.restarts).toBe(0)
+    expect(waited.pauses).toBeGreaterThan(3)
+    expect(again.restarts).toBeGreaterThan(0)
+    expect(again.pauses).toBe(0)
+  })
+
+  it('a call that takes input waits for the pages it touches before it begins: it takes the input once', async () => {
+    // Each read takes one byte, into a page and with its length to another that are both absent
+    const read = (buffer: number, length: number) => `(i32.store (i32.const 32) (i32.const ${at(buffer)})) (i32.store (i32.const 36) (i32.const 1))
+      (if (call $read (i32.const 0) (i32.const 32) (i32.const 1) (i32.const ${at(length)})) (then (unreachable)))
+      (if (i32.ne (i32.load (i32.const ${at(length)})) (i32.const 1)) (then (unreachable)))`
+    const s = await setup('io', true, `(module
+      (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+      (memory (export "memory") ${IMAGE_PAGES / 16})
+      (func (export "_start") (local $p i32)
+        (loop $fill
+          (i32.store (local.get $p) (local.get $p))
+          (br_if $fill (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const ${PAGE}))) (i32.const ${at(IMAGE_PAGES)}))))
+        (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
+        ${read(700, 900)}
+        ${read(1300, 1500)}
+        (i32.store8 (i32.const ${at(700, 1)}) (i32.load8_u (i32.const ${at(1300)})))
+        (i32.store (i32.const 0) (i32.const ${at(700)})) (i32.store (i32.const 4) (i32.const 2))
+        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const ${at(1700)})))))`)
+    clearWarmContinuationInstances()
+    resetPerfCounters()
+    const { output } = await s.run(new ContentAddressedStore({ store: s.store }), { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] })
+    expect(output).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'xy' })
+    expect(perfCounters()['wasi-proc-v3.page-restart']).toBeUndefined()
+    const eager = await s.run(new ContentAddressedStore({ store: s.store }), { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    expect(output).toEqual(eager.output)
+  })
 
   it('a page no device can supply stops the step as a missing node, never as an outcome', async () => {
     const s = await setup('io+fuel')
