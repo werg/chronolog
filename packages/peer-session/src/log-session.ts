@@ -86,7 +86,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
@@ -1821,7 +1821,7 @@ export class LogSession {
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           onRun: () => this.#costs.add('instantiations'),
-          onUsage: usage => this.#costs.add('fuel', computeTotalFuel(usage, DEFAULT_COST_SCHEDULE)),
+          onUsage: usage => this.#costs.add('fuel', computeTotalFuel(meteredUsage(usage), DEFAULT_COST_SCHEDULE)),
           onVerify: () => this.#costs.add('verifiedSteps'),
           onPending: () => this.#costs.add('pendingSteps'),
           ...(isPrivate ? {} : {

@@ -6,7 +6,7 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { APPLY, DEADLINES_PER_COMMAND, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
+import { APPLY, DEADLINES_PER_COMMAND, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
@@ -208,7 +208,7 @@ function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
   if (usage === null || typeof usage !== 'object') return
   for (const kind of USAGE_KINDS) {
     const n = (usage as Record<string, unknown>)[kind]
-    if (typeof n === 'number' && n > 0) ctx.meter.charge(kind, kind === 'wasmOps' ? Math.ceil(n / WASM_INSTRUCTIONS_PER_FUEL) : n)
+    if (typeof n === 'number' && n > 0) ctx.meter.charge(kind, kind === 'wasmOps' ? wasmFuel(n) : n)
   }
 }
 

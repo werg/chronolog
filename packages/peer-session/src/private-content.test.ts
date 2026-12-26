@@ -11,6 +11,8 @@ import type { PutContentRequest } from './log-session-types.js'
 import { caught, copies, fills, GROUP, KEYS, page, push, watched, writes } from './runs.fixture.js'
 
 const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: true } as const
+/** For tests of how a result is sent, whatever it is worth. */
+const SENDS = { ...TRUST, claimAnySize: true } as const
 const KB = 1024
 
 /** The directory of the last commit. */
@@ -91,7 +93,7 @@ it('goes out after the write it is claimed with, unless all of it is small', asy
     const value = Reflect.get(of, name, of) as unknown
     return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(of) : value
   } })
-  const app = await p.open(p.member, 1, TRUST, {}, own)
+  const app = await p.open(p.member, 1, SENDS, {}, own)
   requests.length = 0
   await p.run(app)
   await p.settle(app)
@@ -114,7 +116,7 @@ it('is looked for once and then made here, when its author left before sending i
     return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(of) : value
   } })
   const open = async () => {
-    const app = await LogApplicationSession.open({ genesis: p.genesis, identity: p.member, host: own, store, syncIntervalMs: 0, now: () => p.clock.t, derive: TRUST })
+    const app = await LogApplicationSession.open({ genesis: p.genesis, identity: p.member, host: own, store, syncIntervalMs: 0, now: () => p.clock.t, derive: SENDS })
     onTestFinished(() => app.close())
     app.session.setGroupKey('c7'.repeat(32), KEYS[0]!)
     await app.sync()
@@ -147,6 +149,18 @@ const ready = Array.from({ length: 400 * KB / 8 }, (_, i) => ((i * 2654435761) >
 it('is claimed only where bringing it costs less than running it', async () => {
   // A small result of long work is quicker brought
   const p = await page(TRUST, [writes('/src/big', ready), fills('/src/f', 1, 40, 1_000_000)])
+  await p.run(p.a)
+  await p.run(p.a, { program: 1 })
+  await p.settle(p.a)
+  const other = await p.open(p.member)
+  await caught(other)
+  expect(other.session.costs()).toMatchObject({ trustedSteps: 1, executedSteps: 1 })
+  expect(await lastTree(other)).toBe(await lastTree(p.a))
+})
+
+it.each([true, false])('counts what a run computed as work, not what it wrote (a public domain: %s)', async open => {
+  // Each writes 240 kB. One takes about 3 million instructions, which is worth 90 kB; the other 80 million, worth 600 kB
+  const p = await page(TRUST, [fills('/src/f', 4, 60 * KB), fills('/src/g', 4, 60 * KB, 20_000_000)], false, { open })
   await p.run(p.a)
   await p.run(p.a, { program: 1 })
   await p.settle(p.a)

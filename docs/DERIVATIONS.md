@@ -238,7 +238,7 @@ Build receipts and audit receipts are both claims: there is one signer, one veri
 - **Checkpoints:** an owner or admin device signs a checkpoint of a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
 - **Claims in entries:** `@chronolog/derivations` carries claims and challenges as notes in a page log's entries (`claimNote`, `challengeNote`). A claim about what a write ran stands in the write's own entry; another device's stands in an entry of its own.
   - **When a write claims.** With `modules.derive.attest` a write says what its runs came to, wherever bringing that costs the others less than running it: what is new in it may
-    hold 64 KB, and 64 bytes more for each unit of fuel the runs took. One rule for public and private domains; `claimAnySize: true` claims all of it, for a log with devices that run nothing
+    hold 64 KB, and 64 bytes more for each unit of fuel the runs computed for (10,000 instructions of WebAssembly). What they read and wrote doesn't count as work. One rule for public and private domains; `claimAnySize: true` claims all of it, for a log with devices that run nothing
     themselves (claims-only). Where nothing is claimed the others run it.
     The build of a program is claimed up to 32 MiB. Making a larger one again takes seconds, less than most devices need to send it.
   - **When its content is sent.** The claim only names things. If all of it is small (64 KB) it goes with the write in one request. Otherwise it goes after the write has landed, and nobody waits:

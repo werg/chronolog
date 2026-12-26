@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A result is sent only where that is quicker than running it again.** The rule (64 KB, and 64 bytes for each unit of fuel) took an instruction of WebAssembly for a
+  unit, which is 10,000, and what a run wrote for work, so everything was sent. `costs().fuel` counts in the same units as a budget now. `claimAnySize` sends all, as before.
+
 ### On-log modules
 
 ## [0.7.2] - 2026-12-26

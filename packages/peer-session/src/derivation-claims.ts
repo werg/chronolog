@@ -2,7 +2,7 @@
 import { hexToBytes } from '@chronolog/canonical'
 import { throwHostFault } from '@chronolog/crypto'
 import { claimNote } from '@chronolog/derivations'
-import { computeTotalFuel, DEFAULT_COST_SCHEDULE, type EntryStatement } from '@chronolog/kernel'
+import { computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage, type EntryStatement } from '@chronolog/kernel'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
 import { decodeCasNode, parseCasRef } from '@chronolog/records'
 import { domainLabel } from './domain-records.js'
@@ -39,8 +39,9 @@ async function claimable(session: Claiming, domain: string, roots: readonly stri
 }
 
 /**
- * So many bytes are worth sending for a claim, whatever its run took, and so many more for each fuel it used (10,000 instructions of WebAssembly): about what a
- * phone sends in the time it takes to run them. Beyond that it is quicker for everybody to run it.
+ * So many bytes are worth sending for a claim, whatever its run took, and so many more for each fuel it computed for (10,000 instructions of WebAssembly): about
+ * what a phone sends in the time it takes to run them. Beyond that it is quicker for everybody to run it. What a run wrote is no work here: it is what would be
+ * sent, and would always pay for itself.
  */
 const CLAIM_BYTES = 64 * 1024, CLAIM_BYTES_PER_FUEL = 64
 /** The same for a build of a program. Making one takes seconds even of a compiler's 90 MB, and that build has 250 MB. */
@@ -56,7 +57,7 @@ export async function claimsFor(session: Claiming, domain: string, answers: Iter
   const isPublic = domainLabel(session.domainSpecs.get(domain)) === 'public', claims: EntryStatement[] = []
   for (const a of answers) {
     const hotPages = isPublic ? a.hotPagesRef : undefined, roots = [a.outputRoot, a.readsRoot, ...hotPages === undefined ? [] : [hotPages]].map(parseCasRef)
-    const worth = session.claimAnySize ? Infinity : CLAIM_BYTES + CLAIM_BYTES_PER_FUEL * (a.usage === undefined ? 0 : computeTotalFuel(a.usage, DEFAULT_COST_SCHEDULE))
+    const worth = session.claimAnySize ? Infinity : CLAIM_BYTES + CLAIM_BYTES_PER_FUEL * (a.usage === undefined ? 0 : computingFuel(meteredUsage(a.usage), DEFAULT_COST_SCHEDULE))
     const lie = await claimable(session, domain, roots, worth, atMs)
     if (lie === null) continue
     claims.push(claimNote({
