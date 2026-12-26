@@ -1,8 +1,11 @@
 //! What a proof consists of: a row of BLAKE3 steps, each with a fixed key, and how one feeds the next.
 //! The plan follows from the public shape alone, so prover and checker build the same one.
-use chronolog_tree::keys;
+use chronolog_tree::{keys, layout};
 
 pub type Words = [u32; 8];
+
+/// Padded inner levels for the small outbox row map (`{ head, entry, source, author, payload, ends }`).
+pub const ROW_MAP_DEPTH: usize = 4;
 
 pub fn words(b: &[u8; 32]) -> Words {
     core::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()))
@@ -10,21 +13,25 @@ pub fn words(b: &[u8; 32]) -> Words {
 pub fn bytes(w: &Words) -> [u8; 32] {
     core::array::from_fn(|i| w[i / 4].to_le_bytes()[i % 4])
 }
+/// Fixed `place("head")` key digest enforced inside `Shape::MapMessage`.
+pub fn head_place() -> [u8; 32] {
+    layout::place(&layout::text("head"))
+}
 
 /// Where half of a step's 64 bytes comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Half { Witness, Held, Other, Context, ContextSeat, Zero, Fed }
+pub enum Half { Witness, Held, Other, Context, ContextSeat, HeadPlace, Zero, Fed }
 /// Where a step's digest goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum To { Nowhere, Left, Right, SaveOther, Turn, Root, Mark }
+pub enum To { Nowhere, Left, Right, SaveOther, Turn, Root, Mark, MapStart, MapStep, MapEnd, MapRoot }
 /// What the 64 bytes are, if the proof says something about them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Is { Plain, Seat, Head, First, Last, Check }
+pub enum Is { Plain, Seat, Head, First, Last, MapTop, Balance, Check }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Step { pub key: Words, pub len: u32, pub left: Half, pub right: Half, pub to: To, pub is: Is }
 
-/// The statements of the prototype. `depth` is that of the list, `private` whether its items stand under blinds.
+/// The statements of the prototype. `depth` is that of the list or padded map, `private` whether its items stand under blinds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shape {
     /// "I have a seat in this list, in one of these cohorts, until at least T, with a secret from before T1, and am a member since T2 or longer. My mark is M."
@@ -37,17 +44,36 @@ pub enum Shape {
     Message { depth: usize },
     /// "The entries of this list from T on add up to at least N."
     Total { depth: usize, private: bool },
+    /// "One row of this private `out/<receiver>` map holds a `head` record of this kind, for this receiver, over at least N, good until at least T. Its mark is `tag(row_salt || context)`."
+    MapMessage { depth: usize },
+    /// "One 17-byte fixed-width balance entry (`0x50 || balance_u128_le`, `< 2^96`) in this private map is at least N."
+    Balance { depth: usize },
 }
 
 impl Shape {
     pub fn depth(self) -> usize {
-        match self { Shape::Seat { depth } | Shape::Lasting { depth } | Shape::Message { depth } | Shape::Total { depth, .. } => depth }
+        match self {
+            Shape::Seat { depth }
+            | Shape::Lasting { depth }
+            | Shape::Message { depth }
+            | Shape::Total { depth, .. }
+            | Shape::MapMessage { depth }
+            | Shape::Balance { depth } => depth,
+        }
     }
     pub fn private(self) -> bool {
-        match self { Shape::Total { private, .. } => private, Shape::Message { .. } => true, Shape::Seat { .. } | Shape::Lasting { .. } => false }
+        match self {
+            Shape::Total { private, .. } => private,
+            Shape::Message { .. } | Shape::MapMessage { .. } | Shape::Balance { .. } => true,
+            Shape::Seat { .. } | Shape::Lasting { .. } => false,
+        }
     }
     /// Whether it is about a person's seat.
     pub fn seat(self) -> bool { matches!(self, Shape::Seat { .. } | Shape::Lasting { .. }) }
+    /// Whether it uses the fixed-width 17-byte balance check.
+    pub fn balance(self) -> bool { matches!(self, Shape::Balance { .. }) }
+    /// Whether it proves a message inside a private `out/<receiver>` map.
+    pub fn map_message(self) -> bool { matches!(self, Shape::MapMessage { .. }) }
     /// Every statement ends with a step whose digest nobody uses: its words are the differences that must not be negative.
     pub fn plan(self) -> Vec<Step> {
         use Half::*;
@@ -62,6 +88,12 @@ impl Shape {
             }
             for _ in 0..d { out.push(s(&keys::LIST_INNER, 64, Witness, Witness, To::Turn, Is::Plain)); }
             out.last_mut().unwrap().to = To::Root;
+        };
+        let map_path = |out: &mut Vec<Step>, d: usize, end: To| {
+            for i in 0..d {
+                let to = if i + 1 == d { end } else { To::MapStep };
+                out.push(s(&keys::MAP_INNER, 64, Witness, Witness, to, Is::Plain));
+            }
         };
         // what a record's digest does: it goes into its blind, or right into the path
         let up = if self.private() { To::Right } else { To::Turn };
@@ -95,6 +127,28 @@ impl Shape {
                 out.push(s(&keys::RECORD, 64, Witness, Witness, up, is));
                 path(&mut out);
             },
+            Shape::MapMessage { depth } => {
+                // 1. 64-byte head record -> head blind (Witness salt, distinct from Held row_salt!) -> MAP_LEAF(place("head") || head_blind)
+                out.push(s(&keys::RECORD, 64, Witness, Witness, To::Right, Is::Head));
+                out.push(s(&keys::BLIND, 64, Witness, Fed, To::Right, Is::Plain));
+                out.push(s(&keys::MAP_LEAF, 64, HeadPlace, Fed, To::MapStart, Is::Plain));
+                // 2. Padded inner steps of the small outbox row map -> K_TOP(row_inner_root || Kind::Map || row_count)
+                map_path(&mut out, ROW_MAP_DEPTH, To::MapEnd);
+                out.push(s(&keys::TOP, 64, Fed, Witness, To::Right, Is::MapTop));
+                // 3. Blind of the row's place `<id>` using `Held` (`row_salt`) -> MAP_LEAF(place(<id>) || row_blind) -> padded outer map to `root`
+                out.push(s(&keys::BLIND, 64, Held, Fed, To::Right, Is::Plain));
+                out.push(s(&keys::MAP_LEAF, 64, Witness, Fed, To::MapStart, Is::Plain));
+                map_path(&mut out, depth, To::MapRoot);
+                // 4. Nullifier mark from `Held` (`row_salt`) — never `head_salt`!
+                out.push(s(&keys::TAG, 64, Held, Context, To::Mark, Is::Plain));
+            }
+            Shape::Balance { depth } => {
+                // 1. 17-byte fixed-width CBOR balance value `[0x50, bal_u96_le, 0, 0, 0, 0]` -> blind -> MAP_LEAF -> padded map to `root`
+                out.push(s(&keys::VALUE, 17, Witness, Zero, To::Right, Is::Balance));
+                out.push(s(&keys::BLIND, 64, Witness, Fed, To::Right, Is::Plain));
+                out.push(s(&keys::MAP_LEAF, 64, Witness, Fed, To::MapStart, Is::Plain));
+                map_path(&mut out, depth, To::MapRoot);
+            }
         }
         out.push(s(&keys::VALUE, 64, Witness, Witness, To::Nowhere, Is::Check));
         out
@@ -135,12 +189,18 @@ impl Public {
     /// A checker's first question: does this make sense for the shape?
     pub fn fits(&self, shape: Shape) -> bool {
         let none = Public::default();
-        let max_depth = if shape.seat() { 32 } else { 48 };
+        let max_depth = match shape {
+            Shape::Seat { .. } | Shape::Lasting { .. } => 32,
+            Shape::Message { .. } | Shape::Total { .. } => 48,
+            Shape::MapMessage { .. } => 52,
+            Shape::Balance { .. } => 55,
+        };
         self.least < 1 << 96 && shape.depth() >= 1 && shape.depth() <= max_depth && match shape {
             Shape::Seat { .. } | Shape::Lasting { .. } => self.cohorts != 0 && (self.least, self.kind, self.to) == (0, 0, 0),
-            Shape::Message { .. } => (self.cohorts, self.before, self.member) == (0, 0, 0),
+            Shape::Message { .. } | Shape::MapMessage { .. } => (self.cohorts, self.before, self.member) == (0, 0, 0),
             // `least` of 0 would say nothing, and would allow a last entry before the first
             Shape::Total { .. } => self.least > 0 && *self == Public { root: self.root, at: self.at, least: self.least, purpose: self.purpose, ..none },
+            Shape::Balance { .. } => self.least > 0 && *self == Public { root: self.root, least: self.least, purpose: self.purpose, ..none },
         }
     }
 }

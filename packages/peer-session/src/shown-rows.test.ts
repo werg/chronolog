@@ -198,7 +198,7 @@ it.each([false, true])('what came of an entry is shown like any row (its page se
   device = await bank.device(reader, store)
   expect(said((await device.show('app', rows))!)).toMatchObject(answers(5))
   // Another's outcome under this root is no proof of it
-  const [part] = again.rows, proofs = decodeKernelCbor(part!.proof) as Uint8Array[]
+  const [part] = again.rows, proofs = decodeKernelCbor(part!.proof as Uint8Array) as Uint8Array[]
   const bent = { ...part!, proof: encodeKernelCbor([...proofs.slice(0, 2), proofs[3]!, proofs[2]!, ...proofs.slice(4)]) }
   expect(() => said({ ...again, rows: [bent] })).toThrow('shown:proof')
   // An entry withdrawn after a state was signed: what is folded here now no longer matches that state's history root

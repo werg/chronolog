@@ -199,7 +199,7 @@ export type ToWorker =
   | { readonly t: 'keep'; readonly idleMs?: number; readonly bytes?: number }
   | { readonly t: 'merkle-memory'; readonly rootHash: string; readonly bytes: Uint8Array; readonly leafPages?: readonly (readonly [string, number])[] }
   /** `jets`: the session registry's live worker-safe jets for this call (`jetsForWorker`), on a worker only. */
-  | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
+  | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore; readonly domains?: ReducerInvocationInput['domains'] } }
   /** A derivation run (`ReducerSandbox.runJob`); `hostReads` names the session callbacks it may ask. */
   | { readonly t: 'job'; readonly id: number; readonly sid: number; readonly cid: number; readonly job: DerivationJob; readonly hostReads: readonly HostReadKind[]; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
   /** A compute task (`@chronolog/kernel` compute-pool.ts): no sandbox, CAS or host reads; answered with `done`. */
@@ -971,7 +971,7 @@ class WorkerSandbox implements ReducerSandbox {
     for (;;) {
       if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
       if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
-      const worker = await this.#host.acquire(invocationPriority(input), { inProcess: this.#jetStaysHere(), nested: input.nested === true })
+      const worker = await this.#host.acquire(invocationPriority(input), { inProcess: this.#jetStaysHere() || input.domains !== undefined, nested: input.nested === true })
       try {
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
@@ -995,7 +995,7 @@ class WorkerSandbox implements ReducerSandbox {
     const wire = encodeInvocation(input, mirror, this.#options.builtins)
     const jets = this.#jetsFor(worker)
     const message: ToWorker = worker.loopback
-      ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas } }
+      ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas, ...(input.domains === undefined ? {} : { domains: input.domains }) } }
       : { t: 'invoke', id, sid: this.#sid, cid, input: wire, ...(jets === undefined ? {} : { jets }) }
     const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid, {
       late: reply => { this.#applyJets(reply) },
@@ -1082,7 +1082,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, topics, state, stateTopic, imports, builtins, topicBindings, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, domains: _domains, topics, state, stateTopic, imports, builtins, topicBindings, ...rest } = input
   if (stateTopic !== undefined) want(mirror, [stateTopic])
   const sent = topicDelta(mirror, topics, topicBindings)
   const stateRef: WireInvocation['state'] = stateTopic !== undefined && state !== null && typeof state === 'object' && mirror.topics.get(stateTopic)?.value === state

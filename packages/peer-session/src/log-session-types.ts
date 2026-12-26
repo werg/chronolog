@@ -97,6 +97,11 @@ export interface DomainRecord {
    * programs, and a finality binding or a topic binding's interpreter names only these.
    */
   readonly uses: readonly string[]
+  /**
+   * Optional allowlist of sibling domain names permitted in `of: ['self', domain]` shown proofs
+   * (`docs/CROSS_DOMAIN.md §2.1`). Omitted: all sibling domains are allowed by default.
+   */
+  readonly domainRefs?: readonly string[]
 }
 
 /** A domain as `createLog` takes it: everything but its name and topics has a default. */
@@ -110,6 +115,8 @@ export interface DomainOptions {
   readonly privacy?: Partial<DomainPrivacy>
   /** Most fuel one fact may spend folding; default `DEFAULT_FACT_FUEL`, at most `MAX_FACT_FUEL`. */
   readonly factFuel?: number
+  /** Optional allowlist of sibling domains allowed in `of: ['self', domain]` shown proofs. */
+  readonly domainRefs?: readonly string[]
   /** The registry names the domain uses; default every standard entry (`STANDARD_USES`), with its sequence verifier. */
   readonly uses?: readonly string[]
 }

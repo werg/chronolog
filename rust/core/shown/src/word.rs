@@ -85,6 +85,29 @@ pub fn read(of: &Of, root: &Id, word: &Item, keys: &Keys, verify: Verify) -> Res
         .ok_or(NO)
 }
 
+/// Compact sibling-domain word (`['votes', ...]`) verified directly against the log's own signer state
+/// (`docs/CROSS_DOMAIN.md §2.1`), without foreign genesis or step replay.
+pub fn read_self(
+    of: &Of,
+    root: &Id,
+    state: &State,
+    word: &Item,
+    keys: &Keys,
+    verify: Verify,
+) -> Result<Word, Refused> {
+    let votes = word.list().ok_or(NO)?;
+    if votes.first().and_then(Item::text) != Some("votes") {
+        return Err(Refused::Kind);
+    }
+    let through = alloc::vec![Seen {
+        step: state.signers.step,
+        made: None,
+    }];
+    voted(of, root, state, &votes[1..], keys, verify)
+        .map(|w| Word { through, ..w })
+        .ok_or(NO)
+}
+
 fn purpose(domain: &str, has: impl Fn(&str) -> bool) -> String {
     let own = format!("roots:{domain}");
     if has(&own) {

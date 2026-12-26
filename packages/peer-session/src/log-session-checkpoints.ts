@@ -4,7 +4,7 @@ import { checkRoot, type RootAnswer } from '@chronolog/state-tree/signers'
 import { laterSigners, type LogSigners, rootNamed, type ShownStep, signersOf, walkSteps } from './signed-root.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { PictureQuestion } from './picture.js'
-import type { DomainFoldEngine, LogEntry } from '@chronolog/kernel'
+import type { DomainFoldEngine, DomainRows, LogEntry } from '@chronolog/kernel'
 import type { EntryLogs } from './entry-log.js'
 import type { KeyOf, LogKeys } from './log-keys.js'
 import type { StateRef } from './domain-tree.js'
@@ -93,6 +93,8 @@ export interface LogSessionCheckpointsAccess {
   caughtUp(engine: DomainFoldEngine, domain: string, throughMs: number, atMs: number): Promise<DomainFoldEngine>
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
   askFirst(domain: string, ref: StateRef, at: { readonly positionMs: number; readonly throughMs: number }, queries: readonly PictureQuestion[]): Promise<FirstReads>
+  /** Materializes any declared state-tree exports for `engine` at root/checkpoint time (`ExportCache`). */
+  rowsWithExports(domain: string, engine: DomainFoldEngine, positionMs: number): Promise<DomainRows>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
   coverAuthority(fromMs: number): Promise<void>
   /** Settles once the authority's pulls under way have ended. */
@@ -164,7 +166,8 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       if (cut.authorityMs > (session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
       const engine = await session.caughtUp(base.engine, domain, throughMs, positionMs)
       await engine.mergeAdds()
-      const state = await session.states.saveWithContent(domain, engine.rows(), positionMs, log), parts = session.states.parts(domain)
+      const exportedRows = await session.rowsWithExports(domain, engine, positionMs)
+      const state = await session.states.saveWithContent(domain, exportedRows, positionMs, log), parts = session.states.parts(domain)
       // The service must never see the parts of a private state open
       if ((state.epoch === undefined) !== isPublic) return null
       // What the page asks first, then from the top down as much as there is room for

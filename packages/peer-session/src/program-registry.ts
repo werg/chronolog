@@ -58,11 +58,17 @@ export const QUICKJS_INTERPRETER_REF = programRef(utf8(DEFAULT_RUNTIME_MANIFEST.
 export const BATCH_INTERPRETER = 'batch'
 export const BATCH_INTERPRETER_REF = programRef(utf8('chronolog/batch-program/v1'))
 
+/** The CAS ref of the Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`, docs/CROSS_DOMAIN.md §4). */
+export const ZK_SHOWN_VERIFIER_NAME = 'zk-shown'
+export const ZK_SHOWN_VERIFIER_REF = 'cas:sha256-532913680c226968714d637e1ef538dc65b03929c327b2f46f252ab4dc92a9c7'
+export const ZK_SHOWN_PROFILE = 'zk-shown/v1'
+
 /** The entries the genesis seeds into every log's registry (until a `registry_entry` fact rotates one). */
 export const STANDARD_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'>> = new Map([
   ['anchor-quorum', { registry: 'finality', ref: ANCHOR_QUORUM_PROGRAM_REF, profile: ANCHOR_QUORUM_PROFILE }],
   ['risc0', { registry: 'proof', ref: RECEIPT_VERIFIER_CAS_REF, profile: 'risc0/v1' }],
   ['lean-kernel', { registry: 'proof', ref: LEAN_KERNEL_VERIFIER_REF, profile: 'lean4-kernel/v1' }],
+  [ZK_SHOWN_VERIFIER_NAME, { registry: 'proof', ref: ZK_SHOWN_VERIFIER_REF, profile: ZK_SHOWN_PROFILE }],
   [DEFAULT_INTERPRETER, { registry: 'interpreter', ref: QUICKJS_INTERPRETER_REF, profile: REDUCER_SANDBOX_PROFILE }],
   [BATCH_INTERPRETER, { registry: 'interpreter', ref: BATCH_INTERPRETER_REF, profile: 'batch-program/v1' }],
 ] as const)

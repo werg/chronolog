@@ -220,3 +220,18 @@ export { finalityBinding } from './domain-records.js'
 
 export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation, type MigrationProgramSpec } from './binding-sync.js'
 export type { FollowedLine, SaidRelease } from './release-lines.js'
+export {
+  ackCrossLogOutbox,
+  ackDeliveredOutbox,
+  courierJitterMs,
+  deliverCrossLogOutbox,
+  deliverPendingOutbox,
+  hasPendingOutbox,
+  outboxOnceMarkName,
+  type OutboxAckResult,
+  type OutboxCourierOptions,
+  type OutboxCourierResult,
+  type OutboxScheduleInfo,
+} from './outbox-courier.js'
+export { ExportCache, materializeDomainExports, type ExportCacheStats } from './domain-exports.js'
+export type { SqlJoinResult, SqlJoinSources } from './sql-join.js'

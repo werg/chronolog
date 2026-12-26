@@ -7,8 +7,9 @@ import { bytesToHex, CanonicalError, equalBytes, hexToBytes, setOwn, templateOf,
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import type { FactLabel } from './codec.js'
-import { onceRefusal, requestMark, type EntryRequest } from './entry.js'
-import type { Given, ShownRows } from './shown.js'
+import { effectId, onceMark, onceRefusal, requestMark, type EntryRequest } from './entry.js'
+import { isSelfSource, isZkShownProof, type Given, type ShownRows } from './shown.js'
+import { ACK_OUTBOX, APPLY_OUTBOX, encodeOutboxHead, MAX_OUTBOX_PER_PART, outboxReceiverKey, outboxSenderAllowed, parseOutboxReceiverKey, type OutboxEmission, type OutboxRow } from './outbox.js'
 import { EntryHistory, partOutcome } from './entry-history.js'
 import { markName, OnceMarks, type OnceMark } from './once-marks.js'
 import { commandIdOf, writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
@@ -84,6 +85,10 @@ export interface FactChange {
   readonly marks: readonly string[]
   /** The deadlines it set, by topic. */
   readonly deadlines?: ReadonlyMap<string, readonly number[]>
+  /** Cross-domain / cross-log outbox rows emitted by this fact (`out/<receiver>/<id>`). */
+  readonly outbox?: readonly OutboxRow[]
+  /** Outbox rows pruned by verified `ackOutbox` (`once` mark shown from receiver). */
+  readonly ackOutbox?: readonly { readonly receiver: string; readonly id: string }[]
 }
 
 /**
@@ -217,6 +222,7 @@ const authorKey = (principal: string): string => `${principal}\0author`
 const importKey = (factId: string): string => `${factId}\0import`
 const onceKey = (name: string): string => `${name}\0once`
 const deadlinesKey = (topic: string): string => `${topic}\0deadlines`
+const outKey = (receiver: string): string => `${receiver}\0out`
 /** Entries that may ask for the same mark, as far as that shows before one is judged. */
 const askedKey = (what: unknown): string => `${bytesToHex(encodeKernelCbor(what))}\0asked`
 /** The keys committing `change` writes. */
@@ -228,7 +234,14 @@ const keysOf = (change: FactChange | undefined): readonly string[] => change ===
   ...(change.importedId !== null ? [importKey(change.importedId)] : []),
   ...(change.guests !== undefined ? [GUESTS] : []),
   ...change.marks.map(onceKey), ...[...change.deadlines?.keys() ?? []].map(deadlinesKey),
+  ...[...new Set([...change.outbox?.map(r => r.receiver) ?? [], ...change.ackOutbox?.map(r => r.receiver) ?? []])].map(outKey),
 ]
+
+/** Materialized state-tree export committed under `export/<topic>/<name>` (docs/STATE_TREE.md §5). */
+export type DomainExportData =
+  | { readonly layout: 'value'; readonly value: unknown }
+  | { readonly layout: 'record64'; readonly kind: 'list'; readonly records: readonly Uint8Array[] }
+  | { readonly layout: 'record64'; readonly kind: 'map'; readonly records: ReadonlyMap<string, Uint8Array> }
 
 /**
  * Everything a domain holds at some point, and all that stands under its root
@@ -259,12 +272,16 @@ export interface DomainRows {
   readonly history: EntryHistory
   /** Each topic's deadlines (`ctx.before`), ascending, those long past left out. The voters close the domain past each (docs/FINALITY.md). */
   readonly deadlines: SharedMap<readonly number[]>
+  /** Materialized state-tree exports per topic (`export/<topic>/<name>`), populated lazily on root/checkpoint build. */
+  readonly exports: SharedMap<ReadonlyMap<string, DomainExportData>>
+  /** Open cross-domain / cross-log outbox messages (`out/<receiver>/<id>`), absent from tree when empty. */
+  readonly out: SharedMap<ReadonlyMap<string, OutboxRow>>
 }
 /** The rows of a domain that begins. */
-export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), once: new OnceMarks(), results: new SharedMap(), history: EntryHistory.none(), deadlines: new SharedMap() })
+export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), once: new OnceMarks(), results: new SharedMap(), history: EntryHistory.none(), deadlines: new SharedMap(), exports: new SharedMap(), out: new SharedMap() })
 const copyRows = (cut: DomainRows): DomainRows => ({
   topics: cut.topics.copy(), states: cut.states.snapshot(), unmerged: cut.unmerged.copy(), programs: cut.programs.copy(),
-  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), once: cut.once.copy(), results: cut.results.copy(), history: cut.history.copy(), deadlines: cut.deadlines.copy(),
+  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), once: cut.once.copy(), results: cut.results.copy(), history: cut.history.copy(), deadlines: cut.deadlines.copy(), exports: cut.exports.copy(), out: cut.out.copy(),
 })
 /** The state of a batch program's topic. One with nothing in it is as one that never was. */
 const treeAt = (cut: DomainRows, topic: string): TopicTree => { const state = cut.states.raw(topic); return state instanceof TopicTree ? state : EMPTY_TREE }
@@ -297,6 +314,20 @@ function applyTo(cut: DomainRows, change: FactChange): void {
     const open = (cut.deadlines.get(t) ?? []).filter(at => at > change.head.authorTimestampMs - DEADLINE_KEPT_MS)
     cut.deadlines.set(t, [...new Set([...open, ...set])].sort((a, b) => a - b))
   }
+  for (const row of change.outbox ?? []) {
+    const prev = cut.out.get(row.receiver)
+    const next = new Map(prev)
+    next.set(row.id, row)
+    cut.out.set(row.receiver, next)
+  }
+  for (const { receiver, id } of change.ackOutbox ?? []) {
+    const prev = cut.out.get(receiver)
+    if (prev === undefined || !prev.has(id)) continue
+    const next = new Map(prev)
+    next.delete(id)
+    if (next.size === 0) cut.out.delete(receiver)
+    else cut.out.set(receiver, next)
+  }
 }
 /** An order may take an entry that is dated before the one ahead of it: so long a topic knows what its deadlines were. */
 const DEADLINE_KEPT_MS = 86_400_000
@@ -316,6 +347,7 @@ function valueIn(cut: DomainRows, key: string): unknown {
     case '\0import': return cut.imported.has(name)
     case '\0once': return cut.once.peek(name)
     case '\0deadlines': return cut.deadlines.get(name)
+    case '\0out': return cut.out.get(name)
     case HEADS: return new WholeRead([cut.writes.copy(), cut.authors.copy()])
     case NAMES: return new WholeRead([cut.topics.copy()])
     case GUESTS: return new WholeRead([cut.guests.copy()])
@@ -358,6 +390,10 @@ export interface DomainProgram {
    */
   readonly takesFrom?: readonly string[]
   /**
+   * Allowed cross-domain / cross-log outbox senders (`applyOutbox`), e.g. `'self:ledger/payments'`, `'self:ledger/*'`, or `'<logId>:app/payments'`.
+   */
+  readonly takesOutboxFrom?: readonly string[]
+  /**
    * Its topics take only entries whose author was asked (`LogEntry.approved`), also from other topics' programs. Where a device serves its pages over a port
    * (`serveLogApplication`), that is only what the app beside the key sends, and nothing that a page's own code does.
    */
@@ -383,6 +419,8 @@ export interface DomainProgram {
      * first named. The part's outcome covers them, and a refused one refuses the whole fact.
      */
     readonly applies?: readonly TopicCommands[]
+    /** Asynchronous outbox messages for other domains or logs, committed under `out/<receiver>/<id>`. */
+    readonly outbox?: readonly OutboxEmission[]
     /** The state is as it was (`state` is ignored). Commands that only answer then fold at once. */
     readonly keep?: boolean
     /**
@@ -532,6 +570,10 @@ export interface ShownMay {
   readonly early: boolean
   /** Signers of the source whose word counts here no more. */
   readonly barred: readonly string[]
+  /** Same-log signer context for sibling-domain `shown` (`of: ['self', domain]`), avoiding `source/<name>` mutations. */
+  readonly selfSigners?: { readonly log: Uint8Array; readonly signers: unknown; readonly allowedDomains?: readonly string[] } | null
+  /** Pinned ZK proof verifier callback (`proof: ['zk', verifier, statement, stark, ...]`). */
+  readonly verifyZk?: (verifier: string, statement: Uint8Array, stark: Uint8Array) => boolean | 'unlisted' | 'not-loaded'
 }
 export interface ShownCheck {
   /** One shown part against the record of its source, undefined where the domain has none. `ended`: by this very part the source stopped counting, and only that is kept. */
@@ -595,6 +637,10 @@ export interface AuthorityOracle {
   isSealed(capability: string, resource: string, position: number): boolean
   /** The rule by which `domain` goes by another log under this name, as the log's authority says it. Null: it doesn't. Undefined where nothing of the authority is known yet. */
   source?(domain: string, name: string, position: number): unknown
+  /** This log's own signer context at `position`, for sibling-domain `shown` (`of: ['self', domain]`). */
+  selfSigners?(position: number, readingDomain?: string): { readonly log: Uint8Array; readonly signers: unknown; readonly allowedDomains?: readonly string[] } | null
+  /** Verify a pinned ZK STARK proof named in `domain`'s `proof` registry at `position`. */
+  verifyZk?(domain: string, verifier: string, statement: Uint8Array, stark: Uint8Array, position: number): boolean | 'unlisted' | 'not-loaded'
   fuelBudget(
     principalHex: string,
     topic: string,
@@ -948,6 +994,45 @@ function appliesOf(applies: unknown, source: string): ReadonlyMap<string, TopicC
   return byTopic
 }
 
+/** Validate and materialize `res.outbox` emissions into canonical `OutboxRow`s with 64-byte heads. */
+function outboxOf(raw: unknown, factId: string, commandIndex: number, sourceTopic: string, authorHex: string): OutboxRow[] {
+  if (raw === undefined) return []
+  const must = (holds: boolean): void => { if (!holds) throw new ProgramRejectedError('OUTBOX_INVALID', sourceTopic) }
+  must(Array.isArray(raw))
+  const list = raw as readonly unknown[]
+  must(list.length <= MAX_OUTBOX_PER_PART)
+  const factBytes = hexToBytes(factId), seenSlots = new Set<string>(), rows: OutboxRow[] = []
+  for (const item of list) {
+    must(item !== null && typeof item === 'object' && !Array.isArray(item))
+    const rec = item as Partial<OutboxEmission>
+    const to = rec.to
+    must(to !== null && typeof to === 'object' && typeof to.domain === 'string' && to.domain.length > 0 && typeof to.topic === 'string' && to.topic.length > 0)
+    must(to!.logId === undefined || /^[0-9a-f]{64}$/u.test(to!.logId))
+    must(typeof rec.slot === 'string' && rec.slot.length > 0 && rec.slot.length <= 128 && !seenSlots.has(rec.slot))
+    must(rec.ends === undefined || rec.ends === null || (Number.isSafeInteger(rec.ends) && rec.ends >= 0))
+    seenSlots.add(rec.slot!)
+    const amount = typeof rec.amount === 'string' ? BigInt(rec.amount) : rec.amount
+    let head: Uint8Array
+    try {
+      head = encodeOutboxHead({ payload: rec.payload ?? null, ...(amount !== undefined ? { amount } : {}), ...(rec.kind !== undefined ? { kind: rec.kind } : {}), ...(rec.asset !== undefined ? { asset: rec.asset } : {}), ...(rec.sender !== undefined ? { sender: rec.sender } : {}), ...(rec.receiver !== undefined ? { receiver: rec.receiver } : {}), ends: rec.ends ?? null })
+    } catch {
+      throw new ProgramRejectedError('OUTBOX_INVALID', sourceTopic)
+    }
+    const id = bytesToHex(effectId(factBytes, commandIndex, rec.slot!))
+    rows.push({
+      id,
+      receiver: outboxReceiverKey(to!),
+      head,
+      entry: { id: factId, command: commandIndex, slot: rec.slot! },
+      source: sourceTopic,
+      author: authorHex,
+      payload: rec.payload ?? null,
+      ends: rec.ends ?? null,
+    })
+  }
+  return rows
+}
+
 /**
  * Core Domain Fold Engine (§3.3, §3.4, §6.1–§6.5).
  *
@@ -1014,6 +1099,7 @@ export class DomainFoldEngine {
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
   readonly #costSchedule: CostSchedule
   readonly #shown: ShownCheck | undefined
+  readonly #privateOutboxMarks: ((receiver: string, id: string, row: OutboxRow, targetTopic: string, ownLog: Uint8Array) => readonly Uint8Array[]) | undefined
 
   constructor(options: {
     readonly domain: string
@@ -1024,6 +1110,8 @@ export class DomainFoldEngine {
     readonly costSchedule?: CostSchedule
     /** Without it an entry that shows something stops the fold: this host cannot judge it. */
     readonly shown?: ShownCheck
+    /** Candidate dual-blind salt-derived `once` marks for private outbox rows (`docs/PROOFS_BY_DESIGN.md §3.3`). */
+    readonly privateOutboxMarks?: (receiver: string, id: string, row: OutboxRow, targetTopic: string, ownLog: Uint8Array) => readonly Uint8Array[]
   }) {
     this.domain = options.domain
     this.label = options.label
@@ -1032,6 +1120,7 @@ export class DomainFoldEngine {
     this.familyRootLogId = options.familyRootLogId
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
     this.#shown = options.shown
+    this.#privateOutboxMarks = options.privateOutboxMarks
     this.#programs.set(SOURCE_PROGRAM.hash, SOURCE_PROGRAM)
   }
 
@@ -1165,6 +1254,11 @@ export class DomainFoldEngine {
   hasProgram(programHash: string): boolean {
     return this.#programs.has(programHash) || this.#batches.has(programHash)
   }
+
+  /** All currently open outbox rows in this domain, by receiver key. */
+  outboxRows(): ReadonlyMap<string, ReadonlyMap<string, OutboxRow>> { return this.#at.out }
+  /** Currently recorded once-marks in this domain. */
+  onceMarks(): OnceMarks { return this.#at.once }
 
   /** Every topic's state, by name (shared values: callers must not change them). */
   topicStates(copyValues = false): TopicState {
@@ -1590,7 +1684,14 @@ export class DomainFoldEngine {
       const topic = typeof shown.of === 'string' ? SOURCE_TOPICS + shown.of : null
       if (topic !== null) note(topic)
       const held = topic === null ? undefined : records.has(topic) ? records.get(topic) : this.hasTopic(topic) ? this.#at.states.get(topic) : undefined
-      const taken = this.#shown!.take(shown, this.#sourceFor(row, shown, held), clockOf(row))
+      const needsMay = isSelfSource(shown.of) || isZkShownProof(shown.proof)
+      const may = needsMay ? {
+        early: false,
+        barred: [],
+        ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition, this.domain) ?? null } : {}),
+        ...(isZkShownProof(shown.proof) && row.authority.verifyZk !== undefined ? { verifyZk: (v: string, st: Uint8Array, sk: Uint8Array) => row.authority.verifyZk!(this.domain, v, st, sk, row.authorityPosition) } : {}),
+      } : undefined
+      const taken = this.#shown!.take(shown, this.#sourceFor(row, shown, held), clockOf(row), may)
       if ('refused' in taken) return taken.refused
       if (taken.ended) return 'shown:ended'
       for (const taking of taken.takes) {
@@ -2020,6 +2121,8 @@ export class DomainFoldEngine {
         const stagedState = new Map<string, unknown>()
         const stagedBindings = new Map<string, string>()
         const stagedDynamicTopics = new Set<string>()
+        const stagedOutbox: OutboxRow[] = []
+        const stagedAckOutbox: { readonly receiver: string; readonly id: string }[] = []
         const stagedOutcomes: CommandOutcomeRecord[] = []
         let factFailed = false
 
@@ -2079,7 +2182,15 @@ export class DomainFoldEngine {
           for (const [i, shown] of writing.shown.entries()) {
             const topic = typeof shown.of === 'string' ? SOURCE_TOPICS + shown.of : null
             if (topic !== null) note(topic)
-            const held = topic === null ? undefined : getStagedState(topic), taken = this.#shown.take(shown, this.#sourceFor(row, shown, held), clockOf(row))
+            const held = topic === null ? undefined : getStagedState(topic)
+            const needsMay = isSelfSource(shown.of) || isZkShownProof(shown.proof)
+            const may = needsMay ? {
+              early: false,
+              barred: [],
+              ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition, this.domain) ?? null } : {}),
+              ...(isZkShownProof(shown.proof) && row.authority.verifyZk !== undefined ? { verifyZk: (v: string, st: Uint8Array, sk: Uint8Array) => row.authority.verifyZk!(this.domain, v, st, sk, row.authorityPosition) } : {}),
+            } : undefined
+            const taken = this.#shown.take(shown, this.#sourceFor(row, shown, held), clockOf(row), may)
             const refused = 'refused' in taken ? taken.refused : taken.ended && writing.commands.length > 0 ? 'shown:ended' : null
             // Without a command nothing else asks whether its author may write here
             const mayNot = writing.commands.length > 0 || topic === null || row.authority.can(authorHex, 'write', topic, row.authorityPosition) ? null : `UNAUTHORIZED_WRITE:${topic}`
@@ -2270,10 +2381,75 @@ export class DomainFoldEngine {
             // The log bound the topic to this program: a device that does not have it cannot decide
             if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${progHash ?? 'unbound'}` })
             if (prog.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${topic}`)
+            // Fold-validated GC ack for delivered outbox rows (`ackOutbox`): verifies receiver's `once` mark in `given`
+            if (command === ACK_OUTBOX) {
+              const items = (input as { readonly items?: unknown } | null)?.items
+              if (!Array.isArray(items) || items.length === 0 || items.length > MAX_OUTBOX_PER_PART) throw new ProgramRejectedError('OUTBOX_ACK_INVALID', topic)
+              const ownLog = writing.head.log
+              for (const item of items) {
+                const { receiver, id } = (item ?? {}) as { readonly receiver?: unknown; readonly id?: unknown }
+                if (typeof receiver !== 'string' || typeof id !== 'string') throw new ProgramRejectedError('OUTBOX_ACK_INVALID', topic)
+                const target = parseOutboxReceiverKey(receiver)
+                if (target === null) throw new ProgramRejectedError('OUTBOX_ACK_INVALID', topic)
+                note(outKey(receiver))
+                const existingRow = this.#at.out.get(receiver)?.get(id)
+                const privMarks = existingRow !== undefined && this.#privateOutboxMarks !== undefined
+                  ? this.#privateOutboxMarks(receiver, id, existingRow, target.topic, ownLog)
+                  : []
+                const expectedMarks = privMarks.length > 0
+                  ? privMarks.map(bytesToHex)
+                  : [bytesToHex(onceMark(['topic', target.topic], { log: ownLog, domain: this.domain, map: ['out', receiver], key: id }))]
+                const expectedPlace = `${bytesToHex(ownLog)}/${this.domain}`
+                const verified = given.some(g => {
+                  const matchesTarget = target.logId === undefined
+                    ? isSelfSource(g.of) && g.of[1] === target.domain
+                    : Array.isArray(g.of) && g.of[0] instanceof Uint8Array && bytesToHex(g.of[0]) === target.logId && g.of[1] === target.domain
+                  if (!matchesTarget) return false
+                  return g.rows.some(r =>
+                    r.found === 'value'
+                    && r.path.length === 4
+                    && r.path[0] === 'once'
+                    && r.path[2] === expectedPlace
+                    && expectedMarks.includes(r.path[3] instanceof Uint8Array ? bytesToHex(r.path[3]) : String(r.path[3])),
+                  )
+                })
+                if (!verified) throw new ProgramRejectedError('OUTBOX_ACK_UNVERIFIED', topic)
+                stagedAckOutbox.push({ receiver, id })
+              }
+              kept.add(topic)
+              outcome = { factId, index, topic, status: 'accepted', usage: meter.snapshotUsage(), totalFuel: meter.totalFuel }
+              fuelUsed += outcome.totalFuel
+              stagedOutcomes.push(outcome)
+              continue
+            }
+            // Fold-validated outbox delivery (`applyOutbox`): requires verified `shown` rows under `out/` with `taker` and `takesOutboxFrom`
+            if (command === APPLY_OUTBOX) {
+              let verifiedDeliveries = 0
+              for (const g of given) {
+                const scope = isSelfSource(g.of) ? 'self' : (Array.isArray(g.of) && g.of[0] instanceof Uint8Array ? bytesToHex(g.of[0]) : null)
+                const sourceDomain = isSelfSource(g.of) ? g.of[1] : (Array.isArray(g.of) && typeof g.of[1] === 'string' ? g.of[1] : null)
+                for (const r of g.rows) {
+                  if (r.taken === null || r.taken.length !== 2 || r.taken[0] !== 'topic' || r.taken[1] !== topic) continue
+                  if (r.path.length !== 3 || r.path[0] !== 'out' || typeof r.path[1] !== 'string' || typeof r.path[2] !== 'string') continue
+                  if (scope === null || sourceDomain === null) throw new ProgramRejectedError(`OUTBOX_NOT_TAKEN:${topic}`)
+                  const srcRow = g.rows.find(s => s.path.length === 4 && s.path[0] === 'out' && s.path[1] === r.path[1] && s.path[2] === r.path[2] && s.path[3] === 'source')
+                  const srcTopic = typeof srcRow?.value === 'string' ? srcRow.value : ''
+                  if (!outboxSenderAllowed(prog.takesOutboxFrom, scope, sourceDomain, srcTopic)) {
+                    throw new ProgramRejectedError(`OUTBOX_NOT_TAKEN:${topic}`, `from ${scope}:${sourceDomain}/${srcTopic}`)
+                  }
+                  verifiedDeliveries++
+                }
+              }
+              if (verifiedDeliveries === 0) throw new ProgramRejectedError(`OUTBOX_UNVERIFIED:${topic}`)
+            }
             meter.charge('jsTicks', 5)
             asked = undefined
             const { res, commit } = await reduceStaged(prog, topic, prevState, command, input, ctx)
             commit()
+            for (const rowOut of outboxOf(res.outbox, factId, index, topic, authorHex)) {
+              note(outKey(rowOut.receiver))
+              stagedOutbox.push(rowOut)
+            }
             // Derived applies (docs/PARALLEL_FOLDS.md): the commands this part sends to other topics of
             // the domain, applied right after it by their own programs, as its author, on its meter.
             // They go from hand to hand and never through the state, where a later write could take
@@ -2396,7 +2572,7 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }), ...(stagedDeadlines.size === 0 ? {} : { deadlines: stagedDeadlines }) }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }), ...(stagedDeadlines.size === 0 ? {} : { deadlines: stagedDeadlines }), ...(stagedOutbox.length === 0 ? {} : { outbox: stagedOutbox }), ...(stagedAckOutbox.length === 0 ? {} : { ackOutbox: stagedAckOutbox }) }
           run.writes = keysOf(run.change)
         } else if (guests !== undefined) {
           run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: [], guests }
@@ -2457,6 +2633,7 @@ export class DomainFoldEngine {
       ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,
       ...(this.#shown !== undefined ? { shown: this.#shown } : {}),
+      ...(this.#privateOutboxMarks !== undefined ? { privateOutboxMarks: this.#privateOutboxMarks } : {}),
     })
     for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)
     for (const [hash, prog] of this.#batches) copy.#batches.set(hash, prog)

@@ -1,5 +1,7 @@
 import type { JsonValue } from '@chronolog/protocol'
-import { type SharedMap, TopicPageMiss, decodeAnyEntry, draftOf } from '@chronolog/kernel'
+import { type DomainFoldHeads, type DomainRows, type SharedMap, TopicPageMiss, decodeAnyEntry, draftOf, flowRulePermitsRead, isZkShownProof } from '@chronolog/kernel'
+import type { ZkSeatRuntime } from '@chronolog/zk-seat'
+import type { DomainReadSnapshot } from '@chronolog/materializer'
 import { DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateRef } from './domain-tree.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
@@ -45,8 +47,9 @@ import { type OwnStanding, type OwnWrite, LATE_HOLD_MS, latestOut, writesFollowi
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, type Rush, rushed, voteDueAt } from './vote-due.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF } from './program-registry.js'
 import { programRef } from './program-bodies.js'
+import { ExportCache, materializeDomainExports, type ExportCacheStats } from './domain-exports.js'
 
 /** A source of program bodies: a peer link (`PeerFactLink.fetchBody`). */
 /** A peer link as committee drivers use it (`LogSession.attachCommittee`), and for entries that were let go too soon. */
@@ -80,14 +83,14 @@ import { reportFault } from './report-fault.js'
 import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, principalOf, type PrincipalId, hexToBytes, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
-import { preloadStateTree } from '@chronolog/state-tree'
+import { deriveMapPlaceKey, extractPrivatePathSalt, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { entryCopy, commandIdOf, prewarmSignatures, readShownRequest, sealingDigest, showRequest, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { ASKED_ANEW_MS, isProposable, decidesMore, setsMore, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
+import { ASKED_ANEW_MS, isProposable, decidesMore, setsMore, AuthorityRegisters, domainFactKey, domainUsesAt, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { LogSessionTrialsAccess, SessionTrials } from './log-session-trials.js'
 import type { FollowedLine } from './release-lines.js'
 import { bindingProgramHash } from './named-bytes.js'
@@ -2300,7 +2303,7 @@ export class LogSession {
       states.set(topic, structuredClone(latest!.initialState))
       topicPrograms.set(topic, program.hash)
     }
-    const read = this.#programReadContext(engine, topic, { states, topicPrograms, authorityTimeMs: position })
+    const read = this.#programReadContext(engine, topic, { states, topicPrograms, authorityTimeMs: position, finalOnly: true })
     return { value: await this.#faultingIn(read.source, () => program.query(states.get(topic), input, read), read.read), program }
   }
 
@@ -2459,6 +2462,12 @@ export class LogSession {
     const eng = this.#engines.get(domain)
     if (!eng) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     return eng
+  }
+
+  /** Settled fold engine of `domain` (or undefined before the domain has settled entries). */
+  settledEngine(domain: string): DomainFoldEngine | undefined {
+    this.#assertOpen()
+    return this.#settledEngines.get(domain)?.engine
   }
   /** The log's authority as this session folded it from the host (null before the first sync). */
   get authority(): LogAuthorityView | null {
@@ -3448,6 +3457,7 @@ export class LogSession {
     // Retry a cold read against the pinned cut. Even read-ahead must use
     // this cut's roots and label, never the current domain's replacements.
     const source = { label: captured.label, topicStates: () => captured.states }
+    const domains = this.#queryDomains(captured.label, snapshot.domains)
     return this.#requested(() => this.#faultingIn(source, () => program.query(captured.states.get(topic), input, {
       topic,
       topics: queryTopics(captured.states, name => read.add(name)),
@@ -3458,6 +3468,7 @@ export class LogSession {
       declaredCapabilities: snapshot.declaredCapabilities,
       foldHeads: captured.foldHeads,
       results: captured.results(topic),
+      ...(domains === undefined ? {} : { domains }),
     }), read))
   }
 
@@ -6534,6 +6545,22 @@ export class LogSession {
       isSealed: (capability, resource, position) =>
         this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position, placeMs),
       ...(this.#authorityView !== null ? {
+        selfSigners: (position: number, readingDomain?: string) => {
+          const allowedDomains = readingDomain === undefined ? undefined : this.#domainSpecs.get(readingDomain)?.domainRefs
+          return {
+            log: hexToBytes(this.logId),
+            signers: signersOf(this.logId, this.#authorityView!.atTime(position, placeMs).registers),
+            ...(allowedDomains === undefined ? {} : { allowedDomains }),
+          }
+        },
+        verifyZk: (domain: string, verifier: string, statement: Uint8Array, stark: Uint8Array, position: number) => {
+          const regs = this.#authorityView!.atTime(position, placeMs).registers
+          if (domainUsesAt(regs, domain, position)?.includes(verifier) !== true) return 'unlisted'
+          const seg = registryAt(regs, verifier, position)
+          if (seg === undefined || seg.registry !== 'proof' || seg.ref !== ZK_SHOWN_VERIFIER_REF || seg.profile !== ZK_SHOWN_PROFILE) return 'unlisted'
+          if (this.#zkRuntime === null) return 'not-loaded'
+          return this.#zkRuntime.checkRaw(statement, stark)
+        },
         source: (domain: string, name: string, position: number) => this.#authorityView!.source(domain, name, position, placeMs),
         grants: (position: number) => this.#authorityView!.grants(position, placeMs),
         declaredCapabilities: (position: number) => this.#authorityView!.declaredCapabilities(position, placeMs),
@@ -6691,15 +6718,57 @@ export class LogSession {
     }
   }
 
+  /** Build read-only sibling domain snapshots gated by `flowRulePermitsRead` (omitted for single-domain logs). */
+  #queryDomains(
+    readerLabel: string,
+    entries: Iterable<readonly [string, { readonly label: string; readonly states: ReadonlyMap<string, unknown>; readonly topicPrograms: ReadonlyMap<string, string>; readonly foldHeads: DomainFoldHeads }]>,
+  ): Readonly<Record<string, DomainReadSnapshot>> | undefined {
+    const list = [...entries]
+    if (list.length <= 1) return undefined
+    const out: Record<string, DomainReadSnapshot> = {}
+    for (const [domain, info] of list) {
+      if (!flowRulePermitsRead(readerLabel, info.label)) {
+        out[domain] = { label: info.label, casPartition: 'private', forbidden: true, topics: {} }
+        continue
+      }
+      const topicBindings = this.#modulePrograms?.bindingsFor(domain, info.topicPrograms)
+      out[domain] = {
+        label: info.label,
+        casPartition: info.label === 'public' ? 'public' : 'private',
+        topics: queryTopics(info.states) as Readonly<Record<string, JsonValue>>,
+        ...(topicBindings === undefined ? {} : { topicBindings }),
+        foldHeads: info.foldHeads,
+      }
+    }
+    return out
+  }
+
   /**
    * What a read hands a topic's program besides its state: the topic's results, the domain's topics, the program each
    * topic runs and the latest grants, the surfaces a write's fold context hands it
    * (`ProgramReadContext`), so nested reads and SQL `chronolog_*` functions answer alike.
    */
-  #programReadContext(engine: DomainFoldEngine, topic: string, { states = engine.topicStates(), topicPrograms = engine.topicPrograms(), authorityTimeMs = Number.MAX_SAFE_INTEGER }: {
-    readonly states?: ReadonlyMap<string, unknown>; readonly topicPrograms?: ReadonlyMap<string, string>; readonly authorityTimeMs?: number
+  #programReadContext(engine: DomainFoldEngine, topic: string, { states = engine.topicStates(), topicPrograms = engine.topicPrograms(), authorityTimeMs = Number.MAX_SAFE_INTEGER, finalOnly = false }: {
+    readonly states?: ReadonlyMap<string, unknown>; readonly topicPrograms?: ReadonlyMap<string, string>; readonly authorityTimeMs?: number; readonly finalOnly?: boolean
   } = {}): ProgramQueryOptions & { readonly source: ReadSource; readonly read: ReadonlySet<string> } {
     const read = new Set([topic])
+    const siblingList: Array<readonly [string, { readonly label: string; readonly states: ReadonlyMap<string, unknown>; readonly topicPrograms: ReadonlyMap<string, string>; readonly foldHeads: DomainFoldHeads }]> = []
+    if (this.#domainSpecs.size > 1) {
+      for (const [d, spec] of this.#domainSpecs) {
+        if (d === engine.domain) {
+          siblingList.push([d, { label: engine.label, states, topicPrograms, foldHeads: engine.foldHeads() }])
+          continue
+        }
+        const label = domainLabel(spec)
+        const sib = finalOnly ? this.#settledEngines.get(d)?.engine : this.#engines.get(d)
+        if (sib !== undefined) {
+          siblingList.push([d, { label: sib.label, states: sib.topicStates(), topicPrograms: sib.topicPrograms(), foldHeads: sib.foldHeads() }])
+        } else if (!flowRulePermitsRead(engine.label, label)) {
+          siblingList.push([d, { label, states: new Map(), topicPrograms: new Map(), foldHeads: { known: false, topics: new Map(), authors: new Map() } }])
+        }
+      }
+    }
+    const domains = this.#queryDomains(engine.label, siblingList)
     return {
       source: { label: engine.label, topicStates: () => states },
       read,
@@ -6711,6 +6780,7 @@ export class LogSession {
       declaredCapabilities: this.#authorityView?.declaredCapabilities(authorityTimeMs),
       foldHeads: engine.foldHeads(),
       results: engine.getTopicResults(topic),
+      ...(domains === undefined ? {} : { domains }),
     }
   }
 
@@ -7843,16 +7913,85 @@ export class LogSession {
   }
 
   /** Before these are folded, onto such registers: the code that judges them is here, and their hooks are compiled, which a fold can't wait for. */
+  /** Lazily loaded Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`), null until an entry carries a `proof: ['zk', ...]` part. */
+  #zkRuntime: ZkSeatRuntime | null = null
+
   async #readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void> {
     await prepareAuthorityHooks({ entries, ...(registers === undefined ? {} : { registers }) })
     const decides = this.#shownCheck?.decides === undefined && (decidesMore(registers?.quorum ?? null) || entries.some(setsMore))
     if (this.#shownCheck === null && (decides || entries.some(needsSources))) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
     if (decides) this.#shownCheck = { ...this.#shownCheck!, decides: await import('./authority-decides.js') }
+    if (this.#zkRuntime === null && entries.some(e => e.shown.some(s => isZkShownProof(s.proof)))) {
+      this.#zkRuntime = await (await import('@chronolog/zk-seat')).loadZkSeat()
+    }
+    if (entries.some(e => e.shown.length > 0)) {
+      await preloadStateTree()
+    }
+  }
+
+  /**
+   * Compute candidate dual-blind salt-derived `once` marks (`BLAKE3_KEYED(K_TAG, rowSalt || context)`)
+   * for a private domain's outbox row `out/<receiver>/<id>` (empty for public domains).
+   */
+  privateOutboxMarks(
+    domain: string,
+    receiver: string,
+    id: string,
+    row: OutboxRow,
+    targetTopic: string,
+    ownLog: Uint8Array,
+  ): readonly Uint8Array[] {
+    const epochs = this.#states.epochs(domain)
+    if (epochs === null) return []
+    const context = outboxPurposeContext(['topic', targetTopic], { log: ownLog, domain, map: ['out', receiver] })
+    const out: Uint8Array[] = []
+    for (const epoch of epochs) {
+      let stateKey: PlaceKey
+      try { stateKey = this.#states.key(domain, epoch) } catch { continue }
+      const rowKey = deriveMapPlaceKey(stateKey, ['out', receiver, id])
+      const t0 = Tree.of({ entry: row.entry, source: row.source, author: row.author, payload: row.payload, ends: row.ends }, [rowKey])
+      try {
+        const t1 = t0.with([{ path: ['head'], record: row.head }])
+        if (t1 instanceof Tree) {
+          try {
+            const w = t1.prove(['head'])
+            const rowSalt = extractPrivatePathSalt(w, [])
+            if (rowSalt !== null) out.push(saltOnceMark(rowSalt, context))
+          } finally {
+            t1.release()
+          }
+        }
+      } finally {
+        t0.release()
+      }
+    }
+    return out
+  }
+
+  /**
+   * All candidate `OnceMarks` names for an outbox row: 1 standard mark for public domains, or
+   * salt-derived `ever/...` dual-blind marks (one per epoch key) for private domains.
+   */
+  outboxOnceMarkNames(sourceDomain: string, receiverKey: string, row: OutboxRow, targetTopic: string): readonly string[] {
+    const logBytes = hexToBytes(this.logId)
+    const place = `${this.logId}/${sourceDomain}`
+    const priv = this.privateOutboxMarks(sourceDomain, receiverKey, row.id, row, targetTopic, logBytes)
+    if (priv.length > 0) return priv.map(mark => markName({ place, mark, ends: null }))
+    return [markName({
+      place,
+      mark: onceMark(['topic', targetTopic], { log: logBytes, domain: sourceDomain, map: ['out', receiverKey], key: row.id }),
+      ends: row.ends,
+    })]
   }
 
   /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
   #foldLog(): Parameters<typeof foldEngineOptionsOf>[1] {
-    return { logId: this.logId, shown: this.#sources, ...(this.#genesis === null ? {} : { familyRootLogId: familyRootOf(this.#genesis) }) }
+    return {
+      logId: this.logId,
+      shown: this.#sources,
+      ...(this.#genesis === null ? {} : { familyRootLogId: familyRootOf(this.#genesis) }),
+      privateOutboxMarks: (domain, receiver, id, row, targetTopic, ownLog) => this.privateOutboxMarks(domain, receiver, id, row, targetTopic, ownLog),
+    }
   }
 
   /** An engine with the domain's programs and initial bindings, nothing applied. */
@@ -11077,7 +11216,8 @@ export class LogSession {
     const state = await this.#stateAsOf(domain, throughMs, authorityMs)
     if (state === 'later' || state === null) return state ?? never
     const { engine, count, positionMs, folded } = state
-    const root = engine.whole === engine ? this.#states.signedRoot(domain, engine.rows(), positionMs, this.#logRows(domain, count)) : null
+    const exportedRows = engine.whole === engine ? await this.#rowsWithExports(domain, engine, positionMs) : null
+    const root = exportedRows !== null ? this.#states.signedRoot(domain, exportedRows, positionMs, this.#logRows(domain, count)) : null
     return root === null && !folded ? 'later' : { root: root === null ? null : bytesToHex(root), folded }
   }
 
@@ -11102,6 +11242,28 @@ export class LogSession {
       await engine.mergeAdds()
       return { engine, count, positionMs, folded: !now }
     })
+  }
+
+  /** Cache of materialized state-tree exports keyed by `(topicStateKey, exportName)`. */
+  readonly #exportCache = new ExportCache()
+
+  /** Telemetry counters for state-tree export materialization cache hits/misses. */
+  exportCacheStats(): ExportCacheStats { return this.#exportCache.stats() }
+
+  /** Materializes any declared state-tree exports for `engine` at root/checkpoint time. */
+  async #rowsWithExports(domain: string, engine: DomainFoldEngine, positionMs: number): Promise<DomainRows> {
+    const programs = this.#modulePrograms
+    if (programs === null) return engine.rows()
+    return materializeDomainExports(
+      engine.rows(),
+      hash => programs.get(hash, domain),
+      async (topic, queryName, input) => {
+        const envelope = queryName === null ? input : (input !== null && typeof input === 'object' && !Array.isArray(input) && 'query' in (input as Record<string, unknown>) ? input : { query: queryName, arguments: input ?? {} })
+        const answer = await this.#answerOfModule(engine, domain, topic, envelope, positionMs)
+        return answer?.value ?? null
+      },
+      this.#exportCache,
+    )
   }
 
   /** What a chain of steps shown to this device came to, where that is later than what its authority says. */
@@ -13716,6 +13878,7 @@ export class LogSession {
       decide: domain => this.#decide(domain),
       logRows: (domain, count) => this.#logRows(domain, count),
       askFirst: (domain, ref, at, queries) => this.#askFirst(domain, ref, at, queries),
+      rowsWithExports: (domain, engine, positionMs) => this.#rowsWithExports(domain, engine, positionMs),
       caughtUp: (...args) => this.#caughtUp(...args),
       hasOwnUndecided: (domain, throughMs) => this.hasOwnUndecided(domain, throughMs),
       keepRefusals: (domain, throughMs) => this.#keepRefusals(domain, throughMs),

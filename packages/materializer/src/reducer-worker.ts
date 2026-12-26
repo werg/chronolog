@@ -464,13 +464,14 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         sandboxes.delete(message.sid)
         return
       case 'invoke': {
-        const call = (cas: ContentAddressedStore) => async (reads: Set<string>) => {
+        const call = (cas: ContentAddressedStore, domains?: ReducerInvocationInput['domains']) => async (reads: Set<string>) => {
           const entry = sandboxes.get(message.sid)
           if (entry === undefined) throw new Error('SANDBOX_DISPOSED')
           if (entry.sandbox instanceof Error) throw entry.sandbox
-          return entry.sandbox.invoke(decode(message.id, message.input, entry.mirror, cas, reads))
+          const decoded = decode(message.id, message.input, entry.mirror, cas, reads)
+          return entry.sandbox.invoke(domains === undefined ? decoded : { ...decoded, domains })
         }
-        if (message.loopback !== undefined) { await runLoopback(message.id, call(message.loopback.cas)); return }
+        if (message.loopback !== undefined) { await runLoopback(message.id, call(message.loopback.cas, message.loopback.domains)); return }
         const cas = casFor(message.cid)
         await jets.prepare(message.jets)
         await run(message.id, cas, call(cas))

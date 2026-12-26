@@ -6,10 +6,10 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { APPLY, DEADLINES_PER_COMMAND, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
-import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
+import { APPLY, DEADLINES_PER_COMMAND, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
+import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
-import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
@@ -23,6 +23,8 @@ export const PROGRAM_MAX_MEMORY_BYTES = 256 * 1024 * 1024
 /** A binding's program: what the fold runs, and what a session asks it for reads. */
 export interface ModuleProgram extends DomainProgram {
   readonly binding: BindRegister
+  /** Declarative state-tree exports configured on the binding (`config.exports`, docs/STATE_TREE.md §5). */
+  readonly exports?: Readonly<Record<string, TopicExportSpec>>
   /** Run the module's `query(state, input, ctx)` against a topic state. */
   query(state: unknown, input: unknown, options: ProgramQueryOptions): Promise<unknown>
 }
@@ -55,6 +57,8 @@ export interface ProgramQueryOptions extends ProgramReadContext {
   /** The results the queried topic keeps, for `ctx.results()`. */
   readonly results: readonly WriteResult[]
   readonly maxFuel?: number
+  /** Sibling domains exposed read-only via `ctx.domain(name)` during `query()` (never `reduce()`). */
+  readonly domains?: Readonly<Record<string, DomainReadSnapshot>>
 }
 
 export interface ModuleProgramOptions {
@@ -302,14 +306,20 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   const results = (binding.config as { results?: unknown } | null)?.results
   // `config.takesFrom`: the topics whose writes this one takes (kernel `DomainProgram.takesFrom`)
   const takesFrom = (binding.config as { takesFrom?: unknown } | null)?.takesFrom
+  // `config.takesOutboxFrom`: the cross-domain / cross-log senders whose outbox deliveries this topic accepts
+  const takesOutboxFrom = (binding.config as { takesOutboxFrom?: unknown } | null)?.takesOutboxFrom
   // `config.clockBehindMs`: how old the clock may be that a run saw (kernel `DomainProgram.clockBehindMs`)
   const clockBehindMs = (binding.config as { clockBehindMs?: unknown } | null)?.clockBehindMs
+  // `config.exports`: declarative state-tree exports (docs/STATE_TREE.md §5)
+  const exportsSpec = validateTopicExports((binding.config as { exports?: unknown } | null)?.exports)
   return {
     ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
     // `config.approves`: only entries whose author was asked (kernel `DomainProgram.approves`)
     ...((binding.config as { approves?: unknown } | null)?.approves === true ? { approves: true } : {}),
     ...(Array.isArray(takesFrom) && takesFrom.every((v): v is string => typeof v === 'string') ? { takesFrom } : {}),
+    ...(Array.isArray(takesOutboxFrom) && takesOutboxFrom.every((v): v is string => typeof v === 'string') ? { takesOutboxFrom } : {}),
     ...(Number.isSafeInteger(clockBehindMs) && (clockBehindMs as number) > 0 ? { clockBehindMs: clockBehindMs as number } : {}),
+    ...(exportsSpec !== null ? { exports: exportsSpec } : {}),
     hash: binding.programHash,
     parallel: true,
     wellFormed: true,
@@ -388,6 +398,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       }
       // `applies`: commands for other topics, which the fold hands them right after this part and checks (derived applies)
       const applies = rec['applies'] as unknown as readonly TopicCommands[] | undefined
+      // `outbox`: async cross-domain / cross-log messages committed under `out/<receiver>/<id>`
+      const outbox = rec['outbox'] as unknown as readonly OutboxEmission[] | undefined
       // `keep: true`: the state is as it was; `result`: what the command answers, which the topic keeps
       const { keep, result, deadline } = rec
       if (keep !== undefined && keep !== true) throw new ProgramRejectedError('vm:invalid_reducer_return', 'keep')
@@ -396,6 +408,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         ...(keep === true ? { keep: true } : {}),
         ...(result !== undefined ? { result } : {}),
         ...(applies !== undefined ? { applies } : {}),
+        ...(outbox !== undefined ? { outbox } : {}),
         ...(deadline === undefined ? res.deadlines === undefined ? {} : { deadlines: res.deadlines } : { deadlines: { set: [...res.deadlines?.set ?? [], ...timesOf(deadline)], relied: res.deadlines?.relied ?? [] } }),
       }
     },
@@ -404,6 +417,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       if (run === undefined) await opened()
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
+        domainLabel: queryOptions.label,
+        ...(queryOptions.domains === undefined ? {} : { domains: queryOptions.domains }),
         method: 'query',
         stateTopic: queryOptions.topic,
         results: queryOptions.results as unknown as JsonValue,
@@ -426,11 +441,29 @@ function timesOf(deadline: JsonValue): readonly number[] {
 }
 
 /** What a write shows of another log, for a program that takes JSON: bytes as lowercase hex, and a whole number beyond what JSON holds as text. */
-function givenJson({ of, root, by, rows }: Given): JsonValue {
+function givenJson({ of, root, by, rows, zk }: Given): JsonValue {
   const plain = (v: unknown): JsonValue => v instanceof Uint8Array ? bytesToHex(v) : typeof v === 'bigint' ? String(v) : Array.isArray(v) ? v.map(plain) : (v ?? null) as JsonValue
   return {
     of: plain(of), root: bytesToHex(root), by: by === null ? null : { throughMs: by.throughMs, authorityMs: by.authorityMs, step: { number: by.step.number, hash: by.step.hash }, weight: by.weight },
     rows: rows.map(({ path, found, value, taken }) => ({ path: plain(path), found, value: plain(value), taken: plain(taken) })),
+    ...(zk === undefined ? {} : {
+      zk: {
+        verifier: zk.verifier,
+        shape: zk.shape,
+        anchorPath: plain(zk.anchorPath),
+        depth: zk.depth,
+        listRoot: bytesToHex(zk.listRoot),
+        mark: bytesToHex(zk.mark),
+        scope: bytesToHex(zk.scope),
+        cohortsMask: String(zk.cohortsMask),
+        validAtMinute: zk.validAtMinute,
+        least: String(zk.least),
+        msgKind: zk.msgKind,
+        to: zk.to,
+        purpose: bytesToHex(zk.purpose),
+        taken: plain(zk.taken),
+      },
+    }),
   }
 }
 
@@ -490,6 +523,31 @@ export class ModulePrograms {
   /** Every program created so far for `domain`'s bindings. */
   *ofDomain(domain: string): IterableIterator<LogProgram> {
     for (const program of this.#programs.values()) if (program.binding.domain === domain) yield program
+  }
+
+  /** Lazy nested-query bindings for `domain`, used by read-only cross-domain `ctx.domain(d).query()`. */
+  bindingsFor(domain: string, programs: ReadonlyMap<string, string>): ReducerInvocationInput['topicBindings'] {
+    type Nested = NonNullable<ReducerInvocationInput['topicBindings']>[string]
+    const cache = new Map<string, Nested>()
+    const lookup = (topic: string): Nested | undefined => {
+      const hash = programs.get(topic)
+      if (hash === undefined) return undefined
+      let known = cache.get(hash)
+      if (known === undefined) {
+        const prog = this.get(hash, domain)
+        if (prog === undefined || isBatch(prog)) return undefined
+        const b = this.#runs(prog.binding)
+        known = {
+          module: b.module,
+          export: b.exportName,
+          ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
+          imports: b.imports,
+        }
+        cache.set(hash, known)
+      }
+      return known
+    }
+    return lazyRecord({ has: topic => lookup(topic) !== undefined, names: () => programs.keys(), get: topic => lookup(topic)! })
   }
 
   /** Content hashes of the binding's module and import targets absent from the CAS, and of what a batch program begins with. */

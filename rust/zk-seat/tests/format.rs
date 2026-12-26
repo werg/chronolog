@@ -36,8 +36,9 @@ fn a_list_of_seats_has_the_root_that_the_tree_gives_it() {
 
 #[test]
 fn the_table_comes_to_the_same_root_and_mark() {
-    for kind in ["seat", "message", "total", "lasting"] {
+    for kind in ["seat", "message", "total", "lasting", "map_message", "balance"] {
         for private in [true, false] {
+            if !private && matches!(kind, "message" | "map_message" | "balance") { continue }
             for depth in [6, 10, 17] {
                 let (shape, public, secret) = sample(kind, depth, private);
                 let (_, root, mark) = trace::<Val>(shape, &public, &secret);
@@ -52,7 +53,7 @@ fn the_table_comes_to_the_same_root_and_mark() {
 #[cfg(not(debug_assertions))]
 fn bytes_in_proof_out() {
     use chronolog_zk_seat::ffi::*;
-    for (kind, private) in [(0, 0), (1, 1), (2, 0), (2, 1), (3, 0)] {
+    for (kind, private) in [(0, 0), (1, 1), (2, 0), (2, 1), (3, 0), (4, 1), (5, 1)] {
         let size = shown_sample(kind, 6, private);
         let input = unsafe { std::slice::from_raw_parts(shown_at(), size) }.to_vec();
         let proof = prove(&input).expect("a proof");
@@ -86,4 +87,19 @@ fn seats_match_chronolog_state_tree_vectors() {
     assert_eq!(seat_mark(&secret, &purpose0, 7), from_hex("64467bc3c978389040c686232c7c023c8dbbd04280ce028caeaf278562dae1b8"));
     let purpose2 = from_hex("a2fa55a799fc99cef0df801cb60aa82e2f03e8fb73ba52bfcb6f9d543673266a");
     assert_eq!(seat_mark(&stays, &purpose2, u32::MAX), from_hex("8cf23b0014a0ea4752fa0f1061b74613862fcaec88cb7a328f4152f295e29b99"));
+}
+
+#[test]
+fn outbox_row_head_fits_row_map_depth_for_six_fields() {
+    use chronolog_zk_seat::plan::ROW_MAP_DEPTH;
+    let hp = layout::place(&layout::text("head"));
+    let others = ["author", "ends", "entry", "payload", "source"];
+    let mut max_common = 0usize;
+    for name in others {
+        let p = layout::place(&layout::text(name));
+        let mut d = 0usize;
+        while d < 256 && layout::turn(&hp, d) == layout::turn(&p, d) { d += 1; }
+        if d + 1 > max_common { max_common = d + 1; }
+    }
+    assert!(max_common <= ROW_MAP_DEPTH, "head depth {max_common} exceeds ROW_MAP_DEPTH={ROW_MAP_DEPTH}");
 }

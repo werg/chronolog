@@ -16,7 +16,7 @@ pub use word::{Made, Seen, Word};
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use chronolog_signers::{hash::*, Id};
-use chronolog_tree::{layout, Answer, Kind, Limits, Store};
+use chronolog_tree::{hash as tree_hash, keys as tree_keys, layout, Answer, Kind, Limits, Store};
 use sha2::{Digest, Sha256};
 use value::{Item, Value};
 
@@ -24,7 +24,19 @@ use value::{Item, Value};
 pub const SIGNATURE_CONTEXT: &[u8] = b"chronolog/ML-DSA-65/v1";
 /// ML-DSA-65 with `SIGNATURE_CONTEXT`: the key, the message, the signature.
 pub type Verify<'v> = &'v dyn Fn(&[u8], &[u8], &[u8]) -> bool;
+/// Pinned ZK verifier callback `(verifier, statement, stark)`: returns `Ok(true)` if valid, `Ok(false)` if proof fails, or `Err(Refused::Kind)` if unlisted.
+pub type VerifyZk<'z> = &'z dyn Fn(&str, &[u8], &[u8]) -> Result<bool, Refused>;
 pub(crate) type Keys<'a> = BTreeMap<Id, &'a [u8]>;
+
+/// Same-log signer context for sibling-domain `shown` (`of: ['self', domain]`).
+pub struct SelfContext<'s> {
+    pub log: Id,
+    pub state: &'s chronolog_signers::State,
+    pub allowed_domains: Option<&'s [String]>,
+}
+
+const MAX_AHEAD_MS: u64 = 5 * 60_000;
+const ZK_STATEMENT_BYTES: usize = 171;
 
 pub const MAX_ROWS: usize = 64;
 const KEY: usize = 1952;
@@ -86,8 +98,22 @@ pub struct Of {
 pub enum Source {
     Named(String),
     Log(Of),
+    /// A sibling domain of the same log (`of: ['self', domain]`, docs/CROSS_DOMAIN.md §2.1).
+    SelfDomain(String),
     /// The root is nobody's word, and whoever reads it compares it.
     Nobody,
+}
+/// Verified zero-knowledge statement summary (`proof: ['zk', ...]`, docs/CROSS_DOMAIN.md §4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GivenZk {
+    pub verifier: String,
+    pub shape: u8,
+    pub depth: u8,
+    pub anchor_path: Vec<u8>,
+    pub list_root: Id,
+    pub mark: Id,
+    pub scope: Id,
+    pub taken: Option<Vec<u8>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Found {
@@ -123,6 +149,23 @@ pub struct Taken {
     /// What the source's record is after it. If it `ended` by this, it is to be kept, and nothing else goes by the entry.
     pub record: Option<Record>,
     pub takes: Vec<Take>,
+    /// Present when this `shown` part carried a verified zero-knowledge STARK proof (`proof: ['zk', ...]`).
+    pub zk: Option<GivenZk>,
+}
+
+struct ZkPart<'i, 'a> {
+    verifier: &'a str,
+    statement: &'a [u8],
+    stark: &'a [u8],
+    anchor_path: Vec<Vec<u8>>,
+    anchor_item: &'i Item<'a>,
+    anchor_witness: &'a [u8],
+    anchor_salt: Option<Id>,
+}
+
+enum ProofPart<'i, 'a> {
+    Open(&'a [u8]),
+    Zk(ZkPart<'i, 'a>),
 }
 
 struct Asked<'i, 'a> {
@@ -138,6 +181,18 @@ pub fn take(
     at: Option<u64>,
     verify: Verify,
 ) -> Result<Taken, Error> {
+    take_with(bytes, record, at, verify, None, None)
+}
+
+/// Extended `take` supporting sibling-domain `of: ['self', domain]` (`self_ctx`) and zero-knowledge `proof: ['zk', ...]` (`verify_zk`).
+pub fn take_with(
+    bytes: &[u8],
+    record: Option<&Record>,
+    at: Option<u64>,
+    verify: Verify,
+    self_ctx: Option<SelfContext<'_>>,
+    verify_zk: Option<VerifyZk<'_>>,
+) -> Result<Taken, Error> {
     let whole = value::read(bytes).ok_or(Refused::Form)?;
     let [part, keys] = whole.items().ok_or(Refused::Form)?;
     let keys = keys_of(keys.list().ok_or(Refused::Form)?);
@@ -145,10 +200,40 @@ pub fn take(
     let paths = || rows.iter().map(|r| &r.path);
     let (from, by, record) = match &of {
         // Without a source nobody could tell whether it was taken before
-        Source::Nobody if rows.iter().any(|r| r.taker.is_some()) => {
+        Source::Nobody if matches!(proof, ProofPart::Open(_)) && rows.iter().any(|r| r.taker.is_some()) => {
             return Err(Refused::Source.into())
         }
         Source::Nobody => (None, None, None),
+        Source::SelfDomain(domain) => {
+            let ctx = self_ctx.ok_or(Refused::Source)?;
+            if let Some(allowed) = ctx.allowed_domains {
+                if !allowed.iter().any(|d| d == domain) {
+                    return Err(Refused::Source.into());
+                }
+            }
+            let target = Of {
+                log: ctx.log,
+                domain: domain.clone(),
+            };
+            let w = word::read_self(&target, &root, ctx.state, word, &keys, verify)?;
+            if let Some(at_ms) = at {
+                if w.through_ms > at_ms.saturating_add(MAX_AHEAD_MS) {
+                    return Err(Refused::Early.into());
+                }
+            }
+            let step = w.through[w.through.len() - 1].step;
+            (
+                Some(target),
+                Some(Root {
+                    root,
+                    through_ms: w.through_ms,
+                    authority_ms: w.authority_ms,
+                    step,
+                    weight: w.weight,
+                }),
+                None,
+            )
+        }
         Source::Log(log) => {
             let word = word::read(log, &root, word, &keys, verify)?;
             // Nobody here knows any later step
@@ -177,24 +262,150 @@ pub fn take(
                 record.take(root, &word, at)?
             };
             if record.ended.is_none() {
-                record.fits(paths(), at)?;
+                match &proof {
+                    ProofPart::Open(_) => record.fits(paths(), at)?,
+                    ProofPart::Zk(zk) => record.fits(core::iter::once(&zk.anchor_path), at)?,
+                }
             }
             (Some(record.rule.of.clone()), Some(by), Some(record))
         }
     };
-    let (rows, ends) = read_rows(&root, &rows, proof)?;
     let ended = record.as_ref().is_some_and(|r| r.ended.is_some());
-    let takes = from
-        .filter(|_| !ended)
-        .map_or(Ok(Vec::new()), |from| takes(&from, &rows, ends, at))?;
-    Ok(Taken {
-        of,
-        root,
-        by,
-        rows,
-        record,
-        takes,
-    })
+    match proof {
+        ProofPart::Open(open_bytes) => {
+            let (rows, ends) = read_rows(&root, &rows, open_bytes)?;
+            let takes = from
+                .filter(|_| !ended)
+                .map_or(Ok(Vec::new()), |from| takes(&from, &rows, ends, at, open_bytes))?;
+            Ok(Taken {
+                of,
+                root,
+                by,
+                rows,
+                record,
+                takes,
+                zk: None,
+            })
+        }
+        ProofPart::Zk(zk) => {
+            let (given_zk, zk_takes) = read_zk(&root, &rows, &zk, from.as_ref(), ended, verify_zk)?;
+            Ok(Taken {
+                of,
+                root,
+                by,
+                rows: Vec::new(),
+                record,
+                takes: zk_takes,
+                zk: Some(given_zk),
+            })
+        }
+    }
+}
+
+fn read_zk(
+    root: &Id,
+    asked: &[Asked],
+    zk: &ZkPart,
+    from: Option<&Of>,
+    ended: bool,
+    verify_zk: Option<VerifyZk<'_>>,
+) -> Result<(GivenZk, Vec<Take>), Error> {
+    if asked.len() > 1 {
+        return Err(Refused::Form.into());
+    }
+    let taker = asked.first().and_then(|r| r.taker);
+    if taker.is_some() && from.is_none() {
+        return Err(Refused::Source.into());
+    }
+    let shape = zk.statement[0];
+    let depth = zk.statement[1];
+    let priv_flag = zk.statement[2];
+    let (max_depth, is_map) = match shape {
+        0 | 3 => (32, false),
+        1 | 2 => (48, false),
+        4 => (52, true),
+        5 => (55, true),
+        _ => return Err(Refused::Form.into()),
+    };
+    if depth < 1 || depth > max_depth || priv_flag > 1 || (is_map && priv_flag != 1) {
+        return Err(Refused::Form.into());
+    }
+    let list_root: Id = zk.statement[3..35].try_into().map_err(|_| Refused::Form)?;
+    let mark: Id = zk.statement[35..67].try_into().map_err(|_| Refused::Form)?;
+    let scope: Id = zk.statement[67..99].try_into().map_err(|_| Refused::Form)?;
+
+    // Open anchor witness under `root` and bind container digest to `list_root`
+    let fail = |error| {
+        if error == chronolog_tree::Error::Memory {
+            Error::Memory
+        } else {
+            Refused::Proof.into()
+        }
+    };
+    let mut store = Store::default();
+    let tree = store
+        .open_witness(root, zk.anchor_witness, limits(core::iter::once(&zk.anchor_path)))
+        .map_err(fail)?;
+    let answer = store.get(tree, &zk.anchor_path).map_err(fail)?;
+    let expected_kind = if is_map { Kind::Map } else { Kind::List };
+    let (container_digest, count) = match answer {
+        Answer::Container(digest, kind, count) if kind == expected_kind && count >= 1 => {
+            (digest, count)
+        }
+        _ => return Err(Refused::Proof.into()),
+    };
+    let raw_top = layout::top(&list_root, expected_kind, count);
+    let expected = match zk.anchor_salt {
+        Some(salt) => layout::blind(&salt, &raw_top),
+        None => raw_top,
+    };
+    if container_digest != expected {
+        return Err(Refused::Proof.into());
+    }
+    // Dual-blind nullifier unity for `Shape::MapMessage` over `out/<receiver>`:
+    // `scope` must bind to `(taker, [log, domain], anchor_path)`.
+    if shape == 4 {
+        if let (Some(taker_item), Some(of)) = (taker, from) {
+            if zk.anchor_path.first().map(|s| s.as_slice()) == Some(layout::text("out").as_slice())
+            {
+                let expected_ctx = outbox_context(taker_item.raw, of, zk.anchor_item.raw);
+                if scope != expected_ctx {
+                    return Err(Refused::Proof.into());
+                }
+            }
+        }
+    }
+
+    let checker = verify_zk.ok_or(Refused::Kind)?;
+    match checker(zk.verifier, zk.statement, zk.stark) {
+        Ok(true) => {}
+        Ok(false) => return Err(Refused::Proof.into()),
+        Err(code) => return Err(code.into()),
+    }
+
+    let mut zk_takes = Vec::new();
+    if let (Some(_taker_item), Some(of)) = (taker, from) {
+        if !ended {
+            zk_takes.push(Take {
+                of: of.clone(),
+                mark,
+                ends: None,
+            });
+        }
+    }
+    Ok((
+        GivenZk {
+            verifier: zk.verifier.into(),
+            shape,
+            depth,
+            anchor_path: zk.anchor_item.raw.into(),
+            list_root,
+            mark,
+            scope,
+            taken: taker.map(|t| t.raw.into()),
+        },
+        zk_takes,
+    ))
 }
 
 /// The whole keys that came with it, by their ids.
@@ -216,24 +427,29 @@ fn keys_of<'a>(sent: &[Item<'a>]) -> Keys<'a> {
     sent.iter().filter_map(id).collect()
 }
 
-type Form<'i, 'a> = (Source, Id, &'i Item<'a>, Vec<Asked<'i, 'a>>, &'a [u8]);
+type Form<'i, 'a> = (Source, Id, &'i Item<'a>, Vec<Asked<'i, 'a>>, ProofPart<'i, 'a>);
 fn form<'i, 'a>(part: &'i Item<'a>) -> Option<Form<'i, 'a>> {
     let [_name, of, root, word, rows, proof] = part.items()?;
     let of = match &of.value {
         Value::Null => Source::Nobody,
         Value::Text(name) if !name.is_empty() => Source::Named((*name).into()),
         _ => {
-            let [log, domain] = of.items()?;
-            Source::Log(Of {
-                log: log.digest()?,
-                domain: domain.text().filter(|d| !d.is_empty())?.into(),
-            })
+            let [first, domain] = of.items()?;
+            let domain: String = domain.text().filter(|d| !d.is_empty())?.into();
+            if first.text() == Some("self") {
+                Source::SelfDomain(domain)
+            } else {
+                Source::Log(Of {
+                    log: first.digest()?,
+                    domain,
+                })
+            }
         }
     };
     // Without a record there is nothing that could hold the root, and nobody's word needs none
     let fits = match of {
         Source::Nobody => word.is_null(),
-        Source::Log(_) => word.list().is_some(),
+        Source::Log(_) | Source::SelfDomain(_) => word.list().is_some(),
         Source::Named(_) => word.is_null() || word.list().is_some(),
     };
     let rows = rows.list().filter(|rows| fits && rows.len() <= MAX_ROWS)?;
@@ -252,7 +468,35 @@ fn form<'i, 'a>(part: &'i Item<'a>) -> Option<Form<'i, 'a>> {
     if rows.iter().enumerate().any(twice) {
         return None;
     }
-    Some((of, root.digest()?, word, rows, proof.bytes()?))
+    let proof_part = if let Some(b) = proof.bytes() {
+        ProofPart::Open(b)
+    } else {
+        let [kind, verifier, statement, stark, anchor_item, anchor_witness, anchor_salt] =
+            proof.items()?;
+        if kind.text() != Some("zk") {
+            return None;
+        }
+        let verifier = verifier
+            .text()
+            .filter(|v| !v.is_empty() && v.len() <= 128)?;
+        let statement = statement
+            .bytes()
+            .filter(|s| s.len() == ZK_STATEMENT_BYTES)?;
+        let stark = stark.bytes().filter(|s| !s.is_empty())?;
+        let anchor_path = anchor_item.path()?;
+        let anchor_witness = anchor_witness.bytes().filter(|w| !w.is_empty())?;
+        let anchor_salt = anchor_salt.or_null(Item::digest)?;
+        ProofPart::Zk(ZkPart {
+            verifier,
+            statement,
+            stark,
+            anchor_path,
+            anchor_item,
+            anchor_witness,
+            anchor_salt,
+        })
+    };
+    Some((of, root.digest()?, word, rows, proof_part))
 }
 
 /// The most that an honest proof of these paths takes, as `pathLimits` in packages/state-tree has it.
@@ -385,7 +629,14 @@ fn read_rows(root: &Id, asked: &[Asked], proof: &[u8]) -> Result<(Vec<Row>, Vec<
     Ok((rows, ends))
 }
 
-fn takes(of: &Of, rows: &[Row], ends: Vec<Found>, at: Option<u64>) -> Result<Vec<Take>, Error> {
+fn takes(
+    of: &Of,
+    rows: &[Row],
+    ends: Vec<Found>,
+    at: Option<u64>,
+    open_bytes: &[u8],
+) -> Result<Vec<Take>, Error> {
+    let is_private_witness = open_bytes.first() == Some(&1);
     let taken = rows
         .iter()
         .filter_map(|r| Some((&r.path, r.taken.as_ref()?)));
@@ -401,6 +652,28 @@ fn takes(of: &Of, rows: &[Row], ends: Vec<Found>, at: Option<u64>) -> Result<Vec
         if ends.zip(at).is_some_and(|(ends, at)| at > ends) {
             return Err(Refused::Old.into());
         }
+        // Dual-blind nullifier unity for private `out/<receiver>/<id>` rows (`PROOFS_BY_DESIGN.md §3.3`)
+        if is_private_witness {
+            if let Some(parsed_path) = value::read(path).and_then(|p| p.path()) {
+                if parsed_path.len() == 3 && parsed_path[0] == layout::text("out") {
+                    let row_salt = extract_private_path_salt(open_bytes, &parsed_path)
+                        .ok_or(Refused::Proof)?;
+                    let path_item = value::read(path).ok_or(Refused::Form)?;
+                    let map_cbor = path_item
+                        .list()
+                        .map(|items| list(items[..2].iter().map(|s| s.raw.into()).collect()))
+                        .ok_or(Refused::Form)?;
+                    let ctx = outbox_context(taker, of, &map_cbor);
+                    let mark = tree_hash::pair(&tree_keys::TAG, &row_salt, &ctx);
+                    out.push(Take {
+                        of: of.clone(),
+                        mark,
+                        ends: None,
+                    });
+                    continue;
+                }
+            }
+        }
         out.push(Take {
             of: of.clone(),
             mark: once_mark(taker, of, path).ok_or(Refused::Form)?,
@@ -408,6 +681,142 @@ fn takes(of: &Of, rows: &[Row], ends: Vec<Found>, at: Option<u64>) -> Result<Vec
         });
     }
     Ok(out)
+}
+
+fn outbox_context(taker: &[u8], of: &Of, map_cbor: &[u8]) -> Id {
+    let source = list(alloc::vec![bytes(&of.log), text(&of.domain)]);
+    let what = list(alloc::vec![taker.into(), source, map_cbor.into()]);
+    entry::plain(&what)
+}
+
+/// Extract the 32-byte blind salt of the node at `path` from a private state-tree witness (`witness[0] == 1`).
+fn extract_private_path_salt(witness: &[u8], path: &[Vec<u8>]) -> Option<Id> {
+    if witness.first() != Some(&1) {
+        return None;
+    }
+    let mut at = 1usize;
+    fn take<'a>(buf: &'a [u8], at: &mut usize, n: usize) -> Option<&'a [u8]> {
+        let end = at.checked_add(n)?;
+        let slice = buf.get(*at..end)?;
+        *at = end;
+        Some(slice)
+    }
+    fn walk_place(buf: &[u8], at: &mut usize, path: &[Vec<u8>]) -> Option<Option<Id>> {
+        let tag = take(buf, at, 1)?[0];
+        if tag == 0 {
+            take(buf, at, 32)?;
+            return Some(None);
+        }
+        let salt: Id = take(buf, at, 32)?.try_into().ok()?;
+        let found_here = if path.is_empty() { Some(salt) } else { None };
+        let deeper = match tag {
+            1 => {
+                let len = u32::from_le_bytes(take(buf, at, 4)?.try_into().ok()?) as usize;
+                take(buf, at, len)?;
+                None
+            }
+            2 => {
+                take(buf, at, 64)?;
+                None
+            }
+            3 => {
+                let _count = u64::from_le_bytes(take(buf, at, 8)?.try_into().ok()?);
+                let target_place = path.first().map(|s| layout::place(s));
+                let rest = if path.is_empty() { path } else { &path[1..] };
+                walk_map(buf, at, target_place.as_ref(), rest)?
+            }
+            4 => {
+                let count = u64::from_le_bytes(take(buf, at, 8)?.try_into().ok()?);
+                if count == 0 {
+                    None
+                } else {
+                    let levels = layout::depth(count);
+                    let target_idx = path.first().and_then(|s| layout::index(s, count));
+                    let rest = if path.is_empty() { path } else { &path[1..] };
+                    walk_list(buf, at, levels, 0, count, target_idx, rest)?
+                }
+            }
+            5 | 6 => {
+                take(buf, at, 8 + 32)?;
+                None
+            }
+            _ => return None,
+        };
+        Some(found_here.or(deeper))
+    }
+    fn walk_map(
+        buf: &[u8],
+        at: &mut usize,
+        target: Option<&Id>,
+        rest: &[Vec<u8>],
+    ) -> Option<Option<Id>> {
+        let tag = take(buf, at, 1)?[0];
+        match tag {
+            0 => {
+                take(buf, at, 32)?;
+                Some(None)
+            }
+            7 => Some(None),
+            8 => {
+                let place: Id = take(buf, at, 32)?.try_into().ok()?;
+                let match_leaf = target.is_some_and(|t| *t == place);
+                if match_leaf {
+                    walk_place(buf, at, rest)
+                } else {
+                    // Skip subtree cleanly
+                    walk_place(buf, at, &[alloc::vec![0xff]])?;
+                    Some(None)
+                }
+            }
+            9 => {
+                let left = walk_map(buf, at, target, rest)?;
+                let right = walk_map(buf, at, target, rest)?;
+                Some(left.or(right))
+            }
+            _ => None,
+        }
+    }
+    fn walk_list(
+        buf: &[u8],
+        at: &mut usize,
+        level: u32,
+        start: u64,
+        count: u64,
+        target: Option<u64>,
+        rest: &[Vec<u8>],
+    ) -> Option<Option<Id>> {
+        if level == 0 {
+            return if target == Some(start) {
+                walk_place(buf, at, rest)
+            } else {
+                walk_place(buf, at, &[alloc::vec![0xff]])?;
+                Some(None)
+            };
+        }
+        let tag = take(buf, at, 1)?[0];
+        match tag {
+            0 => {
+                take(buf, at, 32)?;
+                Some(None)
+            }
+            9 => {
+                let half = 1u64 << (level - 1);
+                let left = walk_list(buf, at, level - 1, start, count, target, rest)?;
+                let right = if start + half < count {
+                    walk_list(buf, at, level - 1, start + half, count, target, rest)?
+                } else {
+                    None
+                };
+                Some(left.or(right))
+            }
+            _ => None,
+        }
+    }
+    let res = walk_place(witness, &mut at, path)?;
+    if at != witness.len() {
+        return None;
+    }
+    res
 }
 
 /// What a domain keeps of a row it took once (docs/ENTRY_FORMAT.md §3). `taker` and `path` in CBOR.
@@ -437,6 +846,7 @@ impl Taken {
         let of = match &self.of {
             Source::Named(name) => text(name),
             Source::Log(of) => list(alloc::vec![bytes(&of.log), text(&of.domain)]),
+            Source::SelfDomain(domain) => list(alloc::vec![text("self"), text(domain)]),
             Source::Nobody => alloc::vec![NULL],
         };
         let by = or_null(&self.by, |r| {
@@ -492,5 +902,236 @@ impl Taken {
             ("record", or_null(&self.record, Record::write)),
             ("takes", list(self.takes.iter().map(take).collect())),
         ])
+    }
+}
+
+#[cfg(test)]
+mod cross_domain_tests {
+    use super::*;
+    use chronolog_tree::{Edit, What};
+
+    #[test]
+    fn zk_proof_binds_container_root_and_rejects_tampering() {
+        let mut store = Store::default();
+        let rec0 = [0x11u8; 64];
+        let rec1 = [0x22u8; 64];
+        let initial_cbor = fields([("seats", list(Vec::new()))]);
+        let base = store.build(&initial_cbor, None).unwrap();
+        let p0 = alloc::vec![
+            layout::text("seats"),
+            chronolog_tree::cbor::key_step(&number(0)).unwrap(),
+        ];
+        let p1 = alloc::vec![
+            layout::text("seats"),
+            chronolog_tree::cbor::key_step(&number(1)).unwrap(),
+        ];
+        let root = store
+            .edit(
+                base,
+                &[
+                    Edit {
+                        path: &p0,
+                        what: What::Record(&rec0),
+                    },
+                    Edit {
+                        path: &p1,
+                        what: What::Record(&rec1),
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+        let root_digest = store.digest(root);
+        let anchor_path = alloc::vec![layout::text("seats")];
+        let anchor_witness = store.prove(root, &anchor_path, false).unwrap();
+
+        // Compute bare 2-element list root matching `K_list_inner(K_record(rec0), K_record(rec1))`
+        let d0 = layout::record(&rec0);
+        let d1 = layout::record(&rec1);
+        let list_root = chronolog_tree::hash::pair(&chronolog_tree::keys::LIST_INNER, &d0, &d1);
+        let mark = [0xabu8; 32];
+        let scope = [0xcdu8; 32];
+
+        let mut stmt = alloc::vec![0u8; ZK_STATEMENT_BYTES];
+        stmt[0] = 0; // Seat
+        stmt[1] = 1; // depth = 1
+        stmt[2] = 0; // public
+        stmt[3..35].copy_from_slice(&list_root);
+        stmt[35..67].copy_from_slice(&mark);
+        stmt[67..99].copy_from_slice(&scope);
+
+        let anchor_cbor = list(alloc::vec![text("seats")]);
+        let zk_proof = list(alloc::vec![
+            text("zk"),
+            text("zk-shown"),
+            bytes(&stmt),
+            bytes(&[0x99u8; 8]),
+            anchor_cbor.clone(),
+            bytes(&anchor_witness),
+            alloc::vec![NULL],
+        ]);
+        let part = list(alloc::vec![
+            text("shown/0"),
+            alloc::vec![NULL],
+            bytes(&root_digest),
+            alloc::vec![NULL],
+            list(alloc::vec![list(alloc::vec![anchor_cbor, alloc::vec![NULL]])]),
+            zk_proof,
+        ]);
+        let packet = list(alloc::vec![part, list(Vec::new())]);
+        let always_no: Verify = &|_, _, _| false;
+        let ok_zk: VerifyZk = &|v, _, _| {
+            if v == "zk-shown" {
+                Ok(true)
+            } else {
+                Err(Refused::Kind)
+            }
+        };
+
+        let taken = take_with(&packet, None, None, always_no, None, Some(ok_zk)).unwrap();
+        let zk = taken.zk.expect("zk summary present");
+        assert_eq!(zk.verifier, "zk-shown");
+        assert_eq!(zk.list_root, list_root);
+        assert_eq!(zk.mark, mark);
+
+        // Unlisted verifier returns Refused::Kind
+        let unlisted: VerifyZk = &|_, _, _| Err(Refused::Kind);
+        assert_eq!(
+            take_with(&packet, None, None, always_no, None, Some(unlisted)).unwrap_err(),
+            Error::Refused(Refused::Kind)
+        );
+
+        // Tampered list_root inside statement fails anchor container binding with Refused::Proof
+        let mut bad_stmt = stmt.clone();
+        bad_stmt[3] ^= 0xff;
+        let bad_zk = list(alloc::vec![
+            text("zk"),
+            text("zk-shown"),
+            bytes(&bad_stmt),
+            bytes(&[0x99u8; 8]),
+            list(alloc::vec![text("seats")]),
+            bytes(&anchor_witness),
+            alloc::vec![NULL],
+        ]);
+        let bad_part = list(alloc::vec![
+            text("shown/0"),
+            alloc::vec![NULL],
+            bytes(&root_digest),
+            alloc::vec![NULL],
+            list(alloc::vec![list(alloc::vec![
+                list(alloc::vec![text("seats")]),
+                alloc::vec![NULL]
+            ])]),
+            bad_zk,
+        ]);
+        let bad_packet = list(alloc::vec![bad_part, list(Vec::new())]);
+        assert_eq!(
+            take_with(&bad_packet, None, None, always_no, None, Some(ok_zk)).unwrap_err(),
+            Error::Refused(Refused::Proof)
+        );
+    }
+
+    #[test]
+    fn padded_map_zk_and_private_outbox_salt_extraction_match() {
+        use chronolog_tree::Key;
+
+        let mut store = Store::default();
+        let root_key = Key::root(&[7u8; 32]);
+
+        // Private tree with `out/recv/row1 = { ends: null }`
+        // Canonical CBOR map: { "out": { "recv": { "row1": { "ends": null } } } }
+        let tree_cbor = [
+            &[0xa1][..],
+            &text("out"),
+            &[0xa1],
+            &text("recv"),
+            &[0xa1],
+            &text("row1"),
+            &[0xa1],
+            &text("ends"),
+            &[0xf6],
+        ]
+        .concat();
+        let tree = store.build(&tree_cbor, Some(&root_key)).unwrap();
+        let root_digest = store.digest(tree);
+
+        // Prove `out/recv/row1` privately and verify `extract_private_path_salt` finds the exact row salt!
+        let p_row = [layout::text("out"), layout::text("recv"), layout::text("row1")];
+        let row_witness = store.prove(tree, &p_row, false).unwrap();
+        let row_salt = extract_private_path_salt(&row_witness, &p_row).expect("row salt found");
+        assert_ne!(row_salt, [0u8; 32]);
+
+        // Prove `out/recv` anchor for Shape::MapMessage (`shape=4, priv=1`) and Shape::Balance (`shape=5, priv=1`)
+        let p_map = [layout::text("out"), layout::text("recv")];
+        let anchor_witness = store.prove(tree, &p_map, false).unwrap();
+        let anchor_salt = extract_private_path_salt(&anchor_witness, &p_map).expect("map salt");
+        // Compute bare inner root of `out/recv` (1 leaf: `row1`)
+        let Answer::Container(row_digest, Kind::Map, 1) = store.get(tree, &p_row).unwrap() else {
+            panic!("expected row map");
+        };
+        let map_root = tree_hash::pair(&tree_keys::MAP_LEAF, &layout::place(&layout::text("row1")), &row_digest);
+
+        let mut stmt = alloc::vec![0u8; ZK_STATEMENT_BYTES];
+        stmt[0] = 5; // Balance
+        stmt[1] = 8; // depth = 8
+        stmt[2] = 1; // private
+        stmt[3..35].copy_from_slice(&map_root);
+        stmt[119] = 1; // least = 1
+
+        let anchor_cbor = list(alloc::vec![text("out"), text("recv")]);
+        let zk_proof = list(alloc::vec![
+            text("zk"),
+            text("zk-shown"),
+            bytes(&stmt),
+            bytes(&[0x55u8; 8]),
+            anchor_cbor.clone(),
+            bytes(&anchor_witness),
+            bytes(&anchor_salt),
+        ]);
+        let part = list(alloc::vec![
+            text("shown/0"),
+            alloc::vec![NULL],
+            bytes(&root_digest),
+            alloc::vec![NULL],
+            list(alloc::vec![list(alloc::vec![anchor_cbor, alloc::vec![NULL]])]),
+            zk_proof,
+        ]);
+        let packet = list(alloc::vec![part, list(Vec::new())]);
+        let always_no: Verify = &|_, _, _| false;
+        let ok_zk: VerifyZk = &|v, _, _| if v == "zk-shown" { Ok(true) } else { Err(Refused::Kind) };
+
+        let taken = take_with(&packet, None, None, always_no, None, Some(ok_zk)).unwrap();
+        let zk = taken.zk.expect("map zk summary");
+        assert_eq!(zk.shape, 5);
+        assert_eq!(zk.list_root, map_root);
+
+        // Wrong anchor salt MUST fail with Refused::Proof
+        let mut bad_salt = anchor_salt;
+        bad_salt[0] ^= 0xff;
+        let bad_zk = list(alloc::vec![
+            text("zk"),
+            text("zk-shown"),
+            bytes(&stmt),
+            bytes(&[0x55u8; 8]),
+            list(alloc::vec![text("out"), text("recv")]),
+            bytes(&anchor_witness),
+            bytes(&bad_salt),
+        ]);
+        let bad_part = list(alloc::vec![
+            text("shown/0"),
+            alloc::vec![NULL],
+            bytes(&root_digest),
+            alloc::vec![NULL],
+            list(alloc::vec![list(alloc::vec![
+                list(alloc::vec![text("out"), text("recv")]),
+                alloc::vec![NULL]
+            ])]),
+            bad_zk,
+        ]);
+        let bad_packet = list(alloc::vec![bad_part, list(Vec::new())]);
+        assert_eq!(
+            take_with(&bad_packet, None, None, always_no, None, Some(ok_zk)).unwrap_err(),
+            Error::Refused(Refused::Proof)
+        );
     }
 }

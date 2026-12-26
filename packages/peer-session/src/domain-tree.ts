@@ -23,10 +23,11 @@ import { bytesToHex, concatBytes, equalBytes, hexToBytes, isTemplate, sha256Sync
 import { aes256GcmOpenSync, aes256GcmSealSync, epochKeyCommitment, hkdfSha256, throwHostFault } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer/state-node'
 import { contentMaps, contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
-import { ALLOWANCE_BYTES, EntryHistory, markPath, noRows, OnceMarks, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
+import { ALLOWANCE_BYTES, EntryHistory, markPath, noRows, OnceMarks, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type OutboxRow, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
 import { type HistoryEnd, historyAfter, historyLength, outcomeRoot } from './domain-history.js'
 import type { ChainRow, LogRows } from './log-rows.js'
 import { changes, type Edit, type NewPart, type NotShown, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
+import { check } from '@chronolog/state-tree/check'
 import { ContentPlaces } from './log-sealed-content.js'
 import type { StateNode, TopicNodes } from './topic-nodes.js'
 
@@ -120,8 +121,9 @@ function readHistory(value: unknown): EntryHistory {
 }
 
 /** The edits that lead from the tree of `before` to that of `after`: work for what is another object in the two, where one began as a copy of the other. */
-function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null, logAfter: LogRows | null, isPrivate: boolean): Edit[] {
+function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null, logAfter: LogRows | null, isPrivate: boolean, beforeHasExport = false): { readonly base: Edit[]; readonly records: Edit[] } {
   const out: Edit[] = []
+  const records: Edit[] = []
   if (logBefore !== logAfter) {
     if (logAfter === null) out.push({ path: ['log'], gone: true })
     else if (logBefore === null) out.push({ path: ['log'], value: logValue(logAfter) })
@@ -168,7 +170,90 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
     out.push(row === undefined ? { path: ['guests', who], gone: true } : { path: ['guests', who], value: row })
   }
   for (const { path, ...change } of after.once.changesSince(before.once)) out.push('value' in change ? { path: ['once', ...path], value: change.value } : { path: ['once', ...path], gone: true })
-  return out
+  // State-tree exports (`export/<topic>/<name>`): absent when empty so logs without exports keep identical roots.
+  if (after.exports.size === 0) {
+    if (before.exports.size > 0 || beforeHasExport) out.push({ path: ['export'], gone: true })
+  } else {
+    const changedTopics = beforeHasExport && before.exports.size === 0
+      ? [...after.exports.keys()]
+      : [...after.exports.changedSince(before.exports)]
+    if (before.exports.size === 0 && !beforeHasExport) {
+      const full: Record<string, Record<string, unknown>> = {}
+      for (const [topic, topicExports] of after.exports) {
+        const obj: Record<string, unknown> = {}
+        for (const [name, data] of topicExports) {
+          if (data.layout === 'value') {
+            obj[name] = data.value
+          } else if (data.kind === 'list') {
+            obj[name] = []
+            data.records.forEach((rec, i) => { records.push({ path: ['export', topic, name, i], record: rec }) })
+          } else {
+            obj[name] = {}
+            for (const [k, rec] of data.records) records.push({ path: ['export', topic, name, k], record: rec })
+          }
+        }
+        full[topic] = obj
+      }
+      out.push({ path: ['export'], value: full })
+    } else {
+      for (const topic of changedTopics) {
+        const topicExports = after.exports.get(topic)
+        if (topicExports === undefined || topicExports.size === 0) {
+          out.push({ path: ['export', topic], gone: true })
+          continue
+        }
+        const obj: Record<string, unknown> = {}
+        for (const [name, data] of topicExports) {
+          if (data.layout === 'value') {
+            obj[name] = data.value
+          } else if (data.kind === 'list') {
+            obj[name] = []
+            data.records.forEach((rec, i) => { records.push({ path: ['export', topic, name, i], record: rec }) })
+          } else {
+            obj[name] = {}
+            for (const [k, rec] of data.records) records.push({ path: ['export', topic, name, k], record: rec })
+          }
+        }
+        out.push({ path: ['export', topic], value: obj })
+      }
+    }
+  }
+  // Cross-domain / cross-log outbox (`out/<receiver>/<id>`): absent when empty so existing logs keep identical roots.
+  if (after.out.size === 0) {
+    if (before.out.size > 0) out.push({ path: ['out'], gone: true })
+  } else if (before.out.size === 0) {
+    const full: Record<string, Record<string, unknown>> = {}
+    for (const [receiver, rows] of after.out) {
+      const byId: Record<string, unknown> = {}
+      for (const [id, row] of rows) {
+        byId[id] = { entry: row.entry, source: row.source, author: row.author, payload: row.payload, ends: row.ends }
+        records.push({ path: ['out', receiver, id, 'head'], record: row.head })
+      }
+      full[receiver] = byId
+    }
+    out.push({ path: ['out'], value: full })
+  } else {
+    for (const receiver of after.out.changedSince(before.out)) {
+      const now = after.out.get(receiver), was = before.out.get(receiver)
+      if (now === undefined || now.size === 0) { out.push({ path: ['out', receiver], gone: true }); continue }
+      if (was === undefined || was.size === 0) {
+        const byId: Record<string, unknown> = {}
+        for (const [id, row] of now) {
+          byId[id] = { entry: row.entry, source: row.source, author: row.author, payload: row.payload, ends: row.ends }
+          records.push({ path: ['out', receiver, id, 'head'], record: row.head })
+        }
+        out.push({ path: ['out', receiver], value: byId })
+      } else {
+        for (const [id, row] of now) {
+          if (was.get(id) === row) continue
+          out.push({ path: ['out', receiver, id], value: { entry: row.entry, source: row.source, author: row.author, payload: row.payload, ends: row.ends } })
+          records.push({ path: ['out', receiver, id, 'head'], record: row.head })
+        }
+        for (const id of was.keys()) if (!now.has(id)) out.push({ path: ['out', receiver, id], gone: true })
+      }
+    }
+  }
+  return { base: out, records }
 }
 
 const addsOf = (value: unknown): readonly Uint8Array[] => {
@@ -196,7 +281,7 @@ function readResults(topic: string, value: unknown): TopicResults {
   return { first, kept: rows.map(r => r.result) }
 }
 
-interface Point { readonly rows: DomainRows; readonly log: LogRows | null; readonly tree: PartsTree }
+interface Point { readonly rows: DomainRows; readonly log: LogRows | null; readonly tree: PartsTree; readonly hasExport?: boolean }
 
 /**
  * How many topics the two have as different objects, counted no further than `most`: a look at none of the values. From `a` nothing leads to `b` where `b` has one
@@ -286,9 +371,9 @@ export class DomainTree {
     this.#tops.set(ref.root, ref)
     const tree = this.#parts.open(hexToBytes(ref.root))
     return this.#reading(tree, async () => {
-      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log, history, deadlines] = await Promise.all([
+      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log, history, deadlines, exportKeys, outReceivers] = await Promise.all([
         this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['tree'], 'keys'), this.#at(tree, ['waiting']), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']), this.#at(tree, ['guests']), this.#marksOf(tree),
-        this.#at(tree, ['log'], 'whole', null), this.#at(tree, ['history'], 'whole', null), this.#at(tree, ['deadlines'], 'whole', null),
+        this.#at(tree, ['log'], 'whole', null), this.#at(tree, ['history'], 'whole', null), this.#at(tree, ['deadlines'], 'whole', null), this.#at(tree, ['export'], 'keys', null), this.#at(tree, ['out'], 'keys', null),
       ])
       if ((trees as string[]).length > 0) await this.#topics.ready()
       const states = new TopicState()
@@ -318,10 +403,54 @@ export class DomainTree {
           if (typeof topic !== 'string' || !all.every((t): t is number => Number.isSafeInteger(t))) throw damaged('the deadlines of a topic')
           return [topic, all.sort((a, b) => a - b)]
         })),
+        exports: new SharedMap(),
+        out: await this.#readOutbox(tree, outReceivers as string[] | null),
       }
       this.#opened = once
-      return this.#keep({ rows, log: log === null ? null : readLog(log), tree })
+      return this.#keep({ rows, log: log === null ? null : readLog(log), tree, hasExport: exportKeys !== null })
     })
+  }
+
+  /** Hydrate open `out/<receiver>/<id>` rows when reopening a state tree that carries an outbox. */
+  async #readOutbox(tree: PartsTree, receivers: readonly string[] | null): Promise<SharedMap<ReadonlyMap<string, OutboxRow>>> {
+    const map = new SharedMap<ReadonlyMap<string, OutboxRow>>()
+    if (receivers === null || receivers.length === 0) return map
+    for (const receiver of receivers) {
+      const ids = await this.#at(tree, ['out', receiver], 'keys', null) as string[] | null
+      if (ids === null || ids.length === 0) continue
+      const byId = new Map<string, OutboxRow>()
+      for (const id of ids) {
+        const [entry, source, author, payload, ends] = await Promise.all([
+          this.#at(tree, ['out', receiver, id, 'entry']),
+          this.#at(tree, ['out', receiver, id, 'source']),
+          this.#at(tree, ['out', receiver, id, 'author']),
+          this.#at(tree, ['out', receiver, id, 'payload']),
+          this.#at(tree, ['out', receiver, id, 'ends']),
+        ])
+        let headProof: Uint8Array
+        for (;;) {
+          const ans = this.#parts.proof(tree, 0, ['out', receiver, id, 'head'])
+          if (ans === null) throw damaged(`missing outbox head at ${receiver}/${id}`)
+          if ('found' in ans) { await this.#fetch([ans.digest]); continue }
+          headProof = ans
+          break
+        }
+        const checked = check(tree.root, ['out', receiver, id, 'head'], headProof)
+        if (checked.found !== 'record') throw damaged(`invalid outbox head at ${receiver}/${id}`)
+        byId.set(id, {
+          id,
+          receiver,
+          head: checked.bytes,
+          entry: entry as OutboxRow['entry'],
+          source: source as string,
+          author: author as string,
+          payload,
+          ends: ends as number | null,
+        })
+      }
+      if (byId.size > 0) map.set(receiver, byId)
+    }
+    return map
   }
 
   /** What the log goes by at the state `ref`, without the rest of it. */
@@ -565,17 +694,23 @@ export class DomainTree {
       if (n < near) [point, near] = [other, n]
     }
     log = log === undefined ? point.log : log
-    const list = edits(point.rows, rows, point.log, log, this.#key !== undefined)
-    if (list.length === 0) {
+    const { base, records } = edits(point.rows, rows, point.log, log, this.#key !== undefined, point.hasExport === true)
+    if (base.length === 0 && records.length === 0) {
       this.#points = this.#points.filter(p => p !== point)
-      return this.#keep({ rows, log, tree: point.tree })
+      return this.#keep({ rows, log, tree: point.tree, hasExport: rows.exports.size > 0 || (point.hasExport === true && rows.exports.size === 0) })
     }
-    const tree = this.#parts.with(point.tree, list)
+    const mid = base.length === 0 ? point.tree : this.#parts.with(point.tree, base)
+    if ('found' in mid) throw damaged('a part of a state that changed was not loaded')
+    let tree = mid
+    if (records.length > 0) {
+      const next = this.#parts.with(mid, records)
+      if (mid !== point.tree) this.#parts.release(mid)
+      if ('found' in next) throw damaged('a part of a state that changed was not loaded')
+      tree = next
+    }
     // Used last, so it goes last
     this.#points = [...this.#points.filter(p => p !== point), point]
-    // Names and rows are all there, and a topic is loaded whole before it changes
-    if ('found' in tree) throw damaged('a part of a state that changed was not loaded')
-    return this.#keep({ rows, log, tree })
+    return this.#keep({ rows, log, tree, hasExport: rows.exports.size > 0 })
   }
 
   /** The root of `rows`, with what the log goes by there if somebody is to sign it. */

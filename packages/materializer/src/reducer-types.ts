@@ -58,10 +58,26 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
    * Bytes are lowercase hex. A row that is `taken` was taken by nobody before.
    */
   readonly shown?: readonly {
-    readonly of: string | readonly [log: string, domain: string] | null
+    readonly of: string | readonly [log: string, domain: string] | readonly ['self', string] | null
     readonly root: string
     readonly by: { readonly throughMs: number; readonly authorityMs: number; readonly step: { readonly number: number; readonly hash: string }; readonly weight: number } | null
     readonly rows: readonly { readonly path: readonly (string | number)[]; readonly found: false | 'value' | 'record' | 'map' | 'list' | 'text' | 'bytes'; readonly value: ReducerJsonValue; readonly taken: readonly (string | number)[] | null }[]
+    readonly zk?: {
+      readonly verifier: string
+      readonly shape: 'seat' | 'message' | 'total' | 'lasting' | 'map_message' | 'balance'
+      readonly anchorPath: readonly (string | number)[]
+      readonly depth: number
+      readonly listRoot: string
+      readonly mark: string
+      readonly scope: string
+      readonly cohortsMask: string
+      readonly validAtMinute: number
+      readonly least: string
+      readonly msgKind: number
+      readonly to: number
+      readonly purpose: string
+      readonly taken: readonly (string | number)[] | null
+    }
   }[]
   /**
    * Present when the author wrote without joining (a guest: a grant to `@anyone`, `@signed-in` or its key gives it `write`): the account its
@@ -109,6 +125,14 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   topic<T extends ReducerJsonValue = ReducerJsonValue>(name: string): T | undefined
   /** Execute a nested read-only query against another visible topic. */
   query<T extends ReducerJsonValue = ReducerJsonValue>(topic: string, input?: ReducerJsonValue): T
+  /**
+   * Read-only view of a sibling domain during `query()` (never available in `reduce()`), gated by
+   * `flowRulePermitsRead(thisDomainLabel, targetDomainLabel)`.
+   */
+  readonly domain?: (name: string) => {
+    topic<T extends ReducerJsonValue = ReducerJsonValue>(topic: string): T | undefined
+    query<T extends ReducerJsonValue = ReducerJsonValue>(topic: string, input?: ReducerJsonValue): T
+  }
   /** Check whether `actor` (defaults to `tx.author`) holds a capability in the log's authority grants. */
   can(capability: ReducerCapability, actor?: string): boolean
   /** Immediately reject the current operation with a deterministic machine code. */
@@ -139,6 +163,30 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
    * null when it answered nothing, for this update, a later one, and in a query.
    */
   resultOf<T extends ReducerJsonValue = ReducerJsonValue>(updateIndex: number): T | null
+  /**
+   * Reconstruct a structured object or value from verified `tx.shown` rows matching `filter`
+   * (e.g. `{ domain: 'ledger', prefix: ['topic', 'payments', id] }` -> `{ order, amount }`).
+   * Returns `null` when no matching shown row is present.
+   */
+  shownRow<T extends ReducerJsonValue = ReducerJsonValue>(filter: {
+    readonly domain?: string
+    readonly source?: string
+    readonly logId?: string
+    readonly prefix: readonly (string | number)[]
+    readonly taken?: boolean
+  }): T | null
+  /**
+   * Find the first verified zero-knowledge predicate summary (`tx.shown[i].zk`) matching `filter`.
+   * Returns `null` when no matching ZK proof is present.
+   */
+  shownZk(filter?: {
+    readonly domain?: string
+    readonly source?: string
+    readonly logId?: string
+    readonly verifier?: string
+    readonly shape?: 'seat' | 'message' | 'total' | 'lasting' | 'map_message' | 'balance'
+    readonly anchorPath?: readonly (string | number)[]
+  }): NonNullable<NonNullable<ReducerTx['shown']>[number]['zk']> | null
 }
 
 /** One kept result: what the command returned, and the write that carried it. */
@@ -148,6 +196,19 @@ export interface ReducerWriteResult<T extends ReducerJsonValue = ReducerJsonValu
   readonly authorHex: string
   readonly timeMs: number
   readonly result: T
+}
+
+/** Asynchronous outbox message emitted by a reducer for another domain or log (docs/CROSS_DOMAIN.md §2.3). */
+export interface ReducerOutboxMessage {
+  readonly to: { readonly logId?: string; readonly domain: string; readonly topic: string }
+  readonly slot: string
+  readonly payload: ReducerJsonValue
+  readonly amount?: number | string
+  readonly kind?: number
+  readonly asset?: number
+  readonly sender?: number
+  readonly receiver?: number
+  readonly ends?: number | null
 }
 
 export type ReducerOutcome<TState extends ReducerJsonValue = ReducerJsonValue> =
@@ -162,6 +223,8 @@ export type ReducerOutcome<TState extends ReducerJsonValue = ReducerJsonValue> =
       readonly deadline?: number | readonly number[]
       /** Commands for other topics of the domain, which get them right after this one, or the whole write is refused. */
       readonly applies?: readonly { readonly topic: string; readonly commands: readonly { readonly command: string; readonly arguments: ReducerJsonValue }[] }[]
+      /** Asynchronous outbox messages for sibling domains or external logs, committed under `out/<receiver>/<id>`. */
+      readonly outbox?: readonly ReducerOutboxMessage[]
     }
   | {
       readonly ok: true

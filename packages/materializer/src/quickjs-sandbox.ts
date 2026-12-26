@@ -347,7 +347,22 @@ function unknownFoldHead(kind: 'topic' | 'author', key: string): string {
   return `fold_heads:unknown: this fold keeps no history, so it does not know the last write of ${kind} ${key.slice(0, 16)}`
 }
 
+/** Read-only view of a sibling domain exposed to `query()` via `ctx.domain(name)` (never `reduce()`). */
+export interface DomainReadSnapshot {
+  readonly label: string
+  readonly casPartition: CasPartition
+  /** True when the caller's domain label cannot read this domain (`flowRulePermitsRead`). */
+  readonly forbidden?: boolean
+  readonly topics: Readonly<Record<string, JsonValue>>
+  readonly topicBindings?: ReducerInvocationInput['topicBindings']
+  readonly foldHeads?: ReducerInvocationInput['foldHeads']
+}
+
 export interface ReducerInvocationInput {
+  /** Calling domain's privacy label (`'public'` or key group name), used for read-only cross-domain flow checks. */
+  readonly domainLabel?: string
+  /** Sibling domains readable during read-only `query()` invocations via `ctx.domain(name)`. Ignored outside `query`. */
+  readonly domains?: Readonly<Record<string, DomainReadSnapshot>>
   /**
    * The log's authority as data: each principal's capabilities at the command's authority height.
    * `ctx.can(capability, actor)` and SQL `chronolog_can()` answer from it; without it no principal
@@ -617,13 +632,76 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, before, deadline, config, logId) => _freeze({ logId, topic, query, can, before, deadline, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, config,
-    effectId(slot) {
-      const result = effectId(slot);
-      if (result.code) __reject(result.code);
-      return result.id;
-    }
-  }),
+  (topic, query, can, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, before, deadline, domainTopic, domainQuery, config, logId, hasDomain, txShown) => {
+    const _ofMatch = (of, f) => {
+      if (!f) return true;
+      if (f.source !== undefined) return of === f.source;
+      if (f.logId !== undefined && f.domain !== undefined) return _isArray(of) && of.length === 2 && of[0] === f.logId && of[1] === f.domain;
+      if (f.domain !== undefined) return _isArray(of) && of.length === 2 && (of[0] === 'self' || f.logId === undefined) && of[1] === f.domain;
+      return true;
+    };
+    const _pathEq = (a, b) => {
+      if (!_isArray(a) || !_isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      return true;
+    };
+    const _pathStarts = (p, prefix) => {
+      if (!_isArray(p) || !_isArray(prefix) || p.length < prefix.length) return false;
+      for (let i = 0; i < prefix.length; i++) if (p[i] !== prefix[i]) return false;
+      return true;
+    };
+    const shownRow = (filter) => {
+      if (!_isArray(txShown) || !filter || !_isArray(filter.prefix)) return null;
+      const prefix = filter.prefix;
+      for (let i = 0; i < txShown.length; i++) {
+        const entry = txShown[i];
+        if (!entry || !_ofMatch(entry.of, filter) || !_isArray(entry.rows)) continue;
+        let exact = null;
+        let hasExact = false;
+        let hasTaken = false;
+        const fields = {};
+        let fieldCount = 0;
+        for (let j = 0; j < entry.rows.length; j++) {
+          const r = entry.rows[j];
+          if (!r || !_pathStarts(r.path, prefix)) continue;
+          if (r.taken !== null && r.taken !== undefined) hasTaken = true;
+          if (r.path.length === prefix.length) {
+            if (r.found === 'value') { exact = r.value; hasExact = true; }
+          } else if (r.path.length === prefix.length + 1 && r.found === 'value') {
+            fields[String(r.path[prefix.length])] = r.value;
+            fieldCount++;
+          }
+        }
+        if (filter.taken === true && !hasTaken) continue;
+        if (fieldCount > 0) return __deepFreeze(fields);
+        if (hasExact) return __deepFreeze(exact);
+      }
+      return null;
+    };
+    const shownZk = (filter) => {
+      if (!_isArray(txShown)) return null;
+      for (let i = 0; i < txShown.length; i++) {
+        const entry = txShown[i];
+        if (!entry || !entry.zk || !_ofMatch(entry.of, filter)) continue;
+        const z = entry.zk;
+        if (filter) {
+          if (filter.verifier !== undefined && z.verifier !== filter.verifier) continue;
+          if (filter.shape !== undefined && z.shape !== filter.shape) continue;
+          if (filter.anchorPath !== undefined && !_pathEq(z.anchorPath, filter.anchorPath)) continue;
+        }
+        return z;
+      }
+      return null;
+    };
+    return _freeze({ logId, topic, query, can, before, deadline, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, shownRow, shownZk, config,
+      ...(hasDomain ? { domain: (name) => _freeze({ topic: (t) => domainTopic(name, t), query: (t, q) => domainQuery(name, t, q) }) } : {}),
+      effectId(slot) {
+        const result = effectId(slot);
+        if (result.code) __reject(result.code);
+        return result.id;
+      }
+    });
+  },
   __viewExport, __viewRoot, __viewBind];
 `
 
@@ -715,7 +793,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -1379,6 +1457,8 @@ export class QuickJsSandbox {
       state: topicState,
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
+      ...(input.domainLabel === undefined ? {} : { domainLabel: input.domainLabel }),
+      ...(input.domains === undefined ? {} : { domains: input.domains }),
       ...(binding.config === undefined ? {} : { config: binding.config }),
       cas: input.cas,
       casPartition: input.casPartition,
@@ -3196,6 +3276,20 @@ export class QuickJsSandbox {
           return cached
         }
 
+        let domainTopicCache: Map<string, QuickJSHandle> | null = null
+        const resolveSiblingDomain = (domainName: string): DomainReadSnapshot => {
+          if (input.method !== 'query' || !input.readOnly || input.domains === undefined) {
+            throw new VmThrow(ctx.newError('DOMAIN_READ_ONLY_IN_QUERY'))
+          }
+          const target = getOwn(input.domains, domainName)
+          if (target === undefined) throw new VmThrow(ctx.newError(`UNKNOWN_DOMAIN:${domainName}`))
+          const readerLabel = input.domainLabel ?? (input.casPartition === 'public' ? 'public' : 'private')
+          if (target.forbidden === true || (target.label !== 'public' && target.label !== readerLabel)) {
+            throw new VmThrow(ctx.newError(`DOMAIN_READ_FORBIDDEN:${domainName}`))
+          }
+          return target
+        }
+
         let deadlines: CommandDeadlines | undefined
         // Host-implemented `ctx` methods dispatched directly without allocating a Map or per-call closures.
         const dispatchMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
@@ -3219,6 +3313,37 @@ export class QuickJsSandbox {
             case 'query': {
               const qName = vmString(args[0])
               return vmView(queryTopic(qName, vmStringifyInput(args[1])))
+            }
+            case 'domainTopic': {
+              const domainName = vmString(args[0])
+              const topicName = vmString(args[1])
+              const target = resolveSiblingDomain(domainName)
+              const cacheKey = `${domainName}\0${topicName}`
+              let cached = domainTopicCache?.get(cacheKey)
+              if (cached === undefined) {
+                const res = vmView(Object.hasOwn(target.topics, topicName) ? target.topics[topicName]! : null)
+                if (res.error) throw new VmThrow(res.error)
+                cached = own(res.value)
+                domainTopicCache ??= new Map<string, QuickJSHandle>()
+                domainTopicCache.set(cacheKey, cached)
+              }
+              return cached.dup()
+            }
+            case 'domainQuery': {
+              const domainName = vmString(args[0])
+              const topicName = vmString(args[1])
+              const target = resolveSiblingDomain(domainName)
+              const { topicBindings: _omitTopicBindings, ...baseInput } = input
+              const domainInput: ReducerInvocationInput = {
+                ...baseInput,
+                domainLabel: target.label,
+                casPartition: target.casPartition,
+                topics: target.topics,
+                ...(target.topicBindings === undefined ? {} : { topicBindings: target.topicBindings }),
+                ...(target.foldHeads === undefined ? {} : { foldHeads: target.foldHeads }),
+                readOnly: true,
+              }
+              return vmView(this.#nestedQuery(qjs, domainInput, depth, fuel, stack, topicName, vmStringifyInput(args[2])))
             }
             case 'can': {
               const capability = vmString(args[0])
@@ -3379,7 +3504,11 @@ export class QuickJsSandbox {
         // Phase 2.
         const configRes = vmView(input.config ?? null)
         if (configRes.error) { configRes.error.dispose(); return preludeFailure() }
-        const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId))]
+        const hasDomain = input.method === 'query' && input.readOnly === true && input.domains !== undefined
+        const txShownRes = input.tx?.shown !== undefined ? vmView(input.tx.shown) : { value: ctx.undefined }
+        if ('error' in txShownRes && txShownRes.error) { txShownRes.error.dispose(); return preludeFailure() }
+        const txShownHandle = input.tx?.shown !== undefined ? own(txShownRes.value) : ctx.undefined
+        const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId)), hasDomain ? ctx.true : ctx.false, txShownHandle]
         const ctxRes = ctx.callFunction(makeCtxH, ctx.undefined, ...ctxMembers)
         if (ctxRes.error) { ctxRes.error.dispose(); return preludeFailure() }
         const ctxObj = own(ctxRes.value)

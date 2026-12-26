@@ -6,9 +6,10 @@
  * All of it follows from the entry and the source's record, and from nothing that only this device has: everybody comes to the same.
  */
 import { firstListsHash, goesOver, isListSettings, isSignerKey, isSignerList, isSignersNow, listHeadHash, MAX_WEIGHT, memberDigest, membersRoot, signerListHash, signersNowHash, standsAlone, stepHash, type OwnerKeys, type Signer, type SignerList, type SignersNow } from '@chronolog/authority/signers'
-import { bytesToHex, equalBytes, hexToBytes, HostFaultError, NO_STEP, sameStep, type Path, type StepName } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, keysBeside, onceMark, readHeadAndSeal, readShown, sealValues, shownGenesisValue, type EntryPart, type EarlyWord, type Given, type HeldRoot, type KeyOf, type OnceMark, readVote, type SeatOpened, type ShownMay, type ShownPart, type ShownRows, type SourceOf, type WholeKey } from '@chronolog/kernel'
-import { checkAll, type Answer } from './check.js'
+import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, equalBytes, hexToBytes, HostFaultError, NO_STEP, sameStep, utf8, type Blake3Key, type Path, type StepName } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, isSelfSource, isZkShownProof, keysBeside, onceMark, outboxPurposeContext, readHeadAndSeal, readShown, saltOnceMark, sealValues, shownGenesisValue, type EntryPart, type EarlyWord, type Given, type GivenZk, type HeldRoot, type KeyOf, type OnceMark, readVote, type SeatOpened, type ShownMay, type ShownPart, type ShownRows, type SourceOf, type WholeKey, type ZkShownProof } from '@chronolog/kernel'
+import { check, checkAll, type Answer } from './check.js'
+import { extractPrivatePathSalt } from './seats-witness.js'
 import { checkRoot, opened, PathError, removedBy, rootsList, walkSteps, yesOf, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
 // What a domain keeps of a source
@@ -157,6 +158,9 @@ export function wordValues(start: WordStart, { signers, lists }: Pick<LogSigners
     steps.map(stepValues), early ? ['early', shownValues(votes.vote), votes.opens.map(openValues)] : ['votes', ...votes.map(shownValues)],
   ]
 }
+
+/** Compact word for a sibling domain of the same log (`of: ['self', domain]`): votes only, no genesis or step walk. */
+export const selfWordValues = (votes: readonly ShownEntry[]): readonly unknown[] => ['votes', ...votes.map(shownValues)]
 
 const no = (reason: string) => new ShownError('shown:word', reason)
 const listOf = (v: unknown, size: number, what: string): readonly unknown[] => { if (!Array.isArray(v) || v.length !== size) throw no(what); return v as unknown[] }
@@ -319,6 +323,23 @@ export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknow
 }
 const plainStep = ({ number, hash }: StepName): StepName => ({ number, hash })
 
+/**
+ * Verify a sibling-domain compact word (`['votes', ...voteEntries]`) directly against the log's own
+ * signers (`docs/CROSS_DOMAIN.md §2.1`), avoiding foreign genesis/step walks and `source/<name>` state.
+ */
+export function readSelfWord(signers: LogSigners, domain: string, root: Uint8Array, word: unknown, keyOf: KeyOf): HeldRoot {
+  if (!Array.isArray(word) || word.length < 2 || word[0] !== 'votes') throw new ShownError('shown:kind', 'sibling domain shown requires compact votes word')
+  const key: KeyOf = by => { const known = keyOf(by); if (known === null) throw new ShownKeyMissing(by as Uint8Array); return known }
+  try {
+    const { root: signed, signedBy, asOf } = checkRoot(signers, domain, word.slice(1).map(v => voteOf(v)), key)
+    if (!equalBytes(signed, root)) throw no('its votes are for another root')
+    return { root: bytesToHex(root), ...asOf, step: plainStep(signers.signers.step), weight: signedBy.weight }
+  } catch (error) {
+    if (error instanceof PathError) throw no(error.message)
+    throw error
+  }
+}
+
 /** Whether a word is enough for a rule. That it is enough for the source's own list, `checkRoot` has seen. */
 function assertEnough({ by, weight, total }: Word, { who, need }: Pick<SourceRule, 'who' | 'need'>): void {
   const [signed, of] = who === null ? [weight, total] : [who.filter(id => by.includes(id)).length, who.length], [n, d] = need ?? [0, 1]
@@ -426,8 +447,152 @@ function answersAt(root: Uint8Array, paths: readonly Path[], proof: Uint8Array):
   return answers
 }
 
+/** Thrown when a ZK proof verifier WASM module has not been lazily loaded yet. */
+export class ShownZkPending extends Error {
+  constructor(readonly verifier: string) {
+    super(`SHOWN_ZK_PENDING:${verifier}`)
+    this.name = 'ShownZkPending'
+  }
+}
+
+const ZK_KEY_CACHE = new Map<string, Blake3Key>()
+function zkTreeKey(use: string): Blake3Key {
+  let k = ZK_KEY_CACHE.get(use)
+  if (k === undefined) ZK_KEY_CACHE.set(use, k = blake3Key(blake3Sync(utf8(`chronolog/state-tree/v1/${use}`))))
+  return k
+}
+function zkTopDigest(innerRoot: Uint8Array, kind: 1 | 2, count: number): Uint8Array {
+  const block = new Uint8Array(64)
+  block.set(innerRoot, 0)
+  block[32] = kind // 1 = Kind::Map, 2 = Kind::List
+  const view = new DataView(block.buffer)
+  view.setUint32(33, count >>> 0, true)
+  view.setUint32(37, Math.floor(count / 2 ** 32), true)
+  return blake3Keyed(zkTreeKey('top'), block)
+}
+function zkBlindDigest(salt: Uint8Array, contentDigest: Uint8Array): Uint8Array {
+  const block = new Uint8Array(64)
+  block.set(salt, 0)
+  block.set(contentDigest, 32)
+  return blake3Keyed(zkTreeKey('blind'), block)
+}
+function zkListPair(left: Uint8Array, right: Uint8Array): Uint8Array {
+  const block = new Uint8Array(64)
+  block.set(left, 0)
+  block.set(right, 32)
+  return blake3Keyed(zkTreeKey('list-inner'), block)
+}
+function decodeZkStmt(statement: Uint8Array): Omit<GivenZk, 'verifier' | 'anchorPath' | 'taken'> & { readonly isPrivate: boolean } {
+  const code = statement[0]!, depth = statement[1]!, priv = statement[2]!
+  const shape = code === 0 ? 'seat'
+    : code === 1 ? 'message'
+    : code === 2 ? 'total'
+    : code === 3 ? 'lasting'
+    : code === 4 ? 'map_message'
+    : code === 5 ? 'balance'
+    : null
+  const maxDepth = code === 0 || code === 3 ? 32 : code === 1 || code === 2 ? 48 : code === 4 ? 52 : 55
+  if (shape === null || depth < 1 || depth > maxDepth || (priv !== 0 && priv !== 1)) throw new ShownError('shown:form', 'invalid zk statement header')
+  if ((shape === 'map_message' || shape === 'balance') && priv !== 1) throw new ShownError('shown:form', 'padded map zk shape must be private')
+  const view = new DataView(statement.buffer, statement.byteOffset, statement.byteLength)
+  let least = 0n
+  for (let i = 11; i >= 0; i--) least = (least << 8n) | BigInt(statement[119 + i]!)
+  return {
+    shape,
+    depth,
+    isPrivate: priv === 1,
+    listRoot: statement.slice(3, 35),
+    mark: statement.slice(35, 67),
+    scope: statement.slice(67, 99),
+    cohortsMask: view.getBigUint64(99, true),
+    validAtMinute: view.getUint32(107, true),
+    least,
+    msgKind: view.getUint32(131, true),
+    to: view.getUint32(135, true),
+    purpose: statement.slice(139, 171),
+  }
+}
+
+/** Verify a `proof: ['zk', ...]` shown part: binds `statement.listRoot` to signed `root`, runs the pinned STARK verifier, and derives nullifier `once` mark. */
+function readZkShown(
+  shown: ShownRows,
+  zkProof: ZkShownProof,
+  held: HeldRoot | null,
+  source: SourceOf | null,
+  may: ShownMay,
+): { readonly given: Given; readonly takes: readonly OnceMark[] } {
+  const [, verifier, statement, stark, anchorPath, anchorWitness, anchorSalt] = zkProof
+  if (shown.rows.length > 1) throw new ShownError('shown:form', 'zk shown carries at most one taker row')
+  const taker = shown.rows[0]?.taker ?? null
+  if (taker !== null && source === null) throw new ShownError('shown:source', 'only a row of a named log can be taken')
+  const { isPrivate, ...decoded } = decodeZkStmt(statement)
+  const isMapShape = decoded.shape === 'map_message' || decoded.shape === 'balance'
+
+  // 1. Cryptographically bind `statement.listRoot` to the signed state `root` via `anchorWitness`.
+  let anchor: Answer
+  try { anchor = check(shown.root, anchorPath, anchorWitness) } catch (error) {
+    if (error instanceof HostFaultError) throw error
+    throw new ShownError('shown:proof', error instanceof Error ? error.message : 'invalid zk anchor witness')
+  }
+  if (isMapShape) {
+    if (anchor.found !== 'map' || anchor.count < 1) throw new ShownError('shown:proof', 'zk map anchor path is not a non-empty map')
+    const top = zkTopDigest(decoded.listRoot, 1, anchor.count)
+    const expected = anchorSalt === null ? top : zkBlindDigest(anchorSalt, top)
+    if (!equalBytes(anchor.digest, expected)) throw new ShownError('shown:proof', 'zk map root does not match signed root')
+    // Dual-blind nullifier unity (`docs/PROOFS_BY_DESIGN.md §3.3`): a taken `Shape::MapMessage`
+    // over `out/<receiver>` MUST bind its context (`scope`) to `(taker, [log, domain], anchorPath)`
+    // so its `mark` collides identically with any open `shown` consumption of the same row.
+    if (decoded.shape === 'map_message' && taker !== null && source !== null && anchorPath[0] === 'out') {
+      const expectedContext = outboxPurposeContext(taker, { log: source[0], domain: source[1], map: anchorPath })
+      if (!equalBytes(decoded.scope, expectedContext)) {
+        throw new ShownError('shown:proof', 'zk map_message scope does not match canonical outbox taker context')
+      }
+    }
+  } else {
+    if (anchor.found !== 'list' || anchor.count < 1) throw new ShownError('shown:proof', 'zk anchor path is not a non-empty list')
+    if (anchor.count === 1 && decoded.depth === 1) {
+      let elem: Answer
+      try { elem = check(shown.root, [...anchorPath, 0], anchorWitness) } catch (error) {
+        if (error instanceof HostFaultError) throw error
+        throw new ShownError('shown:proof', 'zk 1-element list witness missing item 0')
+      }
+      if (elem.found === false) throw new ShownError('shown:proof', 'zk 1-element list item missing')
+      const expectedLifted = zkListPair(elem.digest, new Uint8Array(32))
+      if (!equalBytes(decoded.listRoot, expectedLifted)) throw new ShownError('shown:proof', 'zk listRoot does not match 1-element list')
+    } else {
+      const top = zkTopDigest(decoded.listRoot, 2, anchor.count)
+      const expected = anchorSalt === null ? top : zkBlindDigest(anchorSalt, top)
+      if (!equalBytes(anchor.digest, expected)) throw new ShownError('shown:proof', 'zk listRoot does not match signed root')
+    }
+  }
+  void isPrivate
+
+  // 2. Verify STARK via the domain's pinned proof registry verifier.
+  if (may.verifyZk === undefined) throw new ShownError('shown:kind', `zk verifier ${verifier} unavailable`)
+  const verdict = may.verifyZk(verifier, statement, stark)
+  if (verdict === 'unlisted') throw new ShownError('shown:kind', `zk verifier ${verifier} not listed in domain proof registry`)
+  if (verdict === 'not-loaded') throw new ShownZkPending(verifier)
+  if (verdict !== true) throw new ShownError('shown:proof', `zk stark proof failed for ${verifier}`)
+
+  // 3. Emit nullifier `once` mark if `mark` is non-zero and `taker` is set (raw STARK bytes are never stored in state!).
+  const nonZeroMark = decoded.mark.some(b => b !== 0)
+  const takes: OnceMark[] = taker !== null && nonZeroMark && source !== null
+    ? [{ place: `${bytesToHex(source[0])}/${source[1]}`, mark: decoded.mark, ends: null }]
+    : []
+  const zk: GivenZk = { verifier, anchorPath, ...decoded, taken: taker }
+  const given: Given = {
+    of: shown.of,
+    root: shown.root,
+    by: held === null ? null : { throughMs: held.throughMs, authorityMs: held.authorityMs, step: held.step, weight: held.weight },
+    rows: [],
+    zk,
+  }
+  return { given, takes }
+}
+
 /** What stands at the rows under their root, and until when those that are taken can be. */
 export function readRows({ of, root, rows, proof }: ShownRows, held: HeldRoot | null): { readonly given: Given; readonly ends: readonly unknown[] } {
+  if (isZkShownProof(proof)) throw new ShownError('shown:form', 'zk proof must be checked through takeShown')
   let answers: readonly Answer[] = []
   try { if (rows.length > 0) answers = answersAt(root, pathsOf(rows), proof) } catch (error) {
     if (error instanceof HostFaultError) throw error
@@ -464,11 +629,21 @@ export interface ShownTaken {
 }
 
 /** The marks of the rows that are taken. `at`: the entry's date; a row that says until when it can be taken can't be later. */
-function takenRows([log, domain]: SourceOf, { given: { rows }, ends: said }: ReturnType<typeof readRows>, at: number | null): OnceMark[] {
+function takenRows([log, domain]: SourceOf, { given: { rows }, ends: said }: ReturnType<typeof readRows>, at: number | null, openProof: Uint8Array): OnceMark[] {
+  const isPrivateWitness = openProof.length > 0 && openProof[0] === 1
   return rows.filter(r => r.taken !== null).map(({ path, taken }, i) => {
     const ends = said[i]
     if (ends !== null && !isMs(ends)) throw new ShownError('shown:path', 'this row does not say until when it can be taken')
     if (ends !== null && at !== null && at > ends) throw new ShownError('shown:old', 'this row could only be taken earlier')
+    // Dual-blind nullifier unity (`docs/PROOFS_BY_DESIGN.md §3.3`): a private `out/<receiver>/<id>`
+    // row uses `BLAKE3_KEYED(K_TAG, rowSalt || outboxPurposeContext(...))` under `ends: null`
+    // (`ever/...`) so open delivery and hidden ZK `Shape::MapMessage` share one exact `once` mark.
+    if (isPrivateWitness && path.length === 3 && path[0] === 'out') {
+      const rowSalt = extractPrivatePathSalt(openProof, path)
+      if (rowSalt === null) throw new ShownError('shown:proof', 'private outbox row witness missing blind salt')
+      const context = outboxPurposeContext(taken!, { log, domain, map: path.slice(0, -1) })
+      return { place: `${bytesToHex(log)}/${domain}`, mark: saltOnceMark(rowSalt, context), ends: null }
+    }
     return { place: `${bytesToHex(log)}/${domain}`, mark: onceMark(taken!, { log, domain, map: path.slice(0, -1), key: path.at(-1)! }), ends }
   })
 }
@@ -481,20 +656,52 @@ const NOTHING_ELSE: ShownMay = { early: false, barred: [] }
  * One shown part, checked against the record of its source (null: it names none). `word`: how a device looks up what it found out before (`readWord`).
  * Throws a `ShownError` if the entry is to be refused. A record that has `ended` by it is to be kept, and nothing else goes by the entry.
  */
-export function takeShown(shown: ShownRows, record: SourceRecord | null, at: number | null, word: (of: SourceOf, root: Uint8Array, word: unknown) => Word, may: ShownMay = NOTHING_ELSE): ShownTaken {
+export function takeShown(
+  shown: ShownRows,
+  record: SourceRecord | null,
+  at: number | null,
+  word: (of: SourceOf, root: Uint8Array, word: unknown) => Word,
+  may: ShownMay = NOTHING_ELSE,
+  selfWord?: (signers: LogSigners, domain: string, root: Uint8Array, word: unknown) => HeldRoot,
+): ShownTaken {
   const { of, root } = shown
   if (of === null) {
+    if (isZkShownProof(shown.proof)) {
+      const { given, takes } = readZkShown(shown, shown.proof, null, null, may)
+      return { given, record: null, takes }
+    }
     // Without a source nobody could tell whether it was taken before
     if (shown.rows.some(r => r.taker !== null)) throw new ShownError('shown:source', 'only a row of a named log can be taken')
     return { given: readRows(shown, null).given, record: null, takes: [] }
+  }
+  if (isSelfSource(of)) {
+    const [, domain] = of
+    const ctx = may.selfSigners
+    if (ctx == null || selfWord === undefined) throw new ShownError('shown:source', 'sibling domain shown requires same-log signer context')
+    if (ctx.allowedDomains !== undefined && !ctx.allowedDomains.includes(domain)) {
+      throw new ShownError('shown:source', `sibling domain ${domain} is not permitted by domainRefs`)
+    }
+    const held = selfWord(ctx.signers as LogSigners, domain, root, shown.word)
+    if (at !== null && held.throughMs > at + MAX_AHEAD_MS) throw new ShownError('shown:early', 'this root is of a time to come')
+    if (isZkShownProof(shown.proof)) {
+      const { given, takes } = readZkShown(shown, shown.proof, held, [ctx.log, domain], may)
+      return { given, record: null, takes }
+    }
+    const read = readRows(shown, held)
+    return { given: read.given, record: null, takes: takenRows([ctx.log, domain], read, at, shown.proof) }
   }
   if (typeof of !== 'string') {
     if (isEarly(shown.word)) throw notHere()
     const said = word(of, root, shown.word)
     if (said.through[0]!.number !== 0) throw new ShownError('shown:step', 'a log that introduces itself starts at its genesis')
     const { throughMs, authorityMs, weight } = said
-    const read = readRows(shown, { root: said.root, throughMs, authorityMs, step: plainStep(said.through.at(-1)!), weight })
-    return { given: read.given, record: null, takes: takenRows(of, read, at) }
+    const held: HeldRoot = { root: said.root, throughMs, authorityMs, step: plainStep(said.through.at(-1)!), weight }
+    if (isZkShownProof(shown.proof)) {
+      const { given, takes } = readZkShown(shown, shown.proof, held, of, may)
+      return { given, record: null, takes }
+    }
+    const read = readRows(shown, held)
+    return { given: read.given, record: null, takes: takenRows(of, read, at, shown.proof) }
   }
   if (record === null) throw new ShownError('shown:source', `this domain has no source ${of}`)
   const { rule } = record
@@ -502,9 +709,14 @@ export function takeShown(shown: ShownRows, record: SourceRecord | null, at: num
   if (!may.early && isEarly(shown.word)) throw notHere()
   const said = shown.word === null ? null : word(source, root, shown.word)
   const { record: next, held, settled } = said === null ? { record, held: heldRoot(record, root), settled: false } : takeWord(record, said, at, may.barred)
+  if (isZkShownProof(shown.proof)) {
+    if (next.ended === null) fitsRule(next, [{ path: shown.proof[4], taker: null }], at)
+    const { given, takes } = readZkShown(shown, shown.proof, held, source, may)
+    return { given, record: next, takes: next.ended === null ? takes : [], ...(may.early && settled ? { settled } : {}) }
+  }
   if (next.ended === null) fitsRule(next, shown.rows, at)
   const read = readRows(shown, held)
-  return { given: said?.early === undefined ? read.given : { ...read.given, early: said.early }, record: next, takes: next.ended === null ? takenRows(source, read, at) : [], ...(may.early && settled ? { settled } : {}) }
+  return { given: said?.early === undefined ? read.given : { ...read.given, early: said.early }, record: next, takes: next.ended === null ? takenRows(source, read, at, shown.proof) : [], ...(may.early && settled ? { settled } : {}) }
 }
 
 /**

@@ -301,7 +301,7 @@ it('nobody\'s word: whoever reads it compares the root', () => {
 
 it('a proof has to be there, for these rows, and none without rows', () => {
   const good = show('home', src)
-  for (const proof of [new Uint8Array(), good.proof.slice(0, -1), show('home', src, { rows: [{ path: ROW, taker: null }] }).proof]) expect(code(() => take({ ...good, proof }, record()))).toBe('shown:proof')
+  for (const proof of [new Uint8Array(), (good.proof as Uint8Array).slice(0, -1), show('home', src, { rows: [{ path: ROW, taker: null }] }).proof]) expect(code(() => take({ ...good, proof }, record()))).toBe('shown:proof')
   expect(code(() => take({ ...good, rows: [] }, record()))).toBe('shown:form')
 })
 

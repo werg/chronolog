@@ -221,6 +221,29 @@ export interface OnceRow {
   readonly key: Step
 }
 
+const TAG_KEY = /* @__PURE__ */ blake3Key(blake3Sync(utf8('chronolog/state-tree/v1/tag')))
+
+/**
+ * Canonical 32-byte purpose context binding `(taker, [log, domain], map)` for dual-blind
+ * `out/<receiver>/<id>` nullifiers (`docs/PROOFS_BY_DESIGN.md §3.3`).
+ */
+export const outboxPurposeContext = (
+  taker: Path | string | Uint8Array,
+  { log, domain, map }: Omit<OnceRow, 'key'>,
+): Uint8Array => blake3Sync(encodeKernelCbor([taker, [log, domain], map]))
+
+/**
+ * Salt-derived nullifier mark (`BLAKE3_KEYED(K_TAG, rowSalt || context)`), shared identically by
+ * open `shown` on private `out/<receiver>/<id>` rows and hidden ZK `Shape::MapMessage` claims.
+ */
+export function saltOnceMark(rowSalt: Uint8Array, context: Uint8Array): Uint8Array {
+  if (rowSalt.length !== 32 || context.length !== 32) throw new Error('ONCE_SALT_MARK: 32-byte salt and context required')
+  const block = new Uint8Array(64)
+  block.set(rowSalt, 0)
+  block.set(context, 32)
+  return blake3Keyed(TAG_KEY, block)
+}
+
 /**
  * What a domain keeps of a row it took once. `taker`: where the state of whoever takes it lies in this domain, so nobody uses up a row that another may use too.
  * It goes by the row's place and not by what stands there: a private state is written anew under each new key of its group.
@@ -435,7 +458,12 @@ export interface SentEntry {
 
 /** Whose signatures a word for another log's root shows (`["shown/n", of, root, word, …]`, docs/SHOWN.md): the authors of its votes and of what made its steps. What is no word names nobody. */
 export function signersOfWord(word: unknown): Uint8Array[] {
-  const list = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : []), [, steps, votes] = list(word)
+  const list = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : []), items = list(word)
+  // Sibling-domain compact word: `['votes', ...voteEntries]`
+  if (items[0] === 'votes') {
+    return items.slice(1).flatMap(entry => { const by = list(list(entry)[0])[3]; return isDigest(by) ? [by] : [] })
+  }
+  const [, steps, votes] = items
   const shown = [...list(steps).flatMap(step => { const [ask, words] = list(step); return [ask, ...list(words)] }), ...list(votes).slice(1)]
   return shown.flatMap(entry => { const by = list(list(entry)[0])[3]; return isDigest(by) ? [by] : [] })
 }

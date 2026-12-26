@@ -29,9 +29,9 @@ fn seat_with(cohorts: u64, timed: u64, until: u32, since: u32) -> (Shape, Public
 
 #[test]
 fn honest_statements_are_taken() {
-    for kind in ["seat", "message", "total", "lasting"] {
+    for kind in ["seat", "message", "total", "lasting", "map_message", "balance"] {
         for private in [true, false] {
-            if !private && kind == "message" { continue }
+            if !private && matches!(kind, "message" | "map_message" | "balance") { continue }
             let (shape, public, secret) = sample(kind, D, private);
             assert!(good(shape, &public, &secret), "{shape:?}");
         }
@@ -178,7 +178,47 @@ fn public_values_and_bytes_are_bound() {
 /// One good statement of each kind: private and public lists, a cohort without an end and one with.
 fn good_ones() -> Vec<(&'static str, (Shape, Public, Secret))> {
     vec![("seat", sample("seat", D, true)), ("seat, a cohort that ends", seat_with(0, 0b1000, NOW, 0)), ("a mark that stays", sample("lasting", D, true)),
-        ("message", sample("message", D, true)), ("total", sample("total", D, true)), ("total, public list", sample("total", D, false))]
+        ("message", sample("message", D, true)), ("total", sample("total", D, true)), ("total, public list", sample("total", D, false)),
+        ("map_message", sample("map_message", D, true)), ("balance", sample("balance", D, true))]
+}
+
+#[test]
+fn map_message_forgeries_are_refused() {
+    let (shape, public, secret) = sample("map_message", D, true);
+    assert!(good(shape, &public, &secret));
+
+    // CRITICAL TAMPER TEST (`PROOFS_BY_DESIGN.md §3.3`): using `head_salt` instead of `row_salt` to forge a second mark MUST FAIL!
+    let mut swapped_pub = public.clone();
+    let mut swapped_sec = secret.clone();
+    swapped_sec.held = secret.map.head_salt;
+    swapped_pub.mark = mark(&secret.map.head_salt, &public.context);
+    assert!(!good(shape, &swapped_pub, &swapped_sec), "head_salt must never substitute for row_salt in mark");
+
+    // Inflated amount, wrong kind, wrong receiver, wrong minute, wrong root
+    assert!(!good(shape, &Public { least: 250_01, ..public.clone() }, &secret), "amount below least");
+    assert!(good(shape, &Public { least: 250_00, ..public.clone() }, &secret), "exact amount");
+    assert!(!good(shape, &Public { kind: 8, ..public.clone() }, &secret), "wrong kind");
+    assert!(!good(shape, &Public { to: 56, ..public.clone() }, &secret), "wrong receiver");
+    assert!(!good(shape, &Public { at: NOW + 1, ..public.clone() }, &secret), "expired");
+    assert!(!good(shape, &Public { root: noise(999), ..public.clone() }, &secret), "wrong map root");
+    let mut zero_count = secret.clone();
+    zero_count.map.row_count = 0;
+    assert!(!good(shape, &public, &zero_count), "zero row_count refused");
+}
+
+#[test]
+fn balance_forgeries_are_refused() {
+    let (shape, public, secret) = sample("balance", D, true);
+    assert!(good(shape, &public, &secret));
+    assert!(good(shape, &Public { least: 125_000, ..public.clone() }, &secret), "exact balance");
+    assert!(!good(shape, &Public { least: 125_001, ..public.clone() }, &secret), "balance below least");
+    assert!(!good(shape, &Public { least: 0, ..public.clone() }, &secret), "least 0 refused");
+    assert!(!good(shape, &Public { root: noise(888), ..public.clone() }, &secret), "wrong map root");
+
+    // Wrong CBOR length prefix (`!= 0x50`) MUST fail
+    let mut bad_hdr = secret.clone();
+    bad_hdr.map.balance_cbor17[0] = 0x51;
+    assert!(!good(shape, &public, &bad_hdr), "non-0x50 CBOR header refused");
 }
 fn other_bit(x: Val) -> Option<Val> { (x == Val::ZERO || x == Val::ONE).then(|| Val::ONE - x) }
 

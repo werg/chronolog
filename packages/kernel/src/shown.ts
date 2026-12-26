@@ -8,21 +8,34 @@ import { isDigest, signersOfWord, type EntryPart } from './entry.js'
 
 /** Another log's domain. */
 export type SourceOf = readonly [log: Uint8Array, domain: string]
+/** A sibling domain of the same log (`of: ['self', domain]`, docs/CROSS_DOMAIN.md §2.1). */
+export type SelfSource = readonly ['self', string]
 export interface ShownRow {
   /** From the top of the source's domain. */
   readonly path: Path
   /** It can be taken once, and this takes it: the path in the reading domain where the taker's state lies. */
   readonly taker: Path | null
 }
+/** Zero-knowledge Plonky3 BLAKE3 STARK proof attached to a `shown/<n>` entry part (`docs/CROSS_DOMAIN.md §4`). */
+export type ZkShownProof = readonly [
+  kind: 'zk',
+  verifier: string,
+  statement: Uint8Array,
+  stark: Uint8Array,
+  anchorPath: Path,
+  anchorWitness: Uint8Array,
+  anchorSalt: Uint8Array | null,
+]
+
 export interface ShownRows {
-  /** The name of a source of this domain, a log that introduces itself, or null: nobody's word, and whoever reads it compares the root. */
-  readonly of: string | SourceOf | null
+  /** The name of a source of this domain, a sibling domain (`['self', domain]`), a log that introduces itself, or null: nobody's word. */
+  readonly of: string | SourceOf | SelfSource | null
   readonly root: Uint8Array
   /** Whose word the root is, as `readWord` has it; null: the source's record holds this root. */
   readonly word: unknown
   readonly rows: readonly ShownRow[]
-  /** One for all rows. */
-  readonly proof: Uint8Array
+  /** Open Merkle witness (`Uint8Array`) or zero-knowledge STARK proof (`['zk', verifier, statement, stark, anchorPath, anchorWitness, anchorSalt]`). */
+  readonly proof: Uint8Array | ZkShownProof
 }
 
 /** What one entry may show. Beyond it, it is refused before anybody checks a signature. */
@@ -32,6 +45,17 @@ export const MAX_SHOWN_BYTES = 384 * 1024
 
 export const isPath = (v: unknown): v is Path => Array.isArray(v) && v.length > 0 && v.length <= 256 && v.every(isStep)
 const isSource = (v: unknown): v is SourceOf => Array.isArray(v) && v.length === 2 && isDigest(v[0]) && typeof v[1] === 'string' && v[1].length > 0
+export const isSelfSource = (v: unknown): v is SelfSource => Array.isArray(v) && v.length === 2 && v[0] === 'self' && typeof v[1] === 'string' && v[1].length > 0
+export const isZkShownProof = (v: unknown): v is ZkShownProof =>
+  Array.isArray(v)
+  && v.length === 7
+  && v[0] === 'zk'
+  && typeof v[1] === 'string' && v[1].length > 0 && v[1].length <= 128
+  && v[2] instanceof Uint8Array && v[2].length === 171
+  && v[3] instanceof Uint8Array && v[3].length > 0
+  && isPath(v[4])
+  && v[5] instanceof Uint8Array && v[5].length > 0
+  && (v[6] === null || isDigest(v[6]))
 
 /** Whether two of these paths are the same. */
 export const namesTwice = (paths: readonly unknown[]): boolean => new Set(paths.map(path => bytesToHex(encodeKernelCbor(path)))).size < paths.length
@@ -39,10 +63,10 @@ export const namesTwice = (paths: readonly unknown[]): boolean => new Set(paths.
 /** One such part, or null where it isn't of this form. */
 export function readShown(part: EntryPart): ShownRows | null {
   const [, of, root, word, rows, proof, ...more] = part
-  if (more.length > 0 || !(of === null || isSource(of) || (typeof of === 'string' && of.length > 0)) || !isDigest(root) || !(proof instanceof Uint8Array)) return null
+  if (more.length > 0 || !(of === null || isSource(of) || isSelfSource(of) || (typeof of === 'string' && of.length > 0)) || !isDigest(root) || !(proof instanceof Uint8Array || isZkShownProof(proof))) return null
   if (!Array.isArray(rows) || rows.length > MAX_SHOWN_ROWS || (word !== null && !Array.isArray(word))) return null
   // Without a record there is nothing that could hold the root, and nobody's word needs none
-  if ((of === null && word !== null) || (isSource(of) && word === null)) return null
+  if ((of === null && word !== null) || ((isSource(of) || isSelfSource(of)) && word === null)) return null
   const read: ShownRow[] = []
   for (const row of rows as unknown[]) {
     if (!Array.isArray(row) || row.length !== 2) return null
@@ -108,13 +132,32 @@ export interface GivenRow {
   /** Who takes the row with this entry, so nobody took it before; null: nobody. */
   readonly taken: Path | null
 }
+/** Verified zero-knowledge statement summary exposed to reducers (raw ~330 KB STARK bytes are never stored). */
+export interface GivenZk {
+  readonly verifier: string
+  readonly shape: 'seat' | 'message' | 'total' | 'lasting' | 'map_message' | 'balance'
+  readonly anchorPath: Path
+  readonly depth: number
+  readonly listRoot: Uint8Array
+  readonly mark: Uint8Array
+  readonly scope: Uint8Array
+  readonly cohortsMask: bigint
+  readonly validAtMinute: number
+  readonly least: bigint
+  readonly msgKind: number
+  readonly to: number
+  readonly purpose: Uint8Array
+  readonly taken: Path | null
+}
 /** A shown part once it is checked: what a program goes by (`ctx.shown`). */
 export interface Given {
-  readonly of: string | SourceOf | null
+  readonly of: string | SourceOf | SelfSource | null
   readonly root: Uint8Array
   /** Null where it is nobody's word. */
   readonly by: Omit<HeldRoot, 'root'> | null
   /** One key's word of its own log's authority, before that log's signers said it (`EarlyWord`). Nobody else is given one. */
   readonly early?: EarlyWord
   readonly rows: readonly GivenRow[]
+  /** Present when this `shown` part carried a verified zero-knowledge STARK proof (`proof: ['zk', ...]`). */
+  readonly zk?: GivenZk
 }

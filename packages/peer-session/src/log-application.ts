@@ -27,9 +27,9 @@ import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-optio
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest } from '@chronolog/kernel'
 import { SOURCE_TOPICS, decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type Path, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
-import { preloadStateTree } from '@chronolog/state-tree'
+import { extractAnchorSalt, preloadStateTree } from '@chronolog/state-tree'
 import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
 import { heardOf } from './authority-sources.js'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
@@ -43,6 +43,8 @@ import { ContentBrokenError, contentRootOf, isPrivateContentReference, type Blob
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
+import type { SqlJoinResult, SqlJoinSources } from './sql-join.js'
+import { ackCrossLogOutbox, ackDeliveredOutbox, deliverCrossLogOutbox, deliverPendingOutbox, hasPendingOutbox, type OutboxAckResult, type OutboxCourierOptions, type OutboxCourierResult } from './outbox-courier.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import type { DeviceActsDesk } from './device-acts.js'
 import { takenOver, type ConfirmNeeds, type TakenOver } from './device-confirm.js'
@@ -323,6 +325,47 @@ export interface LogTrial extends LogSimulation {
   readonly authorTimeMs: number
 }
 
+/**
+ * High-level verified reference to a row in a sibling domain or external log (`LogSubmission.refs`,
+ * docs/CROSS_DOMAIN.md §2.1). Automatically builds a compact `shown` witness against the source
+ * domain's latest signed root.
+ */
+export interface LogRef {
+  /** Source domain name (sibling domain in this log unless `log` is supplied). */
+  readonly domain: string
+  /** Optional external log session when referencing another log instead of a sibling domain. */
+  readonly log?: LogApplicationSession
+  /** Optional named source when referencing an external log (`ShowRowsOptions.as`). */
+  readonly as?: string
+  /** Path in the source domain (e.g. `['topic', 'payments', id]` or `['export', 'invoices', 'byId', id]`). */
+  readonly path: Path
+  /** Optional child field names to auto-expand under `path`, sharing one Merkle witness. */
+  readonly fields?: readonly string[]
+  /** Consume-once taker path in the reading domain (e.g. `['topic', 'orders']`). */
+  readonly once?: Path | null
+  /** Allow showing neighbour keys for absence proofs in private domains. */
+  readonly neighbours?: boolean
+  /** Optional zero-knowledge Plonky3 BLAKE3 STARK proof anchored at `path` (`docs/CROSS_DOMAIN.md §4`). */
+  readonly zk?: {
+    readonly statement: Uint8Array
+    readonly stark: Uint8Array
+    readonly verifier?: string
+  }
+}
+
+export interface ShowZkInput {
+  /** Anchor path in the source domain whose container holds the proved list (e.g. `['export', 'seats', 'rows']`). */
+  readonly anchorPath: Path
+  /** 171-byte encoded Plonky3 statement (`encodeSeatStatement`, `encodeMessageStatement`, `encodeTotalStatement`). */
+  readonly statement: Uint8Array
+  /** Plonky3 BLAKE3 STARK proof bytes. */
+  readonly stark: Uint8Array
+  /** Proof registry verifier name (defaults to `'zk-shown'`). */
+  readonly verifier?: string
+  /** Optional consume-once taker path in the reading domain (e.g. `['topic', 'ballots']`). */
+  readonly taker?: Path | null
+}
+
 export interface LogSubmission {
   readonly updates: readonly LogTopicUpdate[]
   /**
@@ -383,6 +426,12 @@ export interface LogSubmission {
    * the write folds, before its commands run, and a program gets them as `tx.shown`.
    */
   readonly shown?: ShownWithKeys
+  /**
+   * Ergonomic sibling-domain or cross-log references (`docs/CROSS_DOMAIN.md §2.1`). Each ref is
+   * resolved against the source domain's latest signed root (using compact `['self', domain]` for
+   * sibling domains) and merged into `shown` before signing.
+   */
+  readonly refs?: readonly LogRef[]
   /**
    * The person was shown these updates and agreed to them (`LogEntry.approved`). A program that asks for it (a ledger, for whatever
    * spends) refuses a write without it: `ENTRY_NEEDS_APPROVAL:<topic>`. Only the app that holds the session can say so, after asking
@@ -555,6 +604,12 @@ export interface LogReadView {
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   /** Execute multiple topic queries against this pinned snapshot in one round trip. */
   queryMany(requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]>
+  /**
+   * Run a read-only SQLite `JOIN` / analytical query across committed SQLite-CAS topics from
+   * one or more domains in this pinned snapshot (`docs/CROSS_DOMAIN.md §3.1`).
+   * Reference tables as `<alias>.<table>` (or `<alias>__<table>`).
+   */
+  sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>>
   /** The fact id of `topic`'s last accepted write at this revision (`null`: none yet): what `LogSubmission.expects` names. */
   topicLastOpId(topic: string): string | null
   /** What an answer of `topic` rests on at this revision. `null`: the log has no such topic. */
@@ -961,8 +1016,9 @@ export interface LogApplicationStatus {
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts', 'outboxCourier',
 ])
+const OUTBOX_COURIER_OPTIONS = optionKeys<OutboxCourierOptions>()(['minJitterMs', 'maxJitterMs', 'ack'])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
   'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
@@ -980,6 +1036,9 @@ function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): vo
   assertKnownOptions(options.peers, PEERS_OPTIONS, `${where} peers`)
   assertKnownOptions(options.peers?.retry, PEERS_RETRY_OPTIONS, `${where} peers.retry`)
   assertKnownOptions(options.presence, PRESENCE_OPTIONS, `${where} presence`)
+  if (typeof options.outboxCourier === 'object' && options.outboxCourier !== null) {
+    assertKnownOptions(options.outboxCourier, OUTBOX_COURIER_OPTIONS, `${where} outboxCourier`)
+  }
 }
 
 export interface OpenLogApplicationOptions {
@@ -1097,6 +1156,12 @@ export interface OpenLogApplicationOptions {
   readonly bootAuthenticated?: boolean
   /** The keys that came with this device's join (`LogEntered.lockboxes`), where it joined before it opened the log. */
   readonly lockboxes?: readonly GroupLockbox[]
+  /**
+   * Automatic stampede-free intra-log outbox courier (`docs/CROSS_DOMAIN.md §2.3`). Defaults to enabled
+   * (zero idle cost when no domain has open `out` rows). Pass `false` to drive delivery/GC manually via
+   * `deliverOutbox()` / `ackOutbox()`.
+   */
+  readonly outboxCourier?: boolean | OutboxCourierOptions
 }
 
 const commandIdsOf = (entry: LogEntry): string[] => (entry.takes?.entry ?? entry).commands.map((_, i) => commandIdOf(entry, i))
@@ -1444,6 +1509,10 @@ export class LogApplicationSession {
   #newReader = false
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
+  readonly #outboxCourier: OutboxCourierOptions | null
+  #outboxTimer: ReturnType<typeof setTimeout> | null = null
+  #outboxDueAt = Number.POSITIVE_INFINITY
+  #outboxRunning = false
   /** Why this device's last checkpoint of a domain went out without a picture, by domain. */
   readonly pictureGaps = new Map<string, readonly PictureGap[]>()
 
@@ -1642,6 +1711,7 @@ export class LogApplicationSession {
     this.#firstQueries = options.firstQueries ?? []
     this.#checkpointQuietMs = Math.max(0, options.checkpoints?.quietMs ?? DEFAULT_CHECKPOINT_QUIET_MS)
     this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
+    this.#outboxCourier = options.outboxCourier === false ? null : (typeof options.outboxCourier === 'object' ? options.outboxCourier : {})
     this.#store = options.store
     this.#clock = options.now ?? Date.now
     this.#own = new OwnWrites({
@@ -2063,6 +2133,18 @@ export class LogApplicationSession {
           }
         }))
       },
+      sqlJoin: async <T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []): Promise<SqlJoinResult<T>> => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        const { executeReadOnlySqlJoin } = await import('./sql-join.js')
+        return executeReadOnlySqlJoin<T>(
+          this.cas,
+          snapshot,
+          d => domainLabel(this.genesis.domains.find(s => s.domain === d)!) === 'public' ? 'public' : 'private',
+          sources,
+          sql,
+          params,
+        )
+      },
       topicLastOpId: (topic: string): string | null => {
         if (released) throw new Error('READ_VIEW_RELEASED')
         const domain = snapshot.domainOf(topic)
@@ -2364,6 +2446,10 @@ export class LogApplicationSession {
       early = entry.request!.id
       this.#operations.set(early, recordOf(entry))
     }
+    let resolvedShown: ShownWithKeys | undefined = submission.shown
+    if (submission.refs !== undefined && submission.refs.length > 0) {
+      resolvedShown = await this.#resolveRefs(submission.refs, resolvedShown)
+    }
     let authored: Awaited<ReturnType<LogSession['authorCommand']>>
     try {
       authored = await this.session.authorCommand({
@@ -2383,7 +2469,7 @@ export class LogApplicationSession {
         ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
         ...(submission.approved !== undefined ? { approved: submission.approved } : {}),
         ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
-        ...(submission.shown !== undefined ? { shown: submission.shown } : {}),
+        ...(resolvedShown !== undefined ? { shown: resolvedShown } : {}),
         ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
         ...(preview !== undefined ? { previews: [preview] } : {}),
       })
@@ -3937,7 +4023,7 @@ export class LogApplicationSession {
       const { logId, domain = AUTHORITY_DOMAIN, topics, outcomes = false, ...rule } = source, people = domain === AUTHORITY_DOMAIN
       const { goesOnFrom, sourceValue } = await import('@chronolog/state-tree/shown'), from = ours ? null : goesOnFrom(this.session.getEngine(reader).getTopicState(SOURCE_TOPICS + name), [logId, domain])
       said = sourceValue(name, {
-        of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : [...topics?.map(topic => ['topic', topic]) ?? [['topic']], ...outcomes ? [['history']] : []],
+        of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : [...topics?.flatMap(topic => [['topic', topic], ['export', topic]]) ?? [['topic'], ['export']], ...outcomes ? [['history']] : []],
         need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from, ...rule,
       })
     }
@@ -3981,6 +4067,102 @@ export class LogApplicationSession {
     const { record } = this.session.authority!.latest().registers.sources.get(name)!, { rule, steps } = record as SourceRecord, { number, hash } = steps.at(-1)!
     const { name: _, ...said } = (await import('@chronolog/state-tree/shown')).sourceValue(name, { ...rule, from: number === 0 ? rule.from : { number, hash }, ...more })
     return { relation: 'source', name, rule: said }
+  }
+
+  /** Resolve `LogSubmission.refs` into compact `ShownWithKeys`, grouping open refs per `(sourceApp, domain, as)` and packing ZK refs via `showZk`. */
+  async #resolveRefs(refs: readonly LogRef[], base?: ShownWithKeys): Promise<ShownWithKeys> {
+    const groups = new Map<string, { readonly source: LogApplicationSession; readonly domain: string; readonly self: boolean; readonly as?: string; neighbours: boolean; readonly rows: ShowRow[] }>()
+    const zkRefs: Array<{ readonly source: LogApplicationSession; readonly ref: LogRef; readonly self: boolean }> = []
+    for (const ref of refs) {
+      const source = ref.log ?? this, self = ref.log === undefined && ref.as === undefined
+      if (ref.zk !== undefined) {
+        zkRefs.push({ source, ref, self })
+        continue
+      }
+      const key = `${source.logId}\0${ref.domain}\0${self ? 'self' : ref.as ?? ''}`
+      let group = groups.get(key)
+      if (group === undefined) {
+        group = { source, domain: ref.domain, self, ...(ref.as === undefined ? {} : { as: ref.as }), neighbours: ref.neighbours === true, rows: [] }
+        groups.set(key, group)
+      } else if (ref.neighbours === true) {
+        group.neighbours = true
+      }
+      if (ref.fields !== undefined && ref.fields.length > 0) {
+        if (ref.once !== undefined && ref.once !== null) group.rows.push({ path: ref.path, taker: ref.once })
+        for (const field of ref.fields) group.rows.push({ path: [...ref.path, field], taker: null })
+      } else {
+        group.rows.push({ path: ref.path, taker: ref.once ?? null })
+      }
+    }
+    const allRows = [...base?.rows ?? []]
+    const allKeys = [...base?.keys ?? []]
+    for (const group of groups.values()) {
+      const built = await group.source.show(group.domain, group.rows, {
+        ...(group.self ? { self: true } : group.as !== undefined ? { as: group.as } : {}),
+        ...(group.neighbours ? { neighbours: true } : {}),
+      })
+      if (built === null) throw Object.assign(new Error(`REF_UNAVAILABLE:${group.domain}`), { code: 'REF_UNAVAILABLE' })
+      allRows.push(...built.rows)
+      allKeys.push(...built.keys)
+    }
+    for (const { source, ref, self } of zkRefs) {
+      const zk = ref.zk!
+      const built = await source.showZk(ref.domain, {
+        anchorPath: ref.path,
+        statement: zk.statement,
+        stark: zk.stark,
+        ...(zk.verifier === undefined ? {} : { verifier: zk.verifier }),
+        ...(ref.once === undefined ? {} : { taker: ref.once }),
+      }, self ? { self: true } : ref.as !== undefined ? { as: ref.as } : undefined)
+      if (built === null) throw Object.assign(new Error(`REF_UNAVAILABLE:${ref.domain}`), { code: 'REF_UNAVAILABLE' })
+      allRows.push(...built.rows)
+      allKeys.push(...built.keys)
+    }
+    // Deduplicate whole keys by scheme + key bytes
+    const seen = new Set<string>()
+    const uniqueKeys = allKeys.filter(k => {
+      const id = `${k[0]}:${bytesToHex(k[1])}`
+      if (seen.has(id)) return false
+      seen.add(id)
+      return true
+    })
+    return { rows: allRows, keys: uniqueKeys }
+  }
+
+  /**
+   * Deliver pending sibling-domain outbox rows readable and writable by this device (`docs/CROSS_DOMAIN.md §2.3`).
+   */
+  deliverOutbox(options?: { readonly onlyOwn?: boolean; readonly maxBatch?: number }): Promise<OutboxCourierResult> {
+    return deliverPendingOutbox(this, options)
+  }
+
+  /**
+   * Prune delivered sibling-domain outbox rows from their sending domains by showing the receiving
+   * domain's final `once` mark back via `ackOutbox`.
+   */
+  ackOutbox(): Promise<OutboxAckResult> {
+    return ackDeliveredOutbox(this)
+  }
+
+  /**
+   * Build a zero-knowledge `ShownWithKeys` anchored at `input.anchorPath` under the newest signed state
+   * of `domain`, automatically extracting `anchorWitness` and private `anchorSalt` (`docs/CROSS_DOMAIN.md §4`).
+   */
+  async showZk(domain: string, input: ShowZkInput, options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
+    const open = await this.show(domain, [{ path: input.anchorPath, taker: null }], options)
+    if (open === null || open.rows.length === 0) return null
+    const base = open.rows[0]!
+    if (!(base.proof instanceof Uint8Array)) return null
+    const anchorWitness = base.proof
+    const anchorSalt = extractAnchorSalt(anchorWitness)
+    return {
+      rows: [{
+        ...base,
+        rows: [{ path: input.anchorPath, taker: input.taker ?? null }],
+        proof: ['zk', input.verifier ?? 'zk-shown', input.statement, input.stark, input.anchorPath, anchorWitness, anchorSalt],
+      }],
+      keys: open.keys,
+    }
   }
 
   /**
@@ -6209,6 +6391,7 @@ export class LogApplicationSession {
       if (this.isAdministrator()) for (const { domain, ids, height } of this.session.entriesToForget()) await this.#forget(domain, ids, height)
       await this.session.finishCheckpoints()
       await this.#checkpointIfDue()
+      this.#scheduleOutbox()
       await this.#renewChanges()
       await this.#signRights()
       await this.#ensureWrapKey()
@@ -6720,7 +6903,48 @@ export class LogApplicationSession {
       at.heard = now
     }
     // Last: who lost a right is never kept waiting by a release that can't be fetched
-    for (const there of this.#beside.keys()) await this.#hearReleases(there)
+    for (const there of this.#beside.keys()) {
+      await this.#hearReleases(there)
+      if (!this.#closed && !there.#closed && this.#outboxCourier !== null) {
+        const res = await deliverCrossLogOutbox(there, this).catch(() => ({ delivered: 0, batches: 0 }))
+        if (res.delivered > 0) this.#hearSoon()
+        if (this.#outboxCourier.ack !== false) {
+          await ackCrossLogOutbox(there, this).catch(() => ({ acked: 0 }))
+        }
+      }
+    }
+  }
+
+  /** Schedule stampede-free intra-log outbox delivery & lazy GC ack (0 work when `out` is empty). */
+  #scheduleOutbox(): void {
+    if (this.#closed || this.#outboxCourier === null || this.#outboxRunning) return
+    const plan = hasPendingOutbox(this, this.#outboxCourier)
+    if (!plan.ownDue && plan.otherDelayMs === null && !plan.ackDue) return
+    const delayMs = plan.ownDue ? 0 : (plan.otherDelayMs ?? 150)
+    const due = performance.now() + delayMs
+    if (this.#outboxTimer !== null && this.#outboxDueAt <= due) return
+    if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)
+    this.#outboxDueAt = due
+    this.#outboxTimer = setTimeout(() => {
+      this.#outboxTimer = null
+      this.#outboxDueAt = Number.POSITIVE_INFINITY
+      void this.#runOutboxPass()
+    }, delayMs)
+    ;(this.#outboxTimer as { unref?: () => void }).unref?.()
+  }
+
+  async #runOutboxPass(): Promise<void> {
+    if (this.#closed || this.#outboxCourier === null || this.#outboxRunning) return
+    this.#outboxRunning = true
+    try {
+      const plan = hasPendingOutbox(this, this.#outboxCourier)
+      if (plan.ownDue) await deliverPendingOutbox(this, { onlyOwn: true }).catch(() => undefined)
+      else if (plan.otherDelayMs !== null) await deliverPendingOutbox(this).catch(() => undefined)
+      if (plan.ackDue && this.#outboxCourier.ack !== false) await ackDeliveredOutbox(this).catch(() => undefined)
+    } finally {
+      this.#outboxRunning = false
+      if (!this.#closed) this.#scheduleOutbox()
+    }
   }
 
   /** Put in what the lines in `there` have out for bindings here. */
@@ -7366,6 +7590,7 @@ export class LogApplicationSession {
     if (this.#checkTimer !== null) clearTimeout(this.#checkTimer)
     if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
     if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
+    if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)
     for (const { stop } of [...this.#beside.values()]) stop()
     // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
     const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)

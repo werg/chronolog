@@ -7,12 +7,198 @@
  * Works in Node, Browsers, and Workers over one zero-filesystem WASI WebAssembly module (`assets/zk-seat.wasm`).
  */
 import { encodeUnnamed, MINUTE, NO_END, type UnnamedSeat } from '@chronolog/authority/seats'
-import { compileWasm, concatBytes, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { blake3Key, blake3Keyed, blake3Sync, compileWasm, concatBytes, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { memberLasting, memberTag } from '@chronolog/crypto'
-import { extractSeatsListWitness, scopeOf, seatsMerkleSummary, Tree, type SeatsListWitness } from '@chronolog/state-tree'
+import { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, extractPrivatePathSalt, extractRecordListWitness, extractSeatsListWitness, scopeOf, seatsMerkleSummary, Tree, type MapMessageWitness, type MapPathWitness, type RecordListWitness, type SeatsListWitness } from '@chronolog/state-tree'
 
 export const STATEMENT_BYTES = 171
 export const NOT_ASKED = 0xffff_ffff
+/** Fixed inner row-map depth for `Shape::MapMessage` (`rust/zk-seat/src/plan.rs::ROW_MAP_DEPTH`). */
+export const ROW_MAP_DEPTH = 4
+/** Pinned SHA-256 hex digest of `packages/zk-seat/assets/zk-seat.wasm`. */
+export const ZK_SHOWN_WASM_SHA256 = '532913680c226968714d637e1ef538dc65b03929c327b2f46f252ab4dc92a9c7'
+/** Pinned CAS ref for the `zk-shown` proof registry entry (`docs/CROSS_DOMAIN.md §4`). */
+export const ZK_SHOWN_VERIFIER_REF = `cas:sha256-${ZK_SHOWN_WASM_SHA256}`
+
+export type ZkShownShape = 'seat' | 'message' | 'total' | 'lasting' | 'map_message' | 'balance'
+
+export interface DecodedZkStatement {
+  readonly shape: ZkShownShape
+  readonly depth: number
+  readonly isPrivate: boolean
+  readonly listRoot: Uint8Array
+  readonly mark: Uint8Array
+  readonly scope: Uint8Array
+  readonly cohortsMask: bigint
+  readonly validAtMinute: number
+  readonly secretBeforeMinute: number
+  readonly memberSinceMaxMinute: number
+  readonly least: bigint
+  readonly msgKind: number
+  readonly to: number
+  readonly purpose: Uint8Array
+}
+
+function u96le(value: bigint): Uint8Array {
+  if (value < 0n || value >= (1n << 96n)) throw new Error('ZK_SHOWN: u96 value out of range')
+  const out = new Uint8Array(12)
+  let v = value
+  for (let i = 0; i < 12; i++) {
+    out[i] = Number(v & 0xffn)
+    v >>= 8n
+  }
+  return out
+}
+
+function readU96le(bytes: Uint8Array, offset: number): bigint {
+  let out = 0n
+  for (let i = 11; i >= 0; i--) out = (out << 8n) | BigInt(bytes[offset + i]!)
+  return out
+}
+
+/** Decode a 171-byte `zk-seat.wasm` statement buffer into structured fields. */
+export function decodeZkStatement(statement: Uint8Array): DecodedZkStatement {
+  if (statement.length !== STATEMENT_BYTES) throw new Error(`ZK_SHOWN: statement must be ${STATEMENT_BYTES} bytes`)
+  const shapeCode = statement[0]!
+  const shape: ZkShownShape | null = shapeCode === 0 ? 'seat'
+    : shapeCode === 1 ? 'message'
+    : shapeCode === 2 ? 'total'
+    : shapeCode === 3 ? 'lasting'
+    : shapeCode === 4 ? 'map_message'
+    : shapeCode === 5 ? 'balance'
+    : null
+  if (shape === null) throw new Error(`ZK_SHOWN: unknown shape code ${shapeCode}`)
+  const depth = statement[1]!
+  const priv = statement[2]!
+  const maxDepth = shape === 'seat' || shape === 'lasting' ? 32 : shape === 'message' || shape === 'total' ? 48 : shape === 'map_message' ? 52 : 55
+  if (depth < 1 || depth > maxDepth || (priv !== 0 && priv !== 1)) throw new Error('ZK_SHOWN: invalid header')
+  const view = new DataView(statement.buffer, statement.byteOffset, statement.byteLength)
+  return {
+    shape,
+    depth,
+    isPrivate: priv === 1,
+    listRoot: statement.slice(3, 35),
+    mark: statement.slice(35, 67),
+    scope: statement.slice(67, 99),
+    cohortsMask: view.getBigUint64(99, true),
+    validAtMinute: view.getUint32(107, true),
+    secretBeforeMinute: view.getUint32(111, true),
+    memberSinceMaxMinute: view.getUint32(115, true),
+    least: readU96le(statement, 119),
+    msgKind: view.getUint32(131, true),
+    to: view.getUint32(135, true),
+    purpose: statement.slice(139, 171),
+  }
+}
+
+const TAG_KEY = /* @__PURE__ */ blake3Key(blake3Sync(utf8('chronolog/state-tree/v1/tag')))
+
+/**
+ * Salt-based nullifier mark for `Shape::Message` (`BLAKE3_KEYED(K_TAG, salt || context)`),
+ * matching `rust/zk-seat/src/list.rs::mark` and `PROOFS_BY_DESIGN.md §3.3`.
+ */
+export function messageMark(salt: Uint8Array, context: Uint8Array): Uint8Array {
+  if (salt.length !== 32 || context.length !== 32) throw new Error('ZK_SHOWN: salt and context must be 32 bytes')
+  return blake3Keyed(TAG_KEY, concatBytes(salt, context))
+}
+
+/**
+ * Encode a 64-byte `Message` head record matching `rust/zk-seat/src/list.rs::head`
+ * and `packages/kernel/src/outbox.ts::encodeOutboxHead`:
+ * `[body(32) | amount(u96 LE) | minute(u32 LE) | kind(u32 LE) | asset(u32 LE) | from(u32 LE) | to(u32 LE)]`.
+ */
+export function encodeMessageHead(input: {
+  readonly body: Uint8Array
+  readonly amount: bigint
+  readonly minute: number
+  readonly kind: number
+  readonly asset: number
+  readonly from: number
+  readonly to: number
+}): Uint8Array {
+  if (input.body.length !== 32) throw new Error('ZK_SHOWN: message body digest must be 32 bytes')
+  return concatBytes(input.body, u96le(input.amount), u32le(input.minute), u32le(input.kind), u32le(input.asset), u32le(input.from), u32le(input.to))
+}
+
+/**
+ * Encode a 64-byte running-total entry matching `rust/zk-seat/src/list.rs::entry`:
+ * `[what(32) | amount(u96 LE) | minute(u32 LE) | total(u96 LE) | other(u32 LE)]`.
+ */
+export function encodeTotalEntry(input: {
+  readonly what: Uint8Array
+  readonly amount: bigint
+  readonly minute: number
+  readonly total: bigint
+  readonly other?: number
+}): Uint8Array {
+  if (input.what.length !== 32) throw new Error('ZK_SHOWN: total entry digest must be 32 bytes')
+  return concatBytes(input.what, u96le(input.amount), u32le(input.minute), u96le(input.total), u32le(input.other ?? 0))
+}
+
+export interface MessageStatementInput {
+  readonly depth: number
+  readonly listRoot: Uint8Array
+  readonly mark: Uint8Array
+  /** 32-byte context/scope hash bound into `mark = messageMark(salt, context)`. */
+  readonly context: Uint8Array
+  readonly validAtMinute: number
+  readonly leastAmount: bigint
+  readonly msgKind: number
+  readonly to: number
+  readonly purpose: Uint8Array
+}
+
+/** Encode a 171-byte `Message` (`kind=1, private=1`) statement matching `rust/zk-seat/src/plan.rs`. */
+export function encodeMessageStatement(input: MessageStatementInput): Uint8Array {
+  if (input.listRoot.length !== 32 || input.mark.length !== 32 || input.context.length !== 32 || input.purpose.length !== 32) {
+    throw new Error('ZK_SHOWN: 32-byte digest required')
+  }
+  if (input.depth < 1 || input.depth > 48) throw new Error('ZK_SHOWN: depth must be 1..48')
+  return concatBytes(
+    new Uint8Array([1, input.depth, 1]),
+    input.listRoot,
+    input.mark,
+    input.context,
+    u64le(0n),
+    u32le(input.validAtMinute),
+    u32le(0),
+    u32le(0),
+    u96le(input.leastAmount),
+    u32le(input.msgKind),
+    u32le(input.to),
+    input.purpose,
+  )
+}
+
+export interface TotalStatementInput {
+  readonly depth: number
+  readonly isPrivate: boolean
+  readonly listRoot: Uint8Array
+  readonly sinceMinute: number
+  readonly leastTotal: bigint
+  readonly purpose: Uint8Array
+}
+
+/** Encode a 171-byte `Total` (`kind=2`) statement matching `rust/zk-seat/src/plan.rs`. */
+export function encodeTotalStatement(input: TotalStatementInput): Uint8Array {
+  if (input.listRoot.length !== 32 || input.purpose.length !== 32) throw new Error('ZK_SHOWN: 32-byte digest required')
+  if (input.depth < 1 || input.depth > 48) throw new Error('ZK_SHOWN: depth must be 1..48')
+  if (input.leastTotal <= 0n) throw new Error('ZK_SHOWN: leastTotal must be > 0')
+  return concatBytes(
+    new Uint8Array([2, input.depth, input.isPrivate ? 1 : 0]),
+    input.listRoot,
+    new Uint8Array(32),
+    new Uint8Array(32),
+    u64le(0n),
+    u32le(input.sinceMinute),
+    u32le(0),
+    u32le(0),
+    u96le(input.leastTotal),
+    u32le(0),
+    u32le(0),
+    input.purpose,
+  )
+}
 
 /** What `zk-seat.wasm` exports. */
 interface ZkSeatExports {
@@ -43,7 +229,7 @@ function u64le(n: bigint | number): Uint8Array {
   return b
 }
 
-export { extractSeatsListWitness, seatsMerkleSummary, type SeatsListWitness }
+export { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, extractPrivatePathSalt, extractRecordListWitness, extractSeatsListWitness, seatsMerkleSummary, type MapMessageWitness, type MapPathWitness, type RecordListWitness, type SeatsListWitness }
 
 /** Canonical scope hash for a ZK facet/pseudonym in a given place and slot index `i`. */
 export function facetScopeHash(rollLogId: string, place: string, facetSlot: number): Uint8Array {
@@ -155,6 +341,11 @@ export interface ZkSeatProofBundle {
 
 let installedModule: WebAssembly.Module | null = null
 let cachedRuntime: Promise<ZkSeatRuntime> | null = null
+
+/** Whether `zk-seat.wasm` has already been loaded in this process (false until first lazy ZK use). */
+export function isZkSeatLoaded(): boolean {
+  return cachedRuntime !== null
+}
 
 export function installZkSeatWasm(module: WebAssembly.Module): void {
   installedModule = module
@@ -350,6 +541,411 @@ export async function verifySeatProof(
   const zk = runtime ?? await loadZkSeat()
   const statement = encodeSeatStatement(statementInput)
   return zk.checkRaw(statement, proof)
+}
+
+/** Verify any raw 171-byte Plonky3 BLAKE3 STARK statement (`Seat`, `Message`, `Total`, `Lasting`). */
+export async function verifyZkStatement(
+  statement: Uint8Array,
+  proof: Uint8Array,
+  runtime?: ZkSeatRuntime,
+): Promise<boolean> {
+  const zk = runtime ?? await loadZkSeat()
+  return zk.checkRaw(statement, proof)
+}
+
+export interface ProveMessageInput {
+  readonly index: number
+  readonly listWitness: RecordListWitness
+  readonly context: Uint8Array
+  readonly validAtMinute: number
+  readonly leastAmount: bigint
+  readonly msgKind: number
+  readonly to: number
+  readonly purpose: Uint8Array
+}
+
+export interface ZkMessageProofBundle {
+  readonly depth: number
+  readonly listRoot: Uint8Array
+  readonly mark: Uint8Array
+  readonly context: Uint8Array
+  readonly validAtMinute: number
+  readonly leastAmount: bigint
+  readonly msgKind: number
+  readonly to: number
+  readonly purpose: Uint8Array
+  readonly statement: Uint8Array
+  readonly proof: Uint8Array
+}
+
+/** Generate a Plonky3 BLAKE3 STARK proof of a blinded 64-byte `Message` head with salt-derived nullifier `mark`. */
+export async function proveMessage(input: ProveMessageInput, runtime?: ZkSeatRuntime): Promise<ZkMessageProofBundle> {
+  const { listWitness } = input
+  if (!listWitness.isPrivate || listWitness.salt === null) {
+    throw new Error('ZK_SHOWN: Shape::Message requires a private (blinded) list witness with a 32-byte salt')
+  }
+  const zk = runtime ?? await loadZkSeat()
+  const mark = messageMark(listWitness.salt, input.context)
+  const statement = encodeMessageStatement({
+    depth: listWitness.depth,
+    listRoot: listWitness.root,
+    mark,
+    context: input.context,
+    validAtMinute: input.validAtMinute,
+    leastAmount: input.leastAmount,
+    msgKind: input.msgKind,
+    to: input.to,
+    purpose: input.purpose,
+  })
+  const secret = concatBytes(
+    listWitness.salt,
+    listWitness.record64,
+    u64le(input.index),
+    listWitness.salt,
+    ...listWitness.beside,
+  )
+  const proof = zk.proveRaw(statement, secret)
+  return {
+    depth: listWitness.depth,
+    listRoot: listWitness.root,
+    mark,
+    context: input.context,
+    validAtMinute: input.validAtMinute,
+    leastAmount: input.leastAmount,
+    msgKind: input.msgKind,
+    to: input.to,
+    purpose: input.purpose,
+    statement,
+    proof,
+  }
+}
+
+/** Verify a Plonky3 BLAKE3 STARK `Message` proof against a checker-constructed statement. */
+export async function verifyMessageProof(
+  statementInput: MessageStatementInput,
+  proof: Uint8Array,
+  runtime?: ZkSeatRuntime,
+): Promise<boolean> {
+  const zk = runtime ?? await loadZkSeat()
+  return zk.checkRaw(encodeMessageStatement(statementInput), proof)
+}
+
+export interface ProveTotalInput {
+  readonly firstIndex: number
+  readonly firstWitness: RecordListWitness
+  readonly lastIndex: number
+  readonly lastWitness: RecordListWitness
+  readonly sinceMinute: number
+  readonly leastTotal: bigint
+  readonly purpose: Uint8Array
+}
+
+export interface ZkTotalProofBundle {
+  readonly depth: number
+  readonly isPrivate: boolean
+  readonly listRoot: Uint8Array
+  readonly sinceMinute: number
+  readonly leastTotal: bigint
+  readonly purpose: Uint8Array
+  readonly statement: Uint8Array
+  readonly proof: Uint8Array
+}
+
+/** Generate a Plonky3 BLAKE3 STARK proof that entries from `sinceMinute` on sum to at least `leastTotal`. */
+export async function proveTotal(input: ProveTotalInput, runtime?: ZkSeatRuntime): Promise<ZkTotalProofBundle> {
+  const { firstWitness: first, lastWitness: last } = input
+  if (first.depth !== last.depth || first.isPrivate !== last.isPrivate) {
+    throw new Error('ZK_SHOWN: Total first and last witnesses must belong to the same list')
+  }
+  if (first.isPrivate && (first.salt === null || last.salt === null)) {
+    throw new Error('ZK_SHOWN: private Total witnesses require 32-byte salts')
+  }
+  const zk = runtime ?? await loadZkSeat()
+  const statement = encodeTotalStatement({
+    depth: first.depth,
+    isPrivate: first.isPrivate,
+    listRoot: first.root,
+    sinceMinute: input.sinceMinute,
+    leastTotal: input.leastTotal,
+    purpose: input.purpose,
+  })
+  const secret = concatBytes(
+    new Uint8Array(32), // held = 0 for Total
+    first.record64,
+    u64le(input.firstIndex),
+    ...(first.isPrivate ? [first.salt!] : []),
+    ...first.beside,
+    last.record64,
+    u64le(input.lastIndex),
+    ...(last.isPrivate ? [last.salt!] : []),
+    ...last.beside,
+  )
+  const proof = zk.proveRaw(statement, secret)
+  return {
+    depth: first.depth,
+    isPrivate: first.isPrivate,
+    listRoot: first.root,
+    sinceMinute: input.sinceMinute,
+    leastTotal: input.leastTotal,
+    purpose: input.purpose,
+    statement,
+    proof,
+  }
+}
+
+/** Verify a Plonky3 BLAKE3 STARK `Total` proof against a checker-constructed statement. */
+export async function verifyTotalProof(
+  statementInput: TotalStatementInput,
+  proof: Uint8Array,
+  runtime?: ZkSeatRuntime,
+): Promise<boolean> {
+  const zk = runtime ?? await loadZkSeat()
+  return zk.checkRaw(encodeTotalStatement(statementInput), proof)
+}
+
+/**
+ * Encode a 16-byte fixed-width balance payload (`[amount_u96_le(12B) | 0(4B)]`) stored as a
+ * plain CBOR byte string (`17B` on the wire: `[0x50 | amount_u96_le(12B) | 0(4B)]`) in a private
+ * state-tree map for `Shape::Balance` (`kind=5`).
+ */
+export function encodeBalanceValue(amount: bigint): Uint8Array {
+  return concatBytes(u96le(amount), new Uint8Array(4))
+}
+
+/** Encode the 17-byte canonical CBOR wire form `[0x50, amount_u96_le(12B), 0, 0, 0, 0]` of a balance leaf. */
+export function encodeBalanceCbor17(amount: bigint): Uint8Array {
+  return concatBytes(new Uint8Array([0x50]), encodeBalanceValue(amount))
+}
+
+function padBeside(beside: readonly Uint8Array[], targetDepth: number): Uint8Array[] {
+  if (beside.length > targetDepth) throw new Error(`ZK_SHOWN: real depth ${beside.length} exceeds padded depth ${targetDepth}`)
+  const out: Uint8Array[] = beside.map(b => {
+    if (b.length !== 32) throw new Error('ZK_SHOWN: sibling digest must be 32 bytes')
+    return b
+  })
+  while (out.length < targetDepth) out.push(new Uint8Array(32))
+  return out
+}
+
+export interface MapMessageStatementInput {
+  /** Padded map-path depth `1..=52` (must be `>= outRealDepth`). */
+  readonly depth: number
+  /** Bare map root of `out/<receiver>`. */
+  readonly mapRoot: Uint8Array
+  readonly mark: Uint8Array
+  readonly context: Uint8Array
+  readonly validAtMinute: number
+  readonly leastAmount: bigint
+  readonly msgKind: number
+  readonly to: number
+  readonly purpose: Uint8Array
+}
+
+/** Encode a 171-byte `Shape::MapMessage` (`kind=4, private=1`) statement matching `rust/zk-seat/src/ffi.rs`. */
+export function encodeMapMessageStatement(input: MapMessageStatementInput): Uint8Array {
+  if (input.mapRoot.length !== 32 || input.mark.length !== 32 || input.context.length !== 32 || input.purpose.length !== 32) {
+    throw new Error('ZK_SHOWN: 32-byte digest required')
+  }
+  if (input.depth < 1 || input.depth > 52) throw new Error('ZK_SHOWN: MapMessage depth must be 1..52')
+  return concatBytes(
+    new Uint8Array([4, input.depth, 1]),
+    input.mapRoot,
+    input.mark,
+    input.context,
+    u64le(0n),
+    u32le(input.validAtMinute),
+    u32le(0),
+    u32le(0),
+    u96le(input.leastAmount),
+    u32le(input.msgKind),
+    u32le(input.to),
+    input.purpose,
+  )
+}
+
+export interface ProveMapMessageInput {
+  readonly mapWitness: MapMessageWitness
+  /** Padded outer map depth `1..=52` (defaults to `Math.max(8, mapWitness.outRealDepth)`). */
+  readonly paddedDepth?: number
+  readonly context: Uint8Array
+  readonly validAtMinute: number
+  readonly leastAmount: bigint
+  readonly msgKind: number
+  readonly to: number
+  readonly purpose: Uint8Array
+}
+
+export interface ZkMapMessageProofBundle {
+  readonly depth: number
+  readonly mapRoot: Uint8Array
+  readonly mark: Uint8Array
+  readonly context: Uint8Array
+  readonly validAtMinute: number
+  readonly leastAmount: bigint
+  readonly msgKind: number
+  readonly to: number
+  readonly purpose: Uint8Array
+  readonly statement: Uint8Array
+  readonly proof: Uint8Array
+}
+
+/**
+ * Generate a Plonky3 BLAKE3 STARK `Shape::MapMessage` proof directly over a private `out/<receiver>`
+ * map (no list export needed!), with dual-blind nullifier `mark = messageMark(rowSalt, context)`.
+ */
+export async function proveMapMessage(input: ProveMapMessageInput, runtime?: ZkSeatRuntime): Promise<ZkMapMessageProofBundle> {
+  const w = input.mapWitness
+  const depth = input.paddedDepth ?? Math.max(8, w.outRealDepth)
+  if (depth < Math.max(1, w.outRealDepth) || depth > 52) {
+    throw new Error(`ZK_SHOWN: MapMessage paddedDepth ${depth} invalid for realDepth ${w.outRealDepth}`)
+  }
+  const zk = runtime ?? await loadZkSeat()
+  const mark = messageMark(w.rowSalt, input.context)
+  const statement = encodeMapMessageStatement({
+    depth,
+    mapRoot: w.mapRoot,
+    mark,
+    context: input.context,
+    validAtMinute: input.validAtMinute,
+    leastAmount: input.leastAmount,
+    msgKind: input.msgKind,
+    to: input.to,
+    purpose: input.purpose,
+  })
+  const secret = concatBytes(
+    w.rowSalt,
+    w.headRecord64,
+    w.headSalt,
+    new Uint8Array([w.rowCount, w.rowRealDepth, w.rowDirs & 0xff]),
+    ...padBeside(w.rowBeside, ROW_MAP_DEPTH),
+    w.idPlace,
+    new Uint8Array([w.outRealDepth]),
+    u64le(w.outDirs),
+    ...padBeside(w.outBeside, depth),
+  )
+  const proof = zk.proveRaw(statement, secret)
+  return {
+    depth,
+    mapRoot: w.mapRoot,
+    mark,
+    context: input.context,
+    validAtMinute: input.validAtMinute,
+    leastAmount: input.leastAmount,
+    msgKind: input.msgKind,
+    to: input.to,
+    purpose: input.purpose,
+    statement,
+    proof,
+  }
+}
+
+/** Verify a Plonky3 BLAKE3 STARK `Shape::MapMessage` proof against a checker-constructed statement. */
+export async function verifyMapMessageProof(
+  statementInput: MapMessageStatementInput,
+  proof: Uint8Array,
+  runtime?: ZkSeatRuntime,
+): Promise<boolean> {
+  const zk = runtime ?? await loadZkSeat()
+  return zk.checkRaw(encodeMapMessageStatement(statementInput), proof)
+}
+
+export interface BalanceStatementInput {
+  /** Padded map-path depth `1..=55` (must be `>= realDepth`). */
+  readonly depth: number
+  /** Bare map root of the private balances map. */
+  readonly mapRoot: Uint8Array
+  /** Minimum balance threshold (`> 0`). */
+  readonly leastBalance: bigint
+  readonly purpose: Uint8Array
+}
+
+/** Encode a 171-byte `Shape::Balance` (`kind=5, private=1`) statement matching `rust/zk-seat/src/ffi.rs`. */
+export function encodeBalanceStatement(input: BalanceStatementInput): Uint8Array {
+  if (input.mapRoot.length !== 32 || input.purpose.length !== 32) {
+    throw new Error('ZK_SHOWN: 32-byte digest required')
+  }
+  if (input.depth < 1 || input.depth > 55) throw new Error('ZK_SHOWN: Balance depth must be 1..55')
+  if (input.leastBalance <= 0n) throw new Error('ZK_SHOWN: leastBalance must be > 0')
+  return concatBytes(
+    new Uint8Array([5, input.depth, 1]),
+    input.mapRoot,
+    new Uint8Array(32),
+    new Uint8Array(32),
+    u64le(0n),
+    u32le(0),
+    u32le(0),
+    u32le(0),
+    u96le(input.leastBalance),
+    u32le(0),
+    u32le(0),
+    input.purpose,
+  )
+}
+
+export interface ProveBalanceInput {
+  readonly mapWitness: MapPathWitness
+  /** Padded map depth `1..=55` (defaults to `Math.max(8, mapWitness.realDepth)`). */
+  readonly paddedDepth?: number
+  readonly leastBalance: bigint
+  readonly purpose: Uint8Array
+}
+
+export interface ZkBalanceProofBundle {
+  readonly depth: number
+  readonly mapRoot: Uint8Array
+  readonly leastBalance: bigint
+  readonly purpose: Uint8Array
+  readonly statement: Uint8Array
+  readonly proof: Uint8Array
+}
+
+/**
+ * Generate a Plonky3 BLAKE3 STARK `Shape::Balance` proof that a hidden 17-byte CBOR balance leaf
+ * (`encodeBalanceValue(amount)`) in a private state-tree map is `>= leastBalance`.
+ */
+export async function proveBalance(input: ProveBalanceInput, runtime?: ZkSeatRuntime): Promise<ZkBalanceProofBundle> {
+  const w = input.mapWitness
+  if (!w.isPrivate || w.valueSalt === null || w.valueKind !== 'value' || w.valueBytes === null || w.valueBytes.length !== 17 || w.valueBytes[0] !== 0x50) {
+    throw new Error('ZK_SHOWN: Shape::Balance requires a private 17-byte CBOR balance leaf (encodeBalanceValue)')
+  }
+  const depth = input.paddedDepth ?? Math.max(8, w.realDepth)
+  if (depth < Math.max(1, w.realDepth) || depth > 55) {
+    throw new Error(`ZK_SHOWN: Balance paddedDepth ${depth} invalid for realDepth ${w.realDepth}`)
+  }
+  const zk = runtime ?? await loadZkSeat()
+  const statement = encodeBalanceStatement({
+    depth,
+    mapRoot: w.mapRoot,
+    leastBalance: input.leastBalance,
+    purpose: input.purpose,
+  })
+  const secret = concatBytes(
+    w.valueBytes,
+    w.valueSalt,
+    w.keyPlace,
+    new Uint8Array([w.realDepth]),
+    u64le(w.dirs),
+    ...padBeside(w.beside, depth),
+  )
+  const proof = zk.proveRaw(statement, secret)
+  return {
+    depth,
+    mapRoot: w.mapRoot,
+    leastBalance: input.leastBalance,
+    purpose: input.purpose,
+    statement,
+    proof,
+  }
+}
+
+/** Verify a Plonky3 BLAKE3 STARK `Shape::Balance` proof against a checker-constructed statement. */
+export async function verifyBalanceProof(
+  statementInput: BalanceStatementInput,
+  proof: Uint8Array,
+  runtime?: ZkSeatRuntime,
+): Promise<boolean> {
+  const zk = runtime ?? await loadZkSeat()
+  return zk.checkRaw(encodeBalanceStatement(statementInput), proof)
 }
 
 export { MINUTE, NO_END }

@@ -72,6 +72,7 @@ import type { ContentProgress } from './log-content-progress.js'
 import type { LogRefusal } from './log-own-writes.js'
 import { costSnapshot, plainCosts, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 import type { JsonValue } from '@chronolog/protocol'
+import type { SqlJoinResult, SqlJoinSources } from './sql-join.js'
 
 /** The part of a `MessagePort` (or Worker, or worker scope) the protocol needs. */
 export interface LogOwnerPort {
@@ -158,7 +159,7 @@ const asksSomebody = (arg: unknown): boolean => typeof ((arg as { readonly appro
 const approverPort = () => import(/*! @chronolog-lazy */ './approver-port.js')
 
 const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signersWaiting', 'takenOver',
-  'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'circles', 'openSealed', 'invites',
+  'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.sqlJoin', 'readView.readEvents', 'readView.release', 'members', 'circles', 'openSealed', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'deviceNumbers', 'unsubscribe',
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.state', 'presence.list', 'presence.members', 'peers.list',
@@ -462,6 +463,11 @@ export function serveLogApplication(
       const view = openViews.get(viewId)
       if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
       return view.queryMany(requests)
+    },
+    'readView.sqlJoin': async (viewId: number, sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []) => {
+      const view = openViews.get(viewId)
+      if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
+      return view.sqlJoin(sources, sql, params)
     },
     'readView.readEvents': async (viewId: number, readOptions?: LogReadEventsOptions) => {
       const view = openViews.get(viewId)
@@ -1455,6 +1461,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         released
           ? Promise.reject(new Error('READ_VIEW_RELEASED'))
           : call<readonly LogReadViewQueryResult[]>('readView.queryMany', opened.id, requests),
+      sqlJoin: <T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []) =>
+        released
+          ? Promise.reject(new Error('READ_VIEW_RELEASED'))
+          : call<SqlJoinResult<T>>('readView.sqlJoin', opened.id, sources, sql, params),
       topicLastOpId: (topic: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
         if (!Object.hasOwn(opened.sources, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)

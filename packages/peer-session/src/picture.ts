@@ -152,6 +152,7 @@ export function pictureView(pictures: readonly Picture[]): { readonly view: LogR
       return result.value as T
     },
     queryMany: requests => Promise.resolve(requests.map(({ topic, input = null }: LogReadViewQuery) => ask(topic, input))),
+    sqlJoin: () => Promise.resolve().then(() => miss('sqlJoin')),
     topicSource: source,
     topicLastOpId: topic => source(topic)?.lastOpId ?? null,
     readEvents: () => Promise.resolve().then(() => miss('readEvents')),

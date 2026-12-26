@@ -7,7 +7,7 @@
  * the genesis check and the authority fold, so that all three refuse the same records.
  */
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
-import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel, type ShownCheck } from '@chronolog/kernel'
+import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
 import { assertKnownOptions, optionKeys, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, resolveSettlement, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -150,9 +150,21 @@ export function factFuelProblem(fuel: unknown): string | null {
   return null
 }
 
+/** Why `domainRefs` is not a valid sibling-domain allowlist, or null (omitted: all sibling domains allowed). */
+export function domainRefsProblem(domainRefs: unknown): string | null {
+  if (domainRefs === undefined) return null
+  if (!Array.isArray(domainRefs) || domainRefs.length > MAX_USES || !domainRefs.every(d => typeof d === 'string' && DOMAIN_NAME.test(d))) {
+    return `DOMAIN_REFS_INVALID: domainRefs is a list of at most ${MAX_USES} domain names`
+  }
+  for (let i = 1; i < domainRefs.length; i++) {
+    if (!((domainRefs[i - 1] as string) < (domainRefs[i] as string))) return 'DOMAIN_REFS_INVALID: domainRefs is ascending and distinct'
+  }
+  return null
+}
+
 /** Why `record` is not a valid domain record, or null (prefixed with its refusal code). */
 export function domainRecordProblem(record: unknown): string | null {
-  if (!isPlainObject(record) || !onlyKeys(record, ['domain', 'topics', 'isDefaultDomain', 'finality', 'privacy', 'factFuel', 'uses'])) {
+  if (!isPlainObject(record) || !onlyKeys(record, ['domain', 'topics', 'isDefaultDomain', 'finality', 'privacy', 'factFuel', 'uses', 'domainRefs'])) {
     return 'DOMAIN_RECORD_INVALID: malformed domain record'
   }
   const { domain, topics } = record
@@ -167,6 +179,8 @@ export function domainRecordProblem(record: unknown): string | null {
   if (privacy !== null) return `DOMAIN_PRIVACY_INVALID: ${domain}: ${privacy}`
   const uses = usesProblem(record['uses'])
   if (uses !== null) return `DOMAIN_RECORD_INVALID: ${domain}: ${uses}`
+  const refs = domainRefsProblem(record['domainRefs'])
+  if (refs !== null) return refs
   return factFuelProblem(record['factFuel'])
 }
 
@@ -255,7 +269,7 @@ export function assertGenesisRecords(genesis: Parameters<typeof genesisRecordsPr
 }
 
 /** A domain's record from `createLog`'s options: defaults filled in, then checked (throws its refusal code). */
-const DOMAIN_OPTIONS = optionKeys<DomainOptions>()(['domain', 'topics', 'isDefaultDomain', 'finality', 'privacy', 'factFuel', 'uses'])
+const DOMAIN_OPTIONS = optionKeys<DomainOptions>()(['domain', 'topics', 'isDefaultDomain', 'finality', 'privacy', 'factFuel', 'uses', 'domainRefs'])
 const DOMAIN_PRIVACY_OPTIONS = optionKeys<DomainPrivacy>()(['content', 'authorTime', 'author', 'hostView', 'disclosure'])
 const CONTENT_GROUP_OPTIONS = optionKeys<Exclude<DomainPrivacy['content'], 'public'>>()(['group'])
 const DISCLOSURE_OPTIONS = optionKeys<DomainPrivacy['disclosure']>()(['exports'])
@@ -285,6 +299,7 @@ export function domainRecordOf(options: DomainOptions, finality: SettlementPolic
     },
     ...(options.factFuel !== undefined ? { factFuel: options.factFuel } : {}),
     uses: [...(options.uses ?? (isSequencePolicy(binding.policy) ? [...STANDARD_USES, binding.verifier].sort() : STANDARD_USES))],
+    ...(options.domainRefs !== undefined ? { domainRefs: [...new Set(options.domainRefs)].sort() } : {}),
   }
   const problem = domainRecordProblem(record)
   if (problem !== null) throw new Error(problem)
@@ -301,6 +316,7 @@ export function domainOptionsOf(record: DomainRecord): DomainOptions {
     privacy: record.privacy,
     ...(record.factFuel !== undefined ? { factFuel: record.factFuel } : {}),
     uses: record.uses,
+    ...(record.domainRefs !== undefined ? { domainRefs: record.domainRefs } : {}),
   }
 }
 
@@ -323,7 +339,12 @@ export function factFuelOf(record: Pick<DomainRecord, 'factFuel'> | undefined): 
  * family root, once its genesis is known), and a cost schedule whose per-fact cap admits the
  * domain's `factFuel` (the default schedule while it fits).
  */
-export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId: string; readonly familyRootLogId?: string; readonly shown?: ShownCheck }): {
+export function foldEngineOptionsOf(record: DomainRecord, log: {
+  readonly logId: string
+  readonly familyRootLogId?: string
+  readonly shown?: ShownCheck
+  readonly privateOutboxMarks?: (domain: string, receiver: string, id: string, row: OutboxRow, targetTopic: string, ownLog: Uint8Array) => readonly Uint8Array[]
+}): {
   readonly domain: string
   readonly label: FactLabel
   readonly isDefaultDomain: boolean
@@ -332,8 +353,10 @@ export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId:
   readonly familyRootLogId?: string
   readonly costSchedule?: CostSchedule
   readonly shown?: ShownCheck
+  readonly privateOutboxMarks?: (receiver: string, id: string, row: OutboxRow, targetTopic: string, ownLog: Uint8Array) => readonly Uint8Array[]
 } {
   const fuel = factFuelOf(record)
+  const privMarks = log.privateOutboxMarks
   return {
     domain: record.domain,
     label: domainLabel(record),
@@ -342,6 +365,9 @@ export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId:
     logId: log.logId,
     ...(log.familyRootLogId !== undefined ? { familyRootLogId: log.familyRootLogId } : {}),
     ...(log.shown !== undefined ? { shown: log.shown } : {}),
+    ...(privMarks !== undefined ? {
+      privateOutboxMarks: (receiver, id, row, targetTopic, ownLog) => privMarks(record.domain, receiver, id, row, targetTopic, ownLog),
+    } : {}),
     ...(fuel > DEFAULT_COST_SCHEDULE.perPartMaxFuel ? {
       costSchedule: {
         ...DEFAULT_COST_SCHEDULE,
