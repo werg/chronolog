@@ -14,7 +14,7 @@ use chronolog_wasi_proof_core::dylink::{
 };
 use chronolog_wasi_proof_core::host::Stop;
 use chronolog_wasi_proof_core::meter::DL_FUNCTIONS;
-use chronolog_wasi_proof_core::End;
+use chronolog_wasi_proof_core::{fit, End};
 use chronolog_wasm_lower::program::{Border, Space, ENTRY_MODULE, FRAME};
 use runtime::{give, must, no, number, see, share, shared};
 
@@ -93,7 +93,7 @@ impl Exports {
         while low < high {
             let middle = (low + high) / 2;
             let of = 5 * middle;
-            let (at, len) = (5 * self.n + 1 + self.word(of) as u32, self.word(of + 1) as usize);
+            let (at, len) = (5 * self.n + 1 + self.word(of) as u32, fit(self.word(of + 1)));
             let theirs = (0..len.div_ceil(8) as u32).map(|i| self.word(at + i));
             // Names that differ only by zeros at their end differ in length
             match words.iter().copied().cmp(theirs).then(name.len().cmp(&len)) {
@@ -157,6 +157,11 @@ struct Linked {
     needed: Vec<usize>,
     of: Rc<Library>,
 }
+impl Linker {
+    pub fn has_loaded(&self) -> bool {
+        !self.modules.is_empty()
+    }
+}
 /// What the linker of a program has done.
 pub struct Linker {
     main: Exports,
@@ -206,7 +211,7 @@ impl LiveInstance {
         if self.linker.is_none() {
             let Some(own) = self.module.header.linker_table else { no() };
             let (main, exceptions) = self.module.linkable.main();
-            let number = self.at.unwrap_or_else(|| no())[0] >> 24;
+            let number = self.thread.at.unwrap_or_else(|| no())[0] >> 24;
             self.linker = Some(alloc::boxed::Box::new(Linker {
                 main, exceptions, number, own, len: own,
                 modules: Vec::new(), entries: BTreeMap::new(), buffer: 0, error: None,
@@ -214,7 +219,7 @@ impl LiveInstance {
         }
         // It goes on where it called this from, to call something else first or to take the answer (`Out::linker`)
         let back = number(Space::Border, 8 * Border::Back as u32);
-        if let Some([_, frame]) = &mut self.at {
+        if let Some([_, frame]) = &mut self.thread.at {
             *frame -= FRAME;
         }
         let field = DL_FUNCTIONS[which].0;
@@ -261,7 +266,7 @@ impl LiveInstance {
                 }
                 // One that waits or starts a process there can't be gone on with, says the reference
                 Why::Call(import, args) => must(self.call(host, import, args)?.is_none()),
-                Why::Link(which, args) => self.answer = self.link(host, which, &args)?,
+                Why::Link(which, args) => self.thread.answer = self.link(host, which, &args)?,
                 Why::Asked => no(),
                 other => return Err(self.ended(other)),
             }
@@ -403,6 +408,8 @@ impl LiveInstance {
         if flags & RTLD_NOLOAD != 0 {
             return Ok(0);
         }
+        // Threads share a library's globals in the reference, and here each has its own
+        must(self.threads.is_empty());
         let Some((path, Some(hash))) = found else { return link(format!("{path}: cannot open shared object file")) };
         let mut plan = Vec::new();
         let root = self.visit(host, &mut plan, &mut BTreeSet::new(), path.clone(), hash)?;
@@ -514,9 +521,7 @@ impl LiveInstance {
         if !visiting.insert(path.clone()) {
             return link(format!("{path}: circular dependency"));
         }
-        // A file that nobody says anything about has no proof
-        let known = host.ctx.known.iter().find(|k| k.hash == hash).unwrap_or_else(|| no());
-        let of = match known.linkable.file() {
+        let of = match host.ctx.known(&hash).linkable.file() {
             File::Refused(why) => return link(format!("{path}: {why}")),
             File::Library(of) => of,
         };
@@ -620,7 +625,7 @@ impl LiveInstance {
         }
         let at = self.dl().buffer;
         let n = message.len().min(ERROR_BUFFER_BYTES as usize - 1);
-        if let Some(to) = self.memory().get_mut(at as usize..at as usize + n + 1) {
+        if let Some(to) = self.memory().get_mut(at as usize..(at as usize).saturating_add(n + 1)) {
             to[..n].copy_from_slice(&message.as_bytes()[..n]);
             to[n] = 0;
         }
@@ -634,7 +639,7 @@ impl LiveInstance {
         host.sh.charge_host(self, length as u64)?;
         self.look();
         let counts: Vec<u8> = (from..from + length).map(|at| if at < own { NO_COUNT } else { parameters(shared(at)) }).collect();
-        match self.memory().get_mut(out as usize..out as usize + length as usize) {
+        match self.memory().get_mut(out as usize..(out as usize).saturating_add(length as usize)) {
             None => Ok(0),
             Some(to) => {
                 to.copy_from_slice(&counts);

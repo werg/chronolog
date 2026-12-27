@@ -21,7 +21,7 @@ use chronolog_wasi_proof_core::meter::{DL_FUNCTIONS, WASM_MAX_CALL_DEPTH};
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{ASKED, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINKER, MEMORY, MOST_ARGUMENTS, OWNER, OWNER_MASK};
+use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINKER, MEMORY, MEMORY_MASK, MOST_ARGUMENTS, OWNER, OWNER_MASK};
 use linker::{Linkable, Linker};
 use runtime::{bear, bytes, claim, enter, give, must, no, number, room, say, see};
 
@@ -48,7 +48,6 @@ struct Import {
 }
 /// What the verifier says of a module, whatever memory it may have.
 struct Known {
-    hash: Digest,
     /// Whether the rules take it in at all.
     admitted: bool,
     header: Header,
@@ -58,6 +57,8 @@ struct Known {
     pages: [u64; 2],
     /// Where it begins, if its lines are there.
     begins: Option<[u64; 2]>,
+    /// The line where its threads begin, if it can start any. Zero: they begin in a way that isn't followed here.
+    thread: Option<u64>,
     /// Whether an instance has the numbers that the module's own first state has.
     taken: Rc<Cell<bool>>,
     imports: Rc<Vec<Import>>,
@@ -76,10 +77,14 @@ struct CompiledModule {
     header: Header,
     most_pages: u64,
     begins: Option<[u64; 2]>,
+    thread: Option<u64>,
     taken: Rc<Cell<bool>>,
     imports: Rc<Vec<Import>>,
     linkable: Linkable,
 }
+
+/// How many bytes of `Space::Facts` each module has. The first ones say how many modules there are.
+const FACTS_ROOM: u32 = 8 * FACTS_CELLS as u32;
 
 /// Reads `Space::Facts`: words, and texts by their length that fill whole words.
 struct Facts(u32);
@@ -95,12 +100,11 @@ impl Facts {
         String::from_utf8(text).unwrap_or_else(|_| no())
     }
     fn known(&mut self) -> Known {
-        let hash = bytes(Space::Facts, self.0, 32).try_into().unwrap_or_else(|_| no());
-        self.0 += 32;
         let flags = self.word();
         let flag = |i: u32| flags >> i & 1 != 0;
         let pages = [self.word(), self.word()];
         let begins = [self.word(), self.word()];
+        let thread = self.word();
         let table = self.word();
         let imports = (0..self.word())
             .map(|_| Import { module: self.text(), field: self.text(), params: self.word() as usize })
@@ -109,7 +113,6 @@ impl Facts {
         let linkable = Linkable(self.0);
         self.0 += more;
         Known {
-            hash,
             admitted: flag(0),
             header: Header {
                 segments_fit: flag(1),
@@ -121,6 +124,7 @@ impl Facts {
             whole_as_child: flag(4),
             has_memory: flag(6),
             begins: flag(7).then_some(begins),
+            thread: flag(8).then_some(thread),
             taken: Rc::default(),
             pages,
             imports: Rc::new(imports),
@@ -130,15 +134,24 @@ impl Facts {
 }
 
 struct CoreCtx {
-    known: Vec<Known>,
+    /// What was asked for, by its place in the verifier's list. Nothing else of the list is read but hashes.
+    known: RefCell<BTreeMap<u32, Rc<Known>>>,
     programs: RefCell<BTreeMap<usize, Result<Rc<CompiledModule>, Stop>>>,
     counters: RefCell<ExecCounters>,
 }
 impl CoreCtx {
+    /// What the verifier says of the module with this hash. One that nobody says anything about has no proof.
+    fn known(&self, hash: &[u8]) -> Rc<Known> {
+        let words: Vec<u64> = hash.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or_else(|_| no()))).collect();
+        must(words.len() == 4);
+        let same = |n: &u32| (0..4).all(|i| number(Space::Facts, FACTS_ROOM * (n + 1) + 8 * i) == words[i as usize]);
+        // As many as there are numbers
+        let n = (0..number(Space::Facts, 0) as u32).find(same).unwrap_or_else(|| no());
+        self.known.borrow_mut().entry(n).or_insert_with(|| Rc::new(Facts(FACTS_ROOM * (n + 1) + 32).known())).clone()
+    }
     /// What the reference's compiler says of a module that may have so much memory.
     fn compile(&self, hash: &[u8], memory: u64, child: bool) -> Result<Rc<CompiledModule>, Stop> {
-        // A program that nobody says anything about has no proof
-        let of = self.known.iter().find(|k| k.hash == hash).unwrap_or_else(|| no());
+        let of = self.known(hash);
         // Of a library nobody says how it would do as a program
         must(!of.linkable.only_library());
         let ([first, most], limit) = (of.pages, memory / PAGE_SIZE);
@@ -152,6 +165,7 @@ impl CoreCtx {
             header: Header { whole, ..of.header.clone() },
             most_pages: most.min(limit),
             begins: of.begins,
+            thread: of.thread,
             taken: of.taken.clone(),
             imports: of.imports.clone(),
             linkable: of.linkable,
@@ -179,20 +193,31 @@ struct Pending {
 }
 
 /// A program that runs. Its slots, globals, tables and memory are cells of the machine.
+struct Thread {
+    /// Where it goes on, and with which frame. Nothing if it has no function to begin with.
+    at: Option<[u64; 2]>,
+    /// What a thread that another one started is called with, until it is.
+    with: Option<[u64; 2]>,
+    /// Whether it began at the program's `_start`, whose return ends all.
+    first: bool,
+    started: bool,
+    pending: Option<Pending>,
+    answer: u32,
+}
 struct LiveInstance {
     module: Rc<CompiledModule>,
-    /// Whose slots and globals, and whose memory: it is alone with both.
+    /// Whose memory and tables: it is alone with them. The slots and globals of a thread belong to a number of its own, which is in its frame.
     number: u32,
     /// Bytes of memory that it has.
     len: usize,
     fuel: i64,
     /// Its turn is over once no more fuel than this is left.
     turn_end: i64,
-    /// Where it goes on, and with which frame. Nothing if it has no function to begin with.
-    at: Option<[u64; 2]>,
-    started: bool,
-    pending: Option<Pending>,
-    answer: u32,
+    /// The thread that runs, or did when others had their turn, and its number. 0: that one has ended. Nobody has asked for the first one's yet when it begins.
+    thread: Thread,
+    tid: Option<u32>,
+    /// The others.
+    threads: BTreeMap<u32, Thread>,
     /// What it has loaded, once it has asked for that.
     linker: Option<Box<Linker>>,
 }
@@ -216,23 +241,33 @@ fn born(from: u32, first: bool) -> u32 {
     bear(from, number, first.then_some(number));
     number
 }
-/// The word of a frame like this one, with another number.
-fn with(number: u32, frame: u64) -> u64 {
-    let was = (frame & OWNER_MASK) >> OWNER;
-    let change = was ^ number as u64;
-    frame ^ change << OWNER ^ change << MEMORY
+/// The number of a frame's owner.
+fn owner(frame: u64) -> u32 {
+    ((frame & OWNER_MASK) >> OWNER) as u32
+}
+/// The word of a frame like this one, with another owner and another memory.
+fn with(owner: u32, memory: u32, frame: u64) -> u64 {
+    frame & !(OWNER_MASK | MEMORY_MASK) | (owner as u64) << OWNER | (memory as u64) << MEMORY
 }
 
 impl Clone for LiveInstance {
+    /// A copy has one thread, the one that runs.
     fn clone(&self) -> Self {
-        let pending = self.pending.as_ref();
-        let pending = pending.map(|p| Pending { import: p.import, args: p.args.clone(), answer: p.answer });
-        let number = if self.at.is_some() { born(self.number, false) } else { self.number };
-        let at = self.at.map(|[line, frame]| [line, with(number, frame)]);
         // The reference doesn't fork a program that has asked the linker for anything
         must(self.linker.is_none());
-        let Self { len, fuel, turn_end, started, answer, .. } = *self;
-        Self { module: self.module.clone(), number, at, pending, len, fuel, turn_end, started, answer, linker: None }
+        let Thread { at, first, started, answer, .. } = self.thread;
+        let pending = self.thread.pending.as_ref();
+        let pending = pending.map(|p| Pending { import: p.import, args: p.args.clone(), answer: p.answer });
+        let mut number = self.number;
+        let at = at.map(|[line, frame]| {
+            number = born(self.number, false);
+            // The memory may be another one's than the slots
+            let of = if owner(frame) == self.number { number } else { born(owner(frame), false) };
+            [line, with(of, number, frame)]
+        });
+        let thread = Thread { at, with: None, first, started, pending, answer };
+        let Self { len, fuel, turn_end, .. } = *self;
+        Self { module: self.module.clone(), number, len, fuel, turn_end, thread, tid: None, threads: BTreeMap::new(), linker: None }
     }
 }
 impl Instance for LiveInstance {
@@ -253,6 +288,23 @@ impl Instance for LiveInstance {
     fn set_turn_end(&mut self, fuel: i64) {
         self.turn_end = fuel;
     }
+    fn has_threads(&mut self) -> Result<bool, Stop> {
+        if self.module.thread.is_some() && self.module.header.whole {
+            return Err(Stop::Unsupported("wasi_ext.thread_start of a program that cannot stop".to_string()));
+        }
+        // Threads share the globals of libraries in the reference, and here each has its own
+        must(self.module.thread.is_none() || !self.linker.as_ref().is_some_and(|l| l.has_loaded()));
+        Ok(self.module.thread.is_some())
+    }
+    fn start_thread(&mut self, tid: u32, arg: u32) {
+        let line = self.module.thread.filter(|line| *line != 0).unwrap_or_else(|| no());
+        // It has the globals of the one that starts it, as they are now, and begins in the first frame
+        let Some([_, now]) = self.thread.at else { no() };
+        let Some([_, frame]) = self.module.begins else { no() };
+        let at = Some([line, with(born(owner(now), false), self.number, frame)]);
+        let thread = Thread { at, with: Some([tid as u64, arg as u64]), first: false, started: true, pending: None, answer: 0 };
+        self.threads.insert(tid, thread);
+    }
 }
 impl LiveInstance {
     /// Its lines ask at every place where its turn can end.
@@ -265,14 +317,15 @@ impl LiveInstance {
         let mut at = module.header.start_func.map(|_| module.begins.unwrap_or_else(|| no()));
         let mut number = 0;
         if let Some([_, frame]) = &mut at {
-            number = ((*frame & OWNER_MASK) >> OWNER) as u32;
+            number = owner(*frame);
             // The first instance is the first state itself, which costs nothing
             if module.taken.replace(true) {
                 number = born(number, true);
-                *frame = with(number, *frame);
+                *frame = with(number, number, *frame);
             }
         }
-        let mut this = Self { module, number, len: 0, fuel: 0, turn_end: -1, at, started: false, pending: None, answer: 0, linker: None };
+        let thread = Thread { at, with: None, first: true, started: false, pending: None, answer: 0 };
+        let mut this = Self { module, number, len: 0, fuel: 0, turn_end: -1, thread, tid: None, threads: BTreeMap::new(), linker: None };
         if at.is_some() {
             this.measure();
         }
@@ -301,21 +354,42 @@ impl LiveInstance {
         for (from, bytes) in writes {
             self.memory()[*from..*from + bytes.len()].copy_from_slice(bytes);
         }
-        if let Some(p) = &mut self.pending {
+        if let Some(p) = &mut self.thread.pending {
             p.answer = Some(value);
+        }
+    }
+
+    /// The thread whose turn it is goes on from here.
+    fn turn_to(&mut self, tid: u32) {
+        let was = self.tid.replace(tid);
+        if was.is_none_or(|was| was == tid) {
+            return;
+        }
+        let next = self.threads.remove(&tid).unwrap_or_else(|| no());
+        let thread = core::mem::replace(&mut self.thread, next);
+        if let Some(was) = was.filter(|was| *was != 0) {
+            self.threads.insert(was, thread);
         }
     }
 
     /// The reference's `step`: on until the program ends, or until it has to let others run.
     fn step(&mut self, host: &mut CoreHost<'_>, _: &mut ExecCounters) -> Result<Option<Turn>, End> {
-        if !self.started {
-            self.started = true;
-            if self.at.is_none() {
+        self.turn_to(host.sh.schedule.thread().unwrap_or_else(|| no()));
+        let how = self.go_on(host)?;
+        if how == Some(Turn::Ended) {
+            self.tid = Some(0);
+        }
+        Ok(how)
+    }
+    fn go_on(&mut self, host: &mut CoreHost<'_>) -> Result<Option<Turn>, End> {
+        if !self.thread.started {
+            self.thread.started = true;
+            if self.thread.at.is_none() {
                 return Err(End::Rejected);
             }
-        } else if let Some(p) = self.pending.take() {
+        } else if let Some(p) = self.thread.pending.take() {
             match p.answer {
-                Some(value) => self.answer = value,
+                Some(value) => self.thread.answer = value,
                 None => {
                     if let Some(how) = self.call(host, p.import, p.args)? {
                         return Ok(Some(how));
@@ -339,7 +413,9 @@ impl LiveInstance {
                         None => continue,
                     }
                 }
-                Why::Link(which, args) => self.answer = self.link(host, which, &args)?,
+                // The first one's end is that of the program, and so is the last one's
+                Why::Returned if !self.thread.first && !self.threads.is_empty() => return Ok(Some(Turn::Ended)),
+                Why::Link(which, args) => self.thread.answer = self.link(host, which, &args)?,
                 other => return Err(self.ended(other)),
             }
         }
@@ -362,12 +438,12 @@ impl LiveInstance {
         let Import { module, field, .. } = &module.imports[import];
         match host.call(self, module, field, &args) {
             Ok(value) => {
-                self.answer = value;
+                self.thread.answer = value;
                 Ok(None)
             }
             Err(Stop::Turn(how)) => {
                 let answer = (*how == Turn::After).then_some(0);
-                self.pending = Some(Pending { import, args, answer });
+                self.thread.pending = Some(Pending { import, args, answer });
                 Ok(Some(*how))
             }
             Err(stop) => Err(End::Stopped(stop)),
@@ -376,12 +452,15 @@ impl LiveInstance {
 
     /// Runs the program from where it is until it comes back, and takes what that cost.
     fn go(&mut self) -> Why {
-        let Some([line, frame]) = self.at else { no() };
+        let Some([line, frame]) = self.thread.at else { no() };
         // SAFETY: there is one thread
         let used = unsafe { USED };
         let most = used + self.fuel.max(0) as u64;
         give(Border::Line, &[line, frame]);
-        give(Border::Answer, &[self.answer as u64]);
+        if let Some(with) = self.thread.with.take() {
+            give(Border::First, &with);
+        }
+        give(Border::Answer, &[self.thread.answer as u64]);
         // A turn without an end is over at a time that no run comes to, and so is one that ends beyond what the time holds
         let due = self.fuel.checked_sub(self.turn_end).filter(|_| self.turn_end >= 0);
         let due = due.map(|left| used + left.max(0) as u64).filter(|due| *due < 1 << (64 - FUEL_BIT));
@@ -393,7 +472,7 @@ impl LiveInstance {
         unsafe { USED = now };
         self.fuel -= (now - used) as i64;
         // Right after the line that it came from
-        self.at = Some([line + 1, frame]);
+        self.thread.at = Some([line + 1, frame]);
         self.measure();
         let arguments = |n: usize| -> Vec<u64> { (0..n as u32).map(|i| number(Space::Border, 8 * (Border::Arguments as u32 + i))).collect() };
         match why {
@@ -438,11 +517,9 @@ fn proven(_: &[u8], journal: &[u8], image: &[u8; 32]) -> bool {
 
 #[no_mangle]
 pub extern "C" fn _start() {
-    let mut facts = Facts(0);
-    let known: Vec<Known> = (0..facts.word()).map(|_| facts.known()).collect();
     // SAFETY: there is one thread
-    unsafe { LAST = known.len() as u32 };
-    let ctx = Rc::new(CoreCtx { known, programs: Default::default(), counters: Default::default() });
+    unsafe { LAST = number(Space::Facts, 0) as u32 };
+    let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default(), counters: Default::default() });
     let asked = bytes(Space::Request, 8, number(Space::Request, 0));
     let (mut inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());
     inv.proven = Some(proven);

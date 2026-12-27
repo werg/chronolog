@@ -2231,7 +2231,7 @@ impl Spaces for Program {
             for half in [0, WHERE_CELLS] {
                 span(Space::OwnTable.first_cell() + half, first.table_len, false);
             }
-            span(Space::Facts.first_cell(), 1 << 20, false);
+            span(Space::Facts.first_cell(), FACTS_CELLS * (MOST_MODULES as u64 + 1), false);
             span(Space::Border.first_cell(), 1 << 20, false);
             span(Space::Request.first_cell(), most, false);
             // Those of a program, though there may be none. Its slots end where no slot can be, at the next owner's

@@ -21,7 +21,7 @@ use crate::{
     bus::{Boundary, Tuples},
     chip::Chip,
     record::Num,
-    lower::{self, Link, Role},
+    lower::{self, Link, Role, program::{FACTS_CELLS, MOST_MODULES, THREAD_START}},
     machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, log_committed, time},
@@ -116,6 +116,13 @@ fn is_library(module: &[u8]) -> bool {
     size.is_some_and(|last| section[last + 1..].starts_with(b"\x08dylink.0"))
 }
 
+/// Whether a program has the global that the rules give one with exceptions.
+fn says_exceptions(module: &[u8]) -> bool {
+    let name = dylink::WASM_EXCEPTION_GLOBAL.as_bytes();
+    let exports = dylink::read_sections(module).ok().and_then(|all| all.into_iter().find(|s| s.id == 7));
+    exports.is_some_and(|s| s.body.windows(name.len()).any(|w| w == name))
+}
+
 /// The modules that a run may start or load: what it can execute, and the libraries among the files that it is given.
 pub fn modules(of: &Invocation) -> Vec<Vec<u8>> {
     let mut all: Vec<Vec<u8>> = of.executables.iter().map(|e| e.module.clone()).collect();
@@ -147,30 +154,37 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     static ONCE: OnceLock<Unit> = OnceLock::new();
     let first = ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"));
     let mut all: Vec<&[u8]> = others.iter().copied().filter(|m| *m != module).collect();
-    // Libraries last, whose lines hang on how the programs say that they threw
-    all.sort_unstable_by_key(|m| (is_library(m), *m));
+    // Libraries first: there are fewer numbers for them. Their lines hang on how the programs of the run say that they threw
+    all.sort_unstable_by_key(|m| (!is_library(m), *m));
     all.dedup();
-    let mut facts = Words::default();
-    facts.word(all.len() as u64 + 1);
-    let guest = known(module, Some(1), false, &mut facts)?;
-    let mut units: Vec<Unit> = vec![];
-    for one in all {
-        // Its number is its place among those that have lines
-        let at = guest.as_ref().map(|_| units.len() as u64 + 2);
-        let exceptions = guest.iter().chain(&units).filter_map(|u| u.links.as_ref()).any(|l| l.exceptions);
-        units.extend(known(one, at, exceptions, &mut facts)?);
-    }
-    if units.len() as u64 + 2 >= lower::program::LAST_NUMBERS[0] {
+    if all.len() >= MOST_MODULES {
         return Err("too many programs".into());
     }
-    let first_cell = Space::Facts.first_cell();
-    let cells = (first_cell..).zip(facts.0).filter(|(_, v)| *v != 0);
+    let exceptions = all.iter().chain([&module]).any(|m| !is_library(m) && says_exceptions(m));
+    let mut facts = vec![(Space::Facts.first_cell(), all.len() as u64 + 1)];
+    let mut say = |n: usize, words: Words| {
+        let first = Space::Facts.first_cell() + FACTS_CELLS * (n as u64 + 1);
+        let fits = words.0.len() as u64 <= FACTS_CELLS;
+        facts.extend((first..).zip(words.0).filter(|(_, v)| *v != 0));
+        fits.then_some(()).ok_or("a module with too many names")
+    };
+    let mut words = Words::default();
+    let guest = known(module, Some(1), false, &mut words)?;
+    say(0, words)?;
+    let mut units: Vec<Unit> = vec![];
+    for (n, one) in all.into_iter().enumerate() {
+        // Its number is its place among those that have lines
+        let at = guest.as_ref().map(|_| units.len() as u64 + 2);
+        let mut words = Words::default();
+        units.extend(known(one, at, exceptions, &mut words)?);
+        say(n + 1, words)?;
+    }
     Ok(Program {
         first: first.clone(),
         guest,
         others: units,
         hidden: false,
-        facts: cells.collect(),
+        facts,
         pinned: true,
     })
 }
@@ -215,14 +229,14 @@ impl Words {
 fn known(module: &[u8], number: Option<u64>, exceptions: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
     facts.bytes(&blob_dag_hash(module));
     if is_library(module) {
-        facts.0.extend([0; 7]);
+        facts.0.extend([0; 8]);
         return library(module, number, exceptions, facts);
     }
     // As one that another program starts. The first of a run is the same but for its turns: if it can't start others, the rules have no place in it where it would make way, and nobody is there to make way for
     let compiled = match compile_module(module, ALL_MEMORY, true, TargetArch::PortableIr) {
         Ok(compiled) => compiled,
         Err(host::Stop::ModuleRejected) => {
-            facts.0.extend([0; 7]);
+            facts.0.extend([0; 8]);
             return library(module, number, exceptions, facts);
         }
         Err(e) => return Err(format!("not a module by the rules: {e:?}").into()),
@@ -245,6 +259,7 @@ fn known(module: &[u8], number: Option<u64>, exceptions: bool, facts: &mut Words
         header.has_memory_export,
         header.has_memory,
         unit.is_some(),
+        compiled.exports.iter().any(|e| e.function && e.name == THREAD_START),
     ];
     let flags = (0..).zip(flags).map(|(i, flag)| (flag as u64) << i);
     facts.word(flags.sum());
@@ -254,6 +269,7 @@ fn known(module: &[u8], number: Option<u64>, exceptions: bool, facts: &mut Words
     let begins = unit.as_ref();
     let begins = begins.map_or([0; 2], |u| [u.first_line(), u.first_frame()]);
     facts.0.extend(begins);
+    facts.word(unit.as_ref().and_then(|u| Some(u.first_line() | u.thread? as u64)).unwrap_or(0));
     // What libraries would share of it: nothing, or a table and how long it is
     facts.word(header.linker_table.map_or(0, |n| 1 + n as u64));
     facts.word(compiled.imports.len() as u64);

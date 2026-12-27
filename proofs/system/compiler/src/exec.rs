@@ -1176,8 +1176,16 @@ impl Job {
             return Err(Stop::Unsupported(alloc::format!("{call} of a program that cannot stop")));
         }
         match how {
-            // No program starts threads on this engine (`Instance::has_threads`)
-            Turn::Again | Turn::After | Turn::Ended | Turn::Killed => {
+            // No program of this engine starts threads (`Instance::has_threads`), but one that has this loop from here may know them (proofs/wasm-native)
+            Turn::Ended => {
+                self.sh.sync_from(live)?;
+                self.sh.schedule.end_thread(pid);
+                self.measure(pid, live.memory().len() as u64);
+                if self.flush_shares(pid, live, false)? {
+                    return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));
+                }
+            }
+            Turn::Again | Turn::After | Turn::Killed => {
                 self.measure(pid, live.memory().len() as u64);
                 if self.flush_shares(pid, live, false)? {
                     return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));

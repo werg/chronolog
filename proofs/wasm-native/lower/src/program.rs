@@ -141,6 +141,14 @@ pub const fn tables_of(who: u64) -> u64 {
     memory_of(who) | 1 << (TABLES - 3)
 }
 
+/// What a program exports for its threads: a function of the thread's number and one that whoever starts it gives.
+pub const THREAD_START: &str = "wasi_thread_start";
+
+/// [`Space::Facts`] has so many cells for each module that the system may be asked for, the first four with its hash. As many before those say how many modules there are.
+pub const FACTS_CELLS: u64 = 1 << 20;
+/// How many modules a run can know: this module's addresses there have 32 bits.
+pub const MOST_MODULES: usize = 510;
+
 /// Words of [`Space::Border`]. Rust code of the system reads and writes them like the others, but for what is said here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -365,6 +373,8 @@ pub struct Unit {
     pub table_len: u64,
     /// Whether it has a table that it shares with libraries, or shares another one's.
     pub links: Option<super::Links>,
+    /// Where the threads that it starts begin.
+    pub thread: Option<u32>,
     /// Whole cells of its memory and its table that aren't zero at first.
     pub image: Vec<(u64, u64)>,
     /// Why a line that isn't there can't be proved.

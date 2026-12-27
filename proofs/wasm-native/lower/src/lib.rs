@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use chronolog_wasm_compiler::{
     CompiledFunc, CompiledModule,
     ir::{
-        ConstExpr, ConvOp, FuncSig, I32BinOp, I32UnOp, I64BinOp, I64UnOp, LoadKind, MemoryDef, Op,
-        StoreKind,
+        ConstExpr, ConvOp, ExportDef, FuncSig, I32BinOp, I32UnOp, I64BinOp, I64UnOp, LoadKind, MemoryDef, Op,
+        StoreKind, ValType,
     },
 };
 
@@ -2684,6 +2684,24 @@ fn placed(m: &CompiledModule, lib: Option<&CompiledLibrary>, role: Role, room: u
     for f in &m.funcs {
         all.push(l.function(f)?);
     }
+    // A thread begins in the frame that the program began in, among the slots of an owner of its own. When its function comes back, it ends as the program would
+    let starts = |e: &&ExportDef| {
+        let of = (e.index as usize >= m.imports.len()).then(|| &m.types[m.func_type_indices[e.index as usize] as usize]);
+        e.function && e.name == THREAD_START && of.is_some_and(|of| of.params == [ValType::I32; 2] && of.results.is_empty())
+    };
+    let thread = m.exports.iter().filter(|_| role == Role::Run).find(starts).map(|e| {
+        let mut f = Fun::new(0, 0, 0, place);
+        for (i, from) in [Border::First, Border::Second].into_iter().enumerate() {
+            let v = f.reg();
+            f.i(I::Get(v, Far::Cell(from.cell())));
+            f.i(I::Put(R(v), Far::Frame(l.step(e.index), i as Reg, true)));
+        }
+        f.i(I::Call(l.callee(e.index)));
+        f.i(I::Call(1));
+        f.end(End::Never("the end".into()));
+        all.push(f);
+        all.len() - 1
+    });
 
     let steps: Vec<u64> = all.iter().map(|f| f.step).collect();
     let mut out = Out {
@@ -2864,6 +2882,7 @@ fn placed(m: &CompiledModule, lib: Option<&CompiledLibrary>, role: Role, room: u
         max_pages: most,
         table_len,
         links,
+        thread: thread.map(|n| entries[n]),
         image: image.into_iter().filter(|(_, v)| *v != 0).collect(),
         missing: out.missing,
     })

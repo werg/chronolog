@@ -126,14 +126,15 @@ pub fn normal_path(path: &str) -> Option<String> {
     Some(out)
 }
 
-struct Section<'a> {
-    id: u8,
-    body: &'a [u8],
+pub struct Section<'a> {
+    pub id: u8,
+    pub body: &'a [u8],
     start: usize,
     end: usize,
 }
 
-fn read_sections(bytes: &[u8]) -> Result<Vec<Section<'_>>, String> {
+/// The sections of a module, in their order.
+pub fn read_sections(bytes: &[u8]) -> Result<Vec<Section<'_>>, String> {
     if bytes.len() < 8 || &bytes[0..8] != b"\0asm\x01\0\0\0" {
         return Err("not a WebAssembly module".into());
     }
