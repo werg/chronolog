@@ -59,10 +59,12 @@ pub struct Soundness {
     pub bus: f64,
     /// How many hashes a try at the bus takes, as a power of two ([`drawn::MOST_WORK`]). It changes none of the errors, only what a forger pays for each try. The other steps have none.
     pub work: usize,
+    /// Of one proof. Each has its queries and its code, and all of them one bus.
+    pub shards: usize,
 }
 impl std::fmt::Display for Soundness {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let Self { queries, code, bus, work } = self;
+        let Self { queries, code, bus, work, .. } = self;
         write!(f, "queries 2^{queries:.1}, code 2^{code:.1}, bus 2^{:.1} a try", bus - *work as f64)?;
         match work {
             0 => Ok(()),
@@ -80,6 +82,7 @@ impl Soundness {
             code: 3.0 + log_domain as f64 - 128.0,
             bus: 1.0 + (bus::tuples(chips) as f64 * shards as f64).log2() - 128.0,
             work: 0,
+            shards,
         }
     }
     /// With as much work as the bus needs for the target, and one or two bits more. None if it's as good without, and [`Self::holds`] says whether it is enough.
@@ -92,9 +95,10 @@ impl Soundness {
     pub fn worst(&self) -> f64 {
         self.queries.max(self.code).max(self.bus - self.work as f64)
     }
-    /// All errors together, whatever a try costs.
+    /// All errors of all shards together, whatever a try costs. The folds that check them have their own.
     pub fn sum(&self) -> f64 {
-        (2.0 * self.queries.exp2() + self.code.exp2() + self.bus.exp2()).log2()
+        let each = 2.0 * self.queries.exp2() + self.code.exp2();
+        (self.shards as f64 * each + self.bus.exp2()).log2()
     }
     /// Whether no step gives more than the target.
     pub fn holds(&self) -> Result<(), Error> {
@@ -541,7 +545,10 @@ impl System {
         let mut shared = Channel::new(work.map(<[u8]>::to_vec), all, None);
         WordIPVerifierChannel::<B128>::observe_words(&mut shared, &first);
         if bits > 0 {
-            shared.verify_grind(bits).map_err(|_| "a proof without its work")?;
+            shared.verify_grind(bits).map_err(|e| match e {
+                binius_transcript::Error::InsufficientWork { .. } => LITTLE,
+                _ => "a proof without its work",
+            })?;
             WordIPVerifierChannel::<B128>::observe_words(&mut shared, &words(&zero));
         }
         let by_roots = [shared.sample(), shared.sample()];

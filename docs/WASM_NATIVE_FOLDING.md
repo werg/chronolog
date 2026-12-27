@@ -192,7 +192,7 @@ makes the rows of each one again. So a run with many shards has no states in bet
   of it N bits by work".
 - Only proofs that a fold takes have work. An unfolded proof of so many shards is refused, as before.
 
-Tests (`tests/fold.rs`), over a proof's bytes and over the rows of a fold: too little work, that of another proof, none, and work that was done before the last shard was committed to. In each the rest of the proof
+Tests (`tests/fold.rs`), over a proof's bytes and over the rows of a fold: too little work, that of another proof, that of the same commitments under another statement, none, and work that was done before the last shard was committed to. In each the rest of the proof
 fits to that work, so that nothing but the look at it refuses them.
 
 ### Pieces, if one bus isn't enough

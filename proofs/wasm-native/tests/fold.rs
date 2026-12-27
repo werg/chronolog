@@ -5,10 +5,11 @@ mod steps;
 use binius_field::Field;
 use binius_verifier::config::B128;
 use chronolog_wasm_native::{
+    bus::Boundary,
     chip::halves,
     drawn::{self, How},
     fold::{self, Fold, Kind, Part},
-    record::{Num, Step, Tape, record, zip},
+    record::{Num, Step, Tape, record, record_lie, zip},
     system::System,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -320,7 +321,7 @@ fn joined_parts_say_what_one_part_would() {
         (numbers(&tape), fold.prove(&tape, StdRng::seed_from_u64(2)).unwrap())
     });
     let checker = fold.checker();
-    let whole = |boundary: &chronolog_wasm_native::bus::Boundary, of: [&(Vec<B128>, Vec<u8>); 2]| {
+    let whole = |boundary: &Boundary, of: [&(Vec<B128>, Vec<u8>); 2]| {
         let parts = of.map(|of| Part {
             fold: &checker,
             shards: 2,
@@ -338,21 +339,29 @@ fn joined_parts_say_what_one_part_would() {
     assert!(wrong(whole(&other, [a, b])));
 }
 
-/// What a cheat could do about the work before the numbers that all shards have in common. Each proof is made to fit to the work that it has, so nothing but the look at the work is in its way.
-fn short_of_work() -> [(&'static str, Box<Cheat>); 3] {
-    let (_, _, another) = steps::run_after(&[7], false, None, 3, 9, false, 8, None);
-    let another = another[3].clone();
+/// What a cheat could do about the work before the numbers that all shards have in common, for the honest proof of three shards. Each proof is made to fit to the work that it has, so nothing but the look at
+/// the work is in its way. Any work is enough once in 256 times, so each of these is looked for until it isn't.
+fn short_of_work<'a>(system: &'a System, boundary: &'a Boundary, proof: &'a [Vec<u8>], hiding: bool) -> [(&'static str, Box<Cheat<'a>>); 4] {
+    let short = move |work: &Vec<u8>| system.in_common(&[7], boundary, &[&proof[..3], &[work.clone()]].concat()).is_err();
+    let another = |statement: u64, seed: u64| steps::run_after(&[statement], false, None, 3, seed, hiding, 8, None).2;
+    let first = u64::from_le_bytes(proof[3][..].try_into().unwrap());
+    let none = (first + 1..).map(|n| n.to_le_bytes().to_vec()).find(short).unwrap();
+    let others = (9..).map(|seed| another(7, seed).pop().unwrap()).find(short).unwrap();
+    // The same rows, and the same commitments to them, in a proof that says something else
+    let elsewhere = (8..).find_map(|statement| {
+        let mut other = another(statement, 1);
+        (0..3).for_each(|i| assert_eq!(other[i][..32], proof[i][..32], "the same commitment"));
+        other.pop().filter(short)
+    });
+    let elsewhere = elsewhere.unwrap();
     [
-        ("none", Box::new(|work| {
-            // The first that is enough, so the one before isn't. If it is the very first, a far one
-            let first = u64::from_le_bytes(work(3).try_into().unwrap());
-            first.wrapping_sub(1).to_le_bytes().to_vec()
-        })),
-        ("another proof's", Box::new(move |_| another.clone())),
-        ("before the last shard is committed to", Box::new(|work| work(2))),
+        ("none", Box::new(move |_| none.clone())),
+        ("another proof's", Box::new(move |_| others.clone())),
+        ("of the same commitments under another statement", Box::new(move |_| elsewhere.clone())),
+        ("before the last shard is committed to", Box::new(move |work| (0..3).rev().map(work).find(short).unwrap())),
     ]
 }
-type Cheat = dyn Fn(&dyn Fn(usize) -> Vec<u8>) -> Vec<u8>;
+type Cheat<'a> = dyn Fn(&dyn Fn(usize) -> Vec<u8>) -> Vec<u8> + 'a;
 
 #[test]
 fn many_shards_have_their_work() {
@@ -362,7 +371,7 @@ fn many_shards_have_their_work() {
         assert_eq!(proof.len(), 4);
         system.verify(&[7], &boundary, &proof).unwrap();
         let why = |proof: &[Vec<u8>]| system.verify(&[7], &boundary, proof).unwrap_err().to_string();
-        for (what, work) in short_of_work() {
+        for (what, work) in short_of_work(&system, &boundary, &proof, hiding) {
             let (_, _, lie) = with(8, Some(&*work));
             assert_eq!(why(&lie), "a proof with too little work", "{what}");
         }
@@ -401,9 +410,11 @@ fn a_fold_looks_at_the_work() {
     let fold = Fold::new(&dry, 2, false);
     let outer = fold.prove(&real, StdRng::seed_from_u64(3)).unwrap();
     fold.verify(&numbers(&real), &outer).unwrap();
-    for (what, work) in short_of_work() {
+    for (what, work) in short_of_work(&system, &boundary, &proof, false) {
         let (_, _, lie) = steps::run_after(&[7], false, None, 3, 1, false, 8, Some(&*work));
-        let mut lie = tape(Some(&lie)).unwrap();
+        assert_eq!(tape(Some(&lie)).err().unwrap().to_string(), "a proof with too little work", "{what}");
+        let (out, mut lie) = record_lie(|| system.record(&[seven()], &boundary.numbers(Num::public), Some(&lie)));
+        out.unwrap();
         assert!(lie.wrong().is_some(), "{what}");
         let outer = fold.prove_unchecked(&lie, StdRng::seed_from_u64(3));
         assert!(fold.verify(&numbers(&lie), &outer).is_err(), "{what}");
@@ -429,7 +440,7 @@ fn the_whole_looks_at_the_work() {
     let one = Fold::new(&of(&zeros, 0, None), 1, false);
     let checker = one.checker();
     // The whole over parts for these numbers in common
-    let whole = |common: &[B128], proof: &[Vec<u8>], work: Option<&[u8]>| {
+    let whole = |common: &[B128], proof: &[Vec<u8>], work: Option<&[u8]>, lies: bool| {
         let parts = [0, 1].map(|at| {
             let tape = of(common, at, Some(&proof[at..][..1]));
             (numbers(&tape), one.prove(&tape, StdRng::seed_from_u64(1)).unwrap())
@@ -439,18 +450,20 @@ fn the_whole_looks_at_the_work() {
             shards: 1,
             proof: Some((own, proof)),
         });
-        let (out, tape) = record(|| fold::whole(&system, &boundary.numbers(Num::public), &parts, work));
+        let check = || fold::whole(&system, &boundary.numbers(Num::public), &parts, work);
+        let (out, tape) = if lies { record_lie(check) } else { record(check) };
         out.map(|()| tape)
     };
     let common = system.in_common(&[], &boundary, &honest).unwrap();
-    assert_eq!(whole(&common, &honest, Some(&honest[2])).unwrap().wrong(), None);
-    assert!(whole(&common, &honest, None).is_err());
-    assert!(whole(&common, &honest, Some(&[])).is_err());
+    assert_eq!(whole(&common, &honest, Some(&honest[2]), false).unwrap().wrong(), None);
+    assert!(whole(&common, &honest, None, false).is_err());
+    assert!(whole(&common, &honest, Some(&[]), false).is_err());
     // Work for the first shard alone, and numbers that follow from it as they should
     let (_, _, lie) = shards(Some(&|work| work(1)));
     assert!(system.in_common(&[], &boundary, &lie).is_err());
     let common = system.in_common_unchecked(&[], &boundary, &lie).unwrap();
-    let mut tape = whole(&common, &lie, Some(&lie[2])).unwrap();
+    assert_eq!(whole(&common, &lie, Some(&lie[2]), false).err().unwrap().to_string(), "a proof with too little work");
+    let mut tape = whole(&common, &lie, Some(&lie[2]), true).unwrap();
     assert!(tape.wrong().is_some());
     let is = tape.equal.len();
     tape.equal.retain(|[a, b]| tape.values[*a as usize] == tape.values[*b as usize]);
@@ -485,7 +498,7 @@ fn folds_of_parts_come_to_the_whole() {
         })
         .collect();
     let checkers = folds.each_ref().map(Fold::checker);
-    let whole = |boundary: &chronolog_wasm_native::bus::Boundary, all: Option<&[(Vec<B128>, Vec<u8>)]>| {
+    let whole = |boundary: &Boundary, all: Option<&[(Vec<B128>, Vec<u8>)]>| {
         let parts = checkers.iter().zip(parts).enumerate();
         let parts: Vec<Part> = parts
             .map(|(i, (fold, (_, shards)))| Part {

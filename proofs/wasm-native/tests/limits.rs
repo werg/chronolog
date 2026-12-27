@@ -49,6 +49,9 @@ fn every_class_is_sound_and_what_is_beyond_is_refused() {
         assert_eq!((s.queries, s.code, s.bus, s.sum()), (bare.queries, bare.code, bare.bus, bare.sum()));
         assert_eq!(s.work > 0, bare.holds().is_err());
     }
+    // Each shard has errors of its own, so many shards add up to about as many times as much
+    let of = |shards| Soundness { shards, bus: -200.0, ..Soundness::before(&with(&of_class(Kind::Known, 23, 2)), 2, 1) };
+    assert!((of(512).sum() - of(1).sum() - 9.0).abs() < 1e-9);
     let s = Soundness::before(&with(&of_class(Kind::Known, 23, 2)), 1 << 16, 1).with_work();
     assert!(s.work == MOST_WORK && s.holds().is_err(), "{s}");
     for other in [Soundness { queries: -99.0, ..s }, Soundness { code: -99.0, ..s }] {

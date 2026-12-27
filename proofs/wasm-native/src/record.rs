@@ -90,6 +90,8 @@ pub struct Tape {
     tables: HashMap<Vec<Cell>, u32>,
     n_tables: u32,
     bits: HashMap<(Cell, u32, u32), Cell>,
+    /// See [`record_lie`].
+    lie: bool,
 }
 
 thread_local! {
@@ -100,9 +102,17 @@ fn tape<T>(f: impl FnOnce(&mut Tape) -> T) -> T {
 }
 /// All that `f` does with numbers of this module.
 pub fn record<T>(f: impl FnOnce() -> T) -> (T, Tape) {
+    record_on(Tape::default(), f)
+}
+/// The same of a proof with too little work, where a check ends otherwise: so a test can see what the rows say of it.
+pub fn record_lie<T>(f: impl FnOnce() -> T) -> (T, Tape) {
+    let lie = Tape { lie: true, ..Default::default() };
+    record_on(lie, f)
+}
+fn record_on<T>(empty: Tape, f: impl FnOnce() -> T) -> (T, Tape) {
     TAPE.with(|t| {
         assert!(
-            t.replace(Some(Tape::default())).is_none(),
+            t.replace(Some(empty)).is_none(),
             "a recording inside of another"
         )
     });
@@ -831,13 +841,18 @@ impl GrindingVerifierChannel for Channel {
         if bits == 0 {
             return Ok(());
         }
-        // As `VerifierTranscript::verify_grind` reads and draws. Whether it was work enough is for the row to say, so that a test can see that it does
+        // As `VerifierTranscript::verify_grind` reads and draws
         let nonce: u64 = self.proof.as_mut().map_or(Ok(0), |p| p.message().read())?;
         self.said.say_word(Num::said(B128::new(nonce.into())));
         let Index::Of { cell, from, bits } = WordIPVerifierChannel::<B128>::sample_bits(self, bits) else {
             unreachable!("what is drawn is in a cell");
         };
-        bits_of(cell, from, bits).equals(&Num::zero());
+        let drawn = bits_of(cell, from, bits);
+        drawn.equals(&Num::zero());
+        let sampled = u32::try_from(u128::from(drawn.value)).expect("at most 32 bits");
+        if self.proof.is_some() && sampled != 0 && !tape(|t| t.lie) {
+            return Err(binius_transcript::Error::InsufficientWork { bits: bits as usize, sampled });
+        }
         Ok(())
     }
 }
