@@ -1845,8 +1845,9 @@ export class LogService {
    * The whole keys that an answer brings along, each once: of who signed the rows of `parts` and the roots `shown`. `after`: the asker's cursor for a part. They
    * have everything stored up to there, and with it the keys that came first with that.
    */
-  async #keysBesides(log: HostLogState, parts: readonly { readonly after: string | undefined; readonly rows: readonly StoredLogEntry[] }[], shown: readonly ShownEntry[] = []): Promise<WholeKey[]> {
+  async #keysBesides(log: HostLogState, parts: readonly { readonly after: string | undefined; readonly rows: readonly StoredLogEntry[] }[], shown: readonly ShownEntry[] = [], extra: readonly PrincipalId[] = []): Promise<WholeKey[]> {
     const wanted = new Map<PrincipalId, string>(shown.map(({ head }) => [bytesToHex(head.by) as PrincipalId, '']))
+    for (const id of extra) wanted.set(id, '')
     for (const { after, rows } of parts) {
       const upTo = readUpTo(log, after)
       for (const by of entrySigners(rows.flatMap(({ entry }) => entry ?? []))) {
@@ -2205,13 +2206,16 @@ export class LogService {
    * `@signed-in`, its org groups), never from the device. Dated by a clock that is behind, it is refused (`FACT_STALE`) and made again.
    * The answer has what it opens the log with: `genesis`. While it does not read the log that is null, and `standing` says how it stands.
    */
-  selfAdmit(logId: string, given: SubmittedEntry): Promise<SelfAdmitted | SubmitRefusal> {
-    return this.#run(async () => {
-      const res = await this.#submitAuthorityEntry(logId, given, true)
-      if (!res.ok) return res
+  async selfAdmit(logId: string, given: SubmittedEntry, boot?: BootRequest): Promise<SelfAdmitted | SubmitRefusal> {
+    const res = await this.#run(async () => {
+      const admitted = await this.#submitAuthorityEntry(logId, given, true)
+      if (!admitted.ok) return admitted
       const log = await this.#getLog(logId), by = bytesToHex(decodeEntry(given.entry).head.by) as PrincipalId
-      return { ok: true, entry: res.entry, lockboxes: await this.#lockboxesFor(log, by), ...(this.#reads(log, by) ? { genesis: log.genesis, standing: null } : { genesis: null, standing: this.#standingOf(log, by) }) }
+      return { ok: true as const, entry: admitted.entry, lockboxes: await this.#lockboxesFor(log, by), ...(this.#reads(log, by) ? { genesis: log.genesis, standing: null } : { genesis: null, standing: this.#standingOf(log, by) }) }
     })
+    if (!res.ok || res.genesis === null || boot === undefined || boot.logId !== logId) return res
+    const booted = await this.boot(boot).catch(() => undefined)
+    return booted === undefined ? res : { ...res, boot: booted }
   }
 
   /**
@@ -2341,8 +2345,22 @@ export class LogService {
           firstPages[domain] = { entries: page.entries.length, votes: voted.entries.length, more: page.more || voted.more, ...sinceOf(log, domain) }
         }
       }
-      // Who goes on from a cursor has the keys that came first before it. Those of the roots go to who starts from one
-      const keys = await this.#keysBesides(log, domainResults.map(({ domain, known, page }) => ({ after: known, rows: [...page.entries, ...signed[domain] ?? []] })), offered.flatMap(cp => cp.votes))
+      // Who goes on from a cursor has the keys that came first before it. Those of the roots go to who starts from one.
+      // On a cold boot, also include bare vote signers and (for small device sets) active device/notary keys so the
+      // client does not pay a serial `POST /keys` round trip right after boot for keys behind a checkpoint or sealed entry.
+      const coldBoot = Object.keys(request.cursors ?? {}).length === 0
+      const coldExtraKeys: PrincipalId[] = coldBoot
+        ? [
+            this.identity.id,
+            ...(log.authority.devices.size <= 16 ? [...log.authority.devices.keys()].filter(id => id !== principalHex) : []),
+          ]
+        : []
+      const keys = await this.#keysBesides(
+        log,
+        domainResults.map(({ domain, known, page }) => ({ after: known, rows: [...page.entries, ...(votes[domain] ?? signed[domain] ?? [])] })),
+        offered.flatMap(cp => cp.votes),
+        coldExtraKeys,
+      )
       const startless = request.checkpoints === false ? [] : domainResults.flatMap(({ domain, best }) => (best === null && log.since[domain] !== undefined ? [domain] : []))
       return {
         authenticated, principalHex, genesis: log.genesis, keys,

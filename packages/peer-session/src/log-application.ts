@@ -4782,11 +4782,16 @@ export class LogApplicationSession {
    * (every boot of the application does: a joining device's first one included).
    */
   #lastBootAtMs = 0
+  #pendingJoinBoot: BootResponse | undefined = undefined
+  #keepBoxlessOnce = false
 
   #bootFromHost(): ReturnType<LogSession['bootFromHost']> {
     const authenticated = this.#openOptions.bootAuthenticated !== false || this.isMember() || !isOpen(this.genesis)
+    const preloadedBoot = this.#pendingJoinBoot
+    this.#pendingJoinBoot = undefined
     return this.session.bootFromHost({
       authenticated,
+      ...(preloadedBoot !== undefined ? { preloadedBoot } : {}),
       ...(this.#checkpointTrust === 'none'
         ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
         : {
@@ -5265,7 +5270,10 @@ export class LogApplicationSession {
       this.#needsBoot = false
     }
     const gained = await this.session.adoptGroupKeys(keyring)
-    if (gained > 0) await this.sync()
+    if (gained > 0) {
+      this.#keepBoxlessOnce = true
+      await this.sync()
+    }
     return gained
   }
 
@@ -5351,7 +5359,18 @@ export class LogApplicationSession {
     let entered: string
     this.#joining++
     try {
-      const { id, standing, lockboxes } = await this.#atSomeHost(async () => (await this.session.entrance()).join(how, this.session.seatSecrets))
+      const { id, standing, lockboxes, boot } = await this.#atSomeHost(async () => {
+        const bootReq = this.#needsBoot
+          ? await this.session.prepareBootRequest({
+              authenticated: true,
+              ...(this.#checkpointTrust === 'none'
+                ? { checkpoints: false }
+                : { pictures: this.#openOptions.onPictures !== undefined }),
+            })
+          : undefined
+        return (await this.session.entrance()).join(how, this.session.seatSecrets, bootReq)
+      })
+      if (boot !== undefined) this.#pendingJoinBoot = boot
       // The sync brings the rights; keys the service sealed in its answer wait for them
       await this.session.ingestPeerLockboxes(lockboxes)
       this.session.takeStanding(standing)
@@ -6412,9 +6431,11 @@ export class LogApplicationSession {
       // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
       // explicit syncs and timer polls must still discover writes without a notice.
       let afterBoot: BootResponse | undefined
+      let reusedBoot = false
       if (boot) {
         const reused = !this.#needsBoot ? this.#canReuseLastBootForCheckpoints() : null
         if (reused !== null) {
+          reusedBoot = true
           // Install checkpoints / first-page deltas from the recent boot without re-fetching `/boot`,
           // leaving `afterBoot` undefined so `syncWithHost` below still pulls any entries written since.
           const due = this.session.peerDomains().map(spec => spec.domain)
@@ -6433,7 +6454,9 @@ export class LogApplicationSession {
       await this.#hearFirst()
       // The stream tells of every change. But a connection can be dead without anybody noticing: now and then all is looked at
       if (asked || !this.#pushed || Date.now() - this.#lookedAt >= CHANGE_SYNC_LINKED_MS) { this.session.mayLack(); this.#lookedAt = Date.now() }
-      let res = await this.session.syncWithHost(afterBoot, { told: true })
+      const keepBoxless = reusedBoot || this.#keepBoxlessOnce
+      this.#keepBoxlessOnce = false
+      let res = await this.session.syncWithHost(afterBoot, { told: true, keepBoxless })
       if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there. So with those that lack content

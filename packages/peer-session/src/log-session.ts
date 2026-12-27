@@ -54,7 +54,7 @@ import { DueWork } from './due-work.js'
 import { readOrWrite } from './log-head-start.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, type Rush, rushed, voteDueAt, type VotePace } from './vote-due.js'
 import type { OrderedRules } from './ordered-rules.js'
-import type { CertificatePage, DomainFinality, DomainReached, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
+import type { BootRequest, CertificatePage, DomainFinality, DomainReached, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF, type RegistryKind } from './program-registry.js'
 import { PROGRAM_MAX_BYTES, programRef } from './program-bodies.js'
@@ -2569,6 +2569,7 @@ export class LogSession {
       while (this.#domainLocks.size > 0 || this.#runs.size > 0) {
         await Promise.all([...this.#domainLocks.values(), ...[...this.#runs.values()].map(r => r.over)])
       }
+      if (this.#pendingLockboxStores.size > 0) await Promise.all([...this.#pendingLockboxStores])
       // This device's own folds are kept with its writes (`#saveFolds`), so a reopen folds only what is new
       await this.#saveFoldsWhole()
       // What was shown and is still being stored: the caller closes the store after this. Where it fails, that is said (`reportFault`), and the next page computes it again
@@ -4144,7 +4145,7 @@ export class LogSession {
       // A pack starts again from its root after a preemption, and does not stop at a limit
       && progress?.idlePriority !== 'content'
       && initialRoots.size > 0
-      && initialRoots.size <= 4
+      && initialRoots.size <= 16
     const packAttempted = new Set<string>()
     const rootCandidateLinks = new Map<string, readonly string[]>()
     // A fully warm root produces no progress. Inside a cold root the listener
@@ -5312,9 +5313,19 @@ export class LogSession {
         }))
       }
     }
-    // Copies for this device, so it reopens them from the host like any member (best effort: the keys are held)
-    if (mine.length > 0) await this.storeLockboxes(mine).catch(() => {})
+    // Copies for this device, so it reopens them from the host like any member (best effort: the keys are held).
+    // Persist in background so callers can immediately decrypt and render without waiting a serial storeLockboxes RTT;
+    // `close()` drains pending background stores cleanly.
+    if (mine.length > 0) this.#storeLockboxesInBackground(mine)
     return gained
+  }
+
+  readonly #pendingLockboxStores = new Set<Promise<void>>()
+
+  #storeLockboxesInBackground(boxes: readonly GroupLockbox[]): void {
+    const p = this.storeLockboxes(boxes).then(() => undefined, () => undefined)
+    this.#pendingLockboxStores.add(p)
+    void p.finally(() => { this.#pendingLockboxStores.delete(p) })
   }
 
   async #approvedChange(approver: Approver, assertions: readonly AuthorityAssertion[]): Promise<AuthoredEntry> {
@@ -6243,6 +6254,28 @@ export class LogSession {
     this.#at.unmet = false
   }
 
+  /** Build the `BootRequest` this session would send to its current host (e.g. to piggyback onto `selfAdmit`). */
+  async prepareBootRequest(options?: {
+    readonly authenticated?: boolean
+    readonly checkpoints?: boolean
+    readonly pictures?: boolean
+  }): Promise<BootRequest | undefined> {
+    if (!this.host) return undefined
+    const wantAuth = options?.authenticated ?? true
+    const cursors: Record<string, string> = {}
+    for (const [d, cursor] of this.#at.cursors) cursors[d] = cursor
+    const has = wantAuth && options?.checkpoints !== false ? await this.#standardHere() : []
+    const reader = wantAuth ? this.#readRequest() : undefined
+    return {
+      logId: this.logId,
+      ...(reader !== undefined ? { reader } : {}),
+      ...(options?.checkpoints === false ? { checkpoints: false } : {}),
+      ...(options?.pictures === true ? { pictures: true } : {}),
+      ...(has.length > 0 ? { has } : {}),
+      cursors,
+    }
+  }
+
   /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
   bootFromHost(options?: {
     readonly authenticated?: boolean
@@ -6259,6 +6292,8 @@ export class LogSession {
      * them after it returns (`installing`): see `catchUpFromBoot`.
      */
     readonly beforeCatchUp?: (response: BootResponse) => Promise<void | { readonly installing: Promise<void> }>
+    /** Optional boot response already fetched (e.g. piggybacked on `selfAdmit`). */
+    readonly preloadedBoot?: BootResponse
   }): Promise<{
     readonly response: BootResponse
     readonly unwrappedLockboxCount: number
@@ -6450,25 +6485,27 @@ export class LogSession {
     })))
   }
 
-  /** The keys the log named whose boxes for this device the service did not have when it last sent them all (`boot`). */
-  readonly #boxless = new Set<string>()
+  /**
+   * The exact set of `group@epoch` lockboxes the service returned on the latest `boot` (`null` when
+   * unknown / invalidated by `boxesCame()` or a fresh non-boot sync). Any lockbox absent from this set
+   * is known not to exist on the service yet — including groups whose authority entries folded after boot.
+   */
+  #knownBoxes: Set<string> | null = null
 
   /** `boxes` are all the service has for this device. Until a sync without that answer, or word of new ones, nobody asks for the others. */
   #boxesListed(boxes: readonly GroupLockbox[]): void {
-    this.#boxless.clear()
-    for (const group of this.seatSecrets.groups()) this.#boxless.add(`${group}@`)
-    for (const [group, { epochs }] of this.#authorityView?.latest().registers.groups ?? []) for (const epoch of epochs.keys()) this.#boxless.add(`${group}@${epoch}`)
-    for (const { group, epoch } of boxes) this.#boxless.delete(`${group}@${isSeatGroup(group) ? '' : epoch}`)
+    this.#knownBoxes = new Set(boxes.map(({ group, epoch }) => `${group}@${isSeatGroup(group) ? '' : epoch}`))
   }
 
   /** The service has new boxes: ask it again. */
   boxesCame(): void {
-    this.#boxless.clear()
+    this.#knownBoxes = null
     this.seatSecrets.boxesCame()
   }
 
   #ownLockbox(group: string, epoch: string | null): Promise<GroupLockbox | null> {
-    return this.#boxless.has(`${group}@${epoch ?? ''}`) ? Promise.resolve(null) : this.fetchLockbox(group, epoch, this.identity.id)
+    if (this.#knownBoxes !== null && !this.#knownBoxes.has(`${group}@${epoch ?? ''}`)) return Promise.resolve(null)
+    return this.fetchLockbox(group, epoch, this.identity.id)
   }
 
   /** Every lockbox sealed to `recipientHex`, asked as `signer` (this device by default). */
@@ -7037,9 +7074,9 @@ export class LogSession {
    * `told`: whoever calls says by `mayLack` where the service may have something new, by its notices (`LogChangeNotice`) or because it can't tell.
    * Only there it is asked for entries; the rest of a sync is done for every domain.
    */
-  async syncWithHost(afterBoot?: BootResponse, { told = false }: { readonly told?: boolean } = {}): Promise<SessionSyncResult> {
+  async syncWithHost(afterBoot?: BootResponse, { told = false, keepBoxless = false }: { readonly told?: boolean; readonly keepBoxless?: boolean } = {}): Promise<SessionSyncResult> {
     this.#assertOpen()
-    if (afterBoot === undefined) this.#boxless.clear()
+    if (afterBoot === undefined && !keepBoxless) this.#knownBoxes = null
     return this.#requested(async () => {
       const first = await this.#syncWithHostOnce(afterBoot === this.#at.lastBoot ? afterBoot : undefined, told)
       for (const domain of this.#ownUndecided.keys()) this.#tellDeadlines(domain)
