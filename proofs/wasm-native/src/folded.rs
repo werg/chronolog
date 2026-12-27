@@ -282,7 +282,7 @@ impl Shards {
                 (None, Some(Below::Parts(_))) => Err("proofs of another layer".into()),
                 (Some(last), below) => {
                     let n = self.of.shards / last.shards;
-                    fold::whole(system, &boundary, &self.parts(self.layers.len(), 0, n, below)?, work)
+                    fold::whole(system, None, &boundary, &self.parts(self.layers.len(), 0, n, below)?, work)
                 }
             }
         });

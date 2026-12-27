@@ -467,7 +467,7 @@ mod tests {
     fn recorded(product: B128, proof: &[u8]) -> bool {
         let (around, compiler) = around(product);
         let (out, tape) = record(|| -> Result<(), crate::Error> {
-            let channel = record::Channel::new(Some(proof.to_vec()), vec![], None);
+            let channel = record::Channel::new(Some(proof.to_vec()), vec![], vec![]);
             let mut channel = Hidden::new(compiler.create_channel(channel), &around)?;
             drop(inner(product, false, &mut channel)?);
             Ok(channel.finish()?.finish()?)

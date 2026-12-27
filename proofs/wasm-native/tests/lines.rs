@@ -128,7 +128,7 @@ fn a_proof_is_of_the_pinned_lines() {
             all.push(known.columns(&run, shard));
             all
         };
-        let proof = system.prove_pinned(Some(&pinned), &[], &boundary, columns, rng());
+        let proof = system.prove_pinned(&[&pinned], &[], &boundary, columns, rng());
         assert_eq!(system.verify(&[], &boundary, &proof).is_ok(), holds, "{shards} {other}");
     }
 }

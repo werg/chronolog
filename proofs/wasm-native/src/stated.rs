@@ -23,7 +23,7 @@ use crate::{
     lower::{self, At, Role},
     machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, OPEN, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
-    system::{Packed, Soundness, System, has_places, log_committed, time},
+    system::{Packed, Soundness, System, has_places, log_committed, pin, time},
     wide::{Pinned, Root},
 };
 
@@ -375,8 +375,8 @@ fn kind(program: &Program) -> Kind {
     }
 }
 
-/// What the pinned lines of a program are known by: their hash, how much is committed to beside them, and the rate.
-type Key = ([u8; 32], usize, usize);
+/// What the pinned lines of a program are known by: their hash, and the rate.
+type Key = ([u8; 32], usize);
 
 /// The roots of programs' lines. Each takes a commitment to all of the program's lines, so it is made once.
 static ROOTS: Mutex<Option<HashMap<Key, Root>>> = Mutex::new(None);
@@ -450,16 +450,10 @@ impl<'a> Setup<'a> {
         );
         let system = kept(&SYSTEMS, of, || {
             let system = system_at(program, lines, sizes, shards, log_inverse_rate, hiding)?;
-            let Some(lines) = lines else {
-                return Ok(system);
-            };
-            let key = (lines.hash, system.committed_words(), log_inverse_rate);
-            let known = ROOTS.lock().unwrap().get_or_insert_default().get(&key).copied();
-            let root = match known {
-                Some(root) => root,
-                None => pinned(lines, &system, log_inverse_rate)?.root,
-            };
-            Ok(system.with_root(root))
+            Ok(match lines {
+                Some(lines) => system.with_root(root(lines, log_inverse_rate)),
+                None => system,
+            })
         })?;
         Ok(Self {
             system,
@@ -474,10 +468,8 @@ impl<'a> Setup<'a> {
             all.extend(self.lines.map(|lines| lines.columns(run, shard)));
             all
         };
-        let pinned = self.lines.map(|lines| {
-            pinned(lines, &self.system, self.log_inverse_rate).expect("it can't fail")
-        });
-        self.system.prove_pinned(pinned.as_deref(), &[], boundary, columns, rng)
+        let pinned = self.lines.map(|lines| pinned(lines, self.log_inverse_rate));
+        self.system.prove_pinned(pinned.as_deref().as_slice(), &[], boundary, columns, rng)
     }
 }
 
@@ -575,20 +567,21 @@ fn system_at(
     Ok(System::with_work(chips, log_inverse_rate, hiding, shards, sound.work))
 }
 
-/// The commitment to a program's lines beside tables of this system's size.
-fn pinned(
-    lines: &KnownLines,
-    system: &System,
-    log_inverse_rate: usize,
-) -> Result<Arc<Pinned<Packed>>, Error> {
-    let key = (lines.hash, system.committed_words(), log_inverse_rate);
-    let one = kept(&PINNED, key, || {
-        let mut pins = vec![vec![]; system.n_chips() - 1];
-        pins.push(lines.pins.clone());
-        Ok(time("known lines", || system.pin(&pins)))
-    })?;
+/// The commitment to a program's lines, the same beside tables of any size.
+fn pinned(lines: &KnownLines, log_inverse_rate: usize) -> Arc<Pinned<Packed>> {
+    let key = (lines.hash, log_inverse_rate);
+    let chips = [(&lines.chip, lines.log_rows)];
+    let make = || pin(&chips, std::slice::from_ref(&lines.pins), log_inverse_rate);
+    let one = kept(&PINNED, key, || Ok(time("known lines", make))).expect("it can't fail");
     ROOTS.lock().unwrap().get_or_insert_default().insert(key, one.root);
-    Ok(one)
+    one
+}
+
+/// The root of it. It is made once for each program and rate.
+fn root(lines: &KnownLines, log_inverse_rate: usize) -> Root {
+    let key = (lines.hash, log_inverse_rate);
+    let known = ROOTS.lock().unwrap().get_or_insert_default().get(&key).copied();
+    known.unwrap_or_else(|| pinned(lines, log_inverse_rate).root)
 }
 
 /// The run of `program` that `of` asks for: its rows, its name, and what a hidden program is known by. A hidden program comes with its secret.

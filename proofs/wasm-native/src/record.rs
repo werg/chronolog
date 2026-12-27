@@ -674,7 +674,7 @@ impl Said {
 
 /// A proof's bytes, or zeros if there is none yet.
 pub struct Channel {
-    known: Option<[Num; 2]>,
+    known: Vec<[Num; 2]>,
     proof: Option<VerifierTranscript<Drawn>>,
     said: Said,
     /// What the next words are that a check gives to the transcript, call by call: a check has them as they are, and not where they come from.
@@ -691,8 +691,8 @@ pub struct Tree {
 
 impl Channel {
     /// `words`: for each time that the check says some, two in a cell.
-    /// `known`: the root of the pinned columns, if there are any.
-    pub fn new(proof: Option<Vec<u8>>, words: Vec<Vec<Num>>, known: Option<[Num; 2]>) -> Self {
+    /// `known`: the roots of the pinned columns, if there are any.
+    pub fn new(proof: Option<Vec<u8>>, words: Vec<Vec<Num>>, known: Vec<[Num; 2]>) -> Self {
         Self {
             known,
             proof: proof.map(|p| VerifierTranscript::new(Drawn::default(), p)),
@@ -907,9 +907,9 @@ impl MerkleIPVerifierChannel<B128> for Channel {
     }
 }
 impl KnownRoots for Channel {
-    fn known_root(&mut self, _: Root, leaf_size: usize, depth: usize) -> Tree {
+    fn known_root(&mut self, which: usize, _: Root, leaf_size: usize, depth: usize) -> Tree {
         Tree {
-            root: self.known.expect("a root of pinned columns"),
+            root: self.known[which],
             leaf_size,
             depth,
         }

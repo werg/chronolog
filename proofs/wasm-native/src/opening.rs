@@ -47,7 +47,7 @@ use crate::{
     Error,
     bus::{Claim, block_eq},
     system::time,
-    wide::{At, Committed, LANES, LOG_LANES, Pinned, Shape, TASK, element, filled},
+    wide::{At, Committed, LANES, LOG_LANES, PinSize, Pinned, Shape, TASK, element, filled},
 };
 
 /// Coordinates within an element.
@@ -67,15 +67,21 @@ fn eq<E: FieldOps>(a: &[E], b: &[E]) -> E {
         .product()
 }
 
-/// Two arrays, the claim on the sum of their products, and a factor of it all. The arrays can have fewer lanes than those that the point is for.
+/// The tables' array counts once, each other one by a number of its own.
+fn after_one<E: FieldOps>(others: impl Iterator<Item = E>) -> Vec<E> {
+    [E::one()].into_iter().chain(others).collect()
+}
+
+/// Two arrays, the claim on the sum of their products, and a factor of it all. The arrays can have fewer lanes and rows than those that the point is for.
 struct Product<P: PackedField<Scalar = B128>, A: Allocator> {
     both: [FieldVec<P, A>; 2],
+    size: PinSize,
     target: B128,
     by: B128,
 }
 
-/// One sumcheck for all, over `[lane | row]` from the highest coordinate down. An array with fewer lanes is as one that has zeros in the others. Leaves the point, and what each pair has there, by its
-/// own coordinates.
+/// One sumcheck for all, over `[lane | row]` from the highest coordinate down. An array with fewer lanes is as one that has zeros in the others, and one with fewer rows as in [`crate::wide::Pins`]: its rows are the
+/// last of their blocks, with zeros in the others. Leaves the point, and what each pair has there, by its own coordinates.
 fn product_sumcheck<P, A, C>(
     all: Vec<Product<P, A>>,
     log_rows: usize,
@@ -91,10 +97,10 @@ where
     let mut all: Vec<_> = all
         .into_iter()
         .map(|p| {
-            let lanes = p.both[0].log_len() - log_rows;
+            assert_eq!(p.both[0].log_len(), p.size.log_lanes + p.size.log_rows);
             (
                 bivariate_product_prover(alloc, p.both, p.target),
-                lanes,
+                p.size,
                 p.target,
                 p.by,
             )
@@ -102,15 +108,21 @@ where
         .collect();
     let mut point = vec![];
     for left in (0..log_rows + LOG_LANES).rev() {
-        let there = |lanes: usize| left >= LOG_LANES || left < lanes;
+        let there = |size: PinSize| match left < LOG_LANES {
+            true => left < size.log_lanes,
+            false => left >= LOG_LANES + log_rows - size.log_rows,
+        };
         let mut sum = [B128::ZERO; 3];
         let mut own = vec![];
-        for (sumcheck, lanes, claim, by) in &mut all {
-            let round = if there(*lanes) {
+        for (sumcheck, size, claim, by) in &mut all {
+            let round = if there(*size) {
                 sumcheck.execute().pop().expect("one claim")
-            } else {
+            } else if left < LOG_LANES {
                 // Both have a factor `1 + x` more
                 RoundCoeffs(vec![*claim, B128::ZERO, *claim])
+            } else {
+                // Both have a factor `x` more
+                RoundCoeffs(vec![B128::ZERO, B128::ZERO, *claim])
             };
             sum.iter_mut()
                 .zip(&round.0)
@@ -119,12 +131,14 @@ where
         }
         channel.send_many(RoundCoeffs(sum.to_vec()).truncate().coeffs());
         let r = channel.sample();
-        for ((sumcheck, lanes, claim, by), round) in all.iter_mut().zip(own) {
-            if there(*lanes) {
+        for ((sumcheck, size, claim, by), round) in all.iter_mut().zip(own) {
+            if there(*size) {
                 *claim = round.evaluate(&r);
                 sumcheck.fold(r);
-            } else {
+            } else if left < LOG_LANES {
                 *by *= (B128::ONE + r) * (B128::ONE + r);
+            } else {
+                *by *= r * r;
             }
         }
         point.push(r);
@@ -138,11 +152,19 @@ where
     (point, left.collect())
 }
 
-/// The coordinates of an array with fewer lanes, and what the lanes that it hasn't come to in a product of two.
-fn of_fewer<E: FieldOps>(point: &[E], log_lanes: usize) -> (Vec<E>, E) {
-    let none = eq_ind_zero(&point[log_lanes..LOG_LANES]);
-    let own = [&point[..log_lanes], &point[LOG_LANES..]].concat();
+/// The coordinates of an array with fewer lanes and rows, and what those that it hasn't come to in a product of two.
+fn of_fewer<E: FieldOps>(point: &[E], size: PinSize) -> (Vec<E>, E) {
+    let (lanes, rows) = point.split_at(LOG_LANES);
+    let (own, last) = own_rows(rows, size);
+    let none = eq_ind_zero(&lanes[size.log_lanes..]) * last;
+    let own = [&lanes[..size.log_lanes], own].concat();
     (own, none.clone() * none)
+}
+
+/// The same for a point of the rows alone: of the array's own, and what being the last of a block comes to.
+fn own_rows<E: FieldOps>(rows: &[E], size: PinSize) -> (&[E], E) {
+    let (within, own) = rows.split_at(rows.len() - size.log_rows);
+    (own, within.iter().cloned().product())
 }
 
 /// A claim's part in one of the arrays: where the elements are that it is about, how many, and at which point.
@@ -152,8 +174,8 @@ struct Part<E> {
     by: E,
     point: Vec<E>,
 }
-/// Of the tables, and of the pinned columns. `point`: the coordinates over a table's elements.
-fn parts<E: FieldOps>(shape: &Shape, chip: usize, by: &E, point: &[E]) -> [Option<Part<E>>; 2] {
+/// Of the tables, and of the pinned columns, each with the array that it is in: the tables' is the first. `point`: the coordinates over a table's elements.
+fn parts<E: FieldOps>(shape: &Shape, chip: usize, by: &E, point: &[E]) -> Vec<(usize, Part<E>)> {
     let table = {
         let place = shape.place(chip);
         let (own, surplus) = point.split_at(place.0);
@@ -164,13 +186,16 @@ fn parts<E: FieldOps>(shape: &Shape, chip: usize, by: &E, point: &[E]) -> [Optio
             point: own.to_vec(),
         }
     };
-    let pinned = shape.pins(chip).map(|(len, begin, place)| Part {
-        place,
-        len,
-        by: by.clone() * block_eq(begin, place.0, point),
-        point: point[..place.0].to_vec(),
+    let pinned = shape.pins(chip).map(|(array, len, begin, place)| {
+        let part = Part {
+            place,
+            len,
+            by: by.clone() * block_eq(begin, place.0, point),
+            point: point[..place.0].to_vec(),
+        };
+        (1 + array, part)
     });
-    [Some(table), pinned]
+    [(0, table)].into_iter().chain(pinned).collect()
 }
 
 /// For each pair of factors: what each bit of an element adds up to over all of them, weighted by the factors' product. The first of the two is for the lowest coordinates, at most `LOW`.
@@ -387,7 +412,7 @@ pub fn prove<P, A, B, C>(
     bits: Vec<Vec<B128>>,
     shape: &Shape,
     committed: &Committed<P, B>,
-    pinned: Option<&Pinned<P>>,
+    pinned: &[&Pinned<P>],
     channel: &mut C,
     alloc: &A,
 ) -> At<B128>
@@ -434,17 +459,17 @@ where
     channel.send_many(&left.iter().map(|v| v[0]).collect::<Vec<_>>());
 
     let by = powers(&channel.sample(), claims.len());
-    let arrays: Vec<FieldSlice<'_, P>> = [Some(committed.array()), pinned.map(|p| p.array())]
+    let arrays: Vec<FieldSlice<'_, P>> = [committed.array()]
         .into_iter()
-        .flatten()
+        .chain(pinned.iter().map(|p| p.array()))
         .collect();
     let mut weights: Vec<_> = time("weights", || {
         (arrays.iter()).map(|a| filled(alloc, a.log_len(), P::zero())).collect()
     });
     time("add weights", || for (c, by) in claims.iter().zip(&by) {
         let high = &c.point[LOW..];
-        for (part, weights) in parts(shape, c.chip, by, high).into_iter().zip(&mut weights) {
-            let Some(part) = part else { continue };
+        for (array, part) in parts(shape, c.chip, by, high) {
+            let weights = &mut weights[array];
             let (lo, hi) = part.point.split_at(part.point.len().min(LOW));
             let (lo, hi) = (
                 eq_ind_partial_eval::<B128>(lo),
@@ -456,18 +481,26 @@ where
     });
     let products = arrays.iter().zip(weights).map(|(array, weights)| {
         let both = [time("within", || within(array, &point, alloc)), weights];
-        Product {
-            target: time("inner sum", || inner(&both)),
-            both,
-            by: B128::ONE,
-        }
+        (time("inner sum", || inner(&both)), both)
     });
     let log_rows = shape.log_rows();
+    let all = PinSize {
+        log_lanes: LOG_LANES,
+        log_rows,
+    };
+    let pin_sizes = shape.pin_sizes();
+    let sizes = [&[all][..], &pin_sizes].concat();
+    let products = products.zip(&sizes).map(|((target, both), size)| Product {
+        target,
+        both,
+        size: *size,
+        by: B128::ONE,
+    });
     let products = products.collect();
     let (place, left) = time("first sumcheck", || product_sumcheck(products, log_rows, channel, alloc));
     let own = |point: &[B128], array: usize| match array {
         0 => (point.to_vec(), B128::ONE),
-        _ => of_fewer(point, arrays[array].log_len() - log_rows),
+        _ => of_fewer(point, sizes[array]),
     };
     for (i, [here, together]) in left.iter().enumerate() {
         channel.send_one(*here);
@@ -491,7 +524,7 @@ where
         all_sums.push(sums);
     }
     let switch = eq_ind_partial_eval::<B128>(&channel.sample_many(LOW));
-    let by = pinned.map(|_| channel.sample());
+    let by = after_one(pinned.iter().map(|_| channel.sample()));
     let products = arrays.iter().zip(&factors).zip(all_sums).enumerate();
     let products = products.map(|(i, ((array, (lo, hi)), sums))| {
         let turned = TensorAlgebra::<B1, B128>::new(sums).transpose().elems;
@@ -502,21 +535,20 @@ where
         let weights = time("switch", || rs_eq_ind_from_factors::<A, P>(alloc, len, lo, hi, &switch));
         Product {
             both: [time("array copy", || FieldBuffer::from_view_in(alloc, *array)), weights],
+            size: sizes[i],
             target,
-            by: if i == 0 { B128::ONE } else { by.expect("drawn") },
+            by: by[i],
         }
     });
     let products = products.collect();
     let (mut point, left) = time("second sumcheck", || product_sumcheck(products, log_rows, channel, alloc));
     let weights: Vec<B128> = (left.iter().enumerate())
-        .map(|(i, [_, weight])| {
-            let by = if i == 0 { B128::ONE } else { by.expect("drawn") };
-            *weight * own(&point, i).1 * by
-        })
+        .map(|(i, [_, weight])| *weight * own(&point, i).1 * by[i])
         .collect();
     let rows = point.split_off(LOG_LANES);
     let (lanes, mask) = time("lanes at a point", || committed.at(&rows));
-    let pinned_lanes = pinned.map(|p| p.at(&rows));
+    let pinned_lanes = pinned.iter().zip(&pin_sizes);
+    let pinned_lanes: Vec<_> = pinned_lanes.map(|(p, size)| p.at(own_rows(&rows, *size).0)).collect();
     channel.send_many(&lanes);
     pinned_lanes.iter().for_each(|l| channel.send_many(l));
     channel.send_one(mask);
@@ -524,12 +556,13 @@ where
     let by_lane = channel.sample_many(LOG_LANES);
     let by_mask = channel.sample();
     let mut value = mask + by_mask * evaluate_inplace_scalars(lanes, &by_lane);
-    let pins = pinned_lanes.map(|l| {
+    let pins = pinned_lanes.into_iter().zip(&pin_sizes).map(|(l, size)| {
         let by = channel.sample();
-        let log = l.len().ilog2() as usize;
-        value += by * evaluate_inplace_scalars(l, &by_lane[..log]);
+        let last = own_rows(&rows, *size).1;
+        value += by * last * evaluate_inplace_scalars(l, &by_lane[..size.log_lanes]);
         by
     });
+    let pins = pins.collect();
     channel.send_public_claim(value);
     At {
         rows,
@@ -540,7 +573,7 @@ where
     }
 }
 
-/// What is left to check about values that all may know, and where the arrays are to be opened. Where there are two of something, the second is for the pinned columns.
+/// What is left to check about values that all may know, and where the arrays are to be opened. Where there are several of something, the first is for the tables, and the others for the arrays of pinned columns.
 pub struct Known<E> {
     /// For each claim its table, its factor, and its point.
     points: Vec<(usize, E, Vec<E>)>,
@@ -548,8 +581,8 @@ pub struct Known<E> {
     place: Vec<E>,
     together: Vec<E>,
     switch: Vec<E>,
-    /// The factor of the pinned columns' array after the switch.
-    by: Option<E>,
+    /// The factor of each array after the switch.
+    by: Vec<E>,
     lanes: Vec<E>,
     weights: Vec<E>,
     pub at: At<E>,
@@ -558,10 +591,6 @@ impl<E> Known<E> {
     /// With every value in the open.
     pub fn open<T>(self, value: impl Fn(&E) -> Option<T>) -> Option<Known<T>> {
         let all = |v: Vec<E>| v.iter().map(&value).collect::<Option<Vec<_>>>();
-        let maybe = |v: Option<E>| match v {
-            None => Some(None),
-            Some(v) => value(&v).map(Some),
-        };
         let points = self.points.into_iter();
         Some(Known {
             points: points
@@ -570,14 +599,14 @@ impl<E> Known<E> {
             place: all(self.place)?,
             together: all(self.together)?,
             switch: all(self.switch)?,
-            by: maybe(self.by)?,
+            by: all(self.by)?,
             lanes: all(self.lanes)?,
             weights: all(self.weights)?,
             at: At {
                 rows: all(self.at.rows)?,
                 lanes: all(self.at.lanes)?,
                 mask: value(&self.at.mask)?,
-                pins: maybe(self.at.pins)?,
+                pins: all(self.at.pins)?,
                 value: value(&self.at.value)?,
             },
         })
@@ -590,14 +619,14 @@ impl<E: FieldOps<Scalar = B128>> Known<E> {
     {
         let at = [&self.lanes[..], &self.at.rows].concat();
         let switch = eq_ind_partial_eval_scalars(&self.switch);
-        let of = |array: usize, point: &[E]| match (array, shape.log_pin_lanes()) {
-            (0, _) => (point.to_vec(), E::one()),
-            (_, log_lanes) => of_fewer(point, log_lanes.expect("pinned columns")),
+        let sizes = shape.pin_sizes();
+        let of = |array: usize, point: &[E]| match array {
+            0 => (point.to_vec(), E::one()),
+            _ => of_fewer(point, sizes[array - 1]),
         };
         let mut together = vec![E::zero(); self.together.len()];
         for (chip, by, point) in &self.points {
-            for (i, part) in parts(shape, *chip, by, point).into_iter().enumerate() {
-                let Some(part) = part else { continue };
+            for (i, part) in parts(shape, *chip, by, point) {
                 let place = of(i, &self.place).0;
                 let (within, which) = place.split_at(part.place.0);
                 together[i] += part.by
@@ -609,9 +638,8 @@ impl<E: FieldOps<Scalar = B128>> Known<E> {
             let (place, none) = of(i, &self.place);
             channel.assert_zero(together * none - self.together[i].clone())?;
             let (at, none) = of(i, &at);
-            let by = if i == 0 { None } else { self.by.clone() }.unwrap_or(E::one());
             let weight = ring_switch::eval_rs_eq(1 << place.len(), &place, &at, &switch);
-            channel.assert_zero(weight * none * by - self.weights[i].clone())?;
+            channel.assert_zero(weight * none * self.by[i].clone() - self.weights[i].clone())?;
         }
         Ok(())
     }
@@ -684,8 +712,8 @@ where
         .zip(by)
         .map(|(c, by)| (c.chip, by, c.point[LOW..].to_vec()))
         .collect();
-    let pin_lanes = shape.log_pin_lanes();
-    let arrays = 1 + pin_lanes.is_some() as usize;
+    let pin_sizes = shape.pin_sizes();
+    let arrays = 1 + pin_sizes.len();
     let (place, mut sum) = product_rounds(shape.log_len(), sum, channel)?;
     let (mut here, mut together) = (vec![], vec![]);
     for _ in 0..arrays {
@@ -702,23 +730,20 @@ where
         turned.push(TensorAlgebra::<B1, C::Elem>::new(sums).transpose().elems);
     }
     let switch = channel.sample_many(LOW);
-    let by = pin_lanes.map(|_| channel.sample());
-    let mut turned = turned
+    let by = after_one(pin_sizes.iter().map(|_| channel.sample()));
+    let turned = turned
         .into_iter()
         .map(|t| evaluate_inplace_scalars(t, &switch));
-    let mut sum = turned.next().expect("the tables");
-    if let (Some(by), Some(pinned)) = (&by, turned.next()) {
-        sum += by.clone() * pinned;
-    }
+    let sum = turned.zip(&by).map(|(t, by)| by.clone() * t).sum();
     let (mut point, mut sum) = product_rounds(shape.log_len(), sum, channel)?;
     let rows = point.split_off(LOG_LANES);
     let lanes = channel.recv_many(LANES)?;
-    let pinned_lanes = pin_lanes
-        .map(|log| channel.recv_many(1 << log))
-        .transpose()?;
+    let pinned_lanes = (pin_sizes.iter())
+        .map(|size| channel.recv_many(1 << size.log_lanes))
+        .collect::<Result<Vec<_>, _>>()?;
     let mask = channel.recv_one()?;
     let mut weights = vec![];
-    for lanes in [Some(&lanes), pinned_lanes.as_ref()].into_iter().flatten() {
+    for lanes in [&lanes].into_iter().chain(&pinned_lanes) {
         let weight = channel.recv_public_claim()?;
         let log = lanes.len().ilog2() as usize;
         sum -= weight.clone() * evaluate_inplace_scalars(lanes.clone(), &point[..log]);
@@ -728,12 +753,13 @@ where
     let by_lane = channel.sample_many(LOG_LANES);
     let by_mask = channel.sample();
     let mut all = mask + by_mask.clone() * evaluate_inplace_scalars(lanes, &by_lane);
-    let pins = pinned_lanes.map(|l| {
+    let pins = pinned_lanes.into_iter().zip(&pin_sizes).map(|(l, size)| {
         let by = channel.sample();
-        let log = l.len().ilog2() as usize;
-        all += by.clone() * evaluate_inplace_scalars(l, &by_lane[..log]);
+        let last = own_rows(&rows, *size).1;
+        all += by.clone() * last * evaluate_inplace_scalars(l, &by_lane[..size.log_lanes]);
         by
     });
+    let pins = pins.collect();
     let value = channel.recv_public_claim()?;
     channel.assert_zero(value.clone() - all)?;
     Ok(Known {

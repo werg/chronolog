@@ -12,12 +12,13 @@ use crate::{
     bus::Boundary,
     chip::{Chip, Columns, Lin},
     float,
+    wide::PinSize,
 };
 
 /// The tag of [`Run::claims`] on the bus.
 pub const CLAIMED: u64 = tag::CLAIM;
 /// What a tuple is about.
-mod tag {
+pub(crate) mod tag {
     pub const STATE: u64 = 1; // pc, frame, time
     pub const ROM: u64 = 2; // line, class, fields, three constants, how often it was read
     pub const MEM: u64 = 3; // cell, value, time
@@ -32,6 +33,7 @@ mod tag {
     pub const BLIND: u64 = 13; // random numbers, from one shard to the next
     pub const BIRTH: u64 = 14; // the region that another begins as, that one, as of when, how often it was looked up
     pub const CLAIM: u64 = 16; // what another proof has to show: of what kind, for whom, and the name of its run. Only a fold takes it
+    pub const KNOWN: u64 = 17; // the place of a module, and which row of its cells comes next
     pub const LINEAGE: u64 = 15; // the region that was born last, of those of its kind
 }
 
@@ -997,9 +999,9 @@ pub struct KnownLines {
     units: Vec<(u64, usize)>,
 }
 impl KnownLines {
-    /// What is pinned, as a power of two of words. The tables beside it have to take as much.
+    /// How much the tables beside it have to take, as a power of two of words: they need as many rows of their array as this one has.
     pub fn log_words(&self) -> usize {
-        (6 * PER_ROW).next_power_of_two().ilog2() as usize + self.log_rows
+        PinSize::of_tables(&[(6 * PER_ROW) << self.log_rows])
     }
 
     pub fn new(program: &Program) -> Self {

@@ -52,8 +52,8 @@ impl Kin<'_> {
         let root = root.map(Num::said);
         record::one_of(&self.family, root, member, others);
         let boundary = self.form.boundary_of(&numbers);
-        self.system
-            .record_of(root, &boundary, proof.map(|p| &p.proof[..]))
+        let proof = proof.map(|p| [p.proof.clone()]);
+        (self.system).record_by(&[root], &[], &boundary, proof.as_ref().map(|p| &p[..]))
     }
 }
 

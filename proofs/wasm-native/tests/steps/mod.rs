@@ -125,9 +125,9 @@ pub fn run_after(
         all.extend(pins.iter().map(|(_, pins)| note().fill_pinned(pins, &[3, 4], 4)));
         all
     };
-    let pinned = pins.as_ref().map(|p| &p.0);
+    let pinned: Vec<_> = pins.iter().map(|p| &p.0).collect();
     let rng = StdRng::seed_from_u64(seed);
-    let proof = system.prove_by(pinned, statement, &boundary, columns, work, rng);
+    let proof = system.prove_by(&pinned, statement, &boundary, columns, work, rng);
     (system, boundary, proof)
 }
 

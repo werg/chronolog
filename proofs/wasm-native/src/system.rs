@@ -3,7 +3,7 @@
 //! A hiding proof is the same argument inside of another: every number that the prover says is hidden under a random one, and a proof in the wrapper of Binius64 (Iron Spartan) shows that the verifier
 //! would have been content with what is hidden. The tables themselves are masked. What it doesn't hide is how large they are.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use binius_alloc::BufferPool;
 use binius_core::{Word, constraint_system::InoutSegment};
@@ -43,7 +43,7 @@ use crate::{
     drawn::{Drawn, MOST_WORK, Suite, TARGET, n_queries},
     opening,
     record::{self, Channel, Num, Said},
-    wide::{At, Committed, KnownRoots, Pinned, Root, Shape, hashes},
+    wide::{At, Committed, KnownRoots, Pinned, Pins, Root, Shape, hashes},
 };
 
 pub type Packed = binius_field::arch::OptimalPackedB128;
@@ -111,7 +111,7 @@ impl Soundness {
     /// Before a system is made: by the code of the tables, which is the longest.
     pub fn before(chips: &[(Chip, usize)], shards: usize, log_inverse_rate: usize) -> Self {
         let of: Vec<_> = chips.iter().map(|(c, n)| (c, *n)).collect();
-        let wide = shape(chips, log_inverse_rate);
+        let wide = shape(chips, &vec![0; chips.len()], log_inverse_rate);
         Self::of(&of, shards, log_inverse_rate, wide.log_domain())
     }
 }
@@ -125,33 +125,75 @@ pub fn has_places(chips: &[(Chip, usize)]) -> bool {
     within && sum(&Chip::n_committed) <= 1 << 29
 }
 
-/// How the tables of these chips are committed to.
-fn shape(chips: &[(Chip, usize)], log_inverse_rate: usize) -> Shape {
+/// How many elements the pinned columns of each of these chips have, and after how many others.
+fn pinned_lens(chips: impl Iterator<Item = (usize, (usize, usize))>) -> Vec<(usize, usize)> {
+    // Two words make an element
+    chips.map(|(n, (len, begin))| (len << (n - 1), begin << (n - 1))).collect()
+}
+
+/// The commitment to the pinned columns of these chips: `pins` has for each those of one row after the other. Whoever makes it from the same words gets the same root, whatever other tables a system
+/// has: chips without pinned columns can as well be left out.
+pub fn pin(chips: &[(&Chip, usize)], pins: &[Vec<u64>], log_inverse_rate: usize) -> Pinned<Packed> {
+    assert_eq!(pins.len(), chips.len());
+    let columns: Vec<Vec<B128>> = (chips.iter().zip(pins))
+        .map(|((chip, n), pins)| {
+            let words = chip.fill_pins(pins, *n);
+            let two = words.as_chunks::<2>().0.par_iter();
+            two.map(|[lo, hi]| field(*lo, *hi)).collect()
+        })
+        .collect();
+    let lens = pinned_lens(chips.iter().map(|(c, n)| (*n, c.pinned_words())));
+    let places = Pins::new(lens, log_inverse_rate).expect("pinned columns");
+    places.pin(&columns, &ntt(places.log_domain()))
+}
+
+fn ntt(log_domain: usize) -> NeighborsLastMultiThread<GaoMateerPreExpanded<B128>> {
+    let domain = GaoMateerPreExpanded::generate(log_domain);
+    NeighborsLastMultiThread::new(domain, rayon::current_num_threads().ilog2() as usize)
+}
+
+/// How the tables of these chips are committed to. `arrays`: for each in which array its pinned columns are, if it has some.
+fn shape(chips: &[(Chip, usize)], arrays: &[usize], log_inverse_rate: usize) -> Shape {
     // Two words make an element
     let lens = chips.iter().map(|(c, n)| c.n_committed() << (n - 1));
-    let pins = chips.iter().map(|(c, n)| {
-        let (len, begin) = c.pinned_words();
-        (len << (n - 1), begin << (n - 1))
-    });
-    Shape::new(lens.collect(), pins.collect(), log_inverse_rate)
+    let pins = pinned_lens(chips.iter().map(|(c, n)| (*n, c.pinned_words())));
+    let n = (arrays.iter().zip(&pins)).filter(|(_, (len, _))| *len > 0).map(|(a, _)| a + 1).max();
+    let of = |array| {
+        let each = arrays.iter().zip(&pins);
+        each.map(|(a, pins)| if *a == array { *pins } else { (0, 0) }).collect()
+    };
+    Shape::new(lens.collect(), (0..n.unwrap_or(0)).map(of).collect(), log_inverse_rate)
 }
 
 /// How many words the tables of these chips commit to, as a power of two, whatever is pinned.
 pub fn log_committed(chips: &[(Chip, usize)], log_inverse_rate: usize) -> usize {
     let lens = chips.iter().map(|(c, n)| c.n_committed() << (n - 1));
-    Shape::new(lens.collect(), vec![(0, 0); chips.len()], log_inverse_rate).log_len() + 1
+    Shape::new(lens.collect(), vec![], log_inverse_rate).log_len() + 1
 }
 
-/// Chips with the number of rows of each, as a power of two.
+/// Chips with the number of rows of each, as a power of two. A clone shares everything but the roots, so there can be one for each choice of modules ([`System::with_roots`]).
+#[derive(Clone)]
 pub struct System {
+    made: Arc<Made>,
+    /// The roots of the pinned columns, if the chips have some.
+    roots: Vec<Root>,
+}
+impl std::ops::Deref for System {
+    type Target = Made;
+    fn deref(&self) -> &Made {
+        &self.made
+    }
+}
+/// What takes a while to make, and is the same for all proofs of a kind.
+pub struct Made {
     pub soundness: Soundness,
     chips: Vec<(Chip, usize)>,
     setups: Vec<(arith::Setup, BatchCommitLayout)>,
     /// Of the prover alone, so they are made when it first needs them.
     keys: OnceLock<Vec<KeyCollection>>,
     wide: Shape,
-    /// The root of the pinned columns, if the chips have some.
-    root: Option<Root>,
+    /// For each chip by which root its pinned columns are known.
+    arrays: Vec<usize>,
     /// How many proofs of this kind make one. If the bus needs work (`soundness`), what shows it comes after them.
     shards: usize,
     compiler: BaseFoldVerifierCompiler<B128>,
@@ -201,7 +243,21 @@ impl System {
         shards: usize,
         work: usize,
     ) -> Self {
+        let arrays = vec![0; chips.len()];
+        Self::of_arrays(chips, arrays, log_inverse_rate, hiding, shards, work)
+    }
+
+    /// With several roots: `arrays` says for each chip by which of them its pinned columns are known.
+    pub fn of_arrays(
+        chips: Vec<(Chip, usize)>,
+        arrays: Vec<usize>,
+        log_inverse_rate: usize,
+        hiding: bool,
+        shards: usize,
+        work: usize,
+    ) -> Self {
         assert!(shards > 0 && work <= if shards > 1 { MOST_WORK } else { 0 });
+        assert_eq!(arrays.len(), chips.len());
         let setups: Vec<_> = chips
             .iter()
             .map(|(chip, log_rows)| {
@@ -215,7 +271,7 @@ impl System {
             hiding,
             roots: (shards > 1).then_some([0; 4]),
         };
-        let wide = shape(&chips, log_inverse_rate);
+        let wide = shape(&chips, &arrays, log_inverse_rate);
         let mut dry = OracleSetupChannel::new(hiding);
         let outer = hiding.then(|| {
             let mut builder = IronSpartanBuilderChannel::new();
@@ -262,42 +318,38 @@ impl System {
         };
         // Nobody gets a system that is less sound: whoever makes proofs larger says so first, with `Soundness::before`
         soundness.holds().unwrap_or_else(|e| panic!("{e}"));
-        Self {
+        let made = Made {
             soundness,
             chips,
             setups,
             keys: OnceLock::new(),
             wide,
-            root: None,
+            arrays,
             shards,
             compiler,
             outer,
+        };
+        Self {
+            made: Arc::new(made),
+            roots: vec![],
         }
     }
 
-    /// The commitment to the pinned columns: `pins` has for each chip those of one row after the other. Whoever makes it from the same words gets the same root.
+    /// See [`pin`]. For a system with one root.
     pub fn pin(&self, pins: &[Vec<u64>]) -> Pinned<Packed> {
-        assert_eq!(pins.len(), self.chips.len());
-        let columns: Vec<Vec<B128>> = (self.chips.iter().zip(pins))
-            .map(|((chip, n), pins)| {
-                let words = chip.fill_pins(pins, *n);
-                let two = words.as_chunks::<2>().0.par_iter();
-                two.map(|[lo, hi]| field(*lo, *hi)).collect()
-            })
-            .collect();
-        self.wide.pin(&columns, &self.code(self.wide.log_domain()))
+        assert_eq!(self.wide.pin_sizes().len(), 1, "one root");
+        pin(&self.chips(), pins, self.wide.log_inverse_rate())
     }
 
     /// Proofs are only of rows with these pinned columns.
-    pub fn with_root(mut self, root: Root) -> Self {
-        assert!(self.wide.log_pin_lanes().is_some(), "nothing to pin");
-        self.root = Some(root);
-        self
+    pub fn with_root(self, root: Root) -> Self {
+        self.with_roots(vec![root])
     }
-
-    fn code(&self, log_domain: usize) -> NeighborsLastMultiThread<GaoMateerPreExpanded<B128>> {
-        let domain = GaoMateerPreExpanded::generate(log_domain);
-        NeighborsLastMultiThread::new(domain, rayon::current_num_threads().ilog2() as usize)
+    /// One for each array.
+    pub fn with_roots(mut self, roots: Vec<Root>) -> Self {
+        assert_eq!(self.wide.pin_sizes().len(), roots.len(), "a root for all that is pinned");
+        self.roots = roots;
+        self
     }
 
     /// How many words the commitment to all tables has room for. It is a power of two, and all of it costs.
@@ -331,7 +383,9 @@ impl System {
             put(&chip.name.bytes().map(u64::from).collect::<Vec<_>>());
             put(&[*log_rows as u64]);
         }
-        put(if self.root.is_some() { &[1] } else { &[] });
+        // Which root is for which chip
+        let arrays = self.arrays.iter().map(|a| *a as u64);
+        put(&[&[self.roots.len() as u64][..], &arrays.collect::<Vec<_>>()].concat());
         if self.soundness.work > 0 {
             put(&[u64::from_le_bytes(*b"work\0\0\0\0"), self.soundness.work as u64]);
         }
@@ -348,7 +402,7 @@ impl System {
         let sides = boundary.numbers(|n| n);
         let mut all = Drawn::default();
         all.observer().put_slice(&self.form(statement.len(), &sides));
-        self.root.iter().for_each(|root| all.observer().put_slice(root));
+        self.roots.iter().for_each(|root| all.observer().put_slice(root));
         let words = sides.iter().flatten().flat_map(|(_, words)| words);
         let words = statement.iter().map(|w| field(*w, 0)).chain(words.copied());
         words.for_each(|w| all.observer().put_u128_le(w.into()));
@@ -477,43 +531,38 @@ impl System {
         boundary: &[Tuples<Num>; 2],
         proof: Option<&[Vec<u8>]>,
     ) -> Result<(), Error> {
+        self.record_by(&self.known(), statement, boundary, proof)
+    }
+    /// The same of a proof with other pinned columns of the same form: `known` are their roots, which may be cells. So one circuit serves for all of them, and it says nothing of where the roots are from.
+    pub fn record_by(
+        &self,
+        known: &[[Num; 2]],
+        statement: &[Num],
+        boundary: &[Tuples<Num>; 2],
+        proof: Option<&[Vec<u8>]>,
+    ) -> Result<(), Error> {
+        assert_eq!(known.len(), self.roots.len());
         let (proof, work) = proof.map(|p| self.parts_of(p)).transpose()?.unzip();
-        let about = self.record_about(statement, boundary, self.known());
+        let about = self.record_about(statement, boundary, known);
         let roots: Vec<_> = (0..self.shards)
             .map(|shard| root_of(proof.map(|p| &p[shard][..]), Num::said))
             .collect();
         if self.shards == 1 {
             let none = Num::from(B128::new(0));
             let (first, ratio) =
-                self.record_shard(about, None, none, &roots[0], self.known(), proof.map(|p| &p[0][..]))?;
+                self.record_shard(about, None, none, &roots[0], known, proof.map(|p| &p[0][..]))?;
             self.record_balance(boundary, &first, &[ratio]);
             return Ok(());
         }
         let shared = self.record_shared(about, &roots, work)?;
-        let ratio = self.record_shards(about, &shared, Num::from(B128::new(0)), &roots, proof)?;
+        let ratio = self.record_shards(about, &shared, known, Num::from(B128::new(0)), &roots, proof)?;
         self.record_balance(boundary, &shared.numbers, &[ratio]);
         Ok(())
     }
 
-    /// The check of one proof of one shard whose pinned columns aren't known when the check is written down: they are of the same form, and `root` says which.
-    pub(crate) fn record_of(
-        &self,
-        root: [Num; 2],
-        boundary: &[Tuples<Num>; 2],
-        proof: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        assert!(self.shards == 1 && self.root.is_some());
-        let about = self.record_about(&[], boundary, Some(root));
-        let own = root_of(proof, Num::said);
-        let none = Num::from(B128::new(0));
-        let (first, ratio) = self.record_shard(about, None, none, &own, Some(root), proof)?;
-        self.record_balance(boundary, &first, &[ratio]);
-        Ok(())
-    }
-
-    /// The root of the pinned columns, as part of the check.
-    pub(crate) fn known(&self) -> Option<[Num; 2]> {
-        self.root.map(|root| root_of(Some(&root), Num::from))
+    /// The roots of the pinned columns, as part of the check.
+    pub(crate) fn known(&self) -> Vec<[Num; 2]> {
+        self.roots.iter().map(|root| root_of(Some(root), Num::from)).collect()
     }
 
     /// `about` in cells.
@@ -521,7 +570,7 @@ impl System {
         &self,
         statement: &[Num],
         boundary: &[Tuples<Num>; 2],
-        known: Option<[Num; 2]>,
+        known: &[[Num; 2]],
     ) -> [Num; 2] {
         let mut said = Said::default();
         let form = self.form(statement.len(), boundary);
@@ -542,7 +591,7 @@ impl System {
         let words = |cells: &[Num]| cells.iter().flat_map(|n| halves(n.value())).map(Word).collect::<Vec<_>>();
         let (first, zero) = (words(&said), [Num::from(B128::new(0))]);
         let all = [vec![said], if bits > 0 { vec![zero.to_vec()] } else { vec![] }].concat();
-        let mut shared = Channel::new(work.map(<[u8]>::to_vec), all, None);
+        let mut shared = Channel::new(work.map(<[u8]>::to_vec), all, vec![]);
         WordIPVerifierChannel::<B128>::observe_words(&mut shared, &first);
         if bits > 0 {
             shared.verify_grind(bits).map_err(|e| match e {
@@ -562,6 +611,11 @@ impl System {
         1 + bus::n_gammas(&self.chips())
     }
 
+    /// How many roots its pinned columns have.
+    pub fn n_roots(&self) -> usize {
+        self.roots.len()
+    }
+
     /// How many numbers `in_common` has.
     pub(crate) fn n_in_common(&self) -> usize {
         4 + self.n_shared()
@@ -573,6 +627,7 @@ impl System {
         &self,
         about: [Num; 2],
         shared: &Shared,
+        known: &[[Num; 2]],
         first: Num,
         roots: &[[Num; 2]],
         proof: Option<&[Vec<u8>]>,
@@ -583,7 +638,7 @@ impl System {
             let at = first + Num::from(place(i));
             let proof = proof.map(|p| &p[i][..]);
             let (numbers, ratio) =
-                self.record_shard(about, Some(shared.by_roots), at, root, self.known(), proof)?;
+                self.record_shard(about, Some(shared.by_roots), at, root, known, proof)?;
             numbers.iter().zip(&shared.numbers).for_each(|(a, b)| a.equals(b));
             all *= ratio;
         }
@@ -597,7 +652,7 @@ impl System {
         by_roots: Option<[Num; 2]>,
         place: Num,
         root: &[Num; 2],
-        known: Option<[Num; 2]>,
+        known: &[[Num; 2]],
         proof: Option<&[u8]>,
     ) -> Result<(Vec<Num>, Num), Error> {
         let words = |all: [Num; 2]| {
@@ -607,7 +662,7 @@ impl System {
         let own = [about[0], about[1] + place];
         let said = [Some(own), by_roots].into_iter().flatten();
         let said = said.map(|both| both.to_vec()).collect();
-        let channel = record::Channel::new(proof.map(<[u8]>::to_vec), said, known);
+        let channel = record::Channel::new(proof.map(<[u8]>::to_vec), said, known.to_vec());
         // Only said to the channel, which has them in cells
         let about = About {
             all: words(own),
@@ -685,13 +740,15 @@ impl System {
             chips.into_iter().try_for_each(|known| known.check(channel))
         })?;
         time("tables", || tables.check(&self.wide, channel))?;
-        let pinned = match (self.root, self.wide.log_pin_lanes()) {
-            (None, None) => None,
-            (Some(root), Some(log)) => {
-                Some(channel.known_root(root, 1 << log, self.wide.log_domain()))
-            }
-            _ => return Err("pinned columns, and no root to know them by".into()),
-        };
+        let sizes = self.wide.pin_sizes();
+        if sizes.len() != self.roots.len() {
+            return Err("pinned columns, and no root to know them by".into());
+        }
+        let pinned = sizes.iter().enumerate().map(|(i, size)| {
+            let depth = size.log_rows + self.wide.log_inverse_rate();
+            channel.known_root(i, self.roots[i], 1 << size.log_lanes, depth)
+        });
+        let pinned = pinned.collect();
         time("open", || {
             self.wide.verify(commitment, pinned, &tables.at, channel)
         })?;
@@ -711,13 +768,13 @@ impl System {
         columns: impl Fn(usize) -> Vec<Columns>,
         rng: impl CryptoRng,
     ) -> Vec<Vec<u8>> {
-        self.prove_pinned(None, statement, boundary, columns, rng)
+        self.prove_pinned(&[], statement, boundary, columns, rng)
     }
 
-    /// `prove` for chips with pinned columns: `pinned` is what `pin` made.
+    /// `prove` for chips with pinned columns: `pinned` is what `pin` made for each root.
     pub fn prove_pinned(
         &self,
-        pinned: Option<&Pinned<Packed>>,
+        pinned: &[&Pinned<Packed>],
         statement: &[u64],
         boundary: &Boundary,
         columns: impl Fn(usize) -> Vec<Columns>,
@@ -728,15 +785,15 @@ impl System {
     /// The same after this work, be it any or none, so that tests can see what a check says of it.
     pub fn prove_by(
         &self,
-        pinned: Option<&Pinned<Packed>>,
+        pinned: &[&Pinned<Packed>],
         statement: &[u64],
         boundary: &Boundary,
         columns: impl Fn(usize) -> Vec<Columns>,
         work: Option<&dyn Fn(&dyn Fn(usize) -> Vec<u8>) -> Vec<u8>>,
         mut rng: impl CryptoRng,
     ) -> Vec<Vec<u8>> {
-        assert_eq!(pinned.map(|p| p.root), self.root, "the columns that are pinned");
-        let ntt = self.code((self.compiler.max_log_domain_size()).max(self.wide.log_domain()));
+        assert!(pinned.iter().map(|p| p.root).eq(self.roots.iter().copied()), "the columns that are pinned");
+        let ntt = ntt((self.compiler.max_log_domain_size()).max(self.wide.log_domain()));
         let compiler = Compiler::from_verifier_compiler(&self.compiler, ntt);
         let all = self.about(statement, boundary);
         let about = |shard| all.of(shard, None);
@@ -783,7 +840,7 @@ impl System {
     fn prove_one(
         &self,
         compiler: &Compiler,
-        pinned: Option<&Pinned<Packed>>,
+        pinned: &[&Pinned<Packed>],
         about: About,
         columns: Vec<Columns>,
         go_on: Option<Option<&[B128]>>,
@@ -952,7 +1009,7 @@ struct Proving<'a, 'p> {
     system: &'a System,
     columns: Vec<Columns>,
     committed: &'a mut Committed<Packed, &'p BufferPool>,
-    pinned: Option<&'a Pinned<Packed>>,
+    pinned: &'a [&'a Pinned<Packed>],
     about: About,
     shared: Option<&'a [B128]>,
 }

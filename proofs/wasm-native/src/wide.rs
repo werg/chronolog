@@ -70,10 +70,10 @@ pub struct Shape {
     lens: Vec<usize>,
     layout: RoundLayout,
     fri: FRIParams<B128>,
-    pins: Option<Pins>,
+    /// An array for each root.
+    pins: Vec<Pins>,
 }
 
-/// Where the pinned columns lie. They have an array of their own, with as many rows as that of the tables and as few lanes as hold them, so one point for the rows opens both. Nothing hides them.
 /// Elements that make a task of their own, where little is done with each.
 pub const TASK: usize = 1 << 12;
 
@@ -124,24 +124,132 @@ fn randoms<T: Send>(
     unsafe { to.set_len(n) };
 }
 
-struct Pins {
+/// Where the pinned columns lie. They have an array of their own, whose size goes by them alone, so whoever pins the same columns gets the same root whatever is proved beside them.
+///
+/// It has fewer rows than that of the tables, and is opened as if each of its rows were the last of a block of rows, with zeros in the others. As the rows of a code are taken backwards, the codeword of that
+/// longer array has each number of the shorter one's as often as a block has rows, one after the other. So a query reads the shorter one at the block that it falls into. Nothing hides them.
+pub struct Pins {
     /// Elements of each table, 0 for one without.
     lens: Vec<usize>,
     /// Which of a table's elements is its first pinned one.
     begins: Vec<usize>,
     /// Their places, as those of the tables.
     places: Vec<(usize, usize)>,
-    log_lanes: usize,
+    size: PinSize,
+    log_inverse_rate: usize,
+}
+
+/// How large the array of the pinned columns is, as powers of two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinSize {
+    pub log_lanes: usize,
+    pub log_rows: usize,
+}
+impl PinSize {
+    /// Of an array with so many elements. Few lanes make the leaves small. Many make the rows few, and the tables have to have as many.
+    pub fn of(log_len: usize) -> Self {
+        let log_lanes = log_len.saturating_sub(10).clamp(2, LOG_LANES);
+        Self {
+            log_lanes,
+            log_rows: log_len.saturating_sub(log_lanes).max(4),
+        }
+    }
+    /// How much tables have to take that stand beside one array of pinned columns, as a power of two of words. `pinned`: how many words each table has pinned.
+    pub fn of_tables(pinned: &[usize]) -> usize {
+        // Two words make an element
+        let pins = Pins::new(pinned.iter().map(|words| (words / 2, 0)).collect(), 1);
+        pins.map_or(0, |pins| pins.size.log_rows + LOG_LANES + 1)
+    }
+}
+
+impl Pins {
+    /// How many elements the pinned columns of each table have, and after how many others. Nothing if there are none.
+    pub fn new(pins: Vec<(usize, usize)>, log_inverse_rate: usize) -> Option<Self> {
+        let (lens, begins): (Vec<usize>, Vec<usize>) = pins.into_iter().unzip();
+        let there = lens.iter().copied().filter(|len| *len > 0);
+        let specs: Vec<_> = there.map(|len| OracleSpec { len, is_zk: false }).collect();
+        if specs.is_empty() {
+            return None;
+        }
+        let schedule = OracleSchedule::from_rounds([specs]);
+        let layout = layout_rounds(&schedule, 0).remove(0);
+        let mut offsets = layout.block_offsets.iter();
+        let places = lens.iter().map(|len| match len {
+            0 => (0, 0),
+            len => (
+                len.next_power_of_two().ilog2() as usize,
+                *offsets.next().expect("a place for each"),
+            ),
+        });
+        Some(Self {
+            places: places.collect(),
+            lens,
+            begins,
+            size: PinSize::of(layout.log_len),
+            log_inverse_rate,
+        })
+    }
+    fn code(&self) -> ReedSolomonCode<B128> {
+        ReedSolomonCode::new(self.size.log_rows, self.log_inverse_rate)
+    }
+    /// The domain that the code needs, as a power of two. Larger ones do as well.
+    pub fn log_domain(&self) -> usize {
+        self.size.log_rows + self.log_inverse_rate
+    }
+
+    /// `columns`: of each table that has some, the elements of its pinned columns.
+    pub fn pin<P, N>(&self, columns: &[Vec<B128>], ntt: &N) -> Pinned<P>
+    where
+        P: PackedField<Scalar = B128>,
+        N: AdditiveNTT<Field = B128> + Sync,
+    {
+        let PinSize { log_lanes, log_rows } = self.size;
+        let mut array = vec![B128::zero(); 1 << (log_rows + log_lanes)];
+        for (columns, (len, (log, offset))) in
+            (columns.iter()).zip(self.lens.iter().zip(&self.places))
+        {
+            assert_eq!(columns.len(), *len);
+            array[offset << log..][..*len].copy_from_slice(columns);
+        }
+        let array = FieldBuffer::<P, _>::from_values_in(&GlobalAllocator, &array);
+        // As the tables: the rows backwards
+        let code = self.code();
+        let words = 1 << (log_rows + log_lanes - P::LOG_WIDTH);
+        let mut lanes = GlobalAllocator.alloc::<P>(words << code.log_inv_rate());
+        lanes.resize(words, P::zero());
+        let last = (1 << log_rows) - 1;
+        let within = (1 << log_lanes) - 1;
+        lanes.par_iter_mut().enumerate().for_each(|(k, to)| {
+            *to = P::from_fn(|i| {
+                let at = (k << P::LOG_WIDTH) + i;
+                array.get((last - (at >> log_lanes)) << log_lanes | at & within)
+            });
+        });
+        let lanes = FieldBuffer::new(log_rows + log_lanes, lanes);
+        let lanes = code.encode_batch_in_place(ntt, lanes, log_lanes);
+        let leaves = (0..1usize << code.log_len()).into_par_iter().map(|i| {
+            let lanes = lanes.as_view();
+            (0..1 << log_lanes).map(move |lane| lanes.get(i << log_lanes | lane))
+        });
+        let hasher = Hasher::with_allocator(GlobalAllocator);
+        let (commitment, tree) = hasher.commit_iterated(leaves, 1 << log_lanes);
+        Pinned {
+            root: commitment.root.into(),
+            size: self.size,
+            array,
+            lanes,
+            tree,
+        }
+    }
 }
 
 /// The root of the hash tree over the pinned columns.
 pub type Root = [u8; 32];
 
 impl Shape {
-    /// `lens`: how many elements each table has. `pins`: how many its pinned columns have, and after how many others.
-    pub fn new(lens: Vec<usize>, pins: Vec<(usize, usize)>, log_inverse_rate: usize) -> Self {
-        assert_eq!(lens.len(), pins.len());
-        let (pins, begins): (Vec<usize>, Vec<usize>) = pins.into_iter().unzip();
+    /// `lens`: how many elements each table has. `pins`: for each root how many the pinned columns of each table have, and after how many others.
+    pub fn new(lens: Vec<usize>, pins: Vec<Vec<(usize, usize)>>, log_inverse_rate: usize) -> Self {
+        assert!(pins.iter().all(|of| of.len() == lens.len()));
         let queries = n_queries(log_inverse_rate);
         let specs = lens.iter().map(|len| OracleSpec {
             len: *len,
@@ -160,33 +268,12 @@ impl Shape {
         let (like, _) = FRIParams::optimal_for_batch(&scheme, &[like], log_inverse_rate, queries);
         let code = ReedSolomonCode::new(log_rows, log_inverse_rate);
         let fri = FRIParams::new(code, 0, like.fold_arities().to_vec(), queries);
-        let pins = pins.iter().any(|len| *len > 0).then(|| {
-            let there = |lens: &[usize]| -> Vec<usize> {
-                lens.iter().copied().filter(|len| *len > 0).collect()
-            };
-            let specs = there(&pins).into_iter().map(|len| OracleSpec {
-                len,
-                is_zk: false,
-            });
-            let schedule = OracleSchedule::from_rounds([specs.collect::<Vec<_>>()]);
-            let layout = layout_rounds(&schedule, queries).remove(0);
-            let mut offsets = layout.block_offsets.iter();
-            let places = pins.iter().map(|len| match len {
-                0 => (0, 0),
-                len => (
-                    len.next_power_of_two().ilog2() as usize,
-                    *offsets.next().expect("a place for each"),
-                ),
-            });
-            let log_lanes = layout.log_len.saturating_sub(log_rows);
-            assert!(log_lanes <= LOG_LANES, "more pinned columns than others");
-            Pins {
-                places: places.collect(),
-                lens: pins,
-                begins,
-                log_lanes,
-            }
-        });
+        let pins = pins.into_iter().map(|of| Pins::new(of, log_inverse_rate));
+        let pins: Vec<_> = pins.map(|p| p.expect("columns for each root")).collect();
+        assert!(
+            pins.iter().all(|p| p.size.log_rows <= log_rows),
+            "more pinned columns than others"
+        );
         Self {
             lens,
             layout,
@@ -194,14 +281,15 @@ impl Shape {
             pins,
         }
     }
-    /// Of the pinned columns' array: how many lanes it has, as a power of two.
-    pub fn log_pin_lanes(&self) -> Option<usize> {
-        self.pins.as_ref().map(|p| p.log_lanes)
+    /// How large each array of pinned columns is.
+    pub fn pin_sizes(&self) -> Vec<PinSize> {
+        self.pins.iter().map(|p| p.size).collect()
     }
-    /// How many elements a table's pinned columns have, which of its elements is the first, and their place as of `place`.
-    pub fn pins(&self, table: usize) -> Option<(usize, usize, (usize, usize))> {
-        let p = self.pins.as_ref()?;
-        (p.lens[table] > 0).then(|| (p.lens[table], p.begins[table], p.places[table]))
+    /// In which array a table's pinned columns are, how many elements they have, which of the table's elements is the first, and their place as of `place`.
+    pub fn pins(&self, table: usize) -> Option<(usize, usize, usize, (usize, usize))> {
+        let array = self.pins.iter().position(|p| p.lens[table] > 0)?;
+        let p = &self.pins[array];
+        Some((array, p.lens[table], p.begins[table], p.places[table]))
     }
 
     /// Elements, as a power of two, pad and all.
@@ -218,6 +306,9 @@ impl Shape {
     pub fn place(&self, table: usize) -> (usize, usize) {
         let log = self.lens[table].next_power_of_two().ilog2() as usize;
         (log, self.layout.block_offsets[table])
+    }
+    pub fn log_inverse_rate(&self) -> usize {
+        self.fri.rs_code().log_inv_rate()
     }
     /// The domain that the codes need, as a power of two.
     pub fn log_domain(&self) -> usize {
@@ -386,52 +477,6 @@ impl Shape {
         }
     }
 
-    /// `columns`: of each table that has some, the elements of its pinned columns.
-    pub fn pin<P, N>(&self, columns: &[Vec<B128>], ntt: &N) -> Pinned<P>
-    where
-        P: PackedField<Scalar = B128>,
-        N: AdditiveNTT<Field = B128> + Sync,
-    {
-        let pins = self.pins.as_ref().expect("pinned columns");
-        let (log_rows, log_lanes) = (self.log_rows(), pins.log_lanes);
-        let mut array = vec![B128::zero(); 1 << (log_rows + log_lanes)];
-        for (columns, (len, (log, offset))) in
-            (columns.iter()).zip(pins.lens.iter().zip(&pins.places))
-        {
-            assert_eq!(columns.len(), *len);
-            array[offset << log..][..*len].copy_from_slice(columns);
-        }
-        let array = FieldBuffer::<P, _>::from_values_in(&GlobalAllocator, &array);
-        // As the tables: the rows backwards
-        let code = self.fri.rs_code();
-        let words = 1 << (log_rows + log_lanes - P::LOG_WIDTH);
-        let mut lanes = GlobalAllocator.alloc::<P>(words << code.log_inv_rate());
-        lanes.resize(words, P::zero());
-        let last = (1 << log_rows) - 1;
-        let within = (1 << log_lanes) - 1;
-        lanes.par_iter_mut().enumerate().for_each(|(k, to)| {
-            *to = P::from_fn(|i| {
-                let at = (k << P::LOG_WIDTH) + i;
-                array.get((last - (at >> log_lanes)) << log_lanes | at & within)
-            });
-        });
-        let lanes = FieldBuffer::new(log_rows + log_lanes, lanes);
-        let lanes = code.encode_batch_in_place(ntt, lanes, log_lanes);
-        let leaves = (0..1usize << code.log_len()).into_par_iter().map(|i| {
-            let lanes = lanes.as_view();
-            (0..1 << log_lanes).map(move |lane| lanes.get(i << log_lanes | lane))
-        });
-        let hasher = Hasher::with_allocator(GlobalAllocator);
-        let (commitment, tree) = hasher.commit_iterated(leaves, 1 << log_lanes);
-        Pinned {
-            root: commitment.root.into(),
-            log_lanes,
-            array,
-            lanes,
-            tree,
-        }
-    }
-
     /// The root that a proof begins with.
     pub fn receive<C>(&self, channel: &mut C) -> Result<C::Commitment, Error>
     where
@@ -445,7 +490,7 @@ impl Shape {
     pub fn verify<C>(
         &self,
         commitment: C::Commitment,
-        pinned: Option<C::Commitment>,
+        pinned: Vec<C::Commitment>,
         at: &At<C::Elem>,
         channel: &mut C,
     ) -> Result<(), Error>
@@ -453,12 +498,13 @@ impl Shape {
         C: MerkleIPVerifierChannel<B128>,
         C::Elem: FieldOps<Scalar = B128> + From<B128>,
     {
-        if pinned.is_some() != self.pins.is_some() {
+        if pinned.len() != self.pins.len() || at.pins.len() != self.pins.len() {
             return Err("pinned columns without a root, or a root without any".into());
         }
+        let block = |p: &Pins| self.log_rows() - p.size.log_rows;
         let mut channel = Folding {
             weights: at.weights(),
-            pins: at.pin_weights(self.log_pin_lanes()),
+            pins: at.pin_weights(&self.pin_sizes()).into_iter().zip(self.pins.iter().map(block)).collect(),
             inner: channel,
         };
         verify_sumcheck_basefold(
@@ -489,16 +535,16 @@ pub fn hashes(
 > {
     VerifierMerkleTranscriptChannel::new(transcript)
 }
-/// A channel that can open leaves of a tree whose root it doesn't get from the proof.
+/// A channel that can open leaves of trees whose roots it doesn't get from the proof. `which`: the first, the second and so on of those that a proof is checked with.
 pub trait KnownRoots: MerkleIPVerifierChannel<B128> {
-    fn known_root(&mut self, root: Root, leaf_size: usize, depth: usize) -> Self::Commitment;
+    fn known_root(&mut self, which: usize, root: Root, leaf_size: usize, depth: usize) -> Self::Commitment;
 }
 impl<T, C> KnownRoots for VerifierMerkleTranscriptChannel<T, C, B128, Suite>
 where
     T: BorrowMut<VerifierTranscript<C>>,
     C: Challenger,
 {
-    fn known_root(&mut self, root: Root, leaf_size: usize, depth: usize) -> Self::Commitment {
+    fn known_root(&mut self, _: usize, root: Root, leaf_size: usize, depth: usize) -> Self::Commitment {
         TranscriptMerkleCommitment {
             commitment: Commitment {
                 root: root.into(),
@@ -512,7 +558,7 @@ where
 /// What a prover keeps of the pinned columns. Everybody makes the same.
 pub struct Pinned<P: PackedField<Scalar = B128>> {
     pub root: Root,
-    log_lanes: usize,
+    size: PinSize,
     array: FieldVec<P, GlobalAllocator>,
     lanes: FieldVec<P, GlobalAllocator>,
     tree: Tree<GlobalAllocator>,
@@ -521,14 +567,16 @@ impl<P: PackedField<Scalar = B128>> Pinned<P> {
     pub fn array(&self) -> FieldSlice<'_, P> {
         self.array.as_view()
     }
-    /// What each lane has at a point for the rows.
+    /// What each lane has at a point for the array's own rows.
     pub fn at(&self, rows: &[B128]) -> Vec<B128> {
         let eq = eq_ind_partial_eval::<B128>(rows);
-        (0..1 << self.log_lanes)
+        assert_eq!(rows.len(), self.size.log_rows);
+        let log_lanes = self.size.log_lanes;
+        (0..1 << log_lanes)
             .into_par_iter()
             .map(|lane| {
                 let each = eq.as_ref().iter().enumerate();
-                each.map(|(row, e)| self.array.get(row << self.log_lanes | lane) * *e)
+                each.map(|(row, e)| self.array.get(row << log_lanes | lane) * *e)
                     .sum()
             })
             .collect()
@@ -543,17 +591,18 @@ pub struct At<E> {
     /// The random numbers that bring the lanes together, and the one that brings them to the mask.
     pub lanes: Vec<E>,
     pub mask: E,
-    /// The one that brings the pinned lanes to them.
-    pub pins: Option<E>,
+    /// The one that brings the pinned lanes to them, for each array.
+    pub pins: Vec<E>,
     pub value: E,
 }
 impl<E: FieldOps> At<E> {
-    fn pin_weights(&self, log_lanes: Option<usize>) -> Vec<E> {
-        let (Some(by), Some(log)) = (&self.pins, log_lanes) else {
-            return vec![];
-        };
-        let eq = eq_ind_partial_eval_scalars(&self.lanes[..log]).into_iter();
-        eq.map(|w| w * by.clone()).collect()
+    /// For each array.
+    fn pin_weights(&self, sizes: &[PinSize]) -> Vec<Vec<E>> {
+        let each = self.pins.iter().zip(sizes).map(|(by, size)| {
+            let eq = eq_ind_partial_eval_scalars(&self.lanes[..size.log_lanes]).into_iter();
+            eq.map(|w| w * by.clone()).collect()
+        });
+        each.collect()
     }
     fn weights(&self) -> Vec<E> {
         let eq = eq_ind_partial_eval_scalars(&self.lanes).into_iter();
@@ -636,7 +685,7 @@ where
     pub fn open<N, B>(
         &self,
         shape: &Shape,
-        pinned: Option<&Pinned<P>>,
+        pinned: &[&Pinned<P>],
         at: &At<B128>,
         transcript: &mut ProverTranscript<Drawn>,
         ntt: &N,
@@ -664,13 +713,24 @@ where
                         P::reduce(sum).iter().sum::<B128>()
                     }));
             });
-        if let Some(p) = pinned {
-            let weights = at.pin_weights(Some(p.log_lanes));
+        for (p, weights) in pinned.iter().zip(at.pin_weights(&shape.pin_sizes())) {
+            let PinSize { log_lanes, log_rows } = p.size;
+            // Its rows are the last ones of their blocks
+            let log_block = shape.log_rows() - log_rows;
+            let sum = |row: usize| -> B128 {
+                let each = weights.iter().enumerate();
+                each.map(|(lane, w)| p.array.get(row << log_lanes | lane) * *w).sum()
+            };
             one.par_iter_mut().enumerate().for_each(|(k, to)| {
-                *to += P::from_fn(|i| {
-                    let row = ((k << P::LOG_WIDTH) + i) << p.log_lanes;
-                    let each = weights.iter().enumerate();
-                    each.map(|(lane, w)| p.array.get(row | lane) * *w).sum()
+                let last = (1 << log_block) - 1;
+                let first = k << P::LOG_WIDTH;
+                // Most words have none
+                if log_block > P::LOG_WIDTH && (first + P::WIDTH - 1) & last != last {
+                    return;
+                }
+                *to += P::from_fn(|i| match (first + i) & last == last {
+                    true => sum((first + i) >> log_block),
+                    false => B128::zero(),
                 });
             });
         }
@@ -709,7 +769,7 @@ struct Opening<'a, P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N>
     tables: &'a Committed<P, A>,
     shape: &'a Shape,
     ntt: &'a N,
-    pinned: Option<&'a Pinned<P>>,
+    pinned: &'a [&'a Pinned<P>],
     alloc: &'a B,
 }
 type Hashes<'t, A> = ProverMerkleTranscriptChannel<
@@ -788,14 +848,18 @@ impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N: AdditiveNTT<F
             advice.write_scalar_iter(leaf.into_iter().chain([mask, salt]));
             hasher.prove_opening(&tables.tree, layer, index, &mut advice);
         }
-        let Some(p) = self.pinned else { return };
-        let hasher = Hasher::with_allocator(GlobalAllocator);
-        advice.write_slice(hasher.layer(&p.tree, layer));
-        for index in indices {
-            let index = usize::try_from(index.as_u64()).expect("a place in the tables");
-            let leaf = (0..1 << p.log_lanes).map(|lane| p.lanes.get(index << p.log_lanes | lane));
-            advice.write_scalar_iter(leaf);
-            hasher.prove_opening(&p.tree, layer, index, &mut advice);
+        for p in self.pinned {
+            let hasher = Hasher::with_allocator(GlobalAllocator);
+            let layer = (hasher.scheme()).optimal_verify_layer(indices.len(), p.tree.log_len);
+            advice.write_slice(hasher.layer(&p.tree, layer));
+            let log_block = tables.tree.log_len - p.tree.log_len;
+            let log_lanes = p.size.log_lanes;
+            for index in indices {
+                let index = usize::try_from(index.as_u64()).expect("a place in the tables") >> log_block;
+                let leaf = (0..1 << log_lanes).map(|lane| p.lanes.get(index << log_lanes | lane));
+                advice.write_scalar_iter(leaf);
+                hasher.prove_opening(&p.tree, layer, index, &mut advice);
+            }
         }
     }
     fn send_committed_vector<Q: PackedField<Scalar = B128>>(
@@ -814,8 +878,8 @@ impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N: AdditiveNTT<F
 struct Folding<'a, C: IPVerifierChannel<B128>> {
     inner: &'a mut C,
     weights: Vec<C::Elem>,
-    /// Of the pinned lanes.
-    pins: Vec<C::Elem>,
+    /// Of the pinned lanes of each array, and how many rows there are to one of theirs, as a power of two.
+    pins: Vec<(Vec<C::Elem>, usize)>,
 }
 impl<C: IPVerifierChannel<B128>> IPVerifierChannel<B128> for Folding<'_, C> {
     type Elem = C::Elem;
@@ -860,7 +924,7 @@ impl<C: WordIPVerifierChannel<B128>> WordIPVerifierChannel<B128> for Folding<'_,
     }
 }
 impl<C: MerkleIPVerifierChannel<B128>> MerkleIPVerifierChannel<B128> for Folding<'_, C> {
-    type Commitment = Of<(C::Commitment, Option<C::Commitment>), C::Commitment>;
+    type Commitment = Of<(C::Commitment, Vec<C::Commitment>), C::Commitment>;
     fn recv_merkle_commitment(
         &mut self,
         leaf_size: usize,
@@ -887,10 +951,12 @@ impl<C: MerkleIPVerifierChannel<B128>> MerkleIPVerifierChannel<B128> for Folding
                     .chunks(LEAF)
                     .map(|leaf| leaf[LANES].clone() + sum(&leaf[..LANES], &self.weights))
                     .collect();
-                if let Some(pinned) = pinned {
-                    let leaves = self.inner.recv_openings(pinned, indices)?;
-                    for (all, leaf) in together.iter_mut().zip(leaves.chunks(self.pins.len())) {
-                        *all += sum(leaf, &self.pins);
+                for (pinned, (weights, log_block)) in pinned.iter().zip(&self.pins) {
+                    let block = |index: &C::Word| index.clone() >> *log_block as u32;
+                    let blocks: Vec<_> = indices.iter().map(block).collect();
+                    let leaves = self.inner.recv_openings(pinned, &blocks)?;
+                    for (all, leaf) in together.iter_mut().zip(leaves.chunks(weights.len())) {
+                        *all += sum(leaf, weights);
                     }
                 }
                 Ok(together)
@@ -926,7 +992,7 @@ mod tests {
 
     /// Whether an opening of tables of these sizes holds, with `change` between the commitment and the opening.
     fn opens(lens: &[usize], change: impl Fn(&mut Array, &mut At<B128>)) -> bool {
-        let shape = Shape::new(lens.to_vec(), vec![(0, 0); lens.len()], 1);
+        let shape = Shape::new(lens.to_vec(), vec![], 1);
         let pool = BufferPool::new();
         let mut rng = StdRng::from_rng(&mut rng());
         let tables: Vec<Vec<Word>> = lens
@@ -960,14 +1026,14 @@ mod tests {
             rows,
             lanes: by_lane,
             mask: by_mask,
-            pins: None,
+            pins: vec![],
         };
         change(&mut committed, &mut at);
-        committed.open(&shape, None, &at, &mut transcript, &ntt, &&pool);
+        committed.open(&shape, &[], &at, &mut transcript, &ntt, &&pool);
         let mut transcript =
             VerifierTranscript::new(Drawn::default(), transcript.finalize());
         let commitment = shape.receive(&mut hashes(&mut transcript)).unwrap();
-        let opened = shape.verify(commitment, None, &at, &mut hashes(&mut transcript));
+        let opened = shape.verify(commitment, vec![], &at, &mut hashes(&mut transcript));
         opened.is_ok() && transcript.finalize().is_ok()
     }
 
@@ -982,7 +1048,7 @@ mod tests {
     #[test]
     fn a_leaf_beside_an_opened_one_tells_nothing() {
         let lens = [5000, 300];
-        let shape = Shape::new(lens.to_vec(), vec![(0, 0); 2], 1);
+        let shape = Shape::new(lens.to_vec(), vec![], 1);
         let tables = lens.map(|n| vec![Word(7); 2 * n]);
         let views = tables.each_ref().map(|t| &t[..]);
         let ntt = NeighborsLastMultiThread::new(GaoMateerPreExpanded::generate(shape.log_domain()), 1);

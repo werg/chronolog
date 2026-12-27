@@ -3,7 +3,7 @@
 use chronolog_wasm_native::{
     bus::Boundary,
     chip::{Chip, Columns, Lin, field, halves},
-    system::System,
+    system::{System, pin},
 };
 use rand::rng;
 
@@ -249,8 +249,15 @@ fn pinned_step(more: usize) -> Chip {
 
 #[test]
 fn pinned_columns() {
-    // With one lane, with several, and with another table that has none
-    for (more, log, beside) in [(0, 6, false), (13, 6, true), (3, 12, true)] {
+    // Alone, and beside another table without any, which is small, as large, or much larger
+    let mut roots = vec![];
+    for (more, log, beside) in [
+        (0, 6, None),
+        (13, 6, Some(9)),
+        (3, 12, Some(9)),
+        (3, 12, Some(12)),
+        (3, 12, Some(16)),
+    ] {
         let chip = pinned_step(more);
         let steps = 40u64;
         let pins = |change: u64| -> Vec<u64> {
@@ -275,28 +282,27 @@ fn pinned_columns() {
         };
         let system = |hiding: bool, shards: usize| {
             let mut chips = vec![(pinned_step(more), log)];
-            if beside {
-                chips.insert(0, (product(), 9));
-            }
+            chips.splice(0..0, beside.map(|n| (product(), n)));
             System::new(chips, 1, hiding, shards)
         };
         let tables = |pins: &[u64], inputs: &[u64]| {
             let columns = chip.fill_pinned(pins, inputs, log);
             let mut all = vec![columns];
-            if beside {
-                all.insert(0, product().fill(&[], 9));
-            }
+            all.splice(0..0, beside.map(|n| product().fill(&[], n)));
             all
         };
-        let all = |pins: Vec<u64>| if beside { vec![vec![], pins] } else { vec![pins] };
-        chip.check(&tables(&pins(0), &inputs)[beside as usize]).unwrap();
+        let all = |pins: Vec<u64>| if beside.is_some() { vec![vec![], pins] } else { vec![pins] };
+        chip.check(&tables(&pins(0), &inputs)[beside.is_some() as usize]).unwrap();
         for hiding in [false, true] {
             let pinned = system(hiding, 1).pin(&all(pins(0)));
+            // It doesn't depend on what is beside it
+            assert_eq!(pinned.root, pin(&[(&chip, log)], &[pins(0)], 1).root);
+            roots.push((more, pinned.root));
             let system = system(hiding, 1).with_root(pinned.root);
             let honest = tables(&pins(0), &inputs);
             let prove = |tables: &[Columns], end| {
                 let tables = |_| tables.to_vec();
-                system.prove_pinned(Some(&pinned), &[], &boundary(end), tables, rng())
+                system.prove_pinned(&[&pinned], &[], &boundary(end), tables, rng())
             };
             let proof = prove(&honest, end);
             system.verify(&[], &boundary(end), &proof).unwrap();
@@ -309,23 +315,75 @@ fn pinned_columns() {
             let wrong = tables(&pins(2), &inputs);
             assert!(system.verify(&[], &boundary(other), &prove(&wrong, other)).is_err());
             // And with their own root, which isn't the one that the verifier has
-            let own = self::System::new(
-                if beside {
-                    vec![(product(), 9), (pinned_step(more), log)]
-                } else {
-                    vec![(pinned_step(more), log)]
-                },
-                1,
-                false,
-                1,
-            );
+            let mut chips = vec![(pinned_step(more), log)];
+            chips.splice(0..0, beside.map(|n| (product(), n)));
+            let own = self::System::new(chips, 1, false, 1);
             let forged = own.pin(&all(pins(2)));
             assert_ne!(forged.root, pinned.root);
             let own = own.with_root(forged.root);
             let proof =
-                own.prove_pinned(Some(&forged), &[], &boundary(other), |_| wrong.clone(), rng());
+                own.prove_pinned(&[&forged], &[], &boundary(other), |_| wrong.clone(), rng());
             own.verify(&[], &boundary(other), &proof).unwrap();
             assert!(system.verify(&[], &boundary(other), &proof).is_err());
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    assert_eq!(roots.len(), 3, "one for each choice of columns");
+}
+
+/// Two tables that go on from each other, each known by a root of its own.
+#[test]
+fn pinned_columns_by_two_roots() {
+    let chips = [(pinned_step(0), 6), (pinned_step(3), 9)];
+    // `steps` of the first, then as many of the second
+    let steps = 40u64;
+    let pins = |which: u64, change: u64| -> Vec<u64> {
+        let row = |n: u64| {
+            let k = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ if n % steps == 7 { change } else { 0 };
+            [vec![1, n, k, !n], vec![n; which as usize * 3]].concat()
+        };
+        (which * steps..(which + 1) * steps).flat_map(row).collect()
+    };
+    let run = |changes: [u64; 2]| {
+        let mut x = 5u64;
+        let columns = [0, 1].map(|i| {
+            let (chip, log) = &chips[i];
+            let pins = pins(i as u64, changes[i]);
+            let mut inputs = vec![];
+            for row in pins.chunks(4 + 3 * i) {
+                inputs.push(x);
+                x = x.wrapping_mul(row[2]).wrapping_add(row[3]);
+            }
+            chip.fill_pinned(&pins, &inputs, *log)
+        });
+        (columns, x)
+    };
+    let pinned = |changes: [u64; 2]| {
+        [0, 1].map(|i| pin(&[(&chips[i].0, chips[i].1)], &[pins(i as u64, changes[i])], 1))
+    };
+    let boundary = |end: u64| Boundary {
+        push: vec![(STATE, vec![0, 5])],
+        pull: vec![(STATE, vec![2 * steps, end])],
+    };
+    for (hiding, shards) in [(false, 1), (true, 1)] {
+        let system = |changes: [u64; 2]| {
+            System::of_arrays(chips.to_vec(), vec![0, 1], 1, hiding, shards, 0)
+                .with_roots(pinned(changes).map(|p| p.root).to_vec())
+        };
+        let honest = system([0, 0]);
+        let prove = |changes: [u64; 2]| {
+            let ((columns, end), [a, b]) = (run(changes), pinned(changes));
+            let proof = system(changes).prove_pinned(&[&a, &b], &[], &boundary(end), |_| columns.to_vec(), rng());
+            (proof, boundary(end))
+        };
+        let (proof, end) = prove([0, 0]);
+        honest.verify(&[], &end, &proof).unwrap();
+        // Each root counts by itself: a proof that is right with another one holds for that one alone
+        for changes in [[2, 0], [0, 2]] {
+            let (proof, end) = prove(changes);
+            system(changes).verify(&[], &end, &proof).unwrap();
+            assert!(honest.verify(&[], &end, &proof).is_err(), "{changes:?}");
         }
     }
 }

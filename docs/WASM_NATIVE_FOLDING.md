@@ -210,6 +210,35 @@ is said:
 Whoever checks a whole job wants no state before it and an end after it. Otherwise it is a stretch from a state that anybody can have invented. For a public job a batch does nearly the same today: the checker makes the
 names of all slices (`slices::follow`), and one proof holds for the list. It only lacks slices as a kind of entry.
 
+## Modules that all know, by their roots
+
+A run with the system has several modules: the system, the program that it begins with, and those that this one starts or loads. Their lines and first cells are far too many for a statement, and to commit to them
+takes a checker longer than its whole check. So each module has a **root** (`src/known.rs`): the commitment to two tables that are pinned, one with its lines, one with what its cells have at first and how far its
+memory and its tables go.
+
+- **A root is of the module alone.** Where a run has the module, as its first or its fifth, is a constant of the two chips there. They add the number of the place to lines, cells and entries of tables. So whoever
+  has a module's root once has it for every run.
+- **A run takes the lines that it reads, and all cells.** A line that isn't read costs a row's bit. The rows with cells form a chain whose ends the verifier has, so nobody can keep a cell back, which would be zero then,
+  or let a memory end somewhere else.
+- A place that is left empty has a module with no cell, and one line that no row can read.
+- Tables of modules come in few sizes, since the size is a part of what a proof is of. The commitments of several modules lie beside each other in one opening.
+
+**A fold has the roots as secret numbers.** So one circuit serves for all modules of a size, and it has to show that the roots are right ones. It does that by a list (`src/listed.rs`):
+
+- An entry's digest is BLAKE3 over 16 bytes with its kind, the size of its tables and the rate, then the module's hash, then the root. The entries are the leaves of a tree with room for 4,096.
+- The fold says **the digest of the list** and shows for each place that its root is a leaf, by the hashes on the way up. Which one it is stays in the prover's hands. The size and rate in the digest are constants of
+  the circuit, so no root of another form is taken.
+- The same numbers go to the check of each shard: the whole gives them to its parts with everything else that all shards have in common.
+- **Whoever checks has the list from himself or from where he trusts it, never from the proof.** With a wrong list anything can be proved, since anybody can commit to lines that no module has. The digest that he
+  compares says which modules a proof relied on. Someone who wants to rely on few makes a list of just those.
+
+A run that hides which modules it has still shows how many places its size has, so such a run takes at least two.
+
+Tests (`tests/known.rs`): modules in each other's places, another one of the list, a module hash, root, place or way that is changed, a right root listed for another form, and a run of a module that isn't on the list. In
+the last one every proof inside holds, and the digest is the one thing that is wrong.
+
+**What isn't there yet:** the machine still takes the lines of all modules of a run by one root, and the sizes of runs with the system aren't chosen.
+
 ## A proof inside of a run
 
 `given` (`chronolog_proc.zk_verify`) lets a run use what another proof says. **The fold's half** is the family above: a member for a run that took no proof, one for a run that took one, and so on up to a
@@ -223,5 +252,5 @@ the journal (the other run's name, then its program's commitment). The rest is a
 
 ## What comes next
 
-1. One root for each module inside of a fold, for runs with the system ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)). Python needs that and the sizes above.
+1. Runs with the system ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)) with a root for each module, their sizes, and the list beside the OS image. Python needs that and the sizes above.
 2. `given`, once the machine has the tuple.

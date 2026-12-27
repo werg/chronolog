@@ -99,7 +99,7 @@ fn main() {
                 proof: real.then(|| (&proofs[i].0[..], &proofs[i].1[..])),
             });
             let work = proof.get(n_shards).map_or(&[][..], |work| work);
-            fold::whole(&system, &statement(), &parts.collect::<Vec<_>>(), real.then_some(work))
+            fold::whole(&system, None, &statement(), &parts.collect::<Vec<_>>(), real.then_some(work))
         });
         out.unwrap();
         tape

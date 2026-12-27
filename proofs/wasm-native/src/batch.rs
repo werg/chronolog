@@ -38,7 +38,7 @@ impl Entry {
     }
 }
 
-/// What a digest is of. It stands first in what is hashed, in 16 bytes, so nothing of one kind can be read as one of another.
+/// What a digest is of. It stands first in what is hashed, in 16 bytes, so nothing of one kind can be read as one of another. 4 is for the modules of a list (`listed`).
 const PAIR: u128 = 3;
 fn label(what: What) -> u128 {
     match what {
@@ -98,7 +98,8 @@ impl Alike {
         let (others, top) = record::path(&all, at);
         record::one_of(&top.map(Num::from), root, at, &others);
         let boundary = self.any.form.boundary_of(&words);
-        self.any.system.record_of(root, &boundary, proof.map(|p| p.1))?;
+        let proof = proof.map(|p| [p.1.to_vec()]);
+        (self.any.system).record_by(&[root], &[], &boundary, proof.as_ref().map(|p| &p[..]))?;
         record_digest(label(self.what), &says);
         Ok(())
     }

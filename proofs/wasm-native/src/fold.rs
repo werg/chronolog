@@ -731,7 +731,7 @@ impl Fold {
         let boundary = self.program.boundary(&numbers);
         // There is one shard
         let columns = |_| columns.take();
-        let mut proof = (self.system).prove_pinned(Some(&self.pinned), &[], &boundary, columns, rng);
+        let mut proof = (self.system).prove_pinned(&[&self.pinned], &[], &boundary, columns, rng);
         proof.remove(0)
     }
     /// `numbers`: those of the statement, in the order in which the check has them.
@@ -745,6 +745,8 @@ impl Fold {
 /// the digest of all roots and the random numbers that all shards share (`System::in_common`), the place of its first shard, the roots of its shards, and the product of their ratios. It says nothing
 /// about whether the shared numbers are the right ones or the bus comes out even. That is for whoever puts the parts together (`whole`).
 ///
+/// If the roots of the pinned columns aren't those of `of`, but differ from proof to proof, they follow in `in_common`, and it says them, too.
+///
 /// `first` is a multiple of a power of two that isn't less than the number of shards here.
 pub fn part(
     of: &System,
@@ -755,13 +757,20 @@ pub fn part(
 ) -> Result<(), Error> {
     assert!(first.is_multiple_of(n.next_power_of_two()), "shards that begin elsewhere");
     let common: Vec<Num> = in_common.iter().map(|x| Num::public(*x)).collect();
-    let (about, shared) = shared_of(&common);
-    assert_eq!(shared.numbers.len(), of.n_shared());
+    let (common, known) = common.split_at(of.n_in_common());
+    let (about, shared) = shared_of(common);
+    let known = match known {
+        [] => of.known(),
+        roots => {
+            assert_eq!(roots.len(), 2 * of.n_roots());
+            roots.as_chunks().0.to_vec()
+        }
+    };
     let place = Num::public(system::place(first));
     let roots: Vec<_> = (0..n)
         .map(|i| system::root_of(proof.map(|p| &p[i][..]), Num::public))
         .collect();
-    let ratio = of.record_shards(about, &shared, place, &roots, proof)?;
+    let ratio = of.record_shards(about, &shared, &known, place, &roots, proof)?;
     Num::public(ratio.value()).equals(&ratio);
     Ok(())
 }
@@ -832,9 +841,19 @@ pub fn join(in_common: &[B128], first: usize, parts: &[Part]) -> Result<(), Erro
 }
 
 /// The whole check of a proof whose shards are checked in folds of their own: `parts` in the order of the shards. Everything that a part takes for granted is made here, from the statement and the roots.
-/// `work`: what comes after the shards' proofs, if there are proofs.
-pub fn whole(of: &System, boundary: &[Tuples<Num>; 2], parts: &[Part], work: Option<&[u8]>) -> Result<(), Error> {
-    let about = of.record_about(&[], boundary, of.known());
+/// `known`: the roots of the pinned columns, if they differ from proof to proof, so that the parts say them. `work`: what comes after the shards' proofs, if there are proofs.
+pub fn whole(
+    of: &System,
+    known: Option<&[[Num; 2]]>,
+    boundary: &[Tuples<Num>; 2],
+    parts: &[Part],
+    work: Option<&[u8]>,
+) -> Result<(), Error> {
+    assert!(known.is_none_or(|known| known.len() == of.n_roots()));
+    let about = match known {
+        Some(known) => of.record_about(&[], boundary, known),
+        None => of.record_about(&[], boundary, &of.known()),
+    };
     let own = parts.iter().map(|part| Ok(part.own()?.into_iter().map(Num::said).collect()));
     let own = own.collect::<Result<Vec<Vec<Num>>, Error>>()?;
     let roots: Vec<[Num; 2]> = own
@@ -846,7 +865,8 @@ pub fn whole(of: &System, boundary: &[Tuples<Num>; 2], parts: &[Part], work: Opt
         return Err("proofs without what comes after them".into());
     }
     let shared = of.record_shared(about, &roots, work)?;
-    let common = [&about[..], &shared.by_roots, &shared.numbers].concat();
+    let known = known.unwrap_or_default().as_flattened();
+    let common = [&about[..], &shared.by_roots, &shared.numbers, known].concat();
     let mut ratios = vec![];
     for ((part, at), own) in parts.iter().zip(begins(parts)).zip(&own) {
         part.check(&common, Num::from(system::place(at)), own)?;
