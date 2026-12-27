@@ -2,6 +2,7 @@ pub mod arith;
 pub mod bus;
 pub mod chip;
 pub mod drawn;
+pub mod float;
 pub mod fold;
 pub mod machine;
 pub mod opening;
