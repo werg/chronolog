@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, request, statement::Invocation};
+use chronolog_wasi_proof_core::{cas::blob_dag_hash, request, statement::Invocation, vfs::CasNode};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
@@ -216,7 +216,8 @@ fn files_are_those_under_the_root() {
     for i in 0..nodes {
         let mut of = case("drive-cat").1;
         let (hash, node) = of.drive.nodes.iter().nth(i).unwrap();
-        let (hash, mut node) = (*hash, node.clone());
+        let (bytes, links) = (node.bytes.clone(), node.links.clone());
+        let (hash, mut node) = (*hash, CasNode { bytes, links });
         *node.bytes.last_mut().unwrap() ^= 1;
         of.drive.nodes.insert(hash, node);
         assert!(stated::run_process(&program, &module, of, MOST).is_err());
