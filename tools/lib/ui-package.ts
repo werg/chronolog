@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { cargoNotices } from './cargo-notices.ts'
 import { execNpmSync } from './npm-cli.ts'
+import { LEAN_CHECKER_MANIFESTS } from './wasm-artifacts.ts'
 
 const root = resolve(import.meta.dirname, '../..'), home = 'packages/ui'
 const manifest = JSON.parse(readFileSync(join(root, home, 'package.json'), 'utf8')) as { readonly version: string; readonly dependencies: Readonly<Record<string, string>> }
@@ -42,9 +43,9 @@ export const UI_PACKAGE: StandalonePackageSpec = {
     ...['lean-program', 'lean-second'].map(name => ({ src: `packages/verify/wasm/${name}.wasm`, dest: `wasm/${name}.wasm` })),
   ],
   extraExports: { './style.css': './dist/web/style.css', './package.json': './package.json' },
-  extraInputs: ['tools/lib/ui-package.ts', 'tools/lib/cargo-notices.ts', ...['program', 'second'].flatMap(name => [`specs/lean/${name}/Cargo.toml`, `specs/lean/${name}/Cargo.lock`])],
+  extraInputs: ['tools/lib/ui-package.ts', 'tools/lib/cargo-notices.ts', ...LEAN_CHECKER_MANIFESTS.flatMap(manifest => [manifest, manifest.replace(/toml$/u, 'lock')])],
   // What the two proof checkers are built of
-  extraNotices: async at => (await Promise.all(['program', 'second'].map(async name => `\n${await cargoNotices(at, `specs/lean/${name}/Cargo.toml`, 'wasm32-wasip1')}`))).join(''),
+  extraNotices: async at => (await Promise.all(LEAN_CHECKER_MANIFESTS.map(async manifest => `\n${await cargoNotices(at, manifest, 'wasm32-wasip1')}`))).join(''),
   keywords: ['chronolog', 'lean', 'proofs', 'ui', 'react'],
   /** From the packed files alone: the apps are built and checked in a folder that only has this package and Chronolog. */
   async smokeTest(dir) {

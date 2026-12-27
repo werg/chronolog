@@ -218,7 +218,7 @@ it('keeps the links of a job on the drive from step to step, for every device', 
     finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'npm',
   })
   const open = async (who: typeof identity) => {
-    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: 'own' } })
+    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
     context.onTestFinished(() => app.close())
     await app.sync()
     return app
@@ -293,7 +293,7 @@ it('shows a job the commands in /bin and /usr/bin and the packages in /usr, as i
     `(call $num (call $path_mkdir (i32.const 3) '/usr/new')) (call $num (call $path_unlink (i32.const 3) '/bin/tool'))`,
     `(call $num (call $path_open (i32.const 3) (i32.const 0) '/usr/bin/new' (i32.const 1) (i64.const 0x40) (i64.const 0x40) (i32.const 0) (i32.const 16)))`,
   ].join('\n')
-  expect(await prints(body, 100, packages)).toBe(`0 4 1032 0 4 1032 0 3 0 0 3 0 0 3 0 0 4 8 44 44 44 tool tool bin include lib share tool.h ${'1'.repeat(1024)}the restEOF 69 69 69 `)
+  expect(await prints(body, 100, packages)).toBe(`0 4 1032 0 4 1032 0 3 0 0 3 0 0 3 0 0 4 8 44 44 54 tool tool bin include lib share tool.h ${'1'.repeat(1024)}the restEOF 69 69 69 `)
   // Without packages the directories are there and empty
   expect(await prints(`${$('list', "'/bin'")} ${$('list', "'/usr'")} ${$('stat', "'/usr/bin/tool'")}`)).toBe('bin include lib share 44 ')
 })

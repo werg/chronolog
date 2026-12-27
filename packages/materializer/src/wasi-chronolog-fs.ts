@@ -219,7 +219,8 @@ export interface ChronologFsStat {
   readonly ino: number
   readonly size: number
   readonly mode: number
-  readonly updatedAtMs: number
+  /** When it was written. Absent for all that is made for the run: that is of the run's time, which nobody has seen who only looks a file up. */
+  readonly updatedAtMs?: number
   readonly readOnly: boolean
   /** Lazy demand-paged CAS reader (`BlobDagReader` or `MerklePageFile`) when backed by CAS. */
   readonly reader?: StoredFile
@@ -652,14 +653,14 @@ export class ChronologFs {
   #statSrc(sub: string): ChronologFsStat | null {
     if (sub === '/') {
       const topic = this.#resolveSourceTopic()
-      return { kind: 'dir', ino: stableIno('/src'), size: 0, mode: 0o755, updatedAtMs: this.#host.timeMs, readOnly: topic === null || !this.#host.canWrite(topic) }
+      return { kind: 'dir', ino: stableIno('/src'), size: 0, mode: 0o755, readOnly: topic === null || !this.#host.canWrite(topic) }
     }
     const base = this.#ensureSrcBase()
     if (base === null) return null
     if (sub === '/.meta.json') {
       const summary = this.#sourceSummary(base.topic) ?? {}
       const bytes = utf8(JSON.stringify({ topic: base.topic, ...summary }, null, 2) + '\n')
-      return { kind: 'file', ino: stableIno('/src/.meta.json'), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return { kind: 'file', ino: stableIno('/src/.meta.json'), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
     if (sub === '/.branches' || sub.startsWith('/.branches/')) {
       return this.#statSrcBranches(base.topic, sub.slice('/.branches'.length) || '/')
@@ -671,22 +672,22 @@ export class ChronologFs {
       return { kind: 'file', ino: stableIno('/src' + sub), size: reader.byteLength, mode: ov.mode, updatedAtMs: ov.updatedAtMs, readOnly: false, reader }
     }
     if (this.#srcDirs.has(sub)) {
-      return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: 0o755, updatedAtMs: this.#host.timeMs, readOnly: false }
+      return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: 0o755, readOnly: false }
     }
     if (this.#srcDeletedAnc(sub)) return null
     const hit = this.#lookupInSourceTree(base.treeRef, sub)
     if (hit === null) return null
     const ro = !this.#host.canWrite(base.topic)
     if (hit.kind === 'dir') {
-      return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: ro ? 0o555 : 0o755, updatedAtMs: this.#host.timeMs, readOnly: ro }
+      return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: ro ? 0o555 : 0o755, readOnly: ro }
     }
     const reader = this.#openSourceReader(hit.entry.ref)
     const mode = hit.entry.mode === '100755' ? 0o755 : 0o644
-    return { kind: 'file', ino: stableIno('/src' + sub), size: reader.byteLength, mode, updatedAtMs: this.#host.timeMs, readOnly: ro, reader }
+    return { kind: 'file', ino: stableIno('/src' + sub), size: reader.byteLength, mode, readOnly: ro, reader }
   }
 
   #statSrcBranches(topic: string, rest: string): ChronologFsStat | null {
-    if (rest === '/') return { kind: 'dir', ino: stableIno('/src/.branches'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    if (rest === '/') return { kind: 'dir', ino: stableIno('/src/.branches'), size: 0, mode: 0o555, readOnly: true }
     const refsRes = this.#askSource(topic, { kind: 'refs', prefix: 'refs/heads/' })
     const refs: unknown[] = isRecord(refsRes) && Array.isArray(refsRes.refs) ? (refsRes.refs as unknown[]) : []
     const parts = rest.slice(1).split('/')
@@ -697,9 +698,9 @@ export class ChronologFs {
     const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
     const hit = this.#lookupInSourceTree(treeRef, rel)
     if (hit === null) return null
-    if (hit.kind === 'dir') return { kind: 'dir', ino: stableIno('/src/.branches' + rest), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    if (hit.kind === 'dir') return { kind: 'dir', ino: stableIno('/src/.branches' + rest), size: 0, mode: 0o555, readOnly: true }
     const reader = this.#openSourceReader(hit.entry.ref)
-    return { kind: 'file', ino: stableIno('/src/.branches' + rest), size: reader.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, reader }
+    return { kind: 'file', ino: stableIno('/src/.branches' + rest), size: reader.byteLength, mode: 0o444, readOnly: true, reader }
   }
 
   /** What is at `sub`, without reading a file's content. */
@@ -836,11 +837,11 @@ export class ChronologFs {
   }
 
   #statDb(sub: string): ChronologFsStat | null {
-    if (sub === '/') return { kind: 'dir', ino: stableIno('/db'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    if (sub === '/') return { kind: 'dir', ino: stableIno('/db'), size: 0, mode: 0o555, readOnly: true }
     if (sub === '/exec') {
       const def = this.#defaultDbTopic()
       if (def === null) return null
-      return { kind: 'file', ino: stableIno('/db/exec'), size: 0, mode: 0o222, updatedAtMs: this.#host.timeMs, readOnly: !this.#host.canWrite(def), bytes: new Uint8Array(0), control: { kind: 'db_exec', topic: def } }
+      return { kind: 'file', ino: stableIno('/db/exec'), size: 0, mode: 0o222, readOnly: !this.#host.canWrite(def), bytes: new Uint8Array(0), control: { kind: 'db_exec', topic: def } }
     }
     if (sub === '/main.sqlite') {
       const def = this.#defaultDbTopic()
@@ -857,13 +858,13 @@ export class ChronologFs {
     const rest = segs.length === 1 ? '/' : '/' + segs.slice(1).join('/')
     const schema = this.#dbWritten.has(topic) && (rest === '/' || rest === '/exec') ? {} : this.#dbSchema(topic)
     if (schema === null) return null
-    if (rest === '/') return { kind: 'dir', ino: stableIno('/db/' + topic), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    if (rest === '/') return { kind: 'dir', ino: stableIno('/db/' + topic), size: 0, mode: 0o555, readOnly: true }
     if (rest === '/exec') {
-      return { kind: 'file', ino: stableIno('/db' + sub), size: 0, mode: 0o222, updatedAtMs: this.#host.timeMs, readOnly: !this.#host.canWrite(topic), bytes: new Uint8Array(0), control: { kind: 'db_exec', topic } }
+      return { kind: 'file', ino: stableIno('/db' + sub), size: 0, mode: 0o222, readOnly: !this.#host.canWrite(topic), bytes: new Uint8Array(0), control: { kind: 'db_exec', topic } }
     }
     if (rest === '/schema.json') {
       const bytes = utf8(JSON.stringify(schema, null, 2) + '\n')
-      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
     if (rest === '/schema.sql') {
       const objs: unknown[] = Array.isArray(schema.objects) ? (schema.objects as unknown[]) : []
@@ -874,21 +875,21 @@ export class ChronologFs {
           return s.endsWith(';') ? s : `${s};`
         })
       const bytes = utf8(lines.length > 0 ? lines.join('\n\n') + '\n' : '')
-      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
     if (rest === '/audit.jsonl') {
       const val = this.#askValue(topic, { query: 'audit', arguments: { limit: 200 } })
       const entries = isRecord(val) && Array.isArray(val.audit) ? val.audit : (isRecord(val) && Array.isArray(val.entries) ? val.entries : [])
       const bytes = utf8(entries.map(e => JSON.stringify(e)).join('\n') + (entries.length ? '\n' : ''))
-      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
     if (rest === '/conflicts.json') {
       const val = this.#askValue(topic, { query: 'conflicts', arguments: { unresolvedOnly: true } })
       const bytes = utf8(JSON.stringify(val ?? { conflicts: [] }, null, 2) + '\n')
-      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
     if (rest === '/tables') {
-      return { kind: 'dir', ino: stableIno('/db' + sub), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+      return { kind: 'dir', ino: stableIno('/db' + sub), size: 0, mode: 0o555, readOnly: true }
     }
     if (rest.startsWith('/tables/')) {
       const file = rest.slice('/tables/'.length)
@@ -922,7 +923,7 @@ export class ChronologFs {
         text = lines.join('\n') + '\n'
       }
       const bytes = utf8(text)
-      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
     return null
   }
@@ -932,10 +933,10 @@ export class ChronologFs {
     if (schema === null) return null
     const dbRoot = typeof schema.dbRoot === 'string' && CAS_REF_RE.test(schema.dbRoot) ? schema.dbRoot : null
     if (dbRoot === null) {
-      return { kind: 'file', ino: stableIno(fullPath), size: 0, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes: new Uint8Array(0) }
+      return { kind: 'file', ino: stableIno(fullPath), size: 0, mode: 0o444, readOnly: true, bytes: new Uint8Array(0) }
     }
     const reader = this.#openDbPageFile(dbRoot)
-    return { kind: 'file', ino: stableIno(fullPath), size: reader.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, reader }
+    return { kind: 'file', ino: stableIno(fullPath), size: reader.byteLength, mode: 0o444, readOnly: true, reader }
   }
 
   #readdirDb(sub: string): ChronologFsDirEntry[] | null {
@@ -1022,14 +1023,14 @@ export class ChronologFs {
   }
 
   #statWwwTree(treeRoot: string | null, rel: string, fullPrefix: string): ChronologFsStat | null {
-    if (rel === '/') return { kind: 'dir', ino: stableIno(fullPrefix), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    if (rel === '/') return { kind: 'dir', ino: stableIno(fullPrefix), size: 0, mode: 0o555, readOnly: true }
     if (treeRoot === null) return null
     const idx = this.#wwwTreeIndex(treeRoot)
-    if (idx.dirs.has(rel)) return { kind: 'dir', ino: stableIno(fullPrefix + rel), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    if (idx.dirs.has(rel)) return { kind: 'dir', ino: stableIno(fullPrefix + rel), size: 0, mode: 0o555, readOnly: true }
     const fh = idx.files.get(rel)
     if (fh === undefined) return null
     const reader = openBlobDagSync(this.#host.cas, fh, this.#host.partition, missingInTree(fh))
-    return { kind: 'file', ino: stableIno(fullPrefix + rel), size: reader.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, reader }
+    return { kind: 'file', ino: stableIno(fullPrefix + rel), size: reader.byteLength, mode: 0o444, readOnly: true, reader }
   }
 
   #readdirWwwTree(treeRoot: string | null, rel: string, fullPrefix: string, extra: ChronologFsDirEntry[] = []): ChronologFsDirEntry[] | null {
@@ -1053,11 +1054,11 @@ export class ChronologFs {
     if (sub === '/.meta.json') {
       const pub = this.#wwwBranches()
       const bytes = utf8(JSON.stringify(pub ?? { treeRoot: this.#host.wwwRoot ?? null }, null, 2) + '\n')
-      return { kind: 'file', ino: stableIno('/www/.meta.json'), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return { kind: 'file', ino: stableIno('/www/.meta.json'), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
     if (sub === '/.branches' || sub.startsWith('/.branches/')) {
       const rest = sub.slice('/.branches'.length) || '/'
-      if (rest === '/') return { kind: 'dir', ino: stableIno('/www/.branches'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+      if (rest === '/') return { kind: 'dir', ino: stableIno('/www/.branches'), size: 0, mode: 0o555, readOnly: true }
       const pub = this.#wwwBranches()
       const branches: unknown[] = pub && Array.isArray(pub.branches) ? (pub.branches as unknown[]) : []
       const parts = rest.slice(1).split('/')
@@ -1110,10 +1111,10 @@ export class ChronologFs {
   }
 
   #statProc(sub: string): ChronologFsStat | null {
-    const dir = (): ChronologFsStat => ({ kind: 'dir', ino: stableIno(sub === '/' ? '/proc' : '/proc' + sub), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true })
+    const dir = (): ChronologFsStat => ({ kind: 'dir', ino: stableIno(sub === '/' ? '/proc' : '/proc' + sub), size: 0, mode: 0o555, readOnly: true })
     const file = (text: string): ChronologFsStat => {
       const bytes = utf8(text)
-      return { kind: 'file', ino: stableIno('/proc' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return { kind: 'file', ino: stableIno('/proc' + sub), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
     if (sub === '/' || sub === '/self') return dir()
     if (sub === '/self/info.json') {
@@ -1142,22 +1143,22 @@ export class ChronologFs {
   // ---- /sys (Plan 9 topic & CAS introspection + control) ----------------------------------------
 
   #statSys(sub: string): ChronologFsStat | null {
-    if (sub === '/') return { kind: 'dir', ino: stableIno('/sys'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
-    if (sub === '/log') return { kind: 'dir', ino: stableIno('/sys/log'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    if (sub === '/') return { kind: 'dir', ino: stableIno('/sys'), size: 0, mode: 0o555, readOnly: true }
+    if (sub === '/log') return { kind: 'dir', ino: stableIno('/sys/log'), size: 0, mode: 0o555, readOnly: true }
     if (sub === '/log/topics.json') {
       const bytes = utf8(JSON.stringify(this.#listTopics(), null, 2) + '\n')
-      return { kind: 'file', ino: stableIno('/sys/log/topics.json'), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return { kind: 'file', ino: stableIno('/sys/log/topics.json'), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
     }
-    if (sub === '/cas') return { kind: 'dir', ino: stableIno('/sys/cas'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    if (sub === '/cas') return { kind: 'dir', ino: stableIno('/sys/cas'), size: 0, mode: 0o555, readOnly: true }
     if (sub.startsWith('/cas/')) {
       const raw = sub.slice('/cas/'.length)
       if (raw.includes('/')) return null
       const hash = raw.startsWith('sha256-') ? raw.slice('sha256-'.length) : raw
       if (!HEX64_RE.test(hash) || !this.#host.isAdmittedCas(hash)) return null
       const reader = openBlobDagSync(this.#host.cas, hash, this.#host.partition, missingInTree(hash))
-      return { kind: 'file', ino: stableIno('/sys/cas/' + hash), size: reader.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, reader }
+      return { kind: 'file', ino: stableIno('/sys/cas/' + hash), size: reader.byteLength, mode: 0o444, readOnly: true, reader }
     }
-    if (sub === '/topics') return { kind: 'dir', ino: stableIno('/sys/topics'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    if (sub === '/topics') return { kind: 'dir', ino: stableIno('/sys/topics'), size: 0, mode: 0o555, readOnly: true }
     if (sub.startsWith('/topics/')) {
       return this.#statSysTopic(sub.slice('/topics/'.length))
     }
@@ -1173,7 +1174,7 @@ export class ChronologFs {
         const val = this.#askValue(topic, null)
         if (val !== null || topics.includes(topic)) {
           const bytes = utf8(JSON.stringify(val, null, 2) + '\n')
-          return { kind: 'file', ino: stableIno('/sys/topics/' + rest), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+          return { kind: 'file', ino: stableIno('/sys/topics/' + rest), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
         }
       }
     }
@@ -1183,7 +1184,7 @@ export class ChronologFs {
         const val = this.#askValue(topic, null)
         if (val !== null || topics.includes(topic)) {
           const bytes = utf8(JSON.stringify(val, null, 2) + '\n')
-          return { kind: 'file', ino: stableIno('/sys/topics/' + rest), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+          return { kind: 'file', ino: stableIno('/sys/topics/' + rest), size: bytes.byteLength, mode: 0o444, readOnly: true, bytes }
         }
       }
       return null
@@ -1192,13 +1193,13 @@ export class ChronologFs {
       const topic = rest.slice(0, -'/ctl'.length)
       if (!topic) return null
       if (topics.includes(topic) || this.#host.canWrite(topic)) {
-        return { kind: 'file', ino: stableIno('/sys/topics/' + rest), size: 0, mode: 0o222, updatedAtMs: this.#host.timeMs, readOnly: !this.#host.canWrite(topic), bytes: new Uint8Array(0), control: { kind: 'topic_ctl', topic } }
+        return { kind: 'file', ino: stableIno('/sys/topics/' + rest), size: 0, mode: 0o222, readOnly: !this.#host.canWrite(topic), bytes: new Uint8Array(0), control: { kind: 'topic_ctl', topic } }
       }
       return null
     }
     // Directory for an exact topic or prefix of nested topics (e.g. `os` for `os/desktop`)
     if (topics.includes(rest) || topics.some(t => t.startsWith(rest + '/'))) {
-      return { kind: 'dir', ino: stableIno('/sys/topics/' + rest), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+      return { kind: 'dir', ino: stableIno('/sys/topics/' + rest), size: 0, mode: 0o555, readOnly: true }
     }
     return null
   }

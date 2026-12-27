@@ -4,9 +4,13 @@ import { validateTopicExports } from '@chronolog/protocol'
 import { materializeExportData } from '@chronolog/protocol/export-data'
 import { MemoryBytesStore } from '@chronolog/records'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
+import { deliverPendingOutbox } from '../../peer-session/src/outbox-courier.js'
 import { DstCluster } from './dst.js'
 import fc from 'fast-check'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+// The test delivers itself
+vi.mock('../../peer-session/src/outbox-pending.js', async real => (await import('../../peer-session/src/courier.fixture.js')).withHeldCourier(await real()))
 
 const open: LogApplicationSession[] = []
 afterEach(async () => {
@@ -103,7 +107,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
       initialGroups: [groupEpoch(group, key)],
     })
 
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     open.push(app)
     app.session.setGroupKey(group, key)
     await app.sync()
@@ -134,7 +138,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
 
     // Publish checkpoint of `pay` while outbox row is still open, then cold-boot a fresh replica from checkpoint!
     await app.publishCheckpoint('pay')
-    const fresh = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
+    const fresh = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     open.push(fresh)
     fresh.session.setGroupKey(group, key)
     await fresh.caughtUp()
@@ -148,13 +152,13 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
     expect(row.head.length).toBe(64)
     expect(decodeOutboxHead(row.head).amount).toBe(42n)
 
-    const delivered = await fresh.deliverOutbox()
+    const delivered = await deliverPendingOutbox(fresh)
     expect(delivered.delivered).toBe(1)
     expect(await fresh.query('recv', null)).toEqual({ got: [42] })
 
     // Public-only reader sees identical root state without ever holding `pay`'s group key
     await fresh.sync()
-    const pubOnly = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
+    const pubOnly = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     open.push(pubOnly)
     await pubOnly.sync()
     expect(await pubOnly.query('recv', null)).toEqual({ got: [42] })
@@ -183,9 +187,9 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
       })
       await admitPrincipal(host, genesis.logId, { admitter: admin, principalHex: peerB.id, role: 'writer' })
 
-      const appA = await LogApplicationSession.open({ genesis, identity: admin, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
-      const appB = await LogApplicationSession.open({ genesis, identity: peerB, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
-      const appBlind = await LogApplicationSession.open({ genesis, identity: blind, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
+      const appA = await LogApplicationSession.open({ genesis, identity: admin, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      const appB = await LogApplicationSession.open({ genesis, identity: peerB, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      const appBlind = await LogApplicationSession.open({ genesis, identity: blind, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       open.push(appA, appB, appBlind)
       appA.session.setGroupKey(group, key)
       appB.session.setGroupKey(group, key)
@@ -221,7 +225,7 @@ describe('Layer 3: cross-domain exports, outbox heads, and blind-host/reopen par
       }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(1)
 
       // Competing couriers: BOTH `appA` and `appB` race to deliver the exact same outbox row!
-      await Promise.all([appA.deliverOutbox(), appB.deliverOutbox()])
+      await Promise.all([deliverPendingOutbox(appA), deliverPendingOutbox(appB)])
       // Push both couriers' local writes to host, vote, then sync all three replicas!
       await Promise.all([appA.sync(), appB.sync()])
       cluster.advanceTime(500)

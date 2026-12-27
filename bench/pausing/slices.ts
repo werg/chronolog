@@ -32,7 +32,7 @@ async function job(name: string, module: Uint8Array, stdin: string, quantumFuel:
     const header = JSON.parse(new TextDecoder().decode(await read(at))) as { commitment: string; memoryRoot: string; memoryBytes: number; stackRoot: string; globalsBase64: string }
     const state = await readJobState(cas, {
       module: descriptor.program, commitment: header.commitment,
-      of: { args: ['job'], env: {}, cwd: '/mnt', stdin: utf8(stdin), timeMs: 0, intentId: '', maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
+      of: { args: ['job'], env: {}, stdin: utf8(stdin), timeMs: 0, intentId: '', maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
     }, at)
     if (state === null) throw new Error('a checkpoint that is no state of such a job')
     lines.push([...head, base64(await read(header.stackRoot)), header.globalsBase64 || '-', header.memoryBytes, header.memoryRoot.slice('cas:sha256-'.length), bytesToHex(jobStateName(state))].join(' '))

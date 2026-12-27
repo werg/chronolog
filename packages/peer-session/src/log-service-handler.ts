@@ -191,6 +191,7 @@ function blobStreamResponse(
   contentType: string,
   wantGzip: boolean,
   rawContentLength?: number,
+  cacheControl = IMMUTABLE_CACHE,
 ): Response {
   if (wantGzip && typeof CompressionStream === 'function') {
     const compressed = stream.pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)
@@ -199,7 +200,7 @@ function blobStreamResponse(
       headers: {
         'content-type': contentType,
         [CAS_BLOB_ENCODING_HEADER]: 'gzip',
-        'cache-control': IMMUTABLE_CACHE,
+        'cache-control': cacheControl,
       },
     })
   }
@@ -208,7 +209,7 @@ function blobStreamResponse(
     headers: {
       'content-type': contentType,
       ...(rawContentLength !== undefined ? { 'content-length': String(rawContentLength) } : {}),
-      'cache-control': IMMUTABLE_CACHE,
+      'cache-control': cacheControl,
     },
   })
 }
@@ -250,11 +251,11 @@ async function blobByGet(
     const rootMap = await loadNodes([hash])
     const root = rootMap.get(hash)
     if (root === undefined) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
-    if (root.links.length > 0) {
-      // Never start a 200 stream while a root's subtree is incomplete (e.g. mid-upload loose root).
-      const { held } = await host.call('holdsContent', [logId, [hash]]) as Awaited<ReturnType<LogServiceApi['holdsContent']>>
-      if (!held.includes(hash)) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
-    }
+    // A graph still on its way here (children come first) has no root yet that vouches for it. A file of it isn't given: its reader couldn't tell that some is
+    // missing. A pack says where it ends, so it brings what is here, and the reader asks for the rest. Nobody keeps that answer
+    const whole = root.links.length === 0
+      || (await host.call('holdsContent', [logId, [hash]]) as Awaited<ReturnType<LogServiceApi['holdsContent']>>).held.includes(hash)
+    if (!whole && mediaType !== 'pack') return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
     if (mediaType === 'pack') {
       const maxPackBytes = handlerOptions?.maxStreamPackBytes ?? DEFAULT_MAX_STREAM_PACK_BYTES
       const maxPackNodes = handlerOptions?.maxStreamPackNodes ?? DEFAULT_MAX_STREAM_PACK_NODES
@@ -271,7 +272,7 @@ async function blobByGet(
             controller.enqueue(CAS_PACK_MAGIC)
             let emittedBytes = 0
             let emittedNodes = 0
-            let partial = false
+            let partial = false, gaps = false
             while (queue.length > 0 && !partial) {
               const batch = queue.splice(0, PACK_BFS_BATCH)
               let missing = batch.filter(h => !prefetched.has(h))
@@ -290,7 +291,8 @@ async function blobByGet(
               for (const h of batch) {
                 const entry = prefetched.get(h)
                 prefetched.delete(h)
-                if (entry === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${h}`)
+                if (entry === undefined && whole) throw new Error(`LOG_BLOB_NODE_MISSING:${h}`)
+                if (entry === undefined) { gaps = true; continue }
                 if (emittedNodes > 0 && (emittedNodes + 1 > maxPackNodes || emittedBytes + entry.plainBytes > maxPackBytes)) {
                   partial = true
                   break
@@ -307,14 +309,15 @@ async function blobByGet(
                 }
               }
             }
-            controller.enqueue(encodeCasPackEnd(!partial))
+            controller.enqueue(encodeCasPackEnd(!partial && !gaps))
             controller.close()
           } catch (err) {
             controller.error(err)
           }
         },
       })
-      return blobStreamResponse(stream, contentType, wantGzip)
+      // Its nodes are compressed one by one already: once more takes as long as sending it, for 0.3 %
+      return blobStreamResponse(stream, contentType, false, undefined, whole ? IMMUTABLE_CACHE : 'no-store')
     }
     const tree = tryDecodeBlobTreeNode(root.bytes, root.links)
     if (tree === null) {

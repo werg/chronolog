@@ -62,7 +62,7 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
         const drv = await putWasiProcV3Derivation(cas, { fn, inputs }, partition)
         const evaluated = await evaluateDerivation({ cas, drvRefOrHash: drv.ref, partition })
         const output = JSON.parse(decodeUtf8((await cas.get(evaluated.outputHash, partition))!.bytes)) as JsonValue
-        expect(output).toMatchObject({ exitCode: 0, stderr: 'PWD=/mnt\0__proto__=x\0' })
+        expect(output).toMatchObject({ exitCode: 0, stderr: '__proto__=x\0' })
         expect(await wasiProcV3Stdout(cas, output, partition)).toEqual(concatBytes(utf8('process\0'), bytes))
 
         const copy = new ContentAddressedStore({ store: new MemoryBytesStore() })

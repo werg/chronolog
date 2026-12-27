@@ -6,6 +6,7 @@ import { runTlaCheck } from './tla.js'
 
 /** Search budgets of the models larger than the default. */
 const bounds: Readonly<Record<string, { maxStates?: number; maxDepth?: number; timeout?: number }>> = {
+  AuthorityModel: { timeout: 120_000 },
   BranchingAndInclusion: { maxStates: 200_000 },
   DerivedCommands: { maxStates: 600_000 },
   DomainBegins: { maxStates: 600_000, timeout: 120_000 },

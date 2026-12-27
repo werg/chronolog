@@ -104,7 +104,7 @@ describe('an exchange', () => {
   })
 
   it('is over with its last descriptor, wherever that is, and what comes later changes nothing', async () => {
-    const { waits, end } = await talks(`${open()} ${put(m, GET)} ${drop($('dup2', m, 9))} ${fork(`${drop($('close', 9))} ${$('show', m)}`)} ${drop($('close', m))} ${$('wait', '(local.get $pid)', 0)}
+    const { waits, end } = await talks(`${open()} ${put(m, GET)} ${drop($('dup2', m, 9, 0))} ${fork(`${drop($('close', 9))} ${$('show', m)}`)} ${drop($('close', m))} ${$('wait', '(local.get $pid)', 0)}
       ${drop($('close', 9))} ${open()} ${put(m, GET)} ${$('all', m)}`, [[[1, 0, head()]], [[1, 1, data('late'), END]], [[2, 0, { error: 'denied' }]]])
     expect(waits.map(({ exchanges }) => exchanges!.map(({ id, n }) => [id, n]))).toEqual([[[1, 0]], [[2, 0]], [[2, 0]]])
     expect(end.stdout).toBe(`0 ${HEAD}0 0 {"error":"denied"}\nEOF `)

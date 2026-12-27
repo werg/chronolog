@@ -126,7 +126,7 @@ These shared cases have a name by the reference's interpreter, and its compiled 
 | Cases | Reason |
 | --- | --- |
 | `large-file` | a changed file over 16 MiB or the memory limit |
-| `log-device`, `log-as-files`, `log-in-the-root` | the log as a device or as files |
+| `log-device`, `log-in-the-root` | the log as a device or as files |
 | `memory-missing`, `memory-empty` | a call of a program without memory |
 | `spawn-request-fuel-fraction`, `spawn-request-fuel-unsafe` | a request in JSON with a number that isn't whole or is too large |
 | `posix-cannot-start` | the start of a program that can't start |

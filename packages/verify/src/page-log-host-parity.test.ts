@@ -375,7 +375,7 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     // A fault of this device stops its fold and is never a refusal
     expect(results['a read set this device cannot describe']).toMatchObject({ outcome: { error: 'thrown', message: 'HOST_FAULT: WASI_PROC_V3_READS_UNDESCRIBED' } })
     expect(results['wasi-proc-v3 derivation']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'hello from wasi' } } } })
-    expect(results['wasi-proc-v3 derivation with an input']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'echo\0process input', stderr: 'LANG=C\0PWD=/mnt\0' } } } })
+    expect(results['wasi-proc-v3 derivation with an input']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'echo\0process input', stderr: 'LANG=C\0' } } } })
     expect(results['refused: wasi-proc-v3 invalid input']).toMatchObject({ outcome: { state: { out: { rejected: 'wasi:invalid_input' } } } })
     console.log('[host-parity] wasi refusals', JSON.stringify({ fuel: results['refused: wasi-proc-v3 out of fuel'], missing: results['interrupted: wasi-proc-v3 input missing'] }))
     for (const name of ['plain write', 'derive-enabled binding', 'a topic not loaded yet']) {
@@ -636,7 +636,7 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
     const files = `cas:sha256-${await s.cas.put(utf8(keep), [], 'public')}`
     const writerSandbox = new QuickJsSandbox()
     sandboxes.push(writerSandbox)
-    const writer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas: s.cas, sandbox: writerSandbox, derive: { policy: { mode: 'execute' }, attest: false } } })
+    const writer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas: s.cas, sandbox: writerSandbox, derive: { policy: { mode: 'execute' } } } })
     await writer.bootFromHost()
     for (const [topic, module, config] of [['kv', kv, {}], ['files', files, {}], ['calc', s.deriver.module, { derive: { descriptors: [s.descriptor] } }], ['reader', s.reader.module, {}]] as const) {
       expect((await writer.bindTopic({ topic, module, imports: {}, config })).ok, topic).toBe(true)
@@ -656,7 +656,7 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
     const sandbox = host.sandbox({})
     sandboxes.push(sandbox)
     const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host: service, genesis,
-      modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox, derive: { policy: { mode: 'execute' }, attest: false } } })
+      modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox, derive: { policy: { mode: 'execute' } } } })
     await reader.bootFromHost()
     await reader.syncWithHost()
     const onWorker = reader.getEngine()

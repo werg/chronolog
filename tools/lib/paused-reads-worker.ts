@@ -21,7 +21,7 @@ function serveDevice() {
       log ??= decodeLogWire(await (await fetch('/setup')).text()) as PausedReadsLog
       reducerHost = createBrowserReducerHost()
       app = await LogApplicationSession.open({ genesis: log.genesis, identity: createLogIdentity(log.seeds), host: connectLogService(`${self.location.origin}/log`, { signals: false }),
-        store: await IndexedDbBytesStore.open('device', { create: true }), syncIntervalMs: 0, prefetch: false, reducerHost, derive: { policy: { mode: 'execute' }, attest: 'all' } })
+        store: await IndexedDbBytesStore.open('device', { create: true }), syncIntervalMs: 0, prefetch: false, reducerHost, derive: { policy: { mode: 'execute' } } })
       // What is called before a Worker listens runs in the session's: opening already did what the log held
       while (!reducerHost.workersReady) {
         if (reducerHost.degraded) throw new Error('NO_REDUCER_WORKERS')

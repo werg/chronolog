@@ -249,7 +249,7 @@ export {
   type OutboxRow,
   type OutboxTarget,
 } from '@chronolog/kernel'
-// A session does all of this itself (`deliverOutbox`, `ackOutbox`, `readExport`, `sqlJoin`), and loads it when it is first needed
+// A session does all of this itself (messages between domains, `readExport`, `sqlJoin`), and loads it when it is first needed
 export type { OutboxAckResult, OutboxCourierResult } from './outbox-courier.js'
 export type { OutboxScheduleInfo } from './outbox-pending.js'
 export type { ExportCacheStats } from './domain-exports.js'

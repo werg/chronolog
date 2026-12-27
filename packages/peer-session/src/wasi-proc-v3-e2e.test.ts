@@ -145,18 +145,18 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
-    const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
+    const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }) => {
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-        derive: { policy, attest: attest ? 'all' : false },
+        derive: { policy },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
       return app
     }
 
-    const writer = await open(alice, { mode: 'execute' }, true)
-    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
+    const writer = await open(alice, { mode: 'execute' })
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 })
 
     const std = await seedStandardModules(writer.cas)
     const wasmRef = casRef(await writer.cas.put(buildVfsCopyWasm(), [], 'public'))
@@ -278,7 +278,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       const before = ran()
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: stores.get(id)!, syncIntervalMs: 0,
-        derive: id === alice ? { policy: { mode: 'execute' }, attest: 'all' } : { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, attest: false },
+        derive: id === alice ? { policy: { mode: 'execute' } } : { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 } },
       })
       try {
         await app.sync()
@@ -313,11 +313,11 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice',
     })
     const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: false } })
+      derive: { policy: { mode: 'execute' } } })
     context.onTestFinished(() => writer.close())
     await writer.sync()
     // The proof fixture's tool (`cat` of each path) over a package of 40 files.
-    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
     const files: Record<string, string> = {}
     for (let i = 0; i < 40; i++) files[`lib/m${String(i).padStart(2, '0')}.py`] = `module ${i}\n`
     const data = await putTreeDag(writer.cas, files, 'public')
@@ -349,7 +349,7 @@ export default {
     // not one per level of the tree.
     const requests = vi.spyOn(host, 'getContent')
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(),
-      prefetch: false, syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+      prefetch: false, syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
     context.onTestFinished(() => reader.close())
     await reader.sync()
     expect(await reader.query('tool', null)).toEqual(expected)
@@ -360,7 +360,7 @@ export default {
     // the step, and before its first attempt asks for the program in a closure answer.
     requests.mockClear()
     const truster = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(),
-      prefetch: false, syncIntervalMs: 0, derive: { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: false } })
+      prefetch: false, syncIntervalMs: 0, derive: { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 } } })
     context.onTestFinished(() => truster.close())
     await truster.sync()
     expect(await truster.query('tool', null)).toEqual(expected)
@@ -375,14 +375,14 @@ export default {
     const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice',
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
-    const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
-      const app = await LogApplicationSession.open({ genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy, attest: attest ? 'all' : false } })
+    const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }) => {
+      const app = await LogApplicationSession.open({ genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy } })
       context.onTestFinished(() => app.close())
       await app.sync()
       return app
     }
-    const writer = await open(alice, { mode: 'execute' }, true)
-    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
+    const writer = await open(alice, { mode: 'execute' })
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 })
     const std = await seedStandardModules(writer.cas)
     const programHash = await writer.cas.put(buildVfsCopyWasm(), [], 'public')
     const descRef = await putWasiProcV3Descriptor(writer.cas, {
@@ -476,7 +476,7 @@ export default {
     const open = async (id: typeof alice) => {
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-        derive: { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, attest: 'all' },
+        derive: { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 } },
       })
       context.onTestFinished(() => app.close())
       app.session.setGroupKey(group, epochKey)
@@ -560,6 +560,8 @@ export default {
     expect(hostGetHashes.has(vfsRootHash)).toBe(false)
 
     // 4. Second private peer converges via sealed private execution claims with ZERO local Wasm execution!
+    await writer.session.publishAttestations()
+    await writer.sync()
     await peer.sync()
     expect(await peer.query('tool', null)).toEqual(state)
     expect(await peer.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
@@ -597,7 +599,7 @@ export default {
     const open = async (id: typeof alice) => {
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-        derive: { policy: { mode: 'execute' }, attest: false },
+        derive: { policy: { mode: 'execute' } },
       })
       context.onTestFinished(() => app.close())
       app.session.setGroupKey(groupA, keyA1)

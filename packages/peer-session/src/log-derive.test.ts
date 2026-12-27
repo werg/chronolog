@@ -68,13 +68,13 @@ describe('chronolog:derive in a log session', () => {
       const alice = createLogIdentity()
       const erin = createLogIdentity()
       const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice' })
-      const session = async (identity: typeof alice, policy: DerivePolicy, attest: false | 'own' | 'all' = false) => {
+      const session = async (identity: typeof alice, policy: DerivePolicy) => {
         const { sandbox, counter } = counting(quickjs)
-        const s = new LogSession({ logId: genesis.logId, identity, host, genesis, modules: { cas, sandbox, derive: { policy, attest } } })
+        const s = new LogSession({ logId: genesis.logId, identity, host, genesis, modules: { cas, sandbox, derive: { policy } } })
         await s.bootFromHost()
         return { s, counter }
       }
-      const submitter = await session(alice, { mode: 'execute' }, 'own')
+      const submitter = await session(alice, { mode: 'execute' })
       for (const [topic, module, config] of [
         ['kv', await pkg('test/kv', KV, []), {}],
         ['calc', await pkg('test/calc', CALC, ['chronolog:derive']), { derive: { descriptors: [descriptor] } }],
@@ -111,7 +111,7 @@ describe('chronolog:derive in a log session', () => {
       // of the log: its signer writes here)
       expect((await submitter.s.submitAuthority(admitAs(bytesToHex(erin.publicKey), 'writer', 'erin'))).ok).toBe(true)
       await submitter.s.syncWithHost()
-      const attester = await session(erin, { mode: 'execute' }, 'all')
+      const attester = await session(erin, { mode: 'execute' })
       expect(attester.counter.runs).toBe(2)
       expect(await attester.s.publishAttestations()).toBe(2)
       const sent = await attester.s.syncWithHost()

@@ -32,8 +32,10 @@ mod log_files;
 pub mod meter;
 pub mod packages;
 pub mod schedule;
+pub mod script;
 pub mod shared_maps;
 pub mod side_atomics;
+pub mod signals;
 pub mod slices;
 pub mod sockets;
 pub mod staging;
@@ -97,8 +99,6 @@ pub fn setup(inv: Invocation) -> Result<(Header, Shared, Launch, Vec<u8>), Strin
 /// The same for a guest that holds its programs in another form (`Invocation::header_by`).
 pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result<(Header, Shared, Launch, Vec<u8>), String> {
     let header = inv.header_by(root)?;
-    // What the statement says of the variables is all that the run goes by
-    inv.env = host::env_in(&inv.cwd, &inv.env);
     let mut sh = Shared {
         time_ms: inv.time_ms,
         intent_id: core::mem::take(&mut inv.intent_id),
@@ -125,7 +125,7 @@ pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result
     // The run's first program runs within its package's fuel budget.
     let own = sh.within(None, inv.program_limits.max_fuel);
     sh.run_for(own);
-    let launch = Launch { args: core::mem::take(&mut inv.args), env: core::mem::take(&mut inv.env), cwd: core::mem::take(&mut inv.cwd) };
+    let launch = Launch { args: core::mem::take(&mut inv.args), env: core::mem::take(&mut inv.env) };
     Ok((header, sh, launch, core::mem::take(&mut inv.stdin)))
 }
 
@@ -154,14 +154,6 @@ pub fn classify(sh: &mut Shared, inst: &mut dyn Instance, end: End) -> Result<i3
             }
         }
     }
-}
-
-/// JavaScript's `String.prototype.trim` (WhiteSpace and LineTerminator, including U+FEFF).
-pub fn js_trim(s: &str) -> &str {
-    let ws = |c: char| {
-        matches!(c, '\u{9}' | '\u{a}' | '\u{b}' | '\u{c}' | '\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-    };
-    s.trim_matches(ws)
 }
 
 /// Map the root's ending onto the runtime's outcome and state the run. An `Err` means the
@@ -215,16 +207,7 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         let (out, err) = sh.sink_output(sink);
         r.stdout.bytes = out.to_vec();
         r.stderr.bytes = err.to_vec();
-        if let Some(node) = sh.vfs.tmp_nodes.get("/.chronolog_cwd") {
-            // A path is short (PATH_MAX), and text
-            if node.kind == vfs::NodeKind::File && node.bytes.len() <= 4096 {
-                let bytes = node.bytes.whole().map_err(|e| alloc::format!("HOST_FAULT: {e:?}"))?;
-                let raw = js_trim(json::decode_utf8(&bytes).unwrap_or(""));
-                if raw.starts_with('/') {
-                    r.cwd = vfs::norm_path(raw);
-                }
-            }
-        }
+        r.cwd = core::mem::take(&mut sh.last);
         r.commands = sh.vfs.staged_commands(false).map_err(stopped)?;
         r.writes = core::mem::take(&mut sh.vfs.log.staged);
     }

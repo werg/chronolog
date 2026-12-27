@@ -67,6 +67,8 @@ export interface LogSessionAuthorityAccess {
    * is checked and installed.
    */
   readonly bindingsAfterCheckpoint: Set<string>
+  /** A checkpoint is bringing `domains`, until the answer is called: whoever asks what they hold waits for that (`LogSession.arrived`). */
+  bringing(domains: readonly string[]): () => void
   /** Bind every topic the authority bound that an engine does not run yet (`onBindings` first). */
   applyNewBindings(): Promise<void>
 }
@@ -201,6 +203,11 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
         session.domainSpecs.has(domain) && !session.checkpointBases.has(domain) && !(session.entries.known.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
+    const arrived = session.bringing(deferred)
+    /** What the checkpoints left unbound (refused, failed, or not to be installed) binds now, and nobody waits any more. */
+    const bindRest = async (): Promise<void> => {
+      try { if (deferred.filter(domain => session.bindingsAfterCheckpoint.delete(domain)).length > 0) await session.applyNewBindings() } finally { arrived() }
+    }
     let statements: Promise<number> | undefined
     try {
       const authCp = response.bestCheckpoints[AUTHORITY_DOMAIN] ?? null
@@ -217,6 +224,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       }
     } catch (err) {
       for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
+      arrived()
       throw err
     }
     // Whoever waits for it hears of its failure
@@ -230,17 +238,10 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     try {
       installing = (await options?.beforeCatchUp?.(response))?.installing
     } finally {
-      if (deferred.length > 0 && installing === undefined) {
-        for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
-        await session.applyNewBindings()
-      }
+      if (installing === undefined) await bindRest()
     }
-    // Still installing: what it leaves unbound (a refused or failed checkpoint) binds once it ends
-    if (deferred.length > 0 && installing !== undefined) {
-      void installing.catch(() => undefined).then(async () => {
-        if (deferred.filter(domain => session.bindingsAfterCheckpoint.delete(domain)).length > 0) await session.applyNewBindings()
-      }).catch(() => undefined)
-    }
+    // Still installing: the rest binds once that ends
+    if (installing !== undefined) void installing.catch(() => undefined).then(bindRest).catch(() => undefined)
     const pages = await Promise.all(Object.keys(response.deltaEntries).filter(domain => session.domainSpecs.has(domain)).map(async domain => {
       const cursor = response.cursors?.[domain]
       // The delta starts at this device's cursor, or past the checkpoint the answer offered: only

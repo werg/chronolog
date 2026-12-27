@@ -111,7 +111,7 @@ These were in 0.9.0 and earlier, as far as those had the code, and in anything b
   and the trusted modules are built with checks for overflow, so a sum that wraps ends them.
 - **The guards on sizes** passed what 64 bits refuse, with a bus term of 2^-95 or worse where we claim 2^-100. Tuples over all shards are counted in 64 bits, and `has_places` refuses a shard whose places don't fit into 32. We found no false proof from it.
 - **`size * n` in `live`** is a checked product. We found no program for which it would have wrapped.
-- **The environment:** a variable given twice counted once for the statement and once for the program. No list of a request may name anything twice. And `PWD` given or left out had one name for two runs.
+- **The environment:** a variable given twice counted once for the statement and once for the program. No list of a request may name anything twice. And `PWD` given or left out had one name for two runs; now nothing makes a `PWD` that wasn't given, and `proc_getcwd` says where a process is.
 
 Found by the same review in the next build, where runs read the log, and closed there (`e55de6de7`) before any of it came to main: the prover could give the fields of an answer in an order that the runtime doesn't show, and could give sealed content as it is stored, which the runtime opens or refuses; and the
 checker didn't look at whether a run was asked for with the log as files.

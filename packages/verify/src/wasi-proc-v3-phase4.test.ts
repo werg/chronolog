@@ -65,7 +65,7 @@ export default {
     const fn = ctx.config.derive.descriptors[0];
     const out = derive({
       fn,
-      inputs: { args: ['pure'], cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) },
+      inputs: { args: ['pure'], timeMs: 0, intentId: '0'.repeat(64) },
       context: {},
     });
     if (out.rejected) return { ok: false, code: out.rejected };
@@ -204,7 +204,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         host,
         store: new MemoryBytesStore(),
         syncIntervalMs: 0,
-        derive: { policy: { mode: 'execute' }, attest: false },
+        derive: { policy: { mode: 'execute' } },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
@@ -250,22 +250,22 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
-    const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }, attest: boolean) => {
+    const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }) => {
       const app = await LogApplicationSession.open({
         genesis,
         identity,
         host,
         store: new MemoryBytesStore(),
         syncIntervalMs: 0,
-        derive: { policy, attest: attest ? 'all' : false },
+        derive: { policy },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
       return app
     }
 
-    const writer = await open(alice, { mode: 'execute' }, true)
-    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
+    const writer = await open(alice, { mode: 'execute' })
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 })
 
     const std = await seedStandardModules(writer.cas)
     const progRef = await putWasmContinuationProgram(writer.cas, compiled, 'public')
@@ -444,22 +444,22 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
-    const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }, attest: boolean) => {
+    const open = async (identity: ReturnType<typeof createLogIdentity>, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: ReadonlySet<string>; threshold: number }) => {
       const app = await LogApplicationSession.open({
         genesis,
         identity,
         host,
         store: new MemoryBytesStore(),
         syncIntervalMs: 0,
-        derive: { policy, attest: attest ? 'all' : false },
+        derive: { policy },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
       return app
     }
 
-    const aliceApp = await open(alice, { mode: 'execute' }, true)
-    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, false)
+    const aliceApp = await open(alice, { mode: 'execute' })
+    const bobApp = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 })
 
     // Verify jetDiagnostics() API on LogApplicationSession
     expect(aliceApp.jetDiagnostics()).toEqual({ auditMode: false, registry: null })
@@ -626,7 +626,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     })
     const app = await LogApplicationSession.open({
       genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     await app.sync()
     const std = await seedStandardModules(app.cas)
@@ -752,7 +752,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => app.close())
     await app.sync()

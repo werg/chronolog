@@ -28,7 +28,6 @@ fn compiler_matches_rules_corpus_exact() {
         let wasm = chronolog_wasi_proof_core::host::base64_decode(case["wasmBase64"].as_str().unwrap()).unwrap();
         let inv = Invocation {
             args: vec!["corpus".into()],
-            cwd: "/mnt".into(),
             intent_id: "0".repeat(64),
             max_fuel: case["maxFuel"].as_u64().unwrap(),
             max_memory_bytes: case["maxMemoryBytes"].as_u64().unwrap(),
@@ -72,7 +71,7 @@ fn compiler_matches_all_runtime_cases_json_journals() {
         } else {
             let s = &case["scenario"];
             serde_json::json!({
-                "format": request::REQUEST_FORMAT, "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
+                "format": request::REQUEST_FORMAT, "module": s["module"], "args": s["args"], "env": {},
                 "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
                 "saltHex": "0".repeat(64), "placeHex": "", "byHex": "0".repeat(64),
             })
@@ -256,7 +255,7 @@ fn fork_clones_coroutine_directly_without_replay() {
 
 #[test]
 fn compile_speed_and_ir_density_smoke() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
     let tool = std::fs::read(dir.join("tool.wasm")).unwrap();
     let start = Instant::now();
     let compiled = compile_module(&tool, 16 * 1024 * 1024, false, TargetArch::Rv64Im).expect("compile tool.wasm");
@@ -295,7 +294,6 @@ fn a_program_that_loads_no_library_runs_like_with_the_linker() {
         let module = program(body);
         let of = || Invocation {
             args: vec!["counts".into()],
-            cwd: "/".into(),
             time_ms: 1_765_584_000_000,
             intent_id: "42".repeat(32),
             max_fuel: 100_000_000,

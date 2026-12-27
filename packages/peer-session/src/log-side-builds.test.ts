@@ -33,7 +33,7 @@ export default {
   query(state) { return state ?? []; }
 };`
 
-type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*' | ReadonlySet<string>; threshold: number }; attest?: false | 'all'; verify?: VerifySetting }
+type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*' | ReadonlySet<string>; threshold: number }; verify?: VerifySetting }
 const TRUST = { mode: 'trust', trustedSigners: '*', threshold: 1 } as const
 
 async function page(context: TestContext, pins?: (main: WasmContinuationProgram) => Record<string, WasmContinuationProgram>) {
@@ -62,7 +62,7 @@ async function page(context: TestContext, pins?: (main: WasmContinuationProgram)
     await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
     return identity
   }
-  const a = await device(owner, { policy: { mode: 'execute' }, attest: 'all' })
+  const a = await device(owner, { policy: { mode: 'execute' } })
   const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
   const main = await compileWasmContinuation(fixture('main.wasm'), { ...limits, allowWasi: true })
   const lib = (await putTreeDag(a.cas, Object.fromEntries(['liba.so', 'libb.so'].map(n => [n, fixture(n)])), 'public')).ref
