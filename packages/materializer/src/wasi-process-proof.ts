@@ -1,6 +1,6 @@
 import { isModuleRejection, WASM_TOO_COMPLEX_REJECTION } from './wasm-compile-budget.js'
 import { startsWithFloat } from './wasm-call-types.js'
-import { isDynamicMain } from './wasm-dynamic-linking.js'
+import { importsFunction, isDynamicMain } from './wasm-dynamic-linking.js'
 import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, principalOf, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import { claimNote } from '@chronolog/derivations'
 import { JetRegistry, ZERO_USAGE, type EntryStatement } from '@chronolog/kernel'
@@ -1308,7 +1308,7 @@ export async function adoptWasiProcessBatchProof(
     throw new Error('WASI_PROCESS_BATCH_MISMATCH')
   }
 
-  await checkProvedPrograms(cas, partition, matchedExecutables)
+  await checkProvedPrograms(cas, partition, matchedExecutables, 'sp1-rv64-wasi/v1')
   if (matchedStatement.outcome === 'exit' && !isInlineWasiProcV3Output(output)) throw new Error('WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE')
   return { statement: matchedStatement, output, observed, reads: observed }
 }
@@ -1931,14 +1931,21 @@ export interface AdoptedWasiProcess {
  * Refuses programs whose proved module isn't the one this runtime makes of them. Each is read, also
  * one said to be proved as it is: a guest can prove that a program with exceptions is refused, which
  * the runtime, lowering it, runs.
+ *
+ * SP1's guests may check other proofs (`zk_verify`), and show then that there is such a proof, not that the
+ * program was given it: a device that runs the program on what it was given may be told 0. Their journal
+ * doesn't say that they did, so no SP1 proof of a program that could is an answer.
  */
-export async function checkProvedPrograms(cas: ContentAddressedStore, partition: CasPartition | 'any', executables: readonly WasiProcessExecutable[]): Promise<void> {
+export async function checkProvedPrograms(
+  cas: ContentAddressedStore, partition: CasPartition | 'any', executables: readonly WasiProcessExecutable[], profile: WasiProcessProof['proof']['profile'] = 'risc0-wasi/v1',
+): Promise<void> {
   for (const e of executables) {
     const { wasmHash } = resolveExecutableIdentity(cas, e.package, partition, e.bin === '' ? undefined : e.bin)
     const program = await readBlobDag(cas, wasmHash, partition, { maxBytes: WASM_ENGINE_LIMITS.module_size })
     if (program === null) throw new Error('WASI_PROCESS_PROGRAM_MISSING')
     const made = wasiProcessProofModule(program)
     if (made.lowering !== e.lowering || casRef(made.lowering === undefined ? wasmHash : computeBlobDagHash(made.bytes)) !== e.module) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    if (profile === 'sp1-rv64-wasi/v1' && importsFunction(program, (module, name) => module === 'chronolog_proc' && name === 'zk_verify')) throw new Error('WASI_PROCESS_TAKES_PROOFS')
   }
 }
 
@@ -1979,7 +1986,7 @@ export async function adoptWasiProcessProof(
   // Bound first, then verified: the verifier is loaded only for a proof that names this run
   const verdict = await verifyWasiProcessProof(cas, proof, { ...options, expect: { module: root.module, invocation } })
   // Only now the programs: reading and lowering up to 256 of them is work nobody without a valid proof may ask for
-  await checkProvedPrograms(cas, partition, executables)
+  await checkProvedPrograms(cas, partition, executables, proof.proof.profile)
   // A proven output must be the one this runtime records for the run: posix/v1 writes inline.
   if (verdict.statement.outcome === 'exit' && !isInlineWasiProcV3Output(verdict.output!)) throw new Error('WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE')
   const observed = verdict.reads!

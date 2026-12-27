@@ -267,6 +267,9 @@ proofs the run checked (`proofs`), and `chronolog-wasi-prover` checks each of th
 
 - **By which image.** Image 0 means the reference image, which a guest can't know of itself. Its journal names the one it was told (`reference`), and that is right only if it is the checker's own. The
   other proof's journal, if it is a sealed one, has to name the same.
+- **SP1: that there is such a proof, not that the program held it.** An SP1 guest checks another proof by what it says and by which key. Something else could have stood in the receipt's place, and a device that runs the
+  program would then get 0. SP1's journal doesn't say that proofs were taken, so an SP1 proof of a program that imports `zk_verify` is no answer to a derivation: adopting it is refused (`WASI_PROCESS_TAKES_PROOFS`) and the
+  device runs the program. `verifyWasiProcessProof` and `zk verify` check it as before.
 - **Only proofs that hold.** No guest can show that there is no proof. Where a device would answer 0 or -3, the run isn't provable (`WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify`). The same goes
   for SP1's receipts and for a public run, whose journal has no place for the image.
 - **What it shows.** The receipt ends in the recursion program `resolve` and not in `join`, so it tells that other proofs were checked. How many and which, it doesn't. A program shows of them what it

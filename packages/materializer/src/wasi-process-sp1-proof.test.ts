@@ -383,8 +383,10 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
       },
       receipt: fx.receipt, journal: fx.journalText, executables: run.invocation.executables, output: run.output, reads: run.observed,
     })
-    const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, { trustedJetImages: new Set([fx.vkHex]) })
-    expect(adopted.output).toMatchObject({ exitCode: 0, stdout: 'zk_verify=1\n' })
+    const trusted = { trustedJetImages: new Set([fx.vkHex]) }
+    expect((await verifyWasiProcessProof(cas, proof, trusted)).output).toEqual(run.output)
+    // It shows that the notes were proved, and not that this is what the program was handed: no answer for a device that would run it
+    await expect(adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, trusted)).rejects.toThrow('WASI_PROCESS_TAKES_PROOFS')
   }, 120_000)
 
   it('in-OS zk command verifies SP1 reference, SP1 Mode B (--vk), and recursive SP1 batch bundles', async () => {
@@ -690,8 +692,10 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
       },
       receipt: fx.receipt, journal: fx.journalText, executables: run.invocation.executables, output: run.output, reads: run.observed,
     })
-    const adopted = await adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, { trustedJetImages: new Set([fx.vkHex]) })
-    expect(adopted.output).toMatchObject({ exitCode: 0, stdout: '100\n' })
+    const trusted = { trustedJetImages: new Set([fx.vkHex]) }
+    expect((await verifyWasiProcessProof(cas, proof, trusted)).output).toEqual(run.output)
+    // It shows that the notes were proved, and not that this is what the program was handed: no answer for a device that would run it
+    await expect(adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof, trusted)).rejects.toThrow('WASI_PROCESS_TAKES_PROOFS')
   }, 120_000)
 
   it('verifies heavy multi-shard Rust sorting workload (heavy-sum-sort 32 KiB, 10.6M Wasm fuel)', async () => {

@@ -50,6 +50,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - A process that is kept in memory after steps that saved none goes on where the image they were made again from is gone: another session in the same thread, or one's own store after a cleanup. Its log waited for content that nobody has.
 - **Proofs of process runs wait for the next release.** The rules of metering changed, and the pinned provers and verifiers are still those of the old ones: a proof of a run (RISC Zero or SP1) can't be made or checked with
   this version, nor can what relies on a sealed proof (`private-state`, `run-axioms`, `kept-code`, `root-follows`, `private-history`). Running programs and logs without proofs is as before. A run that watches files can't be proved yet.
+- An SP1 proof of a run that can check other proofs (`zk_verify`) no longer stands in for running it (`WASI_PROCESS_TAKES_PROOFS`). It shows that such a proof exists, not that the program was given it, so a device that
+  adopted it could end up with another result than one that ran the program.
 - **Breaking:** the protocol's number is 5.
 
 ### On-log modules
