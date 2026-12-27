@@ -14,8 +14,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { chromium, firefox, webkit, type Browser } from '@playwright/test'
 import { build } from 'esbuild'
@@ -38,8 +37,7 @@ const workspace = resolve(import.meta.dirname, '..')
 const { outputFiles } = await build({ entryPoints: ['tools/lib/paused-reads-worker.ts'], absWorkingDir: workspace, tsconfig: resolve(workspace, 'tsconfig.base.json'),
   bundle: true, format: 'esm', platform: 'browser', target: 'es2022', external: ['module', 'binaryen'], write: false, logLevel: 'error' })
 const workerCode = outputFiles[0]!.contents
-const materializer = createRequire(join(workspace, 'packages/materializer/package.json'))
-const quickjs = await readFile(join(dirname(materializer.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json')), 'dist/emscripten-module.wasm'))
+const quickjs = await readFile(join(workspace, 'packages/materializer/wasm/quickjs.wasm'))
 
 /** The device's Worker, and `onDevice` for one method of it at a time. */
 const PAGE = `<!doctype html><meta charset="utf-8"><title>Paused reads</title><script>
@@ -71,7 +69,7 @@ const server = createServer((request, response) => {
     } else if (path === '/worker.js') {
       response.setHeader('Content-Type', 'text/javascript')
       response.end(workerCode)
-    } else if (path === '/emscripten-module.wasm') {
+    } else if (path === '/wasm/quickjs.wasm') {
       response.setHeader('Content-Type', 'application/wasm')
       response.end(quickjs)
     } else if (path === '/setup') response.end(setup)

@@ -13,6 +13,9 @@ import { casRef, computeBlobDagHash } from '@chronolog/records'
 /** The most bytes a program body may carry inline in a fact. */
 export const PROGRAM_INLINE_MAX_BYTES = 256 * 1024
 
+/** The most bytes of a program body (the profile of pinned programs caps their memory anyway). */
+export const PROGRAM_MAX_BYTES = 16 << 20
+
 /** The content address of a program body (`cas:sha256-<hex>` of its blob DAG). */
 export function programRef(bytes: Uint8Array): string {
   return casRef(computeBlobDagHash(bytes))

@@ -15,6 +15,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
+  QUICKJS_INTERPRETER_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   admitAs,
@@ -100,7 +101,7 @@ describe('page-log authority: its root and its stored rows change by what a fact
           creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
           creatorAccountId: 'acct:owner',
           authorityRules: STANDARD_AUTHORITY_RULES_REF,
-          roles: STANDARD_ROLES_REF,
+          roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
           grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }, { subject: '@anyone', role: 'reader', target: 'page' }],
           trustedIssuers: [],
           maxAttestationSkewMs: 300_000,

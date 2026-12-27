@@ -74,7 +74,7 @@ A topic's binding (`bindTopic`, a fact of the authority domain) names its progra
 - `module`: an import alias or a `cas:sha256-<64-hex>` reference, with an optional `exportName` and `config`.
 - `imports`: map of bare module specifiers to `cas:sha256-<64-hex>` hashes in CAS (either single-file leaf modules or `chronolog-pkg/v1` Merkle-DAG packages).
 
-The JS engine and the Chronolog host semantics are pinned (`quickjs-ng@0.32.0-chronolog.4`), as are the builtins (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`). Runtime semantics are never inferred from an outer package version.
+The JS engine is pinned by the hash of its bytes and prelude, which name the host bridge they are written for ([interpreters](SOVEREIGN_DOMAINS.md#interpreters-of-javascript-reducers)). So are the builtins, by their ids (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`). Runtime semantics are never inferred from an outer package version.
 
 Execution invariants:
 - Fresh `QuickJSContext` per `reduce()`, `query()`, `describe()` and `derive()` invocation with deep-frozen inputs (`state`, `tx`, `ctx.config`, `ctx.topic()` and `ctx.query()` results). `ctx.logId` is the log ID for log-bound calls and `null` for standalone derivations. Nested topic queries run against the invocation's visible working state, including earlier updates of the same transaction.

@@ -14,6 +14,7 @@ import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import { shownCheck } from './shown-check.js'
+import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 export const MIN = 60_000, HOUR = 60 * MIN, START = 1_000_000 * MIN
 export const LOG = 'd'.repeat(64)
@@ -43,7 +44,7 @@ export const wholeCheck: AuthorityCheck = { ...shownCheck(() => null), decides: 
 export function page(overrides?: Partial<AuthorityGenesis>, check: AuthorityCheck = wholeCheck, service?: LogPrincipalIdentity) {
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
   const genesis: AuthorityGenesis = {
-    logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex, service?.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+    logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex, service?.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [], trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000, ...overrides,
   }
   let regs = AuthorityRegisters.initial(genesis)

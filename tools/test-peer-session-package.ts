@@ -42,8 +42,8 @@ const metadata = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'u
 }
 assert.equal(metadata.dependencies['better-sqlite3'], undefined, 'package must have zero better-sqlite3 native dependency')
 assert.equal(metadata.dependencies['quickjs-emscripten-core'], '0.32.0')
-assert.equal(metadata.dependencies['@jitl/quickjs-ng-wasmfile-release-sync'], '0.32.0')
 assert.ok(metadata.exports['./sqlite-cas.wasm'])
+assert.ok(metadata.exports['./quickjs.wasm'])
 assert.ok(metadata.exports['./log-service'])
 assert.ok(metadata.exports['./effects'])
 assert.ok(metadata.exports['./reducer-types'])

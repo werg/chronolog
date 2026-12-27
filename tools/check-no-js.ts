@@ -18,6 +18,8 @@ export const PROGRAMS_PROJECT = 'tsconfig.programs.json'
 /** Non-program JavaScript files explicitly allowlisted as generated output, historical byte-pinned fixtures, or config glue. */
 export const ALLOWED_GLUE: ReadonlyMap<string, string> = new Map([
   ['packages/sqlite-cas/wasm/sqlite-cas.mjs', 'Emscripten generated output (tools/build-sqlite-cas.ts)'],
+  ['packages/materializer/wasm/quickjs.mjs', 'Emscripten generated output (tools/pin-quickjs.ts)'],
+  ['packages/materializer/wasm/quickjs-ffi.mjs', 'the interface of quickjs-emscripten 0.32.0, as its package has it (tools/pin-quickjs.ts)'],
   ['test/fixtures/registry/b73a4cd.mjs', 'historical released registry program fixture, kept byte-for-byte'],
   ['eslint.config.mjs', 'ESLint flat config glue'],
 ])

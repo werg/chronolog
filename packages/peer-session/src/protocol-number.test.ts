@@ -23,7 +23,7 @@ const cleanups: (() => unknown)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close() })
 
 /** What two builds have to agree on, as recorded for one number. */
-const RECORDED = { protocol: 6, digest: 'c255562821aad0d3d7e0e9b6918483354ab3f5cdaf13488bcda2a8ac10c54cd0' }
+const RECORDED = { protocol: 6, digest: '66ea82244f9164cac1e47497a7217e54e08d2348002e74d26e525ab9d92a271d' }
 
 it('has another number once anything two builds must agree on is another', () => {
   const seed = new Uint8Array(32).fill(7)
@@ -34,6 +34,7 @@ it('has another number once anything two builds must agree on is another', () =>
   const [seal] = sealEntries([entryId(head, entryRoot(seed, parts))], seed), entry = { head, seed, parts, seal: seal! }
   const digest = bytesToHex(sha256Sync(concatBytes(
     file('packages/state-tree/vectors/tree-v1.json'),
+    file('packages/kernel/vectors/genesis-v1.json'),
     file('packages/peer-session/vectors/statements-v1.json'),
     file('test/fixtures/sequence/headers.json'),
     file('test/fixtures/sequence/rules-age.json'),

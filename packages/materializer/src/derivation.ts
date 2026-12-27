@@ -74,6 +74,8 @@ export interface EvaluateDerivationOptions {
   readonly cas: ContentAddressedStore
   /** Required only by the built-in `quickjs-inline` profile. */
   readonly sandbox?: ReducerSandbox
+  /** The interpreter that runs `quickjs-inline` (default: the one this device was built with). The derivation doesn't name it, so nothing is remembered of a run under a named one. */
+  readonly interpreter?: string
   readonly partition?: CasPartition
   readonly memo?: DerivationMemoCache
   readonly skipMemo?: boolean
@@ -102,7 +104,7 @@ export interface DerivationEvalResult {
 type VerifiedOutput = { output: string; sandbox: ReducerSandbox | undefined; runner: DerivationRunner | undefined }
 const verifiedMemo = new WeakMap<DerivationMemoCache, Map<string, VerifiedOutput>>()
 
-const EVALUATE_DERIVATION_OPTIONS = optionKeys<EvaluateDerivationOptions>()(['drvRefOrHash', 'cas', 'sandbox', 'partition', 'memo', 'skipMemo', 'runners', 'imports', 'saltKeys'])
+const EVALUATE_DERIVATION_OPTIONS = optionKeys<EvaluateDerivationOptions>()(['drvRefOrHash', 'cas', 'sandbox', 'interpreter', 'partition', 'memo', 'skipMemo', 'runners', 'imports', 'saltKeys'])
 
 export async function evaluateDerivation(options: EvaluateDerivationOptions): Promise<DerivationEvalResult> {
   assertKnownOptions(options, EVALUATE_DERIVATION_OPTIONS, 'evaluateDerivation')
@@ -117,7 +119,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   const registrations = drv.profile === 'wasi-cas-v1' ? options.runners?.[drv.profile] : undefined
   const runner = registrations?.[drv.fn] ?? registrations?.['*']
   const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0
-  const memoEligible = !hasCustomImports
+  const memoEligible = !hasCustomImports && options.interpreter === undefined
   const local = options.memo === undefined ? undefined : verifiedMemo.get(options.memo)?.get(drvHash)
   if (memoEligible && !options.skipMemo && local !== undefined && local.sandbox === options.sandbox && local.runner === runner && await options.cas.ensureLoaded(local.output, partition)) {
     return { drvHash, drvRef: casRef(drvHash), outputHash: local.output, outputRef: casRef(local.output), fromCache: true }
@@ -153,6 +155,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
         imports: { ...STANDARD_MODULE_IMPORTS, ...(options.imports ?? {}), ...fnPinnedStdImports, __builder__: drv.fn },
         builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
         moduleSpecifier: '__builder__',
+        ...(options.interpreter === undefined ? {} : { interpreter: options.interpreter }),
         exportName: 'default',
         method: 'derive',
         logId: null,

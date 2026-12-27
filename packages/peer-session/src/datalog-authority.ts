@@ -91,7 +91,7 @@ import {
   withSegment,
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, REDUCER_SANDBOX_PROFILE, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { type SequenceChain, isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
 import { workerOf, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
 import { DEFAULT_GUEST_LIMITS, deviceSubjectOf, isSetting, kindsOf, principalOfSubject, validSeal, type SettingName } from './authority-values.js'
@@ -227,6 +227,8 @@ export interface AuthorityGenesis {
   readonly authorityRules: string
   /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
   readonly roles: string
+  /** The interpreter of JavaScript reducers the log starts with (a CAS ref). */
+  readonly interpreter: string
   /**
    * What the page grants from its start, besides the creator's `owner` grant on the page (to its
    * account when it has one, else to its key): a signed-in page grants `@signed-in`, an open page
@@ -2874,6 +2876,7 @@ export class AuthorityRegisters {
       r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
     }
     for (const [name, entry] of STANDARD_REGISTRY) r.registry.set(name, [{ from: GENESIS_POSITION, ...entry }])
+    r.registry.set(DEFAULT_INTERPRETER, [{ from: GENESIS_POSITION, registry: 'interpreter', ref: genesis.interpreter, profile: REDUCER_SANDBOX_PROFILE }])
     // A sequence verifier only where a domain starts under it
     for (const d of domains) {
       const entry = isSequencePolicy(d.finality.policy) ? SEQUENCE_REGISTRY.get(d.finality.verifier) : undefined

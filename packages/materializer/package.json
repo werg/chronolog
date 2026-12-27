@@ -9,6 +9,7 @@
     "./reducer-host": "./src/reducer-host.ts",
     "./reducer-host-local": "./src/reducer-host-local.ts",
     "./quickjs-sandbox": "./src/quickjs-sandbox.ts",
+    "./quickjs-interpreter": "./src/quickjs-interpreter.ts",
     "./sandbox-errors": "./src/sandbox-errors.ts",
     "./receipt-verifier-artifact": "./src/receipt-verifier-artifact.ts",
     "./machine-bridge": "./src/machine-bridge.ts",
@@ -36,6 +37,7 @@
     "./fuel": "./src/fuel.ts",
     "./sqlite-driver": "./src/sqlite-driver.ts",
     "./engine.wasm": "./wasm/engine.wasm",
+    "./quickjs.wasm": "./wasm/quickjs.wasm",
     "./reducer-env": "./reducer-env.d.ts"
   },
   "dependencies": {
@@ -47,7 +49,6 @@
     "@chronolog/prolly": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*",
-    "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
     "binaryen": "123.0.0",
     "quickjs-emscripten-core": "0.32.0"
   }

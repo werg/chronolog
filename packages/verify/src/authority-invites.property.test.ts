@@ -6,6 +6,7 @@ import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES,
+  QUICKJS_INTERPRETER_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   admitAs,
@@ -43,7 +44,7 @@ const CAPS = ['read', 'write', 'decide', 'courier', 'admit', 'bind', 'anchor', '
 const capsOfRole = (r: string): readonly string[] => STANDARD_ROLES.find(d => d.name === r)!.caps
 const genesisWith = (grants: GenesisGrant[]): AuthorityGenesis => ({
   logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
-  authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants,
+  authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants,
   trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
 })
 

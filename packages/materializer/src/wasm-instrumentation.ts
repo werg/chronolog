@@ -655,6 +655,12 @@ export interface WasmInstrumentationOptions {
    * process that is stopped and resumed saves its first memory only.
    */
   readonly fixedMemories?: boolean
+  /**
+   * An interpreter of reducers (`quickjs-interpreter.ts`), whose imports and exports the caller has checked: it takes its memory
+   * and its host functions from the bridge and has a start function, which runs before the host can set the counter. So the counter
+   * begins with this many instructions.
+   */
+  readonly interpreter?: { readonly instructions: bigint }
   /** How deep calls may nest. `WASM_MAX_CALL_DEPTH`, or more for an engine that keeps the program's frames off its own stack. */
   readonly maxCallDepth?: number
 }
@@ -878,13 +884,14 @@ function rewriteWasm(
         const allowedSide = side && mod === 'env' && kind === 0
         const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 &&
           (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))
+        if (options.interpreter !== undefined && kind === 0x02) { memoryLimits(s); continue }
         if (policy.native && kind === 0x02) {
           const limits = memoryLimits(s)
           rewritten?.push(body.subarray(importStart, headerEnd), limits)
           continue
         }
         if (!allowedChronolog && !allowedWasi && !allowedProc && !allowedExt && !allowedDl && !allowedSide &&
-            !(policy.native && kind === 0x00)) {
+            !((policy.native || options.interpreter !== undefined) && kind === 0x00)) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
         const type = s.u32()
@@ -966,7 +973,7 @@ function rewriteWasm(
         }
       }
     } else if (id === 8) {
-      if (!policy.native) throw new WasmModuleRejectedError('start_function')
+      if (!policy.native && options.interpreter === undefined) throw new WasmModuleRejectedError('start_function')
       startFunction = s.u32()
     } else if (policy.forbidFloats && (id === 9 || id === 11)) {
       // Inspect active segment offsets and element expressions, skipping opaque data bytes.
@@ -1060,7 +1067,7 @@ function rewriteWasm(
   const depthGlobal = fuelGlobal + 1
   const growGlobal = fuelGlobal + 2
   const globalIndex = (index: number): number => side && index >= importedGlobals ? index + 3 : index
-  const newGlobalEntries = side ? [] : [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
+  const newGlobalEntries = side ? [] : [[0x7e, 0x01, 0x42, ...encodeS64(options.interpreter?.instructions ?? 0n), 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
   const exportEntry = (name: string, globalIndex: number): number[] => {
     const bytes = utf8(name)
     return [...encodeU32(bytes.byteLength), ...bytes, 0x03, ...encodeU32(globalIndex)]

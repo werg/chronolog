@@ -1655,7 +1655,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   /** Remember the program a call ran, for workers still to come. */
   ran(sandbox: WorkerSandbox, input: ReducerInvocationInput): void {
     if (this.#options.spawn === undefined) return
-    const key = JSON.stringify([input.moduleSpecifier, input.exportName, input.casPartition, input.maxMemoryBytes])
+    const key = JSON.stringify([input.moduleSpecifier, input.exportName, input.casPartition, input.maxMemoryBytes, input.interpreter ?? null])
     // Newest last; the same name under another import map is another version, which took its place
     this.#ran.delete(key)
     this.#ran.set(key, { sandbox, program: programOf(input) })

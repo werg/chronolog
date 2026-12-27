@@ -163,7 +163,7 @@ export class DeriveKeyMemo {
  */
 export interface DeriveView {
   readonly topics: Readonly<Record<string, JsonValue>>
-  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean; readonly imports?: Readonly<Record<string, string>> }>> | undefined
+  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean; readonly imports?: Readonly<Record<string, string>>; readonly interpreter?: string }>> | undefined
   readonly imports: Readonly<Record<string, string>>
 }
 
