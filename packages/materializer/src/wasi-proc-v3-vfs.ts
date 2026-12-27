@@ -4,7 +4,7 @@ import { getProllyValueNodeSync, prollyRangeNodesSync, rangeProllyKeysSync } fro
 import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
   CasContentInvalidError, casRef, computeBlobDagHash, contentListNodes, MerklePageFile, openBlobDagSync, openContentList, parseCasRef,
-  type BlobDagReader, type CasPartition, type ContentAddressedStore, type ContentList, type MerklePageSize,
+  type BlobDagReader, type CasNode, type CasPartition, type ContentAddressedStore, type ContentList, type MerklePageSize,
 } from '@chronolog/records'
 import { packageNodeOf, treeNodeOf } from './decoded-nodes.js'
 import { PagedFile, type PagedFileStore, type StagedContent, type StagedFile, type StoredContent, type StoredFile } from './paged-file.js'
@@ -663,9 +663,19 @@ function after(all: readonly string[], root: string): readonly string[] | null {
   return at < 0 ? null : [...all.slice(at + 1), ...all.slice(0, at)]
 }
 
+/** What `node` links. A package's or a tree's links are in no order that means anything, so there its files come first, by path. */
+function linksByPath(node: CasNode): readonly string[] {
+  let files = packageNodeOf(node)?.files
+  if (files === undefined) try { files = treeNodeOf(node).entries } catch { return node.links }
+  return [...new Set([...Object.values(files).map(parseCasRef), ...node.links])]
+}
+
 /** The stops of one run that load only what it faulted on; each later one also reads ahead (`FaultReadAhead`). */
 const FAULTS_WITHOUT_READ_AHEAD = 4
 const FIRST_READ_AHEAD_BYTES = 256 * 1024
+/** What a run that goes on where it paused may have read ahead for nothing: this much, and as many times what it made use of. */
+const UNUSED_AHEAD_BYTES = 1024 * 1024
+const UNUSED_AHEAD_TIMES = 3
 
 /**
  * A run starts again for what it faulted on, so one that reads many small files one after another
@@ -673,11 +683,18 @@ const FIRST_READ_AHEAD_BYTES = 256 * 1024
  * run may read next, twice as much as the stop before: the drive's index and entries, and the
  * content of the files that follow the one it faulted on (in path order, then from the start), the
  * other libraries on its search path, or the rest of the package or tree that holds it. The number of stops grows with the logarithm of
- * what a run reads. Like every load, it changes when a run ends, never what it answers.
+ * what a run reads. A stop that only pauses the run costs it one read and none of its work, so there the read-ahead grows
+ * with what the run makes use of: a program that reads a few files here and there of a large installation (a Node program
+ * its modules) would otherwise have all of it loaded, at every step. Like every load, it changes when a run ends, never
+ * what it answers.
  */
 export class FaultReadAhead {
   #stops = 0
   #reading = false
+  #ahead = 0
+  readonly #usedBefore: number
+  /** The content that each entry of the drive names, by the entry: they are looked through at each stop. */
+  readonly #contentOf = new Map<string, string | null>()
   /** Nodes that may hold what a stop is for, and were not held themselves yet: the packages, then what the run stopped for. */
   #holders: string[]
   /** What the held ones link, by each link: a run stops hundreds of times, and there are hundreds of packages. */
@@ -694,25 +711,35 @@ export class FaultReadAhead {
   ) {
     this.#holders = Object.values(packages).map(parseCasRef)
     this.#ofPackages = new Set(this.#holders)
+    this.#usedBefore = cas.aheadRead
   }
 
   /**
    * After a stop's own load (`loadWasiFault`): what it reads ahead, one stop's at a time. It never fails a run: what is wrong here, the
-   * run finds itself if it reads it. A run that starts again waits for it, one that goes on where it paused does not.
+   * run finds itself if it reads it. A run that starts again waits for it, one that goes on where it paused (`paused`) does not.
    */
-  async after(error: MissingDependencyError): Promise<void> {
+  async after(error: MissingDependencyError, paused = false): Promise<void> {
     const root = error instanceof MissingContentTreeError ? error.treeRoot : error.hash
     this.#holders.push(root)
     if (++this.#stops <= FAULTS_WITHOUT_READ_AHEAD || this.#reading) return
+    let bytes = FIRST_READ_AHEAD_BYTES * 2 ** Math.min(this.#stops - FAULTS_WITHOUT_READ_AHEAD - 1, 20)
+    if (paused) {
+      const used = this.cas.aheadRead - this.#usedBefore
+      bytes = Math.min(bytes, UNUSED_AHEAD_BYTES + (1 + UNUSED_AHEAD_TIMES) * used - this.#ahead)
+      if (bytes <= 0) return
+    }
     this.#reading = true
-    const bytes = FIRST_READ_AHEAD_BYTES * 2 ** Math.min(this.#stops - FAULTS_WITHOUT_READ_AHEAD - 1, 20)
     try {
       let next = this.#next(root)
       if (next === null && this.treeRoot !== null) {
-        await this.cas.readAhead([this.treeRoot], this.partition, bytes)
+        // The run has looked up the file it stopped for, so what the drive's index has around it is held
         next = after(this.#driveContents(), root)
+        if (next === null) {
+          this.#ahead += await this.cas.readAhead([this.treeRoot], this.partition, bytes)
+          next = after(this.#driveContents(), root)
+        }
       }
-      if (next !== null && next.length > 0) await this.cas.readAhead(next, this.partition, bytes)
+      if (next !== null && next.length > 0) this.#ahead += await this.cas.readAhead(next, this.partition, bytes)
     } catch { /* read when it is asked for */ } finally { this.#reading = false }
   }
 
@@ -721,9 +748,11 @@ export class FaultReadAhead {
     this.#holders = this.#holders.filter(hash => {
       const node = this.cas.getSyncView(hash, this.partition)
       if (node === null) return true
+      if (node.links.length === 0) return false
       const lib = this.#ofPackages.has(hash) ? packageNodeOf(node)?.tool?.libRoot : undefined
       if (lib !== undefined) this.#libraries.add(parseCasRef(lib))
-      for (const link of node.links) if (!this.#beside.has(link)) this.#beside.set(link, node.links)
+      const held = linksByPath(node)
+      for (const link of held) if (!this.#beside.has(link)) this.#beside.set(link, held)
       return false
     })
     // A search path is looked through one library after another (Python's, for a module or a
@@ -748,11 +777,15 @@ export class FaultReadAhead {
       else if (node.kind === 'branch') for (const child of node.children) visit(child.casHash)
       else if (node.kind === 'leaf') {
         for (const { valueHash } of node.entries) {
-          const value = this.cas.getSyncView(valueHash, this.partition)
-          if (value === null) { out.push(valueHash); continue }
-          const entry = JSON.parse(decodeUtf8(value.bytes)) as VfsEntry
-          const content = entry.pageRoot ?? contentRef(entry)
-          if (content !== null && CAS_REF_RE.test(content)) out.push(parseCasRef(content))
+          let content = this.#contentOf.get(valueHash)
+          if (content === undefined) {
+            const value = this.cas.getSyncView(valueHash, this.partition)
+            if (value === null) { out.push(valueHash); continue }
+            const entry = JSON.parse(decodeUtf8(value.bytes)) as VfsEntry, ref = entry.pageRoot ?? contentRef(entry)
+            content = ref !== null && CAS_REF_RE.test(ref) ? parseCasRef(ref) : null
+            this.#contentOf.set(valueHash, content)
+          }
+          if (content !== null) out.push(content)
         }
       }
     }

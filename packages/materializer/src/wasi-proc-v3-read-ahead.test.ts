@@ -4,7 +4,7 @@
 // logarithm of what it reads (as in a one-shot run: wasi-proc-v3-repeated-work.test.ts). The
 // same step run again, as an operation is after its preview, loads what it needs before it begins.
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
-import { computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
+import { computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -99,14 +99,49 @@ it('looks at each package once, however often the run stops', async () => {
   const trees = await Promise.all(numbered(100, async (_, i) => [`t${i}`, (await putTreeDag(cas, { a: content(2 * i), b: content(2 * i + 1) }, 'public')).ref] as const))
   const ahead: (readonly string[])[] = []
   let looks = 0
-  const counted: ContentAddressedStore = Object.assign(Object.create(cas) as ContentAddressedStore, {
-    getSyncView: (...asked: Parameters<typeof cas.getSyncView>) => { looks++; return cas.getSyncView(...asked) },
+  const look = cas.getSyncView.bind(cas)
+  Object.assign(cas, {
+    getSyncView: (...asked: Parameters<typeof look>) => { looks++; return look(...asked) },
     readAhead: (roots: readonly string[]) => { ahead.push(roots); return Promise.resolve(0) },
   })
-  const faults = new FaultReadAhead(counted, 'public', null, Object.fromEntries(trees))
+  const faults = new FaultReadAhead(cas, 'public', null, Object.fromEntries(trees))
   for (let i = 0; i < 100; i++) await faults.after(new MissingDependencyError(computeBlobDagHash(content(2 * i)), 'cas'))
   // The first four stops read nothing ahead, and each other the file beside its own
   expect(ahead).toHaveLength(96)
   expect(ahead.at(-1)).toContain(computeBlobDagHash(content(199)))
   expect(looks).toBeLessThan(400)
+})
+
+it('a run that pauses for each file it lacks reads ahead what it makes use of, and not all that lies beside it', async () => {
+  const store = new MemoryBytesStore(), SIZE = 16 * 1024, FILES = 1500
+  const body = (i: number): Uint8Array => new Uint8Array(SIZE).fill(i % 251).map((v, at) => at < 4 ? i >>> (8 * at) : v)
+  const tree = await putTreeDag(new ContentAddressedStore({ store }), Object.fromEntries(numbered(FILES, (name, i) => [name, body(i)])), 'public')
+  /** The files `order` read one after another, each stopped for when it is not held: how many stops, and what was loaded for them. */
+  const read = async (order: readonly number[], paused: boolean): Promise<{ readonly stops: number; readonly loaded: number }> => {
+    const cas = new ContentAddressedStore({ store }), release = cas.retainReads({ wholeTrees: true }), readAhead = cas.readAhead.bind(cas)
+    let loaded = 0
+    Object.assign(cas, { readAhead: async (...asked: Parameters<typeof readAhead>) => { const bytes = await readAhead(...asked); loaded += bytes; return bytes } })
+    const faults = new FaultReadAhead(cas, 'public', null, { t: tree.ref })
+    expect(await cas.ensureLoaded(parseCasRef(tree.ref), 'public', { prefetch: false })).toBe(true)
+    let stops = 0
+    for (const i of order) {
+      const hash = computeBlobDagHash(body(i))
+      if (cas.getSyncView(hash, 'public') !== null) continue
+      stops++
+      await cas.ensureLoaded(hash, 'public', { prefetch: false })
+      await faults.after(new MissingDependencyError(hash, 'cas'), paused)
+    }
+    release()
+    return { stops, loaded }
+  }
+  const all = Array.from({ length: FILES }, (_, i) => i), scattered = Array.from({ length: 60 }, (_, i) => i * 7919 % FILES)
+  // One after another: a few stops for all of them
+  expect((await read(all, true)).stops).toBeLessThan(20)
+  // Here and there: at most the allowance and a few times what was used of it, of the 24 MB beside them
+  const some = await read(scattered, true)
+  expect(some.stops).toBeGreaterThan(5)
+  expect(some.loaded).toBeLessThan(6 * 1024 * 1024)
+  // A run that starts again for each has its work to lose, and so loads more for fewer stops
+  const again = await read(scattered, false)
+  expect(again.stops).toBeLessThan(some.stops)
 })
