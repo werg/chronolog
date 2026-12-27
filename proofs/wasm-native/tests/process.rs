@@ -389,8 +389,8 @@ fn a_turn_ends_where_it_is_over() {
             (drop (call $write (i32.const 1) (i32.const 64) (i32.const 1) (i32.const 72))))
           (func (export "_start") (local $n i32)
             (drop (call $fork (i32.const 0) (i32.const 16)))
-            (if (i32.eqz (i32.load (i32.const 16))) (then (call $say (i32.const 1)) (call $exit (i32.const 0))))
             (loop $l (local.set $n (i32.add (local.get $n) (i32.const 1))) (br_if $l (i32.lt_u (local.get $n) (i32.const 10))))
+            (if (i32.eqz (i32.load (i32.const 16))) (then (call $say (i32.const 1)) (call $exit (i32.const 0))))
             (call $say (i32.const 0))
             (drop (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)))))"#,
     )
