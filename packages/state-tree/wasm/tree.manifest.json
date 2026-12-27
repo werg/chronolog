@@ -4,7 +4,6 @@
   "target": "wasm32-unknown-unknown",
   "flags": "-C target-feature=+simd128,+bulk-memory",
   "sources": [
-    "rust/core/Cargo.lock",
     "rust/core/Cargo.toml",
     "rust/core/tree-wasm/Cargo.toml",
     "rust/core/tree-wasm/src/lib.rs",
@@ -25,7 +24,7 @@
     "rust/core/tree/src/store.rs",
     "rust/core/tree/src/witness.rs"
   ],
-  "sourceSha256": "acb6307c0ad3bdf9efb04310c79627e23d4e8bcc21b174e6cde1e90d248588f9",
+  "sourceSha256": "669ea8cce6e01ec0936e116d234cc4920096822357b3137a6d678bb1365431b4",
   "wasmSha256": {
     "tree": "cf9d8c1d2fd5186353ffea8fccf4382ae48269f90feb27f71cbb2c69e37cb1e3",
     "tree-check": "7182ae0c998ff5ba8f945e2145aa1ea9f182669f675b86eecca774dd84ff18b9"

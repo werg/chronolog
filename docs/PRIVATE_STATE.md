@@ -22,6 +22,7 @@ await app.session.bindTopic({ topic: 'purse', module: STANDARD_MODULE_IMPORTS['c
 | Command | |
 |---|---|
 | `advance { proof, says? }`, `spend { proof, says? }` | `proof` is a blob: the bundle of a hidden run's proof. `says` are public words that the proof was made for, such as whom a payment is for |
+| `advance { run, says? }`, `spend { run, says? }` | says what a run came to before its proof is there. The state has it under `unproven`, by its author, and doesn't move |
 | `add { notes }` | puts in notes without a proof, for whoever holds the capability `adds`. What a note is worth is then that person's word |
 
 A proof counts if the run is by `program`, ended well, and was made **for this topic, by this author and for these words**. So nobody can hand in somebody else's proof, and it can't be used in another topic. It counts once:
@@ -110,12 +111,19 @@ puts that key into `members` has to have checked its maker's quote, and nothing 
 ## The owner's side
 
 ```js
-import { advanceInput, privateHead, privateStateRun } from '@chronolog/peer-session/private-state'
+import { advanceInput } from '@chronolog/peer-session/private-state'
 
-const run = privateStateRun({ log, topic: 'purse', author, says })
-// A run of the program with `run.args`, this input, a fresh salt and `run.place`. Its proof opens `run.opens`
-const stdin = advanceInput({ key, state, nextKey, asks })
+const { said, shown, proven } = await app.privateStep({ topic: 'purse', command: 'advance', input: advanceInput({ key, state, nextKey, asks }), says })
 ```
+
+The device runs the program and sends what it says at once (`shown`). It makes the proof meanwhile ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)), on the session's run lane if it has one (`derive.runLane`), and sends that too
+(`proven`). **Nothing waits for a proof:** the next step can go on from one that has none yet, and the proofs are made and sent in the order of the steps. The input, the key and the salt stay on the device.
+
+- **Until the proof is there, others have only the author's word.** Whoever acts on a step before then believes its author. A state that was moved never has such a step in it.
+- **The proof needs this device to stay on until it is made.** After a reload nobody can make it, and the step has to be made again from the same state. Up to 16 runs of an author stay under `unproven`.
+- What the program refuses is not sent (`PRIVATE_STEP_REFUSED`).
+
+To make the run elsewhere, `privateStateRun({ log, topic, author, says })` says how to start it, what it is for and what its proof opens.
 
 **Whoever loses the key or the state can't go on, and nobody can help them:** the log has neither. Keep both before the command is sent. Each key is 32 random bytes and is used for one state or one note only.
 A note is made for `privateNoteOwner(secret)`; its maker tells the owner `key` and `value`, encrypted. They see the note then, but only the owner knows the secret, so only the owner can spend it or see when it was spent.

@@ -35,7 +35,7 @@ const near: readonly Step[] = (() => {
 type State = Map<Step, unknown> | unknown[]
 it('one answer and one next root, by the whole tree, by a witness, by the oracle and by the model', async () => {
   const [one, two] = [new Uint8Array(32).fill(9), new Uint8Array(32).fill(10)]
-  const name = (s: Step): string => (s instanceof Uint8Array ? `b${hex(s)}` : `${typeof s} ${s}`)
+  const name = (s: Step): string => (s instanceof Uint8Array ? `b${hex(s)}` : `${typeof s} ${String(s)}`)
   const count = { edits: 0, refused: 0, partial: 0, missing: 0, bent: 0, passed: 0 }
   for (let round = 0; round < ROUNDS; round++) {
     // The runner's own messages need a turn
