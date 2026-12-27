@@ -16,6 +16,8 @@ use chronolog_wasm_compiler::{
 
 pub use chronolog_wasm_compiler::stops;
 mod float;
+#[cfg(test)]
+mod passes;
 pub mod program;
 pub mod slices;
 mod slots;
@@ -1798,7 +1800,8 @@ impl Fun {
             for j in (0..block.len()).rev() {
                 if let I::Mov(d, R(s)) = block[j] {
                     let once = counts[s as usize] == [1, 1];
-                    join(block, end, j, d, s, once, || {
+                    // What read `s` reads `d` from now on, so that `d` may no longer be one that is read only once
+                    counts[d as usize][1] += join(block, end, j, d, s, once, || {
                         s < returned || live.has(&after, s)
                     });
                 }
@@ -1809,7 +1812,7 @@ impl Fun {
 }
 
 /// `s = f(..); ..; d = s` becomes `d = f(..); ..`, if `s` ends in this block and nothing touches `d` meanwhile.
-/// `once`: `s` is written and read nowhere else. `after`: whether it is read after this block.
+/// `once`: `s` is written and read nowhere else. `after`: whether it is read after this block. Returns how many more reads of `d` there are.
 fn join(
     block: &mut [I],
     end: &mut End,
@@ -1818,12 +1821,12 @@ fn join(
     s: Reg,
     once: bool,
     after: impl Fn() -> bool,
-) {
+) -> u32 {
     let Some(first) = (0..j)
         .rev()
         .find(|k| block[*k].def().is_some_and(|x| *x == s))
     else {
-        return;
+        return 0;
     };
     let reads = |i: &mut I, r: Reg| {
         let mut any = false;
@@ -1834,19 +1837,19 @@ fn join(
     if (first + 1..j).any(|k| reads(&mut block[k], d) || block[k].def().is_some_and(|x| *x == d))
         || block[first].def().is_some_and(|x| *x == d)
     {
-        return;
+        return 0;
     }
     if once {
         *block[first].def().unwrap() = d;
         block[j] = I::Mov(d, R(d));
-        return;
+        return 0;
     }
     // `s` is read until it is written again or the block ends, and `d` must hold the same as long
     let mut last = block.len();
     let mut d_changed = false;
     for (k, i) in block.iter_mut().enumerate().skip(j + 1) {
         if reads(i, s) && d_changed {
-            return;
+            return 0;
         }
         if i.def().is_some_and(|x| *x == s) {
             last = k;
@@ -1857,27 +1860,29 @@ fn join(
     if last == block.len() {
         let mut at_end = after();
         if at_end {
-            return;
+            return 0;
         }
         end.uses(|v| at_end |= *v == R(s));
         if at_end && d_changed {
-            return;
+            return 0;
         }
-        end.uses(|v| {
-            if *v == R(s) {
-                *v = R(d)
-            }
-        });
     }
-    let rename = |v: &mut V| {
+    let mut more = 0;
+    let mut rename = |v: &mut V| {
         if *v == R(s) {
-            *v = R(d)
+            *v = R(d);
+            more += 1;
         }
     };
     *block[first].def().unwrap() = d;
     for i in block.iter_mut().take(last + 1).skip(first + 1) {
-        i.uses(rename);
+        i.uses(&mut rename);
     }
+    if last == block.len() {
+        end.uses(&mut rename);
+    }
+    // The move itself is `d = d` now, which goes
+    more - 1
 }
 
 /// Writes functions down as lines.
