@@ -20,7 +20,7 @@ With both, a name is about a real module, though nobody but the prover knows whi
 
 A run may also trap, run out of fuel, or have too many calls in each other. Its name then says which of these it was and all that it had cost (its limit, if the fuel ran out in an instruction or a call), and has no output, as by the reference. How much of the fuel was for instructions only an exit says.
 
-**Runs with files** have proofs ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)) that no device checks yet: a check takes about 200 MB as WebAssembly, and a Worker has 128. Such a proof is refused by name (`WASI_PROCESS_PROOF_WITH_FILES`).
+**Runs with files** have proofs ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)), which a device checks by the roots of the modules that the run knew. The certificate names these modules (`modules`). A proof that isn't folded has at most 2 MiB, which is one shard; longer runs of this kind have to be folded ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)).
 
 What has no proof yet is refused, and never proved differently: `table.set` in a program that runs beside the system, programs of more than 16.7 million lines (of ours only clang and llvm, with 22.6 and 19.4 million), and, without the system, every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
@@ -29,7 +29,7 @@ What has no proof yet is refused, and never proved differently: `table.set` in a
 `packages/materializer/assets/wasm-native-checker.wasm` is the checker: WebAssembly without imports, metered like the other two, pinned by its hash and by that of its sources. `node tools/build-wasm-native.ts` is the one command after a change: it builds the modules inside of proofs, the checker, its pins and the example proofs, and runs their tests. `verifyWasiProcessProof`, `adoptWasiProcessProof` and a derivation table use it
 through the same functions and options as for the other profiles. A Worker gives it to `installReceiptVerifierModule(module, 'wasm-native/v1')`, from `@chronolog/peer-session/wasm-native-checker-metered.wasm`.
 
-- **A known program** (`engine: 'program'`). The run has to open `program`. The device reads the module by that hash, at most 2 MiB, and the checker lowers it itself. So a proof answers a derivation for a device that was told nothing, as long as the module that was proved is there: for a program that
+- **A known program** (`engine: 'program'`). The run has to open `program`. The device reads the module by that hash, and the checker makes the module's root itself (see below). So a proof answers a derivation for a device that was told nothing, as long as the module that was proved is there: for a program that
   the runtime lowers first (threads, exceptions), it is not in the program's package, and whoever proved it has to publish it.
 - **A hidden program** (`engine: 'hidden-program'`). `image` is its commitment. The proof of the run doesn't show that the commitment is of a real module, nor that this is the module that the run names: a prover could commit to other code beside the name of a known program. The translation shows that. No
   certificate carries one yet, because it has 18 to 26 MB. So such a proof is refused (`WASI_PROCESS_JET_UNTRUSTED`) unless the device names the commitment in `trustedJetImages`, having checked its translation (`stated::verify_translation`).
@@ -41,7 +41,14 @@ through the same functions and options as for the other profiles. A Worker gives
 The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof, and with whether the system is a part of it. A proof of another version is refused.
 
 **What a check takes.** The module has 2.3 MB, or 3.2 MB metered; a page loads it with the first such proof. The four fixtures, on one thread of a busy laptop: 1 to 1.5 s, about 440,000 of the 4,000,000 units of fuel that one check may use (`ZK_VERIFY_BUDGET`), and 80 MB of memory, at most 96. A Worker has
-128 MB for everything: one check at a time fits, two don't. The lines of the program aren't pinned in these proofs: the checker keeps nothing from one check to the next and would make the commitment to them each time, for more than twice the memory.
+128 MB for everything: one check at a time fits, two don't.
+
+**By what a check knows a module.** A module's lines and first cells are in two pinned tables, and a check has their **root** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md), "Modules that all know"). The roots of our own modules (`seal.wasm`, `translate.wasm`, `system.wasm`, `slices.wasm`) are constants of the checker (`proofs/wasm-native/own.roots`, which `cargo run --example own_roots` writes and a test compares). That of any other module comes from one of two places:
+
+- **The checker makes it** (`chronolog_zk_root`), from nothing but the module and what it runs beside. It takes lanes four at a time, so the commitment adds little to what the lowering takes. As WebAssembly: 12 MiB for a module of 121 KB, 44 to 68 for 380 KB, 71 for 641 KB, 130 for 1.02 MB. All devices give a checker 96 MiB, so ordinary programs fit up to about 640 KB. How much one takes hangs on its code. Modules of more than 1,000,000 bytes are refused before that (`MAX_MODULE_BYTES`), since none of them fits. A device keeps the roots that it made (`moduleRoots`), and a check costs the same fuel whether it had one or not.
+- **A list has it** (`parseModuleRoots`, the option `moduleRoots`), written by the checker's example `roots`. This is for larger modules. Whoever writes the list is trusted like the checker: with a wrong root, any run could be said to be a module's.
+
+What one device takes, every device takes: they all run the same checker with the same memory.
 
 ## In a session and in the OS
 

@@ -17,7 +17,7 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 
 | Step | Code | Why it holds |
 | --- | --- | --- |
-| The statement is bound before any challenge: shown words, boundary, hiding flag, chips and sizes, pinned root, number of shards. Several shards draw from all roots. | `system.rs` `about`, `shared`; `observe_words` first | Every item is hashed with a length. Rate and queries are fixed by the verifier. |
+| The statement is bound before any challenge: shown words, boundary, hiding flag, chips and sizes, the pinned root of each module, number of shards. Several shards draw from all roots. | `system.rs` `about`, `shared`; `observe_words` first | Every item is hashed with a length. Rate and queries are fixed by the verifier. |
 | The proof bytes are canonical. | `finalize`; the root is the first 32 bytes | `tests/attacks.rs` `every_byte_of_a_proof_counts`; `cheats.rs` `shards_belong_together` |
 | The commitment opens to tables. | `wide.rs` `verify` | Merkle binding and proximity. The lane weights are drawn after the lane values. |
 | Claims on bits become one point. | `opening.rs` | Sumchecks and ring switching. A table's weight is cut at its true length. |

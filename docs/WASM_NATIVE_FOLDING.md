@@ -237,7 +237,9 @@ A run that hides which modules it has still shows how many places its size has, 
 Tests (`tests/known.rs`): modules in each other's places, another one of the list, a module hash, root, place or way that is changed, a right root listed for another form, and a run of a module that isn't on the list. In
 the last one every proof inside holds, and the digest is the one thing that is wrong.
 
-**What isn't there yet:** the machine still takes the lines of all modules of a run by one root, and the sizes of runs with the system aren't chosen.
+Proofs that aren't folded go by the same roots, which are open there: `src/modules.rs` has what a check knows besides, the *outline*. That is how the run begins, how many modules there are, and the size of each one's tables. The spaces that go by a module's place alone are the same for all programs, and those whose ends only a module knows are under its root.
+
+**What isn't there yet:** the sizes of runs with the system aren't chosen.
 
 ## A proof inside of a run
 

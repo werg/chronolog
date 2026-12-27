@@ -27,7 +27,7 @@ Before it was built, records of programs' calls were run through the reference's
 | `echo hello` | the shell of the sandbox | 1,294,025 | 13.4 s, three shards |
 | `cp README.md R2.md` | the shell of the sandbox, with files of its packages | 1,856,442 | 18.8 s, four shards |
 
-A shard has 1.2 to 1.4 MB and is checked in about 0.3 s. The system has 305,000 lines. All lines that everybody knows are pinned: a verifier commits to them once, and a run only pays for those that it reads.
+A shard has 1.2 to 1.4 MB and is checked in about 0.3 s. The system has 305,000 lines. The lines of each module are pinned under a root of its own, which a checker has as a constant (the system's) or from elsewhere ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)), and a run only pays for those that it reads.
 
 So there are two profiles. A run of one program that uses only arguments, input, outputs and `proc_exit` keeps the closing module of today (`seal.wasm`), which costs less. Everything else has the system (`system.wasm`). Which of the two it was shows.
 
