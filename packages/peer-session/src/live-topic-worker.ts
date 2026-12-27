@@ -54,8 +54,8 @@ class Questions {
 
 const messageOf = (cause: unknown): string => cause instanceof Error ? cause.message : String(cause)
 
-/** The worker's side. */
-export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string, (args: unknown) => Promise<LiveProgram> | LiveProgram>> = {}): void {
+/** The worker's side. `programs` are those a page may name instead of its topic's reducer. `cas` is the page's content, from which a program loads what it needs. */
+export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string, (args: unknown, cas: ContentAddressedStore) => Promise<LiveProgram> | LiveProgram>> = {}): void {
   let run: LiveRun | null = null, spent = 0
   const content = new Questions('contentAnswer')
   /** Content of the page, kept here once asked for. Each node is checked against its hash as it comes. */
@@ -75,7 +75,7 @@ export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string,
     let program: LiveProgram
     if ('program' in what) {
       if (!Object.hasOwn(programs, what.program)) throw new Error(`LIVE_PROGRAM_UNKNOWN:${what.program}`)
-      program = await programs[what.program]!(what.args)
+      program = await programs[what.program]!(what.args, new ContentAddressedStore({ store: new Asking() }))
     } else {
       // Only a worker that runs one needs it, and a page loads this file too
       const { binding, logId, at } = what, { QuickJsSandbox } = await import('@chronolog/materializer')
