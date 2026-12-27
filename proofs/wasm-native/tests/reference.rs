@@ -5,7 +5,11 @@ use std::process::Command;
 
 use chronolog_wasi_proof_core::statement::Invocation;
 use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
-use chronolog_wasm_native::{lower, machine::chips, system::System};
+use chronolog_wasm_native::{
+    lower,
+    machine::{Runs, chips},
+    system::System,
+};
 
 /// Output, exit code and fuel by the reference, if the run ended well.
 fn reference(wasm: &[u8], args: &[&str], stdin: &[u8]) -> (String, u64) {

@@ -73,6 +73,38 @@ fn side(chip: &Chip, push: bool) -> impl Iterator<Item = &Flush> {
     chip.flushes.iter().filter(move |f| f.push == push)
 }
 
+/// For whoever looks for a mistake: what was pushed and not pulled, or the other way around, with its tag and by how much. Slow, and nothing depends on it.
+pub fn leftovers(
+    chips: &[(&Chip, &crate::chip::Columns)],
+    boundary: &Boundary,
+) -> Vec<(u64, Vec<u64>, i64)> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut add = |push: bool, tag: u64, words: Vec<u64>| {
+        *all.entry((tag, words)).or_insert(0) += if push { 1 } else { -1 };
+    };
+    for (push, tuples) in [(true, &boundary.push), (false, &boundary.pull)] {
+        tuples
+            .iter()
+            .for_each(|(tag, words)| add(push, *tag, words.clone()));
+    }
+    for (chip, columns) in chips {
+        for f in &chip.flushes {
+            for row in 0..1 << columns.log_rows {
+                // Rows that say nothing have to cancel out too, but for zeros
+                let tag = f.tag * (columns.eval(&f.on, row) & 1);
+                let words: Vec<u64> = f.words.iter().map(|w| columns.eval(w, row)).collect();
+                if tag != 0 || words.iter().any(|w| *w != 0) {
+                    add(f.push, tag, words);
+                }
+            }
+        }
+    }
+    all.into_iter()
+        .filter(|(_, n)| *n != 0)
+        .map(|((tag, words), n)| (tag, words, n))
+        .collect()
+}
+
 /// Only the chips decide how many numbers are drawn.
 pub fn n_gammas(chips: &[(&Chip, usize)]) -> usize {
     1 + chips

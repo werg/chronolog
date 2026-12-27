@@ -1,7 +1,9 @@
 //! Runs that never happened, by whoever may choose every row freely: none has a proof.
 
 use chronolog_wasm_native::chip::Chip;
-use chronolog_wasm_native::machine::{Class, Inst, Program, Run, Shards, Shown, Space, chips};
+use chronolog_wasm_native::machine::{
+    Class, FRAME, Inst, Program, Run, Runs, Shards, Shown, Space, Unit, chips,
+};
 use chronolog_wasm_native::system::System;
 use rand::rng;
 
@@ -20,11 +22,15 @@ fn inst(class: Class, a: u32, d: u32, b: u32, next: u32, c: [u64; 3]) -> Inst {
     }
 }
 fn program(lines: Vec<Inst>, memory_pages: u32) -> Program {
-    Program {
+    let first = Unit {
         lines,
-        stacks: vec![(0, 8192)],
+        stack: (0, 2 * FRAME),
         memory_pages,
         max_pages: memory_pages,
+        ..Default::default()
+    };
+    Program {
+        first,
         ..Default::default()
     }
 }
@@ -236,7 +242,7 @@ fn a_block_is_hashed_and_not_otherwise() {
             .enumerate()
             .map(|(i, b)| {
                 (
-                    base / 8 + 4 + i as u64,
+                    base / 8 + 8 + i as u64,
                     u64::from_le_bytes(b.try_into().unwrap()),
                 )
             })
@@ -244,7 +250,8 @@ fn a_block_is_hashed_and_not_otherwise() {
     );
     let mut lines = vec![
         inst(Class::Li, 0, 1, 0, 1, [base, 0, 0]),
-        inst(Class::Sha, 1, 0, 0, 2, [0; 3]),
+        inst(Class::Li, 0, 4, 0, 2, [base + 64, 0, 0]),
+        inst(Class::Sha, 1, 0, 4, 3, [0; 3]),
     ];
     for i in 0..4 {
         let at = lines.len() as u32;
@@ -253,10 +260,8 @@ fn a_block_is_hashed_and_not_otherwise() {
         lines.push(inst(Class::Show, 2, 0, 3, at + 3, [0; 3]));
     }
     lines.push(inst(Class::Halt, 0, 0, 0, 0, [0; 3]));
-    let p = Program {
-        image,
-        ..program(lines, 1)
-    };
+    let mut p = program(lines, 1);
+    p.first.image = image;
     let mut run = p.run(&[], 100).unwrap();
     let state: Vec<u32> = run
         .shown
@@ -277,7 +282,7 @@ fn a_block_is_hashed_and_not_otherwise() {
     }
     assert!(holds(&p, &run, &shown));
     // Another state to begin with, though the memory has this one
-    run.rows_of("sha256")[8 + 16] ^= 1;
+    run.rows_of("sha256")[10 + 16] ^= 1;
     assert!(!holds(&p, &run, &shown));
 }
 

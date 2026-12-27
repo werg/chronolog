@@ -6,15 +6,18 @@ use digest::{FixedOutput, HashMarker, Output, OutputSizeUser, Update, consts::U3
 
 #[link(wasm_import_module = "chronolog_proc")]
 unsafe extern "C" {
-    fn sha256(at: *mut Hash, _: u32, _: u32) -> i32;
+    fn sha256(state: *mut [u32; 8], space: u32, block: *const [u8; 64]) -> i32;
 }
 
-/// As the instruction wants it: at a multiple of 128 bytes, the state and then the block.
+/// `Space::OwnMemory` of the machine.
+const OWN_MEMORY: u32 = 9;
+
+/// As the instruction wants it: the state at a multiple of 32 bytes, and the block at one of 64.
 #[derive(Clone)]
-#[repr(C, align(128))]
+#[repr(C, align(64))]
 struct Hash {
-    state: [u32; 8],
     block: [u8; 64],
+    state: [u32; 8],
 }
 
 #[derive(Clone)]
@@ -40,7 +43,7 @@ impl Update for Sha256 {
             data = later;
             if self.len.is_multiple_of(64) {
                 // SAFETY: the instruction reads and writes only `Hash`, which lies as it wants
-                unsafe { sha256(&mut self.hash, 0, 0) };
+                unsafe { sha256(&mut self.hash.state, OWN_MEMORY, &self.hash.block) };
             }
         }
     }

@@ -5,7 +5,7 @@ use rand::rng;
 use std::time::Instant;
 
 use chronolog_wasm_compiler::{TargetArch, compile_module};
-use chronolog_wasm_native::{lower, machine, system::System};
+use chronolog_wasm_native::{lower, machine, machine::Runs, system::System};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,7 +22,7 @@ fn main() {
     println!(
         "{} instructions of the IR are {} lines, in {:?}",
         module.stats.ir_ops,
-        program.lines.len(),
+        program.first.lines.len(),
         start.elapsed()
     );
     let given: Vec<&[u8]> = args[2..].iter().map(|a| a.as_bytes()).collect();

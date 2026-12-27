@@ -1,0 +1,16 @@
+[package]
+name = "chronolog-wasm-native-seal"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Closes a run that is proved as WebAssembly: makes its sealed journal, inside of the same proof (docs/WASM_NATIVE_PROOFS.md)"
+
+[lib]
+name = "seal"
+crate-type = ["cdylib"]
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../../../wasi/core" }
+chronolog-wasm-lower = { path = "../../lower" }
+runtime = { path = "../runtime", package = "chronolog-wasm-native-runtime" }

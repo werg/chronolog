@@ -496,6 +496,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-wasm-lower"
+version = "0.1.0"
+dependencies = [
+ "chronolog-wasm-compiler",
+]
+
+[[package]]
 name = "chronolog-wasm-native"
 version = "0.1.0"
 dependencies = [
@@ -520,6 +527,7 @@ dependencies = [
  "binius-verifier",
  "chronolog-wasi-proof-core",
  "chronolog-wasm-compiler",
+ "chronolog-wasm-lower",
  "rand",
  "rayon",
  "serde_json",

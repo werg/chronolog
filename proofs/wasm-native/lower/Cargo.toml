@@ -1,0 +1,10 @@
+[package]
+name = "chronolog-wasm-lower"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "From a WebAssembly module to the program that chronolog-wasm-native proves runs of. It also runs as WebAssembly, so that it can be proved itself"
+
+[dependencies]
+chronolog-wasm-compiler = { path = "../../wasi/compiler" }

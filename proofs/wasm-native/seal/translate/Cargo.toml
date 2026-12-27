@@ -1,0 +1,17 @@
+[package]
+name = "chronolog-wasm-native-translate"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Ties a hidden program to its module: compiles and lowers it, inside of a proof (docs/WASM_NATIVE_PROOFS.md)"
+
+[lib]
+name = "translate"
+crate-type = ["cdylib"]
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../../../wasi/core" }
+chronolog-wasm-compiler = { path = "../../../wasi/compiler" }
+chronolog-wasm-lower = { path = "../../lower" }
+runtime = { path = "../runtime", package = "chronolog-wasm-native-runtime" }

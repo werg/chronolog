@@ -4,7 +4,12 @@ use std::path::Path;
 
 use chronolog_wasi_proof_core::{host::Executable, statement::Invocation};
 use chronolog_wasm_compiler::exec;
-use chronolog_wasm_native::{lower, sealed};
+use chronolog_wasm_native::{
+    lower,
+    machine::{Run, Runs, Space, chips},
+    sealed,
+    system::System,
+};
 use rand::rng;
 use serde_json::Value;
 
@@ -84,14 +89,14 @@ fn a_journal_is_the_one_of_the_reference_and_has_a_proof() {
     let (module, inv) = case("private-balance");
     let by_reference = String::from_utf8(exec::run(copy(&inv), &module).unwrap().journal).unwrap();
     let program = sealed::program(&module).unwrap();
-    let (run, _) = sealed::run(&program, copy(&inv), 1 << 24).unwrap();
+    let (run, _) = sealed::run(&program, None, copy(&inv), 1 << 24).unwrap();
     println!(
         "{} lines, {} steps: {:?}",
-        program.lines.len(),
+        program.guest.as_ref().unwrap().lines.len(),
         run.steps,
         run.n_rows()
     );
-    let proof = sealed::prove(&program, inv, 1 << 24, 1 << 25, rng()).unwrap();
+    let proof = sealed::prove(&program, None, inv, 1 << 24, 1 << 25, rng()).unwrap();
     assert_eq!(
         String::from_utf8(proof.journal.clone()).unwrap(),
         by_reference
@@ -104,13 +109,79 @@ fn a_journal_is_the_one_of_the_reference_and_has_a_proof() {
     }
 }
 
+/// A program that nobody but the prover knows: the proof of a run and the proof of its translation name the same one.
+#[test]
+fn a_hidden_program_has_proofs() {
+    let (module, inv) = case("private-balance");
+    let (program, secret) = sealed::hide(&module, [7; 32]).unwrap();
+    let known_by = sealed::commitment(&program, &secret).unwrap();
+    // It takes the machine's own lowering to the same file
+    let (_, run, by_translation) = sealed::run_translation(&module, &secret, 1 << 30).unwrap();
+    println!("{} steps to translate", run.steps);
+    assert_eq!(by_translation, known_by);
+    let journal = exec::run(copy(&inv), &module).unwrap().journal;
+    let proof = sealed::prove(&program, Some(&secret), inv, 1 << 24, 1 << 25, rng()).unwrap();
+    assert_eq!(proof.journal, journal);
+    sealed::verify_hidden(&known_by, &proof).unwrap();
+    let no = |known_by, proof| assert!(sealed::verify_hidden(known_by, proof).is_err());
+    let mut other = proof.clone();
+    other.program.as_mut().unwrap()[3] ^= 1;
+    no(&known_by, &other);
+    let another = other.program.unwrap();
+    no(&another, &other);
+    let mut other = proof.clone();
+    other.journal[9] ^= 1;
+    no(&known_by, &other);
+    // It says nothing about a program that all know
+    let known = sealed::program(&module).unwrap();
+    let mut other = proof.clone();
+    assert!(sealed::verify(&known, &other).is_err());
+    other.program = None;
+    assert!(sealed::verify(&known, &other).is_err());
+}
+
+/// Rows of a hidden program that its file doesn't have, or that say something else.
+#[test]
+fn a_hidden_program_is_the_one_that_was_hashed() {
+    let (module, inv) = case("private-balance");
+    let (program, secret) = sealed::hide(&module, [7; 32]).unwrap();
+    let (run, _) = sealed::run(&program, Some(&secret), inv, 1 << 24).unwrap();
+    let holds = |run: &Run| {
+        let shards = run.split(1, &mut rng());
+        let used = chips().into_iter().zip(&shards.sizes);
+        let used = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
+        let boundary = sealed::hidden().boundary(&run.shown);
+        let system = System::new(used, 1, false, 1);
+        let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
+        system.verify(&[], &boundary, &proof).is_ok()
+    };
+    assert!(holds(&run));
+    let changed = |chip: &str, change: &dyn Fn(&mut Vec<u64>)| {
+        let mut run = run.clone();
+        change(run.rows_of(chip));
+        holds(&run)
+    };
+    // A constant of a line, one line more, one cell more, one cell with another value, and a longer memory
+    assert!(!changed("hidden lines", &|r| r[4] ^= 1));
+    assert!(!changed("hidden lines", &|r| {
+        let n = r.len() as u64 / 7;
+        r.extend([1, n, 0, 0, 0, 0, 0])
+    }));
+    assert!(!changed("hidden cells", &|r| {
+        let n = r.len() as u64 / 4;
+        r.extend([1, n, Space::Memory.first_cell() + 5, 1])
+    }));
+    assert!(!changed("hidden cells", &|r| r[3] ^= 1));
+    assert!(!changed("hidden ends", &|r| r[3] += 1));
+}
+
 /// Only journals: the same code runs in every one of these.
 #[test]
 fn journals_agree_at_the_limits() {
     let (module, inv) = case("private-notes");
     let program = sealed::program(&module).unwrap();
     let same = |inv: &Invocation| {
-        let mine = sealed::run(&program, copy(inv), 1 << 24).map(|(_, journal)| journal);
+        let mine = sealed::run(&program, None, copy(inv), 1 << 24).map(|(_, journal)| journal);
         (mine.ok(), exec::run(copy(inv), &module).unwrap().journal)
     };
     let (mine, theirs) = same(&inv);

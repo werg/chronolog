@@ -1,11 +1,12 @@
 pub mod arith;
 pub mod bus;
 pub mod chip;
-pub mod lower;
 pub mod machine;
 pub mod opening;
 pub mod sealed;
 pub mod system;
+
+pub use chronolog_wasm_lower as lower;
 
 /// Why a proof doesn't hold.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
