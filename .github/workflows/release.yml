@@ -57,6 +57,7 @@ jobs:
             packages/sqlite-cas/package.json
             packages/materializer/package.json
             packages/derivations/package.json
+            packages/ui/package.json
           )
           changed=false
           for manifest in "${manifests[@]}"; do
@@ -65,7 +66,8 @@ jobs:
             fi
             old=$(git show "$BEFORE:$manifest" 2>/dev/null | jq -er .version || echo "")
             new=$(jq -er .version "$manifest")
-            if [[ "$old" != "$new" ]]; then
+            # A package that is new here goes to npm with the next version of all
+            if [[ -n "$old" && "$old" != "$new" ]]; then
               changed=true
               break
             fi
@@ -351,7 +353,8 @@ jobs:
             'evidence/standalone/sqlite-cas/*.tgz' \
             'evidence/standalone/materializer/*.tgz' \
             'evidence/standalone/derivations/*.tgz' \
-            'evidence/pack/chronolog-pack-*.tgz'; do
+            'evidence/pack/chronolog-pack-*.tgz' \
+            'evidence/standalone/ui/*.tgz'; do
             matches=($pattern)
             test "${#matches[@]}" -eq 1
             publish_archive "${matches[0]}"
@@ -500,7 +503,8 @@ jobs:
             'artifacts/standalone/sqlite-cas/*.tgz' \
             'artifacts/standalone/materializer/*.tgz' \
             'artifacts/standalone/derivations/*.tgz' \
-            'artifacts/pack/chronolog-pack-*.tgz'; do
+            'artifacts/pack/chronolog-pack-*.tgz' \
+            'artifacts/standalone/ui/*.tgz'; do
             matches=($pattern)
             test "${#matches[@]}" -eq 1
             archive="${matches[0]}"
