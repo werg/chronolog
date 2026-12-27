@@ -13,15 +13,21 @@ import { fileURLToPath } from 'node:url'
 import { bytesToBase64, bytesToHex, hexToBytes, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologProgramLimits } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, putTreeDag, type ChronologProgramLimits } from '@chronolog/records'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import { runWasiProcessForProof, wasiProcessSaltFromHex, type WasiProcessRun } from './wasi-process-run.js'
 import { wasiProcessFields } from './wasi-process-statement.js'
 
 export const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), '../../../proofs/wasi/fixtures')
+/** The shared cases as this runtime runs them. `proofs/wasi/fixtures/cases.json` has those of the older guests, by the rules before. */
+export const CASES = resolve(FIXTURES, '../../system/cases.json')
 
 /** The image by which the fixtures take other proofs: none that exists, so they stay the same when the guest changes. */
 const FIXTURE_REFERENCE = new Uint8Array(32).fill(0xe7)
+
+/** A file's text, also a long one. */
+type FileText = string | { readonly text: string; readonly times: number; readonly end?: string }
+const filesOf = (files: Readonly<Record<string, FileText>>): Record<string, string> => Object.fromEntries(Object.entries(files).map(([path, f]) => [path, typeof f === 'string' ? f : f.text.repeat(f.times) + (f.end ?? '')]))
 
 export interface Scenario {
   /** Root module, relative to the fixtures directory. */
@@ -54,10 +60,17 @@ export interface Scenario {
     /** Modes of files that are not 0644. */
     readonly modes?: Readonly<Record<string, number>>
   }
-  /** Package name → `{ module, env, limits }` (single-entry `wasi-proc-v3` packages). */
+  /**
+   * Packages by name: a program (`module`), other files, commands in them (`bin`) and a library (`tool.libRoot`). `form` for
+   * other nodes than a package's: a tree of the files, the program itself, or a text that is none of these.
+   */
   readonly packages?: Readonly<Record<string, {
-    readonly module: string; readonly env?: Readonly<Record<string, string>>; readonly limits?: ChronologProgramLimits
+    readonly module?: string; readonly env?: Readonly<Record<string, string>>; readonly limits?: ChronologProgramLimits
+    readonly files?: Readonly<Record<string, FileText>>; readonly bin?: Readonly<Record<string, string>>; readonly library?: Readonly<Record<string, FileText>>
+    readonly form?: 'tree' | 'program' | 'text'
   }>>
+  /** Inodes by the paths (`packageInodes: 'path-v1'`). */
+  readonly packageInodes?: boolean
   /** Run the root module as a package with these `tool.limits`, not as a bare blob. */
   readonly rootLimits?: ChronologProgramLimits
   readonly accounts?: Readonly<Record<string, { readonly user: string; readonly uid: number }>>
@@ -136,14 +149,22 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
     paths.set(bytesToHex(sha256Sync(bytes)), path)
     return bytes
   }
-  const pack = async (module: string, env?: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => (await putPackageDag(cas, {
-    runtime: 'wasi-proc-v3', wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' },
-    files: { 'bin/main.wasm': await load(module) },
-    ...(env === undefined && limits === undefined ? {} : { tool: { ...(env === undefined ? {} : { env }), ...(limits === undefined ? {} : { limits }) } }),
-  })).ref
-  const program = s.rootLimits === undefined ? casRef((await putBlobDag(cas, await load(s.module), 'public')).hash) : await pack(s.module, undefined, s.rootLimits)
+  const pack = async ({ module, env, limits, files = {}, bin, library, form }: NonNullable<Scenario['packages']>[string]): Promise<string> => {
+    if (form === 'tree') return (await putTreeDag(cas, filesOf(files))).ref
+    if (form !== undefined) return casRef((await putBlobDag(cas, form === 'text' ? utf8('no package\n') : await load(module!), 'public')).hash)
+    const tool = {
+      ...(env === undefined ? {} : { env }), ...(limits === undefined ? {} : { limits }), ...(bin === undefined ? {} : { bin }),
+      ...(library === undefined ? {} : { libRoot: (await putTreeDag(cas, filesOf(library))).ref }),
+    }
+    return (await putPackageDag(cas, {
+      runtime: 'wasi-proc-v3', ...(module === undefined ? {} : { wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' } }),
+      files: { ...(module === undefined ? {} : { 'bin/main.wasm': await load(module) }), ...filesOf(files) },
+      ...(Object.keys(tool).length === 0 ? {} : { tool }),
+    })).ref
+  }
+  const program = s.rootLimits === undefined ? casRef((await putBlobDag(cas, await load(s.module), 'public')).hash) : await pack({ module: s.module, limits: s.rootLimits })
   const packages: Record<string, string> = {}
-  for (const [name, p] of Object.entries(s.packages ?? {})) packages[name] = await pack(p.module, p.env, p.limits)
+  for (const [name, p] of Object.entries(s.packages ?? {})) packages[name] = await pack(p)
   const descriptor: WasiProcV3Descriptor = {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program,
     maxMemoryBytes: s.maxMemoryBytes, maxFuel: s.maxFuel,
@@ -156,6 +177,7 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
   if (s.cwd !== undefined) inputs.cwd = s.cwd
   if (s.stdin !== undefined) inputs.stdin = s.stdin
   if (s.stdinBase64 !== undefined) inputs.stdinBase64 = s.stdinBase64
+  if (s.packageInodes === true) inputs.packageInodes = 'path-v1'
   if (s.writes !== undefined) inputs.writes = [...s.writes]
   const context: Record<string, JsonValue> = {}
   if (s.drive !== undefined) {

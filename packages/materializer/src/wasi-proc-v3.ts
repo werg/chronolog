@@ -2230,10 +2230,14 @@ export interface WasiProcV3Observer {
     readonly ref: string; readonly bin: string; readonly wasmHash: string; readonly bytes: Uint8Array; readonly toolEnv: Readonly<Record<string, string>>
     readonly limits?: ChronologProgramLimits
   }) => void
+  /** A package or reference that a child was to be started from, and that holds no program. */
+  readonly noProgram?: (ref: string) => void
   /** Optional import wrapper (used by process-proof capture to guard unprovable imports on scheduled runs too). */
   readonly wrapImports?: (imports: WebAssembly.Imports, isRoot: boolean) => WebAssembly.Imports
   /** A proof that the run checked itself (`chronolog_proc.zk_verify`), and what it was told: 1 that it holds. */
   readonly proofChecked?: (proof: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
+  /** The store that the run's files are read from, those of its packages and of the drive, in place of the run's own. */
+  readonly filesFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
   /** Remaining fuel of the run right before conclusion (used by process-proof capture). */
   readonly fuelRemaining?: (remaining: number) => void
 }
@@ -4406,7 +4410,10 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           ...(exec.limits?.maxFuel === undefined ? {} : { maxFuel: exec.limits.maxFuel }),
         }
       } catch (error) {
-        if (error instanceof NotAProgramError && programs.size < MAX_COMPILED_CACHE) programs.set(key, error)
+        if (error instanceof NotAProgramError) {
+          options.observer?.noProgram?.(ref)
+          if (programs.size < MAX_COMPILED_CACHE) programs.set(key, error)
+        }
         throw error
       }
       if (posix || programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
@@ -4483,7 +4490,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         ])
         const time = new RunTime(() => fuel.used)
         const vfs = new DemandVfs({
-          cas,
+          cas: options.observer?.filesFrom?.(cas) ?? cas,
           partition: readPart,
           treeRoot,
           packages: effectivePackages,
