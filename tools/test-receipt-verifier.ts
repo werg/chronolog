@@ -72,8 +72,9 @@ const WASM_NATIVE = {
   'private-balance-folded-hidden-program': 'private-balance', 'private-balance-folded-public': 'private-balance',
   'private-balance-hidden-program': 'private-balance', 'private-balance-hidden-run': 'private-balance', 'private-balance-last-slice': 'private-balance', 'private-balance-public': 'private-balance', 'private-notes-public': 'private-notes',
 }
-// A proof for a list of runs says no single one, so no certificate has it: checker/tests/refusals.rs has its tests
-assert.deepEqual((await readdir(wasmNativeFixtures)).sort(), [...Object.keys(WASM_NATIVE), 'private-balance-folded-batch'].sort(), 'the Wasm-native proofs are those that there have to be')
+// A proof for a list of runs says no single one, so no certificate has it, and those with the system go by roots: checker/tests/refusals.rs has their tests
+const ELSEWHERE = ['private-balance-folded-batch', 'private-balance-system', 'private-balance-job', 'drive-mv-dir-folded']
+assert.deepEqual((await readdir(wasmNativeFixtures)).sort(), [...Object.keys(WASM_NATIVE), ...ELSEWHERE].sort(), 'the Wasm-native proofs are those that there have to be')
 const wasmNativeProofs = await Promise.all(Object.entries(WASM_NATIVE).map(async ([name, program]) => {
   const base64 = async (file: string) => (await readFile(file)).toString('base64'), dir = `${wasmNativeFixtures}/${name}`
   return {

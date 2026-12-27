@@ -113,6 +113,17 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     for (const text of ['x', `${module(run)} 2 ${of(file, 2)}`, `${module(run)} 0 ${of(file, 2)}00`, `${module(run)} 0 ${of(file, 2)}\n${module(run)} 0 ${of(file, 2)}`]) expect(() => parseModuleRoots(text), text).toThrow('MODULE_ROOTS_INVALID')
   }, 240_000)
 
+  it('are taken of a command that works on files, by one folded proof and the roots of its modules', async () => {
+    const st = await scenarioStore(asked('drive-mv-dir')), run = await runScenario(asked('drive-mv-dir')), adopt = (proof: WasiProcessProof) => adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof)
+    expect(bytesToHex(fixture('drive-mv-dir-folded').run)).toBe(bytesToHex(run.stated.run))
+    const { proof } = await certified('drive-mv-dir-folded', run, { cas: st.cas })
+    expect((await adopt(proof)).output).toEqual(run.output)
+    // It is for a list of this one module, and the device makes that list from what the certificate names
+    await expect(adopt({ ...proof, proof: { ...proof.proof, modules: [{ module: run.module }] } } as WasiProcessProof)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    const other = await runScenario(asked('private-balance'))
+    await expect(certified('drive-mv-dir-folded', other, { cas: st.cas }).then(({ proof }) => adopt(proof))).rejects.toThrow()
+  }, 240_000)
+
   it('are taken of the slices of a job, one after the other', async () => {
     const run = await runScenario(asked('private-balance')), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await putBlobDag(cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario('private-balance').module}`)), 'public')
