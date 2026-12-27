@@ -331,7 +331,8 @@ describe('the interpreter that a log\'s genesis names', () => {
     const host = new LogService({ store: new MemoryBytesStore() }), { genesis } = buildLogGenesis({ creator: createLogIdentity(), createdAtMs: Date.now() })
     for (const interpreter of ['', 'quickjs', 'cas:sha256-00']) {
       const named = { ...genesis, interpreter }
-      await expect(host.openLog({ genesis: { ...named, logId: genesisLogId(named) } })).rejects.toThrow('INTERPRETER_UNKNOWN')
+      expect(() => genesisLogId(named)).toThrow('GENESIS_INVALID')
+      await expect(host.openLog({ genesis: named })).rejects.toThrow('GENESIS_INVALID')
     }
     const { interpreter: _, ...without } = genesis
     await expect(host.openLog({ genesis: without as typeof genesis })).rejects.toThrow('GENESIS_INVALID')

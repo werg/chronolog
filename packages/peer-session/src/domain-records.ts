@@ -10,7 +10,6 @@ import type { TopicIntroducer } from '@chronolog/kernel'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { encodeKernelCbor, type FactLabel, type GuestLimits, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, assertKnownOptions, compareBytes, domainLookup, equalBytes, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
-import { tryParseCasRef } from '@chronolog/records'
 import type { FinalitySegment } from './datalog-authority.js'
 import { DEFAULT_GUEST_LIMITS, parseGuestLimits } from './authority-values.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, resolveSettlement, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
@@ -304,12 +303,11 @@ export function orderingKeyProblem(policies: Iterable<VerifierBinding['policy']>
 
 /**
  * Why a genesis's records cannot start a log, or null: the settings of each topic valid, those of the root and the rules there,
- * the rule set the standard one, an interpreter named, the finality of the rules in authored order, and no key that orders a
+ * the rule set the standard one, the finality of the rules in authored order, and no key that orders a
  * domain used for anything else.
  */
 export function genesisRecordsProblem(genesis: {
   readonly authorityRules: unknown
-  readonly interpreter: unknown
   readonly signers: unknown
   readonly settings: unknown
   readonly creator: PrincipalId
@@ -317,7 +315,6 @@ export function genesisRecordsProblem(genesis: {
   readonly trustedIssuers: readonly string[]
 }): string | null {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
-  if (typeof genesis.interpreter !== 'string' || tryParseCasRef(genesis.interpreter) === null) return 'INTERPRETER_UNKNOWN: the genesis names the interpreter of its JavaScript reducers by its content'
   const signers = genesisSignersProblem(genesis.signers)
   if (signers !== null) return `GENESIS_SIGNERS_INVALID: ${signers}`
   const { settings } = genesis
