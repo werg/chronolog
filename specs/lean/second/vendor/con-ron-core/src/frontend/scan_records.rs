@@ -1,0 +1,482 @@
+//! `ConLeche/Frontend/Scan/Records.lean` — the lean4export dialect's *syntax*:
+//! one record per line shape, in **stream indices**, with nothing resolved
+//! and no representation in sight.  `scan_scanner` produces these; `export_c`
+//! consumes them.  A record keeps every field of its line, including those
+//! the checker does not read (a binder's name and binder info, a `letE`'s
+//! name and `nondep`): what a line MEANS is con-leche's format schema
+//! (`ConLeche/Verify/Scan/Spec/Schema.lean`), what the checker does with it is
+//! `export_c::apply_line`'s.
+//!
+//! **Three standing deviations**, all of them §3.3's machine-word split or
+//! Rust spelling:
+//!
+//! 1. **Stream indices and counts are `u64`**, not `Nat`.  A number in the
+//!    stream that does not fit is a *scan* failure (`ErrTag::IndexOverflow`,
+//!    the one tag con-leche's `ErrTag` has no counterpart for), never a
+//!    silent truncation — exactly the rule task #19 pinned for the dump
+//!    reader.
+//! 2. **A `natVal` literal keeps its decimal digits** (as `Vec<u8>`, the
+//!    bytes of the digits) rather than becoming a `Nat` here: it is the one
+//!    unbounded number of the dialect (§3.3), and `export_c` turns it into a
+//!    `ron::Nat` when it builds the node.
+//! 3. **`ScanRes α` is `Result<(α, usize), ScanErr>`.**  con-leche's
+//!    one-constructor `ScanRes` exists to keep a scan allocation-free in
+//!    Lean (its doc comment says so: "an `Except ScanErr (α × USize)` would
+//!    be three heap objects per scan"); in Rust a `Result` of a tuple of a
+//!    machine word is already flat.
+//!
+//! The stream-index tables that lived here until con-leche task #641 are
+//! `frontend::id_table` now, as upstream's are `Frontend/IdTable.lean`.
+//! The key alphabet (`Key`, `key_of_string`) is `scan_scanner`'s since
+//! con-leche task #661, as upstream's `Key`, `keyTable` and `Key.ofString`
+//! are `Scan/Scanner.lean`'s.
+//!
+//! **Task #84's own deviation**: every Lean `String` of a record is a
+//! `Vec<u32>` of code points, and the two the dialect carries as *spelling* —
+//! a definition's `safety` and a quotient record's `kind`, both reported back
+//! to the user verbatim — are `Vec<u32>` too.  Nothing here derives `Clone`,
+//! `Copy`, `Debug` or `PartialEq`: the core's house style is an explicit
+//! `foo_dup` and `foo_beq` per type (DESIGN.md §3.4).
+
+use crate::kernel::core_types;
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:38-88 ErrTag
+/// What went wrong, as a static tag: the recogniser reports a position and one
+/// of these, and the driver renders the sentence.  No formatting runs while a
+/// stream is being read.
+///
+/// Deviation: `IndexOverflow` is con-ron's own (deviation 1 of the module
+/// note) — a stream index or a count too large for a `u64`.  con-leche reads
+/// every number as a `Nat` and has nothing to report there.
+pub enum ErrTag {
+    ExpectedObject,
+    ExpectedKey,
+    ExpectedColon,
+    ExpectedComma,
+    ExpectedList,
+    UnknownKey,
+    DuplicateKey,
+    MissingKey,
+    MixedKeys,
+    ExpectedNat,
+    ExpectedString,
+    ExpectedBool,
+    BadEscape,
+    BadUtf8,
+    BadSurrogate,
+    BadBinderInfo,
+    BadHints,
+    BadNatVal,
+    BadByteArrayVal,
+    Trailing,
+    NoProgress,
+    IndexOverflow,
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:90-94 ScanErr
+/// Where the recogniser stopped, and why.  `offset` is a byte offset from the
+/// start of the *chunk*; the caller subtracts the line's start, as
+/// `feed_chunk` does.
+pub struct ScanErr {
+    pub offset: usize,
+    pub what: ErrTag,
+}
+
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:96-118 ErrTag.describe
+/// The sentence the driver prints for a syntactic failure.
+pub fn err_tag_describe(t: &ErrTag) -> Vec<u32> {
+    match t {
+        ErrTag::ExpectedObject => {
+            const M: [u32; 22] = [
+                101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 74, 83,
+                79, 78, 32, 111, 98, 106, 101, 99, 116,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::ExpectedKey => {
+            const M: [u32; 14] = [
+                101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 107,
+                101, 121,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::ExpectedColon => {
+            const M: [u32; 24] = [
+                101, 120, 112, 101, 99, 116, 101, 100, 32, 39, 58, 39, 32,
+                97, 102, 116, 101, 114, 32, 97, 32, 107, 101, 121,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::ExpectedComma => {
+            const M: [u32; 19] = [
+                101, 120, 112, 101, 99, 116, 101, 100, 32, 39, 44, 39, 32,
+                111, 114, 32, 39, 125, 39,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::ExpectedList => {
+            const M: [u32; 20] = [
+                101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 74, 83,
+                79, 78, 32, 108, 105, 115, 116,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::UnknownKey => {
+            const M: [u32; 11] = [
+                117, 110, 107, 110, 111, 119, 110, 32, 107, 101, 121,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::DuplicateKey => {
+            const M: [u32; 13] = [
+                100, 117, 112, 108, 105, 99, 97, 116, 101, 32, 107, 101,
+                121,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::MissingKey => {
+            const M: [u32; 11] = [
+                109, 105, 115, 115, 105, 110, 103, 32, 107, 101, 121,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::MixedKeys => {
+            const M: [u32; 46] = [
+                107, 101, 121, 115, 32, 111, 102, 32, 116, 119, 111, 32,
+                100, 105, 102, 102, 101, 114, 101, 110, 116, 32, 114, 101,
+                99, 111, 114, 100, 32, 107, 105, 110, 100, 115, 32, 105,
+                110, 32, 111, 110, 101, 32, 108, 105, 110, 101,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::ExpectedNat => {
+            const M: [u32; 25] = [
+                101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 100,
+                101, 99, 105, 109, 97, 108, 32, 110, 117, 109, 98, 101,
+                114,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::ExpectedString => {
+            const M: [u32; 22] = [
+                101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 74, 83,
+                79, 78, 32, 115, 116, 114, 105, 110, 103,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::ExpectedBool => {
+            const M: [u32; 22] = [
+                101, 120, 112, 101, 99, 116, 101, 100, 32, 116, 114, 117,
+                101, 32, 111, 114, 32, 102, 97, 108, 115, 101,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::BadEscape => {
+            const M: [u32; 21] = [
+                117, 110, 107, 110, 111, 119, 110, 32, 115, 116, 114, 105,
+                110, 103, 32, 101, 115, 99, 97, 112, 101,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::BadUtf8 => {
+            const M: [u32; 25] = [
+                115, 116, 114, 105, 110, 103, 32, 105, 115, 32, 110, 111,
+                116, 32, 118, 97, 108, 105, 100, 32, 85, 84, 70, 45, 56,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::BadSurrogate => {
+            const M: [u32; 43] = [
+                115, 116, 114, 105, 110, 103, 32, 101, 115, 99, 97, 112,
+                101, 115, 32, 97, 32, 115, 117, 114, 114, 111, 103, 97,
+                116, 101, 32, 119, 105, 116, 104, 111, 117, 116, 32,
+                105, 116, 115, 32, 112, 97, 105, 114,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::BadBinderInfo => {
+            const M: [u32; 18] = [
+                117, 110, 107, 110, 111, 119, 110, 32, 98, 105, 110, 100,
+                101, 114, 73, 110, 102, 111,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::BadHints => {
+            const M: [u32; 21] = [
+                109, 97, 108, 102, 111, 114, 109, 101, 100, 32, 104, 105,
+                110, 116, 115, 32, 102, 105, 101, 108, 100,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::BadNatVal => {
+            const M: [u32; 24] = [
+                109, 97, 108, 102, 111, 114, 109, 101, 100, 32, 110, 97,
+                116, 86, 97, 108, 32, 108, 105, 116, 101, 114, 97, 108,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::BadByteArrayVal => {
+            const M: [u32; 30] = [109, 97, 108, 102, 111, 114, 109, 101, 100, 32, 98, 121, 116, 101, 65, 114, 114, 97, 121, 86, 97, 108, 32, 108, 105, 116, 101, 114, 97, 108];
+            core_types::code_points(&M)
+        }
+        ErrTag::Trailing => {
+            const M: [u32; 31] = [
+                116, 114, 97, 105, 108, 105, 110, 103, 32, 98, 121, 116,
+                101, 115, 32, 97, 102, 116, 101, 114, 32, 116, 104, 101,
+                32, 114, 101, 99, 111, 114, 100,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::NoProgress => {
+            const M: [u32; 26] = [
+                97, 32, 115, 99, 97, 110, 110, 101, 114, 32, 109, 97, 100,
+                101, 32, 110, 111, 32, 112, 114, 111, 103, 114, 101, 115,
+                115,
+            ];
+            core_types::code_points(&M)
+        }
+        ErrTag::IndexOverflow => {
+            const M: [u32; 51] = [
+                110, 117, 109, 98, 101, 114, 32, 100, 111, 101, 115, 32,
+                110, 111, 116, 32, 102, 105, 116, 32, 97, 32, 54, 52, 45,
+                98, 105, 116, 32, 105, 110, 100, 101, 120, 32, 40, 68, 69,
+                83, 73, 71, 78, 46, 109, 100, 32, 167, 51, 46, 51, 41,
+            ];
+            core_types::code_points(&M)
+        }
+    }
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:120-127 ScanRes
+/// A scanner's result: the value and the position after it, or a failure
+/// (deviation 3 of the module note).
+pub type ScanRes<T> = Result<(T, usize), ScanErr>;
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:129-131 ScanErr.render
+/// The parse-error message, at the byte offset in the line:
+/// `s!"{e.what.describe} (byte {e.offset})"`.
+pub fn scan_err_render(e: &ScanErr) -> Vec<u32> {
+    const OPEN: [u32; 7] = [32, 40, 98, 121, 116, 101, 32];
+    const CLOSE: [u32; 1] = [41];
+    let a = crate::frontend::text::cat(
+        err_tag_describe(&e.what),
+        &core_types::code_points(&OPEN),
+    );
+    let b = crate::frontend::text::cat(a, &crate::frontend::text::u64_str(e.offset as u64));
+    crate::frontend::text::cat(b, &core_types::code_points(&CLOSE))
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:135-139 NameRec
+/// A name-table entry: `{"in":i,"str":{"pre":p,"str":s}}` or
+/// `{"in":i,"num":{"i":n,"pre":p}}`.
+pub enum NameRec {
+    Str(u64, Vec<u32>),
+    Num(u64, u64),
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:141-146 LevelRec
+/// A level-table entry.
+pub enum LevelRec {
+    Succ(u64),
+    Max(u64, u64),
+    Imax(u64, u64),
+    Param(u64),
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:148-153 BinderInfoRec
+/// A binder's annotation, by its four spellings.
+pub enum BinderInfoRec {
+    Default,
+    Implicit,
+    StrictImplicit,
+    InstImplicit,
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:155-171 ExprRec
+/// An expression-table entry.  A binder keeps its `name` index and its
+/// `binderInfo`, and a `letE` its `name` and `nondep`, as the line has them;
+/// `export_c` does not read them (parsed binders are anonymous, con-leche task
+/// #203, and kernel typing ignores binder annotations, task #142).
+///
+/// Deviation: `NatVal` carries the literal's decimal digits (module note,
+/// deviation 2), as bytes.
+pub enum ExprRec {
+    Bvar(u64),
+    Sort(u64),
+    Const(u64, Vec<u64>),
+    App(u64, u64),
+    /// name, binder info, type, body
+    Lam(u64, BinderInfoRec, u64, u64),
+    /// name, binder info, type, body
+    ForallE(u64, BinderInfoRec, u64, u64),
+    /// name, type, value, body, nondep
+    LetE(u64, u64, u64, u64, bool),
+    Proj(u64, u64, u64),
+    NatVal(Vec<u8>),
+    StrVal(Vec<u32>),
+    ByteArrayVal(Vec<u8>),
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:173-177 CVRec
+/// A declaration's common data, in stream indices.
+pub struct CVRec {
+    pub name: u64,
+    pub level_params: Vec<u64>,
+    pub ty: u64,
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:179-183 HintsRec
+/// A definition's reducibility hint.
+pub enum HintsRec {
+    Abbrev,
+    Opaque,
+    Regular(u64),
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:185-189 RuleRec
+/// One recursor rule.
+pub struct RuleRec {
+    pub ctor: u64,
+    pub nfields: u64,
+    pub rhs: u64,
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:191-210 IndTypeRec
+/// One member of an inductive block's `types`.  `all` is the format's
+/// redundant list of the block's type names (con-leche issue #27), a required
+/// key: validated against the block at `export_c::all_mismatch`.
+pub struct IndTypeRec {
+    pub cv: CVRec,
+    pub ctors: Vec<u64>,
+    pub is_rec: bool,
+    pub is_unsafe: bool,
+    pub num_indices: u64,
+    pub num_nested: u64,
+    pub num_params: u64,
+    /// the claimed names of the block's inductive types, as name indices
+    pub all: Vec<u64>,
+    /// the feature flags of lean4export 3.2.0, each `None` where the record
+    /// omits its key; `export_c::ind_type_rec_flags` takes all five or none
+    pub is_impredicative: Option<bool>,
+    pub is_k: Option<bool>,
+    pub has_projections: Option<bool>,
+    pub has_eta: Option<bool>,
+    pub has_large_elim: Option<bool>,
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:212-225 IndCtorRec
+/// One member of an inductive block's `ctors`.  `cidx` and `induct` are the
+/// format's REDUNDANT fields (task #271, issues #5 and #7): the block's own
+/// records determine both, and the parse validates what the stream claims
+/// against them.  They are optional in the dialect — a record that omits one
+/// carries `None` and is not contradicted.
+pub struct IndCtorRec {
+    pub cv: CVRec,
+    pub is_unsafe: bool,
+    pub num_fields: u64,
+    pub num_params: u64,
+    pub cidx: Option<u64>,
+    pub induct: Option<u64>,
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:227-239 IndRecRec
+/// One member of an inductive block's `recs`.  `all` as at `IndTypeRec`.
+pub struct IndRecRec {
+    pub cv: CVRec,
+    pub is_unsafe: bool,
+    pub k: bool,
+    pub num_indices: u64,
+    pub num_minors: u64,
+    pub num_motives: u64,
+    pub num_params: u64,
+    pub rules: Vec<RuleRec>,
+    /// the claimed names of the block's inductive types, as name indices
+    pub all: Vec<u64>,
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:241-251 DeclRec
+/// A declaration record.  `safety` and `kind` keep their spelling (as code
+/// points): both are reported back to the user verbatim (an unsupported
+/// safety is a DECLINE naming it).
+pub enum DeclRec {
+    Ax(CVRec, bool),
+    Defn(CVRec, u64, HintsRec, Vec<u32>),
+    Thm(CVRec, u64),
+    Opaq(CVRec, u64, bool),
+    Quot(CVRec, Vec<u32>),
+    Ind(Vec<IndTypeRec>, Vec<IndCtorRec>, Vec<IndRecRec>),
+}
+
+/// con-leche: ConLeche/Frontend/Scan/Records.lean:253-262 LineRec
+/// One line of the stream.
+pub enum LineRec {
+    Name(u64, NameRec),
+    Level(u64, LevelRec),
+    Expr(u64, ExprRec),
+    Decl(DeclRec),
+    /// the `meta` header: its value is a JSON object, and nothing in it is
+    /// read; the first line, which it must be, and malformed on any other
+    /// (`export_c::apply_line`)
+    Header,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[u32]) -> String {
+        v.iter().filter_map(|c| char::from_u32(*c)).collect()
+    }
+
+    #[test]
+    fn render_names_the_tag_and_the_offset() {
+        let e = ScanErr {
+            offset: 17,
+            what: ErrTag::ExpectedColon,
+        };
+        assert_eq!(s(&scan_err_render(&e)), "expected ':' after a key (byte 17)");
+        let f = ScanErr {
+            offset: 0,
+            what: ErrTag::UnknownKey,
+        };
+        assert_eq!(s(&scan_err_render(&f)), "unknown key (byte 0)");
+    }
+
+    /// Every tag renders non-empty and distinctly.
+    #[test]
+    fn describe_is_total_and_injective() {
+        let tags = [
+            ErrTag::ExpectedObject,
+            ErrTag::ExpectedKey,
+            ErrTag::ExpectedColon,
+            ErrTag::ExpectedComma,
+            ErrTag::ExpectedList,
+            ErrTag::UnknownKey,
+            ErrTag::DuplicateKey,
+            ErrTag::MissingKey,
+            ErrTag::MixedKeys,
+            ErrTag::ExpectedNat,
+            ErrTag::ExpectedString,
+            ErrTag::ExpectedBool,
+            ErrTag::BadEscape,
+            ErrTag::BadUtf8,
+            ErrTag::BadSurrogate,
+            ErrTag::BadBinderInfo,
+            ErrTag::BadHints,
+            ErrTag::BadNatVal,
+            ErrTag::BadByteArrayVal,
+            ErrTag::Trailing,
+            ErrTag::NoProgress,
+            ErrTag::IndexOverflow,
+        ];
+        let mut seen: Vec<String> = Vec::new();
+        for t in tags.iter() {
+            let d = s(&err_tag_describe(t));
+            assert!(!d.is_empty());
+            assert!(!seen.contains(&d), "duplicate description {}", d);
+            seen.push(d);
+        }
+        assert_eq!(seen.len(), 22);
+    }
+}
