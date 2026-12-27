@@ -11,7 +11,7 @@ name = "translate"
 crate-type = ["cdylib"]
 
 [dependencies]
-chronolog-wasi-proof-core = { path = "../../../wasi/core" }
-chronolog-wasm-compiler = { path = "../../../wasi/compiler" }
+chronolog-wasi-proof-core = { path = "../../../system/core" }
+chronolog-wasm-compiler = { path = "../../../system/compiler" }
 chronolog-wasm-lower = { path = "../../lower" }
 runtime = { path = "../runtime", package = "chronolog-wasm-native-runtime" }

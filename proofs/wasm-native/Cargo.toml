@@ -30,10 +30,10 @@ binius-transcript = { git = "https://github.com/binius-zk/binius64", rev = "bd41
 binius-utils = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
 binius-verifier = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
 blake3 = "=1.8.9"
-chronolog-run-statement = { path = "../../rust/core/run-statement" }
-chronolog-wasi-proof-core = { path = "../wasi/core" }
+chronolog-run-statement = { path = "../system/run-statement" }
+chronolog-wasi-proof-core = { path = "../system/core" }
 chronolog-wasm-lower = { path = "lower" }
-chronolog-wasm-compiler = { path = "../wasi/compiler" }
+chronolog-wasm-compiler = { path = "../system/compiler" }
 digest = "0.11.2"
 rand = { version = "0.10.1", features = ["std_rng", "thread_rng"] }
 rayon = "1.10"

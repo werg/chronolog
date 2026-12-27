@@ -1,7 +1,7 @@
 /**
  * Which process of a job runs next, and what its processes wait for (docs/FASTER_PROGRAMS.md, "A job and its processes";
  * modelled in `specs/tla/ProcessSchedule.tla`). Nothing here depends on the host: the same calls in the same order give the
- * same schedule on every device, and `proofs/wasi/core/src/schedule.rs` makes the same choices in a proof.
+ * same schedule on every device, and `proofs/system/core/src/schedule.rs` makes the same choices in a proof.
  *
  * One process runs at a time. A new child runs at once and its parent next; one that has waited goes to the end of the
  * queue, several of them by PID.
