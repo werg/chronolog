@@ -17,6 +17,7 @@ use rand::CryptoRng;
 use crate::{
     Error,
     batch::Batch,
+    bus::Boundary,
     fold::{self, Checker, Fold, Form, Part},
     known::log_rows,
     listed::{self, Beside, Entry, List},
@@ -469,8 +470,7 @@ impl Shards {
     /// `whole` with the proofs of a run. `says`: what its proof is to say, but for the list of its modules, which is made here.
     fn prove(&self, program: &Program, run: impl Borrow<Run>, says: &[u8], mut rng: impl CryptoRng) -> Result<Tape, Error> {
         let boundary = self.outline().boundary(&run.borrow().shown);
-        let n = self.n_shards();
-        let (shards, common, modules) = match &self.of {
+        match &self.of {
             Of::One(of) => {
                 let shards = of.prove(program, run.borrow(), &mut rng);
                 // All of its rows, which nothing needs from here on
@@ -478,40 +478,46 @@ impl Shards {
                 if self.layers.is_empty() {
                     return self.whole(says, None, Some(Below::Shards(&shards)), None);
                 }
-                let common = of.system.in_common(&[], &boundary, &shards)?;
-                (shards, common, None)
+                self.fold(&shards, &of.system.in_common(&[], &boundary, &shards)?, says, None, rng)
             }
-            Of::Apart(of, layer) => {
-                let stated::Proved { pair, roots, proofs } = of.prove(program, run.borrow(), &mut rng)?;
+            Of::Apart(of, _) => {
+                let proved = of.prove(program, run.borrow(), &mut rng)?;
                 drop(run);
-                let common = pair.in_common(&boundary, &proofs)?;
-                let halves = roots.iter().flat_map(|root| root.as_chunks::<16>().0);
-                let halves = halves.map(|half| B128::new(u128::from_le_bytes(*half)));
-                let own: Vec<_> = common[..pair.modules.n_in_common()].iter().copied().chain(halves).collect();
-                let tape = part_of_modules(of, &own, Some(&proofs[n..][..1]))?;
-                let proof = layer.prove(&tape, &mut rng)?;
-                (proofs, common, Some((proof, roots)))
+                self.fold_apart(&proved, &boundary, says, rng)
             }
+        }
+    }
+    /// The proofs of a run whose modules have one of their own.
+    fn fold_apart(&self, of: &stated::Proved, boundary: &Boundary, says: &[u8], mut rng: impl CryptoRng) -> Result<Tape, Error> {
+        let (Of::Apart(apart, layer), stated::Proved { pair, roots, proofs }) = (&self.of, of) else {
+            return Err("a run whose modules are in its shards".into());
         };
-        let mut proofs: Vec<Proved> = vec![];
+        let common = pair.in_common(boundary, proofs)?;
+        let halves = roots.iter().flat_map(|root| root.as_chunks::<16>().0);
+        let halves = halves.map(|half| B128::new(u128::from_le_bytes(*half)));
+        let own: Vec<_> = common[..pair.modules.n_in_common()].iter().copied().chain(halves).collect();
+        let tape = part_of_modules(apart, &own, Some(&proofs[self.n_shards()..][..1]))?;
+        let modules = layer.prove(&tape, &mut rng)?;
+        let places = apart.outline.modules.iter().zip(roots).skip(1);
+        let list = list_of(places.map(|(rows, root)| (*rows, *root))).known_by();
+        self.fold(proofs, &common, &[says, &list].concat(), Some((&modules, roots)), rng)
+    }
+    /// `proofs`: those of the shards first, and the work, if there is any, last.
+    fn fold(&self, proofs: &[Vec<u8>], common: &[B128], says: &[u8], modules: Option<(&Proved, &[Root])>, mut rng: impl CryptoRng) -> Result<Tape, Error> {
+        let mut parts: Vec<Proved> = vec![];
         for (i, layer) in self.layers.iter().enumerate() {
             let below = match i {
-                0 => Below::Shards(&shards),
-                _ => Below::Parts(&proofs),
+                0 => Below::Shards(proofs),
+                _ => Below::Parts(&parts),
             };
             let mut own = vec![];
-            for at in 0..n / layer.shards {
-                own.push(layer.prove(&self.part(i, &common, at, Some(below))?, &mut rng)?);
+            for at in 0..self.n_shards() / layer.shards {
+                own.push(layer.prove(&self.part(i, common, at, Some(below))?, &mut rng)?);
             }
-            proofs = own;
+            parts = own;
         }
-        let (_, work) = self.system().parts_of(&shards)?;
-        let list = modules.as_ref().map(|(_, roots)| {
-            let places = self.outline().modules.iter().zip(roots).skip(1);
-            list_of(places.map(|(rows, root)| (*rows, *root))).known_by()
-        });
-        let says = [says, list.as_ref().map_or(&[][..], |list| list)].concat();
-        self.whole(&says, modules.as_ref().map(|(proof, roots)| (proof, &roots[..])), Some(Below::Parts(&proofs)), Some(work))
+        let (_, work) = self.system().parts_of(proofs)?;
+        self.whole(says, modules, Some(Below::Parts(&parts)), Some(work))
     }
 }
 /// The check of the one proof of a run's modules, which comes after all shards.
@@ -625,6 +631,7 @@ pub fn verify(what: What, says: &[u8], of: &Folded) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asked;
 
     /// A shard commits to a power of two, with each table at a place of its own size and the pad behind them. So a list of sizes that has a little too much for a class takes twice the room, although the words by
     /// themselves would fit. The proof of the modules has as many rows as the largest of them has pinned.
@@ -648,5 +655,74 @@ mod tests {
         let start = std::time::Instant::now();
         let with = SetUp::unlisted(What::Process, 0, &mut Layers::new()).unwrap();
         println!("{:?} {:?}", start.elapsed(), with.last.checker().form.tables);
+    }
+
+    /// What the tests of small tables show (`tests/known.rs`), with the machine and its real sizes: parts of two runs of the same modules, which each hold with the rest of their own.
+    #[test]
+    fn a_run_is_folded_with_its_own_modules_alone() {
+        let with = SetUp::unlisted(What::Process, 0, &mut Layers::new()).unwrap();
+        let shards = &with.shards;
+        let Of::Apart(apart, _) = &shards.of else { panic!("modules in the shards") };
+        let run = |later: u8| {
+            let (mut of, module) = asked::system_case("spawn-program");
+            of.time_ms += i64::from(later);
+            let others = stated::modules(&of);
+            let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
+            let program = process(&modules(&module, &others)).unwrap();
+            let (run, name) = stated::run_process(&program, &module, of, 1 << 24).unwrap();
+            (program, run, name)
+        };
+        let [(program, a, name), (_, b, other)] = [1, 2].map(run);
+        assert_ne!(name, other);
+        let refused = |what: &str, of: &stated::Proved, run: &Run, says: &[u8; 32]| {
+            let tape = shards.fold_apart(of, &shards.outline().boundary(&run.shown), says, rand::rng());
+            assert!(tape.map_or(true, |tape| tape.wrong().is_some()), "{what}");
+        };
+        let mut one = apart.prove(&program, &a, rand::rng()).unwrap();
+        let two = apart.prove(&program, &b, rand::rng()).unwrap();
+        for (of, run, says) in [(&one, &a, &name), (&two, &b, &other)] {
+            let tape = shards.fold_apart(of, &shards.outline().boundary(&run.shown), says, rand::rng()).unwrap();
+            assert_eq!(tape.wrong(), None);
+        }
+        refused("another name", &one, &a, &other);
+        refused("another run", &one, &b, &other);
+        // Two shards, and the modules
+        assert_eq!(one.proofs.len(), 3);
+        for at in 0..3 {
+            let own = one.proofs[at].clone();
+            one.proofs[at] = two.proofs[at].clone();
+            refused(&format!("proof {at} of another run"), &one, &a, &name);
+            one.proofs[at] = [&two.proofs[at][..32], &own[32..]].concat();
+            refused(&format!("commitment {at} of another run"), &one, &a, &name);
+            one.proofs[at] = [&own[..32], &two.proofs[at][32..]].concat();
+            refused(&format!("all but commitment {at} of another run"), &one, &a, &name);
+            one.proofs[at] = own;
+        }
+        one.proofs.swap(0, 2);
+        refused("the modules in a shard's place", &one, &a, &name);
+        one.proofs.swap(0, 2);
+        // The list is made from the roots that are given, so whoever checks would see it. But there is no proof of them either
+        for (i, j) in [(1, 2), (2, 3)] {
+            one.roots.swap(i, j);
+            refused("modules in each other's places", &one, &a, &name);
+            one.roots.swap(i, j);
+        }
+
+        // The roots of another run with this set of places, and none for a module that the run has started
+        let (_, module) = asked::system_case("drive-mv-dir");
+        let theirs = apart.roots(&process(&modules(&module, &[])).unwrap()).unwrap();
+        let own = std::mem::replace(&mut one.roots, theirs);
+        refused("the roots of another run", &one, &a, &name);
+        one.roots = own.clone();
+        one.roots[2] = own[4];
+        refused("a module that isn't there", &one, &a, &name);
+        one.roots = own;
+
+        // Proofs that hold by themselves, of modules of which other lines are read
+        let read = a.lines_read();
+        let unread = read.iter().map(|line| line + 1).find(|line| read.binary_search(line).is_err()).unwrap();
+        for (what, read) in [("a line less", read[1..].to_vec()), ("a line more", [&read[..], &[unread]].concat())] {
+            refused(what, &apart.prove_reading(&program, &a, &read, rand::rng()).unwrap(), &a, &name);
+        }
     }
 }
