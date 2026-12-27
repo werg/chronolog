@@ -32,11 +32,11 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 
 **One step doesn't go through as it stands.** A Merkle opening carries the sibling leaf's hash. FRI opens `C` on that sibling's coset, so whoever can predict all rows can solve the pad, recompute
 the sibling leaf, and confirm the guess. Name proofs are safe, because their rows always hold a 256-bit salt (the run's, or a hidden program's). `System` with `hiding` alone is not.
-**Fix:** a lane of fresh randomness in each leaf, hashed and never combined, for about 4 KB per proof.
+**Fix, being landed:** a random salt in each leaf, hashed and never combined (`wide.rs` `a_leaf_beside_an_opened_one_tells_nothing`), for about 4 KB per proof.
 
 ## Error in bits
 
-These are upper bounds as powers of two, computed by `tests/limits.rs` from the code's own sizes:
+These are upper bounds as powers of two, from the code's own sizes:
 - queries: `((1+ρ)/2)^q`, per opening, and there are two;
 - code: `8n/|F|`, lanes and folds, for code length `n`;
 - bus: `2N/|F|`, for `N` tuples over all shards. One half is the identity test. The other half is a fingerprint of 0, which would leave `ratio` free.
@@ -53,14 +53,14 @@ Everything else is below 2^-115. The rate is 1/2 and `q` = 232. A forger gets th
 | class 30, 65,536 shards (accepted) | −96.3 | −99.0 | −83.7 | −83.7 | −83.7 |
 | `Sizes::Each`, 2^30 rows per chip, 65,536 shards (accepted) | −96.3 | −87.0 | −73.5 | −73.5 | −73.5 |
 
-**From 96 to 100 bits:**
-1. **241 queries** in place of 232: our own `SECURITY_BITS = 100` at `wide.rs` and at `system.rs`'s compiler. This adds 9 queries per opening, about 2% to the proof.
-2. **Cap the sizes** in `stated::system`. Refuse a class above 29: class 30's code term is 2^-99. Refuse `2N` over all shards above 2^28, which allows class 25 × 20 shards but not 26 × 20. Hold
-   `Sizes::Each` to the same budget. Today a forger can pay once for huge tables and then try cheap hashes.
-3. **For long translations:** two independent sets of β, γ for the bus. That squares its term, for about twice the bus's share of proving.
+**From 96 to 100 bits.** The target is 2^-100 for the worst step, which is what a forger's hash tries win. The sum over one proof is reported and not held: holding it would take about 103-bit queries.
+1. **241 queries** in place of 232, from our own `SECURITY_BITS = 100`. This adds 9 queries per opening, about 2% to the proof.
+2. **Cap the sizes.** Classes stop at 29: class 30's code term is 2^-99. Every `System` computes its terms and refuses to exist above 2^-100 a step, and `stated` refuses such sizes before
+   building anything. This allows 64 shards up to class 23, 20 for classes 24 and 25, 4 for 26 and 27, 2 for 28 and 1 for 29. Before this, a forger could pay once for huge tables (accepted
+   down to 2^-73.5) and then try cheap hashes.
+3. **For longer translations:** two independent sets of β, γ for the bus. That squares its term, for about twice the bus's share of proving.
 
-`tests/limits.rs` `every_size_that_a_verifier_takes_is_sound_to_100_bits` fails until 1 and 2 are done. A fold of folds adds no worse step. Summed over 26 proofs it is 2^-90.3 today.
-WASM_NATIVE_FOLDING.md agrees, except that it leaves out the zero-fingerprint half of the bus term (1 bit).
+Items 1 and 2 are being landed with `tests/limits.rs`. A fold of folds adds no worse step. WASM_NATIVE_FOLDING.md agrees, now with the zero-fingerprint half of the bus term.
 
 ## Open
 
