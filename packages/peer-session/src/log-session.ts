@@ -14695,6 +14695,6 @@ function commandView(entry: LogEntry): { readonly writing: LogEntry; readonly im
 function commandParts({ commands }: LogEntry, hidden: boolean, outcomeOf: (index: number) => CommandOutcomeRecord | undefined): SettledCommand['parts'] {
   return commands.map(({ topic, command, input }, index) => {
     const outcome = outcomeOf(index)
-    return { topic, command, ...(hidden ? {} : { input }), ...(outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }) }
+    return { topic, command, ...(hidden ? {} : { input }), ...(outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}), ...(outcome.at !== undefined ? { at: outcome.at } : {}) }) }
   })
 }

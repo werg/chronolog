@@ -36,6 +36,8 @@ export interface CommandOutcomeRecord {
   readonly topic: string
   readonly status: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
   readonly reason?: string
+  /** The topic whose program refused it, where that is another one than `topic`: a program below the one that was called. */
+  readonly at?: string
   readonly continuation?: DurableContinuation
   readonly usage: UsageVector
   readonly totalFuel: number
@@ -51,6 +53,9 @@ export interface CommandOutcomeRecord {
 
 /** A value, or a promise of one: sandboxed programs (QuickJS, WASM, SQLite-CAS) answer asynchronously. */
 export type MaybePromise<T> = T | Promise<T>
+
+/** Why a batch program refused what was written to `topic`, and which program below it did. */
+const refusedBy = (topic: string, { code, at }: BatchCommandDone): Pick<CommandOutcomeRecord, 'reason' | 'at'> => ({ reason: code, ...(at === undefined || at === topic ? {} : { at }) })
 
 /** One run of a fact's programs. */
 interface FactRun {
@@ -1847,7 +1852,7 @@ export class DomainFoldEngine {
         for (const [name, state] of result.states) next.set(name, new TopicTree(state))
         for (const [name, add] of result.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
         if (accepted && shown !== undefined) for (const [name, record] of shown.records) next.set(name, record)
-        run.outcomes.push({ factId, index, topic, status: accepted ? 'accepted' : 'rejected', ...(accepted ? {} : { reason: result.code }), usage: ZERO_USAGE, totalFuel: result.fuel, ...(result.answer.length > 0 ? { answer: result.answer } : {}) })
+        run.outcomes.push({ factId, index, topic, status: accepted ? 'accepted' : 'rejected', ...(accepted ? {} : refusedBy(topic, result)), usage: ZERO_USAGE, totalFuel: result.fuel, ...(result.answer.length > 0 ? { answer: result.answer } : {}) })
         if (accepted || next.size > 0 || adds.size > 0) {
           const written = accepted ? [...uses.filter(u => u.how === 'write').map(u => u.name), ...(shown !== undefined ? shown.records.keys() : [])] : []
           const marks = accepted ? [...requestMarks(job.row, job.row.entry), ...(shown?.marks ?? [])] : []
@@ -2784,10 +2789,10 @@ export class DomainFoldEngine {
               for (const [name, add] of done.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
               batchLeft = { states: next, adds, written: done.code === 'accepted' ? uses.filter(u => u.how === 'write').map(u => u.name) : [] }
             }
-            const reason = refused ?? (done!.code === 'accepted' ? undefined : done!.code)
-            if (reason !== undefined) factFailed = true
+            const no = refused !== null ? { reason: refused } : done!.code === 'accepted' ? undefined : refusedBy(topic, done!)
+            if (no !== undefined) factFailed = true
             stagedOutcomes.push({
-              factId, index, topic, status: reason === undefined ? 'accepted' : 'rejected', ...(reason === undefined ? {} : { reason }),
+              factId, index, topic, status: no === undefined ? 'accepted' : 'rejected', ...no,
               usage: ZERO_USAGE, totalFuel: done?.fuel ?? 0, ...((done?.answer.length ?? 0) > 0 ? { answer: done!.answer } : {}),
             })
           }

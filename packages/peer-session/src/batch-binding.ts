@@ -354,9 +354,9 @@ export class BatchBinding implements BatchDomainProgram {
       const state = nodes.made(result.nodes, keys?.epoch), made = (s: BatchState | null): TreeState | null => s === null ? null : state(s)
       // They live on in the states: this one holds those that no fact left behind it
       result.states.forEach((s, i) => { if (s !== 'unseen') now.set(names[i]!, made(s)) })
-      result.outcomes.forEach(({ code, stage, fuel, answer }, i) => {
+      result.outcomes.forEach(({ code, stage, at: by, fuel, answer }, i) => {
         done({
-          code, stage, fuel, answer,
+          code, stage, fuel, answer, ...(by === undefined ? {} : { at: this.#below + by }),
           states: result.each![i]!.map(({ topic, state: s }) => [names[topic]!, made(s)] as const),
           adds: result.adds[i]!.map(({ topic, add }) => [names[topic]!, withEpoch(keys, add)] as const),
         })

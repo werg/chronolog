@@ -1167,6 +1167,8 @@ export interface SettledCommand {
     /** Its outcome in the settled fold; absent until the fold reached it. */
     readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
     readonly reason?: string
+    /** The topic whose program refused it, if that is one below `topic` (docs/BATCH_PROGRAMS.md, "Programs below a program"). */
+    readonly at?: string
   }[]
 }
 

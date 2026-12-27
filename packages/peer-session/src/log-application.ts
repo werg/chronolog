@@ -568,6 +568,8 @@ export interface LogMaterialized {
   readonly revision: LogRevision
   readonly outcome: 'accepted' | 'rejected'
   readonly rejectionCode: string | null
+  /** The topic whose program refused it, if that is one below the topic it was written to. */
+  readonly rejectedAt?: string
   /** What whoever refused it says beside the code, such as the content that is missing and where was looked for it. */
   readonly rejectionReason?: string
 }
@@ -731,6 +733,8 @@ export interface LogEvent {
   /** Its outcome in this revision's fold. */
   readonly outcome: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
   readonly reason: string | null
+  /** The topic whose program refused it, if that is one below `topic`. */
+  readonly at?: string
   /** Whether it is final (inside its domain's final cut; its outcome can no longer change). */
   readonly final: boolean
 }
@@ -1235,7 +1239,7 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
     ?? outcomes.find(o => o.status !== 'accepted')
   return refused === undefined
     ? { opId, revision, outcome: 'accepted', rejectionCode: null }
-    : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }
+    : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status, ...(refused.at === undefined ? {} : { rejectedAt: refused.at }) }
 }
 
 /**
@@ -1262,6 +1266,7 @@ function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
         payload: part.input === undefined ? null : structuredClone(part.input),
         outcome: part.outcome,
         reason: part.reason ?? null,
+        ...(part.at === undefined ? {} : { at: part.at }),
         final: c.final,
       }))
     })
@@ -3082,7 +3087,7 @@ export class LogApplicationSession {
     /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
     subscribe: (params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection> => {
       return observeOperation<LogOperationInspection>(this, params, {
-        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.lasts, value.pending]),
+        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.materialized?.rejectedAt, value.finalized, value.lasts, value.pending]),
         terminal: value => value.finalized,
       })
     },

@@ -12,7 +12,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   all that it asks `run`, and it comes up again through `settle`; all of that counts together or not at all, but for what was admitted. Which program a topic has stands in its own state, where only the runner writes, and
   another one, or the end, comes as it was announced and never sooner than the notice.
   - `LogSession.boundBelow` says what an ask of a program needs. `query` and `changes` take `at`, to ask a program that stands below. `changes` without it leaves out what isn't the bound program's own.
-  - An outcome has `at`, the topic whose program said no.
+  - An outcome has `at`, the topic whose program said no, if that is one below. It stands in the log's signed history and in what a session lists of an entry (`parts`).
 - **Breaking:** the empty text at the top of a topic is the runner's, and a program that asks for it fails. `BatchProgram.follows` takes what the program before says of itself (`amounts` and `below`) instead of `amounts`,
   and `BatchAbout` has `functions` and `below`.
 

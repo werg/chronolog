@@ -57,7 +57,7 @@ it('a program below another is begun, asked, exchanged as announced, and asked b
   await reconcilePeerSessions(s, other)
   for (const of of [s, other]) {
     const parts = new Map(of.provisionalCommands('/').map(c => [c.factId, c.parts]))
-    expect([begun, twice, before, after].map(id => parts.get(id)!.map(p => [p.outcome, p.reason]))).toEqual([[['accepted', undefined]], [['rejected', 'program:begun']], [['accepted', undefined]], [['rejected', 'program:other']]])
+    expect([begun, twice, before, after].map(id => parts.get(id)!.map(p => [p.outcome, p.reason, p.at]))).toEqual([[['accepted', undefined, undefined]], [['rejected', 'program:begun', 'deal/1']], [['accepted', undefined, undefined]], [['rejected', 'program:other', 'deal/1']]])
   }
   await expect(s.query('top', { name: 'fixture/read/1', ask: hello, at: { topic: 'deal/2', atMs: t } })).rejects.toThrow('BATCH_NO_PROGRAM_BELOW:deal/2')
 }, 60_000)

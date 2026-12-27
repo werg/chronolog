@@ -51,7 +51,7 @@ to one member shows no other. A string or byte value over 4 KB is a list of 4 KB
 late, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
 ones would have two roots.
 
-- An item is the root of a small map: `id`, the entry's, and `parts`, what came of each of its commands: `answer`, or `refused` with why, or `unfinished`. So one field can be shown
+- An item is the root of a small map: `id`, the entry's, and `parts`, what came of each of its commands: `answer`, or `refused` with why (and `at`, where a program below refused), or `unfinished`. So one field can be shown
   without the others. Who signed the entry, its topics, commands and input aren't said again: the id stands for them, and [the entry's own parts](ENTRY_FORMAT.md) show each of
   them under it. A list finds an item by its number, so whoever shows an outcome must know its place.
 - Whoever goes on with the list needs only its right edge, one digest a level. The state holds that beside the list's root, 100 to 700 bytes, and not the items. Payer and payee
