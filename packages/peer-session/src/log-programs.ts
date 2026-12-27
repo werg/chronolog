@@ -10,12 +10,11 @@ import { APPLY, DEADLINES_PER_COMMAND, decodeAnyEntry, lazyRecord, readEntry, To
 import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
-import { CasContentInvalidError, CasMissingNodeError, contentResourceHashes, parseCasRef, readBlobDag, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { contentResourceHashes, parseCasRef, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import type { BatchBinding, BatchModules } from './batch-binding.js'
 import { isBatch, type BatchAccess } from './batch-config.js'
-import { PROGRAM_MAX_BYTES } from './program-bodies.js'
 import { BATCH_INTERPRETER_REF, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 /** Default memory ceiling for one reducer call. */
@@ -573,14 +572,8 @@ export class ModulePrograms {
     }
     const { interpreter } = binding.interpreterRef === BATCH_INTERPRETER_REF ? {} : interpreterOf(binding)
     if (interpreter !== undefined && !this.#interpretersHere.has(interpreter)) {
-      // One that is here and can't be read as a body is for the sandbox to refuse
-      const body = await readBlobDag(this.options.cas, parseCasRef(interpreter), 'public', { maxBytes: PROGRAM_MAX_BYTES }).catch((err: unknown) => {
-        if (err instanceof CasMissingNodeError) return null
-        if (err instanceof CasContentInvalidError || err instanceof Error && err.message === 'CAS_BLOB_READ_LIMIT_EXCEEDED') return undefined
-        throw err
-      })
-      if (body === null) absent.push(parseCasRef(interpreter))
-      else this.#interpretersHere.add(interpreter)
+      if (await (await import('./interpreter-in-log.js')).interpreterIsHere(this.options.cas, interpreter)) this.#interpretersHere.add(interpreter)
+      else absent.push(parseCasRef(interpreter))
     }
     return absent
   }

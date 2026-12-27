@@ -1,8 +1,8 @@
-/** The interpreter that this device was built with, as content of a log (`LogSession.carryInterpreter`). Loaded once for each log, if at all. */
+/** Interpreters of reducers as content of a log: the one that this device was built with (`LogSession.carryInterpreter`), and others that bindings name. Loaded when one is needed. */
 import { ownInterpreterBody } from '@chronolog/materializer/quickjs-interpreter'
-import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag } from '@chronolog/records'
+import { CasContentInvalidError, CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import type { ContentToSend } from './log-content-probe.js'
-import { programRef } from './program-bodies.js'
+import { PROGRAM_MAX_BYTES, programRef } from './program-bodies.js'
 import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 /** Its body, made anew from what the host serves anyway, so no device stores it for others. Null where the host only has it compiled, or serves another version by now. */
@@ -21,4 +21,13 @@ export async function carryInterpreter(ref: string, probe: (hashes: readonly str
   await putBlobDag({ put: async (...node) => { const hash = await cas.put(...node); nodes.unshift(hash); return hash } }, body, 'public')
   await put(cas, nodes, root)
   return true
+}
+
+/** Whether `cas` has all of the interpreter `ref`. One that is here and can't be read as a body is for the sandbox to refuse. */
+export async function interpreterIsHere(cas: ContentAddressedStore, ref: string): Promise<boolean> {
+  try { return await readBlobDag(cas, parseCasRef(ref), 'public', { maxBytes: PROGRAM_MAX_BYTES }) !== null } catch (err) {
+    if (err instanceof CasMissingNodeError) return false
+    if (err instanceof CasContentInvalidError || err instanceof Error && err.message === 'CAS_BLOB_READ_LIMIT_EXCEEDED') return true
+    throw err
+  }
 }
