@@ -1,13 +1,11 @@
 /** Interpreters for tests: the one of this version, and others made of it. */
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import { casRef, computeBlobDagHash } from '@chronolog/records'
 import { interpreterBody } from './quickjs-interpreter.js'
-import { DETERMINISM_PRELUDE } from './quickjs-prelude.js'
 import { WasmReader } from './wasm-reader.js'
 
-export const QUICKJS_WASM = new Uint8Array(readFileSync(createRequire(import.meta.url).resolve('@jitl/quickjs-ng-wasmfile-release-sync/wasm')))
+export const QUICKJS_WASM = new Uint8Array(readFileSync(new URL('../wasm/quickjs.wasm', import.meta.url)))
 export const refOf = (body: Uint8Array): string => casRef(computeBlobDagHash(body))
 
 /** `wasm` with one more section at its end. */
@@ -15,7 +13,7 @@ export function withSection(wasm: Uint8Array, id: number, content: readonly numb
   return new Uint8Array([...wasm, id, ...content.length < 128 ? [content.length] : [(content.length & 127) | 128, content.length >> 7], ...content])
 }
 /** The same program built on another day: only a custom section differs. */
-export const builtAgain = (note: string): Uint8Array<ArrayBuffer> => interpreterBody(withSection(QUICKJS_WASM, 0, [5, ...utf8('build'), ...utf8(note)]), DETERMINISM_PRELUDE)
+export const builtAgain = (note: string): Uint8Array<ArrayBuffer> => interpreterBody(withSection(QUICKJS_WASM, 0, [5, ...utf8('build'), ...utf8(note)]))
 
 /** `wasm` with `from`, which its data has once, written as `to`. */
 export function rewritten(wasm: Uint8Array, from: string, to: string): Uint8Array {
@@ -46,6 +44,6 @@ export function doing(wasm: Uint8Array, name: string, code: readonly number[]): 
   return out
 }
 /** The one this version comes with. */
-export const OWN_BUILD = interpreterBody(QUICKJS_WASM, DETERMINISM_PRELUDE)
+export const OWN_BUILD = interpreterBody(QUICKJS_WASM)
 /** One that behaves otherwise: dividing a BigInt by zero gives another message, which a program can see. */
-export const SAYS_OTHERWISE = interpreterBody(rewritten(QUICKJS_WASM, 'division by zero', 'division by null'), DETERMINISM_PRELUDE)
+export const SAYS_OTHERWISE = interpreterBody(rewritten(QUICKJS_WASM, 'division by zero', 'division by null'))

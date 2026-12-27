@@ -744,7 +744,7 @@ function txJson(input: ReducerInvocationInput): JsonValue {
 }
 
 /**
- * Note: `@jitl/quickjs-ng-wasmfile-release-sync@0.32.0` omits `BigInt` whenever custom `intrinsics`
+ * Note: the interface of quickjs-emscripten 0.32.0 omits `BigInt` whenever custom `intrinsics`
  * flags are passed to `runtime.newContext(...)` (because `QTS_NewContext` switches to `JS_NewContextRaw`
  * without `JS_AddIntrinsicBigInt`). We therefore use `runtime.newContext()` so deterministic `BigInt`
  * remains available to reducers, and lock out `Date`, `performance`, `Intl`, `WeakRef`, and

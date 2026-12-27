@@ -9,6 +9,7 @@ import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } fro
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import { genesisBytes, readGenesis } from './genesis-parts.js'
+import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
   return authorTimeMs ?? (await service.info()).nowMs
@@ -62,6 +63,7 @@ export function buildLogGenesis(
     createdAtMs,
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
+    interpreter: QUICKJS_INTERPRETER_REF,
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
     signers: genesisSigners(options.creator.publicKeyHex, info.voterId, options.signers),
     settings: settingsOf(options.settings ?? {}, options.finality ?? DEFAULT_SETTLEMENT),

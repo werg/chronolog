@@ -71,11 +71,11 @@ export async function syncBinding(
  * The states that `binding`'s program goes on from, where the topics' state is in the form `form` now: none where it takes them as they are. All of them, or
  * a string that says why it can't follow. Nothing has changed yet.
  */
-async function formsFor(engine: DomainFoldEngine, { topics, takes, follows, config }: BindRegister, form: string | null | undefined, programs: ModulePrograms, exact: Pick<ReadonlySet<string>, 'has'>): Promise<ReadonlyMap<string, JsonValue> | string> {
+async function formsFor(engine: DomainFoldEngine, { topics, takes, follows, config, interpreterRef }: BindRegister, form: string | null | undefined, programs: ModulePrograms, exact: Pick<ReadonlySet<string>, 'has'>): Promise<ReadonlyMap<string, JsonValue> | string> {
   const states = new Map<string, JsonValue>(), to = follows?.stateSchemaVersion, program = takes?.migrationProgram
   if (takes === undefined || form === undefined || form === to || takes.compatibleSchemaVersions.includes(form!)) return states
   if (program === null || program === undefined || !program.fromSchemaVersions.includes(form!)) return `no way from state ${form} to ${to}`
-  return (await import('./binding-migration.js')).convertStates(engine, { topics, config, program, from: form! }, programs, exact)
+  return (await import('./binding-migration.js')).convertStates(engine, { topics, config, program, from: form!, interpreterRef }, programs, exact)
 }
 
 function bindModule(engine: DomainFoldEngine, binding: BindRegister, exact: Pick<ReadonlySet<string>, 'has'>): void {

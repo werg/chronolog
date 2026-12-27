@@ -24,7 +24,7 @@ import {
 import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
 import { opensWrites, type AuthorityAssertion, type BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
 import { forkBaseTailDigest, type LogBranchExportCasOptions, type LogBranchExportedCasNode, type SessionBranchEngine } from './log-branch.js'
@@ -196,9 +196,10 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
   for (const [topic, p] of overrides) {
     if (session.domainOf(topic) !== domain || !session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
     if (session.modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
-    // Under the interpreter that the topic has
-    const bound = session.authorityView?.latest().registers.bindingOf(topic)
-    const { interpreter, interpreterRef } = bound === undefined || bound.interpreterRef === BATCH_INTERPRETER_REF ? { interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF } : bound
+    // Under the interpreter that the topic has, or that it would get now
+    const registers = session.authorityView?.latest().registers, bound = registers?.bindingOf(topic)
+    const { interpreter, interpreterRef } = bound === undefined || bound.interpreterRef === BATCH_INTERPRETER_REF
+      ? { interpreter: DEFAULT_INTERPRETER, interpreterRef: registers?.registry.get(DEFAULT_INTERPRETER)?.at(-1)?.ref ?? session.genesis.interpreter } : bound
     const binding: BindRegister = {
       topics: [topic], domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
       ...(p.config !== undefined ? { config: p.config } : {}),

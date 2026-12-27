@@ -231,7 +231,7 @@ function bindingStart(binding: NamedProgram, label: string, options: { readonly 
 }
 
 /** The interpreter of a binding as a call names it: only one that this device wasn't built with. */
-const interpreterOf = ({ interpreterRef }: Pick<BindRegister, 'interpreterRef'>): Pick<ReducerInvocationInput, 'interpreter'> =>
+export const interpreterOf = ({ interpreterRef }: Pick<BindRegister, 'interpreterRef'>): Pick<ReducerInvocationInput, 'interpreter'> =>
   interpreterRef === QUICKJS_INTERPRETER_REF ? {} : { interpreter: interpreterRef }
 
 /** A program as its `bind` names it. */

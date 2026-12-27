@@ -71,6 +71,7 @@ import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecover
 import type { DomainProgram } from '@chronolog/kernel'
 import { recoveryOf, type StandingRecovery } from './authority-standing.js'
 import { newestNo, keyNo, keptLockbox } from './log-testing.js'
+import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 
 const LOG = 'f'.repeat(64)
@@ -96,7 +97,7 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
     creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
-    roles: STANDARD_ROLES_REF,
+    roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }],
     trustedIssuers: [issuer.publicKeyHex],
     maxAttestationSkewMs: 300_000,
@@ -2014,7 +2015,7 @@ describe('evaluation work', () => {
       const logId = n.toString(16).padStart(64, 'e')
       const genesis: AuthorityGenesis = {
         logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
-        authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
+        authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
       }
       const regs = AuthorityRegisters.initial(genesis)
       for (let i = 0; i < n; i++) {
@@ -2054,7 +2055,7 @@ describe('evaluation work', () => {
       creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
       creatorAccountId: 'owner',
       authorityRules: STANDARD_AUTHORITY_RULES_REF,
-      roles: STANDARD_ROLES_REF,
+      roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
       grants: [],
       trustedIssuers: [],
       maxAttestationSkewMs: 300_000,

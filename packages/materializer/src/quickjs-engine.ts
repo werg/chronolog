@@ -3,14 +3,42 @@
  * (`loadInterpreter`). Both run the same way from there on.
  */
 import { newQuickJSWASMModuleFromVariant, newVariant, type QuickJSSyncVariant, type QuickJSWASMModule } from 'quickjs-emscripten-core'
-import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
+import { compileWasm } from '@chronolog/canonical'
 import { computeBlobDagHash, parseCasRef, readBlobDag, CasContentInvalidError, CasMissingNodeError, type ContentAddressedStore } from '@chronolog/records'
 import { QUICKJS_INTERPRETER_REF } from './quickjs-interpreter-artifact.js'
 import { DETERMINISM_PRELUDE } from './quickjs-prelude.js'
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { WasmModuleRejectedError } from './wasm-reader.js'
 
-export const base = baseVariant as unknown as QuickJSSyncVariant
+/** The host's side of the calls into QuickJS, which every build of the same bridge shares (`tools/pin-quickjs.ts`). */
+export const base: QuickJSSyncVariant = {
+  type: 'sync',
+  importFFI: () => import('../wasm/quickjs-ffi.mjs').then(m => m.QuickJSFFI),
+  importModuleLoader: () => import('../wasm/quickjs.mjs').then(m => m.default),
+}
+
+/** Where the WebAssembly of this version's own build lies. A bundled Cloudflare Worker has no such place: there the host brings it compiled. */
+const ownUrl = (): URL => new URL('../wasm/quickjs.wasm', import.meta.url)
+
+/** Its bytes from disk, where the package lies on one (Node, Deno, Bun). `fetched`: from wherever it lies; null where there is no such place. */
+export async function ownWasm(fetched = false): Promise<Uint8Array<ArrayBuffer> | null> {
+  let url: URL
+  try { url = ownUrl() } catch { return null }
+  if (url.protocol !== 'file:') {
+    const answer = fetched ? await fetch(url) : null
+    return answer?.ok === true ? new Uint8Array(await answer.arrayBuffer()) : null
+  }
+  const { readFile } = await import(['node:fs', 'promises'].join('/')) as { readFile: (path: URL) => Promise<Uint8Array<ArrayBuffer>> }
+  return readFile(url)
+}
+
+let ownModule: Promise<WebAssembly.Module | null> | undefined
+/** On disk it is read and compiled once; anywhere else the glue fetches it, compiling as it comes. */
+async function startOwn(): Promise<QuickJSWASMModule> {
+  const wasmModule = await (ownModule ??= ownWasm().then(bytes => bytes === null ? null : compileWasm(bytes, 'quickjs', { cacheCode: true }))
+    .catch((err: unknown) => { ownModule = undefined; throw err }))
+  return newQuickJSWASMModuleFromVariant(newVariant(base, wasmModule === null ? { locateFile: () => ownUrl().href } : { wasmModule }))
+}
 
 /** A body that no device takes for an interpreter. */
 export class InterpreterRejectedError extends Error {}
@@ -42,7 +70,7 @@ export class QuickJsEngine {
   retire(qjs: QuickJSWASMModule): void { if (this.#current === qjs) this.#current = null }
 }
 
-const own = new QuickJsEngine(() => newQuickJSWASMModuleFromVariant(base), DETERMINISM_PRELUDE)
+const own = new QuickJsEngine(startOwn, DETERMINISM_PRELUDE)
 /** By compiled module, where a host brings it (a Cloudflare Worker's static import). */
 const ownBy = new WeakMap<WebAssembly.Module, QuickJsEngine>()
 

@@ -131,6 +131,7 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
     authorityRules: genesis.authorityRules,
     roles: genesis.roles,
+    interpreter: genesis.interpreter,
     grants: genesis.grants,
     signers: genesis.signers,
     trustedIssuers: genesis.trustedIssuers,

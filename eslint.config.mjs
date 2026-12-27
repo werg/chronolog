@@ -15,6 +15,7 @@ export default tseslint.config(
       "dist/**",
       "node_modules/**",
       "packages/sqlite-cas/wasm/**",
+      "packages/materializer/wasm/**",
       "packages/sqlite-cas/vendor/**",
       // Historical pre-refactor prototype spikes (graduated into packages/; previously // @ts-nocheck)
       "spikes/shown/host/**",

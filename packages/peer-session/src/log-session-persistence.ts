@@ -24,6 +24,7 @@ export interface LogSessionPersistenceAccess {
   readElsewhere(): void
   readonly voteCursors: Map<string, string>
   addedToRestored(added: AddedToRestored | null): void
+  interpreterThere(there: boolean): void
   /** Take the votes on `domain` that this device's store kept. */
   takeStoredVotes(domain: string, votes: readonly KeptEntry[]): Promise<void>
   readonly checkpointBases: Map<string, LogBase>
@@ -145,6 +146,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
   session.addedToRestored(loaded.addedToRestored)
+  session.interpreterThere(loaded.interpreterThere)
   for (const [d, entries] of loaded.setAside) session.setAside.set(d, entries)
   // What was read at another host says nothing of this one
   for (const [d, c] of loaded.serviceCursors) if (c.host === session.otherHost) { session.serviceCursors.set(d, c.entries); session.voteCursors.set(d, c.votes) } else session.readElsewhere()

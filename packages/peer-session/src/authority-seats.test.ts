@@ -17,6 +17,7 @@ import { genesisSigners } from './authority-signers.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { AuthorityTree, seatHolds } from './authority-tree.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 const G = `keys:${'a'.repeat(64)}`
 const NO_ORDER = { verifier: 'none', policy: 'none' } as const
@@ -523,7 +524,7 @@ describe('what a change writes', () => {
   const measure = (n: number) => {
     const owner = createLogIdentity(), logId = n.toString(16).padStart(64, 'c')
     const genesis: AuthorityGenesis = {
-      logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+      logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
       grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
     }
     let regs = AuthorityRegisters.initial(genesis), at = START, from = performance.now()

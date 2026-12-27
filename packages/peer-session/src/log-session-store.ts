@@ -159,6 +159,8 @@ export interface LoadedSessionState {
   readonly setAside: ReadonlyMap<string, number>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly addedToRestored: AddedToRestored | null
+  /** `putInterpreterThere`. */
+  readonly interpreterThere: boolean
   readonly genesis: DomainLogGenesis
   /** The first entries of a log made here that no host has yet; null: one has it. */
   readonly begins: readonly GivenEntry[] | null
@@ -378,6 +380,9 @@ export class LogSessionStore {
   putVoidEntry(domain: string, entryId: string): void {
     this.#put(`ve/${nameInKey(domain)}/${entryId}`, true)
   }
+
+  /** The service holds the interpreter that the genesis names (`LogSession.carryInterpreter`), or may lack it again. */
+  putInterpreterThere(there: boolean): void { if (there) this.#put('ip', true); else this.#del('ip') }
 
   putAddedToRestored(added: AddedToRestored): void { this.#put('ar', added) }
 
@@ -672,7 +677,7 @@ export class LogSessionStore {
     const peerCheckpoints = new Map<string, LogCheckpoint>()
     const setAside = new Map<string, number>()
     const serviceCursors = new Map<string, ServiceCursor>()
-    let addedToRestored: AddedToRestored | null = null, begins: readonly GivenEntry[] | null = null
+    let addedToRestored: AddedToRestored | null = null, begins: readonly GivenEntry[] | null = null, interpreterThere = false
     const outbox: StoredOutboxItem[] = []
     const waiting: KeptEntry[] = []
     const refusals: StoredRefusal[] = []
@@ -704,6 +709,7 @@ export class LogSessionStore {
         case 'gp': setAside.set(decodeURIComponent(parts[1]!), value as number); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'bg': begins = value as readonly GivenEntry[]; break
+        case 'ip': interpreterThere = true; break
         case 'ar': addedToRestored = value as AddedToRestored; break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'w': waiting.push(value as KeptEntry); break
@@ -740,7 +746,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, setAside, serviceCursors, addedToRestored, genesis, begins, waiting, outbox, refusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, setAside, serviceCursors, addedToRestored, interpreterThere, genesis, begins, waiting, outbox, refusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

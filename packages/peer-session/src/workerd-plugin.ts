@@ -41,7 +41,7 @@ function locateWasm(specifier: string, resolveDir: string, root: string): string
 
 /**
  * Reusable esbuild plugin for bundling Chronolog applications into Cloudflare Workers (`workerd`):
- * - Copies `@jitl/quickjs-ng-wasmfile-release-sync/wasm`, `@chronolog/peer-session/sqlite-cas.wasm`,
+ * - Copies `@chronolog/peer-session/quickjs.wasm`, `@chronolog/peer-session/sqlite-cas.wasm`,
  *   and `*.wasm` imports beside the Worker bundle as static external `./<stem>.<sha256-prefix>.wasm`
  *   imports (so Wrangler compiles them via `CompiledWasm`). Packages are located with Node
  *   resolution, never a hardcoded `node_modules` path, and output names carry a content hash so
@@ -59,7 +59,7 @@ export function createWorkerdWasmPlugin(options: WorkerdWasmPluginOptions): {
     name: 'chronolog-workerd-wasm',
     setup(builder) {
       builder.onResolve(
-        { filter: /(?:\.wasm$|^@jitl\/quickjs-ng-wasmfile-release-sync\/wasm$|^@chronolog\/peer-session\/sqlite-cas\.wasm$)/ },
+        { filter: /\.wasm$/ },
         args => {
           const resolved = locateWasm(args.path, args.resolveDir, root)
           const bytes = readFileSync(resolved)

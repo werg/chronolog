@@ -1,6 +1,7 @@
 /** Writes packages/kernel/vectors/genesis-v1.json: always the same bytes. `genesis-vectors.test.ts` checks the file against the text of docs/ENTRY_FORMAT.md. */
 import { writeFileSync } from 'node:fs'
 import { bytesToHex as hex, hexToBytes, principalOf } from '@chronolog/canonical'
+import { casRef } from '@chronolog/records'
 import { createLogIdentity } from '../packages/peer-session/src/log-session-identity.js'
 import { decodeGenesis, encodeKernelCbor, entrySalt, showGenesisPart, type EntryPart, type GenesisParts } from '@chronolog/kernel'
 import { genesisBytes, genesisLogId } from '../packages/peer-session/src/genesis-parts.js'
@@ -12,8 +13,9 @@ const who = (n: number) => createLogIdentity({ signingSeed: fill(n), wrapSeed: f
 const ada = who(0x41), phone = who(0x42), code = who(0x43), host = who(0x44), ben = who(0x45), cleo = who(0x46)
 const json = (value: unknown) => JSON.stringify(value, (_, v: unknown) => v instanceof Uint8Array ? { hex: hex(v) } : v)
 
+/** The interpreter is that of no version, so a new one leaves the vectors as they are. */
 const withSeed = (genesis: Omit<DomainLogGenesis, 'logId'>, seed: number): DomainLogGenesis => {
-  const body = { ...genesis, seed: hex(fill(seed)) }
+  const body = { ...genesis, interpreter: casRef(hex(fill(0x51))), seed: hex(fill(seed)) }
   return { ...body, logId: genesisLogId(body) }
 }
 const made = (seed: number, options: Partial<CreateDomainLogOptions>) =>
@@ -62,6 +64,7 @@ const refused = [
 // These have an id, and no log can have them: every value has one form
 const noLog = [
   { name: 'a key as text', bytes: bytes(changed('creator', ordinary.creator)) },
+  { name: 'no interpreter', bytes: bytes(changed('interpreter', null)) },
   { name: 'rules that are no hash', bytes: bytes(changed('rules', 'standard')) },
   { name: 'a start that does not follow from its signers', bytes: bytes(changed('start', fill(7))) },
 ]

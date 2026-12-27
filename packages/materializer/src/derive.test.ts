@@ -2,11 +2,12 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import { DerivationTable, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
+import { refOf, SAYS_OTHERWISE } from './quickjs-builds.fixture.js'
 import { MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor } from './machine-derivation.js'
 import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -108,6 +109,22 @@ const ALICE = '1'.repeat(64)
 const BOB = '2'.repeat(64)
 
 describe('chronolog:derive', () => {
+  it('runs a device host under the interpreter its descriptor names, whichever the device was built with and the asking reducer runs under', async () => {
+    const env = await setup(), sandbox = new QuickJsSandbox(), says = `cas:sha256-${await env.cas.put(utf8(`export default { derive() { try { return { output: String(1n / 0n), reads: {} } } catch (e) { return { output: e.message, reads: {} } } }, query() { return true } }`), [], 'public')}`
+    const descriptor = async (host: { readonly interpreter?: string }) => putMachineDescriptor(env.cas, { format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: await readDescriptorEmulator(env), builtin: MACHINE_BUILTIN_ID, host: { module: says, imports: {}, ...host }, maxRamBytes: 1 << 20, maxFuel: 1_000_000 })
+    const own = await descriptor({}), other = await descriptor({ interpreter: refOf(SAYS_OTHERWISE) })
+    // Another run by its name: what one gave is never taken for the other
+    expect(other).not.toBe(own)
+    const { t } = table(env, sandbox, { mode: 'execute' }, [], [own, other])
+    const output = async (fn: string) => { const request = { fn, inputs: null, context: null }; await t.resolve(request); return (t.answer(request) as { output: unknown }).output }
+    expect(await output(own)).toBe('BigInt division by zero')
+    // Not here yet: it waits for the content, and gives no result of another interpreter
+    await expect(output(other)).rejects.toMatchObject({ code: 'MISSING_DEPENDENCY', hash: refOf(SAYS_OTHERWISE).slice('cas:sha256-'.length) })
+    await putBlobDag(env.cas, SAYS_OTHERWISE, 'public')
+    expect(await output(other)).toBe('BigInt division by null')
+    await expect(descriptor({ interpreter: 'quickjs' })).rejects.toThrow('MACHINE_DESCRIPTOR_INTERPRETER_INVALID')
+  }, 60_000)
+
   it('hashes what a call asks for once, however often its keys are needed, and by content', async () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()

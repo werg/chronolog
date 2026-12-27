@@ -16,7 +16,8 @@ import { newQuickJSWASMModuleFromVariant, newVariant, type QuickJSWASMModule } f
 import { compileWasm, decodeUtf8, instantiateWasm, perfCount, utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { hostFaultOf } from './cas-fault-guard.js'
-import { base, QuickJsEngine } from './quickjs-engine.js'
+import { base, ownWasm, QuickJsEngine } from './quickjs-engine.js'
+import { DETERMINISM_PRELUDE } from './quickjs-prelude.js'
 import { HostFaultError, isHostStackOverflow, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { instrumentWasmModule, PROCESS_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
@@ -29,7 +30,7 @@ const BRIDGE_NAME = /^quickjs-bridge@[1-9][0-9]{0,8}$/u
 /** The module name that Emscripten's glue gives all imports, and the memory among them. */
 const IMPORT_MODULE = 'a'
 const MEMORY = { name: 'a', min: 256, max: 32_768 }
-/** `name=parameters:results`, with i for i32, j for i64 and d for f64. The names are those of the glue in `@jitl/quickjs-ng-wasmfile-release-sync`. */
+/** `name=parameters:results`, with i for i32, j for i64 and d for f64. The names are those of the glue (`../wasm/quickjs.mjs`). */
 const IMPORTS = 'b=iiii: c=iiii:i d=i:i e=ii:i f=ii:i g=iiii:i h=iii:i i=i:i j=id:i k=i:i l=: m=ji: n=iiii: o=ijii:i p=:d q=iji:i r=: s=i: t=iiiii:i u=ii:'
 const EXPORTS = 'v=: w=i:i x=ii:i y=i:i z=ii: A=ii:i B=i:i C=:i D=:i E=ii: F=:i G=:i H=:i I=:i J=ii:i K=i:i L=:i M=i: N=i: O=ii:i P=i: Q=ii: R=ii: S=ii: '
   + 'T=ii: U=ii:i V=i:i W=ii:i X=i:i Y=iii:i Z=id:i _=ii:d $=ii:i aa=ii:i ba=ii:i ca=ii:i da=iii:i ea=ii:i fa=ii:i ga=i:i ha=iii:i ia=iii:i ja=iii:i '
@@ -43,14 +44,23 @@ const INSTRUCTIONS_TO_START = 1n << 30n
 
 const leb = (n: number): number[] => n < 128 ? [n] : [(n & 127) | 128, ...leb(n >>> 7)]
 
-/** The body of the interpreter that `wasm` (QuickJS, without a section of that name) makes with `prelude`, for the bridge that `bridge` names. */
-export function interpreterBody(wasm: Uint8Array, prelude: string, bridge: string = DEFAULT_RUNTIME_MANIFEST.js): Uint8Array<ArrayBuffer> {
+/**
+ * The body of the interpreter that `wasm` (QuickJS, without a section of that name) makes with `prelude`, for the bridge that `bridge` names.
+ * For whoever builds one outside: the log takes it by its hash (`programRef`).
+ */
+export function interpreterBody(wasm: Uint8Array, prelude: string = DETERMINISM_PRELUDE, bridge: string = DEFAULT_RUNTIME_MANIFEST.js): Uint8Array<ArrayBuffer> {
   const name = utf8(INTERPRETER_SECTION), says = utf8(`${bridge}\n${prelude}`), head = [...leb(name.length), ...name]
   const section = [0, ...leb(head.length + says.length), ...head], body = new Uint8Array(wasm.length + section.length + says.length)
   body.set(wasm)
   body.set(section, wasm.length)
   body.set(says, wasm.length + section.length)
   return body
+}
+
+/** The body that `QUICKJS_INTERPRETER_REF` names, made of the WebAssembly this version comes with. Null where the host has that only compiled (a Cloudflare Worker), or doesn't serve it. */
+export async function ownInterpreterBody(): Promise<Uint8Array<ArrayBuffer> | null> {
+  const wasm = await ownWasm(true)
+  return wasm === null ? null : interpreterBody(wasm)
 }
 
 /**

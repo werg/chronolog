@@ -6633,7 +6633,7 @@ export class LogSession {
       reservedTopic: (name, position) => this.#authorityView?.reservedTopic(name, position, placeMs) === true,
       introduces: (author, account, topic, domain, position) => this.#authorityView?.introduces(author, account, topic, domain, position, placeMs) ??
         { holds: true, free: true, binds: false, owner: account === null ? deviceSubjectOf(author) : `acct:${account}`, trusted: true, key: deviceSubjectOf(author) },
-      interpreter: (name, domain, position) => (this.#authorityView === null ? name === DEFAULT_INTERPRETER ? QUICKJS_INTERPRETER_REF : null : this.#authorityView.interpreter(name, domain, position, placeMs)),
+      interpreter: (name, domain, position) => (this.#authorityView === null ? name === DEFAULT_INTERPRETER ? this.#genesis.interpreter : null : this.#authorityView.interpreter(name, domain, position, placeMs)),
       can: (principalHex, action, resource, position) => {
         // The log's own authority at the statement's linked height. A session that has not read
         // the authority yet (simulation, offline peers reconciling directly) decides nothing: what
@@ -7487,12 +7487,38 @@ export class LogSession {
     await cas.putManyVerified(nodes.map((n, i) => ({ hash: n.hash, bytes: plain[i]!, partition: 'public' as const })))
   }
 
-  /** This device's copy of a program body: inline in its registry entry, or in its own CAS (never fetched). */
+  /** This device's copy of a program body: inline in its registry entry, in its own CAS, or the interpreter it was built with (never fetched from the log). */
   async #heldProgramBody(ref: string): Promise<Uint8Array | null> {
     const held = this.#authorityView?.programs.held(ref)
     if (held !== undefined) return held
-    const cas = this.#modulePrograms?.options.cas
-    return cas === undefined ? null : readBlobDag(cas, parseCasRef(ref), 'public', { maxBytes: PROGRAM_MAX_BYTES })
+    const cas = this.#modulePrograms?.options.cas, here = cas === undefined ? null : await readBlobDag(cas, parseCasRef(ref), 'public', { maxBytes: PROGRAM_MAX_BYTES })
+    return here ?? (ref === QUICKJS_INTERPRETER_REF ? (await import('./interpreter-in-log.js')).ownBody() : null)
+  }
+
+  /** The service holds the interpreter that the genesis names. Kept over a restart, so a device asks once. */
+  #interpreterThere = false
+  #carried = false
+
+  /** Whether this device should see to it that the log has the interpreter its genesis names (`carryInterpreter`). */
+  get owesInterpreter(): boolean {
+    return !this.#interpreterThere && !this.#carried && this.#genesis.interpreter === QUICKJS_INTERPRETER_REF && this.host !== null && this.#mayWriteIn()
+  }
+
+  /**
+   * Put the interpreter that the genesis names into the log, where it is the one this device was built with and the service lacks it: so that a
+   * device built with another one can run the log. Whoever made the log does it, or the next who may write if that device was closed too early.
+   * Nothing waits for it. It is asked once and noted; one that fails is tried again when the log is next opened.
+   */
+  async carryInterpreter(): Promise<void> {
+    if (!this.owesInterpreter || this.#savesData() || this.foregroundBusy || this.#pendingOutbox.length > 0) return
+    this.#carried = true
+    await this.#whileOpen(async () => {
+      const host = this.host!, { carryInterpreter } = await import('./interpreter-in-log.js')
+      if (!await carryInterpreter(this.#genesis.interpreter, this.#contentProbe(host), (cas, hashes, root) => this.#requested(() => this.#putNodes(cas, host, hashes, [root])))) return
+      this.#at.holds.add(parseCasRef(this.#genesis.interpreter))
+      this.#interpreterThere = true
+      this.#store?.putInterpreterThere(true)
+    })
   }
 
   /**
@@ -14218,7 +14244,11 @@ export class LogSession {
         this.#madeCheckpoints.set(said.domain, { said, state, whole: true })
         await this.#finishCheckpoints().catch((error: unknown) => { throwHostFault(error) })
       },
-      owe: owed => { this.#at.owed = Object.keys(owed.since).length > 0 || [...owed.lacked.values()].some(names => names.size > 0) ? owed : null },
+      owe: owed => {
+        this.#at.owed = Object.keys(owed.since).length > 0 || [...owed.lacked.values()].some(names => names.size > 0) ? owed : null
+        // One that lacks entries may lack that too
+        if (this.#at.owed !== null && this.#interpreterThere) { this.#interpreterThere = false; this.#store?.putInterpreterThere(false) }
+      },
       owed: () => this.#at.owed,
       takeFrom: async (domain, next, entries, votes) => {
         const { stopped } = entries === null ? { stopped: false } : await this.#takeEntries(domain, entries.entries, 'service', { keys: entries.keys })
@@ -14435,6 +14465,7 @@ export class LogSession {
       readyFor: (entries, registers) => this.#readyFor(entries, registers),
       states: this.#states, checkpointBases: this.#checkpointBases, get serviceCursors() { return session.#at.cursors }, get voteCursors() { return session.#at.voteCursors },
       addedToRestored: added => { this.#added = added },
+      interpreterThere: there => { this.#interpreterThere = there },
       get otherHost() { return session.#otherHost.host },
       readElsewhere: () => { this.#at.unmet = true },
       takeStoredVotes: async (domain, votes) => { if (votes.length > 0) await this.#entries.take(votesDomain(domain), votes, 'store') },

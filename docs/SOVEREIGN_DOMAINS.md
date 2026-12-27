@@ -517,12 +517,12 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
 `finality`, `rules`, `hook`) for the log's whole life. The genesis seeds every log's registry with
-the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`), at the genesis position and in
+the standard entries (`STANDARD_REGISTRY` in `program-registry.ts`) and its interpreter, at the genesis position and in
 the committed registers like any other entry:
 - `anchor-quorum` (finality);
 - `risc0` (proof, `RECEIPT_VERIFIER_CAS_REF`);
 - `lean-kernel` (proof, the nanoda checker's `NANODA_VERIFIER_REF`);
-- `quickjs` (interpreter, `QUICKJS_INTERPRETER_REF`);
+- `quickjs` (interpreter, the one that the genesis names itself);
 - `batch` (interpreter, `BATCH_INTERPRETER_REF`).
 
 There is no implicit fallback: `registryAt(registers, name, position)` answers only what the
@@ -556,7 +556,9 @@ decides nothing. No write waits on it.
 
 ### Interpreters of JavaScript reducers
 
-An interpreter is one body, and its ref is the hash of it (profile `reducer-sandbox/v1`): the WebAssembly of QuickJS, with one more custom section, `chronolog.interpreter`. The section holds the name of the host bridge that the build is written for, a line break, and the prelude, which every fresh context runs first. `interpreterBody` in `quickjs-interpreter.ts` makes one. `QUICKJS_INTERPRETER_REF` is the one a client was built with, so a change of QuickJS or of the prelude is another interpreter.
+An interpreter is one body, and its ref is the hash of it (profile `reducer-sandbox/v1`): the WebAssembly of QuickJS, with one more custom section, `chronolog.interpreter`. The section holds the name of the host bridge that the build is written for, a line break, and the prelude, which every fresh context runs first. `interpreterBody` (`@chronolog/peer-session/quickjs-interpreter`) makes one from such WebAssembly. `QUICKJS_INTERPRETER_REF` is the one a client was built with, so a change of QuickJS or of the prelude is another interpreter.
+
+**The genesis names one, and the log carries it.** `interpreter` in the genesis is what `quickjs` stands for from the start: the build of the device that made the log. A genesis without it is none. The body gets into the log's content behind everything else: the device that made the log puts it there some seconds after it opened, or the next one with that build that may write and finds it missing. Each device asks the host for it once and notes the answer in its store. Creating a log, opening it and writing never wait for that. Until the body is there, a device with the same build notices nothing, and one with another waits as for a missing module.
 
 **Where it comes from.** If a binding is pinned to the client's own build, nothing is loaded. Any other is taken like every program that the registry names: from its entry, this device's CAS, a linked peer or the host, checked against the ref and kept in the CAS. It is compiled once for all sandboxes of a thread, and the four used last are kept compiled.
 - An entry of an interpreter without its body declares the ref as content, so the service takes it only once the log has the body (`CONTENT_UNAVAILABLE`). That goes for the client's own build too, since later clients won't have it. QuickJS is larger than a body in an entry can be (256 KiB).
@@ -568,8 +570,12 @@ An interpreter is one body, and its ref is the hash of it (profile `reducer-sand
 
 **What stays with the device** is the host's side: the functions that the build calls and is called by, JSON views, what a tick costs, how the heap is measured, and the stack sizes. Its name is `DEFAULT_RUNTIME_MANIFEST.js` (`quickjs-bridge@1`), and changes with any of them. A device whose bridge has another name than the one an interpreter is written for can't judge that interpreter: it waits (`UNSUPPORTED_REDUCER_RUNTIME`) and goes on once its client has that bridge. The shims of `chronolog:` modules stay with the device as well. A binding names each by its own id (`builtins`). Clock, time zone, environment and files answer the same everywhere to a build that is loaded.
 
+**Runs beside the reducers.** The device host of a machine (`chronolog:derive`, profile `riscv-linux-v1`) runs under the interpreter that its descriptor names (`host.interpreter`), so a claim on it says the same everywhere. A converter of a release line runs under the one of the binding that it converts for.
+
+**The build that clients come with** is `packages/materializer/wasm/quickjs.wasm`: quickjs-ng with the interface of quickjs-emscripten, with changes of ours. `quickjs.manifest.json` beside it has the hashes, which `pnpm check:quickjs` compares. `node tools/pin-quickjs.ts --from <folder>` puts in another build, with its hashes and `QUICKJS_INTERPRETER_REF`.
+
 **Limits.**
-- The genesis names no interpreter. `quickjs` is what the client that reads the log was built with, so two versions with different builds see different programs under that name. A log is safe from that where it names its interpreter in an entry and binds its topics to that.
+- If no device with the build of the genesis comes back before the body is in the log, others can only wait for one.
 - Whoever may write `registry_entry` is trusted with a build that is deterministic. Instances are used again between calls, so one made to tell calls apart could make devices disagree about the topics that it runs.
 - A host that can't compile WebAssembly while it runs (Cloudflare Workers) runs only the build it came with.
 

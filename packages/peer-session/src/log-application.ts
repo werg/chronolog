@@ -6276,15 +6276,15 @@ export class LogApplicationSession {
   /** Whether it was looked once whether the device has room for the history (`LogSession.makeRoom`). */
   #roomMade = false
 
-  /** Check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
+  /** Give the log its interpreter if it lacks it (`LogSession.carryInterpreter`), and check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
   #checkSoon(): void {
     const { checkAfterMs = CHECK_AFTER_MS } = this.#openOptions.checkpoints ?? {}
-    if (this.#checkTimer !== null || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0)) return
+    if (this.#checkTimer !== null || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0 && !this.session.owesInterpreter)) return
     const check = async (): Promise<void> => {
       if (this.#closed) return
       this.#roomMade = true
       await this.session.makeRoom()
-      if (this.session.online) await this.session.checkBases()
+      if (this.session.online) { await this.session.carryInterpreter(); await this.session.checkBases() }
     }
     this.#checkTimer = setTimeout(() => {
       void check().catch(() => undefined).finally(() => { this.#checkTimer = null; if (!this.#closed) this.#emitStatus() })

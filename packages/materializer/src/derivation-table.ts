@@ -1573,6 +1573,7 @@ export class DerivationTable implements DeriveHost {
       // The host imports `chronolog:machine` whatever it is asked; only `derive` opens a machine
       machine: { emulators: [CAS_REF.exec(d.emulator)![1]!], maxRamBytes: d.maxRamBytes },
       moduleSpecifier: HOST_SPECIFIER,
+      interpreter: d.host.interpreter,
       exportName: 'default',
       method,
       logId: this.#options.logId ?? null,

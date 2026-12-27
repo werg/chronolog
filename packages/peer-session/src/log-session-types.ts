@@ -170,6 +170,11 @@ export interface DomainLogGenesis {
   /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
   readonly roles: string
   /**
+   * The interpreter of the log's JavaScript reducers (a CAS ref): the build that the device which made it came with, whose body the log
+   * holds like that of any other program (docs/SOVEREIGN_DOMAINS.md §4). It is the entry `quickjs` of the registry until another one replaces it.
+   */
+  readonly interpreter: string
+  /**
    * What the page grants from its start, besides the creator's `owner` grant on the page: a
    * signed-in page grants `@signed-in` a role, an open page `@anyone` (docs/AUTHORITY_MODEL.md §4).
    */
