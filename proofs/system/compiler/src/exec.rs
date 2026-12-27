@@ -109,6 +109,7 @@ fn eval_const(c: &ConstExpr, globals: &[Val]) -> Val {
         ConstExpr::RefNull(_) => Val::FuncRef(None),
         ConstExpr::RefFunc(idx) => Val::FuncRef(Some(*idx)),
         ConstExpr::GlobalGet(idx) => globals[*idx as usize],
+        ConstExpr::Plus(..) => unreachable!("only a library has an imported global"),
     }
 }
 

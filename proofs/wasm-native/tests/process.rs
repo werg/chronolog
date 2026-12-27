@@ -51,7 +51,8 @@ fn case(name: &str) -> (Vec<u8>, Invocation) {
 }
 /// The verifier gives the lines by itself here, so that every number is there to be looked at.
 fn program(module: &[u8], of: &Invocation) -> Program {
-    let others: Vec<&[u8]> = of.executables.iter().map(|e| &e.module[..]).collect();
+    let others = stated::modules(of);
+    let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
     Program {
         pinned: false,
         ..stated::process(module, &others).unwrap()

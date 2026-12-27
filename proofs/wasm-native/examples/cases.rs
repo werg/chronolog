@@ -6,7 +6,7 @@
 
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
-use chronolog_wasi_proof_core::request;
+use chronolog_wasi_proof_core::{reference, request};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
@@ -68,7 +68,7 @@ fn one(
 ) -> Result<String, String> {
     let read = || request::read(&case["input"].to_string(), dir);
     let (of, module) = read()?;
-    let others: Vec<Vec<u8>> = of.executables.iter().map(|e| e.module.clone()).collect();
+    let others = stated::modules(&of);
     let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
     let start = Instant::now();
     let program = stated::process(&module, &others).map_err(|e| e.to_string())?;
@@ -83,8 +83,9 @@ fn one(
             journal.into()
         }
         None => {
-            let theirs = exec::run(read()?.0, &module)
-                .map_err(|e| format!("not in the reference: {e:?}"))?;
+            // The compiled reference has no libraries, and the interpreter is slow
+            let theirs = exec::run(read()?.0, &module).or_else(|_| Ok::<_, String>(reference::run(read()?.0, &module)?));
+            let theirs = theirs.map_err(|e| format!("not in the reference: {e:?}"))?;
             println!(
                 "{name}: {:?}, fuel {}",
                 theirs.result.outcome, theirs.result.fuel_used

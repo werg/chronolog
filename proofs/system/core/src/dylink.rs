@@ -21,8 +21,7 @@ pub const RTLD_NOLOAD: u32 = 4;
 pub const RTLD_LOCAL: u32 = 8;
 pub const RTLD_GLOBAL: u32 = 256;
 pub const RTLD_NODELETE: u32 = 4096;
-#[cfg(feature = "reference")]
-const RTLD_KNOWN: u32 = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL | RTLD_GLOBAL | RTLD_NODELETE;
+pub const RTLD_KNOWN: u32 = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL | RTLD_GLOBAL | RTLD_NODELETE;
 
 pub const MAIN_HANDLE: u32 = 1;
 pub const HOST_PROVIDER: i32 = -2;
@@ -32,10 +31,8 @@ pub const MAX_ALIGN_LOG2: u32 = 16;
 pub const MAX_DYNAMIC_TABLE_SLOTS: u32 = 1 << 20;
 pub const MAX_LOADED_MODULES: usize = 1024;
 pub const MAX_MODULE_SIZE: u64 = 1_073_741_824;
-#[cfg(feature = "reference")]
-const ERROR_BUFFER_BYTES: u32 = 256;
-#[cfg(feature = "reference")]
-const NO_COUNT: u8 = 255;
+pub const ERROR_BUFFER_BYTES: u32 = 256;
+pub const NO_COUNT: u8 = 255;
 
 pub const APPLY_GLOBAL_RELOCS: &str = "__wasm_apply_global_relocs";
 pub const WASM_EXCEPTION_GLOBAL: &str = "__chronolog_exn";
@@ -1211,7 +1208,7 @@ pub(crate) mod runtime {
                 }
                 let mut inst = MemFuel { ctx, memory: self.memory, fuel: self.fuel_global };
                 match sh.read_dl_file(&mut inst, &normal, MAX_MODULE_SIZE)? {
-                    Ok(Some(bytes)) => return Ok(Some((normal, Some(bytes)))),
+                    Ok(Some(file)) => return Ok(Some((normal, Some(file.whole()?)))),
                     Ok(None) => {}
                     Err(msg) => return Err(CallError::Link(msg)),
                 }

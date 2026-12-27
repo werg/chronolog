@@ -2232,15 +2232,14 @@ impl Spaces for Program {
                 span(Space::OwnTable.first_cell() + half, first.table_len, false);
             }
             span(Space::Facts.first_cell(), 1 << 20, false);
-            span(Space::Border.first_cell(), 1 << 6, false);
+            span(Space::Border.first_cell(), 1 << 20, false);
             span(Space::Request.first_cell(), most, false);
             // Those of a program, though there may be none. Its slots end where no slot can be, at the next owner's
             let (from, _) = GUEST_STACK;
             let owner = ALONE & OWNER_MASK;
             span(SLOTS + owner + from, (1 << PLACE) - from, false);
-            for whose in [0, owner, ALONE & MEMORY_MASK] {
-                let at = GLOBALS + whose + GUEST_GLOBALS as u64;
-                span(at, GUEST_ROOM as u64, false);
+            for (whose, room) in [(0, GUEST_ROOM as u64), (owner, OWNER_ROOM), (ALONE & MEMORY_MASK, GUEST_ROOM as u64)] {
+                span(GLOBALS + whose + GUEST_GLOBALS as u64, room, false);
             }
         }
         if self.has_memory() {
@@ -2248,17 +2247,24 @@ impl Spaces for Program {
             let [pages, table] = guest.map_or([0; 2], |u| [u.memory_pages as u64, u.table_len]);
             let who = guest.map_or(ALONE, |u| u.who);
             span(memory_of(who), pages * 8192, self.hidden);
+            let links = |u: &Unit| u.links.is_some();
             for half in [0, WHERE_CELLS] {
                 span(tables_of(who) + half, table, self.hidden);
+                if guest.is_some_and(links) {
+                    span(tables_of(who) + half + LINKED, LINKED_ROOM, false);
+                }
             }
             for u in &self.others {
                 span(SLOTS + (u.who & OWNER_MASK) + GUEST_STACK.0, (1 << PLACE) - GUEST_STACK.0, false);
-                for whose in [OWNER_MASK, MEMORY_MASK] {
-                    span(GLOBALS + (u.who & whose) + GUEST_GLOBALS as u64, GUEST_ROOM as u64, false);
+                for (whose, room) in [(OWNER_MASK, OWNER_ROOM), (MEMORY_MASK, GUEST_ROOM as u64)] {
+                    span(GLOBALS + (u.who & whose) + GUEST_GLOBALS as u64, room, false);
                 }
                 span(memory_of(u.who), u.memory_pages as u64 * 8192, false);
                 for half in [0, WHERE_CELLS] {
                     span(tables_of(u.who) + half, u.table_len, false);
+                    if links(u) {
+                        span(tables_of(u.who) + half + LINKED, LINKED_ROOM, false);
+                    }
                 }
             }
             if self.hidden {

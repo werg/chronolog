@@ -40,8 +40,11 @@ pub const PROGRAM: u64 = 1 << 58;
 /// Where a line's module stands beside the frame's word, for whom a mask picks from both ([`Class::Put`], [`Class::Get`]), and where among an owner's globals those of a module begin that isn't its program.
 pub const MODULE: u32 = 59;
 pub const MODULE_GLOBALS: u32 = 20;
-/// How many modules a run can have, with the system.
-pub const MODULES: u64 = 8;
+/// Numbers of libraries are smaller.
+pub const MODULES: u64 = 32;
+pub const MODULE_MASK: u64 = (MODULES - 1) << MODULE;
+/// Globals that an owner can have: those of the program, and those of its libraries.
+pub const OWNER_ROOM: u64 = (MODULES << MODULE_GLOBALS) - GUEST_GLOBALS as u64;
 /// The entry of a table for a function: its line, and from this bit on how far its frame is, which is a multiple of [`FRAME`]. So its module's number has room in the lowest bits of that.
 pub const ENTRY_MODULE: u32 = 40;
 /// Owner and memory of a program that has a machine with nobody but the closing module.
@@ -129,6 +132,10 @@ pub const TABLES: u32 = 51;
 /// An entry of a table has two words: which type its function has, and so many cells further where that is, as [`Class::CallR`] wants it.
 pub const WHERE_CELLS: u64 = 1 << (REGION - 1);
 
+/// Where in both halves the table begins that a program shares with the libraries that it loads, and how much room there is.
+pub const LINKED: u64 = 1 << 24;
+pub const LINKED_ROOM: u64 = 1 << 24;
+
 /// The first cell of the tables that go with the memory which a frame's word names.
 pub const fn tables_of(who: u64) -> u64 {
     memory_of(who) | 1 << (TABLES - 3)
@@ -153,6 +160,14 @@ pub enum Border {
     /// The time from which on the program's turn is over.
     Due = 8,
     Arguments = 9,
+    /// What the linker has the program do: call the function with this entry, with two arguments, or nothing if it is 0. The answer and what a function threw come back as arguments.
+    Entry = 32,
+    First = 33,
+    Second = 34,
+    /// Where whoever called the linker goes on.
+    Back = 35,
+    /// What a library is set up with.
+    Values = 64,
 }
 impl Border {
     pub const fn cell(self) -> u64 {
@@ -161,6 +176,10 @@ impl Border {
 }
 /// The program has asked whether others go on, as [`Border::Why`] has it.
 pub const ASKED: u64 = 4;
+/// A function is through that the linker had called.
+pub const DONE: u64 = 5;
+/// The first of the linker's functions, in the order of `DL_FUNCTIONS`. They have the same numbers in all modules.
+pub const LINKER: u64 = 8;
 /// The first import of a program, as [`Border::Why`] has it.
 pub const CALL: u64 = 16;
 /// Calls of the system have fewer arguments.
@@ -344,6 +363,8 @@ pub struct Unit {
     pub max_pages: u32,
     /// Cells of its tables, in both halves of their region.
     pub table_len: u64,
+    /// Whether it has a table that it shares with libraries, or shares another one's.
+    pub links: Option<super::Links>,
     /// Whole cells of its memory and its table that aren't zero at first.
     pub image: Vec<(u64, u64)>,
     /// Why a line that isn't there can't be proved.

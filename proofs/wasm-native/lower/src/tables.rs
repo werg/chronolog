@@ -98,8 +98,9 @@ impl Lower<'_> {
 
     /// The offset of an entry, from the first one. The program traps if there is none.
     fn entry_at(&self, g: &mut Fun, table: u32, idx: Reg) -> V {
+        let (_, len) = self.table(g, table);
         let trap = g.trap("an entry that a table doesn't have");
-        g.check(Cc::Lt, R(idx), K(self.tables[table as usize].1), trap);
+        g.check(Cc::Lt, R(idx), len, trap);
         g.shift(Sh::Shl, true, R(idx), K(3))
     }
     pub(super) fn table_get(&self, g: &mut Fun, dst: Reg, table: u32, idx: Reg) {

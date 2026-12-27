@@ -24,6 +24,10 @@ unsafe extern "C" {
     fn look(memory: u32, _: u32, _: u32, _: u32) -> i32;
     #[link_name = "spawn"]
     fn begin(from: u32, to: u32, at: u32, _: u32) -> i32;
+    #[link_name = "inflate_raw"]
+    fn put_entry(index: u32, words: *const u64, len: u32, _: u32) -> i32;
+    #[link_name = "sha1"]
+    fn take_entry(index: u32, to: *mut u64, _: u32) -> i32;
     #[link_name = "deflate_raw"]
     fn say_of_another(kind: u32, what: *const Claimed, _: u32, _: u32) -> i32;
 }
@@ -47,6 +51,18 @@ pub fn room(most: u32) -> u32 {
 pub fn see(memory: u32) {
     // What is seen there changes with it, as if the call had written it
     unsafe { look(memory, 0, 0, 0) };
+}
+/// The table of the program whose memory the window shows has these words as an entry from now on, and so many entries.
+pub fn share(index: u32, words: [u64; 2], len: u32) {
+    // SAFETY: it only reads the words
+    unsafe { put_entry(index, words.as_ptr(), len, 0) };
+}
+/// The type of what an entry of that table has, or 0 if it is empty.
+pub fn shared(index: u32) -> u64 {
+    let mut word = 0;
+    // SAFETY: it only writes the word
+    unsafe { take_entry(index, &raw mut word, 0) };
+    word
 }
 /// The slots, globals and memory with the number `to`, which nobody has had so far, are those of `from`: as they were at this time before the run, or as they are now.
 pub fn bear(from: u32, to: u32, at: Option<u32>) {

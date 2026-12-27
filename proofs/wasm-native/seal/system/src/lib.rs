@@ -7,6 +7,9 @@
 
 extern crate alloc;
 
+mod linker;
+
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -14,11 +17,12 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
-use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
+use chronolog_wasi_proof_core::meter::{DL_FUNCTIONS, WASM_MAX_CALL_DEPTH};
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{ASKED, Border, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, MEMORY, MOST_ARGUMENTS, OWNER, OWNER_MASK};
+use chronolog_wasm_lower::program::{ASKED, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINKER, MEMORY, MOST_ARGUMENTS, OWNER, OWNER_MASK};
+use linker::{Linkable, Linker};
 use runtime::{bear, bytes, claim, enter, give, must, no, number, room, say, see};
 
 const PAGE_SIZE: u64 = 65_536;
@@ -57,6 +61,7 @@ struct Known {
     /// Whether an instance has the numbers that the module's own first state has.
     taken: Rc<Cell<bool>>,
     imports: Rc<Vec<Import>>,
+    linkable: Linkable,
 }
 #[derive(Clone)]
 struct Header {
@@ -73,6 +78,7 @@ struct CompiledModule {
     begins: Option<[u64; 2]>,
     taken: Rc<Cell<bool>>,
     imports: Rc<Vec<Import>>,
+    linkable: Linkable,
 }
 
 /// Reads `Space::Facts`: words, and texts by their length that fill whole words.
@@ -99,6 +105,9 @@ impl Facts {
         let imports = (0..self.word())
             .map(|_| Import { module: self.text(), field: self.text(), params: self.word() as usize })
             .collect();
+        let more = self.word() as u32;
+        let linkable = Linkable(self.0);
+        self.0 += more;
         Known {
             hash,
             admitted: flag(0),
@@ -115,6 +124,7 @@ impl Facts {
             taken: Rc::default(),
             pages,
             imports: Rc::new(imports),
+            linkable,
         }
     }
 }
@@ -129,6 +139,8 @@ impl CoreCtx {
     fn compile(&self, hash: &[u8], memory: u64, child: bool) -> Result<Rc<CompiledModule>, Stop> {
         // A program that nobody says anything about has no proof
         let of = self.known.iter().find(|k| k.hash == hash).unwrap_or_else(|| no());
+        // Of a library nobody says how it would do as a program
+        must(!of.linkable.only_library());
         let ([first, most], limit) = (of.pages, memory / PAGE_SIZE);
         if !of.admitted || of.has_memory && first > limit {
             return Err(Stop::ModuleRejected);
@@ -142,6 +154,7 @@ impl CoreCtx {
             begins: of.begins,
             taken: of.taken.clone(),
             imports: of.imports.clone(),
+            linkable: of.linkable,
         }))
     }
     fn child(&self, sh: &Shared, exe: usize) -> Result<Rc<CompiledModule>, Stop> {
@@ -180,6 +193,8 @@ struct LiveInstance {
     started: bool,
     pending: Option<Pending>,
     answer: u32,
+    /// What it has loaded, once it has asked for that.
+    linker: Option<Box<Linker>>,
 }
 
 /// Fuel in the machine's time when a program came back for the last time. Nothing here costs any.
@@ -214,7 +229,10 @@ impl Clone for LiveInstance {
         let pending = pending.map(|p| Pending { import: p.import, args: p.args.clone(), answer: p.answer });
         let number = if self.at.is_some() { born(self.number, false) } else { self.number };
         let at = self.at.map(|[line, frame]| [line, with(number, frame)]);
-        Self { module: self.module.clone(), number, at, pending, ..*self }
+        // The reference doesn't fork a program that has asked the linker for anything
+        must(self.linker.is_none());
+        let Self { len, fuel, turn_end, started, answer, .. } = *self;
+        Self { module: self.module.clone(), number, at, pending, len, fuel, turn_end, started, answer, linker: None }
     }
 }
 impl Instance for LiveInstance {
@@ -254,7 +272,7 @@ impl LiveInstance {
                 *frame = with(number, *frame);
             }
         }
-        let mut this = Self { module, number, len: 0, fuel: 0, turn_end: -1, at, started: false, pending: None, answer: 0 };
+        let mut this = Self { module, number, len: 0, fuel: 0, turn_end: -1, at, started: false, pending: None, answer: 0, linker: None };
         if at.is_some() {
             this.measure();
         }
@@ -289,7 +307,7 @@ impl LiveInstance {
     }
 
     /// The reference's `step`: on until the program ends, or until it has to let others run.
-    fn step(&mut self, host: &mut dyn HostDispatch, _: &mut ExecCounters) -> Result<Option<Turn>, End> {
+    fn step(&mut self, host: &mut CoreHost<'_>, _: &mut ExecCounters) -> Result<Option<Turn>, End> {
         if !self.started {
             self.started = true;
             if self.at.is_none() {
@@ -311,8 +329,7 @@ impl LiveInstance {
             if self.fuel < 0 {
                 return Err(End::Trap { depth: 0, grow_refused: false });
             }
-            let depth = match why {
-                Why::Returned => return Err(End::Returned),
+            match why {
                 // It goes on right behind that place
                 Why::Asked if host.turn_over(self) => return Ok(Some(Turn::After)),
                 Why::Asked => continue,
@@ -322,17 +339,25 @@ impl LiveInstance {
                         None => continue,
                     }
                 }
-                Why::Ended(Ended::Trapped) => 0,
-                Why::Ended(Ended::TooDeep) => WASM_MAX_CALL_DEPTH + 1,
-                // Whoever stopped it did so too early
-                Why::Ended(Ended::Stopped) => no(),
-            };
-            return Err(End::Trap { depth, grow_refused: false });
+                Why::Link(which, args) => self.answer = self.link(host, which, &args)?,
+                other => return Err(self.ended(other)),
+            }
         }
+    }
+    /// How a program ends that came back for the last time.
+    fn ended(&self, why: Why) -> End {
+        let depth = match why {
+            Why::Returned => return End::Returned,
+            Why::Ended(Ended::Trapped) => 0,
+            Why::Ended(Ended::TooDeep) => WASM_MAX_CALL_DEPTH + 1,
+            // Whoever stopped it did so too early, and nothing else is an end
+            _ => no(),
+        };
+        End::Trap { depth, grow_refused: false }
     }
 
     /// Calls the system for the program.
-    fn call(&mut self, host: &mut dyn HostDispatch, import: usize, args: Vec<u64>) -> Result<Option<Turn>, End> {
+    fn call(&mut self, host: &mut CoreHost<'_>, import: usize, args: Vec<u64>) -> Result<Option<Turn>, End> {
         let module = self.module.clone();
         let Import { module, field, .. } = &module.imports[import];
         match host.call(self, module, field, &args) {
@@ -370,15 +395,20 @@ impl LiveInstance {
         // Right after the line that it came from
         self.at = Some([line + 1, frame]);
         self.measure();
+        let arguments = |n: usize| -> Vec<u64> { (0..n as u32).map(|i| number(Space::Border, 8 * (Border::Arguments as u32 + i))).collect() };
         match why {
             0 => Why::Returned,
             ASKED => Why::Asked,
+            DONE => Why::Done(arguments(2).try_into().unwrap_or_else(|_| no())),
+            LINKER..CALL => {
+                let which = (why - LINKER) as usize;
+                Why::Link(which, arguments(DL_FUNCTIONS[which].1))
+            }
             CALL.. => {
                 let import = (why - CALL) as usize;
                 let params = self.module.imports[import].params;
                 must(params <= MOST_ARGUMENTS);
-                let from = 8 * Border::Arguments as u32;
-                Why::Call(import, (0..params as u32).map(|i| number(Space::Border, from + 8 * i)).collect())
+                Why::Call(import, arguments(params))
             }
             _ => Why::Ended(Ended::ALL.into_iter().find(|e| *e as u64 == why).unwrap_or_else(|| no())),
         }
@@ -391,6 +421,10 @@ enum Why {
     Asked,
     Ended(Ended),
     Call(usize, Vec<u64>),
+    /// One of the linker's functions, by its place among them.
+    Link(usize, Vec<u64>),
+    /// What the linker had it call is through: what came back, and what was thrown.
+    Done([u64; 2]),
 }
 
 include!(concat!(env!("OUT_DIR"), "/job.rs"));
