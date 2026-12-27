@@ -1,6 +1,6 @@
 # Wasm-native proofs of runs with files and several programs
 
-Status: runs with arguments, environment, files, clocks and descriptors have proofs (`stated::prove_process`), also when they start other programs, fork, wait, and use pipes, sockets, signals and shared memory. Loaded libraries are being built. Threads and hidden sets of programs are designed here and have no proofs yet. It belongs to the prototype in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
+Status: runs with arguments, environment, files, clocks and descriptors have proofs (`stated::prove_process`), also when they start other programs, fork, wait, and use pipes, sockets, signals and shared memory. So have runs that load libraries, and runs with threads. Hidden sets of programs are designed here and have no proofs yet. It belongs to the prototype in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
 
 A proof shows the same name as the reference gives ([RUN_STATEMENT.md](RUN_STATEMENT.md)), or there is no proof. The reference is `proofs/system`, and `proofs/system/cases.json` is the measure: 183 of its cases have a name. The 151 of them that the compiled reference follows were proved one by one, checked, and had the reference's name. `examples/cases.rs` does that again: `PROVE=1 cargo run --release --example cases [=name]..`. With `REQUESTS=folder` it takes recorded commands instead.
 
@@ -76,6 +76,8 @@ A library is one more module of the run, with lines and globals of its own. It h
 **A library that the runtime refuses** has a proof of that too. What isn't a library at all is refused when the file is read. One that waits by itself (`memory.atomic.wait32`) is refused only after every name is found that it and the others want, so for such a one the facts have its names, and what the runtime says.
 
 **Atomic instructions of a library** become ordinary ones by the core's own pass (`proofs/system/core/src/side_atomics.rs`), with the bytes that the runtime makes.
+
+**A library has two forms**, one for programs with the global for exceptions and one for those without, and both go by one hash. Whoever makes a proof picks one, and in a hidden or folded proof nobody sees which. So the system compares: the library's facts say which form it is, the program's say whether it has the global, and as soon as a library is read, before anything else counts, a run with the wrong form ends without a proof (`linker.rs`, `visit`; the test is `a_library_has_the_form_that_its_program_wants`).
 
 **A module has one number in a run.** So a run in which two processes load the same library works, since their cells differ by the process, and one that loads one file twice under two paths in one process has no proof.
 
@@ -160,7 +162,8 @@ Everything that the reference refuses, and besides:
 
 - `zk_verify`, until such a proof can be folded in.
 - Libraries that write to a table with an instruction or have passive data, that want a global which isn't a 32-bit number, or whose functions have more than 20 parameters and results where another module calls them. The same goes for programs that write to their own table and then load a library.
-- One library under two paths in one process, and libraries in a program that can have threads.
+- A run in which one program with exceptions and one without both load the same library. A library has other lines for each, and a module has one number in a run.
+- One library under two paths in one process, and threads and loaded libraries in one process.
 - A process with 2 GiB of memory or more, a run that uses 2^31 fuel or more, calls of the system from the deepest frame, and a program that has more lines than there are numbers for (about 15 million).
 
 These shared cases have a name by the reference's interpreter, and its compiled form, which this follows, refuses them:
@@ -177,7 +180,6 @@ These shared cases have a name by the reference's interpreter, and its compiled 
 | `package-both`, `package-form`, `package-inodes` | packages in an unusual form, and listings by their order |
 | `drive-blob-size` | a file whose size isn't what its entry says |
 | `libraries-forked`, `libraries-other-type` | a fork after a library was loaded, and a library that wants a function of another type than there is |
-| `threads-*` (11) | threads, which the compiled form doesn't have |
 
 A proof tells the difference between "refused" and "false" as little as before: there is none in either case.
 
@@ -186,9 +188,9 @@ A proof tells the difference between "refused" and "false" as little as before: 
 1. The machine: numbers of processes in the frame, fuel in the time, the call to the system. Done.
 2. The system with one process: environment, grants, clocks, random numbers, the drive. Done.
 3. Several programs: `chronolog_proc.spawn`, `posix_spawn`, exec, waiting, budgets, pipes. Done.
-4. Fork. Done. Turns of more than 100 million fuel while others wait are still refused.
-5. Loaded libraries. Their first tests are in `tests/libraries.rs`.
-6. Threads.
+4. Fork, and turns that end inside a computation. Done.
+5. Loaded libraries (`tests/libraries.rs`). Done.
+6. Threads (`tests/threads.rs`). Done.
 7. Hidden sets of programs.
 
 Each stage is compared with the reference on the shared cases and on random programs, and brings its tests for cheats (`tests/process.rs`, `tests/ends.rs`), in the open and hiding.
